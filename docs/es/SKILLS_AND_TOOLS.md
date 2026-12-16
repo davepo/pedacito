@@ -160,7 +160,9 @@ pdc mcp add fetch         # uvx mcp-server-fetch
 `--force` reemplaza una tabla de servidor existente; `--dry-run` muestra la receta sin
 escribir; y `--list-recipes` imprime las seis recetas. Cada servidor añadido queda
 `trusted = false`. Las mismas seis recetas se ofrecen en el selector de recetas de
-**Settings → MCP Servers** de la GUI.
+**Settings → MCP Servers** de la GUI. Usa `pdc mcp test <nombre>` (o
+`pdc mcp probe <nombre>`) para sondear las herramientas de un servidor configurado, y
+`pdc mcp remove <nombre> [--project] [--dry-run]` para eliminar una tabla de servidor.
 
 ## Plantillas de prompt slash (`.pedacito/commands/*.md`)
 

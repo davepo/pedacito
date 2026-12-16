@@ -1061,6 +1061,7 @@
       "keybindings",
       "tab completion",
       "command history",
+      "/models",
       "/image",
       "/attach",
       "multi-line",
@@ -1123,7 +1124,7 @@
       "Screen-reader mode: /a11y on|off|status toggles the linear output mid-session; the tags are [STATUS], [TOOL], [DIFF], [PERMISSION], [ERROR] and [ANSWER]; output stays cp1252-safe",
       "Zones: header (project/profile/model/calibration/Auto-Delegate/Scout/git), transcript + activity/plan split, telemetry footer, prompt bar",
       "The footer shows Ctx: 6,420 / 32,768 (19.6%) with a green/amber/red bar, Turn: +in/+out, Session totals, Speed/avg tok/s, KV cache, folds and Active model/role",
-      "Slash commands: /help, /keys, /status (/telemetry), /auto GOAL, /auto! GOAL (force the multi-step loop, skipping the Task-mode suggestion), /plan, /plan execute, /goal CONDITION, /tree, /fork NAME [TURN_ID], /branch [NAME] (alias /switch NAME), /clone [TURN_ID], /rewind TURN_ID, /consolidate (/compact), /profile, /model ID, /auto-delegate (/auto-route alias), /think, /creative, /apply, /verify on|off|status, /skills, /skill-doctor, /memory, /procs, /diff [pane|live|off], /btw QUESTION, /effort LEVEL, /undo, /image, /attach, /update, /reset, /sidebar, /scroll, /mouse, /lang, /picard, /clear, /quit",
+      "Slash commands: /help, /keys, /status (/telemetry), /auto GOAL, /auto! GOAL (force the multi-step loop, skipping the Task-mode suggestion), /plan, /plan execute, /goal CONDITION, /tree, /fork NAME [TURN_ID], /branch [NAME] (alias /switch NAME), /clone [TURN_ID], /rewind TURN_ID, /consolidate (/compact), /profile, /model ID, /models [ID], /auto-delegate (/auto-route alias), /think, /creative, /apply, /verify on|off|status, /skills, /skill-doctor, /memory, /procs, /diff [pane|live|off], /btw QUESTION, /effort LEVEL, /undo, /image, /attach, /update, /reset, /sidebar, /scroll, /mouse, /lang, /picard, /clear, /quit",
       "/attach [PATH | list | clear] (or @image.png) stages PNG/JPEG/WebP/GIF images for the next task (max 4, 10 MB each)",
       "Multi-line input: Shift+Enter, Alt+Enter, Ctrl+J or a trailing \\ then Enter insert a newline; bracketed paste (?2004h) keeps a multi-line paste as one block; Enter submits",
       "/lang [en|es] switches the interface language; F3 toggles EN/ES",
@@ -4539,8 +4540,8 @@
   },
   {
     "name": "mcp",
-    "usage": "pedacito mcp [list|status|login NAME|logout NAME|restart NAME|serve|add RECIPE] [--list-recipes] [--project] [--force] [--dry-run]",
-    "summary": "Inspect and manage the named MCP servers ([mcp_servers.<name>] tables): list every tool they expose with its trust and risk flag, show connector status, run the OAuth login/logout lifecycle, restart a connector, add a curated offline recipe (filesystem, github, sqlite, postgres, playwright, fetch) with no plaintext token, or serve Pedacito's own read-only tools over stdio.",
+    "usage": "pedacito mcp [list|status|login NAME|logout NAME|restart NAME|serve|add RECIPE|remove NAME|test NAME|probe NAME] [--list-recipes] [--project] [--force] [--dry-run]",
+    "summary": "Inspect and manage the named MCP servers ([mcp_servers.<name>] tables): list every tool they expose with its trust and risk flag, show connector status, run the OAuth login/logout lifecycle, restart a connector, add a curated offline recipe (filesystem, github, sqlite, postgres, playwright, fetch) with no plaintext token, remove a server table (remove), test/probe one server's tools (test/probe), or serve Pedacito's own read-only tools over stdio.",
     "keywords": [
       "mcp",
       "model context protocol",
@@ -4557,6 +4558,9 @@
       "destructive tool",
       "tool_search",
       "mcp add",
+      "mcp remove",
+      "mcp test",
+      "mcp probe",
       "mcp recipe",
       "mcp recipes",
       "filesystem",
@@ -4572,6 +4576,9 @@
       "pedacito mcp login docs",
       "pedacito mcp logout docs",
       "pedacito mcp restart docs",
+      "pedacito mcp test docs",
+      "pedacito mcp probe docs --json",
+      "pedacito mcp remove docs --dry-run",
       "pedacito mcp serve --root ~/projects/app",
       "pedacito mcp --list-recipes",
       "pedacito mcp add github --project",
@@ -4579,12 +4586,12 @@
     ],
     "flags": [
       {
-        "flag": "list|status|login|logout|restart|serve|add",
+        "flag": "list|status|login|logout|restart|serve|add|remove|test|probe",
         "help": "the action (default: list)"
       },
       {
         "flag": "NAME",
-        "help": "server name for login/logout/restart, or the recipe name for add"
+        "help": "server name for login/logout/restart/remove/test/probe, or the recipe name for add"
       },
       {
         "flag": "--read-only",
@@ -4612,7 +4619,7 @@
       },
       {
         "flag": "--project",
-        "help": "with add: write the project's .pedacito.toml"
+        "help": "with add/remove: target the project's .pedacito.toml"
       },
       {
         "flag": "--force",
@@ -4620,7 +4627,7 @@
       },
       {
         "flag": "--dry-run",
-        "help": "with add: preview the table without writing"
+        "help": "with add/remove: preview without writing"
       }
     ]
   },

@@ -159,6 +159,8 @@ pdc mcp add fetch         # uvx mcp-server-fetch
 replaces an existing server table; `--dry-run` shows the recipe without writing; and
 `--list-recipes` prints the six recipes. Every added server is `trusted = false`. The same
 six recipes are offered by the **Settings → MCP Servers** recipe picker in the GUI.
+Use `pdc mcp test <name>` (or `pdc mcp probe <name>`) to probe one configured server's
+tools, and `pdc mcp remove <name> [--project] [--dry-run]` to delete a named server table.
 
 ## Slash prompt templates (`.pedacito/commands/*.md`)
 

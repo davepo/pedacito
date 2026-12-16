@@ -276,17 +276,17 @@ def test_app_css_theme_aware_button_contrast_and_high_contrast_guards():
     # Line count budget stays well under 1000 LOC
     assert len(css.splitlines()) < 1000
 
-    # Option A (Crisp Elevated Surface) rules for dark & light themes
-    assert "background: color-mix(in srgb, #ffffff 7%, var(--surface-alt));" in css
-    assert "border-color: color-mix(in srgb, #ffffff 16%, var(--border));" in css
+    # Option A (Crisp Elevated Surface) rules for dark & light themes (token-backed)
+    assert "background: var(--btn-bg, color-mix(in srgb, #ffffff 7%, var(--surface-alt)));" in css
+    assert "border-color: var(--btn-border, var(--control-border, var(--border)));" in css
     assert "button:hover:not(:disabled)" in css
-    assert "background: color-mix(in srgb, var(--accent) 16%, var(--surface-alt));" in css
+    assert "background: var(--btn-hover, var(--hover-bg, var(--accent-soft)));" in css
     assert "button:active:not(:disabled)" in css
     assert "@media (prefers-reduced-motion: no-preference)" in css
 
     # Light-scheme crisp elevated surface rules + ghost, primary, danger & chips
     assert 'html[data-scheme="light"]' in css
-    assert "background: color-mix(in srgb, #ffffff 88%, var(--surface));" in css
+    assert "background: var(--btn-bg, var(--surface));" in css
     assert "button.ghost:hover:not(:disabled)" in css
     assert "button.primary:hover:not(:disabled)" in css
     assert "button.danger:hover:not(:disabled)" in css

@@ -874,5 +874,33 @@
     "router confidence",
     "semantic threshold",
     "routing confidence"
+  ],
+  "adaptive_execution": [
+    "adaptive execution",
+    "strategy selection",
+    "v0.9.3",
+    "kill switch"
+  ],
+  "retrieval_dep_links": [
+    "dependency links",
+    "retrieval dep links",
+    "import graph",
+    "v0.9.3"
+  ],
+  "context_budget_v2": [
+    "context budget v2",
+    "dynamic context budget",
+    "v0.9.3"
+  ],
+  "failure_recovery_v2": [
+    "failure recovery v2",
+    "structured recovery",
+    "repair routing",
+    "v0.9.3"
+  ],
+  "inference_headroom_v2": [
+    "inference headroom v2",
+    "local headroom",
+    "v0.9.3"
   ]
 }

@@ -4,10 +4,12 @@ import { html, useEffect, useRef, useState } from '../vendor.js';
 import {
   $, MODES, OPTS, PDC, RT, S, applyStatus, emit, eventsUrl, fireWebNotification,
   inputEl, job, loadPlan, loadPromptReport, loadReview, openPreviewTab, opt,
-  refreshState, send, setTitleAttention, switchGuiSession, writeDraft,
+  refreshState, send, setTitleAttention, switchGuiSession, writeDraft, writeUpdateDismissed,
 } from '../app.js';
+import { isNewerVersion, stopGuiServer } from './dialogs.js';
+import { syncPermissionModal } from './permission.js';
 import { loadRunnerTargets } from './runner_drawer.js';
-import { loadCheckpoints } from './review.js';
+import { decide, loadCheckpoints } from './review.js';
 
 const MAX_LIVE_DISPLAY = 32768;
 const FORCE_STOP_DELAY_S = 2;
@@ -1544,8 +1546,145 @@ function sessionPickItems(query) {
     String(x.label) + ' ' + String(x.detail)).toLowerCase().indexOf(want) >= 0).slice(0, 8));
 }
 
+function UpdateBanner() {
+  const info = S.status.update;
+  const run = S.status.update_run || {};
+  const manual = S.ui.updateManual || '';
+  const dismissed = S.ui.updateDismissed;
+  const showBanner = !!(info && info.update_available
+    && (!dismissed || isNewerVersion(info.latest, dismissed)));
+  const showRun = !S.ui.updateRunHidden
+    && !!(run.running || run.ok === true || run.ok === false || manual);
+  if (!showBanner && !showRun) return null;
+  const startUpgrade = () => {
+    S.ui.updateManual = '';
+    S.ui.updateRunHidden = false;
+    PDC.api('/api/update/run', {}).then((j) => {
+      if (j.ok) { S.ui.updateDrawerOpen = true; refreshState(); }
+      else {
+        S.ui.updateManual = j.detail || 'Upgrade unavailable.';
+        S.ui.updateDrawerOpen = true; emit();
+      }
+    }, () => PDC.toast('Could not start the upgrade.', true));
+  };
+  const restart = () => {
+    PDC.api('/api/update/restart', {}).then((j) => {
+      if (!j.ok) PDC.toast(j.detail || 'Could not restart.', true);
+    });
+  };
+  const stopUpgrade = () => {
+    PDC.api('/api/update/cancel', {}).then((j) => {
+      if (!j.ok) PDC.toast(j.detail || 'Could not stop the upgrade.', true);
+      refreshState();
+    }, () => PDC.toast('Could not stop the upgrade.', true));
+  };
+  const runLabel = run.running ? PDC.t('gui.update.upgrading', null, 'Upgrading\u2026')
+    : run.ok === true ? PDC.t('gui.update.finished', null, 'Upgrade finished')
+    : run.ok === false ? PDC.t('gui.update.failed', null, 'Upgrade failed') : PDC.t('gui.update.upgrade', null, 'Upgrade');
+  const runNote = run.running ? (run.command || []).join(' ')
+    : run.ok === true ? PDC.t('gui.update.restart_note', null, 'Restart Pedacito to run the new version.')
+    : run.ok === false ? (run.detail || PDC.t('gui.update.see_output', null, 'See the output below.'))
+    : manual;
+  return html`
+    <div id="updateNotice" role="status" aria-live="polite">
+      ${showBanner ? html`
+        <div class="update-head">
+          <span>\u2B06 ${PDC.t('gui.update.available', { version: info.latest }, 'Pedacito v' + info.latest + ' is available')}</span>
+          <span class="grow">${PDC.t('gui.update.current', { version: info.current }, '(you have ' + info.current + ')')}</span>
+          <button class="small primary" disabled=${!!run.running}
+                  title=${PDC.t('gui.update.run_title', null, 'run the detected upgrade command')}
+                  onClick=${startUpgrade}>${PDC.t('gui.update.btn', null, 'Update')}</button>
+          <button class="ghost small" title=${PDC.t('gui.update.dismiss_title', null, 'hide this notice until a newer release')}
+                  onClick=${() => { S.ui.updateDismissed = info.latest; writeUpdateDismissed(info.latest); emit(); }}>${PDC.t('gui.dismiss', null, 'Dismiss')}</button>
+        </div>` : null}
+      ${showRun ? html`
+        <div class="update-run">
+          <div class="update-head">
+            <span>${runLabel}</span>
+            <span class="grow">${runNote}</span>
+            ${run.ok === true && !run.running ? html`
+              <button class="small primary" onClick=${restart}>${PDC.t('gui.update.restart', null, 'Restart Pedacito')}</button>` : null}
+            ${run.running ? html`
+              <button class="small danger" disabled=${!!run.cancelling}
+                      title=${PDC.t('gui.update.stop_title', null, 'stop the upgrade process and its children')}
+                      onClick=${stopUpgrade}>${run.cancelling ? PDC.t('gui.stopping', null, 'Stopping\u2026') : PDC.t('gui.stop', null, 'Stop')}</button>` : null}
+            <button class="ghost small"
+                    onClick=${() => { S.ui.updateDrawerOpen = !S.ui.updateDrawerOpen; emit(); }}>
+              ${S.ui.updateDrawerOpen ? PDC.t('gui.update.hide_output', null, 'Hide output') : PDC.t('gui.update.show_output', null, 'Show output')}</button>
+            ${!run.running ? html`
+              <button class="ghost small" title=${PDC.t('gui.update.close_title', null, 'hide this upgrade panel')}
+                      onClick=${() => { S.ui.updateRunHidden = true; S.ui.updateManual = ''; emit(); }}>${PDC.t('common.close', null, 'Close')}</button>` : null}
+          </div>
+          ${run.ok === false && info && info.instructions ? html`
+            <p class="update-manual">${info.instructions}</p>` : null}
+          ${S.ui.updateDrawerOpen ? html`
+            <pre class="update-out">${run.output || manual || PDC.t('gui.update.no_output', null, '(no output yet)')}</pre>` : null}
+        </div>` : null}
+    </div>`;
+}
+
+function ShellAlerts({ dm, isNarrow }) {
+  const s = S.status || {};
+  const alerts = [];
+  const pp = s.pending_permission;
+  if (pp) {
+    const label = pp.action_summary || pp.detail || pp.category || '';
+    alerts.push(html`
+      <div class="shell-alert shell-alert-warn" id="permAlertBanner" role="status">
+        <b>${PDC.t('gui.alerts.pending_permission', null, 'Permission approval pending')}</b>
+        ${label ? html`<span class="grow shell-alert-msg">${label}</span>` : html`<span class="grow"></span>`}
+        <button type="button" class="small primary"
+                onClick=${() => syncPermissionModal(s)}>${PDC.t('gui.alerts.review_permission', null, 'Review')}</button>
+      </div>`);
+  }
+  if (s.review && s.review.pending && isNarrow && S.ui.view === 'right') {
+    const fileCnt = (s.review.files || []).filter((f) => !f.source).length;
+    alerts.push(html`
+      <div class="shell-alert shell-alert-warn" id="reviewAlertBanner" role="region"
+           aria-label=${PDC.t('gui.diff.review_staged', null, 'Review staged')}>
+        <b>${PDC.t('gui.diff.review_staged', null, 'Review staged')}</b>
+        <span class="grow shell-alert-msg">${fileCnt ? fileCnt + ' ' + PDC.t('gui.files_unit', null, 'file(s)') : ''}</span>
+        <button type="button" class="small primary" disabled=${!!S.ui.reviewBusy}
+                onClick=${() => decide('apply')}>${S.ui.reviewBusy ? PDC.t('gui.diff.applying', null, 'Applying\u2026') : PDC.t('gui.diff.accept', null, 'Apply')}</button>
+        <button type="button" class="small danger" disabled=${!!S.ui.reviewBusy}
+                onClick=${() => decide('reject')}>${PDC.t('gui.diff.reject', null, 'Reject')}</button>
+        <button type="button" class="small ghost"
+                onClick=${() => { S.ui.diffOpen = true; setView('diff'); emit(); }}>${PDC.t('gui.diff.open_review', null, 'Open review')}</button>
+      </div>`);
+  }
+  const rawErr = (!s.job && s.error) ? String(s.error)
+    : (!s.job && s.last_job_error) ? String(s.last_job_error)
+    : (!s.job && s.last_turn_failure && s.last_turn_failure.error) ? String(s.last_turn_failure.error) : '';
+  const errLine = rawErr ? rawErr.split('\n')[0].trim() : '';
+  if (errLine && S.ui.dismissedError !== errLine) {
+    alerts.push(html`
+      <div class="shell-alert shell-alert-err" id="errorAlertBanner" role="alert">
+        <span class="grow shell-alert-msg">${errLine}</span>
+        <button type="button" class="ghost small"
+                onClick=${() => { S.ui.dismissedError = errLine; emit(); }}>${PDC.t('gui.alerts.dismiss_error', null, 'Dismiss')}</button>
+      </div>`);
+  }
+  const costWarn = String(s.cost_warning || s.budget_warning || '');
+  const budgetStopped = !s.job && (s.terminal_status === 'budget' || s.terminal_status === 'budget_exceeded');
+  const tele = s.telemetry || {};
+  const ctxPct = Number(tele.context_utilization_pct || 0);
+  const highCtx = ctxPct >= 85;
+  if (costWarn || budgetStopped || highCtx) {
+    const costMsg = costWarn
+      || (budgetStopped ? (errLine || PDC.t('gui.alerts.cost_warning', null, 'Budget / cost warning')) : '')
+      || (highCtx ? PDC.t('gui.alerts.context_high', { pct: Math.round(ctxPct) }, 'Context usage at ' + Math.round(ctxPct) + '%') : '');
+    alerts.push(html`
+      <div class="shell-alert shell-alert-warn" id="costAlertBanner" role="status">
+        <b>${PDC.t('gui.alerts.cost_warning', null, 'Budget / cost warning')}</b>
+        <span class="grow shell-alert-msg">${costMsg}</span>
+      </div>`);
+  }
+  if (!alerts.length) return null;
+  return html`<div id="shellAlerts" class="shell-alerts">${alerts}</div>`;
+}
+
 export {
-  LAYOUT_MINS, LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab,
+  LAYOUT_MINS, LiveStreamDrawer, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab,
   WorkspacePromptTab, addMsg, askHow, buildIndex, captureScrollAnchor,
   collapseDone, composerHeightNow, computeEffectiveLayout, computeVirtualWindow, connect, dragChat,
   dragComposer, dragRight, dragTerm, ensureIndexVisible, fmtTime,

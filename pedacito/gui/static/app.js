@@ -23,8 +23,8 @@ import { CommandPalette, closePalette, openPalette } from './views/palette.js';
 import { WorkspaceFilesView, openFileViewer } from './views/file_viewer.js';
 import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from './views/runner_drawer.js';
 import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, openThemeManagerModal, restoreThemeSnapshot, showThemeConflictDialog, snapshotThemeState } from './views/themes.js';
-import { Term, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, paintImageGenProfiles, promptDialog, renameThread, restoreDialog, securityPreflight, setTitleAttention, stopGuiServer, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
-import { LAYOUT_MINS, LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer, useForceStopReady } from './views/workspace.js';
+import { Term, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, openSkillsDialog, organizeProfiles, paintImageGenProfiles, promptDialog, renameThread, restoreDialog, securityPreflight, setTitleAttention, stopGuiServer, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
+import { LAYOUT_MINS, LiveStreamDrawer, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer, useForceStopReady } from './views/workspace.js';
 
 // ------------------------------------------------------------------ helpers ---
 const $ = (id) => document.getElementById(id);
@@ -2418,87 +2418,7 @@ function _needRoot() {
 }
 
 function memoryDialog() { return openMemoryDialog(); }
-
-function skillsDialog() {
-  const body = h('div', {});
-  const list = h('div', {});
-  const detail = h('div', {});
-  const editor = h('div', {});
-  const note = h('div', { class: 'muted small-text' });
-  const pinBox = h('div', {});
-  const filter = h('input', {
-    type: 'text', class: 'grow', spellcheck: false,
-    placeholder: 'filter by name or description\u2026', oninput: () => { if (browser) browser.paintList(); },
-  });
-  const task = h('input', {
-    type: 'text', class: 'grow', spellcheck: false,
-    placeholder: 'type a task to preview which skills match (Enter)',
-    onkeydown: (e) => { if (e.key === 'Enter') { if (browser) browser.previewMatches(); } },
-  });
-  const newBtn = h('button', { class: 'primary', text: '+ New Custom Skill', onclick: () => openEditor(null) });
-
-  let browser = null;
-  const nameInp = h('input', { type: 'text', class: 'grow', spellcheck: false, placeholder: 'slug, e.g. alpine-dark-mode' });
-  const descInp = h('input', { type: 'text', class: 'grow', placeholder: 'one line: when to use this skill (also the draft prompt)' });
-  const trigInp = h('input', { type: 'text', class: 'grow', spellcheck: false, placeholder: 'comma-separated keywords, e.g. alpine, dark mode, toggle' });
-  const bodyInp = h('textarea', { rows: 7, spellcheck: false, style: 'width:100%', placeholder: 'the numbered checklist the model follows (prompt text, never executed)' });
-  const draftBtn = h('button', { text: '\u2726 Auto-Draft from Description', onclick: () => {
-    const prompt = (descInp.value || '').trim();
-    if (!prompt) { PDC.toast('Describe what the skill should teach first.', true); return; }
-    draftBtn.disabled = true; draftBtn.textContent = '\u2726 Drafting\u2026';
-    PDC.api('/api/skills/draft', { prompt: prompt }).then((j) => {
-      draftBtn.disabled = false; draftBtn.textContent = '\u2726 Auto-Draft from Description';
-      if (!j.ok) { PDC.toast(j.detail || 'draft failed', true); return; }
-      const d = j.draft || {};
-      if (!nameInp.value.trim()) nameInp.value = d.name || '';
-      descInp.value = d.description || descInp.value;
-      trigInp.value = (d.triggers || []).join(', ');
-      bodyInp.value = d.body || '';
-      PDC.toast('Draft ready \u2014 review it, then save.');
-    }, () => { draftBtn.disabled = false; draftBtn.textContent = '\u2726 Auto-Draft from Description'; PDC.toast('The GUI server did not answer.', true); });
-  } });
-  function save(scope) {
-    const payload = { name: nameInp.value.trim(), description: descInp.value.trim(), triggers: trigInp.value, body: bodyInp.value, scope: scope };
-    if (!payload.name) { PDC.toast('Give the skill a slug name.', true); return; }
-    PDC.api('/api/skills', payload).then((j) => {
-      if (!j.ok) { PDC.toast(j.detail || 'could not save', true); return; }
-      PDC.toast('Saved \u201c' + payload.name + '\u201d to the ' + scope + ' library.');
-      if (browser) browser.setRows(j.skills || []); PDC.clear(editor);
-    });
-  }
-  function openEditor(r) {
-    PDC.clear(editor);
-    nameInp.value = r ? r.name : ''; descInp.value = r ? r.description : '';
-    trigInp.value = r ? (r.triggers || []).join(', ') : ''; bodyInp.value = r ? r.body : '';
-    editor.appendChild(h('div', { class: 'note-box', style: 'margin-top:10px' },
-      h('b', { text: r ? 'Edit skill: ' + r.name : 'New custom skill' }),
-      h('div', { class: 'form', style: 'margin-top:6px' },
-        h('label', { text: 'Name (slug)' }), nameInp,
-        h('label', { text: 'Description' }), descInp,
-        h('label', { text: 'Triggers' }), trigInp,
-        h('label', { text: 'Checklist body' }), bodyInp),
-      h('div', { class: 'row', style: 'margin-top:8px' },
-        draftBtn, h('span', { class: 'grow' }),
-        h('button', { text: 'Cancel', onclick: () => PDC.clear(editor) }),
-        h('button', { class: 'primary', text: 'Save to Project', title: S.status.root ? '' : 'No project open: saves into the scratchpad project', onclick: () => save('project') }),
-        h('button', { class: 'primary', text: 'Save to Global', onclick: () => save('user') }))));
-    nameInp.focus();
-  }
-
-  browser = createSkillsBrowser({
-    list, detail, pinBox, note, filter, task,
-    openEditor: (r) => openEditor(r),
-  });
-  body.appendChild(h('div', { class: 'row', style: 'margin-bottom:8px' }, filter, newBtn));
-  body.appendChild(h('div', { class: 'row', style: 'margin-bottom:8px' }, task, h('button', { text: 'Preview matches', onclick: () => browser.previewMatches() })));
-  body.appendChild(note); body.appendChild(pinBox); body.appendChild(list); body.appendChild(detail); body.appendChild(editor);
-  browser.paintPins();
-  PDC.modal('Skills library & creator', body, [{ label: 'Close' }], { wide: true });
-  PDC.api('/api/skills').then((j) => {
-    if (!j.ok) { note.textContent = j.detail || 'Could not load the skills library.'; return; }
-    browser.setRows(j.skills || []); browser.paintPins();
-  }, () => { note.textContent = 'The GUI server did not answer.'; });
-}
+function skillsDialog() { return openSkillsDialog(); }
 PDC.skillsDialog = skillsDialog;
 PDC.consolidateSession = consolidateSession;
 
@@ -2584,38 +2504,7 @@ function pruneDialog() { return openPruneDialog(); }
 function resetDialog() { return openResetDialog(); }
 
 PDC.handleTablistKeyDown = handleTablistKeyDown;
-PDC.organizeProfiles = (src, fallbackNames) => {
-  const s = src || S.status || {};
-  const cal = s.calibration || {};
-  const cat = (s.profile_catalog && typeof s.profile_catalog === 'object' && !Array.isArray(s.profile_catalog))
-    ? s.profile_catalog : {};
-  const pg = s.profile_groups || {};
-  const allowed = Array.isArray(fallbackNames) ? new Set(fallbackNames) : null;
-  const groups = { local: [], hosted: [], image: [] };
-  const seen = new Set();
-  ['local', 'hosted', 'image'].forEach((g) => {
-    const arr = Array.isArray(pg[g]) ? pg[g] : [];
-    arr.forEach((n) => {
-      if (!n || seen.has(n) || (allowed && !allowed.has(n))) return;
-      seen.add(n);
-      groups[g].push(n);
-    });
-  });
-  const rest = Array.isArray(fallbackNames) ? fallbackNames : (s.profiles || []);
-  rest.forEach((n) => {
-    if (!n || seen.has(n)) return;
-    seen.add(n);
-    const meta = cat[n] || cal[n] || {};
-    if (meta.is_image_model) groups.image.push(n);
-    else if (meta.is_hosted) groups.hosted.push(n);
-    else groups.local.push(n);
-  });
-  return {
-    groups,
-    ordered: [].concat(groups.local, groups.hosted, groups.image),
-    sort: (s.profile_prefs && s.profile_prefs.sort) || { local: 'manual', hosted: 'manual', image: 'manual' },
-  };
-};
+PDC.organizeProfiles = organizeProfiles;
 
 // =============================================================== components ===
 function ProfileSelect(props) {
@@ -3083,84 +2972,6 @@ function WorkspacePane() {
 
 // --------------------------------------------------------------------- app ---
 
-
-function UpdateBanner() {
-  const info = S.status.update;
-  const run = S.status.update_run || {};
-  const manual = S.ui.updateManual || '';
-  const dismissed = S.ui.updateDismissed;
-  const showBanner = !!(info && info.update_available
-    && (!dismissed || isNewerVersion(info.latest, dismissed)));
-  const showRun = !S.ui.updateRunHidden
-    && !!(run.running || run.ok === true || run.ok === false || manual);
-  if (!showBanner && !showRun) return null;
-  const startUpgrade = () => {
-    S.ui.updateManual = '';
-    S.ui.updateRunHidden = false;
-    PDC.api('/api/update/run', {}).then((j) => {
-      if (j.ok) { S.ui.updateDrawerOpen = true; refreshState(); }
-      else {
-        S.ui.updateManual = j.detail || 'Upgrade unavailable.';
-        S.ui.updateDrawerOpen = true; emit();
-      }
-    }, () => PDC.toast('Could not start the upgrade.', true));
-  };
-  const restart = () => {
-    PDC.api('/api/update/restart', {}).then((j) => {
-      if (!j.ok) PDC.toast(j.detail || 'Could not restart.', true);
-    });
-  };
-  const stopUpgrade = () => {
-    PDC.api('/api/update/cancel', {}).then((j) => {
-      if (!j.ok) PDC.toast(j.detail || 'Could not stop the upgrade.', true);
-      refreshState();
-    }, () => PDC.toast('Could not stop the upgrade.', true));
-  };
-  const runLabel = run.running ? PDC.t('gui.update.upgrading', null, 'Upgrading\u2026')
-    : run.ok === true ? PDC.t('gui.update.finished', null, 'Upgrade finished')
-    : run.ok === false ? PDC.t('gui.update.failed', null, 'Upgrade failed') : PDC.t('gui.update.upgrade', null, 'Upgrade');
-  const runNote = run.running ? (run.command || []).join(' ')
-    : run.ok === true ? PDC.t('gui.update.restart_note', null, 'Restart Pedacito to run the new version.')
-    : run.ok === false ? (run.detail || PDC.t('gui.update.see_output', null, 'See the output below.'))
-    : manual;
-  return html`
-    <div id="updateNotice" role="status" aria-live="polite">
-      ${showBanner ? html`
-        <div class="update-head">
-          <span>\u2B06 ${PDC.t('gui.update.available', { version: info.latest }, 'Pedacito v' + info.latest + ' is available')}</span>
-          <span class="grow">${PDC.t('gui.update.current', { version: info.current }, '(you have ' + info.current + ')')}</span>
-          <button class="small primary" disabled=${!!run.running}
-                  title=${PDC.t('gui.update.run_title', null, 'run the detected upgrade command')}
-                  onClick=${startUpgrade}>${PDC.t('gui.update.btn', null, 'Update')}</button>
-          <button class="ghost small" title=${PDC.t('gui.update.dismiss_title', null, 'hide this notice until a newer release')}
-                  onClick=${() => { S.ui.updateDismissed = info.latest; writeUpdateDismissed(info.latest); emit(); }}>${PDC.t('gui.dismiss', null, 'Dismiss')}</button>
-        </div>` : null}
-      ${showRun ? html`
-        <div class="update-run">
-          <div class="update-head">
-            <span>${runLabel}</span>
-            <span class="grow">${runNote}</span>
-            ${run.ok === true && !run.running ? html`
-              <button class="small primary" onClick=${restart}>${PDC.t('gui.update.restart', null, 'Restart Pedacito')}</button>` : null}
-            ${run.running ? html`
-              <button class="small danger" disabled=${!!run.cancelling}
-                      title=${PDC.t('gui.update.stop_title', null, 'stop the upgrade process and its children')}
-                      onClick=${stopUpgrade}>${run.cancelling ? PDC.t('gui.stopping', null, 'Stopping\u2026') : PDC.t('gui.stop', null, 'Stop')}</button>` : null}
-            <button class="ghost small"
-                    onClick=${() => { S.ui.updateDrawerOpen = !S.ui.updateDrawerOpen; emit(); }}>
-              ${S.ui.updateDrawerOpen ? PDC.t('gui.update.hide_output', null, 'Hide output') : PDC.t('gui.update.show_output', null, 'Show output')}</button>
-            ${!run.running ? html`
-              <button class="ghost small" title=${PDC.t('gui.update.close_title', null, 'hide this upgrade panel')}
-                      onClick=${() => { S.ui.updateRunHidden = true; S.ui.updateManual = ''; emit(); }}>${PDC.t('common.close', null, 'Close')}</button>` : null}
-          </div>
-          ${run.ok === false && info && info.instructions ? html`
-            <p class="update-manual">${info.instructions}</p>` : null}
-          ${S.ui.updateDrawerOpen ? html`
-            <pre class="update-out">${run.output || manual || PDC.t('gui.update.no_output', null, '(no output yet)')}</pre>` : null}
-        </div>` : null}
-    </div>`;
-}
-
 let traceViewLoad = null;
 function loadTraceView() {
   if (!traceViewLoad) {
@@ -3210,66 +3021,6 @@ function TracePopout() {
       <h2>${PDC.t('gui.trace.title', null, 'Execution Trace')}</h2>
     </div>
     <div class="popout-body"><${TraceTab} /></div>`;
-}
-
-function ShellAlerts({ dm, isNarrow }) {
-  const s = S.status || {};
-  const alerts = [];
-  const pp = s.pending_permission;
-  if (pp) {
-    const label = pp.action_summary || pp.detail || pp.category || '';
-    alerts.push(html`
-      <div class="shell-alert shell-alert-warn" id="permAlertBanner" role="status">
-        <b>${PDC.t('gui.alerts.pending_permission', null, 'Permission approval pending')}</b>
-        ${label ? html`<span class="grow shell-alert-msg">${label}</span>` : html`<span class="grow"></span>`}
-        <button type="button" class="small primary"
-                onClick=${() => syncPermissionModal(s)}>${PDC.t('gui.alerts.review_permission', null, 'Review')}</button>
-      </div>`);
-  }
-  if (s.review && s.review.pending && isNarrow && S.ui.view === 'right') {
-    const fileCnt = (s.review.files || []).filter((f) => !f.source).length;
-    alerts.push(html`
-      <div class="shell-alert shell-alert-warn" id="reviewAlertBanner" role="region"
-           aria-label=${PDC.t('gui.diff.review_staged', null, 'Review staged')}>
-        <b>${PDC.t('gui.diff.review_staged', null, 'Review staged')}</b>
-        <span class="grow shell-alert-msg">${fileCnt ? fileCnt + ' ' + PDC.t('gui.files_unit', null, 'file(s)') : ''}</span>
-        <button type="button" class="small primary" disabled=${!!S.ui.reviewBusy}
-                onClick=${() => decide('apply')}>${S.ui.reviewBusy ? PDC.t('gui.diff.applying', null, 'Applying\u2026') : PDC.t('gui.diff.accept', null, 'Apply')}</button>
-        <button type="button" class="small danger" disabled=${!!S.ui.reviewBusy}
-                onClick=${() => decide('reject')}>${PDC.t('gui.diff.reject', null, 'Reject')}</button>
-        <button type="button" class="small ghost"
-                onClick=${() => { S.ui.diffOpen = true; setView('diff'); emit(); }}>${PDC.t('gui.diff.open_review', null, 'Open review')}</button>
-      </div>`);
-  }
-  const rawErr = (!s.job && s.error) ? String(s.error)
-    : (!s.job && s.last_job_error) ? String(s.last_job_error)
-    : (!s.job && s.last_turn_failure && s.last_turn_failure.error) ? String(s.last_turn_failure.error) : '';
-  const errLine = rawErr ? rawErr.split('\n')[0].trim() : '';
-  if (errLine && S.ui.dismissedError !== errLine) {
-    alerts.push(html`
-      <div class="shell-alert shell-alert-err" id="errorAlertBanner" role="alert">
-        <span class="grow shell-alert-msg">${errLine}</span>
-        <button type="button" class="ghost small"
-                onClick=${() => { S.ui.dismissedError = errLine; emit(); }}>${PDC.t('gui.alerts.dismiss_error', null, 'Dismiss')}</button>
-      </div>`);
-  }
-  const costWarn = String(s.cost_warning || s.budget_warning || '');
-  const budgetStopped = !s.job && (s.terminal_status === 'budget' || s.terminal_status === 'budget_exceeded');
-  const tele = s.telemetry || {};
-  const ctxPct = Number(tele.context_utilization_pct || 0);
-  const highCtx = ctxPct >= 85;
-  if (costWarn || budgetStopped || highCtx) {
-    const costMsg = costWarn
-      || (budgetStopped ? (errLine || PDC.t('gui.alerts.cost_warning', null, 'Budget / cost warning')) : '')
-      || (highCtx ? PDC.t('gui.alerts.context_high', { pct: Math.round(ctxPct) }, 'Context usage at ' + Math.round(ctxPct) + '%') : '');
-    alerts.push(html`
-      <div class="shell-alert shell-alert-warn" id="costAlertBanner" role="status">
-        <b>${PDC.t('gui.alerts.cost_warning', null, 'Budget / cost warning')}</b>
-        <span class="grow shell-alert-msg">${costMsg}</span>
-      </div>`);
-  }
-  if (!alerts.length) return null;
-  return html`<div id="shellAlerts" class="shell-alerts">${alerts}</div>`;
 }
 
 function App() {
@@ -3568,4 +3319,4 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
 }
 
 
-export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, resolveTerminalStatus, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft };
+export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, resolveTerminalStatus, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft, writeUpdateDismissed };

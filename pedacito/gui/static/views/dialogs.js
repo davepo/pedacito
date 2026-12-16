@@ -1104,6 +1104,120 @@ Term.prototype.reset = function (text) {
   if (text) this.write(text);
 };
 
+function openSkillsDialog() {
+  const body = h('div', {});
+  const list = h('div', {});
+  const detail = h('div', {});
+  const editor = h('div', {});
+  const note = h('div', { class: 'muted small-text' });
+  const pinBox = h('div', {});
+  const filter = h('input', {
+    type: 'text', class: 'grow', spellcheck: false,
+    placeholder: 'filter by name or description\u2026', oninput: () => { if (browser) browser.paintList(); },
+  });
+  const task = h('input', {
+    type: 'text', class: 'grow', spellcheck: false,
+    placeholder: 'type a task to preview which skills match (Enter)',
+    onkeydown: (e) => { if (e.key === 'Enter') { if (browser) browser.previewMatches(); } },
+  });
+  const newBtn = h('button', { class: 'primary', text: '+ New Custom Skill', onclick: () => openEditor(null) });
+
+  let browser = null;
+  const nameInp = h('input', { type: 'text', class: 'grow', spellcheck: false, placeholder: 'slug, e.g. alpine-dark-mode' });
+  const descInp = h('input', { type: 'text', class: 'grow', placeholder: 'one line: when to use this skill (also the draft prompt)' });
+  const trigInp = h('input', { type: 'text', class: 'grow', spellcheck: false, placeholder: 'comma-separated keywords, e.g. alpine, dark mode, toggle' });
+  const bodyInp = h('textarea', { rows: 7, spellcheck: false, style: 'width:100%', placeholder: 'the numbered checklist the model follows (prompt text, never executed)' });
+  const draftBtn = h('button', { text: '\u2726 Auto-Draft from Description', onclick: () => {
+    const prompt = (descInp.value || '').trim();
+    if (!prompt) { PDC.toast('Describe what the skill should teach first.', true); return; }
+    draftBtn.disabled = true; draftBtn.textContent = '\u2726 Drafting\u2026';
+    PDC.api('/api/skills/draft', { prompt: prompt }).then((j) => {
+      draftBtn.disabled = false; draftBtn.textContent = '\u2726 Auto-Draft from Description';
+      if (!j.ok) { PDC.toast(j.detail || 'draft failed', true); return; }
+      const d = j.draft || {};
+      if (!nameInp.value.trim()) nameInp.value = d.name || '';
+      descInp.value = d.description || descInp.value;
+      trigInp.value = (d.triggers || []).join(', ');
+      bodyInp.value = d.body || '';
+      PDC.toast('Draft ready \u2014 review it, then save.');
+    }, () => { draftBtn.disabled = false; draftBtn.textContent = '\u2726 Auto-Draft from Description'; PDC.toast('The GUI server did not answer.', true); });
+  } });
+  function save(scope) {
+    const payload = { name: nameInp.value.trim(), description: descInp.value.trim(), triggers: trigInp.value, body: bodyInp.value, scope: scope };
+    if (!payload.name) { PDC.toast('Give the skill a slug name.', true); return; }
+    PDC.api('/api/skills', payload).then((j) => {
+      if (!j.ok) { PDC.toast(j.detail || 'could not save', true); return; }
+      PDC.toast('Saved \u201c' + payload.name + '\u201d to the ' + scope + ' library.');
+      if (browser) browser.setRows(j.skills || []); PDC.clear(editor);
+    });
+  }
+  function openEditor(r) {
+    PDC.clear(editor);
+    nameInp.value = r ? r.name : ''; descInp.value = r ? r.description : '';
+    trigInp.value = r ? (r.triggers || []).join(', ') : ''; bodyInp.value = r ? r.body : '';
+    editor.appendChild(h('div', { class: 'note-box', style: 'margin-top:10px' },
+      h('b', { text: r ? 'Edit skill: ' + r.name : 'New custom skill' }),
+      h('div', { class: 'form', style: 'margin-top:6px' },
+        h('label', { text: 'Name (slug)' }), nameInp,
+        h('label', { text: 'Description' }), descInp,
+        h('label', { text: 'Triggers' }), trigInp,
+        h('label', { text: 'Checklist body' }), bodyInp),
+      h('div', { class: 'row', style: 'margin-top:8px' },
+        draftBtn, h('span', { class: 'grow' }),
+        h('button', { text: 'Cancel', onclick: () => PDC.clear(editor) }),
+        h('button', { class: 'primary', text: 'Save to Project', title: S.status.root ? '' : 'No project open: saves into the scratchpad project', onclick: () => save('project') }),
+        h('button', { class: 'primary', text: 'Save to Global', onclick: () => save('user') }))));
+    nameInp.focus();
+  }
+
+  browser = createSkillsBrowser({
+    list, detail, pinBox, note, filter, task,
+    openEditor: (r) => openEditor(r),
+  });
+  body.appendChild(h('div', { class: 'row', style: 'margin-bottom:8px' }, filter, newBtn));
+  body.appendChild(h('div', { class: 'row', style: 'margin-bottom:8px' }, task, h('button', { text: 'Preview matches', onclick: () => browser.previewMatches() })));
+  body.appendChild(note); body.appendChild(pinBox); body.appendChild(list); body.appendChild(detail); body.appendChild(editor);
+  browser.paintPins();
+  PDC.modal('Skills library & creator', body, [{ label: 'Close' }], { wide: true });
+  PDC.api('/api/skills').then((j) => {
+    if (!j.ok) { note.textContent = j.detail || 'Could not load the skills library.'; return; }
+    browser.setRows(j.skills || []); browser.paintPins();
+  }, () => { note.textContent = 'The GUI server did not answer.'; });
+}
+
+function organizeProfiles(src, fallbackNames) {
+  const s = src || S.status || {};
+  const cal = s.calibration || {};
+  const cat = (s.profile_catalog && typeof s.profile_catalog === 'object' && !Array.isArray(s.profile_catalog))
+    ? s.profile_catalog : {};
+  const pg = s.profile_groups || {};
+  const allowed = Array.isArray(fallbackNames) ? new Set(fallbackNames) : null;
+  const groups = { local: [], hosted: [], image: [] };
+  const seen = new Set();
+  ['local', 'hosted', 'image'].forEach((g) => {
+    const arr = Array.isArray(pg[g]) ? pg[g] : [];
+    arr.forEach((n) => {
+      if (!n || seen.has(n) || (allowed && !allowed.has(n))) return;
+      seen.add(n);
+      groups[g].push(n);
+    });
+  });
+  const rest = Array.isArray(fallbackNames) ? fallbackNames : (s.profiles || []);
+  rest.forEach((n) => {
+    if (!n || seen.has(n)) return;
+    seen.add(n);
+    const meta = cat[n] || cal[n] || {};
+    if (meta.is_image_model) groups.image.push(n);
+    else if (meta.is_hosted) groups.hosted.push(n);
+    else groups.local.push(n);
+  });
+  return {
+    groups,
+    ordered: [].concat(groups.local, groups.hosted, groups.image),
+    sort: (s.profile_prefs && s.profile_prefs.sort) || { local: 'manual', hosted: 'manual', image: 'manual' },
+  };
+}
+
 
 export {
   Term,
@@ -1120,6 +1234,8 @@ export {
   openPruneDialog,
   openRenameSymbolDialog,
   openResetDialog,
+  openSkillsDialog,
+  organizeProfiles,
   renameThread,
   restoreDialog,
   securityPreflight,
