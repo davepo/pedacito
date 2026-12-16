@@ -1309,6 +1309,16 @@ def _cmd_auto_body(args, cfg, client, idx, root: Path, *,
         if v_ok:
             note, ran = scaffold.verify_receipt(root, post_verify, smoke,
                                                 v_ok, v_out)
+            if final_ran and final_ok:
+                final_note = (
+                    "verify: passed (--verify-final ran once inside the loop)"
+                )
+                if not ran:
+                    note = final_note
+                    ran = True
+                else:
+                    print(f"  {final_note}", file=sys.stderr)
+                    workspace.log_event(root, final_note, "INFO")
             print(f"  {note}", file=sys.stderr)
             workspace.log_event(root, note, "INFO" if ran else "WARN")
         else:
@@ -1318,11 +1328,12 @@ def _cmd_auto_body(args, cfg, client, idx, root: Path, *,
             workspace.log_event(root, f"verify failed: {v_out[:200]}", "ERROR")
             if code == 0:
                 code = 1
-    elif args.apply and final_ran and final_ok and verify:
+    elif args.apply and final_ran and final_ok:
         # The whole-goal check ran (and passed) inside the loop: say so
         # instead of silently dropping the post-run verify line.
-        print("  verify: passed (--verify-final ran once inside the loop)",
-              file=sys.stderr)
+        final_note = "verify: passed (--verify-final ran once inside the loop)"
+        print(f"  {final_note}", file=sys.stderr)
+        workspace.log_event(root, final_note, "INFO")
     if args.apply:
         # The run wrote files (tasks, repairs, installs): leave the saved
         # index in line with the tree so the next session -- and a GUI
@@ -1395,20 +1406,43 @@ def _cmd_goal_body(args, cfg, client, idx, root: Path, *,
 
     if getattr(args, "json", False):
         import json as _json
+        iter_rows = []
+        net_changed: list[str] = []
+        all_rolled_back: list[str] = []
+        any_rolled_back = False
+        for i in result.iterations:
+            rb = bool(getattr(i, "rolled_back", False))
+            rb_files = list(getattr(i, "rolled_back_files", ()) or ())
+            ch_files = list(i.changed_files)
+            if rb:
+                any_rolled_back = True
+                for f in rb_files:
+                    if f not in all_rolled_back:
+                        all_rolled_back.append(f)
+            for f in ch_files:
+                if f not in net_changed:
+                    net_changed.append(f)
+            iter_rows.append({
+                "iteration": i.iteration,
+                "task_ok": i.task_ok,
+                "deterministic_green": i.deterministic_green,
+                "verifier_met": i.verifier_met,
+                "verifier_reason": i.verifier_reason,
+                "changed_files": ch_files,
+                "rolled_back": rb,
+                "rolled_back_files": rb_files,
+                "cost_usd": i.cost_usd,
+                "elapsed_s": i.elapsed_s,
+                "failure_fingerprint": i.failure_fingerprint,
+                "gate_report": i.gate_report,
+            })
         payload = {
             "met": result.met,
             "stop_reason": result.stop_reason,
-            "iterations": [
-                {"iteration": i.iteration, "task_ok": i.task_ok,
-                 "deterministic_green": i.deterministic_green,
-                 "verifier_met": i.verifier_met,
-                 "verifier_reason": i.verifier_reason,
-                 "changed_files": list(i.changed_files),
-                 "cost_usd": i.cost_usd, "elapsed_s": i.elapsed_s,
-                 "failure_fingerprint": i.failure_fingerprint,
-                 "gate_report": i.gate_report}
-                for i in result.iterations
-            ],
+            "iterations": iter_rows,
+            "changed_files": net_changed,
+            "rolled_back": any_rolled_back,
+            "rolled_back_files": all_rolled_back,
             "total_cost_usd": result.total_cost_usd,
             "total_elapsed_s": result.total_elapsed_s,
             "final_checkpoint_id": result.final_checkpoint_id,
@@ -1428,8 +1462,11 @@ def _cmd_goal_body(args, cfg, client, idx, root: Path, *,
             verifier = ("verifier "
                         f"{'met' if it.verifier_met else 'not met'}"
                         if it.verifier_met is not None else "verifier skipped")
+            rb_files = list(getattr(it, "rolled_back_files", ()) or ())
             line = (f"  [{it.iteration}] gates {gate}, {verifier}, "
                     f"{len(it.changed_files)} file(s) changed")
+            if getattr(it, "rolled_back", False):
+                line += f", {len(rb_files)} rolled back"
             if not it.deterministic_green and it.gate_report:
                 # F-10: a red gate must say WHY. A declarative existence check
                 # that found the file missing reports `path: ... does not

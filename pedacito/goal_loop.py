@@ -62,6 +62,20 @@ class GoalIteration:
     # an iteration was red (empty when the gates passed).
     gate_report: str = ""
 
+    def __post_init__(self) -> None:
+        if not hasattr(self, "_rolled_back"):
+            object.__setattr__(self, "_rolled_back", False)
+        if not hasattr(self, "_rolled_back_files"):
+            object.__setattr__(self, "_rolled_back_files", ())
+
+    @property
+    def rolled_back(self) -> bool:
+        return bool(getattr(self, "_rolled_back", False))
+
+    @property
+    def rolled_back_files(self) -> tuple[str, ...]:
+        return tuple(getattr(self, "_rolled_back_files", ()) or ())
+
 
 @dataclass(frozen=True)
 class GoalResult:
@@ -72,6 +86,23 @@ class GoalResult:
     total_cost_usd: float = 0.0
     total_elapsed_s: float = 0.0
     final_checkpoint_id: str = ""
+
+    @property
+    def rolled_back(self) -> bool:
+        return any(bool(getattr(it, "rolled_back", False)) for it in self.iterations)
+
+    @property
+    def rolled_back_files(self) -> tuple[str, ...]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for it in self.iterations:
+            for f in (getattr(it, "rolled_back_files", ()) or ()):
+                norm = fileio.normalise_rel(str(f))
+                key = fileio.path_key(norm)
+                if norm and key not in seen:
+                    seen.add(key)
+                    out.append(norm)
+        return tuple(out)
 
 
 def _fingerprint(material: str) -> str:
@@ -628,6 +659,50 @@ def run_goal_loop(
                 failure_fingerprint=last_fingerprint if not green else "",
                 gate_report=_gate_report_text(gate_report) if not green else "",
             )
+
+            # ARCH-10 / R8-NEW-13: roll the workspace back to the pre-iteration
+            # checkpoint when the goal is NOT met, so a failed iteration's
+            # broken partial edits never poison the next attempt, and mark
+            # rolled-back files cleanly (distinct from surviving changed_files).
+            if not goal_met and pre_checkpoint_id:
+                try:
+                    rb_res = checkpoints.restore_checkpoint(root, pre_checkpoint_id)
+                    final_checkpoint_id = pre_checkpoint_id
+                    if isinstance(rb_res, dict) and any(
+                            k in rb_res for k in (
+                                "restored", "deleted",
+                                "restored_files", "deleted_files")):
+                        rb_raw = (
+                            list(rb_res.get("restored")
+                                 or rb_res.get("restored_files") or [])
+                            + list(rb_res.get("deleted")
+                                   or rb_res.get("deleted_files") or [])
+                        )
+                    else:
+                        rb_raw = list(changed)
+                    rb_files = tuple(dict.fromkeys(
+                        fileio.normalise_rel(str(p))
+                        for p in rb_raw if str(p or "").strip()
+                    ))
+                    rb_ok = (isinstance(rb_res, dict)
+                             and bool(rb_res.get("ok", True))) or (rb_res is None)
+                    if rb_ok and (rb_files or changed):
+                        if not rb_files and changed:
+                            rb_files = tuple(dict.fromkeys(
+                                fileio.normalise_rel(str(p))
+                                for p in changed if str(p or "").strip()
+                            ))
+                        reverted_keys = {fileio.path_key(p) for p in rb_files}
+                        kept_changed = tuple(
+                            p for p in iteration.changed_files
+                            if fileio.path_key(str(p)) not in reverted_keys
+                        )
+                        object.__setattr__(iteration, "changed_files", kept_changed)
+                        object.__setattr__(iteration, "_rolled_back", True)
+                        object.__setattr__(iteration, "_rolled_back_files", rb_files)
+                except Exception:
+                    pass
+
             iterations.append(iteration)
             if on_iteration is not None:
                 try:
@@ -651,7 +726,9 @@ def run_goal_loop(
                         cost_usd=cost,
                         metadata={"goal_iteration": it, "deterministic_green": green,
                                   "verifier_met": verifier_met,
-                                  "changed_files": list(changed)})
+                                  "changed_files": list(iteration.changed_files),
+                                  "rolled_back": iteration.rolled_back,
+                                  "rolled_back_files": list(iteration.rolled_back_files)})
                 except Exception:
                     pass
 
@@ -664,16 +741,6 @@ def run_goal_loop(
                 failure_digest = gate_report
             else:
                 failure_digest = ""
-
-            # ARCH-10: roll the workspace back to the pre-iteration checkpoint
-            # so a failed iteration's broken partial edits never poison the
-            # next attempt. A success path already broke out of the loop above.
-            if pre_checkpoint_id:
-                try:
-                    checkpoints.restore_checkpoint(root, pre_checkpoint_id)
-                    final_checkpoint_id = pre_checkpoint_id
-                except Exception:
-                    pass
 
             if stall_count >= stop_on_stall:
                 stop_reason = "stalled"

@@ -1,17 +1,14 @@
 from __future__ import annotations
 
 import copy
-
+import hashlib
 import re
-
-from dataclasses import dataclass
-
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from .. import fileio
-
 from .common import (Finding, _edit_evidence_text, _prose, _same_file, _spans_overlap)
-from dataclasses import field
 # ----------------------------------------------------- requirement ledger
 _REQ_SPLIT_RE = re.compile(
     r"(?:\n\s*(?:[-*]|\d+[.)])\s+|;\s+|\.\s+(?=[A-Z])|,?\s+and then\s+|"
@@ -410,6 +407,14 @@ class Requirement:
     # every line still carrying the quoted copy, so the follow-up names the
     # exact line to delete instead of re-guessing where it lives.
     literal_hits: list[tuple] = field(default_factory=list)
+    # WP-9312 (12B): explicit verification-status projection linking
+    # requirement_id -> workspace_revision -> check_cmd -> evidence_sha.
+    workspace_revision: dict[str, Any] | str | None = None
+    check_cmd: str = ""
+    evidence_sha: str = ""
+    tested: bool = False
+    blocked_reason: str = ""
+    verified_files: list[str] = field(default_factory=list)
 
     def __post_init__(self):
         if self.kind not in ("edit", "report", "constraint"):
@@ -436,6 +441,62 @@ class Requirement:
     @property
     def open(self) -> bool:
         return not self.final
+
+    @property
+    def implemented(self) -> bool:
+        if self.kind == "constraint":
+            return False
+        return self.state in (REQ_EDITED, REQ_VERIFIED, REQ_REPORTED)
+
+    @property
+    def verified(self) -> bool:
+        if self.kind == "constraint":
+            return True
+        if self.blocked_reason:
+            return False
+        return self.state == (REQ_VERIFIED if self.is_edit else REQ_REPORTED)
+
+    @property
+    def blocked(self) -> bool:
+        return bool(self.blocked_reason)
+
+    @property
+    def verification_status(self) -> str:
+        if self.blocked_reason:
+            return "blocked"
+        if self.state == REQ_VERIFIED or (
+                not self.is_edit and self.state == REQ_REPORTED):
+            return "verified"
+        if self.tested:
+            return "tested"
+        if self.state == REQ_EDITED:
+            return "implemented"
+        return "pending"
+
+    def to_projection(self, fallback_id: str = "") -> dict[str, Any]:
+        files = sorted({
+            fileio.normalise_rel(f)
+            for f, _a, _b in (self.edit_spans + self.read_spans + self.anchors)
+            if f
+        })
+        return {
+            "requirement_id": self.req_id or fallback_id,
+            "text": self.text,
+            "terms": list(self.terms),
+            "kind": self.kind,
+            "state": self.state,
+            "verification_status": self.verification_status,
+            "implemented": self.implemented,
+            "tested": bool(self.tested),
+            "verified": self.verified,
+            "blocked": self.blocked,
+            "blocked_reason": self.blocked_reason,
+            "workspace_revision": copy.deepcopy(self.workspace_revision),
+            "check_cmd": self.check_cmd,
+            "evidence_sha": self.evidence_sha,
+            "files": files,
+            "verified_files": list(self.verified_files),
+        }
 
     def add_anchor(self, rel: str, start: int, end: int) -> None:
         span = (fileio.normalise_rel(rel or ""), int(start or 1),
@@ -1544,12 +1605,179 @@ def _requirements_from_task(task: str, limit: int = 16) -> list[Requirement]:
     return reqs[:limit]
 
 
-def requirement_ledger(task: str, limit: int = 16) -> list[tuple[str, list[str]]]:
+def _norm_workspace_rev(rev: Any) -> dict[str, Any] | str | None:
+    """Normalize a WorkspaceRevision object, dict, or string for ledger projection."""
+    if rev is None:
+        return None
+    if isinstance(rev, dict):
+        return dict(rev)
+    to_dict = getattr(rev, "to_dict", None)
+    if callable(to_dict):
+        try:
+            d = to_dict()
+            if isinstance(d, dict):
+                return d
+        except Exception:
+            pass
+    if any(hasattr(rev, attr) for attr in ("index_generation", "git_head", "mutation_seq")):
+        return {
+            "index_generation": int(getattr(rev, "index_generation", 0) or 0),
+            "git_head": str(getattr(rev, "git_head", "") or ""),
+            "mutation_seq": int(getattr(rev, "mutation_seq", 0) or 0),
+        }
+    text = str(rev).strip()
+    return text or None
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(str(text or "").encode("utf-8", errors="replace")).hexdigest()
+
+
+_LEDGER_PASS_COUNT_RE = re.compile(r"\b([1-9]\d*)\s+passed\b", re.IGNORECASE)
+_LEDGER_FAIL_COUNT_RE = re.compile(r"\b([1-9]\d*)\s+(?:failed|errors?)\b", re.IGNORECASE)
+_LEDGER_SKIP_RE = re.compile(
+    r"(?:"
+    r"collected\s+0\s+items"
+    r"|no\s+tests?\s+ran"
+    r"|no\s+test\s+command"
+    r"|all\s+tests?\s+skipped"
+    r"|\b0\s+passed\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _is_skipped_check_output(output: str, returncode: int | None = None) -> bool:
+    if returncode == 5:
+        return True
+    text = str(output or "")
+    if not text.strip():
+        return False
+    if _LEDGER_SKIP_RE.search(text):
+        return True
+    if re.search(r"\bskipped\b", text, re.IGNORECASE) and not _LEDGER_PASS_COUNT_RE.search(text):
+        return True
+    return False
+
+
+def _detect_modified_tests(
+    *,
+    modified_tests: bool = False,
+    verdict: Any = None,
+    expected_test_hashes: dict[str, str] | None = None,
+    current_test_hashes: dict[str, str] | None = None,
+    root: Path | str | None = None,
+) -> bool:
+    if modified_tests:
+        return True
+    if verdict is not None:
+        status = str(getattr(verdict, "status", "") or "").lower()
+        if status in ("test_tampering", "modified_tests"):
+            return True
+    if expected_test_hashes:
+        cur_map: dict[str, str] = {}
+        if current_test_hashes is not None:
+            cur_map = {fileio.path_key(k): str(v) for k, v in current_test_hashes.items()}
+        elif root is not None:
+            rpath = Path(root)
+            for rel in expected_test_hashes:
+                norm = fileio.normalise_rel(rel)
+                p = rpath / norm
+                if p.is_file():
+                    try:
+                        cur_map[fileio.path_key(norm)] = hashlib.sha256(p.read_bytes()).hexdigest()
+                    except OSError:
+                        pass
+        for rel, exp_sha in expected_test_hashes.items():
+            key = fileio.path_key(rel)
+            if cur_map.get(key) != str(exp_sha):
+                return True
+        if current_test_hashes is not None:
+            exp_keys = {fileio.path_key(k) for k in expected_test_hashes}
+            if set(cur_map.keys()) != exp_keys:
+                return True
+    return False
+
+
+def _detect_baseline_failure(
+    *,
+    baseline_failure: bool = False,
+    tests_preexisting_only: bool = False,
+    baseline_failures: Any = None,
+    runner_output: str = "",
+    verdict: Any = None,
+) -> bool:
+    if baseline_failure or tests_preexisting_only:
+        return True
+    if verdict is not None and (
+        bool(getattr(verdict, "baseline_only", False))
+        or str(getattr(verdict, "status", "") or "").lower() == "baseline_failure"
+    ):
+        return True
+    if not baseline_failures:
+        return False
+    if isinstance(baseline_failures, bool):
+        return baseline_failures
+    out = str(runner_output or "")
+    if _LEDGER_FAIL_COUNT_RE.search(out) or "FAILED" in out:
+        return True
+    return bool(baseline_failures)
+
+
+def _compute_evidence_sha(
+    req: Requirement,
+    *,
+    explicit_sha: str = "",
+    runner_output: str = "",
+    verified_files: list[str] | tuple[str, ...] = (),
+    root: Path | str | None = None,
+) -> str:
+    if str(explicit_sha or "").strip():
+        return str(explicit_sha).strip()
+    if str(runner_output or "").strip():
+        return _sha256_text(runner_output)
+    if root is not None and verified_files:
+        rpath = Path(root)
+        parts: list[str] = []
+        for rel in sorted(verified_files):
+            p = rpath / fileio.normalise_rel(rel)
+            if p.is_file():
+                try:
+                    fsha = hashlib.sha256(p.read_bytes()).hexdigest()
+                except OSError:
+                    fsha = "unreadable"
+            else:
+                fsha = "missing"
+            parts.append(f"{rel}:{fsha}")
+        if parts:
+            return _sha256_text("|".join(parts))
+    material = (
+        f"{req.req_id}|{req.workspace_revision}|{req.check_cmd}|"
+        + ",".join(sorted(verified_files))
+    )
+    return _sha256_text(material)
+
+
+def requirement_ledger(
+    task: str,
+    limit: int = 16,
+    *,
+    tracker: "RequirementTracker | None" = None,
+    include_status: bool = False,
+) -> list[Any]:
     """[(requirement text, key terms)] for up to `limit` clauses of the task.
     Heuristic and free: split on sentence/bullet/`and add ...` boundaries, keep
     each clause's distinctive words (identifiers, file names, numbers,
     quoted text). Constraint clauses ("change nothing else") are excluded: they
-    bind the model but are not steps to implement (BUG-306)."""
+    bind the model but are not steps to implement (BUG-306).
+
+    When ``include_status=True``, returns the structured verification-status
+    projection linking ``requirement_id -> workspace_revision -> check_cmd ->
+    evidence_sha`` (using ``tracker`` when provided, else a fresh tracker).
+    """
+    if include_status:
+        tr = tracker if (tracker is not None and (not task or tracker.task == task)) else RequirementTracker(task, limit)
+        return tr.requirement_ledger()
     return [(r.text, r.terms) for r in _requirements_from_task(task, limit)
             if r.kind != "constraint"]
 
@@ -1570,6 +1798,7 @@ class RequirementTracker:
         # file-read requirements on a successful read, R1-NEW-02).
         self.task_files = {fileio.path_key(t)
                            for t in _FILE_TOKEN_RE.findall(self.task)}
+        self.workspace_revision: dict[str, Any] | str | None = None
 
     # ---- container conveniences
     def __iter__(self):
@@ -1587,6 +1816,20 @@ class RequirementTracker:
 
     def states(self) -> list[tuple[str, str]]:
         return [(r.text, r.state) for r in self.items]
+
+    def requirement_ledger(self) -> list[dict[str, Any]]:
+        """Explicit verification-status projection (`implemented`, `tested`,
+        `verified`, `blocked`, `pending`) linking
+        ``requirement_id -> workspace_revision -> check_cmd -> evidence_sha``.
+        """
+        return [
+            req.to_projection(f"R{idx}")
+            for idx, req in enumerate(self.items, 1)
+            if req.kind != "constraint"
+        ]
+
+    verification_ledger = requirement_ledger
+    status_projection = requirement_ledger
 
     def unmet(self, states=(REQ_UNLOCATED, REQ_LOCATED)) -> list[Requirement]:
         return [r for r in self.items if r.state in states]
@@ -1685,7 +1928,8 @@ class RequirementTracker:
         return changed
 
     def observe_edit(self, edits=None, *, file: str = "", search: str = "",
-                     replace: str = "", ok: bool = True) -> list[Requirement]:
+                     replace: str = "", ok: bool = True,
+                     workspace_revision: Any = None) -> list[Requirement]:
         """A clean patch whose file/text touches a requirement advances it to
         EDITED (passing through the earlier states, which the patch proves)."""
         if edits is None:
@@ -1693,6 +1937,9 @@ class RequirementTracker:
                       "replace": replace, "ok": ok}]
         elif isinstance(edits, (str, dict)) or hasattr(edits, "file"):
             edits = [edits]
+        norm_rev = _norm_workspace_rev(workspace_revision)
+        if norm_rev is not None:
+            self.workspace_revision = norm_rev
         changed = []
         for e in edits or ():
             if isinstance(e, str):
@@ -1718,7 +1965,7 @@ class RequirementTracker:
             # search/replace text (not the path, not a read overlap).
             body = f"{before}\n{after}"
             for req in self.items:
-                if not req.is_edit or req.final:
+                if not req.is_edit:
                     continue
                 if _is_test_author_clause(req.text) \
                         and not _TEST_DECL_RE.search(after or ""):
@@ -1740,29 +1987,440 @@ class RequirementTracker:
                     if not _match_score(specific, body):
                         continue
                 req.add_edit(rel)
-                if self._advance(req, REQ_EDITED):
-                    changed.append(req)
+                # A subsequent edit on an already-VERIFIED requirement
+                # invalidates its prior verification until re-verified.
+                was_verified = req.state == REQ_VERIFIED
+                if was_verified:
+                    req.state = REQ_EDITED
+                req.blocked_reason = ""
+                req.tested = False
+                req.check_cmd = ""
+                req.evidence_sha = ""
+                req.verified_files = []
+                if norm_rev is not None:
+                    req.workspace_revision = copy.deepcopy(norm_rev)
+                if self._advance(req, REQ_EDITED) or was_verified:
+                    if req not in changed:
+                        changed.append(req)
         return changed
 
-    def observe_patch(self, file: str, text: str = "", ok: bool = True
-                      ) -> list[Requirement]:
+    def observe_patch(self, file: str, text: str = "", ok: bool = True,
+                      *, workspace_revision: Any = None) -> list[Requirement]:
         """A `write`/`append`/`move` tool result is an edit too."""
-        return self.observe_edit(file=file, replace=text, ok=ok)
+        return self.observe_edit(
+            file=file, replace=text, ok=ok,
+            workspace_revision=workspace_revision,
+        )
 
-    def observe_verified(self, files=None) -> list[Requirement]:
-        """Promote EDITED edit requirements to VERIFIED after the checks and
-        tests accept the patch. `files` narrows it to the touched files."""
-        changed = []
-        wanted = {_resolve_rel(f) for f in files} if files else None
+    def _rejection_reason(
+        self,
+        *,
+        runner_output: str = "",
+        returncode: int | None = None,
+        tests_ok: bool | None = None,
+        tests_preexisting_only: bool = False,
+        tests_infra: str = "",
+        baseline_failures: Any = None,
+        verdict: Any = None,
+        skipped: bool = False,
+        baseline_failure: bool = False,
+        modified_tests: bool = False,
+        subset: bool = False,
+        cancelled: bool = False,
+        expected_test_hashes: dict[str, str] | None = None,
+        current_test_hashes: dict[str, str] | None = None,
+        root: Path | str | None = None,
+    ) -> str:
+        if cancelled or (verdict is not None and str(getattr(verdict, "status", "") or "").lower() == "cancelled"):
+            return "cancelled"
+        if _detect_modified_tests(
+            modified_tests=modified_tests,
+            verdict=verdict,
+            expected_test_hashes=expected_test_hashes,
+            current_test_hashes=current_test_hashes,
+            root=root,
+        ):
+            return "modified_tests"
+        if (
+            skipped
+            or (verdict is not None and bool(getattr(verdict, "skipped", False)))
+            or _is_skipped_check_output(runner_output, returncode)
+        ):
+            return "skipped_check"
+        if _detect_baseline_failure(
+            baseline_failure=baseline_failure,
+            tests_preexisting_only=tests_preexisting_only,
+            baseline_failures=baseline_failures,
+            runner_output=runner_output,
+            verdict=verdict,
+        ):
+            return "baseline_failure"
+        if subset:
+            return "false_green_subset"
+        if tests_infra or (verdict is not None and bool(getattr(verdict, "runner_failed", False))):
+            return "runner_error"
+        if verdict is not None and bool(getattr(verdict, "self_certified", False)):
+            return "self_certification_rejected"
+        if verdict is not None and not bool(getattr(verdict, "verified", False)):
+            return str(getattr(verdict, "status", "") or "check_failed")
+        if tests_ok is False or (returncode is not None and returncode != 0):
+            return "check_failed"
+        return ""
+
+    def _matching_edit_files(
+        self,
+        req: Requirement,
+        wanted: set[str] | None,
+        covered: set[str] | None,
+    ) -> tuple[bool, bool, list[str]]:
+        """Return ``(touches_req, is_subset, edit_rels)``."""
+        edit_rels = [f for f, _a, _b in req.edit_spans if f]
+        if wanted is None:
+            if not edit_rels:
+                return True, False, []
+            if covered is not None:
+                missing = [f for f in edit_rels if not any(_same_file(f, c) for c in covered)]
+                if missing:
+                    return True, True, edit_rels
+            return True, False, edit_rels
+        if not edit_rels:
+            return False, False, []
+        matched = [f for f in edit_rels if any(_same_file(f, w) for w in wanted)]
+        if not matched:
+            return False, False, edit_rels
+        if len(matched) < len(edit_rels):
+            return True, True, edit_rels
+        if covered is not None:
+            missing = [f for f in edit_rels if not any(_same_file(f, c) for c in covered)]
+            if missing:
+                return True, True, edit_rels
+        return True, False, edit_rels
+
+    def observe_tested(
+        self,
+        files=None,
+        *,
+        workspace_revision: Any = None,
+        check_cmd: str = "",
+        evidence_sha: str = "",
+        runner_output: str = "",
+        returncode: int | None = None,
+        passed: bool = True,
+        tests_ok: bool | None = None,
+        tests_preexisting_only: bool = False,
+        tests_infra: str = "",
+        baseline_failures: Any = None,
+        verdict: Any = None,
+        skipped: bool = False,
+        baseline_failure: bool = False,
+        modified_tests: bool = False,
+        cancelled: bool = False,
+        expected_test_hashes: dict[str, str] | None = None,
+        current_test_hashes: dict[str, str] | None = None,
+        root: Path | str | None = None,
+    ) -> list[Requirement]:
+        """Record check/test execution on EDITED requirements without marking
+        them VERIFIED yet (projection status ``tested`` vs ``blocked``)."""
+        norm_rev = _norm_workspace_rev(workspace_revision)
+        if norm_rev is not None:
+            self.workspace_revision = norm_rev
+        eff_tests_ok = tests_ok if tests_ok is not None else (False if not passed else True)
+        rejection = self._rejection_reason(
+            runner_output=runner_output,
+            returncode=returncode,
+            tests_ok=eff_tests_ok,
+            tests_preexisting_only=tests_preexisting_only,
+            tests_infra=tests_infra,
+            baseline_failures=baseline_failures,
+            verdict=verdict,
+            skipped=skipped,
+            baseline_failure=baseline_failure,
+            modified_tests=modified_tests,
+            subset=False,
+            cancelled=cancelled,
+            expected_test_hashes=expected_test_hashes,
+            current_test_hashes=current_test_hashes,
+            root=root,
+        )
+        wanted = {_resolve_rel(f) for f in files if f} if files else None
+        changed: list[Requirement] = []
         for req in self.items:
-            if not req.is_edit or req.state != REQ_EDITED:
+            if not req.is_edit or req.state not in (REQ_EDITED, REQ_VERIFIED):
                 continue
+            edit_rels = [f for f, _a, _b in req.edit_spans if f]
             if wanted is not None and not any(
-                    _same_file(f, rel) for rel in wanted
-                    for f, _a, _b in req.edit_spans):
+                    _same_file(f, rel) for rel in wanted for f in edit_rels):
                 continue
+            if norm_rev is not None:
+                req.workspace_revision = copy.deepcopy(norm_rev)
+            if check_cmd:
+                req.check_cmd = str(check_cmd)
+            if rejection:
+                if req.state == REQ_VERIFIED:
+                    req.state = REQ_EDITED
+                req.tested = False
+                req.evidence_sha = ""
+                req.verified_files = []
+                req.blocked_reason = rejection
+            else:
+                req.blocked_reason = ""
+                req.tested = True
+                target_files = sorted({f for f in (edit_rels or list(wanted or ())) if f})
+                req.evidence_sha = _compute_evidence_sha(
+                    req,
+                    explicit_sha=evidence_sha,
+                    runner_output=runner_output,
+                    verified_files=target_files,
+                    root=root,
+                )
+            changed.append(req)
+        return changed
+
+    def observe_verified(
+        self,
+        files=None,
+        *,
+        workspace_revision: Any = None,
+        check_cmd: str = "",
+        evidence_sha: str = "",
+        runner_output: str = "",
+        returncode: int | None = None,
+        tests_ok: bool | None = None,
+        tests_preexisting_only: bool = False,
+        tests_infra: str = "",
+        baseline_failures: Any = None,
+        verdict: Any = None,
+        skipped: bool = False,
+        baseline_failure: bool = False,
+        modified_tests: bool = False,
+        subset: bool = False,
+        is_subset: bool = False,
+        false_green_subset: bool = False,
+        cancelled: bool = False,
+        covered_files=None,
+        expected_test_hashes: dict[str, str] | None = None,
+        current_test_hashes: dict[str, str] | None = None,
+        root: Path | str | None = None,
+    ) -> list[Requirement]:
+        """Promote EDITED edit requirements to VERIFIED after the checks and
+        tests accept the patch. `files` narrows it to the touched files.
+
+        Rejects false green subsets, skipped checks, baseline failures,
+        modified tests, runner/self-cert failures, and cancelled runs.
+        """
+        norm_rev = _norm_workspace_rev(workspace_revision)
+        if norm_rev is not None:
+            self.workspace_revision = norm_rev
+        wanted = {_resolve_rel(f) for f in files if f} if files is not None else None
+        covered = (
+            {_resolve_rel(f) for f in covered_files if f}
+            if covered_files is not None else None
+        )
+        rejection = self._rejection_reason(
+            runner_output=runner_output,
+            returncode=returncode,
+            tests_ok=tests_ok,
+            tests_preexisting_only=tests_preexisting_only,
+            tests_infra=tests_infra,
+            baseline_failures=baseline_failures,
+            verdict=verdict,
+            skipped=skipped,
+            baseline_failure=baseline_failure,
+            modified_tests=modified_tests,
+            subset=bool(subset or is_subset or false_green_subset),
+            cancelled=cancelled,
+            expected_test_hashes=expected_test_hashes,
+            current_test_hashes=current_test_hashes,
+            root=root,
+        )
+        changed: list[Requirement] = []
+        for req in self.items:
+            if not req.is_edit or req.state not in (REQ_EDITED, REQ_VERIFIED):
+                continue
+            touches, partial_subset, edit_rels = self._matching_edit_files(
+                req, wanted, covered
+            )
+            if not touches:
+                continue
+            req_rejection = rejection or ("false_green_subset" if partial_subset else "")
+            if req_rejection:
+                if req.state == REQ_VERIFIED:
+                    req.state = REQ_EDITED
+                req.blocked_reason = req_rejection
+                req.tested = False
+                req.evidence_sha = ""
+                req.verified_files = []
+                if check_cmd:
+                    req.check_cmd = str(check_cmd)
+                if norm_rev is not None:
+                    req.workspace_revision = copy.deepcopy(norm_rev)
+                continue
+            if req.state != REQ_EDITED:
+                continue
+            req.blocked_reason = ""
+            req.tested = True
+            if check_cmd:
+                req.check_cmd = str(check_cmd)
+            if norm_rev is not None:
+                req.workspace_revision = copy.deepcopy(norm_rev)
+            vfiles = sorted({f for f in (edit_rels or list(wanted or ())) if f})
+            req.verified_files = vfiles
+            req.evidence_sha = _compute_evidence_sha(
+                req,
+                explicit_sha=evidence_sha,
+                runner_output=runner_output,
+                verified_files=vfiles,
+                root=root,
+            )
             if self._advance(req, REQ_VERIFIED):
                 changed.append(req)
+        return changed
+
+    def invalidate_files(
+        self,
+        rels=(),
+        *extra: str,
+        deleted: bool = False,
+        reason: str = "mutation",
+        workspace_revision: Any = None,
+    ) -> list[Requirement]:
+        """Invalidate requirements touching ``rels`` (subsequent edits, renames,
+        deletions) so affected requirements regress from VERIFIED/EDITED back
+        to READ/LOCATED and never stay falsely verified (N0-C3)."""
+        if isinstance(rels, (str, Path)):
+            raw_paths = [str(rels), *extra]
+        else:
+            raw_paths = [str(p) for p in (rels or ())] + [str(p) for p in extra]
+        target_keys = {
+            fileio.path_key(fileio.normalise_rel(p))
+            for p in raw_paths if str(p or "").strip()
+        }
+        if not target_keys:
+            return []
+        norm_rev = _norm_workspace_rev(workspace_revision)
+        if norm_rev is not None:
+            self.workspace_revision = norm_rev
+        changed: list[Requirement] = []
+        for req in self.items:
+            if req.kind == "constraint":
+                continue
+            touches = any(
+                fileio.path_key(f) in target_keys
+                for f, _a, _b in (req.edit_spans + req.read_spans + req.anchors)
+                if f
+            ) or any(fileio.path_key(f) in target_keys for f in req.verified_files if f)
+            if not touches:
+                continue
+            prev_state = req.state
+            had_evidence = bool(
+                req.tested or req.evidence_sha or req.check_cmd
+                or req.verified_files or req.blocked_reason
+            )
+            # Keep located anchors on touched files so regression lands cleanly
+            # in LOCATED (or READ when untouched read spans remain), never
+            # losing the located file identity unless never located.
+            for f, _a, _b in list(req.edit_spans) + list(req.read_spans):
+                if f and fileio.path_key(f) in target_keys:
+                    req.add_anchor(f, 1, 0)
+            req.edit_spans = [
+                sp for sp in req.edit_spans
+                if fileio.path_key(sp[0]) not in target_keys
+            ]
+            req.read_spans = [
+                sp for sp in req.read_spans
+                if fileio.path_key(sp[0]) not in target_keys
+            ]
+            req.verified_files = [
+                f for f in req.verified_files
+                if fileio.path_key(f) not in target_keys
+            ]
+            req.tested = False
+            req.check_cmd = ""
+            req.evidence_sha = ""
+            req.blocked_reason = ""
+            req.workspace_revision = copy.deepcopy(norm_rev) if norm_rev is not None else None
+            if req.read_spans:
+                req.state = REQ_READ
+            elif req.anchors or prev_state in (
+                    REQ_VERIFIED, REQ_EDITED, REQ_REPORTED, REQ_READ):
+                req.state = REQ_LOCATED
+            else:
+                req.state = REQ_UNLOCATED
+            if req.state != prev_state or had_evidence:
+                changed.append(req)
+        return changed
+
+    def on_rollback(
+        self,
+        restored=None,
+        deleted=None,
+        *,
+        reason: str = "rollback",
+        workspace_revision: Any = None,
+    ) -> list[Requirement]:
+        """Regress affected requirements on selective or full rollback (0B §3).
+
+        When both ``restored`` and ``deleted`` are ``None``, performs a full
+        rollback invalidation across all tracked requirements.
+        """
+        norm_rev = _norm_workspace_rev(workspace_revision)
+        if norm_rev is not None:
+            self.workspace_revision = norm_rev
+        if restored is None and deleted is None:
+            changed: list[Requirement] = []
+            for req in self.items:
+                if req.kind == "constraint":
+                    continue
+                prev_state = req.state
+                had_evidence = bool(
+                    req.tested or req.evidence_sha or req.check_cmd
+                    or req.verified_files or req.blocked_reason
+                    or req.edit_spans or req.read_spans
+                )
+                for f, _a, _b in list(req.edit_spans) + list(req.read_spans):
+                    if f:
+                        req.add_anchor(f, 1, 0)
+                req.edit_spans.clear()
+                req.read_spans.clear()
+                req.verified_files.clear()
+                req.tested = False
+                req.check_cmd = ""
+                req.evidence_sha = ""
+                req.blocked_reason = ""
+                req.workspace_revision = copy.deepcopy(norm_rev) if norm_rev is not None else None
+                if req.anchors or prev_state in (
+                        REQ_VERIFIED, REQ_EDITED, REQ_REPORTED, REQ_READ):
+                    req.state = REQ_LOCATED
+                else:
+                    req.state = REQ_UNLOCATED
+                if req.state != prev_state or had_evidence:
+                    changed.append(req)
+            return changed
+
+        def _norm_list(val) -> list[str]:
+            if val is None:
+                return []
+            if isinstance(val, (str, Path)):
+                return [str(val)]
+            return [str(p) for p in val if str(p or "").strip()]
+
+        restored_list = _norm_list(restored)
+        deleted_list = _norm_list(deleted)
+        changed = []
+        if restored_list:
+            changed.extend(
+                self.invalidate_files(
+                    restored_list, deleted=False, reason=reason,
+                    workspace_revision=workspace_revision,
+                )
+            )
+        if deleted_list:
+            for req in self.invalidate_files(
+                deleted_list, deleted=True, reason=reason,
+                workspace_revision=workspace_revision,
+            ):
+                if req not in changed:
+                    changed.append(req)
         return changed
 
     def observe_report(self, reply: str) -> list[Requirement]:

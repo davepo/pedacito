@@ -252,7 +252,7 @@ class RecoveryStore:
         sha = sha256_bytes(data)
         dest = self.object_path(sha)
         with self.lock:
-            if dest.is_file():
+            if dest.is_file() and self.verify(sha):
                 return sha
             dest.parent.mkdir(parents=True, exist_ok=True)
             tmp = dest.with_name(dest.name + ".tmp-" + str(os.getpid()))
@@ -284,7 +284,7 @@ class RecoveryStore:
         with self.lock:
             for sha, data in blobs:
                 dest = self.object_path(sha)
-                if dest.is_file():
+                if dest.is_file() and self.verify(sha):
                     continue
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 tmp = dest.with_name(dest.name + ".tmp-" + str(os.getpid()))
@@ -392,3 +392,178 @@ class RecoveryStore:
             except OSError:
                 pass
         return total
+
+    @staticmethod
+    def _norm_target_rel(workspace_root: Path, rel: str | Path) -> str:
+        raw = str(rel or "").replace("\\", "/").strip()
+        if not raw:
+            raise ValueError("empty rollback target path")
+        p = Path(raw)
+        if p.is_absolute() or (len(raw) >= 2 and raw[1] == ":"):
+            raise ValueError(f"absolute rollback path refused: {raw!r}")
+        norm_parts = [part for part in raw.split("/") if part not in ("", ".")]
+        if not norm_parts or ".." in norm_parts:
+            raise ValueError(f"unsafe rollback path refused: {raw!r}")
+        resolved = (workspace_root / "/".join(norm_parts)).resolve()
+        try:
+            resolved.relative_to(workspace_root)
+        except ValueError as exc:
+            raise ValueError(f"rollback path escapes workspace: {raw!r}") from exc
+        return "/".join(norm_parts)
+
+    def verify_manifest(
+        self,
+        manifest: dict[str, str | None],
+        targets=None,
+    ) -> tuple[bool, list[str]]:
+        """Validate SHA-256 integrity of every selected blob in ``manifest``.
+
+        Returns ``(all_ok, invalid_rels)``.
+        """
+        selected = None
+        if targets is not None:
+            if isinstance(targets, (str, Path)):
+                targets = [targets]
+            selected = {
+                str(t).replace("\\", "/").lstrip("./")
+                for t in targets if str(t or "").strip()
+            }
+        invalid: list[str] = []
+        for raw_rel, sha in sorted((manifest or {}).items()):
+            rel = str(raw_rel or "").replace("\\", "/").lstrip("./")
+            if selected is not None and rel not in selected:
+                continue
+            if sha is None:
+                continue
+            if not self.verify(sha):
+                invalid.append(rel)
+        return (not invalid, invalid)
+
+    def selective_rollback(
+        self,
+        workspace_root: str | Path,
+        manifest: dict[str, str | None],
+        targets=None,
+        *,
+        expected_hashes: dict[str, str] | None = None,
+        dry_run: bool = False,
+    ) -> dict:
+        """Selectively roll back ``targets`` from ``manifest`` while preserving
+        all external edits on non-target files.
+
+        Validates the SHA-256 integrity of every target blob BEFORE modifying
+        any file on disk: a missing, malformed, or tampered blob aborts cleanly
+        with ``ValueError`` and leaves the workspace untouched.
+        """
+        ws_root = Path(workspace_root).resolve()
+        norm_manifest: dict[str, str | None] = {}
+        for raw_rel, sha in (manifest or {}).items():
+            rel = self._norm_target_rel(ws_root, raw_rel)
+            norm_manifest[rel] = sha
+
+        if targets is None:
+            selected = sorted(norm_manifest.keys())
+        else:
+            if isinstance(targets, (str, Path)):
+                targets = [targets]
+            selected = sorted({
+                self._norm_target_rel(ws_root, t)
+                for t in targets if str(t or "").strip()
+            })
+        selected_set = set(selected)
+        preserved = sorted(
+            rel for rel in norm_manifest if rel not in selected_set
+        )
+
+        norm_expected: dict[str, str] = {}
+        for raw_rel, sha in (expected_hashes or {}).items():
+            norm_expected[self._norm_target_rel(ws_root, raw_rel)] = str(sha or "")
+
+        # Phase 1: Validate every selected entry's SHA-256 integrity (and any
+        # expected pre-rollback disk hashes) BEFORE mutating anything on disk.
+        verified_bytes: dict[str, bytes] = {}
+        skipped: list[str] = []
+        for rel in selected:
+            if rel not in norm_manifest:
+                skipped.append(rel)
+                continue
+            dest = ws_root / rel
+            if rel in norm_expected:
+                if dest.is_file():
+                    cur_sha = sha256_bytes(dest.read_bytes())
+                else:
+                    cur_sha = ""
+                if cur_sha != norm_expected[rel]:
+                    raise ValueError(
+                        f"selective rollback preimage mismatch for {rel!r}: "
+                        f"expected {norm_expected[rel]!r}, got {cur_sha!r}"
+                    )
+            sha = norm_manifest[rel]
+            if sha is None:
+                continue
+            if not is_sha256(sha):
+                raise ValueError(
+                    f"selective rollback failed SHA-256 validation for {rel!r}: "
+                    f"invalid digest {sha!r}"
+                )
+            try:
+                data = self.get(sha)
+            except KeyError as exc:
+                raise ValueError(
+                    f"selective rollback missing recovery blob {sha} for {rel!r}"
+                ) from exc
+            verified_bytes[rel] = data
+
+        # Phase 2: Apply only to `selected` files (never touch non-targets).
+        restored: list[str] = []
+        deleted: list[str] = []
+        identical: list[str] = []
+        verified_shas: dict[str, str] = {}
+        for rel in selected:
+            if rel not in norm_manifest:
+                continue
+            dest = ws_root / rel
+            sha = norm_manifest[rel]
+            if sha is None:
+                if dest.is_file() or dest.is_symlink():
+                    if not dry_run:
+                        dest.unlink()
+                    deleted.append(rel)
+                continue
+            data = verified_bytes[rel]
+            if dest.is_file() and not dest.is_symlink():
+                try:
+                    if sha256_bytes(dest.read_bytes()) == sha:
+                        identical.append(rel)
+                        verified_shas[rel] = sha
+                        continue
+                except OSError:
+                    pass
+            if not dry_run:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                tmp = dest.with_name(dest.name + ".rb-tmp-" + str(os.getpid()))
+                try:
+                    with open(tmp, "wb") as fh:
+                        fh.write(data)
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    os.replace(tmp, dest)
+                except BaseException:
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+                    raise
+            restored.append(rel)
+            verified_shas[rel] = sha
+
+        return {
+            "ok": True,
+            "dry_run": bool(dry_run),
+            "restored": sorted(restored),
+            "deleted": sorted(deleted),
+            "identical": sorted(identical),
+            "skipped": sorted(skipped),
+            "preserved": preserved,
+            "verified_shas": verified_shas,
+        }

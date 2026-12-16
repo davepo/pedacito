@@ -989,33 +989,67 @@ def _campaign_cmd_report(args) -> int:
 
 
 def _campaign_cmd_self_check(args) -> int:
-    from ..campaign_journal import SelfHostingGuardError, check_self_hosting_safety
+    from ..campaign_journal import (
+        SelfHostingGuardError,
+        _active_package_dir,
+        check_self_hosting_safety,
+    )
     root = _campaign_root(args)
     try:
         result = check_self_hosting_safety(root, allow_unsafe_self_edit=False)
         error = ""
     except SelfHostingGuardError as exc:
-        result = None
         error = str(exc)
+        try:
+            result = check_self_hosting_safety(root, allow_unsafe_self_edit=True)
+        except Exception:
+            result = None
+    active_pkg = (
+        str(getattr(result, "active_package_path", "") or "").strip()
+        if result is not None else ""
+    ) or _active_package_dir()
     if result is not None:
+        safe = bool(result.safe) and not error
+        rec_cmd = str(getattr(result, "recommended_command", "") or "").strip()
+        if not safe and not rec_cmd:
+            _, _, sug = error.partition("Suggestion:")
+            rec_cmd = sug.strip()
+        if not safe and not rec_cmd:
+            rec_cmd = (
+                "run the campaign from an isolated builder venv or a separate "
+                "git worktree, e.g. `git worktree add ../pedacito-build "
+                "-b feature/self-host`, or `python -m venv .venv-builder && "
+                ".venv-builder/bin/pip install .` and run from outside "
+                "target_root"
+            )
+        if safe and not rec_cmd:
+            rec_cmd = f"pdc campaign plan --root {result.target_root}"
         payload = {
             "target_root": result.target_root,
             "is_self_target": bool(result.is_self_target),
             "is_editable_in_place": bool(result.is_editable_in_place),
-            "active_package_path": result.active_package_path,
-            "safe": bool(result.safe),
-            "warning": result.warning,
-            "recommended_command": result.recommended_command,
+            "active_package_path": active_pkg,
+            "safe": safe,
+            "warning": str(result.warning or error),
+            "recommended_command": rec_cmd,
         }
     else:
+        _, _, sug = error.partition("Suggestion:")
+        rec_cmd = sug.strip() or (
+            "run the campaign from an isolated builder venv or a separate "
+            "git worktree, e.g. `git worktree add ../pedacito-build "
+            "-b feature/self-host`, or `python -m venv .venv-builder && "
+            ".venv-builder/bin/pip install .` and run from outside "
+            "target_root"
+        )
         payload = {
             "target_root": str(root),
             "is_self_target": True,
             "is_editable_in_place": True,
-            "active_package_path": "",
+            "active_package_path": active_pkg,
             "safe": False,
             "warning": error,
-            "recommended_command": "",
+            "recommended_command": rec_cmd,
         }
     if _campaign_json_out(args):
         _campaign_print_json(payload)
