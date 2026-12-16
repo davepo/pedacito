@@ -4454,7 +4454,9 @@ def run_task(job: Job, opts: dict) -> None:
                     _refresh_index(p)
                 feed.end_stream()
                 _note_cancelled_after_commit(
-                    job, _committed_files_from_result(tr))
+                    job, _committed_files_from_result(
+                        tr, reviewing=reviewing),
+                    reviewing=reviewing)
                 return
             detail = budget.check_refusal(tr)
             if detail:
@@ -4513,15 +4515,28 @@ def _usage_stats(client) -> dict:
     return out
 
 
-def _committed_files_from_result(tr) -> list[str]:
-    """Files a completed task result reports as successfully written."""
+def _committed_files_from_result(tr, *, reviewing: bool = False) -> list[str]:
+    """Files a completed task result reports as successfully written.
+
+    In review mode only files the human actually applied count; staged,
+    dry-run and not-written results never count in any mode. The fallback to
+    ``tr.changed`` is reserved for results that actually applied or settled.
+    """
     files: list[str] = []
     for r in (getattr(tr, "results", None) or []):
-        if getattr(r, "ok", False):
-            name = str(getattr(r, "file", "") or "")
-            if name and name not in files:
-                files.append(name)
-    if not files:
+        if not getattr(r, "ok", False):
+            continue
+        msg = str(getattr(r, "message", "") or "")
+        low = msg.strip().lower()
+        if low.startswith(("not written", "staged", "dry run")):
+            continue
+        if reviewing and not msg.startswith("applied via review"):
+            continue
+        name = str(getattr(r, "file", "") or "")
+        if name and name not in files:
+            files.append(name)
+    if not files and (getattr(tr, "applied", False)
+                      or getattr(tr, "settled", False)):
         for name in (getattr(tr, "changed", None) or []):
             name = str(name or "")
             if name and name not in files:
@@ -4529,7 +4544,8 @@ def _committed_files_from_result(tr) -> list[str]:
     return files
 
 
-def _note_cancelled_after_commit(job: Job, files: list[str] | None = None) -> None:
+def _note_cancelled_after_commit(job: Job, files: list[str] | None = None,
+                                 reviewing: bool = False) -> None:
     """Record an honest cancelled outcome after a commit already finished.
 
     The atomic batch is never interrupted mid-transaction; when Stop lands in
@@ -4547,10 +4563,12 @@ def _note_cancelled_after_commit(job: Job, files: list[str] | None = None) -> No
             f"Cancelled after the atomic edit batch committed "
             f"{len(names)} file(s) ({shown}). Nothing further was applied; "
             "the committed files can be undone with Restore (project menu).")
-    else:
+    elif reviewing:
         note = (
-            "Cancelled after the edit batch finished. Anything already "
-            "written can be undone with Restore (project menu).")
+            "Stopped by user. The staged review was not applied; no files "
+            "were changed.")
+    else:
+        note = "Stopped by user. No files were changed."
     if _owns_state(STATE, job):
         STATE.add_message("system", note, kind="cancelled")
 

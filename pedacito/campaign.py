@@ -3725,9 +3725,9 @@ class CampaignRunner:
         from .workspace_overlay import VirtualWorkspace
 
         root = self.root
-        self._emit("wp_start", wp)
         wp.status = "running"
         wp.error = None
+        self._emit("wp_start", wp)
         if not self._acquire_locks(wp):
             wp.status = "blocked"
             self._journal_hook(wp, False)
@@ -3740,6 +3740,7 @@ class CampaignRunner:
             checkpoint = checkpoints.create_checkpoint(
                 root, label=f"campaign:{wp.wp_id}", mode="task")
         wp.checkpoint_id = str(checkpoint.get("id") or "")
+        self._journal_hook(wp, False)
         step = self._next_step()
         ratchet.begin(root, step, task=wp.title)
         session_id = wp.session_branch_id or self._campaign_session_id
@@ -3759,6 +3760,7 @@ class CampaignRunner:
 
         wp.worktree_path = str(handle.path)
         wp.worktree_branch = handle.branch
+        self._journal_hook(wp, False)
         ws = VirtualWorkspace(handle.path, apply=True, cfg=self.cfg)
         ok = False
         summary = ""

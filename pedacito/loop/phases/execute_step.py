@@ -1747,6 +1747,110 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
         cfg._review_staged_edits = _prev_review_staged
 
 
+_GATHER_SNAP_FIELDS = (
+    "state", "anchors", "read_spans", "edit_spans", "verified_files",
+    "tested", "check_cmd", "evidence_sha", "blocked_reason",
+    "workspace_revision", "prose_only", "missing_literals", "literal_hits",
+)
+
+
+def _snapshot_requirement(req):
+    return {f: copy.deepcopy(getattr(req, f, None))
+            for f in _GATHER_SNAP_FIELDS}
+
+
+def _restore_requirement(req, snap) -> None:
+    for f, val in snap.items():
+        try:
+            setattr(req, f, val)
+        except Exception:
+            pass
+
+
+def _is_gather_verification_clause(req, verify_mod) -> bool:
+    """A pure test-run/verification clause (no file target): satisfied by a
+    green impacted-test run, not by editing an unrelated file."""
+    text = str(getattr(req, "text", "") or "")
+    if verify_mod._FILE_TOKEN_RE.search(text):
+        return False
+    if verify_mod._is_test_author_clause(text):
+        return False
+    low = text.lower()
+    if not re.search(
+            r"\b(?:test|tests|pytest|unittest|suite|verify|verification|"
+            r"check|checks|checking|green)\b", low):
+        return False
+    if re.search(r"\b(?:pytest|unittest)\b", low):
+        return True
+    return bool(re.search(
+        r"\b(?:run|execute|pass|passes|passing|green|verify|confirm|"
+        r"ensure|check|make\s+sure)\b", low))
+
+
+def _credit_gather_mutation_clauses(root: Path, tracker, gather_mut,
+                                    tests_ok) -> None:
+    """Credit a gather-only task's requirement clauses from disk/test
+    evidence. Only clauses whose named files ALL survived in `gather_mut`
+    (or file-less clauses matching the written body) are credited; a clause
+    targeting a different, unedited file is never auto-accepted."""
+    from ... import verify as verify_mod
+    root_path = Path(root)
+    surviving = [rel for rel in gather_mut if (root_path / rel).exists()]
+    if not surviving:
+        return
+    contents: dict[str, str] = {}
+    for rel in surviving:
+        try:
+            text, _sty = fileio.read(root_path / rel, errors="replace")
+        except OSError:
+            text = ""
+        contents[rel] = text or ""
+
+    def _tokens(text: str) -> list[str]:
+        return [fileio.normalise_rel(m.group(0))
+                for m in verify_mod._FILE_TOKEN_RE.finditer(text or "")]
+
+    def _all_targets_gathered(tokens: list[str]) -> bool:
+        return all(any(verify_mod._same_file(tok, rel) for rel in surviving)
+                   for tok in tokens)
+
+    for rel in surviving:
+        allowed: list = []
+        for req in tracker.items:
+            if not req.is_edit or req.final:
+                continue
+            if _is_gather_verification_clause(req, verify_mod):
+                continue
+            tokens = _tokens(req.text)
+            if tokens:
+                if not _all_targets_gathered(tokens):
+                    continue
+                if not any(verify_mod._same_file(tok, rel) for tok in tokens):
+                    continue
+            allowed.append(req)
+        allowed_ids = {id(r) for r in allowed}
+        snaps = [(req, _snapshot_requirement(req))
+                 for req in tracker.items if id(req) not in allowed_ids]
+        tracker.observe_edit(file=rel, search="",
+                             replace=contents.get(rel, ""), ok=True)
+        for req, snap in snaps:
+            _restore_requirement(req, snap)
+
+    if tests_ok is True:
+        rel_for_edit = surviving[0]
+        for req in list(tracker.items):
+            if not req.is_edit or req.final:
+                continue
+            if not _is_gather_verification_clause(req, verify_mod):
+                continue
+            snaps = [(other, _snapshot_requirement(other))
+                     for other in tracker.items if other is not req]
+            tracker.observe_edit(file=rel_for_edit, search="",
+                                 replace=req.text, ok=True)
+            for other, snap in snaps:
+                _restore_requirement(other, snap)
+
+
 def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                         apply: bool, review: bool,
                         answer_system: str | None, is_repair: bool,
@@ -2146,6 +2250,9 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
     clauses: dict = {}
     clause_texts: dict = {}
     unaccepted: list = []
+    if (apply and not review and gather_mut and tracker is not None
+            and getattr(tracker, "task", "") == task):
+        _credit_gather_mutation_clauses(root, tracker, gather_mut, tests_ok)
     if tracker is not None and getattr(tracker, "task", "") == task:
         clauses = tracker.clause_map()
         clause_texts = tracker.clause_texts()

@@ -22,7 +22,7 @@ import { md } from './views/markdown.js';
 import { CommandPalette, closePalette, openPalette } from './views/palette.js';
 import { WorkspaceFilesView, openFileViewer } from './views/file_viewer.js';
 import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from './views/runner_drawer.js';
-import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, openThemeManagerModal, restoreThemeSnapshot, showThemeConflictDialog, snapshotThemeState } from './views/themes.js';
+import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, openThemeManagerModal, restoreThemeSnapshot, showThemeConflictDialog, snapshotThemeState, toHighContrast } from './views/themes.js';
 import { Term, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, openSkillsDialog, organizeProfiles, paintImageGenProfiles, promptDialog, renameThread, restoreDialog, securityPreflight, setTitleAttention, stopGuiServer, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
 import { LAYOUT_MINS, LiveStreamDrawer, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer, useForceStopReady } from './views/workspace.js';
 
@@ -148,7 +148,7 @@ PDC.setLang = (lang, persist) => {
     try { PDC.rerenderSettings(); } catch (e) {}
   }
   if (persist !== false) {
-    PDC.api('/api/settings/language', { language: code }).then((j) => {
+    return PDC.api('/api/settings/language', { language: code }).then((j) => {
       if (j && j.catalogs) {
         PDC.i18n = j.catalogs;
         emit();
@@ -157,9 +157,17 @@ PDC.setLang = (lang, persist) => {
         }
       }
       if (j && !j.ok) PDC.toast(j.detail || PDC.t('errors.unknown', null, 'Something went wrong.'), true);
-      else lsSet('pedacito_settings_sync', String(Date.now()));
-    }, () => {});
+      else {
+        lsSet('pedacito_settings_sync', String(Date.now()));
+        if (j && j.ok && typeof j.revision === 'string' && j.revision) {
+          themeLoadedRevision = j.revision;
+          if (typeof PDC.syncSettingsRevision === 'function') PDC.syncSettingsRevision('user', j.revision);
+        }
+      }
+      return j;
+    }, () => null);
   }
+  return Promise.resolve(null);
 };
 function loadI18n() {
   return PDC.api('/api/i18n').then((j) => {
@@ -1791,6 +1799,7 @@ let lastServerTheme = null;
 let lastServerHighContrast = null;
 let themeLoadedRevision = '';
 let themeRevisionRequest = null;
+let themeBaseCache = {};
 function fetchThemeRevision() {
   if (themeRevisionRequest) return themeRevisionRequest;
   // Read-only revision probe; the query keeps it separate from the Settings
@@ -1826,6 +1835,11 @@ function applyTheme(t, userPick) {
   document.documentElement.dataset.themeName = t;
   const btn = $('themeBtn');
   if (btn) btn.title = 'theme: ' + t + ' \u2014 open the Theme Manager';
+  const hcOn = document.documentElement.getAttribute('data-high-contrast') === 'true';
+  const cachedBase = themeBaseCache[t];
+  if (hcOn && cachedBase) {
+    applyThemeTokens(toHighContrast(cachedBase), t, { highContrast: true, persist: !userPick });
+  }
   if (!userPick) {
     lsSet('pedacito_theme', t);
     return Promise.resolve(true);
@@ -1837,8 +1851,13 @@ function applyTheme(t, userPick) {
       lsSet('pedacito_theme', t);
       lastServerTheme = t;
       if (!j.persisted) PDC.toast('Theme kept in this browser: create a user config to store it in config.toml.');
-      themeLoadedRevision = '';
-      fetchThemeRevision();
+      if (typeof j.revision === 'string' && j.revision) {
+        themeLoadedRevision = j.revision;
+        if (typeof PDC.syncSettingsRevision === 'function') PDC.syncSettingsRevision('user', j.revision);
+      } else {
+        themeLoadedRevision = '';
+        fetchThemeRevision();
+      }
       return true;
     }
     if (j && j._status === 409) {
@@ -1864,6 +1883,7 @@ function applyTheme(t, userPick) {
 
 function applyThemePayload(payload, explicitEngine) {
   if (!payload || !payload.themes) return;
+  themeBaseCache = { ...themeBaseCache, ...payload.themes };
   paintThemePayload(payload, explicitEngine);
   applyHighContrast(payload);
 }
@@ -1928,8 +1948,13 @@ function setHighContrast(on) {
     if (j && j.ok) {
       applyThemePayload(j);
       lsSet('pedacito_settings_sync', String(Date.now()));
-      themeLoadedRevision = '';
-      fetchThemeRevision();
+      if (typeof j.revision === 'string' && j.revision) {
+        themeLoadedRevision = j.revision;
+        if (typeof PDC.syncSettingsRevision === 'function') PDC.syncSettingsRevision('user', j.revision);
+      } else {
+        themeLoadedRevision = '';
+        fetchThemeRevision();
+      }
       if (PDC.refreshState) PDC.refreshState();
     }
     return j;

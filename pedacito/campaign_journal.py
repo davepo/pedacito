@@ -938,9 +938,201 @@ def prepare_resume(journal: CampaignJournal) -> dict[str, Any]:
             cleanup_errors.append(
                 f"{wid}: {res.get('detail') or 'worktree cleanup refused'}")
 
+    orphan_cache: dict[str, list[tuple[str, str]]] = {}
+
+    def _other_active_ownership() -> tuple[set[str], set[str], set[str]]:
+        """Active WP ids and their recorded worktree paths/branches."""
+        active_ids: set[str] = set()
+        active_paths: set[str] = set()
+        active_branches: set[str] = set()
+
+        def _consider(
+            wid: str, status: Any, path_value: Any, branch_value: Any
+        ) -> None:
+            if not wid or str(status or "") in (
+                    "applied", "failed", "gated", "blocked"):
+                return
+            active_ids.add(wid)
+            path_text = str(path_value or "").strip()
+            if path_text:
+                try:
+                    active_paths.add(str(Path(path_text).resolve()))
+                except OSError:
+                    active_paths.add(path_text)
+            branch_text = str(branch_value or "").strip()
+            if branch_text:
+                active_branches.add(branch_text)
+
+        if journal.plan is not None:
+            for wp in journal.plan.work_packages:
+                _consider(
+                    str(getattr(wp, "wp_id", "") or ""),
+                    getattr(wp, "status", ""),
+                    getattr(wp, "worktree_path", None),
+                    getattr(wp, "worktree_branch", None),
+                )
+        for other_wid, rec in journal.wp_records.items():
+            if not isinstance(rec, dict):
+                continue
+            _consider(str(other_wid or ""), rec.get("status"),
+                      rec.get("worktree_path"), rec.get("worktree_branch"))
+        return active_ids, active_paths, active_branches
+
+    def _discover_orphans(wid: str) -> list[tuple[str, str]]:
+        """Scan disk for orphaned worktrees/branches belonging to ``wid``."""
+        if wid in orphan_cache:
+            return orphan_cache[wid]
+        root = Path(journal.project_root)
+        active_ids, active_paths, active_branches = _other_active_ownership()
+        active_ids.discard(wid)
+        dir_prefix = f"campaign-{wid}-"
+        branch_prefix = f"pedacito/campaign-{wid}-"
+
+        def _owned_by_other(path_text: str, branch_text: str) -> bool:
+            if branch_text and branch_text in active_branches:
+                return True
+            if branch_text:
+                for other_wid in active_ids:
+                    if branch_text.startswith(
+                            f"pedacito/campaign-{other_wid}-"):
+                        return True
+            if path_text:
+                try:
+                    resolved = str(Path(path_text).resolve())
+                except OSError:
+                    resolved = path_text
+                if path_text in active_paths or resolved in active_paths:
+                    return True
+                pname = Path(path_text).name
+                for other_wid in active_ids:
+                    if pname.startswith(f"campaign-{other_wid}-"):
+                        return True
+            return False
+
+        by_path: dict[str, str] = {}
+        orig_path: dict[str, str] = {}
+
+        def _add_path(path_text: str, branch_text: str = "") -> None:
+            p = str(path_text or "").strip()
+            b = str(branch_text or "").strip()
+            if not p or _owned_by_other(p, b):
+                return
+            try:
+                key = str(Path(p).resolve())
+            except OSError:
+                key = p
+            if key not in by_path:
+                by_path[key] = ""
+                orig_path[key] = p
+            if b and not by_path[key]:
+                by_path[key] = b
+
+        base = root / ".pedacito" / "worktrees"
+        if base.is_dir():
+            try:
+                for entry in sorted(base.iterdir()):
+                    if not entry.is_dir():
+                        continue
+                    if not entry.name.startswith(dir_prefix):
+                        continue
+                    _add_path(str(entry))
+            except OSError:
+                pass
+
+        from . import worktree as wt_mod
+
+        try:
+            listing = wt_mod._git(
+                root, ["worktree", "list", "--porcelain"])
+        except Exception:
+            listing = ""
+        current_path = ""
+        for line in listing.splitlines():
+            if line.startswith("worktree "):
+                current_path = line[len("worktree "):].strip()
+                continue
+            if not line.startswith("branch ") or not current_path:
+                continue
+            ref = line[len("branch "):].strip()
+            if ref.startswith("refs/heads/"):
+                ref = ref[len("refs/heads/"):]
+            if ref.startswith(branch_prefix):
+                _add_path(current_path, ref)
+
+        try:
+            branch_out = wt_mod._git(
+                root, ["for-each-ref", "--format=%(refname:short)",
+                       "refs/heads"])
+        except Exception:
+            branch_out = ""
+        branch_only: list[str] = []
+        for branch_text in branch_out.splitlines():
+            b = branch_text.strip()
+            if not b.startswith(branch_prefix):
+                continue
+            if _owned_by_other("", b):
+                continue
+            tail = b[len("pedacito/"):] if b.startswith("pedacito/") else ""
+            matched = False
+            for key, path_text in orig_path.items():
+                if Path(path_text).name == tail:
+                    if not by_path[key]:
+                        by_path[key] = b
+                    matched = True
+                    break
+            if matched or any(v == b for v in by_path.values()):
+                continue
+            if b not in branch_only:
+                branch_only.append(b)
+
+        discovered: list[tuple[str, str]] = [
+            (orig_path[key], branch_text)
+            for key, branch_text in by_path.items()
+        ]
+        discovered.extend(("", b) for b in branch_only)
+        orphan_cache[wid] = discovered
+        return discovered
+
     def _rollback(wid: str, *, worktree_path: Any = "",
                   worktree_branch: Any = "") -> None:
-        _cleanup_orphan(wid, worktree_path, worktree_branch)
+        candidates: list[list[str]] = []
+        recorded_path = str(worktree_path or "").strip()
+        recorded_branch = str(worktree_branch or "").strip()
+        if recorded_path or recorded_branch:
+            candidates.append([recorded_path, recorded_branch])
+        for found_path, found_branch in _discover_orphans(wid):
+            p = str(found_path or "").strip()
+            b = str(found_branch or "").strip()
+            if p:
+                try:
+                    pkey = str(Path(p).resolve())
+                except OSError:
+                    pkey = p
+                merged = False
+                for cand in candidates:
+                    if not cand[0]:
+                        continue
+                    try:
+                        ckey = str(Path(cand[0]).resolve())
+                    except OSError:
+                        ckey = cand[0]
+                    if ckey == pkey:
+                        if b and not cand[1]:
+                            cand[1] = b
+                        merged = True
+                        break
+                if not merged:
+                    candidates.append([p, b])
+            elif b:
+                matched = False
+                for cand in candidates:
+                    if cand[1] == b:
+                        matched = True
+                        break
+                if not matched:
+                    candidates.append(["", b])
+        for path_text, branch_text in candidates:
+            _cleanup_orphan(wid, path_text, branch_text)
         rec = journal.wp_records.setdefault(wid, _empty_wp_record(wid))
         rec.update(status="pending", checkpoint_id=None, ratchet_id=None,
                    worktree_path=None, worktree_branch=None,
@@ -964,7 +1156,12 @@ def prepare_resume(journal: CampaignJournal) -> dict[str, Any]:
             if status != "running":
                 continue
             has_checkpoint = bool(getattr(wp, "checkpoint_id", None))
-            dirty = bool(getattr(wp, "worktree_path", None)) or not has_checkpoint
+            dirty = (
+                bool(getattr(wp, "worktree_path", None))
+                or bool(getattr(wp, "worktree_branch", None))
+                or bool(_discover_orphans(wid))
+                or not has_checkpoint
+            )
             if dirty:
                 _rollback(wid,
                           worktree_path=getattr(wp, "worktree_path", None),
@@ -991,7 +1188,12 @@ def prepare_resume(journal: CampaignJournal) -> dict[str, Any]:
         if status != "running":
             continue
         has_checkpoint = bool(rec.get("checkpoint_id"))
-        dirty = bool(rec.get("worktree_path")) or not has_checkpoint
+        dirty = (
+            bool(rec.get("worktree_path"))
+            or bool(rec.get("worktree_branch"))
+            or bool(_discover_orphans(wid))
+            or not has_checkpoint
+        )
         if dirty:
             _rollback(wid, worktree_path=rec.get("worktree_path"),
                       worktree_branch=rec.get("worktree_branch"))
@@ -1225,6 +1427,7 @@ class HandoffReport:
     ci_links: list[str] = field(default_factory=list)
     ledger: dict[str, Any] = field(default_factory=dict)
     caveats: list[str] = field(default_factory=list)
+    status: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1232,6 +1435,7 @@ class HandoffReport:
             "branch": self.branch,
             "is_git": bool(self.is_git),
             "auto_merged_to_main": False,
+            "status": self.status,
             "checkpoints": list(self.checkpoints),
             "commits": list(self.commits),
             "wp_statuses": dict(self.wp_statuses),
@@ -1545,7 +1749,8 @@ class PostCampaignPipeline:
             project_root: Path | str | None = None) -> HandoffReport:
         """Run every configured stage and return a :class:`HandoffReport`."""
         root = Path(project_root or journal.project_root).expanduser().resolve()
-        report = HandoffReport(campaign_id=journal.campaign_id)
+        report = HandoffReport(campaign_id=journal.campaign_id,
+                               status=str(journal.status or ""))
         if journal.plan is not None:
             report.is_git = bool(journal.plan.is_git)
         # CAM-07: report the actual checked-out branch for a git repo (never

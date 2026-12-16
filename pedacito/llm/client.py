@@ -1005,6 +1005,15 @@ class LLMClient(
         if response is not None:
             _close(response)
 
+    def reset_cancel(self) -> None:
+        """Clear the client's own Stop flag without touching a caller-owned
+        cancellation token.
+
+        Used when a warm server starts a fresh request after an earlier cancel;
+        ``_await_shared_cooldown``'s pre-check still honours any in-flight
+        ``cancel_event`` token so real cancellations remain instant."""
+        self._cancel.clear()
+
     def set_cancel_event(self, event) -> None:
         """Install the cancellation token for this client (GUI job Stop)."""
         self.cancel_event = event

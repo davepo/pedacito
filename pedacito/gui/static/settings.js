@@ -65,6 +65,12 @@ import {
       if (f && typeof f.revision === 'string') X.revisions[k] = f.revision;
     });
   }
+  PDC.syncSettingsRevision = function (which, rev) {
+    if (X && rev) {
+      if (!X.revisions) X.revisions = {};
+      X.revisions[which || 'user'] = rev;
+    }
+  };
   function setSettingsData(d) {
     if (!X) return;
     X.data = d;
@@ -333,63 +339,90 @@ import {
         })));
   }
 
-  function save(payload, url, okMsg) {
-    var req = withExpectedRevision(payload, url);
-    var structured = !!CAS_URLS[url];
-    return PDC.api(url, req).then(function (j) {
-      if (!j || !j.ok) {
-        if (j && j._status === 409 && j.stale && url === '/api/settings/raw') {
-          var targetWhich = (payload && payload.file) || X.which;
-          if (!X.rawDraft) X.rawDraft = {};
-          X.rawDraft[targetWhich] = (payload && payload.text) || '';
-          X.rawConflict = {
-            which: targetWhich,
-            detail: j.detail || 'The config file changed since you loaded it.',
-            expectedRevision: j.expected_revision || '',
-            currentRevision: j.current_revision || '',
-            currentText: j.current_text || '',
-            submittedText: j.submitted_text || ((payload && payload.text) || ''),
-            showCompare: true,
-          };
-          render();
-          PDC.toast(X.rawConflict.detail, true);
-          return j;
-        }
-        if (j && j._status === 409 && structured) {
-          var which = (payload && payload.file) || X.which;
-          X.conflict = {
-            url: url,
-            which: which,
-            detail: j.detail || t('settings.conflict.detail', null, 'The config file changed since you loaded it. Reload before saving.'),
-            expectedRevision: j.expected_revision || (req && req.expected_revision) || fileRevision(which) || '',
-            currentRevision: j.current_revision || '',
-          };
-          render();
-          PDC.toast(X.conflict.detail, true);
-          return j;
-        }
-        PDC.toast((j && j.detail) || 'could not save', true);
-        return j || { ok: false };
+  var revisionWaiters = [];
+  function trackRevisionWrite(promise) {
+    if (!promise || typeof promise.then !== 'function') {
+      return Promise.resolve(null);
+    }
+    var tracked = promise.then(function (j) {
+      if (j && j.ok && typeof j.revision === 'string' && j.revision && X) {
+        if (!X.revisions) X.revisions = {};
+        X.revisions.user = j.revision;
       }
-      X.rawConflict = null;
-      X.conflict = null;
-      if (X.rawDraft) X.rawDraft[X.which] = null;
-      setSettingsData(j); X.pending = {};
-      if (PDC.S && PDC.S.status) {
-        if (typeof j.persona_pack === 'string') PDC.S.status.persona_pack = j.persona_pack;
-        else if (j.resolved && j.resolved.persona_pack) PDC.S.status.persona_pack = j.resolved.persona_pack.value || 'default';
-        if (Array.isArray(j.persona_packs)) PDC.S.status.persona_packs = j.persona_packs;
-        if (j.persona_labels && typeof j.persona_labels === 'object') PDC.S.status.persona_labels = j.persona_labels;
-        if (typeof j.picard_mode === 'boolean') PDC.S.status.picard_mode = j.picard_mode;
-        else if (j.resolved && j.resolved.picard_mode) PDC.S.status.picard_mode = !!j.resolved.picard_mode.value;
-        if (typeof j.show_update_reminder === 'boolean') PDC.S.status.show_update_reminder = j.show_update_reminder;
-        else if (j.resolved && j.resolved.show_update_reminder) PDC.S.status.show_update_reminder = !!j.resolved.show_update_reminder.value;
-      }
-      pickDefaults(); render();
-      PDC.toast(okMsg || 'Saved.' + (j.reload_pending ? ' Applies after the running job.' : ''));
-      try { localStorage.setItem('pedacito_settings_sync', String(Date.now())); } catch (e) {}
-      PDC.refreshState();
       return j;
+    }, function () { return null; });
+    var clear = function () {
+      var i = revisionWaiters.indexOf(tracked);
+      if (i >= 0) revisionWaiters.splice(i, 1);
+    };
+    revisionWaiters.push(tracked);
+    tracked.then(clear, clear);
+    return tracked;
+  }
+  function waitForRevisionWrites() {
+    if (!revisionWaiters.length) return Promise.resolve();
+    return Promise.all(revisionWaiters.slice()).then(function () {}, function () {});
+  }
+
+  function save(payload, url, okMsg) {
+    return waitForRevisionWrites().then(function () {
+      var req = withExpectedRevision(payload, url);
+      var structured = !!CAS_URLS[url];
+      return PDC.api(url, req).then(function (j) {
+        if (!j || !j.ok) {
+          if (j && j._status === 409 && j.stale && url === '/api/settings/raw') {
+            var targetWhich = (payload && payload.file) || X.which;
+            if (!X.rawDraft) X.rawDraft = {};
+            X.rawDraft[targetWhich] = (payload && payload.text) || '';
+            X.rawConflict = {
+              which: targetWhich,
+              detail: j.detail || 'The config file changed since you loaded it.',
+              expectedRevision: j.expected_revision || '',
+              currentRevision: j.current_revision || '',
+              currentText: j.current_text || '',
+              submittedText: j.submitted_text || ((payload && payload.text) || ''),
+              showCompare: true,
+            };
+            render();
+            PDC.toast(X.rawConflict.detail, true);
+            return j;
+          }
+          if (j && j._status === 409 && structured) {
+            var which = (payload && payload.file) || X.which;
+            X.conflict = {
+              url: url,
+              which: which,
+              detail: j.detail || t('settings.conflict.detail', null, 'The config file changed since you loaded it. Reload before saving.'),
+              expectedRevision: j.expected_revision || (req && req.expected_revision) || fileRevision(which) || '',
+              currentRevision: j.current_revision || '',
+            };
+            render();
+            PDC.toast(X.conflict.detail, true);
+            return j;
+          }
+          PDC.toast((j && j.detail) || 'could not save', true);
+          return j || { ok: false };
+        }
+        X.rawConflict = null;
+        X.conflict = null;
+        if (X.rawDraft) X.rawDraft[X.which] = null;
+        setSettingsData(j); X.pending = {};
+        if (PDC.S && PDC.S.status) {
+          if (typeof j.persona_pack === 'string') PDC.S.status.persona_pack = j.persona_pack;
+          else if (j.resolved && j.resolved.persona_pack) PDC.S.status.persona_pack = j.resolved.persona_pack.value || 'default';
+          if (Array.isArray(j.persona_packs)) PDC.S.status.persona_packs = j.persona_packs;
+          if (j.persona_labels && typeof j.persona_labels === 'object') PDC.S.status.persona_labels = j.persona_labels;
+          if (typeof j.picard_mode === 'boolean') PDC.S.status.picard_mode = j.picard_mode;
+          else if (j.resolved && j.resolved.picard_mode) PDC.S.status.picard_mode = !!j.resolved.picard_mode.value;
+          if (typeof j.show_update_reminder === 'boolean') PDC.S.status.show_update_reminder = j.show_update_reminder;
+          else if (j.resolved && j.resolved.show_update_reminder) PDC.S.status.show_update_reminder = !!j.resolved.show_update_reminder.value;
+        }
+        pickDefaults(); render();
+        PDC.toast(okMsg || 'Saved.' + (j.reload_pending ? ' Applies after the running job.' : ''));
+        try { localStorage.setItem('pedacito_settings_sync', String(Date.now())); } catch (e) {}
+        PDC.refreshState();
+        return j;
+      });
     }).catch(function (e) {
       var detail = (e && e.message) || 'Could not reach the GUI server.';
       PDC.toast(detail, true);
@@ -683,7 +716,10 @@ import {
     var langSel = h('select', { class: 'small', title: t('settings.language_hint', null, 'Choose the language for menus and messages.') },
       langCodes.map(function (code) { return h('option', { value: code, text: LANG_NAMES[code] || code }); }));
     langSel.value = langCodes.indexOf(PDC.lang) >= 0 ? PDC.lang : 'en';
-    langSel.addEventListener('change', function () { if (PDC.setLang) PDC.setLang(langSel.value, true); });
+    langSel.addEventListener('change', function () {
+      if (!PDC.setLang) return;
+      trackRevisionWrite(PDC.setLang(langSel.value, true));
+    });
     var replyVal = (d.resolved && d.resolved.llm_reply_language && d.resolved.llm_reply_language.value) || 'match_ui';
     var replySel = h('select', { class: 'small', title: t('settings.llm_reply_language_hint', null, 'Language the model writes its prose explanations in.') },
       h('option', { value: 'match_ui', text: t('settings.reply_lang.match_ui', null, 'Match UI (match_ui)') }),
@@ -733,7 +769,7 @@ import {
       onchange: function (e) {
         var on = !!e.target.checked;
         if (!PDC.setHighContrast) return;
-        PDC.setHighContrast(on).then(function (j) {
+        trackRevisionWrite(PDC.setHighContrast(on)).then(function (j) {
           if (!j || !j.ok) { hcChk.checked = !on; if (PDC.toast) PDC.toast(t('settings.high_contrast_failed', null, 'Could not change high contrast.'), true); return; }
           if (PDC.toast) PDC.toast(on ? t('settings.high_contrast_on', null, 'High contrast on: WCAG AAA for every theme.') : t('settings.high_contrast_off', null, 'High contrast off.'));
         });

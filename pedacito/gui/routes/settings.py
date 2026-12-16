@@ -933,9 +933,11 @@ def _theme(q, body):
     """Persist the GUI colorscheme in the user config. Cosmetic only: no
     project reload, no jobs touched."""
     try:
-        return 200, {"ok": True, **settings_api.save_theme(
+        res = settings_api.save_theme(
             str(body.get("gui_theme", "")),
-            expected_revision=_expected_rev(body))}
+            expected_revision=_expected_rev(body))
+        return 200, {"ok": True, **res,
+                     "revision": res.get("revision", "")}
     except settings_api.RawConfigConflictError as e:
         return _conflict_reply(e)
     except ConfigError as e:
@@ -957,7 +959,9 @@ def _settings_language(q, body):
     project reload, no jobs touched."""
     try:
         res = settings_api.save_language(str((body or {}).get("language", "")))
-        return 200, {"ok": True, **res, "catalogs": i18n.all_catalogs()}
+        return 200, {"ok": True, **res,
+                     "revision": res.get("revision", ""),
+                     "catalogs": i18n.all_catalogs()}
     except ConfigError as e:
         return 400, {"ok": False, "detail": str(e)}
 
@@ -1013,8 +1017,10 @@ def _themes_high_contrast(q, body):
     raw = body.get("on", body.get("enabled"))
     if not isinstance(raw, bool):
         raise ConfigError("on must be true or false")
-    settings_api.save_high_contrast(raw)
-    return 200, _themes_payload()
+    res = settings_api.save_high_contrast(raw)
+    out = _themes_payload()
+    out["revision"] = res.get("revision", "")
+    return 200, out
 
 @post("/api/themes/save")
 def _themes_save(q, body):

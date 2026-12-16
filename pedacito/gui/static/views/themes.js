@@ -180,6 +180,77 @@ function _normalizeTokens(t) {
   return out;
 }
 
+// High-contrast (WCAG AAA) transform, mirroring pedacito/themes.py.
+const HC_TEXT_MIN_RATIO = 7.0;
+const HC_BORDER_MIN_RATIO = 3.0;
+const HC_TEXT_TOKENS = ['text', 'muted', 'accent', 'success', 'warning', 'danger'];
+const HC_SURFACES = ['bg', 'surface', 'surface_alt'];
+const HC_DARK_SURFACE_CAPS = { bg: 0.02, surface: 0.06, surface_alt: 0.12 };
+const HC_LIGHT_SURFACE_FLOORS = { bg: 0.98, surface: 0.95, surface_alt: 0.88 };
+const HC_LIGHTNESS_SLACK = 0.005;
+const HC_POLARITY_LUMINANCE = 0.179;
+
+function _pyRound(value) {
+  // Python round() uses round-half-to-even; channels are in [0, 1].
+  const floor = Math.floor(value);
+  const diff = value - floor;
+  if (diff > 0.5) return floor + 1;
+  if (diff < 0.5) return floor;
+  return floor % 2 === 0 ? floor : floor + 1;
+}
+
+function _fromHlsRounded(hVal, lightness, s) {
+  const cl = Math.min(1.0, Math.max(0.0, lightness));
+  const cs = Math.min(1.0, Math.max(0.0, s));
+  const [r, g, b] = hlsToRgb(hVal, cl, cs);
+  const byte = (c) => Math.max(0, Math.min(255, _pyRound(c * 255))).toString(16).padStart(2, '0');
+  return '#' + byte(r) + byte(g) + byte(b);
+}
+
+function _clampSurface(color, cap, floor) {
+  const [r, g, b] = hexToRgb(color);
+  const [hVal, lightness, s] = rgbToHls(r / 255, g / 255, b / 255);
+  let target = lightness;
+  if (cap !== null && cap !== undefined && lightness > cap + HC_LIGHTNESS_SLACK) target = cap;
+  if (floor !== null && floor !== undefined && lightness < floor - HC_LIGHTNESS_SLACK) target = floor;
+  return target === lightness ? color : _fromHlsRounded(hVal, target, s);
+}
+
+function _pushLightnessHC(color, surfaces, ratio, lighter) {
+  if (_meets(color, surfaces, ratio)) return color;
+  const [r, g, b] = hexToRgb(color);
+  const [hVal, lightness, s] = rgbToHls(r / 255, g / 255, b / 255);
+  const end = lighter ? 1.0 : 0.0;
+  const endColor = _fromHlsRounded(hVal, end, s);
+  if (!_meets(endColor, surfaces, ratio)) return lighter ? '#ffffff' : '#000000';
+  let failing = lightness;
+  let passing = end;
+  for (let i = 0; i < 48; i++) {
+    const mid = (failing + passing) / 2;
+    if (_meets(_fromHlsRounded(hVal, mid, s), surfaces, ratio)) passing = mid;
+    else failing = mid;
+  }
+  return _fromHlsRounded(hVal, passing, s);
+}
+
+function toHighContrast(rawTokens) {
+  const clean = _normalizeTokens(rawTokens);
+  const dark = relativeLuminance(clean.bg) < HC_POLARITY_LUMINANCE;
+  const out = { ...clean };
+  HC_SURFACES.forEach((key) => {
+    if (dark) out[key] = _clampSurface(clean[key], HC_DARK_SURFACE_CAPS[key], null);
+    else out[key] = _clampSurface(clean[key], null, HC_LIGHT_SURFACE_FLOORS[key]);
+  });
+  const surfaces = HC_SURFACES.map((key) => out[key]);
+  HC_TEXT_TOKENS.forEach((key) => {
+    out[key] = _pushLightnessHC(clean[key], surfaces, HC_TEXT_MIN_RATIO, dark);
+  });
+  out.border = _pushLightnessHC(clean.border, surfaces, HC_BORDER_MIN_RATIO, dark);
+  const result = {};
+  THEME_TOKEN_KEYS.forEach((key) => { result[key] = out[key]; });
+  return result;
+}
+
 function themeCssProperties(rawTokens, highContrast) {
   const t = _normalizeTokens(rawTokens);
   const hc = !!highContrast;
@@ -346,25 +417,49 @@ const THEME_CSS_KEYS = Object.keys(themeCssProperties({
 }));
 
 function auditThemeDraft(rawTokens, highContrast) {
-  const t = _normalizeTokens(rawTokens);
-  const css = themeCssProperties(t, highContrast);
-  const textMin = highContrast ? 7.0 : 4.5;
+  const hc = !!highContrast;
+  const t = hc ? toHighContrast(rawTokens) : _normalizeTokens(rawTokens);
+  const css = themeCssProperties(t, hc);
+  const textMin = hc ? 7.0 : 4.5;
+  const uiMin = 3.0;
   const checks = [];
   const surfs = [['bg', t.bg], ['surface', t.surface], ['surface_alt', t.surface_alt]];
   surfs.forEach(([sname, shex]) => {
-    ['text', 'muted', 'accent', 'success', 'warning', 'danger'].forEach((tok) => {
+    ['text', 'muted'].forEach((tok) => {
       checks.push({ pair: tok + ' on ' + sname, fg: t[tok], bg: shex, min: textMin });
     });
-    checks.push({ pair: 'border on ' + sname, fg: t.border, bg: shex, min: 3.0 });
+    checks.push({ pair: 'accent_text on ' + sname, fg: css['--accent-text'], bg: shex, min: textMin });
+    checks.push({ pair: 'danger_text on ' + sname, fg: css['--danger-text'], bg: shex, min: textMin });
+    checks.push({ pair: 'success_text on ' + sname, fg: css['--success-text'], bg: shex, min: textMin });
+    checks.push({ pair: 'warning_text on ' + sname, fg: css['--warning-text'], bg: shex, min: textMin });
+    checks.push({ pair: 'focus_ring on ' + sname, fg: css['--focus-ring'], bg: shex, min: uiMin });
+    checks.push({ pair: 'control_border on ' + sname, fg: css['--control-border'], bg: shex, min: uiMin });
+    checks.push({ pair: 'line2 on ' + sname, fg: css['--line2'], bg: shex, min: uiMin });
   });
-  checks.push({ pair: 'on-accent (accent-fg on accent)', fg: css['--accent-fg'], bg: t.accent, min: textMin });
-  checks.push({ pair: 'on-accent hover', fg: css['--accent-fg'], bg: css['--accent-hover'], min: textMin });
-  checks.push({ pair: 'on-danger (danger-fg on danger)', fg: css['--danger-fg'], bg: t.danger, min: textMin });
-  checks.push({ pair: 'on-danger hover', fg: css['--danger-fg'], bg: css['--danger-hover'], min: textMin });
-  checks.push({ pair: 'accent on selected', fg: t.accent, bg: css['--selected-bg'], min: textMin });
+  checks.push(
+    { pair: 'accent_fg on accent', fg: css['--accent-fg'], bg: t.accent, min: textMin },
+    { pair: 'accent_fg on accent_hover', fg: css['--accent-fg'], bg: css['--accent-hover'], min: textMin },
+    { pair: 'accent_fg on accent_active', fg: css['--accent-fg'], bg: css['--accent-active'], min: textMin },
+    { pair: 'danger_fg on danger', fg: css['--danger-fg'], bg: t.danger, min: textMin },
+    { pair: 'danger_fg on danger_hover', fg: css['--danger-fg'], bg: css['--danger-hover'], min: textMin },
+    { pair: 'danger_fg on danger_active', fg: css['--danger-fg'], bg: css['--danger-active'], min: textMin },
+    { pair: 'text on selected_bg', fg: t.text, bg: css['--selected-bg'], min: textMin },
+    { pair: 'selected_fg on selected_bg', fg: css['--selected-fg'], bg: css['--selected-bg'], min: textMin },
+    { pair: 'text on hover_bg', fg: t.text, bg: css['--hover-bg'], min: textMin },
+    { pair: 'text on active_bg', fg: t.text, bg: css['--active-bg'], min: textMin },
+    { pair: 'text on btn_bg', fg: t.text, bg: css['--btn-bg'], min: textMin },
+    { pair: 'text on btn_hover', fg: t.text, bg: css['--btn-hover'], min: textMin },
+    { pair: 'white on add_bg', fg: '#ffffff', bg: css['--add-bg'], min: textMin },
+    { pair: 'white on del_bg', fg: '#ffffff', bg: css['--del-bg'], min: textMin },
+    { pair: 'cyan on term_bg', fg: css['--cyan'], bg: css['--term-bg'], min: textMin },
+    { pair: 'rep on term_bg', fg: css['--rep'], bg: css['--term-bg'], min: textMin },
+    { pair: 'ansi_4 on term_bg', fg: css['--ansi-4'], bg: css['--term-bg'], min: textMin },
+    { pair: 'ansi_5 on term_bg', fg: css['--ansi-5'], bg: css['--term-bg'], min: textMin },
+    { pair: 'ansi_6 on term_bg', fg: css['--ansi-6'], bg: css['--term-bg'], min: textMin }
+  );
   return checks.map((c) => {
     const ratio = contrastRatio(c.fg, c.bg);
-    return { pair: c.pair, ratio, min: c.min, ok: ratio >= c.min };
+    return { pair: c.pair, fg: c.fg, bg: c.bg, ratio, min: c.min, ok: ratio >= c.min };
   });
 }
 
@@ -508,7 +603,8 @@ function buildThemeManagerUI(initial, st, callbacks) {
   };
 
   function updatePreviewCardStyles(tokens, hcOn) {
-    const css = themeCssProperties(tokens, !!hcOn);
+    const eff = hcOn ? toHighContrast(tokens) : tokens;
+    const css = themeCssProperties(eff, !!hcOn);
     Object.keys(css).forEach((k) => {
       previewCard.style.setProperty(k, css[k]);
     });
@@ -516,7 +612,8 @@ function buildThemeManagerUI(initial, st, callbacks) {
 
   function updateValidation() {
     const hcOn = !!(hcChk && hcChk.checked);
-    const results = auditThemeDraft(st.draft, hcOn);
+    const eff = hcOn ? toHighContrast(st.draft) : st.draft;
+    const results = auditThemeDraft(eff, hcOn);
     const failing = results.filter((r) => !r.ok);
     clear(valList);
     if (!failing.length) {
@@ -537,14 +634,15 @@ function buildThemeManagerUI(initial, st, callbacks) {
             text: f.ratio.toFixed(2) + ':1 < ' + f.min.toFixed(1) + ':1' })));
       });
     }
-    updatePreviewCardStyles(st.draft, hcOn);
+    updatePreviewCardStyles(eff, hcOn);
   }
 
   const previewDraft = () => {
     const hcOn = !!(hcChk && hcChk.checked);
+    const eff = hcOn ? toHighContrast(st.draft) : st.draft;
     st.hasDraft = true;
     document.documentElement.removeAttribute('data-theme');
-    applyThemeTokens(st.draft, nameInp.value.trim() || st.selected, {
+    applyThemeTokens(eff, nameInp.value.trim() || st.selected, {
       persist: false,
       highContrast: hcOn,
     });
@@ -833,4 +931,5 @@ export {
   snapshotThemeState,
   themeContrast,
   themeCssProperties,
+  toHighContrast,
 };

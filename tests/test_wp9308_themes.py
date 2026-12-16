@@ -219,6 +219,62 @@ def test_js_theme_engine_matches_python_engine_exactly():
     assert mid_dng_fg == "#05070a"
 
 
+@pytest.mark.skipif(_node() is None, reason="node is required for JS parity tests")
+def test_js_to_high_contrast_matches_python_for_all_presets():
+    samples = [themes.BUILTIN_THEMES[name] for name in EXPECTED_PRESETS]
+    js_out = json.loads(_run_themes_js(
+        f"{json.dumps(samples)}.map((t) => toHighContrast(t))"
+    ))
+    for name, js_tokens in zip(EXPECTED_PRESETS, js_out):
+        assert js_tokens == themes.to_high_contrast(themes.BUILTIN_THEMES[name]), name
+
+
+@pytest.mark.skipif(_node() is None, reason="node is required for JS parity tests")
+def test_js_audit_theme_draft_passes_all_presets_off_and_on():
+    samples = [themes.BUILTIN_THEMES[name] for name in EXPECTED_PRESETS]
+    js_out = json.loads(_run_themes_js(
+        f"{json.dumps(samples)}.map((t) => ["
+        "auditThemeDraft(t, false).filter((r) => !r.ok),"
+        "auditThemeDraft(t, true).filter((r) => !r.ok)])"
+    ))
+    for name, (off_failures, on_failures) in zip(EXPECTED_PRESETS, js_out):
+        assert off_failures == [], (name, "HC off", off_failures)
+        assert on_failures == [], (name, "HC on", on_failures)
+
+
+@pytest.mark.skipif(_node() is None, reason="node is required for JS parity tests")
+def test_js_audit_theme_draft_still_flags_broken_custom_palette_with_hc_off():
+    broken = {
+        "bg": "#808080", "surface": "#808080", "surface_alt": "#808080",
+        "text": "#777777", "muted": "#777777", "accent": "#777777",
+        "border": "#777777", "success": "#777777", "warning": "#777777",
+        "danger": "#777777",
+    }
+    failures = json.loads(_run_themes_js(
+        f"auditThemeDraft({json.dumps(broken)}, false).filter((r) => !r.ok)"
+    ))
+    assert failures, "auditor must not weaken when high contrast is off"
+    assert any(f["pair"] == "text on bg" for f in failures), failures
+
+
+@pytest.mark.skipif(_node() is None, reason="node is required for JS parity tests")
+def test_js_hc_derived_button_pairs_meet_aaa_unrounded():
+    samples = [themes.BUILTIN_THEMES[name] for name in EXPECTED_PRESETS]
+    js_css = json.loads(_run_themes_js(
+        f"{json.dumps(samples)}.map((t) => themeCssProperties(toHighContrast(t), true))"
+    ))
+    pairs = (
+        ("--accent-fg", "--accent"),
+        ("--accent-fg", "--accent-hover"),
+        ("--danger-fg", "--danger"),
+        ("--danger-fg", "--danger-hover"),
+    )
+    for name, props in zip(EXPECTED_PRESETS, js_css):
+        for fg_key, bg_key in pairs:
+            ratio = themes.contrast_ratio(props[fg_key], props[bg_key])
+            assert ratio >= 7.0, (name, fg_key, bg_key, props[fg_key], props[bg_key], ratio)
+
+
 def test_first_paint_theme_js_uses_wcag_luminance_and_aaa_rules_suppress_decor():
     theme_js = (STATIC / "theme.js").read_text(encoding="utf-8")
     assert "0.03928" in theme_js and "12.92" in theme_js and "2.4" in theme_js

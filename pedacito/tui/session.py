@@ -2227,13 +2227,20 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # Clear a stale internal Stop flag from a previous interrupted probe
         # before binding this run's token (the external token still controls
         # cancellation if it is already set).
-        flag = getattr(client, "_cancel", None)
-        clear = getattr(flag, "clear", None)
-        if callable(clear):
+        reset = getattr(client, "reset_cancel", None)
+        if callable(reset):
             try:
-                clear()
+                reset()
             except Exception:
                 pass
+        else:
+            flag = getattr(client, "_cancel", None)
+            clear = getattr(flag, "clear", None)
+            if callable(clear):
+                try:
+                    clear()
+                except Exception:
+                    pass
         event = getattr(self, "_cancel_event", None)
         if event is None:
             try:
@@ -2265,13 +2272,20 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                     pass
         except Exception:
             pass
-        flag = getattr(client, "_cancel", None)
-        clear = getattr(flag, "clear", None)
-        if callable(clear):
+        reset = getattr(client, "reset_cancel", None)
+        if callable(reset):
             try:
-                clear()
+                reset()
             except Exception:
                 pass
+        else:
+            flag = getattr(client, "_cancel", None)
+            clear = getattr(flag, "clear", None)
+            if callable(clear):
+                try:
+                    clear()
+                except Exception:
+                    pass
 
     def _ensure_client(self):
         if self.client is None:
@@ -2368,7 +2382,16 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         def _was_cancelled() -> bool:
             if self._worker_cancel_requested():
                 return True
-            for ev in (worker_ev, run_ev, getattr(self, "_cancel_event", None)):
+            sess_ev = None
+            try:
+                from .. import session_ctx
+                sess = session_ctx.current_session()
+                if sess is not None:
+                    sess_ev = getattr(sess, "cancel_event", None)
+            except Exception:
+                sess_ev = None
+            for ev in (worker_ev, run_ev, getattr(self, "_cancel_event", None),
+                       sess_ev):
                 try:
                     if ev is not None and ev.is_set():
                         return True
@@ -2384,17 +2407,25 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             if callable(warmup):
                 warmup()
             self._last_model_warning = ""
+        except llm_mod.CancelledError as exc:
+            # A cancelled warmup/check is never a model warning for the next
+            # turn; clear the stale client Stop flag only when this run still
+            # owns the token (never clobber a newer run's token).
+            if getattr(self, "_cancel_event", None) is run_ev:
+                self._reset_client_cancel_state()
+            raise llm_mod.CancelledError(
+                str(exc) or "Stopped by user.") from exc
         except llm_mod.LLMError as exc:
             if _was_cancelled():
-                # A Ctrl-C during model warmup/check is a cancellation, not
-                # a model warning for the next turn; clear the stale client
-                # Stop flag only when this run still owns the token (never
-                # clobber a newer run's cancellation token).
                 if getattr(self, "_cancel_event", None) is run_ev:
                     self._reset_client_cancel_state()
                 raise llm_mod.CancelledError(
                     str(exc) or "Stopped by user.") from exc
             warning = str(exc or "").strip()
+            # A detached/abandoned worker whose run token is no longer the
+            # active one must never write a stale warning onto a newer turn.
+            if getattr(self, "_cancel_event", None) is not run_ev:
+                return
             self._last_model_warning = warning
             self._append(f"model warning: {warning}", "error")
         except Exception:
@@ -2414,7 +2445,20 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         cancel_event = threading.Event()
         self._cancel_event = cancel_event
         self._cancel_started_at = 0.0
-        self._worker_cancel_events: dict[int, threading.Event] = {}
+        # Preserve cancel tokens for detached workers that are still running
+        # so their abandoned warmup/check cannot mistake a newer turn's token
+        # for its own; prune only entries whose threads have exited.
+        existing_events = dict(
+            getattr(self, "_worker_cancel_events", None) or {})
+        try:
+            alive_tids = {t.ident for t in threading.enumerate()
+                          if t.is_alive()}
+        except Exception:
+            alive_tids = set()
+        self._worker_cancel_events = {
+            tid: ev for tid, ev in existing_events.items()
+            if tid in alive_tids
+        }
         self._last_step_t = None
         try:
             self.cfg._cancel_event = cancel_event
@@ -2767,7 +2811,20 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self.clear_run_grants()
         self._reset_client_cancel_state()
         self._cancel_started_at = 0.0
-        self._worker_cancel_events: dict[int, threading.Event] = {}
+        # Drop only this finished worker's token; keep entries for detached
+        # workers that are still alive so they remain cancellable/identified.
+        worker = getattr(self, "_task_thread", None)
+        worker_tid = getattr(worker, "ident", None)
+        events = getattr(self, "_worker_cancel_events", None)
+        if not isinstance(events, dict):
+            self._worker_cancel_events = {}
+        elif worker_tid is not None:
+            try:
+                still_alive = bool(worker.is_alive())
+            except Exception:
+                still_alive = False
+            if not still_alive:
+                events.pop(worker_tid, None)
         self._poll_events(force=True)
         self._stop_watcher()
         self._restore_stream_capture()
@@ -2793,8 +2850,17 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 self.cfg.__dict__.pop("_rate_limit_pause_hook", None)
         except Exception:
             pass
+        run_cancel = getattr(self, "_cancel_event", None)
         if on_done is not None and not bool(getattr(self, "_quitting", False)):
             on_done(holder)
+        # Keep the cancellation token (and its set state) observable after a
+        # quit-time teardown, where callers assert the active worker's token
+        # was cancelled. Ordinary turn completion still clears its own token
+        # so a detached abandoned worker cannot mistake it for a newer turn's.
+        if not bool(getattr(self, "_quitting", False) or
+                    getattr(self, "_quit", False)):
+            if getattr(self, "_cancel_event", None) is run_cancel:
+                self._cancel_event = None
 
     def _poll_task(self) -> None:
         """Main-loop tick while a task runs: pump live redraws and, when the

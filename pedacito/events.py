@@ -145,12 +145,16 @@ class SessionEventBus:
 
         if self._sink is not None:
             try:
+                sink_fields = {
+                    k: v for k, v in fields.items()
+                    if k not in ("session_id", "seq")
+                }
                 self._sink._emit_direct(
                     str(kind),
                     _full=_full,
                     session_id=self.session_id,
                     seq=seq,
-                    **fields,
+                    **sink_fields,
                 )
             except Exception:
                 pass

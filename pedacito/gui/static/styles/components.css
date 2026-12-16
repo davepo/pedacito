@@ -560,7 +560,8 @@ body.modal-open #shell { opacity: .55; pointer-events: none; user-select: none; 
 }
 
 /* Telemetry footer internals & Shell alerts (extracted from app.css). */
-.tele-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; row-gap: 2px;
+.tele-row { display: flex; align-items: center; gap: 10px; flex-wrap: nowrap;
+  overflow-x: auto; scrollbar-width: thin;
   padding: 4px 12px; cursor: pointer; user-select: none; }
 .tele-row > * { flex: none; }
 .tele-row:hover { background: var(--surface-alt); }
@@ -574,7 +575,7 @@ body.modal-open #shell { opacity: .55; pointer-events: none; user-select: none; 
 .tele-bar.warm i { background: var(--warning); }
 .tele-bar.hot i { background: var(--danger); }
 .tele-drawer { border-bottom: 1px solid var(--border); background: var(--surface-alt);
-  padding: 8px 12px; }
+  padding: 8px 12px; max-height: min(22vh, 150px); overflow-y: auto; }
 .tele-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
   gap: 6px 18px; }
 .tele-grid > div { display: flex; flex-direction: column; min-width: 0; }

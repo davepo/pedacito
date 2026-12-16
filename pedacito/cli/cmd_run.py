@@ -860,8 +860,10 @@ def _ask_task_ok(args, cfg, tr, verify_passed, verify_ran: bool) -> bool:
         return False
     if verify_ran and verify_passed is False:
         return False
+    landed = bool(getattr(tr, "applied", False)
+                  or getattr(tr, "settled", False))
     if (getattr(args, "apply", False) and not _wants_review(args, cfg)
-            and not getattr(tr, "applied", False)
+            and not landed
             and not loop._is_noop(getattr(tr, "reply", "") or "")):
         if (getattr(tr, "results", []) or getattr(tr, "unaccepted", None)):
             return False
@@ -903,7 +905,8 @@ def _ask_verify_outcome(root, cfg, command: str, tr, *,
             getattr(tr, "reply", "") or "", root, getattr(tr, "idx", None))
         if banner:
             print("\n" + banner, file=sys.stderr)
-    if not command or not applied:
+    landed = bool(applied or getattr(tr, "settled", False))
+    if not command or not landed:
         return getattr(tr, "tests_ok", None), False
     print(f"\n[verify: running `{command}`]", file=sys.stderr)
     try:
@@ -991,6 +994,10 @@ def _strict_task_error(args, tr) -> str:
     if (strict and getattr(tr, "tests_ok", None) is False
             and not getattr(tr, "tests_preexisting_only", False)):
         return "strict: impacted tests still fail after the repair rounds"
+    if strict and getattr(tr, "unaccepted", None):
+        clauses = ", ".join(str(c) for c in tr.unaccepted[:8])
+        return (f"strict: {len(tr.unaccepted)} task clause(s) left "
+                f"unaccepted: {clauses}")
     return ""
 
 

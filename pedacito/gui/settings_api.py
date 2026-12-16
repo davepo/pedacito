@@ -311,6 +311,15 @@ def _read_text(path: Path) -> str:
         return ""
 
 
+def _file_revision(path: Path) -> str:
+    """Revision token of one config file's current on-disk contents."""
+    try:
+        exists = path.exists()
+    except OSError:
+        exists = False
+    return _config_revision(_read_text(path), exists)
+
+
 def _harden_user_paths() -> None:
     """Enforce the shared-machine permission floor (W071): ``0o700`` on the
     user config dir and state dir, ``0o600`` on ``config.toml`` and its
@@ -988,30 +997,55 @@ def _finalize_first_run_workspace() -> None:
     """Ensure workspace scaffolding (.git/info/exclude, .pedacitoignore) and
     clear stale first-run `vram_gb` bootstrap errors once config is valid."""
     from .. import workspace as workspace_mod
+
+    def _mentions_vram(value: object) -> bool:
+        return "vram_gb" in str(value if value is not None else "").lower()
+
+    def _failure_mentions_vram(failure: object) -> bool:
+        if not isinstance(failure, dict):
+            return False
+        return any(_mentions_vram(failure.get(key))
+                   for key in ("error", "detail", "summary"))
+
     with STATE.lock:
         root = STATE.root
-        if "vram_gb" in str(STATE.error or "").lower():
+        if _mentions_vram(STATE.error):
             STATE.error = ""
-        if isinstance(STATE.last_job_done, dict) and "vram_gb" in str(STATE.last_job_done.get("error") or "").lower():
+        if isinstance(STATE.last_job_done, dict) and _mentions_vram(
+                STATE.last_job_done.get("error")):
             STATE.last_job_done = None
             STATE.last_job_terminal_status = ""
         if isinstance(getattr(STATE, "messages", None), list):
             kept_live = [
                 m for m in STATE.messages
-                if not ("vram_gb" in str((m or {}).get("text") or "").lower()
+                if not (_mentions_vram((m or {}).get("text"))
                         and str((m or {}).get("role") or "") in ("system", "error"))
             ]
             if len(kept_live) != len(STATE.messages):
                 STATE.messages[:] = kept_live
+        cleared_state_failure = False
+        state_failure = getattr(STATE, "last_turn_failure", None)
+        if _failure_mentions_vram(state_failure):
+            STATE.last_turn_failure = None
+            cleared_state_failure = True
         rec = STATE.threads.get(STATE.thread_id) if isinstance(STATE.threads, dict) else None
+        thread_dirty = False
         if isinstance(rec, dict) and isinstance(rec.get("messages"), list):
             kept = [
                 m for m in rec["messages"]
-                if not ("vram_gb" in str((m or {}).get("text") or "").lower()
+                if not (_mentions_vram((m or {}).get("text"))
                         and str((m or {}).get("role") or "") in ("system", "error"))
             ]
             if len(kept) != len(rec["messages"]):
                 rec["messages"] = kept
+                thread_dirty = True
+        if isinstance(rec, dict):
+            rec_failure = rec.get("last_turn_failure")
+            if _failure_mentions_vram(rec_failure) or (
+                    cleared_state_failure and rec_failure is not None):
+                rec["last_turn_failure"] = None
+                thread_dirty = True
+            if thread_dirty:
                 STATE.save_active_thread(force=True)
     if root is not None:
         try:
@@ -1530,6 +1564,7 @@ def save_theme(name: str,
         text = current_text if not created else config_mod.TEMPLATE
         _write_config_locked(
             USER_CONFIG, settings.set_values(text, {"gui_theme": name}))
+        revision = _file_revision(USER_CONFIG)
     with STATE.lock:
         if STATE.cfg is not None:
             STATE.cfg.gui_theme = name
@@ -1547,7 +1582,7 @@ def save_theme(name: str,
     except (ValueError, OSError):
         pass
     return {"gui_theme": name, "themes": themes, "persisted": True,
-            "created": created}
+            "created": created, "revision": revision}
 
 
 def save_high_contrast(on: bool) -> dict:
@@ -1557,7 +1592,11 @@ def save_high_contrast(on: bool) -> dict:
     value = bool(on)
     created = not USER_CONFIG.exists()
     text = _read_text(USER_CONFIG) if not created else config_mod.TEMPLATE
-    write_config(USER_CONFIG, settings.set_values(text, {"gui_high_contrast": value}))
+    with _CONFIG_WRITE_LOCK:
+        _write_config_locked(
+            USER_CONFIG,
+            settings.set_values(text, {"gui_high_contrast": value}))
+        revision = _file_revision(USER_CONFIG)
     with STATE.lock:
         for cfg in (STATE.cfg, STATE._user_cfg, STATE._global_cfg):
             if cfg is not None:
@@ -1566,7 +1605,8 @@ def save_high_contrast(on: bool) -> dict:
         STATE._user_raw_prefs = None
         STATE._global_cfg_stamp = None
     themes_mod.set_high_contrast(value)
-    return {"gui_high_contrast": value, "persisted": True, "created": created}
+    return {"gui_high_contrast": value, "persisted": True, "created": created,
+            "revision": revision}
 
 
 def save_language(lang: str) -> dict:
@@ -1582,6 +1622,7 @@ def save_language(lang: str) -> dict:
             f"unknown language {raw!r}. Use one of: " + ", ".join(langs))
     with _CONFIG_WRITE_LOCK:
         res = i18n.save_user_language(raw)
+        revision = _file_revision(USER_CONFIG)
     code = res["language"]
     i18n.set_current_lang(code)
     with STATE.lock:
@@ -1596,7 +1637,8 @@ def save_language(lang: str) -> dict:
         STATE._global_cfg_stamp = None
     return {"language": code, "supported": langs,
             "persisted": bool(res.get("persisted", True)),
-            "created": bool(res.get("created", False))}
+            "created": bool(res.get("created", False)),
+            "revision": revision}
 
 
 # --- dual-GPU Scout + Architect pairing ---------------------------------------

@@ -1279,12 +1279,14 @@ function openCheckpointsDialog() {
     if (!extList || !extList.length) return;
     const box = h('div', { class: 'note-box small-text', style: 'margin-top:6px' });
     box.appendChild(h('b', {
-      text: PDC.t('gui.cp.external_pending', { n: extList.length },
-        'Pending external-file backups (' + extList.length + ' will be reverted on Restore):')
+      text: PDC.t('gui.cp.external_pending', { n: extList.length })
     }));
     extList.forEach((ex) => {
+      const actionLabel = ex.action === 'delete'
+        ? PDC.t('gui.cp.ext_remove_created')
+        : PDC.t('gui.cp.ext_restore_preimage');
       box.appendChild(h('div', { class: 'mono', style: 'margin-top:2px',
-        text: (ex.action === 'delete' ? '[remove created] ' : '[restore preimage] ') + (ex.target_path || '') }));
+        text: actionLabel + ' ' + (ex.target_path || '') }));
     });
     body.appendChild(box);
   }
@@ -1293,30 +1295,29 @@ function openCheckpointsDialog() {
     const cp = S.cp.items.find((c) => c.id === selected) || null;
     const extPending = (diff && diff.external_pending) || S.cp.external_pending || [];
     const name = h('input', { type: 'text', class: 'grow cp-name',
-      placeholder: 'name this checkpoint (e.g. before refactor)' });
+      placeholder: PDC.t('gui.cp.name_ph') });
     body.appendChild(h('div', { class: 'cp-tools' },
       name,
-      h('button', { class: 'small primary', text: '+ Checkpoint', onclick: () => {
+      h('button', { class: 'small primary', text: PDC.t('gui.cp.add_btn'), onclick: () => {
         const label = String(name.value || '').trim();
-        if (!label) { PDC.toast('Name the checkpoint first.', true); return; }
+        if (!label) { PDC.toast(PDC.t('gui.cp.name_required'), true); return; }
         PDC.api('/api/checkpoints/create', { label: label }).then((j) => {
-          PDC.toast(j.ok ? 'Checkpoint ' + j.checkpoint.id + ' recorded.'
-            : (j.detail || 'Could not create the checkpoint.'), !j.ok);
+          PDC.toast(j.ok ? PDC.t('gui.cp.created', { id: j.checkpoint.id })
+            : (j.detail || PDC.t('gui.cp.create_failed')), !j.ok);
           if (j.ok) { selected = j.checkpoint.id; fetchCheckpoints().then(loadDiff); }
         });
       } }),
-      h('button', { class: 'small', text: '\u21BB', title: 'reload the tree',
+      h('button', { class: 'small', text: '\u21BB', title: PDC.t('gui.cp.reload_title'),
         onclick: () => fetchCheckpoints().then(loadDiff) })));
     if (!S.cp.items.length) {
-      body.appendChild(h('div', { class: 'tip', text: 'No checkpoints yet. '
-        + 'One is recorded automatically after every Task, Auto step and New '
-        + 'scaffold, or make one above.' }));
+      body.appendChild(h('div', { class: 'tip', text: PDC.t('gui.cp.empty') }));
       if (extPending.length) {
         renderExternalPreview(extPending);
         body.appendChild(h('div', { class: 'cp-actions' },
-          h('button', { class: 'small danger', text: '\u21BA Revert Pending External Writes',
+          h('button', { class: 'small danger', text: '\u21BA ' + PDC.t('gui.cp.revert_external'),
             onclick: () => {
-              PDC.confirm('Revert ' + extPending.length + ' pending external file write(s)?', 'Revert', true)
+              PDC.confirm(PDC.t('gui.cp.revert_external_confirm', { n: extPending.length }),
+                PDC.t('gui.cp.revert'), true)
                 .then((ok) => { if (ok) restoreCheckpoint('__external__', null).then(renderBody); });
             } })));
       }
@@ -1334,10 +1335,14 @@ function openCheckpointsDialog() {
       });
       node.appendChild(h('span', { class: 'cp-mark', text: item.head ? '\u25CF' : (item.parent_id ? '\u25CB' : '\u25C7') }));
       node.appendChild(h('span', { class: 'cp-id mono', text: item.id }));
-      node.appendChild(h('span', { class: 'tag', text: item.mode || 'task' }));
-      node.appendChild(h('span', { class: 'cp-label ellip', text: item.label || '(untitled)' }));
+      const mode = item.mode || 'task';
+      node.appendChild(h('span', { class: 'tag',
+        text: PDC.t('gui.cp.mode.' + mode, null, mode) }));
+      node.appendChild(h('span', { class: 'cp-label ellip',
+        text: item.label || PDC.t('gui.cp.untitled') }));
       node.appendChild(h('span', { class: 'muted small-text cp-meta',
-        text: (item.files_changed || []).length + ' file(s) \u00B7 ' + cpTime(item.timestamp) }));
+        text: PDC.t('gui.cp.files_count', { count: (item.files_changed || []).length })
+          + ' \u00B7 ' + cpTime(item.timestamp) }));
       if (item.parent_id) {
         node.appendChild(h('span', { class: 'cp-parent muted small-text',
           text: '\u21B3 ' + item.parent_id }));
@@ -1348,40 +1353,41 @@ function openCheckpointsDialog() {
     if (!cp) return;
     body.appendChild(h('div', { class: 'cp-actions' },
       h('button', { class: 'small', text: against === 'parent'
-          ? 'Base: parent \u21C4' : 'Base: workspace \u21C4',
-        title: 'toggle the diff base',
+          ? PDC.t('gui.cp.base_parent') : PDC.t('gui.cp.base_workspace'),
+        title: PDC.t('gui.cp.toggle_base_title'),
         onclick: () => { against = against === 'parent' ? 'workspace' : 'parent'; diff = null; loadDiff(); } }),
-      h('button', { class: 'small danger', text: '\u21BA ' + PDC.t('gui.cp.restore_all', null, 'Restore Entire Workspace'),
+      h('button', { class: 'small danger', text: '\u21BA ' + PDC.t('gui.cp.restore_all'),
         onclick: () => {
-          let msg = PDC.t('gui.cp.restore_all_confirm', { id: cp.id },
-            'Restore the whole workspace to ' + cp.id + '?\n\n'
-            + 'Dirty changes are saved in a safety checkpoint first. Files '
-            + 'created after that checkpoint are removed.');
+          let msg = PDC.t('gui.cp.restore_all_confirm', { id: cp.id });
           if (extPending.length) {
-            msg += '\n\n' + PDC.t('gui.cp.restore_all_ext', { n: extPending.length },
-              'Also reverts ' + extPending.length + ' pending external file write(s).');
+            msg += '\n\n' + PDC.t('gui.cp.restore_all_ext', { n: extPending.length });
           }
-          PDC.confirm(msg, PDC.t('common.restore', null, 'Restore'), true)
+          PDC.confirm(msg, PDC.t('common.restore'), true)
             .then((ok) => { if (ok) restoreCheckpoint(cp.id, null).then(loadDiff); });
         } }),
-      h('button', { class: 'small primary', text: '\u2442 Branch Prompt From Here',
+      h('button', { class: 'small primary', text: '\u2442 ' + PDC.t('gui.cp.branch_here'),
         onclick: () => branchFromCheckpoint(cp, () => { if (cpModal) cpModal.close(); }) })));
     renderExternalPreview(extPending);
     if (!diff) {
-      body.appendChild(h('div', { class: 'tip', text: 'Loading diff\u2026' }));
+      body.appendChild(h('div', { class: 'tip', text: PDC.t('gui.cp.loading_diff') }));
       return;
     }
     const files = h('div', { class: 'cp-files' });
     const pre = h('pre', { class: 'cp-diff' });
+    const againstWord = against === 'parent'
+      ? PDC.t('gui.cp.against_parent')
+      : PDC.t('gui.cp.against_workspace');
     const emptyDiffMsg = diff.summary_only
-      ? ('Select a file above to load its diff (' + (diff.total_files || diff.count || (diff.files || []).length) + ' files changed).')
-      : (diff.diff || 'No differences against ' + against + '.');
+      ? PDC.t('gui.cp.select_file', {
+        count: diff.total_files || diff.count || (diff.files || []).length,
+      })
+      : (diff.diff || PDC.t('gui.cp.no_diff', { against: againstWord }));
     const showFile = (f) => {
       Array.from(files.children).forEach((row) => row.classList.remove('on'));
       if (f && f.row) f.row.classList.add('on');
       if (!f) { pre.textContent = emptyDiffMsg; return; }
       if (f.lazy && !f.diff) {
-        pre.textContent = 'Loading diff for ' + f.path + '\u2026';
+        pre.textContent = PDC.t('gui.cp.loading_file', { path: f.path });
         PDC.api('/api/checkpoints/diff?id=' + encodeURIComponent(cp.id)
           + '&against=' + against + '&file=' + encodeURIComponent(f.path)).then((j) => {
           if (j && j.ok) {
@@ -1389,31 +1395,32 @@ function openCheckpointsDialog() {
             f.added = j.added || 0;
             f.removed = j.removed || 0;
             f.lazy = false;
-            pre.textContent = f.diff || '(binary file or no textual diff)';
+            pre.textContent = f.diff || PDC.t('gui.cp.binary_no_diff');
           } else {
-            pre.textContent = (j && j.detail) || 'Could not load file diff.';
+            pre.textContent = (j && j.detail) || PDC.t('gui.cp.load_file_failed');
           }
         });
         return;
       }
-      pre.textContent = f.diff || '(binary file or no textual diff)';
+      pre.textContent = f.diff || PDC.t('gui.cp.binary_no_diff');
     };
-    files.appendChild(h('button', { class: 'cp-file-all small', text: 'All files ('
-      + (diff.changed_files || []).length + ')', onclick: () => showFile(null) }));
+    files.appendChild(h('button', { class: 'cp-file-all small',
+      text: PDC.t('gui.cp.all_files', { count: (diff.changed_files || []).length }),
+      onclick: () => showFile(null) }));
     (diff.files || []).forEach((f) => {
       const row = h('div', { class: 'cp-file' + (f.status === 'deleted' ? ' gone' : ''),
         title: f.path, onclick: () => showFile(f) });
       f.row = row;
-      row.appendChild(h('span', { class: 'cp-status ' + f.status, text: f.status }));
+      row.appendChild(h('span', { class: 'cp-status ' + f.status,
+        text: PDC.t('gui.cp.status.' + f.status, null, f.status) }));
       row.appendChild(h('span', { class: 'cp-path mono ellip', text: f.path }));
       row.appendChild(h('span', { class: 'muted small-text',
         text: '+' + (f.added || 0) + ' / -' + (f.removed || 0) }));
-      row.appendChild(h('button', { class: 'small', text: PDC.t('gui.cp.restore_selected', null, 'Restore Selected File'),
+      row.appendChild(h('button', { class: 'small', text: PDC.t('gui.cp.restore_selected'),
         onclick: (e) => {
           e.stopPropagation();
-          PDC.confirm(PDC.t('gui.cp.restore_selected_confirm', { path: f.path, id: cp.id },
-              'Restore only \u201c' + f.path + '\u201d from ' + cp.id + '?'),
-            PDC.t('gui.cp.restore_file', null, 'Restore file'), true).then((ok) => {
+          PDC.confirm(PDC.t('gui.cp.restore_selected_confirm', { path: f.path, id: cp.id }),
+            PDC.t('gui.cp.restore_file'), true).then((ok) => {
               if (ok) restoreCheckpoint(cp.id, [f.path]).then(loadDiff);
             });
         } }));
@@ -1430,8 +1437,8 @@ function openCheckpointsDialog() {
       || (S.cp.items.length ? S.cp.items[S.cp.items.length - 1].id : '');
     loadDiff();
   });
-  cpModal = PDC.modal(PDC.t('gui.cp.title', null, 'Checkpoints / Undo'), body,
-    [{ label: PDC.t('common.close', null, 'Close') }], { wide: true });
+  cpModal = PDC.modal(PDC.t('gui.cp.title'), body,
+    [{ label: PDC.t('common.close') }], { wide: true });
 }
 
 

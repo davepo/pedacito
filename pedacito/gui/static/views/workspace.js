@@ -1546,11 +1546,38 @@ function sessionPickItems(query) {
     String(x.label) + ' ' + String(x.detail)).toLowerCase().indexOf(want) >= 0).slice(0, 8));
 }
 
+const RESTART_POLL_INTERVAL_MS = 250;
+const RESTART_POLL_TIMEOUT_MS = 15000;
+function pollServerAfterRestart() {
+  const started = Date.now();
+  const poll = () => {
+    PDC.api('/api/state').then((j) => {
+      if (j && j._status === 200) {
+        window.location.reload();
+        return;
+      }
+      retry();
+    }, retry);
+  };
+  const retry = () => {
+    if (Date.now() - started >= RESTART_POLL_TIMEOUT_MS) {
+      S.ui.restarting = false;
+      emit();
+      PDC.toast(PDC.t('gui.update.restart_timeout', null,
+        'Pedacito did not reconnect in time. Reload the page to try again.'), true);
+      return;
+    }
+    setTimeout(poll, RESTART_POLL_INTERVAL_MS);
+  };
+  setTimeout(poll, RESTART_POLL_INTERVAL_MS);
+}
+
 function UpdateBanner() {
   const info = S.status.update;
   const run = S.status.update_run || {};
   const manual = S.ui.updateManual || '';
   const dismissed = S.ui.updateDismissed;
+  const restarting = !!S.ui.restarting;
   const showBanner = !!(info && info.update_available
     && (!dismissed || isNewerVersion(info.latest, dismissed)));
   const showRun = !S.ui.updateRunHidden
@@ -1567,9 +1594,28 @@ function UpdateBanner() {
       }
     }, () => PDC.toast('Could not start the upgrade.', true));
   };
+  const beginRestarting = () => {
+    S.ui.restarting = true;
+    emit();
+    PDC.toast(PDC.t('gui.update.restarting', null, 'Restarting Pedacito…'));
+    pollServerAfterRestart();
+  };
   const restart = () => {
+    if (S.ui.restarting) return;
+    S.ui.restarting = true;
+    emit();
     PDC.api('/api/update/restart', {}).then((j) => {
-      if (!j.ok) PDC.toast(j.detail || 'Could not restart.', true);
+      if (!j || !j.ok) {
+        S.ui.restarting = false;
+        emit();
+        PDC.toast((j && j.detail) || 'Could not restart.', true);
+        return;
+      }
+      beginRestarting();
+    }).catch(() => {
+      // POSIX re-exec closes the HTTP socket before the new process listens;
+      // treat that expected disconnect as a restart in progress.
+      beginRestarting();
     });
   };
   const stopUpgrade = () => {
@@ -1581,7 +1627,8 @@ function UpdateBanner() {
   const runLabel = run.running ? PDC.t('gui.update.upgrading', null, 'Upgrading\u2026')
     : run.ok === true ? PDC.t('gui.update.finished', null, 'Upgrade finished')
     : run.ok === false ? PDC.t('gui.update.failed', null, 'Upgrade failed') : PDC.t('gui.update.upgrade', null, 'Upgrade');
-  const runNote = run.running ? (run.command || []).join(' ')
+  const runNote = restarting ? PDC.t('gui.update.restarting', null, 'Restarting Pedacito…')
+    : run.running ? (run.command || []).join(' ')
     : run.ok === true ? PDC.t('gui.update.restart_note', null, 'Restart Pedacito to run the new version.')
     : run.ok === false ? (run.detail || PDC.t('gui.update.see_output', null, 'See the output below.'))
     : manual;
@@ -1591,7 +1638,7 @@ function UpdateBanner() {
         <div class="update-head">
           <span>\u2B06 ${PDC.t('gui.update.available', { version: info.latest }, 'Pedacito v' + info.latest + ' is available')}</span>
           <span class="grow">${PDC.t('gui.update.current', { version: info.current }, '(you have ' + info.current + ')')}</span>
-          <button class="small primary" disabled=${!!run.running}
+          <button class="small primary" disabled=${!!run.running || restarting}
                   title=${PDC.t('gui.update.run_title', null, 'run the detected upgrade command')}
                   onClick=${startUpgrade}>${PDC.t('gui.update.btn', null, 'Update')}</button>
           <button class="ghost small" title=${PDC.t('gui.update.dismiss_title', null, 'hide this notice until a newer release')}
@@ -1603,7 +1650,7 @@ function UpdateBanner() {
             <span>${runLabel}</span>
             <span class="grow">${runNote}</span>
             ${run.ok === true && !run.running ? html`
-              <button class="small primary" onClick=${restart}>${PDC.t('gui.update.restart', null, 'Restart Pedacito')}</button>` : null}
+              <button class="small primary" disabled=${restarting} onClick=${restart}>${restarting ? PDC.t('gui.update.restarting', null, 'Restarting Pedacito…') : PDC.t('gui.update.restart', null, 'Restart Pedacito')}</button>` : null}
             ${run.running ? html`
               <button class="small danger" disabled=${!!run.cancelling}
                       title=${PDC.t('gui.update.stop_title', null, 'stop the upgrade process and its children')}

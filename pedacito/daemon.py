@@ -832,6 +832,39 @@ class DaemonServer:
         for ws in sessions:
             if ws.state != "closed":
                 ws.state = "draining"
+        # SH1-F4: signal cancellation on every session BEFORE denying pending
+        # permissions, so a worker woken from `waiting_permission` observes the
+        # cancel token and stops immediately instead of issuing extra steps.
+        for ws in sessions:
+            ctx = getattr(ws, "ctx", None)
+            if ctx is None:
+                continue
+            cancel_fn = getattr(ctx, "cancel", None)
+            try:
+                if callable(cancel_fn):
+                    cancel_fn("daemon shutdown")
+                else:
+                    event = getattr(ctx, "cancel_event", None)
+                    setter = getattr(event, "set", None)
+                    if callable(setter):
+                        setter()
+            except (OSError, RuntimeError, ValueError) as exc:
+                logger.debug("Could not cancel session context: %s", exc)
+                try:
+                    event = getattr(ctx, "cancel_event", None)
+                    setter = getattr(event, "set", None)
+                    if callable(setter):
+                        setter()
+                except Exception:
+                    pass
+            client = getattr(ctx, "client", None)
+            if client is not None:
+                client_cancel = getattr(client, "cancel", None)
+                if callable(client_cancel):
+                    try:
+                        client_cancel()
+                    except Exception as exc:
+                        logger.debug("Could not cancel session client: %s", exc)
         # WP-5104: unblock any worker parked on a permission prompt (local or
         # relay) immediately, so shutdown never hangs on Windows or POSIX while
         # a headless session waits for a remote approve/deny that will never
