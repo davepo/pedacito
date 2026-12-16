@@ -1497,6 +1497,7 @@ class State:
         self._lazy_index_lock = threading.Lock()
         self.profile_request = ""
         self.index_gen = 0
+        self._monorepo_cache: tuple[str, str, dict[str, Any]] | None = None
         # auto-detected `.pedacito/index.db` metadata (see `set_root`):
         # {"indexed": bool, "files": n, "chunks": n, "time": mtime}
         self.index_meta: dict = detect_index_meta(self.root)
@@ -5032,6 +5033,21 @@ class State:
                 dir_mtime = 0
         return f"{gen}:{n}:{dir_mtime}"
 
+    def monorepo_info(self, root: Path | None = None, sig: str = "") -> dict[str, Any]:
+        """Cached static monorepo package discovery for `root` keyed by `sig`."""
+        empty = {"tools": [], "packages": [], "workspaces": []}
+        if root is None:
+            return empty
+        root_key = str(root)
+        with self.lock:
+            cached = self._monorepo_cache
+        if cached is not None and cached[0] == root_key and cached[1] == sig:
+            return dict(cached[2])
+        info = workspace.discover_monorepo_packages(root)
+        with self.lock:
+            self._monorepo_cache = (root_key, sig, info)
+        return dict(info)
+
     def usage_snapshot(self) -> dict:
         """Fast in-memory usage snapshot for SSE `usage` events (no disk I/O)."""
         with self.lock:
@@ -5087,6 +5103,8 @@ class State:
         # Runner detection walks test files, so it runs here, outside the
         # state lock; lite polls never block on cold rglob walks.
         detected_cmd = self.detected_test_command(background_cold=lite)
+        files_sig = self.files_signature()
+        monorepo_info = self.monorepo_info(root, files_sig)
 
         # Build calibration + enriched profile_catalog together inside the
         # builder so shared `_status_extras` cache entries are never mutated
@@ -5337,7 +5355,9 @@ class State:
                 "index_chunks": (len(idx.chunks) if idx is not None
                                  else meta["chunks"]),
                 "index_time": meta["time"],
-                "files_sig": self.files_signature(),
+                "files_sig": files_sig,
+                "monorepo": monorepo_info,
+                "monorepo_packages": list(monorepo_info.get("packages") or []),
                 "job": job_payload,
                 # W089: canonical last-run outcome persisted after `job_payload`
                 # empties -- the top bar, activity pane, tab badge and hidden-tab

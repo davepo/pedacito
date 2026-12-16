@@ -829,11 +829,178 @@ function runAutoAnyway() {
   send(true);
 }
 
-// ---- workspace panel loaders & tabs -----------------------------------------
+// ---- workspace panel loaders & virtualization helpers ----------------------
+function computeVirtualWindow(opts) {
+  const o = opts || {};
+  const totalCount = Math.max(0, Math.floor(Number(o.totalCount) || 0));
+  const rowHeight = Math.max(1, Number(o.rowHeight) || 24);
+  const viewportHeight = Math.max(rowHeight, Number(o.viewportHeight) || 360);
+  const overscan = Math.max(0, Math.floor(o.overscan == null ? 12 : Number(o.overscan)));
+  const totalHeight = totalCount * rowHeight;
+  const maxScroll = Math.max(0, totalHeight - viewportHeight);
+  const scrollTop = Math.max(0, Math.min(maxScroll, Number(o.scrollTop) || 0));
+  const visibleCount = Math.max(1, Math.ceil(viewportHeight / rowHeight));
+  const firstVisible = Math.floor(scrollTop / rowHeight);
+  const start = totalCount ? Math.max(0, Math.min(totalCount - 1, firstVisible - overscan)) : 0;
+  const end = totalCount ? Math.min(totalCount, firstVisible + visibleCount + overscan) : 0;
+  return {
+    start,
+    end,
+    topPad: start * rowHeight,
+    bottomPad: Math.max(0, (totalCount - end) * rowHeight),
+    totalHeight,
+    visibleCount,
+    scrollTop,
+    rowHeight,
+  };
+}
+
+function captureScrollAnchor(rows, scrollTop, rowHeight, getId) {
+  if (!Array.isArray(rows) || !rows.length) {
+    return { id: '', offset: 0, index: 0 };
+  }
+  const rh = Math.max(1, Number(rowHeight) || 24);
+  const st = Math.max(0, Number(scrollTop) || 0);
+  const idx = Math.max(0, Math.min(rows.length - 1, Math.floor(st / rh)));
+  const idFn = typeof getId === 'function' ? getId : (r) => (r && r.id) || '';
+  return {
+    id: idFn(rows[idx]) || '',
+    offset: Math.max(0, st - idx * rh),
+    index: idx,
+  };
+}
+
+function resolveAnchoredScrollTop(rows, anchor, prevScrollTop, rowHeight, viewportHeight, getId, fallbackId) {
+  if (!Array.isArray(rows) || !rows.length) return 0;
+  const rh = Math.max(1, Number(rowHeight) || 24);
+  const vh = Math.max(rh, Number(viewportHeight) || 360);
+  const maxScroll = Math.max(0, rows.length * rh - vh);
+  const idFn = typeof getId === 'function' ? getId : (r) => (r && r.id) || '';
+  if (anchor && anchor.id) {
+    const idx = rows.findIndex((r) => idFn(r) === anchor.id);
+    if (idx >= 0) {
+      const off = Math.max(0, Number(anchor.offset) || 0);
+      return Math.max(0, Math.min(maxScroll, idx * rh + off));
+    }
+  }
+  if (fallbackId) {
+    const fbIdx = rows.findIndex((r) => idFn(r) === fallbackId);
+    if (fbIdx >= 0) {
+      const prev = Math.max(0, Math.min(maxScroll, Number(prevScrollTop) || 0));
+      const rowTop = fbIdx * rh;
+      if (rowTop >= prev && rowTop + rh <= prev + vh) return prev;
+      return Math.max(0, Math.min(maxScroll, rowTop));
+    }
+  }
+  return Math.max(0, Math.min(maxScroll, Number(prevScrollTop) || 0));
+}
+
+function ensureIndexVisible(index, scrollTop, viewportHeight, rowHeight) {
+  const rh = Math.max(1, Number(rowHeight) || 24);
+  const vh = Math.max(rh, Number(viewportHeight) || 360);
+  const idx = Math.max(0, Math.floor(Number(index) || 0));
+  const st = Math.max(0, Number(scrollTop) || 0);
+  const rowTop = idx * rh;
+  const rowBottom = rowTop + rh;
+  if (rowTop < st) return rowTop;
+  if (rowBottom > st + vh) return Math.max(0, rowBottom - vh);
+  return st;
+}
+
+function remapTreePath(path, oldPath, newPath) {
+  const p = String(path || '');
+  const o = String(oldPath || '').replace(/^\/+|\/+$/g, '');
+  const n = String(newPath || '').replace(/^\/+|\/+$/g, '');
+  if (!p || !o || !n) return p;
+  if (p === o) return n;
+  if (p.startsWith(o + '/')) return n + p.slice(o.length);
+  return p;
+}
+
+function _remapTreeNodeId(nodeId, oldPath, newPath) {
+  const id = String(nodeId || '');
+  if (id.startsWith('f:')) return 'f:' + remapTreePath(id.slice(2), oldPath, newPath);
+  if (id.startsWith('d:')) return 'd:' + remapTreePath(id.slice(2), oldPath, newPath);
+  return id;
+}
+
+function reconcileTreeRename(state, oldPath, newPath) {
+  const st = state || {};
+  const o = String(oldPath || '').replace(/^\/+|\/+$/g, '');
+  const n = String(newPath || '').replace(/^\/+|\/+$/g, '');
+  const nextExpanded = new Set();
+  const prevExpanded = st.expandedDirs instanceof Set ? st.expandedDirs : new Set();
+  prevExpanded.forEach((dir) => nextExpanded.add(remapTreePath(dir, o, n)));
+  if (n && n.indexOf('/') >= 0) {
+    const parts = n.split('/');
+    for (let i = 1; i < parts.length; i += 1) {
+      nextExpanded.add(parts.slice(0, i).join('/'));
+    }
+  }
+  const prevAnchor = st.scrollAnchor && typeof st.scrollAnchor === 'object' ? st.scrollAnchor : null;
+  const nextAnchor = prevAnchor
+    ? { ...prevAnchor, id: _remapTreeNodeId(prevAnchor.id, o, n) }
+    : null;
+  const nextFiles = Array.isArray(st.files)
+    ? st.files.map((rel) => remapTreePath(rel, o, n))
+    : st.files;
+  return {
+    ...st,
+    files: nextFiles,
+    selectedId: _remapTreeNodeId(st.selectedId || '', o, n),
+    scrollAnchor: nextAnchor,
+    expandedDirs: nextExpanded,
+  };
+}
+
+function stepLinearSelection(rows, currentId, key, getId) {
+  if (!Array.isArray(rows) || !rows.length) return null;
+  const idFn = typeof getId === 'function' ? getId : (r) => (r && r.id) || '';
+  const curIdx = currentId ? rows.findIndex((r) => idFn(r) === currentId) : -1;
+  let nextIdx = curIdx >= 0 ? curIdx : 0;
+  if (key === 'Home') nextIdx = 0;
+  else if (key === 'End') nextIdx = rows.length - 1;
+  else if (key === 'ArrowDown') nextIdx = curIdx < 0 ? 0 : Math.min(rows.length - 1, curIdx + 1);
+  else if (key === 'ArrowUp') nextIdx = curIdx < 0 ? rows.length - 1 : Math.max(0, curIdx - 1);
+  else return null;
+  return { index: nextIdx, id: idFn(rows[nextIdx]) || '' };
+}
+
+function renameWorkspaceFile(oldRel, newRel) {
+  if (!S || !S.ws) return;
+  const o = String(oldRel || '').replace(/^\/+|\/+$/g, '');
+  const n = String(newRel || '').replace(/^\/+|\/+$/g, '');
+  if (!o || !n || o === n) return;
+  const next = reconcileTreeRename(S.ws, o, n);
+  S.ws.files = next.files || [];
+  if (Array.isArray(S.ws.indexed)) {
+    S.ws.indexed = S.ws.indexed.map((rel) => remapTreePath(rel, o, n));
+    S.ws.indexedSet = new Set(S.ws.indexed);
+  }
+  S.ws.selectedId = next.selectedId;
+  S.ws.scrollAnchor = next.scrollAnchor;
+  S.ws.expandedDirs = next.expandedDirs;
+  emit();
+}
+
 function loadFiles(force) {
   const epoch = RT.sessionEpoch;
   const sid = S.activeSessionId;
-  if (!S.status.root) { S.ws.files = []; S.ws.indexed = []; return Promise.resolve(); }
+  const curRoot = (S.status && S.status.root) || '';
+  if (S.ws._lastRoot !== curRoot) {
+    S.ws._lastRoot = curRoot;
+    S.ws.selectedId = '';
+    S.ws.expandedDirs = new Set();
+    S.ws.scrollTop = 0;
+    S.ws.scrollAnchor = null;
+  }
+  if (!curRoot) {
+    S.ws.files = [];
+    S.ws.indexed = [];
+    S.ws.monorepo = { tools: [], packages: [], workspaces: [] };
+    S.ws.packages = [];
+    return Promise.resolve();
+  }
   if (!force && S.ws.sig === (S.status.files_sig || '')) { emit(); return Promise.resolve(); }
   S.ws.loading = true; emit();
   return PDC.api(force ? '/api/files?refresh=1' : '/api/files').then((j) => {
@@ -845,6 +1012,8 @@ function loadFiles(force) {
     S.ws.indexedSet = new Set(S.ws.indexed);
     S.ws.sig = j.sig || '';
     S.ws.truncated = !!j.truncated;
+    S.ws.monorepo = j.monorepo || { tools: [], packages: [], workspaces: [] };
+    S.ws.packages = j.monorepo_packages || (S.ws.monorepo && S.ws.monorepo.packages) || [];
     emit();
     if (force) {
       // Explicit Files Refresh (?refresh=1) must also revalidate the preview
@@ -1230,15 +1399,18 @@ function sessionPickItems(query) {
 
 export {
   LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab,
-  WorkspacePromptTab, addMsg, askHow, buildIndex, collapseDone, composerHeightNow,
-  connect, dragChat, dragComposer, dragRight, dragTerm, fmtTime, helpClose,
+  WorkspacePromptTab, addMsg, askHow, buildIndex, captureScrollAnchor,
+  collapseDone, composerHeightNow, computeVirtualWindow, connect, dragChat,
+  dragComposer, dragRight, dragTerm, ensureIndexVisible, fmtTime, helpClose,
   helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles,
   loadPreview, loadSnapshot, markPlanGenerating, newThread, openProject, peek,
   placeDropdown, planIsComplete, previewSrc, reconcileMessages,
-  refreshLiveAgents, restoreBackup, runAsTaskFromConfirm, runAutoAnyway,
-  scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute,
-  setComposerH, setPostEditVerify, setPreviewPage, setPromptDraft,
-  setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop,
-  stopButtonLabel, stopButtonTitle, swapTranscript, switchSessionProfile, switchToTaskMode,
-  toggleComposer, useForceStopReady,
+  reconcileTreeRename, refreshLiveAgents, remapTreePath, renameWorkspaceFile,
+  resolveAnchoredScrollTop, restoreBackup, runAsTaskFromConfirm, runAutoAnyway,
+  scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents,
+  setAutoRoute, setComposerH, setPostEditVerify, setPreviewPage,
+  setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject,
+  startRun, stepLinearSelection, stop, stopButtonLabel, stopButtonTitle,
+  swapTranscript, switchSessionProfile, switchToTaskMode, toggleComposer,
+  useForceStopReady,
 };

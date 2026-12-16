@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -2005,3 +2006,450 @@ def _maintenance_unsafe_reason(root: Path, action: str) -> str:
     reason = str(body.get("error") or body.get("reason")
                  or f"daemon returned {status}")
     return f"cannot {verb} now: {reason}"
+
+
+# ------------------------------------------- static monorepo package discovery
+#
+# WP-9303: Detect pnpm (`pnpm-workspace.yaml` + `package.json`), nx (`nx.json`
+# + `project.json`), and turbo (`turbo.json` + `package.json` workspaces)
+# packages purely statically by reading YAML/JSON manifests. Never executes repo
+# code, never imports JS/TS config files, and never spawns package managers.
+
+_MONOREPO_SKIP_DIRS = frozenset({
+    ".git",
+    ".pedacito",
+    ".hg",
+    ".svn",
+    "node_modules",
+    ".pnpm-store",
+    ".nx",
+    ".turbo",
+    ".next",
+    ".nuxt",
+    ".output",
+    "dist",
+    "build",
+    "out",
+    "coverage",
+    "__pycache__",
+    ".pytest_cache",
+    ".venv",
+    "venv",
+})
+_MAX_MONOREPO_MANIFEST_BYTES = 1_048_576
+_MAX_MONOREPO_SCAN_DIRS = 5000
+_YAML_TAG_RE = re.compile(r"^(?:!!|!<|![A-Za-z0-9_.-]+(?:\s|$))")
+
+
+def _safe_read_manifest_text(root_resolved: Path, target: Path) -> str | None:
+    """Read a bounded manifest inside `root_resolved`, refusing symlinks/escapes."""
+    try:
+        if target.is_symlink() or security.is_junction_or_reparse(target):
+            return None
+        resolved = security.resolve_safe_path(root_resolved, target)
+        if not resolved.is_file():
+            return None
+        with resolved.open("rb") as fh:
+            raw = fh.read(_MAX_MONOREPO_MANIFEST_BYTES + 1)
+        if len(raw) > _MAX_MONOREPO_MANIFEST_BYTES or b"\x00" in raw[:4096]:
+            return None
+        return raw.decode("utf-8-sig", errors="replace")
+    except (security.SecurityError, OSError, ValueError, RuntimeError):
+        return None
+
+
+def _safe_load_json_manifest(root_resolved: Path, target: Path) -> dict[str, Any] | None:
+    text = _safe_read_manifest_text(root_resolved, target)
+    if text is None:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _strip_yaml_inline_comment(val: str) -> str:
+    """Strip unquoted `# ...` trailing YAML comments and unquote scalar strings."""
+    s = val.strip()
+    if not s:
+        return ""
+    if s[0] in ("'", '"'):
+        q = s[0]
+        buf: list[str] = []
+        i = 1
+        while i < len(s):
+            ch = s[i]
+            if q == '"' and ch == "\\" and i + 1 < len(s):
+                buf.append(s[i + 1])
+                i += 2
+                continue
+            if ch == q:
+                if q == "'" and i + 1 < len(s) and s[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                return "".join(buf)
+            buf.append(ch)
+            i += 1
+        return "".join(buf)
+    if _YAML_TAG_RE.match(s):
+        return ""
+    hash_idx = s.find(" #")
+    if hash_idx >= 0:
+        s = s[:hash_idx].rstrip()
+    elif s.startswith("#"):
+        return ""
+    return s.strip()
+
+
+def _parse_pnpm_workspace_yaml(text: str) -> list[str]:
+    """Pure-Python static parser for `pnpm-workspace.yaml` `packages:` entries.
+
+    Extracts only plain string patterns from the top-level `packages` sequence
+    (block or flow syntax). Rejects YAML tags and never executes code.
+    """
+    patterns: list[str] = []
+    in_packages = False
+    packages_indent = -1
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#") or stripped in ("---", "..."):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" \t"))
+        if not in_packages:
+            if indent == 0 and stripped.startswith("packages:"):
+                rest = stripped[len("packages:"):].strip()
+                if rest.startswith("#") or not rest:
+                    in_packages = True
+                    packages_indent = indent
+                    continue
+                if rest.startswith("[") and "]" in rest:
+                    inner = rest[1:rest.index("]")]
+                    for item in inner.split(","):
+                        val = _strip_yaml_inline_comment(item)
+                        if val:
+                            patterns.append(val)
+                    break
+            continue
+        if indent <= packages_indent and not stripped.startswith("-"):
+            break
+        if stripped.startswith("-"):
+            item_raw = stripped[1:].strip()
+            if item_raw.startswith("[") or item_raw.startswith("{"):
+                continue
+            val = _strip_yaml_inline_comment(item_raw)
+            if val:
+                patterns.append(val)
+    return patterns
+
+
+def _normalize_workspace_pattern(pattern: str) -> tuple[bool, str] | None:
+    """Return `(is_negation, normalized_glob)` or None when invalid/unsafe."""
+    s = str(pattern or "").strip().replace("\\", "/")
+    if not s:
+        return None
+    neg = False
+    if s.startswith("!"):
+        neg = True
+        s = s[1:].strip()
+    while s.startswith("./"):
+        s = s[2:]
+    s = s.strip("/")
+    if not s or s.startswith("/") or ".." in s.split("/"):
+        return None
+    return neg, s
+
+
+def _compile_workspace_glob(pattern: str) -> re.Pattern[str] | None:
+    """Compile a relative workspace glob (`*`, `**`, `?`) into an anchored regex."""
+    parts: list[str] = ["^"]
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "*":
+            if i + 1 < n and pattern[i + 1] == "*":
+                if i + 2 < n and pattern[i + 2] == "/":
+                    parts.append("(?:.+/)?")
+                    i += 3
+                    continue
+                if i > 0 and pattern[i - 1] == "/":
+                    parts.append(".+")
+                else:
+                    parts.append(".*")
+                i += 2
+                continue
+            parts.append("[^/]*")
+            i += 1
+        elif ch == "?":
+            parts.append("[^/]")
+            i += 1
+        else:
+            parts.append(re.escape(ch))
+            i += 1
+    parts.append("$")
+    try:
+        return re.compile("".join(parts))
+    except re.error:
+        return None
+
+
+def _scan_workspace_subdirs(root_resolved: Path) -> list[str]:
+    """Bounded, symlink-safe list of relative POSIX subdirs under `root_resolved`."""
+    dirs: list[str] = []
+    stack: list[tuple[Path, str]] = [(root_resolved, "")]
+    while stack and len(dirs) < _MAX_MONOREPO_SCAN_DIRS:
+        cur_dir, cur_rel = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            if name in _MONOREPO_SKIP_DIRS or name.startswith(".git"):
+                continue
+            try:
+                if entry.is_symlink():
+                    continue
+                p = Path(entry.path)
+                if security.is_junction_or_reparse(p):
+                    continue
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                if not security.safe_tree_path(root_resolved, p):
+                    continue
+            except OSError:
+                continue
+            rel = f"{cur_rel}/{name}" if cur_rel else name
+            dirs.append(rel)
+            if len(dirs) >= _MAX_MONOREPO_SCAN_DIRS:
+                break
+            stack.append((p, rel))
+    return dirs
+
+
+def _match_workspace_patterns(
+    all_subdirs: list[str], patterns: list[str]
+) -> list[str]:
+    """Filter `all_subdirs` by positive and negative workspace glob patterns."""
+    positives: list[re.Pattern[str]] = []
+    negatives: list[re.Pattern[str]] = []
+    for raw in patterns:
+        norm = _normalize_workspace_pattern(raw)
+        if norm is None:
+            continue
+        is_neg, pat = norm
+        compiled = _compile_workspace_glob(pat)
+        if compiled is None:
+            continue
+        if is_neg:
+            negatives.append(compiled)
+        else:
+            positives.append(compiled)
+    if not positives:
+        return []
+    matched: list[str] = []
+    for rel in all_subdirs:
+        if any(rx.match(rel) for rx in positives) and not any(
+            rx.match(rel) for rx in negatives
+        ):
+            matched.append(rel)
+    return matched
+
+
+def _package_json_workspaces(pkg_data: dict[str, Any] | None) -> list[str]:
+    if not isinstance(pkg_data, dict):
+        return []
+    ws = pkg_data.get("workspaces")
+    if isinstance(ws, list):
+        return [x for x in ws if isinstance(x, str) and x.strip()]
+    if isinstance(ws, dict):
+        pkgs = ws.get("packages")
+        if isinstance(pkgs, list):
+            return [x for x in pkgs if isinstance(x, str) and x.strip()]
+    return []
+
+
+def discover_monorepo_packages(root: Path | str | None) -> dict[str, Any]:
+    """Statically discover monorepo packages for pnpm, nx, and turbo workspaces.
+
+    Detects:
+      - ``pnpm``: ``pnpm-workspace.yaml`` (or ``.yml``) + ``package.json``
+      - ``nx``: ``nx.json`` + ``project.json``
+      - ``turbo``: ``turbo.json`` + ``package.json`` ``workspaces``
+
+    Purely static: parses only YAML/JSON files with path-containment checks
+    and never executes repository code or spawns package managers.
+    """
+    empty = {"tools": [], "packages": [], "workspaces": []}
+    if root is None:
+        return empty
+    try:
+        root_resolved = Path(root).expanduser().resolve()
+    except OSError:
+        return empty
+    if not root_resolved.is_dir():
+        return empty
+
+    pnpm_yaml: Path | None = None
+    for cand_name in ("pnpm-workspace.yaml", "pnpm-workspace.yml"):
+        cand = root_resolved / cand_name
+        if cand.is_file() and not cand.is_symlink():
+            pnpm_yaml = cand
+            break
+    root_pkg_path = root_resolved / "package.json"
+    root_pkg = _safe_load_json_manifest(root_resolved, root_pkg_path)
+    nx_cfg_path = root_resolved / "nx.json"
+    nx_cfg = _safe_load_json_manifest(root_resolved, nx_cfg_path)
+    turbo_cfg_path = root_resolved / "turbo.json"
+    turbo_cfg = _safe_load_json_manifest(root_resolved, turbo_cfg_path)
+
+    has_pnpm = pnpm_yaml is not None
+    has_nx = nx_cfg is not None
+    turbo_patterns = _package_json_workspaces(root_pkg) if turbo_cfg is not None else []
+    has_turbo = turbo_cfg is not None and root_pkg is not None and bool(turbo_patterns)
+
+    if not (has_pnpm or has_nx or has_turbo):
+        return empty
+
+    all_subdirs = _scan_workspace_subdirs(root_resolved)
+    merged: dict[str, dict[str, Any]] = {}
+    tools_found: set[str] = set()
+    workspaces_seen: list[str] = []
+
+    def _record_package(
+        rel_dir: str,
+        tool: str,
+        manifest_rel: str,
+        *,
+        name: str = "",
+        kind: str = "package",
+        private: bool = False,
+        version: str = "",
+        tags: list[str] | None = None,
+    ) -> None:
+        existing = merged.get(rel_dir)
+        if existing is None:
+            merged[rel_dir] = {
+                "name": name or Path(rel_dir).name or rel_dir,
+                "path": rel_dir,
+                "tool": tool,
+                "tools": [tool],
+                "kind": kind or "package",
+                "manifest": manifest_rel,
+                "manifests": [manifest_rel],
+                "private": bool(private),
+                "version": version,
+                "tags": list(tags or []),
+            }
+            return
+        if tool not in existing["tools"]:
+            existing["tools"].append(tool)
+            existing["tools"].sort()
+        if manifest_rel not in existing["manifests"]:
+            existing["manifests"].append(manifest_rel)
+            existing["manifests"].sort()
+        if name and existing["name"] == (Path(rel_dir).name or rel_dir):
+            existing["name"] = name
+        if kind and kind != "package" and existing["kind"] == "package":
+            existing["kind"] = kind
+        if private:
+            existing["private"] = True
+        if version and not existing["version"]:
+            existing["version"] = version
+        if tags:
+            seen_tags = set(existing["tags"])
+            for t in tags:
+                if t not in seen_tags:
+                    existing["tags"].append(t)
+                    seen_tags.add(t)
+
+    # 1. pnpm (pnpm-workspace.yaml + package.json)
+    if has_pnpm and pnpm_yaml is not None:
+        yaml_text = _safe_read_manifest_text(root_resolved, pnpm_yaml)
+        pnpm_patterns = _parse_pnpm_workspace_yaml(yaml_text) if yaml_text else []
+        for pat in pnpm_patterns:
+            if pat not in workspaces_seen:
+                workspaces_seen.append(pat)
+        pnpm_dirs = _match_workspace_patterns(all_subdirs, pnpm_patterns)
+        matched_any_pkg = False
+        for rel_dir in pnpm_dirs:
+            pkg_data = _safe_load_json_manifest(
+                root_resolved, root_resolved / rel_dir / "package.json"
+            )
+            if pkg_data is None:
+                continue
+            matched_any_pkg = True
+            _record_package(
+                rel_dir,
+                "pnpm",
+                f"{rel_dir}/package.json",
+                name=str(pkg_data.get("name") or ""),
+                private=bool(pkg_data.get("private", False)),
+                version=str(pkg_data.get("version") or ""),
+            )
+        if root_pkg is not None or matched_any_pkg:
+            tools_found.add("pnpm")
+
+    # 2. turbo (turbo.json + package.json workspaces)
+    if has_turbo:
+        tools_found.add("turbo")
+        for pat in turbo_patterns:
+            if pat not in workspaces_seen:
+                workspaces_seen.append(pat)
+        for rel_dir in _match_workspace_patterns(all_subdirs, turbo_patterns):
+            pkg_data = _safe_load_json_manifest(
+                root_resolved, root_resolved / rel_dir / "package.json"
+            )
+            if pkg_data is None:
+                continue
+            _record_package(
+                rel_dir,
+                "turbo",
+                f"{rel_dir}/package.json",
+                name=str(pkg_data.get("name") or ""),
+                private=bool(pkg_data.get("private", False)),
+                version=str(pkg_data.get("version") or ""),
+            )
+
+    # 3. nx (nx.json + project.json)
+    if has_nx:
+        tools_found.add("nx")
+        for rel_dir in all_subdirs:
+            proj_data = _safe_load_json_manifest(
+                root_resolved, root_resolved / rel_dir / "project.json"
+            )
+            if proj_data is None:
+                continue
+            pkg_data = _safe_load_json_manifest(
+                root_resolved, root_resolved / rel_dir / "package.json"
+            )
+            raw_tags = proj_data.get("tags")
+            tags = (
+                [str(t) for t in raw_tags if isinstance(t, str)]
+                if isinstance(raw_tags, list)
+                else []
+            )
+            _record_package(
+                rel_dir,
+                "nx",
+                f"{rel_dir}/project.json",
+                name=str(
+                    proj_data.get("name")
+                    or (pkg_data.get("name") if pkg_data else "")
+                    or ""
+                ),
+                kind=str(proj_data.get("projectType") or "package"),
+                private=bool(pkg_data.get("private", False)) if pkg_data else False,
+                version=str(pkg_data.get("version") or "") if pkg_data else "",
+                tags=tags,
+            )
+
+    packages = sorted(merged.values(), key=lambda p: (p["path"], p["name"]))
+    return {
+        "tools": sorted(tools_found),
+        "packages": packages,
+        "workspaces": workspaces_seen,
+    }

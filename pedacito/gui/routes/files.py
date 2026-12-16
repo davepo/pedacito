@@ -20,6 +20,26 @@ def _files(q, body=None):
             STATE.index_gen += 1
     return 200, project_files()
 
+
+@get("/api/workspace/packages")
+def _workspace_packages(q, body=None):
+    """Static monorepo package discovery (pnpm, nx, turbo) for the open project."""
+    root, _idx = _active_context()
+    if root is None or not Path(root).is_dir():
+        return 200, {
+            "ok": True,
+            "root": "",
+            "tools": [],
+            "packages": [],
+            "workspaces": [],
+        }
+    info = workspace.discover_monorepo_packages(root)
+    return 200, {
+        "ok": True,
+        "root": str(root),
+        **info,
+    }
+
 def _active_context():
     """(root, index) for read-only context endpoints, lock-safe when present."""
     lock = getattr(STATE, "lock", None)
