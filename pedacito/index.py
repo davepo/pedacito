@@ -24,15 +24,18 @@ import hashlib
 import json
 import logging
 import os
+import posixpath
 import re
 import sqlite3
 import sys
+import tempfile
 import threading
 import unicodedata
 from collections import defaultdict
 from pathlib import Path
 
 from . import fileio, index_store, testlinks
+from . import imports as imports_mod
 from .chunker import Chunk, chunk_source
 from .imports import raw_imports
 from .llm import CancelledError, LLMError, ModelLoadError, estimate_tokens
@@ -236,6 +239,133 @@ _PROMPT_ECHO_PHRASES = (
 
 _ECHO_ZERO_WIDTH = ("\u200b", "\u200c", "\u200d", "\ufeff")
 _ECHO_WS = re.compile(r"\s+")
+_IDENT_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
+_STOP_LEX_TOKENS = frozenset({
+    "src", "lib", "pkg", "app", "test", "tests", "spec", "specs",
+    "init", "__init__", "main", "__main__", "mod", "index", "util", "utils",
+    "helper", "helpers", "common", "core", "base", "types", "config",
+})
+
+
+def _git_dir_for(root: Path) -> Path | None:
+    """Locate ``.git`` dir for ``root`` without spawning subprocesses."""
+    stop_ancestors = {Path("/")}
+    for base in (Path.home(), Path(tempfile.gettempdir()), Path("/tmp"), Path("/var/tmp")):
+        try:
+            stop_ancestors.add(base.resolve())
+        except OSError:
+            pass
+    try:
+        cur = Path(root).resolve()
+    except OSError:
+        return None
+    while True:
+        if cur in stop_ancestors:
+            break
+        dot_git = cur / ".git"
+        try:
+            if dot_git.is_dir():
+                return dot_git
+            if dot_git.is_file():
+                raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+                if raw.lower().startswith("gitdir:"):
+                    target = Path(raw.split(":", 1)[1].strip())
+                    if not target.is_absolute():
+                        target = (cur / target).resolve()
+                    if target.is_dir():
+                        return target
+        except OSError:
+            pass
+        nxt = cur.parent
+        if nxt == cur:
+            break
+        cur = nxt
+    return None
+
+
+def _read_git_head_sig(root: Path) -> tuple[str, str]:
+    """Return ``(short_sha, branch)`` for ``root``, or ``('', '')`` outside git."""
+    git_dir = _git_dir_for(root)
+    if git_dir is None:
+        return ("", "")
+    head_file = git_dir / "HEAD"
+    try:
+        text = head_file.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ("", "")
+    if not text:
+        return ("", "")
+    if text.startswith("ref:"):
+        ref = text[4:].strip()
+        branch = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ref
+        sha = ""
+        ref_file = git_dir / ref
+        try:
+            if ref_file.is_file():
+                sha = ref_file.read_text(encoding="utf-8", errors="replace").strip()[:7]
+        except OSError:
+            pass
+        if not sha:
+            packed = git_dir / "packed-refs"
+            try:
+                if packed.is_file():
+                    for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+                        line = line.strip()
+                        if not line or line.startswith(("#", "^")):
+                            continue
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1] == ref:
+                            sha = parts[0][:7]
+                            break
+            except OSError:
+                pass
+        if not sha:
+            try:
+                from . import gitinfo
+                sha = gitinfo.head(root)
+            except _BEST_EFFORT_ERRORS:
+                sha = ""
+        return (sha, branch)
+    return (text[:7], "")
+
+
+def _encode_git_head(sig: tuple[str, str]) -> str:
+    sha, branch = sig
+    if not sha and not branch:
+        return ""
+    return f"{sha}@{branch}"
+
+
+def _decode_git_head(raw: str) -> tuple[str, str]:
+    text = str(raw or "").strip()
+    if not text:
+        return ("", "")
+    if "@" in text:
+        sha, _, branch = text.partition("@")
+        return (sha, branch)
+    return (text, "")
+
+
+def _path_tokens(rel: str) -> set[str]:
+    """Meaningful lowercase stem/directory tokens for lexical filename matching."""
+    clean = rel.replace("\\", "/")
+    base = posixpath.basename(clean)
+    stem = base.rsplit(".", 1)[0] if "." in base else base
+    # Split camelCase before punctuation splitting.
+    expanded = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", stem)
+    # Strip common test affixes so test_foo_bar matches foo_bar.
+    low_stem = expanded.lower()
+    for prefix in ("test_",):
+        if low_stem.startswith(prefix):
+            low_stem = low_stem[len(prefix):]
+    for suffix in ("_test", "_spec", ".test", ".spec"):
+        if low_stem.endswith(suffix):
+            low_stem = low_stem[:-len(suffix)]
+    toks = {
+        tok for tok in re.split(r"[^a-z0-9]+", low_stem)
+        if len(tok) >= 3 and tok not in _STOP_LEX_TOKENS
+    }
+    return toks
 
 
 def _is_prompt_echo_summary(text: str) -> bool:
@@ -277,7 +407,10 @@ class Index:
                  file_imports: dict[str, list[str]] | None = None,
                  *,
                  _lazy_store: bool = False,
-                 _file_is_ref: dict[str, bool] | None = None):
+                 _file_is_ref: dict[str, bool] | None = None,
+                 _git_head: tuple[str, str] | None = None,
+                 _exts: set[str] | None = None,
+                 _scan_roots: list[Path] | None = None):
         """Build an Index in memory from a flat list of chunks. Prefer
         `build()` or `Index.load()`."""
         # WP-8102: one reentrant lock guards every mutation, derived-cache
@@ -306,6 +439,18 @@ class Index:
         # these (plus changed/missing/added) via save_files() instead of a
         # full save().
         self.refreshed_stat_files: list[str] = []
+        # populated by stale() / reconcile_git_head() when files are added or
+        # renamed on disk since the last index build/load.
+        self.added_files: list[str] = []
+        self.renamed_files: list[tuple[str, str]] = []
+        self._exts: set[str] | None = set(_exts) if _exts is not None else None
+        self._scan_roots: list[Path] | None = (
+            list(_scan_roots) if _scan_roots is not None else None
+        )
+        self._git_head: tuple[str, str] = (
+            tuple(_git_head) if _git_head is not None
+            else _read_git_head_sig(Path(root))
+        )
         # bumped by every mutation; derived caches key off it
         self.generation = 0
         # (file::qualname) of units whose summary predates their last edit
@@ -332,6 +477,18 @@ class Index:
         self._graph = None
         self._graph_gen = -1
         self._map_cache: dict = {}
+        # Incremental file/symbol edge caches (WP-9311).
+        self._edges_out: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
+        self._edges_in: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
+        self._def_files: dict[str, set[str]] = defaultdict(set)
+        self._qual_def_files: dict[str, set[str]] = defaultdict(set)
+        self._import_stem_index: dict[str, set[str]] = defaultdict(set)
+        self._dirty_edge_files: set[str] = set()
+        self._retired_edge_files: set[str] = set()
+        self._last_staleness_sig: tuple | None = None
+        self._file_set_cache = None
+        self._py_suffix_cache: dict[str, list[str]] | None = None
+        self._test_maps_cache: tuple[dict, dict] | None = None
         # An optional open SQLite backing store (index_store.IndexStore) that
         # `close()` releases; load/save use short-lived stores instead, so this
         # is usually None.
@@ -340,6 +497,7 @@ class Index:
         # (the GUI sets it to the active job's cancel_event before a long refresh).
         self.cancel_event = None
         self._build_symbol_caches()
+        self._build_initial_edges()
 
     @property
     def chunks(self) -> list[Chunk]:
@@ -380,11 +538,13 @@ class Index:
                 if file_chunks:
                     self._by_file[rel] = file_chunks
                     self._cache_chunks(file_chunks)
+                    self._cache_chunk_defs(file_chunks)
                 self._loaded_files.add(rel)
         self._chunks = [
             c for rel in sorted(self._by_file) for c in self._by_file[rel]
         ]
         self._all_chunks_loaded = True
+        self._build_initial_edges()
 
     def _ensure_file_loaded(self, rel: str) -> None:
         """Load one file's chunks from ``.pedacito/index.db`` on demand."""
@@ -405,6 +565,7 @@ class Index:
         if file_chunks:
             self._by_file[rel] = file_chunks
             self._cache_chunks(file_chunks)
+            self._cache_chunk_defs(file_chunks)
         self._loaded_files.add(rel)
 
     # ------------------------------------------------------------- lookups
@@ -451,6 +612,365 @@ class Index:
             if not lst:
                 del table[key]
 
+    # ------------------------------------------------- incremental edges
+    @staticmethod
+    def _chunk_def_names(c: Chunk) -> tuple[str, list[str]]:
+        """Return ``(base_qualname, [bare_or_member_names])`` for a defining chunk."""
+        if c.kind in ("module", "reference") or c.qualname in ("module", "__trailing__"):
+            return "", []
+        base_q = c.qualname.split("#")[0]
+        bare = base_q.split(".")[-1]
+        names: list[str] = [bare] if bare else []
+        if c.kind == "class" and c.members:
+            for mem in c.members:
+                if mem:
+                    names.append(mem)
+        return base_q, names
+
+    def _cache_chunk_defs(self, chunks) -> None:
+        for c in chunks:
+            base_q, names = self._chunk_def_names(c)
+            if not base_q:
+                continue
+            self._qual_def_files[base_q].add(c.file)
+            for nm in names:
+                self._def_files[nm].add(c.file)
+            if c.kind == "class" and c.members:
+                for mem in c.members:
+                    if mem:
+                        self._qual_def_files[f"{base_q}.{mem}"].add(c.file)
+
+    def _rebuild_defs_for_file(self, rel: str) -> None:
+        """Rebuild ``_def_files`` / ``_qual_def_files`` membership for ``rel``."""
+        for tbl in (self._def_files, self._qual_def_files):
+            empty_keys: list[str] = []
+            for k, files in tbl.items():
+                if rel in files:
+                    files.discard(rel)
+                    if not files:
+                        empty_keys.append(k)
+            for k in empty_keys:
+                del tbl[k]
+        chunks = self._by_file.get(rel)
+        if chunks:
+            self._cache_chunk_defs(chunks)
+
+    def _uncache_file_defs(self, rel: str, old_chunks: list[Chunk]) -> None:
+        """O(chunks in rel) removal of ``rel`` from ``_def_files``/``_qual_def_files``."""
+        touched_bare: set[str] = set()
+        touched_qual: set[str] = set()
+        for c in old_chunks:
+            base_q, names = self._chunk_def_names(c)
+            if not base_q:
+                continue
+            touched_qual.add(base_q)
+            touched_bare.update(names)
+            if c.kind == "class" and c.members:
+                for mem in c.members:
+                    if mem:
+                        touched_qual.add(f"{base_q}.{mem}")
+        # Re-add any remaining chunks of rel if called mid-update; normally rel is popped first.
+        for nm in touched_bare:
+            s = self._def_files.get(nm)
+            if s is not None:
+                s.discard(rel)
+                if not s:
+                    del self._def_files[nm]
+        for q in touched_qual:
+            s = self._qual_def_files.get(q)
+            if s is not None:
+                s.discard(rel)
+                if not s:
+                    del self._qual_def_files[q]
+
+    def _index_import_stems(self, rel: str, specs: list[str], *, remove: bool = False) -> None:
+        for spec in specs:
+            clean = spec.strip().lstrip(".")
+            if not clean:
+                continue
+            tail = clean.replace("/", ".").split(".")[-1]
+            if not tail:
+                continue
+            if remove:
+                s = self._import_stem_index.get(tail)
+                if s is not None:
+                    s.discard(rel)
+                    if not s:
+                        del self._import_stem_index[tail]
+            else:
+                self._import_stem_index[tail].add(rel)
+
+    def _invalidate_path_caches(self) -> None:
+        self._file_set_cache = None
+        self._py_suffix_cache = None
+        self._test_maps_cache = None
+
+    def _ensure_path_caches(self) -> tuple[imports_mod.FileSet, dict[str, list[str]]]:
+        if self._file_set_cache is None or self._py_suffix_cache is None:
+            files = self._known_files
+            fs = imports_mod.FileSet(files)
+            py_suf: dict[str, list[str]] = {}
+            for f in files:
+                _alias, bare = imports_mod.split_repo_key(f)
+                low = bare.lower()
+                if not (low.endswith(".py") or low.endswith(".pyi")):
+                    continue
+                stem = bare.rsplit(".", 1)[0]
+                parts = stem.split("/")
+                for i in range(len(parts)):
+                    key = "/".join(parts[i:])
+                    py_suf.setdefault(key, []).append(f)
+            for k, lst in py_suf.items():
+                if len(lst) > 1:
+                    lst.sort()
+            self._file_set_cache = fs
+            self._py_suffix_cache = py_suf
+        return self._file_set_cache, self._py_suffix_cache
+
+    def _get_test_maps(self) -> tuple[dict, dict]:
+        if self._test_maps_cache is None:
+            self._test_maps_cache = testlinks.build_maps(self._known_files)
+        return self._test_maps_cache
+
+    def _resolve_import_fast(self, rel: str, spec: str) -> list[str]:
+        """O(1)-amortized import resolution matching ``imports.resolve``."""
+        fs, py_suf = self._ensure_path_caches()
+        _alias, bare = imports_mod.split_repo_key(rel)
+        ext = bare.rsplit(".", 1)[-1].lower() if "." in bare else ""
+        if ext in ("py", "pyi") and not fs.package_map:
+            level = len(spec) - len(spec.lstrip("."))
+            name = spec.lstrip(".")
+            if level:
+                base = posixpath.dirname(bare)
+                for _ in range(level - 1):
+                    base = posixpath.dirname(base)
+                path = posixpath.join(base, name.replace(".", "/")) if name else base
+                return imports_mod._resolve_relative_file(
+                    fs, posixpath.normpath(path), (".py",))
+            path = name.replace(".", "/")
+            exact = imports_mod._resolve_relative_file(fs, path, (".py",))
+            if exact:
+                return exact
+            hits = py_suf.get(path)
+            if not hits:
+                hits = py_suf.get(path + "/__init__")
+            return hits[:1] if hits else []
+        return imports_mod.resolve(rel, spec, fs)
+
+    def _set_file_edges(self, rel: str, new_edges: set[tuple[str, str, str]]) -> None:
+        old_edges = self._edges_out.pop(rel, ())
+        for dst, kind, sym in old_edges:
+            in_set = self._edges_in.get(dst)
+            if in_set is not None:
+                in_set.discard((rel, kind, sym))
+                if not in_set:
+                    del self._edges_in[dst]
+        if new_edges:
+            self._edges_out[rel] = new_edges
+            for dst, kind, sym in new_edges:
+                self._edges_in[dst].add((rel, kind, sym))
+
+    def _retire_edges_for(self, rel: str, *, include_incoming: bool = False) -> bool:
+        """Retire in-memory edges for ``rel``; return True if anything was retired."""
+        retired = False
+        if rel in self._edges_out:
+            self._set_file_edges(rel, set())
+            retired = True
+        if include_incoming and rel in self._edges_in:
+            incoming = list(self._edges_in.pop(rel, ()))
+            for src, kind, sym in incoming:
+                out_set = self._edges_out.get(src)
+                if out_set is not None:
+                    out_set.discard((rel, kind, sym))
+                    if not out_set:
+                        del self._edges_out[src]
+            retired = True
+        if rel not in self._retired_edge_files:
+            self._retired_edge_files.add(rel)
+            retired = True
+        return retired
+
+    def _extract_edges_for_file(
+        self,
+        rel: str,
+        *,
+        db_defs: dict[str, set[str]] | None = None,
+    ) -> set[tuple[str, str, str]]:
+        """Compute outgoing ``(dst_file, edge_kind, symbol_name)`` edges for ``rel``."""
+        if rel not in self._known_files:
+            return set()
+        edges: set[tuple[str, str, str]] = set()
+        imp_targets: set[str] = set()
+        for spec in self.file_imports.get(rel, ()):
+            for dst in self._resolve_import_fast(rel, spec):
+                if dst != rel and dst in self._known_files:
+                    edges.add((dst, "import", spec))
+                    imp_targets.add(dst)
+
+        mods_by_stem, _tests_by_stem = self._get_test_maps()
+        is_t, stem, fam = testlinks.classify(rel)
+        if is_t and fam and stem:
+            for mod_rel in mods_by_stem.get((stem, fam), ()):
+                if mod_rel != rel and mod_rel in self._known_files:
+                    edges.add((mod_rel, "test", stem))
+
+        chunks = self._by_file.get(rel, ())
+        for c in chunks:
+            if c.kind == "reference" or not c.calls:
+                continue
+            for call_name in c.calls:
+                if "." in call_name:
+                    parts = call_name.split(".")
+                    base = parts[-1]
+                    owners = set(self._qual_def_files.get(call_name, ()))
+                    if not owners and len(parts) >= 2:
+                        owners = set(self._qual_def_files.get(".".join(parts[-2:]), ()))
+                    if not owners:
+                        owners = set(self._def_files.get(base, ()))
+                    if not owners and db_defs:
+                        owners = set(db_defs.get(call_name.lower(), ())) | set(
+                            db_defs.get(base.lower(), ()))
+                else:
+                    base = call_name
+                    owners = set(self._def_files.get(base, ()))
+                    if not owners and db_defs:
+                        owners = set(db_defs.get(base.lower(), ()))
+                if not owners:
+                    continue
+                scoped = [o for o in owners if o != rel and o in imp_targets]
+                if scoped:
+                    targets = scoped
+                elif len(owners) == 1 and len(base) > 2:
+                    targets = [o for o in owners if o != rel]
+                else:
+                    targets = []
+                for dst in targets:
+                    edges.add((dst, "caller", call_name))
+        return edges
+
+    def _build_initial_edges(self) -> None:
+        """Populate symbol/import/test edge tables in O(files + chunks) on eager init."""
+        self._edges_out.clear()
+        self._edges_in.clear()
+        self._def_files.clear()
+        self._qual_def_files.clear()
+        self._import_stem_index.clear()
+        if not self._all_chunks_loaded:
+            for rel, imps in self.file_imports.items():
+                if imps:
+                    self._index_import_stems(rel, imps)
+            return
+        self._cache_chunk_defs(self._chunks)
+        for rel in self._known_files:
+            imps = self.file_imports.get(rel)
+            if imps:
+                self._index_import_stems(rel, imps)
+        for rel in self._known_files:
+            edges = self._extract_edges_for_file(rel)
+            if edges:
+                self._set_file_edges(rel, edges)
+
+    def _update_edges_for_file(self, rel: str, old_chunks: list[Chunk],
+                               new_chunks: list[Chunk], was_known: bool,
+                               old_imports: list[str] | None) -> None:
+        """Incremental O(degree) edge maintenance after ``replace_file``."""
+        if old_imports:
+            self._index_import_stems(rel, old_imports, remove=True)
+        cur_imports = self.file_imports.get(rel)
+        if cur_imports and new_chunks:
+            self._index_import_stems(rel, cur_imports)
+
+        if old_chunks:
+            self._uncache_file_defs(rel, old_chunks)
+        if new_chunks:
+            self._cache_chunk_defs(new_chunks)
+
+        if not new_chunks:
+            # File deleted / forgotten: drop both outgoing and incoming edges.
+            self._retire_edges_for(rel, include_incoming=True)
+            self._dirty_edge_files.add(rel)
+            return
+
+        self._retired_edge_files.discard(rel)
+        self._dirty_edge_files.add(rel)
+
+        # Resolve calls via SQLite only for missing names when lazy (never get_all_chunks).
+        db_defs: dict[str, set[str]] | None = None
+        if not self._all_chunks_loaded:
+            missing_names: list[str] = []
+            for c in new_chunks:
+                for call_name in c.calls:
+                    base = call_name.split(".")[-1]
+                    if base not in self._def_files and call_name not in self._qual_def_files:
+                        missing_names.append(call_name)
+                        if base != call_name:
+                            missing_names.append(base)
+            if missing_names:
+                db_path = self.root / INDEX_DIR / index_store.INDEX_DB_FILE
+                if db_path.exists():
+                    try:
+                        with index_store.IndexStore(self.root, read_only=True) as store:
+                            db_defs = store.find_files_defining(missing_names)
+                    except _BEST_EFFORT_ERRORS:
+                        db_defs = None
+
+        new_edges = self._extract_edges_for_file(rel, db_defs=db_defs)
+        self._set_file_edges(rel, new_edges)
+
+        # Keep incoming test links in sync for modules/tests matching stem.
+        mods_by_stem, tests_by_stem = self._get_test_maps()
+        is_t, stem, fam = testlinks.classify(rel)
+        if not is_t and fam and stem:
+            for t_rel in tests_by_stem.get((stem, fam), ()):
+                if t_rel != rel and t_rel in self._known_files:
+                    t_edges = set(self._edges_out.get(t_rel, ()))
+                    if (rel, "test", stem) not in t_edges:
+                        t_edges.add((rel, "test", stem))
+                        self._set_file_edges(t_rel, t_edges)
+                        self._dirty_edge_files.add(t_rel)
+
+        # If rel is newly added or its definitions changed, check known incoming files.
+        if self._all_chunks_loaded:
+            if not was_known:
+                rel_stem = Path(rel).stem
+                for imp_src in list(self._import_stem_index.get(rel_stem, ())):
+                    if imp_src != rel and imp_src in self._known_files:
+                        self._set_file_edges(
+                            imp_src, self._extract_edges_for_file(imp_src))
+            # Prune incoming caller edges whose symbol is no longer defined in rel.
+            if rel in self._edges_in:
+                for src, kind, sym in list(self._edges_in[rel]):
+                    if kind == "caller":
+                        base = sym.split(".")[-1]
+                        still_defined = (
+                            rel in self._qual_def_files.get(sym, ())
+                            or rel in self._def_files.get(base, ())
+                        )
+                        if not still_defined:
+                            src_out = self._edges_out.get(src)
+                            if src_out is not None:
+                                src_out.discard((rel, kind, sym))
+                            self._edges_in[rel].discard((src, kind, sym))
+                            if not self._edges_in[rel]:
+                                del self._edges_in[rel]
+                                break
+            # Add incoming caller edges from already-loaded callers for newly defined symbols.
+            new_def_names: set[str] = set()
+            for c in new_chunks:
+                base_q, names = self._chunk_def_names(c)
+                if base_q:
+                    new_def_names.add(base_q)
+                    new_def_names.update(names)
+            if new_def_names:
+                caller_files: set[str] = set()
+                for nm in new_def_names:
+                    for caller_chunk in self._by_call.get(nm, ()):
+                        if caller_chunk.file != rel:
+                            caller_files.add(caller_chunk.file)
+                for cf in caller_files:
+                    if cf in self._known_files:
+                        self._set_file_edges(cf, self._extract_edges_for_file(cf))
+
     @property
     def files(self) -> list[str]:
         """All indexed file paths (relative to root), sorted. The cached list
@@ -483,8 +1003,10 @@ class Index:
                      imports: list[str] | None = None) -> None:
         """Swap one file's chunks for `new_chunks` in place (O(that file),
         plus one pass over the chunk list), keeping every lookup table, the
-        BM25 index and the generation counter in step."""
+        BM25 index, incremental edge maps and the generation counter in step."""
         with self._lock:
+            was_known = rel in self._known_files
+            old_imports = list(self.file_imports.get(rel, ()))
             old = self._by_file.pop(rel, [])
             if old:
                 self._uncache_chunks(old)
@@ -513,21 +1035,135 @@ class Index:
                 self.file_imports[rel] = imports
             elif not new_chunks:
                 self.file_imports.pop(rel, None)
+            now_known = rel in self._known_files
+            if was_known != now_known:
+                self._invalidate_path_caches()
+            self._update_edges_for_file(
+                rel, old, list(new_chunks), was_known, old_imports
+            )
             self.file_summaries.pop(rel, None)
+            self._last_staleness_sig = None
             self._files_sorted = None
             self.generation += 1
 
     def forget(self, rel: str) -> None:
-        """Remove a file from the index (chunks, summary, hash, stat)."""
+        """Remove a file from the index (chunks, summary, hash, stat, edges)."""
         with self._lock:
             self.replace_file(rel, [])
             self.file_summaries.pop(rel, None)
             self.file_hashes.pop(rel, None)
             self.file_stats.pop(rel, None)
+            prefix = f"{rel}::"
+            self.stale_summaries = {
+                k for k in self.stale_summaries if not k.startswith(prefix)
+            }
 
-    def stale(self) -> tuple[list[str], list[str]]:
+    def _scan_added_and_renamed(
+        self,
+        known: set[str],
+        missing: list[str],
+        hashes: dict[str, str],
+        exts: set[str],
+        scan_roots: list[Path],
+    ) -> tuple[list[str], list[tuple[str, str]]]:
+        """Detect newly created and renamed indexable files on disk."""
+        try:
+            root_resolved = Path(self.root).resolve()
+        except OSError:
+            return [], []
+        if not root_resolved.is_dir():
+            return [], []
+        try:
+            from . import security
+            matcher = Matcher.from_files(root_resolved)
+            roots_str = [str(p) for p in scan_roots if p.exists()]
+            if not roots_str:
+                return [], []
+            on_disk: set[str] = set()
+            for f in select(roots_str, root_resolved, matcher, exts):
+                try:
+                    rel = f.resolve().relative_to(root_resolved).as_posix()
+                except ValueError:
+                    continue
+                if security.is_sensitive_path(rel):
+                    continue
+                on_disk.add(rel)
+            added = sorted(on_disk - known)
+        except _BEST_EFFORT_ERRORS:
+            return [], []
+
+        renamed: list[tuple[str, str]] = []
+        if added and missing:
+            by_hash: dict[str, list[str]] = defaultdict(list)
+            for old_rel in missing:
+                h = hashes.get(old_rel)
+                if h:
+                    by_hash[h].append(old_rel)
+            if by_hash:
+                used_old: set[str] = set()
+                for new_rel in added:
+                    p = root_resolved / new_rel
+                    try:
+                        if p.stat().st_size > 2_000_000:
+                            continue
+                        new_h = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+                    except OSError:
+                        continue
+                    cands = [o for o in by_hash.get(new_h, ()) if o not in used_old]
+                    if cands:
+                        used_old.add(cands[0])
+                        renamed.append((cands[0], new_rel))
+        return added, renamed
+
+    def _apply_staleness_retirements(
+        self,
+        changed: list[str],
+        missing: list[str],
+        added: list[str],
+        renamed: list[tuple[str, str]],
+        curr_head: tuple[str, str] | None = None,
+    ) -> bool:
+        """Retire stale edges/summaries and bump generation when drift occurred."""
+        head_changed = (
+            curr_head is not None and curr_head != self._git_head
+        )
+        retired_any = False
+        for rel in missing:
+            if self._retire_edges_for(rel, include_incoming=True):
+                retired_any = True
+            self.file_summaries.pop(rel, None)
+            prefix = f"{rel}::"
+            self.stale_summaries = {
+                k for k in self.stale_summaries if not k.startswith(prefix)
+            }
+        for rel in changed:
+            if self._retire_edges_for(rel, include_incoming=False):
+                retired_any = True
+            self.file_summaries.pop(rel, None)
+            for c in self._by_file.get(rel, ()):
+                if c.summary:
+                    self.stale_summaries.add(c.key)
+        self.added_files = list(added)
+        self.renamed_files = list(renamed)
+        if head_changed and curr_head is not None:
+            self._git_head = curr_head
+        sig = (tuple(changed), tuple(missing), tuple(added))
+        drift_changed = sig != self._last_staleness_sig
+        if changed or missing or added or head_changed:
+            self._map_cache.clear()
+            self._graph = None
+            if head_changed or retired_any or (drift_changed and (changed or missing or added)):
+                self.generation += 1
+        self._last_staleness_sig = sig if (changed or missing or added) else None
+        return head_changed
+
+    def stale(self, cfg=None) -> tuple[list[str], list[str]]:
         """Return (changed, missing): files whose content hash no longer
         matches what was indexed, and files deleted since.
+
+        Also detects newly created/renamed files (recorded on ``added_files``
+        and ``renamed_files``) and ``git HEAD`` switches, retiring stale
+        edges/summaries and bumping ``generation`` when drift is observed.
 
         A file whose recorded [mtime_ns, size] still matches is skipped
         without hashing. When only the stat differs (a touch) the file is
@@ -543,6 +1179,13 @@ class Index:
             rels = list(self.files)
             stats = dict(self.file_stats)
             hashes = dict(self.file_hashes)
+            known = set(self._known_files)
+            exts = (
+                indexable_exts(cfg) if cfg is not None
+                else set(self._exts) if self._exts is not None
+                else (set(CODE_EXTS) | set(REFERENCE_EXTS))
+            )
+            scan_roots = list(self._scan_roots or [Path(self.root)])
         changed, missing = [], []
         refreshed: dict[str, list] = {}
         for rel in rels:
@@ -553,11 +1196,15 @@ class Index:
             stat_now = file_stat(p)
             if stat_now is not None and stats.get(rel) == stat_now:
                 continue                    # untouched since indexing
-            known = hashes.get(rel)
-            if known and file_hash(p) != known:
+            known_h = hashes.get(rel)
+            if known_h and file_hash(p) != known_h:
                 changed.append(rel)
             elif stat_now is not None and stats.get(rel) != stat_now:
                 refreshed[rel] = stat_now
+        added, renamed = self._scan_added_and_renamed(
+            known, missing, hashes, exts, scan_roots
+        )
+        curr_head = _read_git_head_sig(Path(self.root))
         with self._lock:
             self.stats_refreshed = False
             self.refreshed_stat_files = []
@@ -568,7 +1215,361 @@ class Index:
                     self.file_stats[rel] = stat_now
                     self.stats_refreshed = True
                     self.refreshed_stat_files.append(rel)
+            self._apply_staleness_retirements(
+                changed, missing, added, renamed, curr_head=curr_head
+            )
         return changed, missing
+
+    def reconcile_git_head(self, root: Path | str | None = None,
+                           cfg=None) -> dict:
+        """Detect ``git HEAD`` branch switches / commit changes as well as
+        created/renamed/deleted files, bumping ``generation`` and retiring
+        stale edges/summaries."""
+        repo_root = (
+            Path(root).resolve() if root is not None
+            else Path(self.root).resolve()
+        )
+        curr_head = _read_git_head_sig(repo_root)
+        with self._lock:
+            prev_head = self._git_head
+            rels = list(self.files)
+            stats = dict(self.file_stats)
+            hashes = dict(self.file_hashes)
+            known = set(self._known_files)
+            exts = (
+                indexable_exts(cfg) if cfg is not None
+                else set(self._exts) if self._exts is not None
+                else (set(CODE_EXTS) | set(REFERENCE_EXTS))
+            )
+            scan_roots = list(self._scan_roots or [repo_root])
+        changed, missing = [], []
+        for rel in rels:
+            p = repo_root / rel
+            if not p.exists():
+                missing.append(rel)
+                continue
+            stat_now = file_stat(p)
+            if stat_now is not None and stats.get(rel) == stat_now:
+                continue
+            known_h = hashes.get(rel)
+            if known_h and file_hash(p) != known_h:
+                changed.append(rel)
+        added, renamed = self._scan_added_and_renamed(
+            known, missing, hashes, exts, scan_roots
+        )
+        with self._lock:
+            head_changed = self._apply_staleness_retirements(
+                changed, missing, added, renamed, curr_head=curr_head
+            )
+        return {
+            "changed_head": head_changed,
+            "previous": prev_head,
+            "current": curr_head,
+            "changed": changed,
+            "missing": missing,
+            "added": added,
+            "renamed": renamed,
+        }
+
+    def related_files(self, rel_path: str, *, max_results: int = 12) -> list[dict]:
+        """Return ranked callers, dependencies, and matching test files for
+        ``rel_path``, with explicit lexical fallback (filename/identifier match)
+        when AST/edge data is incomplete."""
+        limit = max(0, int(max_results or 0))
+        if limit <= 0:
+            return []
+        norm = fileio.normalise_rel(rel_path or "")
+        if not norm:
+            return []
+        with self._lock:
+            target = self.resolve_file(norm) or norm
+            known = set(self._known_files)
+            dirty = set(self._dirty_edge_files)
+            retired = set(self._retired_edge_files)
+            all_loaded = self._all_chunks_loaded
+            out_edges = list(self._edges_out.get(target, ()))
+            in_edges = list(self._edges_in.get(target, ()))
+            target_chunks = list(self._by_file.get(target, ()))
+            target_imports = list(self.file_imports.get(target, ()))
+            all_imports = {f: list(v) for f, v in self.file_imports.items()} if not all_loaded else {}
+
+        # Aggregate structural candidates: other -> metadata
+        # Entry tuple: [score, primary_rank, primary_rel, edge_kind, direction, symbols_set, reasons_list, source]
+        agg: dict[str, dict] = {}
+        _KIND_PRIORITY = {
+            "test": (3.0, "test"),
+            "caller_in": (2.8, "caller"),
+            "import_in": (2.4, "importer"),
+            "import_out": (2.2, "dependency"),
+            "caller_out": (1.8, "callee"),
+        }
+
+        def _add_edge(other: str, kind_key: str, edge_kind: str,
+                      direction: str, symbol: str, reason: str) -> None:
+            if not other or other == target or other in retired:
+                return
+            if known and other not in known:
+                return
+            base_w, rel_label = _KIND_PRIORITY[kind_key]
+            rec = agg.get(other)
+            if rec is None:
+                rec = {
+                    "file": other,
+                    "relation": rel_label,
+                    "edge_kind": edge_kind,
+                    "direction": direction,
+                    "score": 0.0,
+                    "_pri": -1.0,
+                    "_seen_kinds": set(),
+                    "symbols": set(),
+                    "reasons": [],
+                    "source": "edge",
+                }
+                agg[other] = rec
+            if kind_key not in rec["_seen_kinds"]:
+                rec["_seen_kinds"].add(kind_key)
+                rec["score"] += base_w
+            elif symbol and symbol not in rec["symbols"]:
+                rec["score"] += 0.2
+            if base_w > rec["_pri"]:
+                rec["_pri"] = base_w
+                rec["relation"] = rel_label
+                rec["edge_kind"] = edge_kind
+                rec["direction"] = direction
+            if symbol:
+                rec["symbols"].add(symbol)
+            if reason and reason not in rec["reasons"]:
+                rec["reasons"].append(reason)
+
+        # 1. In-memory edges (loaded index, or dirty files in a lazy index)
+        for dst, kind, sym in out_edges:
+            if target in retired:
+                continue
+            if kind == "test":
+                _add_edge(dst, "test", "test", "outgoing", sym, f"tests {Path(dst).name}")
+            elif kind == "import":
+                _add_edge(dst, "import_out", "import", "outgoing", sym, f"imported by {Path(target).name}")
+            elif kind == "caller":
+                _add_edge(dst, "caller_out", "caller", "outgoing", sym, f"called by {Path(target).name}" + (f" ({sym})" if sym else ""))
+
+        for src, kind, sym in in_edges:
+            if src in retired:
+                continue
+            if kind == "test":
+                _add_edge(src, "test", "test", "incoming", sym, f"tested by {Path(src).name}")
+            elif kind == "import":
+                _add_edge(src, "import_in", "import", "incoming", sym, f"imports {Path(target).name}")
+            elif kind == "caller":
+                _add_edge(src, "caller_in", "caller", "incoming", sym, f"calls {sym}" if sym else f"calls {Path(target).name}")
+
+        # 2. Lazy SQLite edge lookup (plus graceful fallback on v0.9.2 DBs)
+        db_path = self.root / INDEX_DIR / index_store.INDEX_DB_FILE
+        db_edges: list[tuple[str, str, str, str]] = []
+        if not all_loaded and target not in retired and db_path.exists():
+            try:
+                with index_store.IndexStore(self.root, read_only=True) as store:
+                    db_edges = store.get_edges_for_file(target)
+                    if not target_chunks:
+                        target_chunks = store.get_chunks_for_file(target)
+            except _BEST_EFFORT_ERRORS as exc:
+                logger.debug("SQLite edge lookup failed for %s: %s", target, exc)
+
+            for src, dst, kind, sym in db_edges:
+                if src in dirty or src in retired or dst in retired:
+                    continue
+                if src == target:
+                    if kind == "test":
+                        _add_edge(dst, "test", "test", "outgoing", sym, f"tests {Path(dst).name}")
+                    elif kind == "import":
+                        _add_edge(dst, "import_out", "import", "outgoing", sym, f"imported by {Path(target).name}")
+                    elif kind == "caller":
+                        _add_edge(dst, "caller_out", "caller", "outgoing", sym, f"called by {Path(target).name}" + (f" ({sym})" if sym else ""))
+                elif dst == target:
+                    if kind == "test":
+                        _add_edge(src, "test", "test", "incoming", sym, f"tested by {Path(src).name}")
+                    elif kind == "import":
+                        _add_edge(src, "import_in", "import", "incoming", sym, f"imports {Path(target).name}")
+                    elif kind == "caller":
+                        _add_edge(src, "caller_in", "caller", "incoming", sym, f"calls {sym}" if sym else f"calls {Path(target).name}")
+
+            # If symbol_edges was absent/empty (e.g. v0.9.2 DB opened read-only),
+            # resolve testlinks, file_imports and chunk_calls without get_all_chunks.
+            if not db_edges:
+                with self._lock:
+                    mods_map, tests_map = self._get_test_maps()
+                    is_t, stem, fam = testlinks.classify(target)
+                    if fam and stem:
+                        if is_t:
+                            for m in mods_map.get((stem, fam), ()):
+                                _add_edge(m, "test", "test", "outgoing", stem, f"tests {Path(m).name}")
+                        else:
+                            for t in tests_map.get((stem, fam), ()):
+                                _add_edge(t, "test", "test", "incoming", stem, f"tested by {Path(t).name}")
+                    for spec in target_imports:
+                        for dst in self._resolve_import_fast(target, spec):
+                            _add_edge(dst, "import_out", "import", "outgoing", spec, f"imported by {Path(target).name}")
+                    target_stem = Path(target).stem
+                    for src_rel, specs in all_imports.items():
+                        if src_rel == target or src_rel in dirty or src_rel in retired:
+                            continue
+                        if any(target_stem in sp for sp in specs):
+                            for spec in specs:
+                                if target in self._resolve_import_fast(src_rel, spec):
+                                    _add_edge(src_rel, "import_in", "import", "incoming", spec, f"imports {Path(target).name}")
+                if target_chunks and db_path.exists():
+                    def_names: list[str] = []
+                    for c in target_chunks:
+                        base_q, names = self._chunk_def_names(c)
+                        if base_q:
+                            def_names.append(base_q)
+                            def_names.extend(names)
+                    if def_names:
+                        try:
+                            with index_store.IndexStore(self.root, read_only=True) as store:
+                                call_map = store.find_files_calling(def_names)
+                            for sym_nm, callers in call_map.items():
+                                for cf in callers:
+                                    _add_edge(cf, "caller_in", "caller", "incoming", sym_nm, f"calls {sym_nm}")
+                        except _BEST_EFFORT_ERRORS:
+                            pass
+
+        # 3. Lexical fallback when AST/edge data is incomplete or results < limit
+        if len(agg) < limit:
+            target_toks = _path_tokens(target)
+            # 3a. Filename / stem lexical matching across known files
+            for cand in sorted(known):
+                if cand == target or cand in retired:
+                    continue
+                cand_toks = _path_tokens(cand)
+                overlap = target_toks & cand_toks
+                if not overlap:
+                    continue
+                union = target_toks | cand_toks
+                jaccard = len(overlap) / max(1, len(union))
+                lex_score = 0.55 + 0.65 * jaccard
+                if posixpath.dirname(cand) == posixpath.dirname(target):
+                    lex_score += 0.1
+                reason = f"filename match ({', '.join(sorted(overlap)[:4])})"
+                if cand in agg:
+                    agg[cand]["score"] += 0.1
+                    if reason not in agg[cand]["reasons"]:
+                        agg[cand]["reasons"].append(reason)
+                else:
+                    agg[cand] = {
+                        "file": cand,
+                        "relation": "lexical",
+                        "edge_kind": "lexical",
+                        "direction": "lexical",
+                        "score": lex_score,
+                        "_pri": 0.0,
+                        "_seen_kinds": {"lexical"},
+                        "symbols": set(overlap),
+                        "reasons": [reason],
+                        "source": "lexical",
+                    }
+
+            # 3b. Identifier / FTS5 / BM25 lexical match
+            sym_terms: list[str] = []
+            seen_terms: set[str] = set()
+            for c in target_chunks:
+                base_q, names = self._chunk_def_names(c)
+                for nm in ([base_q] if base_q else []) + names:
+                    clean_nm = nm.split(".")[-1]
+                    if (len(clean_nm) >= 3
+                            and clean_nm.lower() not in _STOP_LEX_TOKENS
+                            and clean_nm not in seen_terms):
+                        seen_terms.add(clean_nm)
+                        sym_terms.append(clean_nm)
+            if not sym_terms:
+                # Target has no parsed AST chunks (e.g. syntax error / reference):
+                # extract identifiers directly from disk for that single file.
+                try:
+                    p = self.root / target
+                    if p.is_file() and p.stat().st_size <= 250_000:
+                        raw_txt = p.read_text(encoding="utf-8", errors="replace")[:8192]
+                        for tok in _IDENT_TOKEN_RE.findall(raw_txt):
+                            if (tok.lower() not in _STOP_LEX_TOKENS
+                                    and tok not in seen_terms):
+                                seen_terms.add(tok)
+                                sym_terms.append(tok)
+                                if len(sym_terms) >= 8:
+                                    break
+                except OSError:
+                    pass
+            for tok in sorted(target_toks):
+                if tok not in seen_terms:
+                    seen_terms.add(tok)
+                    sym_terms.append(tok)
+
+            if sym_terms:
+                lex_hits: list[tuple[float, Chunk]] = []
+                if not all_loaded and db_path.exists():
+                    try:
+                        with index_store.IndexStore(self.root, read_only=True) as store:
+                            for term in sym_terms[:6]:
+                                lex_hits.extend(
+                                    store.search_fts(term, limit=max(limit, 8))
+                                )
+                    except _BEST_EFFORT_ERRORS:
+                        lex_hits = []
+                elif all_loaded:
+                    query = " ".join(sym_terms[:10])
+                    try:
+                        lex_hits = self.bm25.query(query, limit=max(limit * 2, 16))
+                    except _BEST_EFFORT_ERRORS:
+                        lex_hits = []
+
+                per_file: dict[str, tuple[float, list[str]]] = {}
+                for sc, chunk in lex_hits:
+                    if (not chunk.file or chunk.file == target
+                            or chunk.file in retired
+                            or (known and chunk.file not in known)):
+                        continue
+                    prev = per_file.get(chunk.file)
+                    if prev is None:
+                        per_file[chunk.file] = (float(sc), [chunk.qualname])
+                    else:
+                        best_sc, qnames = prev
+                        if chunk.qualname not in qnames:
+                            qnames.append(chunk.qualname)
+                        per_file[chunk.file] = (max(best_sc, float(sc)), qnames)
+                top_lex = max((v[0] for v in per_file.values()), default=0.0)
+                for cf, (raw_sc, qnames) in per_file.items():
+                    norm_sc = 0.35 + 0.9 * (raw_sc / top_lex if top_lex > 0 else 0.0)
+                    reason = f"lexical identifier match ({', '.join(qnames[:3])})"
+                    if cf in agg:
+                        agg[cf]["score"] += 0.1
+                        if reason not in agg[cf]["reasons"]:
+                            agg[cf]["reasons"].append(reason)
+                    else:
+                        agg[cf] = {
+                            "file": cf,
+                            "relation": "lexical",
+                            "edge_kind": "lexical",
+                            "direction": "lexical",
+                            "score": norm_sc,
+                            "_pri": 0.0,
+                            "_seen_kinds": {"lexical"},
+                            "symbols": set(qnames[:4]),
+                            "reasons": [reason],
+                            "source": "lexical",
+                        }
+
+        out: list[dict] = []
+        for item in sorted(agg.values(), key=lambda d: (-round(d["score"], 6), d["file"])):
+            out.append({
+                "file": item["file"],
+                "relation": item["relation"],
+                "edge_kind": item["edge_kind"],
+                "direction": item["direction"],
+                "score": round(float(item["score"]), 4),
+                "symbols": sorted(item["symbols"]),
+                "reasons": list(item["reasons"]),
+                "source": item["source"],
+            })
+            if len(out) >= limit:
+                break
+        return out
 
     def is_reference(self, rel: str) -> bool:
         """Whether a file was indexed structurally (reference file) rather
@@ -1160,6 +2161,7 @@ class Index:
             "imports": self.file_imports.get(rel, []),
             "file_summary": self.file_summaries.get(rel, ""),
             "is_reference": self.is_reference(rel),
+            "edges": sorted(self._edges_out.get(rel, ())),
         }
 
     def _store_records(self) -> "list[dict]":
@@ -1177,6 +2179,7 @@ class Index:
         with self._lock:
             records = self._store_records()
             current_files = {r["rel"] for r in records}
+            git_head_enc = _encode_git_head(self._git_head)
         # WP-9101: release Index._lock before SQLite I/O (matching save_files)
         # so concurrent readers (/api/state, find_symbol) never block on disk
         # writes. The snapshot (`records` / `current_files`) is taken under the
@@ -1188,6 +2191,11 @@ class Index:
             store.upsert_files_batch(records,
                                      cancel_event=getattr(self, "cancel_event",
                                                           None))
+            if git_head_enc:
+                store.set_meta("git_head", git_head_enc)
+        with self._lock:
+            self._dirty_edge_files.clear()
+            self._retired_edge_files.clear()
         try:
             (self.root / INDEX_DIR / INDEX_FILE).unlink(missing_ok=True)
         except OSError:
@@ -1211,6 +2219,7 @@ class Index:
                 records = [self._record_for(rel) for rel in wanted
                            if rel in present]
                 removed = [rel for rel in wanted if rel not in present]
+                git_head_enc = _encode_git_head(self._git_head)
         if full:
             return self.save()
         with index_store.IndexStore(self.root) as store:
@@ -1219,6 +2228,12 @@ class Index:
                     records, cancel_event=getattr(self, "cancel_event", None))
             for rel in removed:
                 store.delete_file(rel)
+            if git_head_enc:
+                store.set_meta("git_head", git_head_enc)
+        with self._lock:
+            wanted_set = set(wanted)
+            self._dirty_edge_files -= wanted_set
+            self._retired_edge_files -= wanted_set
         try:
             (self.root / INDEX_DIR / INDEX_FILE).unlink(missing_ok=True)
         except OSError:
@@ -1253,9 +2268,14 @@ class Index:
         try:
             with index_store.IndexStore(root, read_only=True) as store:
                 meta = store.get_all_file_meta()
+                raw_git_head = store.get_meta("git_head", "")
         except _BEST_EFFORT_ERRORS as exc:
             logger.debug("Could not load index from %s: %s", root, exc)
             return None
+        git_head = (
+            _decode_git_head(raw_git_head)
+            if raw_git_head else _read_git_head_sig(Path(root))
+        )
         return cls(
             root,
             [],
@@ -1266,6 +2286,7 @@ class Index:
             _lazy_store=True,
             _file_is_ref={rel: bool(m.get("is_reference"))
                           for rel, m in meta.items()},
+            _git_head=git_head,
         )
 
 
@@ -1872,7 +2893,9 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
         if _cancel_set(cfg):
             raise CancelledError("index build cancelled (Stop pressed)")
 
-    files = select(paths, root, matcher, indexable_exts(cfg))
+    exts = indexable_exts(cfg)
+    scan_roots = [Path(p).resolve() for p in (paths or [str(root)])]
+    files = select(paths, root, matcher, exts)
     # BUG-03: `select()` already drops sensitive files, but `build` re-checks
     # so a caller passing a hand-built file list (or an explicitly named path)
     # can never fold a secret into `.pedacito/index.db`.
@@ -1904,7 +2927,7 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
         if verbose:
             print("  no indexable files yet; writing an empty index "
                   "(run a task to create files)", file=sys.stderr)
-        idx = Index(root, [])
+        idx = Index(root, [], _exts=exts, _scan_roots=scan_roots)
         idx.save()
         return idx
 
@@ -1943,7 +2966,8 @@ def build(paths: list[str], cfg, client=None, root: Path | None = None,
             stats_by_rel[rel] = st
 
     idx = Index(root, chunks, file_imports=imports_by_file,
-                file_hashes=hashes_by_rel, file_stats=stats_by_rel)
+                file_hashes=hashes_by_rel, file_stats=stats_by_rel,
+                _exts=exts, _scan_roots=scan_roots)
 
     # apply cached summaries even when summarise=False, so static rebuilds
     # don't write an index.db with blank summaries
