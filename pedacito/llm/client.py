@@ -36,6 +36,7 @@ from . import cooldowns as _cooldowns
 from .errors import (
     BudgetExceeded,
     BudgetExhausted,
+    CancelledError,
     CircuitOpenError,
     ContextOverflowError,
     LLMError,
@@ -65,6 +66,7 @@ from .routing import (
 )
 
 from .. import security as security_mod
+from ..leases import bound_context_by_headroom  # noqa: F401
 
 # Re-export the diagnostics + wire-param helpers (kept in diagnostics.py) so
 # every symbol previously importable from this module stays importable.
@@ -462,6 +464,8 @@ class LLMClient(
         self._call_disable_thinking: bool | None = None
         self.last_quote = None
         self._ambiguous_reservations: list[dict] = []
+        self._headroom_ctx_cap: int | None = None
+        self._last_headroom_info: dict | None = None
 
     @property
     def _active_reservation(self):
@@ -497,7 +501,10 @@ class LLMClient(
     @property
     def context_tokens(self) -> int:
         """The configured prompt window this client's model runs with."""
-        return int(getattr(self.cfg, "context_tokens", 0) or 0)
+        base = int(getattr(self.cfg, "context_tokens", 0) or 0)
+        if bool(getattr(self.cfg, "inference_headroom_v2", False)) and _is_local_server(self.cfg):
+            return int(self._effective_headroom_context(base)["context_window"])
+        return base
 
     @property
     def context_utilization_pct(self) -> float:
@@ -1431,6 +1438,297 @@ class LLMClient(
         err.__cause__ = cause
         return err
 
+    def _measured_free_vram_mb(self) -> float | None:
+        """Return measured free VRAM in MB if available, else None."""
+        for owner in (self, self.cfg):
+            for attr in ("_headroom_free_vram_mb", "_free_vram_mb", "free_vram_mb"):
+                val = getattr(owner, attr, None)
+                if val is not None and not isinstance(val, bool):
+                    try:
+                        f = float(val)
+                        if f >= 0.0:
+                            return f
+                    except (TypeError, ValueError):
+                        pass
+        if not _is_local_server(self.cfg):
+            return None
+        try:
+            from .. import servers as servers_mod
+            if servers_mod.is_remote_server_url(
+                str(getattr(self.cfg, "base_url", "") or "")
+            ):
+                return None
+            mem = servers_mod.get_hardware_memory()
+            if isinstance(mem, dict):
+                vram = mem.get("vram") or {}
+                cards = vram.get("cards")
+                if isinstance(cards, list) and cards:
+                    best = max(
+                        (c for c in cards if isinstance(c, dict)),
+                        key=lambda c: float(c.get("total_gb") or 0.0),
+                        default=None,
+                    )
+                    if best is not None and float(best.get("total_gb") or 0.0) > 0.0:
+                        if best.get("free_gb") is not None:
+                            return max(0.0, float(best["free_gb"])) * 1024.0
+                        used = float(best.get("used_gb") or 0.0)
+                        return max(0.0, float(best["total_gb"]) - used) * 1024.0
+                total_gb = float(vram.get("total_gb") or 0.0)
+                if total_gb > 0.0:
+                    if vram.get("free_gb") is not None:
+                        return max(0.0, float(vram["free_gb"])) * 1024.0
+                    used_gb = float(vram.get("used_gb") or 0.0)
+                    return max(0.0, total_gb - used_gb) * 1024.0
+        except Exception:
+            pass
+        return None
+
+    def _kv_mb_per_1k(self) -> float:
+        for owner in (self, self.cfg):
+            for attr in ("_kv_mb_per_1k_override", "_kv_mb_per_1k", "kv_mb_per_1k"):
+                val = getattr(owner, attr, None)
+                if val is not None and not isinstance(val, bool):
+                    try:
+                        f = float(val)
+                        if f > 0.0:
+                            return f
+                    except (TypeError, ValueError):
+                        pass
+        card = getattr(self.cfg, "_card", None)
+        if isinstance(card, dict):
+            for section in (card.get("measured"), card.get("footprint"), card):
+                if isinstance(section, dict) and section.get("kv_gb_per_1k_tokens"):
+                    try:
+                        f = float(section["kv_gb_per_1k_tokens"]) * 1024.0
+                        if f > 0.0:
+                            return f
+                    except (TypeError, ValueError):
+                        pass
+        return 128.0
+
+    def _model_weights_mb(self) -> float:
+        for owner in (self, self.cfg):
+            for attr in ("_headroom_weights_mb", "_model_weights_mb"):
+                val = getattr(owner, attr, None)
+                if val is not None and not isinstance(val, bool):
+                    try:
+                        f = float(val)
+                        if f >= 0.0:
+                            return f
+                    except (TypeError, ValueError):
+                        pass
+        try:
+            sb = float(getattr(self.cfg, "model_size_bytes", 0) or 0)
+            if sb > 0.0:
+                return sb / (1024.0 * 1024.0)
+        except (TypeError, ValueError):
+            pass
+        return 0.0
+
+    def _is_model_warm(self) -> bool | None:
+        for owner in (self, self.cfg):
+            for attr in ("_model_warm", "model_warm"):
+                val = getattr(owner, attr, None)
+                if isinstance(val, bool):
+                    return val
+        if self._last_verified_slot_id is not None or bool(
+            getattr(self, "_observed_server_generation", "")
+        ):
+            return True
+        return None
+
+    def _headroom_reserve_mb(self) -> float:
+        for owner in (self, self.cfg):
+            for attr in ("_headroom_reserve_mb", "headroom_reserve_mb"):
+                val = getattr(owner, attr, None)
+                if val is not None and not isinstance(val, bool):
+                    try:
+                        return max(0.0, float(val))
+                    except (TypeError, ValueError):
+                        pass
+        return 0.0
+
+    def _effective_headroom_context(self, requested_ctx: int | None = None) -> dict:
+        """Compute headroom-bounded context sizing when ``inference_headroom_v2`` is on."""
+        req = max(
+            0,
+            int(
+                requested_ctx
+                if requested_ctx is not None
+                else (getattr(self.cfg, "context_tokens", 0) or 0)
+            ),
+        )
+        if not bool(getattr(self.cfg, "inference_headroom_v2", False)):
+            return {"context_window": req, "clamped": False, "reason": "flag_off"}
+        if not _is_local_server(self.cfg):
+            return {"context_window": req, "clamped": False, "reason": "non_local"}
+        min_ctx = min(
+            req if req > 0 else 2048,
+            max(1, int(getattr(self.cfg, "_headroom_min_ctx", 2048) or 2048)),
+        )
+        res = bound_context_by_headroom(
+            req,
+            free_vram_mb=self._measured_free_vram_mb(),
+            kv_mb_per_1k=self._kv_mb_per_1k(),
+            min_ctx=min_ctx,
+            warm=self._is_model_warm(),
+            model_weights_mb=self._model_weights_mb(),
+            reserve_mb=self._headroom_reserve_mb(),
+            cfg=self.cfg,
+        )
+        cap = getattr(self, "_headroom_ctx_cap", None)
+        if cap is not None and res["context_window"] > cap:
+            res = {
+                "context_window": max(min(req, min_ctx), int(cap)),
+                "clamped": True,
+                "reason": f"retry_cap:{res['reason']}",
+            }
+        self._last_headroom_info = res
+        return res
+
+    def _shrink_headroom_context(self, *, reason: str = "") -> int:
+        """Reduce safe context allocation after OOM / server restart / lost response."""
+        cur = self.context_tokens or int(getattr(self.cfg, "context_tokens", 0) or 0) or 8192
+        min_ctx = min(
+            cur,
+            max(1, int(getattr(self.cfg, "_headroom_min_ctx", 2048) or 2048)),
+        )
+        bounded = bound_context_by_headroom(
+            cur,
+            free_vram_mb=self._measured_free_vram_mb(),
+            kv_mb_per_1k=self._kv_mb_per_1k(),
+            min_ctx=min_ctx,
+            warm=self._is_model_warm(),
+            model_weights_mb=self._model_weights_mb(),
+            reserve_mb=self._headroom_reserve_mb(),
+            cfg=self.cfg,
+        )
+        target = int(bounded["context_window"] or cur)
+        if reason in ("oom", "server_restart") or target >= cur:
+            halved = max(min_ctx, cur // 2)
+            target = min(target, halved) if target > 0 else halved
+        self._headroom_ctx_cap = max(min_ctx, target)
+        self._last_headroom_info = {
+            "context_window": self._headroom_ctx_cap,
+            "clamped": self._headroom_ctx_cap < cur,
+            "reason": f"retry_{reason or 'headroom'}",
+        }
+        return self._headroom_ctx_cap
+
+    @staticmethod
+    def _clamp_retry_max_tokens(
+        estimate_fn, call_args: list, call_kwargs: dict, safe_ctx: int
+    ) -> None:
+        if safe_ctx <= 0:
+            return
+        messages = (
+            call_args[0]
+            if call_args and isinstance(call_args[0], list)
+            else call_kwargs.get("messages")
+        )
+        prompt_est = (
+            estimate_messages(messages, estimate_fn)
+            if isinstance(messages, list)
+            else 0
+        )
+        fit = safe_ctx - prompt_est - 32
+        if fit < 64:
+            fit = max(64, safe_ctx // 4)
+        if "max_tokens" in call_kwargs and isinstance(call_kwargs["max_tokens"], int):
+            cur_mt = call_kwargs["max_tokens"]
+            if cur_mt > fit:
+                call_kwargs["max_tokens"] = max(min(cur_mt, 64), fit)
+        elif len(call_args) >= 2 and isinstance(call_args[1], int):
+            cur_mt = call_args[1]
+            if cur_mt > fit:
+                call_args[1] = max(min(cur_mt, 64), fit)
+
+    def _invalidate_local_readiness(self, *, reason: str = "") -> None:
+        if not _is_local_server(self.cfg):
+            return
+        try:
+            from .transports.local import invalidate_readiness
+            model = None if reason == "server_restart" else (
+                str(getattr(self.cfg, "model", "") or "") or None
+            )
+            invalidate_readiness(
+                str(getattr(self.cfg, "base_url", "") or ""),
+                model,
+                reason=reason or "reconcile",
+            )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _has_accepted_side_effects(exc: BaseException | None, client) -> bool:
+        if getattr(client, "stream_tokens_committed", False):
+            return True
+        if getattr(client, "last_tool_calls", None):
+            return True
+        if exc is not None:
+            for attr in ("tokens_committed", "side_effects_accepted", "accepted"):
+                if getattr(exc, attr, False):
+                    return True
+        return False
+
+    def _classify_headroom_retry_reason(self, exc: BaseException) -> str:
+        parts: list[str] = []
+        seen: set[int] = set()
+        cur: BaseException | None = exc
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            parts.append(type(cur).__name__.lower())
+            parts.append(str(cur or "").lower())
+            nxt = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+            if nxt is None and getattr(cur, "args", None):
+                for a in cur.args:
+                    if isinstance(a, BaseException):
+                        nxt = a
+                        break
+            cur = nxt
+        low = " ".join(parts)
+        if _is_local_server(self.cfg):
+            if any(marker in low for marker in _OOM_MARKERS) or "out-of-memory" in low:
+                return "oom"
+            status = getattr(exc, "status_code", None)
+            if status in (502, 503) or any(
+                m in low
+                for m in (
+                    "server restart",
+                    "restarted",
+                    "server_generation",
+                    "connection refused",
+                    "connectionrefused",
+                    "connection aborted",
+                    "connection reset",
+                    "connectionreset",
+                    "remotedisconnected",
+                    "remote end closed",
+                    "brokenpipe",
+                    "broken pipe",
+                )
+            ):
+                return "server_restart"
+        if getattr(exc, "post_accept_ambiguous", False) or any(
+            m in low
+            for m in (
+                "dropped mid-reply",
+                "ended prematurely",
+                "malformed or truncated json",
+                "remotedisconnected",
+                "remote end closed",
+                "connection reset",
+                "connectionreset",
+                "connection aborted",
+                "lost response",
+                "timed out",
+                "readtimeout",
+                "did not answer within",
+            )
+        ):
+            return "lost_response"
+        return ""
+
     def _check_device_lease(self) -> None:
         """Verify any held local GPU/device lease is still valid before sending."""
         if not _is_local_server(self.cfg):
@@ -1438,6 +1736,57 @@ class LLMClient(
         from .. import leases as leases_mod
         leases_mod.default_lease_manager().verify_url(
             self.cfg.base_url, cfg=self.cfg)
+
+    def _reconcile_device_lease(self, *, reason: str = "") -> dict:
+        """Verify/reconcile any held local GPU lease via ``reconcile_lease_ownership``."""
+        if not _is_local_server(self.cfg):
+            return {"ok": True, "owned": False, "released": False, "reason": "non_local"}
+        from .. import leases as leases_mod
+        from .. import servers as servers_mod
+
+        mgr = leases_mod.default_lease_manager()
+        url = servers_mod.normalize_url(str(getattr(self.cfg, "base_url", "") or ""))
+        handle = (
+            getattr(self, "_lease_handle", None)
+            or getattr(self.cfg, "_lease_handle", None)
+        )
+        if handle is not None:
+            res = leases_mod.reconcile_lease_ownership(mgr, handle, reason=reason)
+            if res.get("lost"):
+                raise leases_mod.LeaseLostError(
+                    f"device lease lost for {url} (reason={reason or 'reconcile'})"
+                )
+            return res
+
+        sess_id = ""
+        for cand in (
+            getattr(self, "session_id", ""),
+            getattr(self.cfg, "_session_id", ""),
+            getattr(self.cfg, "session_id", ""),
+        ):
+            if str(cand or "").strip():
+                sess_id = str(cand).strip()
+                break
+        with mgr._cond:
+            matching_ids = [
+                lid
+                for lid, rec in list(mgr._leases.items())
+                if rec.key.server_url == url and (not sess_id or rec.session_id == sess_id)
+            ]
+        last_res: dict = {
+            "ok": True,
+            "owned": False,
+            "released": False,
+            "reason": reason or "no_lease",
+        }
+        for lid in matching_ids:
+            last_res = leases_mod.reconcile_lease_ownership(mgr, lid, reason=reason)
+            if last_res.get("lost"):
+                raise leases_mod.LeaseLostError(
+                    f"device lease lost for {url} (lease={lid}, reason={reason or 'reconcile'})"
+                )
+        mgr.verify_url(self.cfg.base_url, cfg=self.cfg)
+        return last_res
 
     def _execute_with_retry(self, fn, *args, **kwargs):
         """Run ``fn(*args, **kwargs)`` (one request attempt) under the SINGLE
@@ -1451,7 +1800,10 @@ class LLMClient(
         output or a hard-quota/auth failure."""
         from ..leases import LeaseLostError
 
-        cancel_event = kwargs.get("cancel_event")
+        headroom_v2 = bool(getattr(self.cfg, "inference_headroom_v2", False))
+        call_args = list(args)
+        call_kwargs = dict(kwargs)
+        cancel_event = call_kwargs.get("cancel_event")
         policy = RetryPolicy(max_attempts=_MAX_RATE_LIMIT_RETRIES + 1,
                              base_s=2.0, cap_s=30.0)
         delay = 2.0
@@ -1460,6 +1812,8 @@ class LLMClient(
         attempt = 0
         rate_waits = 0
         drop_waits = 0
+        headroom_retries = 0
+        max_headroom_retries = 2
         # Wait out a sibling's active cooldown ONCE, before the first send. A
         # retry after THIS worker's own 429 already slept through its inline
         # wait, so re-joining the shared slot here would double-wait.
@@ -1468,24 +1822,68 @@ class LLMClient(
             attempt += 1
             if attempt > 1:
                 self._check_run_deadline()
-            self._check_device_lease()
+            if headroom_v2:
+                self._reconcile_device_lease(reason="pre_attempt")
+                if _is_local_server(self.cfg):
+                    safe_ctx = self.context_tokens
+                    if safe_ctx > 0:
+                        self._clamp_retry_max_tokens(
+                            self.estimate_tokens, call_args, call_kwargs, safe_ctx
+                        )
+            else:
+                self._check_device_lease()
             attempt_mono0 = time.monotonic()
             attempt_wall0 = time.time()
             try:
-                return fn(*args, **kwargs)
+                return fn(*call_args, **call_kwargs)
             except LeaseLostError:
+                if headroom_v2:
+                    self.reconcile_reservation(reason="lease_lost")
+                raise
+            except RunCancelledError as e:
+                if headroom_v2:
+                    pre_send = (
+                        "before the request left" in str(e).lower()
+                        or "nothing was sent" in str(e).lower()
+                    )
+                    self.reconcile_reservation(
+                        reason="cancelled",
+                        unbilled=True if pre_send else False,
+                    )
                 raise
             except _Transient as e:
                 if getattr(self, "stream_tokens_committed", False):
                     # Partial output was already committed to the caller:
                     # NEVER retry or re-emit it, even if a transport still
                     # surfaced a transient (WP-9105 5A defense-in-depth).
+                    if headroom_v2:
+                        self.reconcile_reservation(
+                            reason="transient_committed", unbilled=False
+                        )
                     err = LLMError(
                         f"stream error after partial output: {e}")
                     err.retryable = False
                     err.hard_quota = False
                     err.tokens_committed = True
                     raise err from e
+                if headroom_v2:
+                    is_restart = _is_local_server(self.cfg) and (
+                        getattr(e, "status_code", None) in (502, 503)
+                        or "restart" in str(e).lower()
+                    )
+                    reason_tag = "server_restart" if is_restart else "transient"
+                    self.reconcile_reservation(
+                        reason=reason_tag,
+                        unbilled=True,
+                        status_code=getattr(e, "status_code", None),
+                    )
+                    self._reconcile_device_lease(reason=reason_tag)
+                    if is_restart:
+                        self._invalidate_local_readiness(reason="server_restart")
+                        safe_ctx = self._shrink_headroom_context(reason="server_restart")
+                        self._clamp_retry_max_tokens(
+                            self.estimate_tokens, call_args, call_kwargs, safe_ctx
+                        )
                 if e.rate_limited:
                     rate_waits += 1
                     provider, cred_id = self._credential_identity()
@@ -1676,16 +2074,68 @@ class LLMClient(
                     delay = min(delay * 1.6, 10.0)
                 continue
             except LLMError as e:
+                non_replayable = (
+                    isinstance(
+                        e,
+                        (
+                            BudgetExceeded,
+                            CancelledError,
+                            CircuitOpenError,
+                            SecretConfirmationRequired,
+                            TemplateError,
+                            ContextOverflowError,
+                            RateLimitPausedError,
+                        ),
+                    )
+                    or self._has_accepted_side_effects(e, self)
+                    or bool(getattr(e, "hard_quota", False))
+                )
+                if non_replayable:
+                    if headroom_v2 and not isinstance(e, BudgetExceeded):
+                        unbilled_hint = (
+                            True
+                            if getattr(e, "unbilled", False)
+                            else False
+                            if (
+                                self._has_accepted_side_effects(e, self)
+                                or getattr(e, "post_accept_ambiguous", False)
+                            )
+                            else None
+                        )
+                        self.reconcile_reservation(
+                            reason=getattr(e, "kind", "non_replayable"),
+                            unbilled=unbilled_hint,
+                            status_code=getattr(e, "status_code", None),
+                        )
+                    raise
                 # A 0-token mid-stream connection drop is retryable: retry the
                 # SAME request within the finite attempt budget. Partial output
                 # (tokens_committed=True) and hard-quota/auth failures fail
                 # fast with zero retries.
-                if (getattr(e, "retryable", False)
-                        and not getattr(e, "tokens_committed", False)
-                        and not getattr(e, "hard_quota", False)):
+                if getattr(e, "retryable", False):
                     if drop_waits >= _MAX_RATE_LIMIT_RETRIES:
+                        if headroom_v2:
+                            self.reconcile_reservation(
+                                reason="lost_response_exhausted",
+                                unbilled=bool(getattr(e, "unbilled", False)),
+                                status_code=getattr(e, "status_code", None),
+                            )
                         raise
                     drop_waits += 1
+                    if headroom_v2:
+                        self.reconcile_reservation(
+                            reason="lost_response",
+                            unbilled=True if getattr(e, "unbilled", False) else False,
+                            status_code=getattr(e, "status_code", None),
+                        )
+                        self._reconcile_device_lease(reason="lost_response")
+                        if _is_local_server(self.cfg):
+                            safe_ctx = self._shrink_headroom_context(
+                                reason="lost_response"
+                            )
+                            self._clamp_retry_max_tokens(
+                                self.estimate_tokens, call_args, call_kwargs, safe_ctx
+                            )
                     print(f"[connection dropped before any output; retrying "
                           f"({drop_waits}/{_MAX_RATE_LIMIT_RETRIES})]",
                           file=sys.stderr)
@@ -1693,6 +2143,40 @@ class LLMClient(
                                            cancel_event=cancel_event)
                     delay = min(delay * 1.6, 10.0)
                     continue
+                if headroom_v2:
+                    kind = self._classify_headroom_retry_reason(e)
+                    unbilled_hint = (
+                        True
+                        if getattr(e, "unbilled", False)
+                        else False
+                        if getattr(e, "post_accept_ambiguous", False)
+                        else None
+                    )
+                    if kind and headroom_retries < max_headroom_retries:
+                        headroom_retries += 1
+                        self.reconcile_reservation(
+                            reason=kind,
+                            unbilled=unbilled_hint,
+                            status_code=getattr(e, "status_code", None),
+                        )
+                        self._reconcile_device_lease(reason=kind)
+                        if kind in ("oom", "server_restart"):
+                            self._invalidate_local_readiness(reason=kind)
+                        if _is_local_server(self.cfg):
+                            safe_ctx = self._shrink_headroom_context(reason=kind)
+                            self._clamp_retry_max_tokens(
+                                self.estimate_tokens, call_args, call_kwargs, safe_ctx
+                            )
+                        self._check_run_deadline()
+                        self._sleep_cancelable(
+                            min(delay, 0.25), cancel_event=cancel_event
+                        )
+                        continue
+                    self.reconcile_reservation(
+                        reason=kind or "error",
+                        unbilled=unbilled_hint,
+                        status_code=getattr(e, "status_code", None),
+                    )
                 raise
 
     def chat(self, messages: list[dict], max_tokens: int, schema: dict | None = None,
@@ -1745,7 +2229,7 @@ class LLMClient(
         while True:
             # Fit the REPLY to the window: llama.cpp/LM Studio reject requests
             # whose prompt + max_tokens exceed it. Only max_tokens moves.
-            window = self.cfg.context_tokens
+            window = self.context_tokens
             if window > 0 and _is_local_server(self.cfg):
                 total = estimate_messages(messages, self.estimate_tokens)
                 fit = window - total - 32
@@ -2162,6 +2646,199 @@ class LLMClient(
             max_tokens=int(max_tokens or 0),
         )
         return self._active_reservation or self._active_ledger_reservation
+
+    def reconcile_reservation(
+        self,
+        reservation_id: str | None = None,
+        *,
+        reason: str = "",
+        unbilled: bool | None = None,
+        actual_usd: float | None = None,
+        status_code: int | None = None,
+    ) -> dict:
+        """Reconcile active or ambiguous billing reservations on failure/retry.
+
+        - If ``actual_usd`` is known (not None), settles both ``RunBudget``
+          (via ``_settle_call``) and ``BillingLedger`` with that exact cost.
+        - If ``unbilled=True`` (and not metered ambiguous), releases at ``$0``.
+        - For local non-metered quotes (``upper_bound_usd == 0.0`` and
+          ``billing_mode != metered_api``), settles ``$0`` cleanly so retry
+          loops never leak reservation tokens.
+        - Otherwise (ambiguous post-accept failure on a metered API), retains
+          worst-case upper-bound liability and never releases as ``$0``.
+        """
+        from .. import billing
+
+        ledger = self._billing_ledger()
+        budget = self._run_budget()
+        quote = self._active_quote
+        active_res_id = self._active_ledger_reservation
+        active_budget_tok = self._active_reservation
+        target_id = str(reservation_id or active_res_id or active_budget_tok or "")
+
+        if actual_usd is not None:
+            usd = max(0.0, float(actual_usd))
+            reconciled = False
+            if target_id and active_res_id == target_id:
+                self._active_ledger_reservation = None
+                if ledger is not None:
+                    reconciled = ledger.reconcile_ambiguous(
+                        target_id, usd, note=reason or "reconciled"
+                    )
+            elif ledger is not None and target_id:
+                reconciled = ledger.reconcile_ambiguous(
+                    target_id, usd, note=reason or "reconciled"
+                )
+            if active_budget_tok is not None and (
+                not reservation_id or active_budget_tok == reservation_id
+            ):
+                self._settle_call(active_budget_tok, usd)
+                reconciled = True
+            else:
+                remaining = []
+                for item in self._ambiguous_reservations:
+                    if (
+                        not target_id
+                        or item.get("reservation_id") == target_id
+                        or item.get("run_budget_token") == target_id
+                    ):
+                        tok = item.get("run_budget_token")
+                        if tok is not None and budget is not None:
+                            self._settle_call(tok, usd)
+                        reconciled = True
+                    else:
+                        remaining.append(item)
+                self._ambiguous_reservations = remaining
+            return {
+                "reconciled": reconciled,
+                "reservation_id": target_id,
+                "outcome": "settled",
+                "actual_usd": usd,
+                "retained_liability_usd": 0.0,
+                "reason": str(reason or "reconciled"),
+            }
+
+        billing_mode = (
+            getattr(quote, "billing_mode", None)
+            or billing.resolve_billing_mode(self.cfg)
+        )
+        upper_bound = getattr(quote, "upper_bound_usd", None)
+        is_zero_local = (
+            billing_mode != billing.BILLING_METERED_API
+            and (upper_bound is None or float(upper_bound) == 0.0)
+        )
+
+        if unbilled is True:
+            if active_res_id is not None or active_budget_tok is not None:
+                self._release_unbilled_attempt(
+                    reason=reason or "reconciled_unbilled",
+                    status_code=status_code,
+                )
+                return {
+                    "reconciled": True,
+                    "reservation_id": target_id,
+                    "outcome": "released_unbilled",
+                    "actual_usd": 0.0,
+                    "retained_liability_usd": 0.0,
+                    "reason": str(reason or "reconciled_unbilled"),
+                }
+            if is_zero_local and self._ambiguous_reservations:
+                item = self._ambiguous_reservations.pop()
+                rid = item.get("reservation_id")
+                tok = item.get("run_budget_token")
+                if ledger is not None and rid:
+                    try:
+                        ledger.reconcile_ambiguous(
+                            str(rid), 0.0, note=reason or "local_reconciled"
+                        )
+                    except Exception:
+                        pass
+                if tok is not None:
+                    self._settle_call(tok, 0.0)
+                return {
+                    "reconciled": True,
+                    "reservation_id": str(rid or target_id),
+                    "outcome": "released_unbilled",
+                    "actual_usd": 0.0,
+                    "retained_liability_usd": 0.0,
+                    "reason": str(reason or "local_reconciled"),
+                }
+            return {
+                "reconciled": False,
+                "reservation_id": target_id,
+                "outcome": "noop",
+                "actual_usd": 0.0,
+                "retained_liability_usd": 0.0,
+                "reason": str(reason or "noop"),
+            }
+
+        if is_zero_local and unbilled is not False:
+            if active_res_id is not None or active_budget_tok is not None:
+                self._release_unbilled_attempt(
+                    reason=reason or "local_reconciled",
+                    status_code=status_code,
+                )
+                return {
+                    "reconciled": True,
+                    "reservation_id": target_id,
+                    "outcome": "released_unbilled",
+                    "actual_usd": 0.0,
+                    "retained_liability_usd": 0.0,
+                    "reason": str(reason or "local_reconciled"),
+                }
+            if self._ambiguous_reservations:
+                item = self._ambiguous_reservations.pop()
+                rid = item.get("reservation_id")
+                tok = item.get("run_budget_token")
+                if ledger is not None and rid:
+                    try:
+                        ledger.reconcile_ambiguous(
+                            str(rid), 0.0, note=reason or "local_reconciled"
+                        )
+                    except Exception:
+                        pass
+                if tok is not None:
+                    self._settle_call(tok, 0.0)
+                return {
+                    "reconciled": True,
+                    "reservation_id": str(rid or target_id),
+                    "outcome": "released_unbilled",
+                    "actual_usd": 0.0,
+                    "retained_liability_usd": 0.0,
+                    "reason": str(reason or "local_reconciled"),
+                }
+
+        if active_res_id is not None or active_budget_tok is not None:
+            self._retain_ambiguous_attempt(
+                reason=reason or "ambiguous_reconciled",
+                poison=False,
+            )
+            return {
+                "reconciled": True,
+                "reservation_id": target_id,
+                "outcome": "ambiguous_retained",
+                "actual_usd": None,
+                "retained_liability_usd": float(upper_bound or 0.0),
+                "reason": str(reason or "ambiguous_reconciled"),
+            }
+        if self._ambiguous_reservations:
+            latest = self._ambiguous_reservations[-1]
+            return {
+                "reconciled": True,
+                "reservation_id": str(latest.get("reservation_id") or target_id),
+                "outcome": "ambiguous_retained",
+                "actual_usd": None,
+                "retained_liability_usd": float(latest.get("upper_bound_usd") or 0.0),
+                "reason": str(latest.get("reason") or reason or "ambiguous_retained"),
+            }
+        return {
+            "reconciled": False,
+            "reservation_id": target_id,
+            "outcome": "noop",
+            "actual_usd": None,
+            "retained_liability_usd": 0.0,
+            "reason": str(reason or "noop"),
+        }
 
     def _settle_call(self, token, actual_usd=None) -> None:
         """Settle a reservation on :class:`session_ctx.RunBudget`.

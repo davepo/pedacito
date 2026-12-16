@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import threading
 import time
@@ -1820,6 +1821,251 @@ class CrossProcessDeviceLease:
         return out
 
 
+def bound_context_by_headroom(
+    requested_ctx: int,
+    *,
+    free_vram_mb: float | None,
+    kv_mb_per_1k: float = 128.0,
+    min_ctx: int = 2048,
+    warm: bool | None = None,
+    model_weights_mb: float = 0.0,
+    reserve_mb: float = 0.0,
+    enabled: bool | None = None,
+    cfg: Any = None,
+) -> dict[str, Any]:
+    """Bound ``requested_ctx`` to measured VRAM KV headroom without swap/OOM.
+
+    When ``inference_headroom_v2`` is disabled (via ``enabled=False`` or
+    ``cfg.inference_headroom_v2 == False``), v0.9.2 behavior is preserved:
+    ``requested_ctx`` is returned unchanged with ``clamped=False``.
+
+    When ``warm`` is False (cold load) and ``model_weights_mb > 0``, weights
+    and ``reserve_mb`` are deducted from ``free_vram_mb`` before sizing KV.
+    When ``warm`` is True (model already resident), ``free_vram_mb`` already
+    excludes resident weights so they are not double-counted.
+    """
+    req = max(0, int(requested_ctx or 0))
+    if enabled is None:
+        is_enabled = (
+            bool(getattr(cfg, "inference_headroom_v2", False))
+            if cfg is not None
+            else True
+        )
+    else:
+        is_enabled = bool(enabled)
+    if not is_enabled:
+        return {"context_window": req, "clamped": False, "reason": "flag_off"}
+    if req <= 0:
+        return {"context_window": 0, "clamped": False, "reason": "unbounded_request"}
+    if free_vram_mb is None or isinstance(free_vram_mb, bool):
+        return {"context_window": req, "clamped": False, "reason": "no_vram_telemetry"}
+    try:
+        free_mb = float(free_vram_mb)
+    except (TypeError, ValueError):
+        return {"context_window": req, "clamped": False, "reason": "no_vram_telemetry"}
+    if not math.isfinite(free_mb):
+        return {"context_window": req, "clamped": False, "reason": "no_vram_telemetry"}
+
+    try:
+        kv_rate = float(kv_mb_per_1k)
+    except (TypeError, ValueError):
+        kv_rate = 0.0
+    if not math.isfinite(kv_rate) or kv_rate <= 0.0:
+        return {"context_window": req, "clamped": False, "reason": "invalid_kv_rate"}
+
+    weights_mb = (
+        max(0.0, float(model_weights_mb or 0.0))
+        if not isinstance(model_weights_mb, bool)
+        else 0.0
+    )
+    res_mb = (
+        max(0.0, float(reserve_mb or 0.0))
+        if not isinstance(reserve_mb, bool)
+        else 0.0
+    )
+    if not math.isfinite(weights_mb):
+        weights_mb = 0.0
+    if not math.isfinite(res_mb):
+        res_mb = 0.0
+
+    if warm is False and weights_mb > 0.0:
+        avail_mb = max(0.0, free_mb - weights_mb - res_mb)
+    else:
+        avail_mb = max(0.0, free_mb - res_mb)
+
+    supported = int(math.floor((avail_mb / kv_rate) * 1000.0)) if avail_mb > 0.0 else 0
+    while supported > 0 and (supported * kv_rate / 1000.0) > avail_mb:
+        supported -= 1
+
+    floor_raw = int(min_ctx) if min_ctx is not None else 0
+    floor_ctx = min(req, max(0, floor_raw))
+    if supported >= floor_ctx:
+        if supported < req:
+            reason = (
+                "cold_headroom_clamped"
+                if (warm is False and weights_mb > 0.0)
+                else "headroom_clamped"
+            )
+            return {"context_window": supported, "clamped": True, "reason": reason}
+        return {"context_window": req, "clamped": False, "reason": "within_headroom"}
+
+    return {
+        "context_window": floor_ctx,
+        "clamped": floor_ctx < req,
+        "reason": "min_ctx_floor" if floor_ctx < req else "within_min_ctx",
+    }
+
+
+def reconcile_lease_ownership(
+    manager: ModelLeaseManager | None,
+    lease_handle: LeaseHandle | str | None,
+    *,
+    reason: str = "",
+) -> dict[str, Any]:
+    """Verify whether ``lease_handle`` is still owned by the current holder.
+
+    - Never steals a live lease owned by the current or another live holder.
+    - Cleanly releases stale/lost-server leases without double-releasing.
+    - Preserves queue/suspend/handoff ordering and pinned models.
+    """
+    why = str(reason or "").strip()
+    if manager is None or lease_handle is None:
+        return {
+            "ok": True,
+            "lease_id": "",
+            "owned": False,
+            "released": False,
+            "already_released": False,
+            "stale": False,
+            "lost": False,
+            "pins_preserved": True,
+            "reason": why or "no_lease",
+        }
+
+    is_handle = isinstance(lease_handle, LeaseHandle)
+    lease_id = lease_handle.lease_id if is_handle else str(lease_handle or "")
+    expected_sid = lease_handle.session_id if is_handle else ""
+    if not lease_id:
+        return {
+            "ok": True,
+            "lease_id": "",
+            "owned": False,
+            "released": False,
+            "already_released": False,
+            "stale": False,
+            "lost": False,
+            "pins_preserved": True,
+            "reason": why or "no_lease",
+        }
+
+    with manager._cond:
+        rec = manager._leases.get(lease_id)
+        if rec is None:
+            return {
+                "ok": True,
+                "lease_id": lease_id,
+                "owned": False,
+                "released": False,
+                "already_released": True,
+                "stale": False,
+                "lost": False,
+                "pins_preserved": True,
+                "reason": why or "already_released",
+            }
+        if expected_sid and rec.session_id != expected_sid:
+            return {
+                "ok": True,
+                "lease_id": lease_id,
+                "owned": False,
+                "released": False,
+                "already_released": False,
+                "stale": False,
+                "lost": False,
+                "pins_preserved": True,
+                "reason": why or "holder_mismatch",
+            }
+        pool_key = rec.pool_key
+        rec_lost = bool(rec.lost)
+        tok = manager._device_tokens.get(pool_key) if pool_key is not None else None
+
+    if pool_key is None:
+        if rec_lost:
+            with manager._cond:
+                still_held = lease_id in manager._leases
+            if still_held:
+                manager.release(lease_id)
+            return {
+                "ok": True,
+                "lease_id": lease_id,
+                "owned": False,
+                "released": bool(still_held),
+                "already_released": not bool(still_held),
+                "stale": True,
+                "lost": True,
+                "pins_preserved": True,
+                "reason": why or "lease_lost",
+            }
+        return {
+            "ok": True,
+            "lease_id": lease_id,
+            "owned": True,
+            "released": False,
+            "already_released": False,
+            "stale": False,
+            "lost": False,
+            "pins_preserved": True,
+            "reason": why or "owned",
+        }
+
+    lost = rec_lost
+    if not lost and manager._device_lease is not None:
+        if tok is None:
+            lost = True
+        else:
+            try:
+                manager._device_lease.verify_ownership(tok)
+            except LeaseLostError:
+                manager._handle_device_token_lost(pool_key, tok)
+                lost = True
+            else:
+                try:
+                    holder = manager._device_lease.current_holder(pool_key)
+                except Exception:
+                    holder = None
+                if holder is not None and holder.get("stale"):
+                    manager._handle_device_token_lost(pool_key, tok)
+                    lost = True
+
+    if lost:
+        with manager._cond:
+            still_held = lease_id in manager._leases
+        if still_held:
+            manager.release(lease_id)
+        return {
+            "ok": True,
+            "lease_id": lease_id,
+            "owned": False,
+            "released": bool(still_held),
+            "already_released": not bool(still_held),
+            "stale": True,
+            "lost": True,
+            "pins_preserved": True,
+            "reason": why or "lease_lost",
+        }
+
+    return {
+        "ok": True,
+        "lease_id": lease_id,
+        "owned": True,
+        "released": False,
+        "already_released": False,
+        "stale": False,
+        "lost": False,
+        "pins_preserved": True,
+        "reason": why or "owned",
+    }
+
+
 def _process_start_time(pid: int) -> float:
     """Cross-OS immutable process start time (0.0 when unavailable)."""
     try:
@@ -1862,6 +2108,7 @@ def reset_default_lease_manager() -> None:
 __all__ = [
     "LeaseLostError", "LeasePriority", "HandoffState", "ModelKey",
     "LeaseHandle", "LeaseWaitInfo", "HandoffTicket", "CrossProcessDeviceLease",
-    "ModelLeaseManager", "canonical_device_url", "default_lease_manager",
+    "ModelLeaseManager", "bound_context_by_headroom", "canonical_device_url",
+    "default_lease_manager", "reconcile_lease_ownership",
     "reset_default_lease_manager",
 ]
