@@ -2592,7 +2592,8 @@ class CommandsMixin:
             self.refresh_diff_pane()
             return
         if cmd == "undo":
-            self._undo(force="--force" in arg.split())
+            self._undo(force="--force" in arg.split(),
+                       selective="--selective" in arg.split())
             self.refresh_diff_pane()
             return
         if cmd == "tree":
@@ -5623,8 +5624,12 @@ class CommandsMixin:
                          f"{row.permission}")
         self._append("\n".join(lines), "system")
 
-    def _undo(self, force: bool = False) -> None:
-        result = checkpoints_mod.undo_last_run(self.root, force=force)
+    def _undo(self, force: bool = False, selective: bool = False) -> None:
+        if selective:
+            result = checkpoints_mod.undo_last_run(self.root, force=force,
+                                                   selective=True)
+        else:
+            result = checkpoints_mod.undo_last_run(self.root, force=force)
         if result.get("ok"):
             self._append(f"undo: back to {result['undone_to']} "
                          f"({result['files']} file(s) restored)", "system")
@@ -5632,6 +5637,8 @@ class CommandsMixin:
                 self._append(f"  restored {rel}", "system")
             for rel in result["deleted"]:
                 self._append(f"  deleted  {rel}", "system")
+            for rel in result.get("preserved_external") or ():
+                self._append(f"  preserved external {rel}", "system")
             for rel in result.get("external_restored") or ():
                 self._append(f"  reverted external {rel}", "system")
             if result.get("external_note"):

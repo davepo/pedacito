@@ -1790,7 +1790,24 @@ def _external_only_undo(ext: dict, note: str = "") -> dict:
     return result
 
 
-def undo_last_run(root, force: bool = False) -> dict:
+def _selective_undo_files(root, head_entry: dict, target_id: str) -> list[str]:
+    """The paths the head checkpoint's own run changed.
+
+    Prefers the recorded ``files_changed`` list. Legacy checkpoints without
+    it fall back to diffing the target and head snapshots."""
+    own = sorted(set(head_entry.get("files_changed") or []))
+    if own:
+        return own
+    head_id = str(head_entry.get("id") or "")
+    try:
+        target_map = _checkpoint_snapshot_map(root, target_id)
+        head_map = _checkpoint_snapshot_map(root, head_id)
+    except CheckpointError:
+        return []
+    return sorted(set(_changed_paths(target_map, head_map)))
+
+
+def undo_last_run(root, force: bool = False, selective: bool = False) -> dict:
     """Restore the state immediately before the active checkpoint's run.
 
     The active checkpoint's parent is the pre-run snapshot.  With a single
@@ -1843,6 +1860,58 @@ def undo_last_run(root, force: bool = False) -> dict:
             "hint": "re-run with --force to revert anyway, or `pedacito "
                     "checkout` to restore a chosen checkpoint.",
         }
+    if selective:
+        if interrupted:
+            target = (str(head_entry.get("parent_id") or head_entry.get("id"))
+                      if head_mode == "cancelled"
+                      else str(head_entry.get("id")))
+        else:
+            target = str(head_entry.get("parent_id") or head_entry.get("id"))
+        own = _selective_undo_files(root, head_entry, target)
+        if not own:
+            ext = _undo_pending_external_backup(root)
+            if ext.get("ok"):
+                return _external_only_undo(ext)
+            return {"ok": False,
+                    "detail": "No run-modified files recorded to selectively "
+                              "undo."}
+        head_id = str(head_entry.get("id") or "")
+        head_map = _checkpoint_snapshot_map(root, head_id)
+        live = dict(iter_workspace_files(root))
+        changed = _changed_paths(head_map, live)
+        own_set = set(own)
+        own_drift = sorted(rel for rel in changed if rel in own_set)
+        external = sorted(rel for rel in changed if rel not in own_set)
+        if own_drift and not force:
+            listed = ", ".join(own_drift[:5])
+            more = (f" (+{len(own_drift) - 5} more)"
+                    if len(own_drift) > 5 else "")
+            detail = (f"the working tree changed since that run in file(s) it "
+                      f"also edited ({listed}{more}) -- undo would overwrite "
+                      "your manual edits.")
+            ext = _undo_pending_external_backup(root)
+            if ext.get("ok"):
+                return _external_only_undo(
+                    ext, note=f"workspace undo skipped: {detail}")
+            return {
+                "ok": False,
+                "detail": detail,
+                "clobber": True,
+                "own_drift": own_drift,
+                "hint": "pass --force to revert anyway, or `pedacito checkout` "
+                        "to restore a chosen checkpoint.",
+            }
+        result = restore_checkpoint(root, target, files=own)
+        result["selective"] = True
+        result["preserved_external"] = external
+        result["undone_to"] = target
+        result["from"] = head_id
+        result["from_label"] = str(head_entry.get("label") or "")
+        ext = _undo_pending_external_backup(root)
+        result["external_restored"] = ext.get("external_restored", [])
+        if ext.get("detail") and not ext.get("ok"):
+            result["external_note"] = ext.get("detail")
+        return result
     if interrupted:
         # Revert the interrupted run's partial edits to its pre-run baseline:
         # a `cancelled` checkpoint's parent IS that baseline, while a pre-run
@@ -1864,8 +1933,9 @@ def undo_last_run(root, force: bool = False) -> dict:
                 "ok": False,
                 "detail": warning,
                 "clobber": True,
-                "hint": "pass --force to revert anyway, or `pedacito checkout` to "
-                        "restore a chosen checkpoint.",
+                "hint": "pass --force to revert anyway, re-run with "
+                        "--selective to keep external edits, or `pedacito "
+                        "checkout` to restore a chosen checkpoint.",
             }
         target = str(head_entry.get("parent_id") or head_entry.get("id"))
     result = restore_checkpoint(root, target)

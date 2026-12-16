@@ -2841,7 +2841,7 @@
   },
   {
     "name": "undo",
-    "usage": "pedacito undo [PROJECT] [--list]",
+    "usage": "pedacito undo [PROJECT] [--list] [--selective]",
     "summary": "Undo the last run: restore the workspace to the state immediately before the active checkpoint (or the newest backup snapshot on older projects).",
     "keywords": [
       "undo",
@@ -2852,7 +2852,8 @@
     ],
     "examples": [
       "pedacito undo .",
-      "pedacito undo . --list"
+      "pedacito undo . --list",
+      "pedacito undo . --selective"
     ],
     "flags": [
       {
@@ -2866,6 +2867,14 @@
       {
         "flag": "--list",
         "help": "show the checkpoint tree instead"
+      },
+      {
+        "flag": "--force",
+        "help": "revert anyway even when the working tree changed outside the run's own edits"
+      },
+      {
+        "flag": "--selective",
+        "help": "revert only the files the last run touched, preserving unrelated external edits"
       }
     ]
   },
