@@ -22,7 +22,7 @@ import { md } from './views/markdown.js';
 import { CommandPalette, closePalette, openPalette } from './views/palette.js';
 import { WorkspaceFilesView, openFileViewer } from './views/file_viewer.js';
 import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from './views/runner_drawer.js';
-import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, openThemeManagerModal, showThemeConflictDialog } from './views/themes.js';
+import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, openThemeManagerModal, restoreThemeSnapshot, showThemeConflictDialog, snapshotThemeState } from './views/themes.js';
 import { Term, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, paintImageGenProfiles, promptDialog, renameThread, restoreDialog, securityPreflight, setTitleAttention, stopGuiServer, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
 import { LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, toggleComposer, useForceStopReady } from './views/workspace.js';
 
@@ -1206,12 +1206,16 @@ function applyStatus(s) {
   if (typeof s.gui_theme === 'string' && s.gui_theme && s.gui_theme !== lastServerTheme) {
     const local = lsGet('pedacito_theme', 'slate') || 'slate';
     const follow = lastServerTheme === null ? local === 'slate' : true;
+    const serverChanged = lastServerTheme !== null;
     if (follow) applyTheme(s.gui_theme, false);
     lastServerTheme = s.gui_theme;
+    if (serverChanged) { themeLoadedRevision = ''; fetchThemeRevision(); }
     if (s.gui_high_contrast === true) loadActiveTheme();
   }
   if (s.gui_high_contrast !== lastServerHighContrast) {
+    const hcChanged = lastServerHighContrast !== null;
     lastServerHighContrast = s.gui_high_contrast;
+    if (hcChanged) { themeLoadedRevision = ''; fetchThemeRevision(); }
     loadActiveTheme();
   }
   if (s.needs_setup && !ssGet('pedacito_setup_shown', '')) {
@@ -1769,9 +1773,9 @@ const CSS_SCHEME_META = {
   slate: { label: 'Slate \u00b7 GitHub Dark', bg: '#0d1117', accent: '#58a6ff' },
   light: { label: 'Light \u00b7 GitHub Light', bg: '#f6f8fa', accent: '#0969da' },
   daylight: { label: 'Daylight \u00b7 warm paper', bg: '#fcfaf2', accent: '#b54900' },
-  nord: { label: 'Nord \u00b7 modern dark', bg: '#181825', accent: '#89b4fa' },
-  midnight: { label: 'Midnight \u00b7 high contrast', bg: '#05070a', accent: '#38bdf8' },
-  jazz_solo: { label: 'Jazz Cup \u00b7 1991 light', bg: '#f4f1ea', accent: '#009688' },
+  nord: { label: 'Nord \u00b7 Polar Night', bg: '#242933', accent: '#88c0d0' },
+  midnight: { label: 'Midnight \u00b7 obsidian dark', bg: '#05070a', accent: '#38bdf8' },
+  jazz_solo: { label: 'Jazz Cup \u00b7 1991 light', bg: '#f4f1ea', accent: '#00695c' },
   memphis_arcade: { label: 'Memphis Arcade \u00b7 dark', bg: '#121324', accent: '#00e5ff' },
   trapper_keeper: { label: 'Trapper Keeper \u00b7 light', bg: '#eef2f9', accent: '#2541b2' },
   windbreaker: { label: 'Windbreaker \u00b7 1992 dark', bg: '#191326', accent: '#00d2b8' },
@@ -1797,36 +1801,60 @@ function fetchThemeRevision() {
 function applyTheme(t, userPick) {
   if (!t) return Promise.resolve(false);
   const prevTheme = document.documentElement.dataset.themeName || lastServerTheme || '';
+  const prevSnap = userPick ? snapshotThemeState() : null;
+  const prevLs = userPick ? {
+    theme: lsGet('pedacito_theme', null),
+    tokens: lsGet('pedacito_theme_tokens', null),
+    css: lsGet('pedacito_theme_css', null),
+    name: lsGet('pedacito_theme_name', null),
+  } : null;
+  const restorePrior = () => {
+    if (prevSnap) restoreThemeSnapshot(prevSnap);
+    if (prevLs) {
+      if (prevLs.theme !== null) lsSet('pedacito_theme', prevLs.theme); else lsRemove('pedacito_theme');
+      if (prevLs.tokens !== null) lsSet('pedacito_theme_tokens', prevLs.tokens); else lsRemove('pedacito_theme_tokens');
+      if (prevLs.css !== null) lsSet('pedacito_theme_css', prevLs.css); else lsRemove('pedacito_theme_css');
+      if (prevLs.name !== null) lsSet('pedacito_theme_name', prevLs.name); else lsRemove('pedacito_theme_name');
+    }
+  };
   clearThemeTokens();
   if (t === 'slate') document.documentElement.removeAttribute('data-theme');
   else document.documentElement.setAttribute('data-theme', t);
   document.documentElement.dataset.themeName = t;
-  lsSet('pedacito_theme', t);
   const btn = $('themeBtn');
   if (btn) btn.title = 'theme: ' + t + ' \u2014 open the Theme Manager';
-  if (!userPick) return Promise.resolve(true);
+  if (!userPick) {
+    lsSet('pedacito_theme', t);
+    return Promise.resolve(true);
+  }
   const payload = { gui_theme: t };
   if (themeLoadedRevision) payload.expected_revision = themeLoadedRevision;
   return PDC.api('/api/settings/theme', payload).then((j) => {
     if (j && j.ok) {
+      lsSet('pedacito_theme', t);
       lastServerTheme = t;
       if (!j.persisted) PDC.toast('Theme kept in this browser: create a user config to store it in config.toml.');
+      themeLoadedRevision = '';
       fetchThemeRevision();
       return true;
     }
     if (j && j._status === 409) {
+      restorePrior();
       showThemeConflictDialog(j, payload.expected_revision || '', () => {
-        fetchThemeRevision();
+        themeLoadedRevision = '';
+      fetchThemeRevision();
         loadActiveTheme();
         refreshState({ full: true });
       });
       loadActiveTheme().then((p) => { if ((!p || !p.ok) && prevTheme) applyTheme(prevTheme, false); });
       return false;
     }
-    PDC.toast('Theme kept in this browser (config not written): ' + ((j && j.detail) || 'server error'), true);
+    restorePrior();
+    PDC.toast('Theme save failed (prior theme restored): ' + ((j && j.detail) || 'server error'), true);
     return false;
   }).catch(() => {
-    PDC.toast('Theme kept in this browser (server unreachable).', true);
+    restorePrior();
+    PDC.toast('Theme save failed (server unreachable; prior theme restored).', true);
     return false;
   });
 }
@@ -1846,7 +1874,7 @@ function applyHighContrast(payload) {
   root.setAttribute('data-high-contrast', 'true');
   const painted = root.dataset.themeName || '';
   const tokens = (payload.high_contrast_tokens || {})[painted];
-  if (tokens) applyThemeTokens(tokens, painted);
+  if (tokens) applyThemeTokens(tokens, painted, { highContrast: true });
 }
 
 function paintThemePayload(payload, explicitEngine) {
@@ -1897,6 +1925,8 @@ function setHighContrast(on) {
     if (j && j.ok) {
       applyThemePayload(j);
       lsSet('pedacito_settings_sync', String(Date.now()));
+      themeLoadedRevision = '';
+      fetchThemeRevision();
       if (PDC.refreshState) PDC.refreshState();
     }
     return j;
@@ -1970,13 +2000,24 @@ function showThemeManager(initial) {
   function selectCssScheme(name) {
     const saved = applyTheme(name, true);
     saved.then((ok) => {
-      if (!ok) return;
+      if (!ok) {
+        ui.say('Could not switch theme; restored prior theme.', 'err');
+        return;
+      }
       st.mode = 'css';
       st.cssActive = name;
+      st.selected = name;
+      if (st.themes && st.themes[name]) st.draft = { ...st.themes[name] };
+      ui.nameInp.value = '';
+      ui.syncInputs(st.draft);
+      ui.delBtn.disabled = true;
       renderGrid();
       ui.say('Active: ' + ((CSS_SCHEME_META[name] || {}).label || name), 'ok');
       if (document.documentElement.getAttribute('data-high-contrast') === 'true') {
-        loadActiveTheme();
+        const hcSync = loadActiveTheme();
+        if (hcSync && hcSync.then) hcSync.then(() => ui.updateCommitted());
+      } else {
+        ui.updateCommitted();
       }
     });
   }
@@ -1992,15 +2033,18 @@ function showThemeManager(initial) {
       st.selected = st.active;
       st.draft = { ...(st.themes[st.selected] || {}) };
       ui.nameInp.value = st.builtin.has(st.selected) ? '' : st.selected;
-      ui.syncInputs(st.draft);
       applyThemePayload(j, true);
       if (isCssScheme(st.active)) {
         lastServerTheme = j.gui_theme || st.active;
         st.mode = 'css';
         st.cssActive = st.active;
+        themeLoadedRevision = '';
+      fetchThemeRevision();
       } else {
         st.mode = 'engine';
       }
+      ui.updateCommitted();
+      ui.syncInputs(st.draft);
       renderGrid();
       ui.delBtn.disabled = st.builtin.has(st.selected);
       ui.say('Active: ' + st.selected + (st.project ? ' (project override)' : ''), 'ok');

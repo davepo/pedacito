@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import colorsys
 import json
+import math
 import os
 import re
 import threading
@@ -31,6 +32,7 @@ from . import fileio
 
 __all__ = [
     "THEME_KEYS", "BUILTIN_THEMES", "DEFAULT_THEME",
+    "IMPORTABLE_PRESETS", "get_importable_preset", "export_theme_json",
     "normalize_hex", "validate_theme",
     "list_themes", "get_active_theme", "get_active_theme_name",
     "set_active_theme", "save_custom_theme", "delete_custom_theme",
@@ -38,6 +40,8 @@ __all__ = [
     "high_contrast_enabled", "set_high_contrast", "set_user_high_contrast",
     "to_high_contrast",
     "relative_luminance", "contrast_ratio",
+    "mix_hex", "pick_contrast_fg", "derive_theme_roles",
+    "theme_css_properties", "audit_theme_contrast",
     "HC_TEXT_MIN_RATIO", "HC_BORDER_MIN_RATIO",
     "hex_to_rgb", "nearest_ansi256", "supports_truecolor",
     "ansi_fg", "ansi_bg", "style_text",
@@ -87,10 +91,10 @@ BUILTIN_THEMES: dict[str, dict[str, str]] = {
         "danger": "#b3261e",
     },
     "nord": {
-        "bg": "#181825", "surface": "#1e1e2e", "surface_alt": "#24243a",
-        "text": "#cdd6f4", "muted": "#a6adc8", "accent": "#89b4fa",
-        "border": "#313244", "success": "#a6e3a1", "warning": "#f9e2af",
-        "danger": "#f38ba8",
+        "bg": "#242933", "surface": "#2e3440", "surface_alt": "#373e4d",
+        "text": "#eceff4", "muted": "#c4cddb", "accent": "#88c0d0",
+        "border": "#4c566a", "success": "#a3be8c", "warning": "#ebcb8b",
+        "danger": "#e89199",
     },
     "midnight": {
         "bg": "#05070a", "surface": "#0f141c", "surface_alt": "#151c26",
@@ -100,27 +104,27 @@ BUILTIN_THEMES: dict[str, dict[str, str]] = {
     },
     "jazz_solo": {
         "bg": "#f4f1ea", "surface": "#ffffff", "surface_alt": "#e6f4f3",
-        "text": "#161925", "muted": "#3d5a5b", "accent": "#009688",
-        "border": "#b2dfdb", "success": "#1a7f37", "warning": "#8a5a00",
+        "text": "#161925", "muted": "#3d5a5b", "accent": "#00695c",
+        "border": "#b2dfdb", "success": "#147537", "warning": "#8a5a00",
         "danger": "#c62828",
     },
     "trapper_keeper": {
         "bg": "#eef2f9", "surface": "#ffffff", "surface_alt": "#dfe7f5",
         "text": "#101828", "muted": "#475467", "accent": "#2541b2",
-        "border": "#b8c7e0", "success": "#087f3a", "warning": "#8a5a00",
+        "border": "#b8c7e0", "success": "#087336", "warning": "#8a5a00",
         "danger": "#b3261e",
     },
     "memphis_arcade": {
         "bg": "#121324", "surface": "#1b1d36", "surface_alt": "#232645",
         "text": "#f8f9fa", "muted": "#a5accd", "accent": "#00e5ff",
         "border": "#393e6f", "success": "#00e676", "warning": "#ffe600",
-        "danger": "#ff2a85",
+        "danger": "#ff5299",
     },
     "windbreaker": {
         "bg": "#191326", "surface": "#241c35", "surface_alt": "#2f2544",
         "text": "#f3effb", "muted": "#b5a8ce", "accent": "#00d2b8",
         "border": "#463866", "success": "#3ddc84", "warning": "#ffca28",
-        "danger": "#ff5252",
+        "danger": "#ff6262",
     },
     # WCAG AAA (>= 7:1) for every text token against bg, surface and
     # surface_alt; the border is a non-text boundary (>= 3:1 on bg).
@@ -137,6 +141,32 @@ BUILTIN_THEMES: dict[str, dict[str, str]] = {
         "danger": "#8a0000",
     },
 }
+
+# Importable custom preset helpers (outside the 11 built-in preset IDs),
+# including the prior Catppuccin-style palette previously labeled `nord`.
+IMPORTABLE_PRESETS: dict[str, dict[str, str]] = {
+    "catppuccin-mocha": {
+        "bg": "#181825", "surface": "#1e1e2e", "surface_alt": "#24243a",
+        "text": "#cdd6f4", "muted": "#a6adc8", "accent": "#89b4fa",
+        "border": "#313244", "success": "#a6e3a1", "warning": "#f9e2af",
+        "danger": "#f38ba8",
+    },
+}
+
+
+def get_importable_preset(name: str = "catppuccin-mocha") -> dict[str, str]:
+    """Return a validated ten-token copy of an importable custom preset."""
+    key = str(name or "").strip().lower()
+    if key not in IMPORTABLE_PRESETS:
+        raise ValueError(f"unknown importable preset {name!r}")
+    return dict(IMPORTABLE_PRESETS[key])
+
+
+def export_theme_json(name: str, tokens: Mapping[str, str]) -> str:
+    """Serialize a custom theme as canonical importable JSON."""
+    clean = validate_theme(tokens)
+    clean_name = str(name or "").strip() or "custom-theme"
+    return json.dumps({"name": clean_name, "tokens": clean}, indent=2)
 
 _HEX_RE = re.compile(r"^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 _BAD_NAME_RE = re.compile(r"[\x00-\x1f\x7f]")
@@ -343,6 +373,353 @@ def to_high_contrast(tokens: Mapping[str, str]) -> dict[str, str]:
     out["border"] = _push_lightness(clean["border"], surfaces,
                                     HC_BORDER_MIN_RATIO, lighter=dark)
     return {key: out[key] for key in THEME_KEYS}
+
+
+# ------------------------------------------------------ interaction roles
+
+def _round_half_up(value: float) -> int:
+    return int(math.floor(value + 0.5))
+
+
+def _derive_from_hls(h: float, lightness: float, s: float) -> str:
+    channels = colorsys.hls_to_rgb(h % 1.0, min(1.0, max(0.0, lightness)),
+                                   min(1.0, max(0.0, s)))
+    return "#" + "".join(f"{_round_half_up(c * 255):02x}" for c in channels)
+
+
+def _derive_push_lightness(color: str, surfaces, ratio: float, *,
+                           lighter: bool) -> str:
+    if _meets(color, surfaces, ratio):
+        return color
+    h, lightness, s = _hls(color)
+    steps = 2048
+    end = steps if lighter else 0
+    end_color = _derive_from_hls(h, end / steps, s)
+    if not _meets(end_color, surfaces, ratio):
+        return "#ffffff" if lighter else "#000000"
+    failing = _round_half_up(lightness * steps)
+    passing = end
+    while abs(passing - failing) > 1:
+        mid = (failing + passing) // 2
+        if _meets(_derive_from_hls(h, mid / steps, s), surfaces, ratio):
+            passing = mid
+        else:
+            failing = mid
+    return _derive_from_hls(h, passing / steps, s)
+
+
+def mix_hex(a: str, b: str, pct_a: float) -> str:
+    """Linear sRGB mix: `pct_a`% of `a` with `100 - pct_a`% of `b`."""
+    ra, ga, ba = hex_to_rgb(a)
+    rb, gb, bb = hex_to_rgb(b)
+    t = max(0.0, min(1.0, float(pct_a) / 100.0))
+    r = _round_half_up(ra * t + rb * (1.0 - t))
+    g = _round_half_up(ga * t + gb * (1.0 - t))
+    bl = _round_half_up(ba * t + bb * (1.0 - t))
+    return f"#{r:02x}{g:02x}{bl:02x}"
+
+
+def pick_contrast_fg(bg_hex: str, dark_ink: str = "#111111",
+                     light_ink: str = "#ffffff") -> str:
+    """Pick whichever of `dark_ink` or `light_ink` has higher WCAG contrast."""
+    d_ratio = contrast_ratio(dark_ink, bg_hex)
+    l_ratio = contrast_ratio(light_ink, bg_hex)
+    return dark_ink if d_ratio >= l_ratio else light_ink
+
+
+def _hover_fill(fill: str, fg: str, pct: float, target: float) -> str:
+    if relative_luminance(fg) > 0.5:
+        cand = mix_hex("#000000", fill, pct)
+        if contrast_ratio(cand, fg) >= target:
+            return cand
+        if relative_luminance(fill) < 0.02:
+            alt = mix_hex("#ffffff", fill, pct)
+            if contrast_ratio(alt, fg) >= target:
+                return alt
+    else:
+        if relative_luminance(fill) < 0.72:
+            cand = mix_hex("#ffffff", fill, pct)
+            if contrast_ratio(cand, fg) >= target:
+                return cand
+        cand = mix_hex("#000000", fill, pct)
+        if contrast_ratio(cand, fg) >= target:
+            return cand
+    return fill
+
+
+def derive_theme_roles(tokens: Mapping[str, str], *,
+                       high_contrast: bool = False) -> dict[str, str]:
+    """Derive distinct interaction, status, focus, border, and ANSI roles
+    from a ten-token palette using WCAG relative luminance."""
+    t = validate_theme(tokens)
+    bg_lum = relative_luminance(t["bg"])
+    is_dark = bg_lum < _HC_POLARITY_LUMINANCE
+    target = HC_TEXT_MIN_RATIO if high_contrast else 4.5
+    dark_ink = ("#000000" if high_contrast
+                else (t["bg"] if bg_lum < 0.012 else "#111111"))
+    light_ink = "#ffffff"
+    surfs = [t["bg"], t["surface"], t["surface_alt"]]
+
+    accent_fg = pick_contrast_fg(t["accent"], dark_ink, light_ink)
+    danger_fg = pick_contrast_fg(t["danger"], dark_ink, light_ink)
+    accent_hover = _hover_fill(t["accent"], accent_fg, 16, target)
+    accent_active = _hover_fill(t["accent"], accent_fg, 28, target)
+    danger_hover = _hover_fill(t["danger"], danger_fg, 14, target)
+    danger_active = _hover_fill(t["danger"], danger_fg, 26, target)
+
+    if high_contrast:
+        accent_soft = t["surface_alt"]
+        hover_bg = t["surface_alt"]
+        active_bg = t["surface_alt"]
+    else:
+        if is_dark:
+            base_soft = t["surface"]
+        else:
+            bg_l = relative_luminance(t["bg"])
+            sf_l = relative_luminance(t["surface"])
+            base_soft = t["bg"] if bg_l > sf_l else t["surface"]
+        pct = 20 if is_dark else 10
+        accent_soft = mix_hex(t["accent"], base_soft, pct)
+        while pct > 4 and contrast_ratio(t["text"], accent_soft) < target:
+            pct -= 2
+            accent_soft = mix_hex(t["accent"], base_soft, pct)
+
+        hpct = 10
+        hover_bg = mix_hex(t["accent"], t["surface_alt"], hpct)
+        while hpct > 4 and min(
+                contrast_ratio(t["text"], hover_bg),
+                contrast_ratio(t["muted"], hover_bg)) < target:
+            hpct -= 2
+            hover_bg = mix_hex(t["accent"], t["surface_alt"], hpct)
+
+        apct = 16
+        active_bg = mix_hex(t["accent"], t["surface_alt"], apct)
+        while apct > 6 and contrast_ratio(t["text"], active_bg) < target:
+            apct -= 2
+            active_bg = mix_hex(t["accent"], t["surface_alt"], apct)
+
+    all_surfs = surfs + [accent_soft, hover_bg, active_bg]
+    accent_text = _derive_push_lightness(t["accent"], all_surfs, target,
+                                         lighter=is_dark)
+    selected_fg = accent_text
+    danger_text = _derive_push_lightness(t["danger"], surfs, target,
+                                         lighter=is_dark)
+    success_text = _derive_push_lightness(t["success"], surfs, target,
+                                          lighter=is_dark)
+    warning_text = _derive_push_lightness(t["warning"], surfs, target,
+                                          lighter=is_dark)
+
+    focus_ring = _derive_push_lightness(
+        t["accent"], surfs, 4.55 if high_contrast else 3.05, lighter=is_dark)
+    control_border = _derive_push_lightness(
+        t["border"], surfs, 3.05, lighter=is_dark)
+    line2 = _derive_push_lightness(
+        mix_hex(t["text"], t["border"], 22), surfs, 3.05, lighter=is_dark)
+    divider = t["border"]
+
+    if high_contrast:
+        btn_bg = t["surface_alt"]
+        btn_hover = t["surface_alt"]
+        btn_active = t["surface"]
+    elif is_dark:
+        btn_bg = mix_hex("#ffffff", t["surface_alt"], 7)
+        btn_hover = hover_bg
+        btn_active = active_bg
+    else:
+        btn_bg = mix_hex(t["surface"], t["bg"], 60)
+        btn_hover = accent_soft
+        btn_active = active_bg
+    btn_border = control_border
+
+    panel3 = (mix_hex(t["text"], t["surface_alt"], 6) if is_dark
+              else mix_hex(t["border"], t["surface_alt"], 35))
+
+    term_bg = t["bg"]
+    term_text = t["text"]
+    code_bg = t["surface"]
+    add_bg = _derive_push_lightness(t["success"], ["#ffffff"], target,
+                                    lighter=False)
+    del_bg = _derive_push_lightness(t["danger"], ["#ffffff"], target,
+                                    lighter=False)
+
+    term_surfs = surfs + [term_bg]
+    cyan_seed = "#39c5cf" if is_dark else "#0e7490"
+    rep_seed = "#bc8cff" if is_dark else "#6d28d9"
+    ansi4_seed = "#79c0ff" if is_dark else "#0969da"
+    ansi5_seed = "#d2a8ff" if is_dark else "#8250df"
+    ansi6_seed = "#56d4dd" if is_dark else "#007a78"
+
+    cyan = _derive_push_lightness(cyan_seed, term_surfs, target,
+                                  lighter=is_dark)
+    rep = _derive_push_lightness(rep_seed, term_surfs, target,
+                                 lighter=is_dark)
+    ansi_4 = _derive_push_lightness(ansi4_seed, term_surfs, target,
+                                    lighter=is_dark)
+    ansi_5 = _derive_push_lightness(ansi5_seed, term_surfs, target,
+                                    lighter=is_dark)
+    ansi_6 = _derive_push_lightness(ansi6_seed, term_surfs, target,
+                                    lighter=is_dark)
+
+    return {
+        "accent_fg": accent_fg,
+        "danger_fg": danger_fg,
+        "accent_hover": accent_hover,
+        "accent_active": accent_active,
+        "danger_hover": danger_hover,
+        "danger_active": danger_active,
+        "accent_soft": accent_soft,
+        "selected_bg": accent_soft,
+        "selected_fg": selected_fg,
+        "hover_bg": hover_bg,
+        "active_bg": active_bg,
+        "accent_text": accent_text,
+        "danger_text": danger_text,
+        "success_text": success_text,
+        "warning_text": warning_text,
+        "focus_ring": focus_ring,
+        "control_border": control_border,
+        "line2": line2,
+        "divider": divider,
+        "btn_bg": btn_bg,
+        "btn_hover": btn_hover,
+        "btn_active": btn_active,
+        "btn_border": btn_border,
+        "panel3": panel3,
+        "term_bg": term_bg,
+        "term_text": term_text,
+        "code_bg": code_bg,
+        "add_bg": add_bg,
+        "del_bg": del_bg,
+        "cyan": cyan,
+        "rep": rep,
+        "ansi_0": t["muted"],
+        "ansi_1": danger_text,
+        "ansi_2": success_text,
+        "ansi_3": warning_text,
+        "ansi_4": ansi_4,
+        "ansi_5": ansi_5,
+        "ansi_6": ansi_6,
+        "ansi_7": t["text"],
+    }
+
+
+def theme_css_properties(tokens: Mapping[str, str], *,
+                         high_contrast: bool = False) -> dict[str, str]:
+    """Complete CSS custom property map for a ten-token palette."""
+    t = validate_theme(tokens)
+    r = derive_theme_roles(t, high_contrast=high_contrast)
+    return {
+        "--bg": t["bg"],
+        "--surface": t["surface"],
+        "--surface-alt": t["surface_alt"],
+        "--text": t["text"],
+        "--muted": t["muted"],
+        "--accent": t["accent"],
+        "--border": t["border"],
+        "--success": t["success"],
+        "--warning": t["warning"],
+        "--danger": t["danger"],
+        "--panel": t["surface"],
+        "--panel2": t["surface_alt"],
+        "--panel3": r["panel3"],
+        "--line": t["border"],
+        "--line2": r["line2"],
+        "--divider": r["divider"],
+        "--control-border": r["control_border"],
+        "--focus-ring": r["focus_ring"],
+        "--soft": t["surface_alt"],
+        "--ok": t["success"],
+        "--err": t["danger"],
+        "--warn": t["warning"],
+        "--accent-soft": r["accent_soft"],
+        "--selected-bg": r["selected_bg"],
+        "--selected-fg": r["selected_fg"],
+        "--hover-bg": r["hover_bg"],
+        "--active-bg": r["active_bg"],
+        "--accent-fg": r["accent_fg"],
+        "--accent-hover": r["accent_hover"],
+        "--accent-active": r["accent_active"],
+        "--accent-text": r["accent_text"],
+        "--danger-fg": r["danger_fg"],
+        "--danger-hover": r["danger_hover"],
+        "--danger-active": r["danger_active"],
+        "--danger-text": r["danger_text"],
+        "--success-text": r["success_text"],
+        "--warning-text": r["warning_text"],
+        "--btn-bg": r["btn_bg"],
+        "--btn-hover": r["btn_hover"],
+        "--btn-active": r["btn_active"],
+        "--btn-border": r["btn_border"],
+        "--cyan": r["cyan"],
+        "--rep": r["rep"],
+        "--add-bg": r["add_bg"],
+        "--del-bg": r["del_bg"],
+        "--term-bg": r["term_bg"],
+        "--term-text": r["term_text"],
+        "--code-bg": r["code_bg"],
+        "--ansi-0": r["ansi_0"],
+        "--ansi-1": r["ansi_1"],
+        "--ansi-2": r["ansi_2"],
+        "--ansi-3": r["ansi_3"],
+        "--ansi-4": r["ansi_4"],
+        "--ansi-5": r["ansi_5"],
+        "--ansi-6": r["ansi_6"],
+        "--ansi-7": r["ansi_7"],
+    }
+
+
+def audit_theme_contrast(tokens: Mapping[str, str], *,
+                         high_contrast: bool = False) -> list[dict]:
+    """Audit unrounded WCAG contrast ratios across text, interaction, focus,
+    control-edge, status, and terminal roles."""
+    t = validate_theme(tokens)
+    r = derive_theme_roles(t, high_contrast=high_contrast)
+    text_min = HC_TEXT_MIN_RATIO if high_contrast else 4.5
+    ui_min = 3.0
+    checks: list[tuple[str, str, str, float]] = []
+    for surf in ("bg", "surface", "surface_alt"):
+        for tok in ("text", "muted"):
+            checks.append((f"{tok} on {surf}", t[tok], t[surf], text_min))
+        checks.append((f"accent_text on {surf}", r["accent_text"], t[surf], text_min))
+        checks.append((f"danger_text on {surf}", r["danger_text"], t[surf], text_min))
+        checks.append((f"success_text on {surf}", r["success_text"], t[surf], text_min))
+        checks.append((f"warning_text on {surf}", r["warning_text"], t[surf], text_min))
+        checks.append((f"focus_ring on {surf}", r["focus_ring"], t[surf], ui_min))
+        checks.append((f"control_border on {surf}", r["control_border"], t[surf], ui_min))
+        checks.append((f"line2 on {surf}", r["line2"], t[surf], ui_min))
+    checks.extend([
+        ("accent_fg on accent", r["accent_fg"], t["accent"], text_min),
+        ("accent_fg on accent_hover", r["accent_fg"], r["accent_hover"], text_min),
+        ("accent_fg on accent_active", r["accent_fg"], r["accent_active"], text_min),
+        ("danger_fg on danger", r["danger_fg"], t["danger"], text_min),
+        ("danger_fg on danger_hover", r["danger_fg"], r["danger_hover"], text_min),
+        ("danger_fg on danger_active", r["danger_fg"], r["danger_active"], text_min),
+        ("text on selected_bg", t["text"], r["selected_bg"], text_min),
+        ("selected_fg on selected_bg", r["selected_fg"], r["selected_bg"], text_min),
+        ("text on hover_bg", t["text"], r["hover_bg"], text_min),
+        ("text on active_bg", t["text"], r["active_bg"], text_min),
+        ("text on btn_bg", t["text"], r["btn_bg"], text_min),
+        ("text on btn_hover", t["text"], r["btn_hover"], text_min),
+        ("white on add_bg", "#ffffff", r["add_bg"], text_min),
+        ("white on del_bg", "#ffffff", r["del_bg"], text_min),
+        ("cyan on term_bg", r["cyan"], r["term_bg"], text_min),
+        ("rep on term_bg", r["rep"], r["term_bg"], text_min),
+        ("ansi_4 on term_bg", r["ansi_4"], r["term_bg"], text_min),
+        ("ansi_5 on term_bg", r["ansi_5"], r["term_bg"], text_min),
+        ("ansi_6 on term_bg", r["ansi_6"], r["term_bg"], text_min),
+    ])
+    results = []
+    for pair, fg, bg, min_ratio in checks:
+        ratio = contrast_ratio(fg, bg)
+        results.append({
+            "pair": pair,
+            "fg": fg,
+            "bg": bg,
+            "ratio": ratio,
+            "min_ratio": min_ratio,
+            "ok": ratio >= min_ratio,
+        })
+    return results
 
 
 # ------------------------------------------------------------------- store

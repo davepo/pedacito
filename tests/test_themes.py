@@ -100,7 +100,7 @@ def test_builtin_presets_are_the_gui_schemes_and_complete_palettes():
     assert themes.BUILTIN_THEMES["slate"]["bg"] == "#0d1117"
     assert themes.BUILTIN_THEMES["light"]["bg"] == "#f6f8fa"
     assert themes.BUILTIN_THEMES["daylight"]["bg"] == "#fcfaf2"
-    assert themes.BUILTIN_THEMES["nord"]["bg"] == "#181825"
+    assert themes.BUILTIN_THEMES["nord"]["bg"] == "#242933"
     assert themes.BUILTIN_THEMES["midnight"]["bg"] == "#05070a"
     assert themes.BUILTIN_THEMES["jazz_solo"]["bg"] == "#f4f1ea"
     assert themes.BUILTIN_THEMES["trapper_keeper"]["bg"] == "#eef2f9"
@@ -179,7 +179,7 @@ def test_project_config_override_wins_and_preserves_other_keys(store, tmp_path):
     cfg_path.write_text(json.dumps({"theme": "nord", "keep": {"x": 1}}),
                         encoding="utf-8")
     assert themes.get_active_theme_name(project) == "nord"
-    assert themes.get_active_theme(project)["bg"] == "#181825"
+    assert themes.get_active_theme(project)["bg"] == "#242933"
 
     themes.set_active_theme("midnight", project)
     data = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -282,7 +282,7 @@ def test_tui_theme_command_lists_and_switches(store, tmp_path):
     assert "* nord" in text
     assert "Theme: nord (saved)" in text
     assert themes.get_active_theme_name() == "nord"
-    assert themes.get_active_theme()["bg"] == "#181825"
+    assert themes.get_active_theme()["bg"] == "#242933"
 
     # The same command reports an unknown name without changing the choice.
     out = io.StringIO()
@@ -299,8 +299,8 @@ def test_tui_uses_active_palette_and_respects_no_color(store, tmp_path,
                          width=100, height=28, stdout=io.StringIO())
     try:
         frame = session.render_frame(100, 28)
-        # Nord's accent is #89b4fa: the prompt/header/banner use 24-bit SGR.
-        assert "\x1b[38;2;137;180;250m" in frame
+        # Nord's accent is #88c0d0: the prompt/header/banner use 24-bit SGR.
+        assert "\x1b[38;2;136;192;208m" in frame
         assert "\x1b[1m" in frame
     finally:
         session.close()

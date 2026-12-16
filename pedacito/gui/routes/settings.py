@@ -976,9 +976,8 @@ def _themes_payload() -> dict:
     data["high_contrast_tokens"] = None
     if data["high_contrast"]:
         data["high_contrast_tokens"] = {
-            name: themes_mod.to_high_contrast(data["themes"][name])
-            for name in dict.fromkeys(schemes + [data["active_theme"]])
-            if name in data["themes"]}
+            name: themes_mod.to_high_contrast(tokens)
+            for name, tokens in data["themes"].items()}
     return {"ok": True, **data}
 
 @get("/api/themes")

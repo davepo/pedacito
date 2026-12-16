@@ -9,65 +9,393 @@ const THEME_FIELDS = [
 ];
 const THEME_TOKEN_KEYS = THEME_FIELDS.map((f) => f[0]);
 
-function themeContrast(hex) {
-  const raw = String(hex || '').replace('#', '');
-  if (raw.length !== 6) return '#ffffff';
-  const r = parseInt(raw.slice(0, 2), 16);
-  const g = parseInt(raw.slice(2, 4), 16);
-  const b = parseInt(raw.slice(4, 6), 16);
-  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.55
-    ? '#111111' : '#ffffff';
+const PRIOR_NORD_CATPPUCCIN = {
+  name: 'catppuccin-mocha',
+  tokens: {
+    bg: '#181825', surface: '#1e1e2e', surface_alt: '#24243a',
+    text: '#cdd6f4', muted: '#a6adc8', accent: '#89b4fa',
+    border: '#313244', success: '#a6e3a1', warning: '#f9e2af',
+    danger: '#f38ba8',
+  },
+};
+
+function expandThemeHex(value) {
+  let text = String(value || '').trim();
+  if (!text.startsWith('#')) text = '#' + text;
+  if (/^#[0-9a-f]{3}$/i.test(text)) {
+    text = '#' + text.slice(1).split('').map((c) => c + c).join('');
+  }
+  return /^#[0-9a-f]{6}$/i.test(text) ? text.toLowerCase() : null;
 }
 
-function themeCssProperties(t) {
-  const mix = (a, b, pct) => 'color-mix(in srgb, ' + a + ' ' + pct + '%, ' + b + ')';
+function hexToRgb(hex) {
+  const clean = expandThemeHex(hex);
+  if (!clean) return [0, 0, 0];
+  const raw = clean.slice(1);
+  return [
+    parseInt(raw.slice(0, 2), 16),
+    parseInt(raw.slice(2, 4), 16),
+    parseInt(raw.slice(4, 6), 16),
+  ];
+}
+
+function relativeLuminance(hex) {
+  const [r, g, b] = hexToRgb(hex).map((v) => {
+    const c = v / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrastRatio(a, b) {
+  const la = relativeLuminance(a);
+  const lb = relativeLuminance(b);
+  const hi = Math.max(la, lb);
+  const lo = Math.min(la, lb);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+function rgbToHls(r, g, b) {
+  const maxc = Math.max(r, g, b);
+  const minc = Math.min(r, g, b);
+  const sumc = maxc + minc;
+  const rangec = maxc - minc;
+  const l = sumc / 2.0;
+  if (minc === maxc) return [0.0, l, 0.0];
+  const s = l <= 0.5 ? rangec / sumc : rangec / (2.0 - sumc);
+  const rc = (maxc - r) / rangec;
+  const gc = (maxc - g) / rangec;
+  const bc = (maxc - b) / rangec;
+  let hVal = 0.0;
+  if (r === maxc) hVal = bc - gc;
+  else if (g === maxc) hVal = 2.0 + rc - bc;
+  else hVal = 4.0 + gc - rc;
+  hVal = (hVal / 6.0) % 1.0;
+  if (hVal < 0) hVal += 1.0;
+  return [hVal, l, s];
+}
+
+function _v(m1, m2, hue) {
+  let hVal = hue % 1.0;
+  if (hVal < 0) hVal += 1.0;
+  if (hVal < 1.0 / 6.0) return m1 + (m2 - m1) * hVal * 6.0;
+  if (hVal < 0.5) return m2;
+  if (hVal < 2.0 / 3.0) return m1 + (m2 - m1) * (2.0 / 3.0 - hVal) * 6.0;
+  return m1;
+}
+
+function hlsToRgb(hVal, l, s) {
+  if (s === 0.0) return [l, l, l];
+  const m2 = l <= 0.5 ? l * (1.0 + s) : l + s - l * s;
+  const m1 = 2.0 * l - m2;
+  return [
+    _v(m1, m2, hVal + 1.0 / 3.0),
+    _v(m1, m2, hVal),
+    _v(m1, m2, hVal - 1.0 / 3.0),
+  ];
+}
+
+function _toHexByte(c) {
+  const n = Math.max(0, Math.min(255, Math.round(c * 255)));
+  return n.toString(16).padStart(2, '0');
+}
+
+function _deriveFromHls(hVal, lightness, s) {
+  const cl = Math.min(1.0, Math.max(0.0, lightness));
+  const cs = Math.min(1.0, Math.max(0.0, s));
+  const ch = ((hVal % 1.0) + 1.0) % 1.0;
+  const [r, g, b] = hlsToRgb(ch, cl, cs);
+  return '#' + _toHexByte(r) + _toHexByte(g) + _toHexByte(b);
+}
+
+function _meets(color, surfaces, ratio) {
+  for (let i = 0; i < surfaces.length; i++) {
+    if (contrastRatio(color, surfaces[i]) < ratio) return false;
+  }
+  return true;
+}
+
+function _derivePushLightness(color, surfaces, ratio, lighter) {
+  if (_meets(color, surfaces, ratio)) return color;
+  const [r, g, b] = hexToRgb(color);
+  const [hVal, lightness, s] = rgbToHls(r / 255, g / 255, b / 255);
+  const steps = 2048;
+  const end = lighter ? steps : 0;
+  const endColor = _deriveFromHls(hVal, end / steps, s);
+  if (!_meets(endColor, surfaces, ratio)) return lighter ? '#ffffff' : '#000000';
+  let failing = Math.round(lightness * steps);
+  let passing = end;
+  while (Math.abs(passing - failing) > 1) {
+    const mid = Math.floor((failing + passing) / 2);
+    if (_meets(_deriveFromHls(hVal, mid / steps, s), surfaces, ratio)) passing = mid;
+    else failing = mid;
+  }
+  return _deriveFromHls(hVal, passing / steps, s);
+}
+
+function mixHex(a, b, pctA) {
+  const [ra, ga, ba] = hexToRgb(a);
+  const [rb, gb, bb] = hexToRgb(b);
+  const t = Math.max(0.0, Math.min(1.0, Number(pctA) / 100.0));
+  const r = Math.round(ra * t + rb * (1.0 - t));
+  const g = Math.round(ga * t + gb * (1.0 - t));
+  const bl = Math.round(ba * t + bb * (1.0 - t));
+  return '#' + r.toString(16).padStart(2, '0')
+    + g.toString(16).padStart(2, '0')
+    + bl.toString(16).padStart(2, '0');
+}
+
+function themeContrast(hex, darkInk, lightInk) {
+  const clean = expandThemeHex(hex);
+  if (!clean) return '#ffffff';
+  const dInk = darkInk || '#111111';
+  const lInk = lightInk || '#ffffff';
+  return contrastRatio(dInk, clean) >= contrastRatio(lInk, clean) ? dInk : lInk;
+}
+
+function _hoverFill(fill, fg, pct, target) {
+  if (relativeLuminance(fg) > 0.5) {
+    const cand = mixHex('#000000', fill, pct);
+    if (contrastRatio(cand, fg) >= target) return cand;
+    if (relativeLuminance(fill) < 0.02) {
+      const alt = mixHex('#ffffff', fill, pct);
+      if (contrastRatio(alt, fg) >= target) return alt;
+    }
+  } else {
+    if (relativeLuminance(fill) < 0.72) {
+      const cand = mixHex('#ffffff', fill, pct);
+      if (contrastRatio(cand, fg) >= target) return cand;
+    }
+    const cand = mixHex('#000000', fill, pct);
+    if (contrastRatio(cand, fg) >= target) return cand;
+  }
+  return fill;
+}
+
+function _normalizeTokens(t) {
+  const out = {};
+  THEME_TOKEN_KEYS.forEach((k) => {
+    out[k] = expandThemeHex(t && t[k]) || '#000000';
+  });
+  return out;
+}
+
+function themeCssProperties(rawTokens, highContrast) {
+  const t = _normalizeTokens(rawTokens);
+  const hc = !!highContrast;
+  const bgLum = relativeLuminance(t.bg);
+  const isDark = bgLum < 0.179;
+  const target = hc ? 7.0 : 4.5;
+  const darkInk = hc ? '#000000' : (bgLum < 0.012 ? t.bg : '#111111');
+  const lightInk = '#ffffff';
+  const surfs = [t.bg, t.surface, t.surface_alt];
+
+  const accentFg = themeContrast(t.accent, darkInk, lightInk);
+  const dangerFg = themeContrast(t.danger, darkInk, lightInk);
+  const accentHover = _hoverFill(t.accent, accentFg, 16, target);
+  const accentActive = _hoverFill(t.accent, accentFg, 28, target);
+  const dangerHover = _hoverFill(t.danger, dangerFg, 14, target);
+  const dangerActive = _hoverFill(t.danger, dangerFg, 26, target);
+
+  let accentSoft;
+  let hoverBg;
+  let activeBg;
+  if (hc) {
+    accentSoft = t.surface_alt;
+    hoverBg = t.surface_alt;
+    activeBg = t.surface_alt;
+  } else {
+    let baseSoft = t.surface;
+    if (!isDark) {
+      baseSoft = relativeLuminance(t.bg) > relativeLuminance(t.surface) ? t.bg : t.surface;
+    }
+    let pct = isDark ? 20 : 10;
+    accentSoft = mixHex(t.accent, baseSoft, pct);
+    while (pct > 4 && contrastRatio(t.text, accentSoft) < target) {
+      pct -= 2;
+      accentSoft = mixHex(t.accent, baseSoft, pct);
+    }
+    let hpct = 10;
+    hoverBg = mixHex(t.accent, t.surface_alt, hpct);
+    while (hpct > 4 && Math.min(
+      contrastRatio(t.text, hoverBg),
+      contrastRatio(t.muted, hoverBg)
+    ) < target) {
+      hpct -= 2;
+      hoverBg = mixHex(t.accent, t.surface_alt, hpct);
+    }
+    let apct = 16;
+    activeBg = mixHex(t.accent, t.surface_alt, apct);
+    while (apct > 6 && contrastRatio(t.text, activeBg) < target) {
+      apct -= 2;
+      activeBg = mixHex(t.accent, t.surface_alt, apct);
+    }
+  }
+
+  const allSurfs = surfs.concat([accentSoft, hoverBg, activeBg]);
+  const accentText = _derivePushLightness(t.accent, allSurfs, target, isDark);
+  const selectedFg = accentText;
+  const dangerText = _derivePushLightness(t.danger, surfs, target, isDark);
+  const successText = _derivePushLightness(t.success, surfs, target, isDark);
+  const warningText = _derivePushLightness(t.warning, surfs, target, isDark);
+
+  const focusRing = _derivePushLightness(t.accent, surfs, hc ? 4.55 : 3.05, isDark);
+  const controlBorder = _derivePushLightness(t.border, surfs, 3.05, isDark);
+  const line2 = _derivePushLightness(mixHex(t.text, t.border, 22), surfs, 3.05, isDark);
+  const divider = t.border;
+
+  let btnBg;
+  let btnHover;
+  let btnActive;
+  if (hc) {
+    btnBg = t.surface_alt;
+    btnHover = t.surface_alt;
+    btnActive = t.surface;
+  } else if (isDark) {
+    btnBg = mixHex('#ffffff', t.surface_alt, 7);
+    btnHover = hoverBg;
+    btnActive = activeBg;
+  } else {
+    btnBg = mixHex(t.surface, t.bg, 60);
+    btnHover = accentSoft;
+    btnActive = activeBg;
+  }
+  const btnBorder = controlBorder;
+  const panel3 = isDark
+    ? mixHex(t.text, t.surface_alt, 6)
+    : mixHex(t.border, t.surface_alt, 35);
+
+  const termBg = t.bg;
+  const termText = t.text;
+  const codeBg = t.surface;
+  const addBg = _derivePushLightness(t.success, ['#ffffff'], target, false);
+  const delBg = _derivePushLightness(t.danger, ['#ffffff'], target, false);
+
+  const termSurfs = surfs.concat([termBg]);
+  const cyan = _derivePushLightness(isDark ? '#39c5cf' : '#0e7490', termSurfs, target, isDark);
+  const rep = _derivePushLightness(isDark ? '#bc8cff' : '#6d28d9', termSurfs, target, isDark);
+  const ansi4 = _derivePushLightness(isDark ? '#79c0ff' : '#0969da', termSurfs, target, isDark);
+  const ansi5 = _derivePushLightness(isDark ? '#d2a8ff' : '#8250df', termSurfs, target, isDark);
+  const ansi6 = _derivePushLightness(isDark ? '#56d4dd' : '#007a78', termSurfs, target, isDark);
+
   return {
-    '--bg': t.bg, '--surface': t.surface, '--surface-alt': t.surface_alt,
-    '--text': t.text, '--muted': t.muted, '--accent': t.accent,
-    '--border': t.border, '--success': t.success, '--warning': t.warning,
+    '--bg': t.bg,
+    '--surface': t.surface,
+    '--surface-alt': t.surface_alt,
+    '--text': t.text,
+    '--muted': t.muted,
+    '--accent': t.accent,
+    '--border': t.border,
+    '--success': t.success,
+    '--warning': t.warning,
     '--danger': t.danger,
-    '--panel': t.surface, '--panel2': t.surface_alt, '--panel3': t.surface_alt,
-    '--line': t.border, '--line2': t.border, '--soft': t.surface_alt,
-    '--ok': t.success, '--err': t.danger, '--warn': t.warning,
-    '--accent-soft': mix(t.accent, t.surface, 22),
-    '--accent-fg': themeContrast(t.accent),
-    '--danger-fg': themeContrast(t.danger),
-    '--add-bg': t.success, '--del-bg': t.danger,
-    '--term-bg': t.bg, '--term-text': t.text, '--code-bg': t.surface,
-    '--ansi-0': t.muted, '--ansi-1': t.danger, '--ansi-2': t.success,
-    '--ansi-3': t.warning, '--ansi-4': t.accent, '--ansi-5': t.accent,
-    '--ansi-6': t.accent, '--ansi-7': t.text,
+    '--panel': t.surface,
+    '--panel2': t.surface_alt,
+    '--panel3': panel3,
+    '--line': t.border,
+    '--line2': line2,
+    '--divider': divider,
+    '--control-border': controlBorder,
+    '--focus-ring': focusRing,
+    '--soft': t.surface_alt,
+    '--ok': t.success,
+    '--err': t.danger,
+    '--warn': t.warning,
+    '--accent-soft': accentSoft,
+    '--selected-bg': accentSoft,
+    '--selected-fg': selectedFg,
+    '--hover-bg': hoverBg,
+    '--active-bg': activeBg,
+    '--accent-fg': accentFg,
+    '--accent-hover': accentHover,
+    '--accent-active': accentActive,
+    '--accent-text': accentText,
+    '--danger-fg': dangerFg,
+    '--danger-hover': dangerHover,
+    '--danger-active': dangerActive,
+    '--danger-text': dangerText,
+    '--success-text': successText,
+    '--warning-text': warningText,
+    '--btn-bg': btnBg,
+    '--btn-hover': btnHover,
+    '--btn-active': btnActive,
+    '--btn-border': btnBorder,
+    '--cyan': cyan,
+    '--rep': rep,
+    '--add-bg': addBg,
+    '--del-bg': delBg,
+    '--term-bg': termBg,
+    '--term-text': termText,
+    '--code-bg': codeBg,
+    '--ansi-0': t.muted,
+    '--ansi-1': dangerText,
+    '--ansi-2': successText,
+    '--ansi-3': warningText,
+    '--ansi-4': ansi4,
+    '--ansi-5': ansi5,
+    '--ansi-6': ansi6,
+    '--ansi-7': t.text,
   };
 }
 
-function applyThemeTokens(tokens, name) {
+const THEME_CSS_KEYS = Object.keys(themeCssProperties({
+  bg: '#000000', surface: '#000000', surface_alt: '#000000',
+  text: '#000000', muted: '#000000', accent: '#000000',
+  border: '#000000', success: '#000000', warning: '#000000',
+  danger: '#000000',
+}));
+
+function auditThemeDraft(rawTokens, highContrast) {
+  const t = _normalizeTokens(rawTokens);
+  const css = themeCssProperties(t, highContrast);
+  const textMin = highContrast ? 7.0 : 4.5;
+  const checks = [];
+  const surfs = [['bg', t.bg], ['surface', t.surface], ['surface_alt', t.surface_alt]];
+  surfs.forEach(([sname, shex]) => {
+    ['text', 'muted', 'accent', 'success', 'warning', 'danger'].forEach((tok) => {
+      checks.push({ pair: tok + ' on ' + sname, fg: t[tok], bg: shex, min: textMin });
+    });
+    checks.push({ pair: 'border on ' + sname, fg: t.border, bg: shex, min: 3.0 });
+  });
+  checks.push({ pair: 'on-accent (accent-fg on accent)', fg: css['--accent-fg'], bg: t.accent, min: textMin });
+  checks.push({ pair: 'on-accent hover', fg: css['--accent-fg'], bg: css['--accent-hover'], min: textMin });
+  checks.push({ pair: 'on-danger (danger-fg on danger)', fg: css['--danger-fg'], bg: t.danger, min: textMin });
+  checks.push({ pair: 'on-danger hover', fg: css['--danger-fg'], bg: css['--danger-hover'], min: textMin });
+  checks.push({ pair: 'accent on selected', fg: t.accent, bg: css['--selected-bg'], min: textMin });
+  return checks.map((c) => {
+    const ratio = contrastRatio(c.fg, c.bg);
+    return { pair: c.pair, ratio, min: c.min, ok: ratio >= c.min };
+  });
+}
+
+function applyThemeTokens(tokens, name, opts) {
   if (!tokens) return;
-  const css = themeCssProperties(tokens);
+  const o = opts || {};
+  const persist = o.persist !== false;
+  const highContrast = !!o.highContrast;
+  const css = themeCssProperties(tokens, highContrast);
   const root = document.documentElement;
   Object.keys(css).forEach((key) => {
     if (css[key]) root.style.setProperty(key, css[key]);
   });
-  const scheme = themeContrast(tokens.bg) === '#111111' ? 'light' : 'dark';
+  const scheme = relativeLuminance(tokens.bg || '#000000') >= 0.179 ? 'light' : 'dark';
   root.style.colorScheme = scheme;
   root.dataset.scheme = scheme;
-  document.documentElement.dataset.themeName = name || '';
+  root.dataset.themeName = name || '';
   const btn = $('themeBtn');
   if (btn && name) btn.title = 'theme: ' + name + ' \u2014 open the Theme Manager';
-  try {
-    localStorage.setItem('pedacito_theme_tokens', JSON.stringify(tokens));
-    localStorage.setItem('pedacito_theme_css', JSON.stringify(css));
-    localStorage.setItem('pedacito_theme_name', name || '');
-  } catch (err) {}
+  if (persist) {
+    try {
+      localStorage.setItem('pedacito_theme_tokens', JSON.stringify(tokens));
+      localStorage.setItem('pedacito_theme_css', JSON.stringify(css));
+      localStorage.setItem('pedacito_theme_name', name || '');
+    } catch (err) {}
+  }
 }
 
 function clearThemeTokens() {
   const root = document.documentElement;
-  Object.keys(themeCssProperties({
-    bg: '#000000', surface: '#000000', surface_alt: '#000000',
-    text: '#000000', muted: '#000000', accent: '#000000',
-    border: '#000000', success: '#000000', warning: '#000000',
-    danger: '#000000',
-  })).forEach((key) => root.style.removeProperty(key));
+  THEME_CSS_KEYS.forEach((key) => root.style.removeProperty(key));
   root.style.colorScheme = '';
   root.removeAttribute('data-scheme');
   try {
@@ -77,13 +405,42 @@ function clearThemeTokens() {
   } catch (err) {}
 }
 
-function expandThemeHex(value) {
-  let text = String(value || '').trim();
-  if (!text.startsWith('#')) text = '#' + text;
-  if (/^#[0-9a-f]{3}$/i.test(text)) {
-    text = '#' + text.slice(1).split('').map((c) => c + c).join('');
-  }
-  return /^#[0-9a-f]{6}$/i.test(text) ? text.toLowerCase() : null;
+function snapshotThemeState() {
+  const root = document.documentElement;
+  const inlineCss = {};
+  THEME_CSS_KEYS.forEach((key) => {
+    const v = root.style.getPropertyValue(key);
+    if (v) inlineCss[key] = v;
+  });
+  const btn = $('themeBtn');
+  return {
+    dataTheme: root.getAttribute('data-theme'),
+    dataScheme: root.getAttribute('data-scheme'),
+    dataHighContrast: root.getAttribute('data-high-contrast'),
+    themeName: root.dataset.themeName || '',
+    colorScheme: root.style.colorScheme || '',
+    inlineCss,
+    btnTitle: btn ? btn.title : '',
+  };
+}
+
+function restoreThemeSnapshot(snap) {
+  if (!snap) return;
+  const root = document.documentElement;
+  THEME_CSS_KEYS.forEach((key) => root.style.removeProperty(key));
+  Object.keys(snap.inlineCss || {}).forEach((key) => {
+    root.style.setProperty(key, snap.inlineCss[key]);
+  });
+  root.style.colorScheme = snap.colorScheme || '';
+  if (snap.dataTheme) root.setAttribute('data-theme', snap.dataTheme);
+  else root.removeAttribute('data-theme');
+  if (snap.dataScheme) root.setAttribute('data-scheme', snap.dataScheme);
+  else root.removeAttribute('data-scheme');
+  if (snap.dataHighContrast) root.setAttribute('data-high-contrast', snap.dataHighContrast);
+  else root.removeAttribute('data-high-contrast');
+  root.dataset.themeName = snap.themeName || '';
+  const btn = $('themeBtn');
+  if (btn && snap.btnTitle) btn.title = snap.btnTitle;
 }
 
 function openThemeManagerModal(showThemeManager) {
@@ -97,21 +454,112 @@ function openThemeManagerModal(showThemeManager) {
 }
 
 function buildThemeManagerUI(initial, st, callbacks) {
+  const tFn = (k, vars, fb) => (PDC && typeof PDC.t === 'function' ? PDC.t(k, vars, fb) : fb);
   const grid = h('div', { class: 'theme-grid', id: 'themeGrid' });
   const editor = h('div', { class: 'theme-editor' });
   const status = h('div', { class: 'theme-status', id: 'themeStatus' });
   const nameInp = h('input', {
     type: 'text', class: 'theme-name',
-    id: 'themeName', placeholder: 'custom theme name', spellcheck: 'false',
-    autocomplete: 'off',
+    id: 'themeName', placeholder: tFn('gui.theme.custom_name_ph', null, 'custom theme name'),
+    spellcheck: 'false', autocomplete: 'off',
   });
   const rows = {};
+  let committed = snapshotThemeState();
+  st.hasDraft = false;
+
+  const valBadge = h('span', { class: 'theme-val-badge ok', id: 'themeValBadge' });
+  const valList = h('ul', { class: 'theme-val-list', id: 'themeValList' });
+  const valBox = h('div', { class: 'theme-validation', id: 'themeValidation' },
+    h('div', { class: 'theme-val-head' },
+      h('span', { text: tFn('gui.theme.contrast_title', null, 'WCAG contrast check') }),
+      valBadge),
+    valList);
+
+  const previewCard = h('div', { class: 'theme-preview-card', id: 'themePreview' },
+    h('div', { class: 'tp-tabs' },
+      h('span', { class: 'tp-tab on', text: tFn('gui.theme.sample_tab_active', null, 'Selected tab') }),
+      h('span', { class: 'tp-tab', text: tFn('gui.theme.sample_tab_idle', null, 'Files') })),
+    h('div', { class: 'tp-chat' },
+      h('div', { class: 'tp-msg user', text: tFn('gui.theme.sample_user', null, 'Check theme contrast & hover states') }),
+      h('div', { class: 'tp-msg assistant' },
+        h('span', { text: tFn('gui.theme.sample_assistant', null, 'Tokens verified. ') }),
+        h('span', { class: 'tp-link', text: tFn('gui.theme.sample_link', null, 'View diff') }),
+        ' ',
+        h('span', { class: 'tp-muted', text: '12:04' }))),
+    h('div', { class: 'tp-btns' },
+      h('button', { type: 'button', class: 'primary small', text: tFn('gui.theme.sample_primary', null, 'Primary') }),
+      h('button', { type: 'button', class: 'small', text: tFn('gui.theme.sample_secondary', null, 'Secondary') }),
+      h('button', { type: 'button', class: 'danger small', text: tFn('gui.theme.sample_danger', null, 'Delete') })),
+    h('div', { class: 'tp-statuses' },
+      h('span', { class: 'tp-st ok', text: tFn('gui.theme.sample_ok', null, 'Pass') }),
+      h('span', { class: 'tp-st warn', text: tFn('gui.theme.sample_warn', null, 'Warn') }),
+      h('span', { class: 'tp-st err', text: tFn('gui.theme.sample_err', null, 'Error') })),
+    h('div', { class: 'tp-diff' },
+      h('div', { class: 'tp-diff-line tp-diff-del', text: '- const fg = oldThreshold(bg);' }),
+      h('div', { class: 'tp-diff-line tp-diff-add', text: '+ const fg = wcagLuminance(bg);' })),
+    h('div', { class: 'tp-term' },
+      h('span', { class: 'tp-ansi4', text: 'src/themes.py' }),
+      h('span', { class: 'tp-ansi5', text: 'def derive()' }),
+      h('span', { class: 'tp-ansi6', text: '4.5:1 AA' })));
 
   const say = (text, tone) => {
     status.textContent = text || '';
     status.className = 'theme-status' + (tone ? ' ' + tone : '');
   };
-  const preview = () => applyThemeTokens(st.draft, nameInp.value.trim() || st.selected);
+
+  function updatePreviewCardStyles(tokens, hcOn) {
+    const css = themeCssProperties(tokens, !!hcOn);
+    Object.keys(css).forEach((k) => {
+      previewCard.style.setProperty(k, css[k]);
+    });
+  }
+
+  function updateValidation() {
+    const hcOn = !!(hcChk && hcChk.checked);
+    const results = auditThemeDraft(st.draft, hcOn);
+    const failing = results.filter((r) => !r.ok);
+    clear(valList);
+    if (!failing.length) {
+      valBadge.textContent = hcOn
+        ? tFn('gui.theme.val_aaa_ok', null, 'WCAG AAA OK')
+        : tFn('gui.theme.val_aa_ok', null, 'WCAG AA OK');
+      valBadge.className = 'theme-val-badge ok';
+      valList.appendChild(h('li', { class: 'muted small-text',
+        text: tFn('gui.theme.val_none', null, 'All checked color pairs meet contrast requirements.') }));
+    } else {
+      valBadge.textContent = tFn('gui.theme.val_fail_count', { count: failing.length },
+        failing.length + ' failing pair(s)');
+      valBadge.className = 'theme-val-badge warn';
+      failing.forEach((f) => {
+        valList.appendChild(h('li', { class: 'theme-val-item' },
+          h('span', { text: f.pair }),
+          h('span', { class: 'tp-ratio',
+            text: f.ratio.toFixed(2) + ':1 < ' + f.min.toFixed(1) + ':1' })));
+      });
+    }
+    updatePreviewCardStyles(st.draft, hcOn);
+  }
+
+  const previewDraft = () => {
+    const hcOn = !!(hcChk && hcChk.checked);
+    st.hasDraft = true;
+    document.documentElement.removeAttribute('data-theme');
+    applyThemeTokens(st.draft, nameInp.value.trim() || st.selected, {
+      persist: false,
+      highContrast: hcOn,
+    });
+    updateValidation();
+  };
+
+  const restoreCommitted = () => {
+    restoreThemeSnapshot(committed);
+    st.hasDraft = false;
+  };
+
+  const updateCommitted = () => {
+    committed = snapshotThemeState();
+    st.hasDraft = false;
+  };
 
   function syncInputs(tokens) {
     THEME_FIELDS.forEach(([key]) => {
@@ -119,6 +567,7 @@ function buildThemeManagerUI(initial, st, callbacks) {
       rows[key].color.value = tokens[key] || '#000000';
       rows[key].text.value = tokens[key] || '';
     });
+    updateValidation();
   }
 
   THEME_FIELDS.forEach(([key, label]) => {
@@ -127,14 +576,14 @@ function buildThemeManagerUI(initial, st, callbacks) {
     color.addEventListener('input', () => {
       text.value = color.value;
       st.draft[key] = color.value;
-      preview();
+      previewDraft();
     });
     text.addEventListener('input', () => {
       const value = expandThemeHex(text.value);
       if (value) {
         color.value = value;
         st.draft[key] = value;
-        preview();
+        previewDraft();
       }
     });
     text.addEventListener('blur', () => {
@@ -143,7 +592,7 @@ function buildThemeManagerUI(initial, st, callbacks) {
         text.value = value;
         color.value = value;
         st.draft[key] = value;
-        preview();
+        previewDraft();
       } else {
         text.value = st.draft[key] || '';
       }
@@ -154,7 +603,7 @@ function buildThemeManagerUI(initial, st, callbacks) {
   });
 
   const delBtn = h('button', {
-    class: 'danger', text: 'Delete Custom Theme', id: 'themeDelete',
+    class: 'danger', text: tFn('gui.theme.delete_btn', null, 'Delete Custom Theme'), id: 'themeDelete',
     onclick: () => {
       const name = nameInp.value.trim() || st.selected;
       if (st.builtin.has(name) || !st.themes[name] || (st.builtin.has(st.selected) && name === st.selected)) {
@@ -172,9 +621,11 @@ function buildThemeManagerUI(initial, st, callbacks) {
           st.selected = j.active_theme;
           st.draft = { ...(st.themes[st.selected] || {}) };
           nameInp.value = st.builtin.has(st.selected) ? '' : st.selected;
-          syncInputs(st.draft);
           callbacks.applyThemePayload(j, true);
-          st.mode = 'engine';
+          st.mode = st.cssSchemes && st.cssSchemes.indexOf(st.active) >= 0 ? 'css' : 'engine';
+          if (st.mode === 'css') st.cssActive = st.active;
+          updateCommitted();
+          syncInputs(st.draft);
           callbacks.renderGrid();
           delBtn.disabled = st.builtin.has(st.selected);
           say('Deleted ' + name + '. Active: ' + st.selected + '.', 'ok');
@@ -184,7 +635,7 @@ function buildThemeManagerUI(initial, st, callbacks) {
   });
 
   const saveBtn = h('button', {
-    class: 'primary', text: 'Save Custom Theme', id: 'themeSave',
+    class: 'primary', text: tFn('gui.theme.save_btn', null, 'Save Custom Theme'), id: 'themeSave',
     onclick: () => {
       const name = nameInp.value.trim();
       if (!name) { say('Enter a custom theme name first.', 'err'); nameInp.focus(); return; }
@@ -195,7 +646,11 @@ function buildThemeManagerUI(initial, st, callbacks) {
         tokens[key] = value;
       }
       PDC.api('/api/themes/save', { name, tokens }).then((j) => {
-        if (!j || !j.ok) { say((j && j.detail) || 'Could not save theme.', 'err'); return; }
+        if (!j || !j.ok) {
+          restoreCommitted();
+          say((j && j.detail) || 'Could not save theme.', 'err');
+          return;
+        }
         st.themes = j.themes || st.themes;
         st.builtin = new Set(j.builtin_names || []);
         st.active = j.active_theme;
@@ -203,13 +658,18 @@ function buildThemeManagerUI(initial, st, callbacks) {
         st.selected = j.active_theme;
         st.draft = { ...(st.themes[st.selected] || tokens) };
         nameInp.value = st.selected;
-        syncInputs(st.draft);
         callbacks.applyThemePayload(j, true);
         st.mode = 'engine';
+        st.cssActive = '';
+        updateCommitted();
+        syncInputs(st.draft);
         callbacks.renderGrid();
         delBtn.disabled = false;
         say('Saved and activated ' + st.selected + '.', 'ok');
-      }).catch(() => say('Could not save theme.', 'err'));
+      }).catch(() => {
+        restoreCommitted();
+        say('Could not save theme.', 'err');
+      });
     },
   });
 
@@ -219,7 +679,7 @@ function buildThemeManagerUI(initial, st, callbacks) {
     spellcheck: 'false',
   });
   const importBtn = h('button', {
-    text: 'Import / Paste JSON', id: 'themeImportBtn',
+    text: tFn('gui.theme.import_btn', null, 'Import / Paste JSON'), id: 'themeImportBtn',
     onclick: () => {
       try {
         const parsed = JSON.parse(importBox.value || '{}');
@@ -233,11 +693,38 @@ function buildThemeManagerUI(initial, st, callbacks) {
         st.draft = clean;
         if (parsed.name) nameInp.value = String(parsed.name);
         syncInputs(clean);
-        preview();
+        previewDraft();
         say('Imported palette \u2014 review it, then Save Custom Theme.', 'ok');
       } catch (err) {
         say('Could not import: ' + (err && err.message ? err.message : 'invalid JSON'), 'err');
       }
+    },
+  });
+  const exportBtn = h('button', {
+    text: tFn('gui.theme.export_btn', null, 'Export JSON'), id: 'themeExportBtn',
+    onclick: () => {
+      const exportName = nameInp.value.trim() || st.selected || 'custom-theme';
+      const tokens = _normalizeTokens(st.draft);
+      const jsonText = JSON.stringify({ name: exportName, tokens }, null, 2);
+      importBox.value = jsonText;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(jsonText).catch(() => {});
+      }
+      say(tFn('gui.theme.exported', { name: exportName }, 'Exported JSON for ' + exportName + '.'), 'ok');
+    },
+  });
+  const loadPriorNordBtn = h('button', {
+    class: 'small ghost',
+    text: tFn('gui.theme.prior_nord_btn', null, 'Load prior Nord (Catppuccin)'),
+    id: 'themePriorNordBtn',
+    onclick: () => {
+      const jsonText = JSON.stringify(PRIOR_NORD_CATPPUCCIN, null, 2);
+      importBox.value = jsonText;
+      st.draft = { ...PRIOR_NORD_CATPPUCCIN.tokens };
+      nameInp.value = PRIOR_NORD_CATPPUCCIN.name;
+      syncInputs(st.draft);
+      previewDraft();
+      say('Imported palette \u2014 review it, then Save Custom Theme.', 'ok');
     },
   });
 
@@ -253,11 +740,22 @@ function buildThemeManagerUI(initial, st, callbacks) {
       }
       st.themes = j.themes || st.themes;
       callbacks.applyThemePayload(j, st.mode === 'engine');
+      updateCommitted();
+      updateValidation();
       say('High contrast ' + (on ? 'on' : 'off') + ' \u2014 WCAG AAA for every theme.', 'ok');
     });
   });
   const hcRow = h('label', { class: 'chk theme-hc', title: 'WCAG AAA contrast for any theme (GUI and TUI)' },
     hcChk, ' ', callbacks.hcLabel);
+
+  const workbench = h('div', { class: 'theme-workbench' },
+    h('div', { class: 'theme-col' },
+      h('div', { class: 'theme-hint', text: 'Active palette \u2014 ten shared tokens' }),
+      editor),
+    h('div', { class: 'theme-col' },
+      h('div', { class: 'theme-hint', text: tFn('gui.theme.preview_title', null, 'Live sample preview') }),
+      previewCard,
+      valBox));
 
   const content = h('div', {},
     h('div', {
@@ -268,20 +766,33 @@ function buildThemeManagerUI(initial, st, callbacks) {
     }),
     hcRow,
     grid,
-    h('div', { class: 'theme-hint', text: 'Active palette \u2014 ten shared tokens' }),
-    editor,
+    workbench,
     h('div', { class: 'theme-actions' }, nameInp, saveBtn, delBtn),
     status,
     h('div', { class: 'theme-hint', text: 'Import / Paste JSON' }),
     importBox,
-    h('div', { class: 'theme-actions' }, importBtn));
-  PDC.modal('Theme Manager & Custom Color Editor', content, [{ label: 'Close' }],
-    { wide: true, onClose: () => callbacks.loadActiveTheme() });
+    h('div', { class: 'theme-actions' }, importBtn, exportBtn, loadPriorNordBtn));
+
+  const cancelLabel = tFn('common.cancel', null, 'Cancel');
+  const closeLabel = tFn('common.close', null, 'Close');
+  PDC.modal('Theme Manager & Custom Color Editor', content, [
+    { label: cancelLabel, noPersona: true, onclick: () => { restoreCommitted(); } },
+    { label: closeLabel, noPersona: true },
+  ], {
+    wide: true,
+    onClose: () => {
+      if (st.hasDraft) restoreCommitted();
+      callbacks.loadActiveTheme();
+    },
+  });
   syncInputs(st.draft);
   callbacks.renderGrid(grid);
   if (!st.builtin.has(st.selected)) nameInp.value = st.selected;
   delBtn.disabled = st.builtin.has(st.selected);
-  return { grid, nameInp, delBtn, say, syncInputs, clear };
+  return {
+    grid, nameInp, delBtn, say, syncInputs, clear,
+    updateValidation, updateCommitted, restoreCommitted,
+  };
 }
 
 function showThemeConflictDialog(j, sentRevision, onReload) {
@@ -305,14 +816,21 @@ function showThemeConflictDialog(j, sentRevision, onReload) {
 }
 
 export {
+  PRIOR_NORD_CATPPUCCIN,
+  THEME_CSS_KEYS,
   THEME_FIELDS,
   THEME_TOKEN_KEYS,
   applyThemeTokens,
+  auditThemeDraft,
   buildThemeManagerUI,
   clearThemeTokens,
+  contrastRatio,
   expandThemeHex,
   openThemeManagerModal,
+  relativeLuminance,
+  restoreThemeSnapshot,
   showThemeConflictDialog,
+  snapshotThemeState,
   themeContrast,
   themeCssProperties,
 };

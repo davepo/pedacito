@@ -19,21 +19,23 @@ body {
 
 button, input, select, textarea {
   font: inherit; color: inherit; background: var(--surface-alt);
-  border: 1px solid var(--border); border-radius: 5px; padding: 3px 8px;
+  border: 1px solid var(--control-border, var(--border)); border-radius: 5px; padding: 3px 8px;
 }
 button {
   cursor: pointer;
-  background: color-mix(in srgb, #ffffff 7%, var(--surface-alt));
-  border-color: color-mix(in srgb, #ffffff 16%, var(--border));
+  background: var(--btn-bg, color-mix(in srgb, #ffffff 7%, var(--surface-alt)));
+  border-color: var(--btn-border, var(--control-border, var(--border)));
+  color: var(--text);
   box-shadow: 0 1px 2px rgba(0, 0, 0, .38),
               inset 0 1px 0 rgba(255, 255, 255, .07);
   transition: background .12s ease, border-color .12s ease, box-shadow .12s ease;
 }
 button:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent) 16%, var(--surface-alt));
-  border-color: var(--accent);
+  background: var(--btn-hover, var(--hover-bg, var(--accent-soft)));
+  border-color: var(--focus-ring, var(--accent));
 }
 button:active:not(:disabled) {
+  background: var(--btn-active, var(--active-bg, var(--accent-soft)));
   box-shadow: inset 0 1px 2px color-mix(in srgb, var(--bg) 65%, transparent);
 }
 @media (prefers-reduced-motion: no-preference) {
@@ -42,58 +44,72 @@ button:active:not(:disabled) {
 button:disabled { opacity: .45; cursor: default; box-shadow: none; }
 button.primary {
   background: var(--accent); color: var(--accent-fg);
-  border-color: color-mix(in srgb, var(--accent-fg) 22%, var(--accent));
+  border-color: var(--accent);
   font-weight: 700;
   box-shadow: 0 1px 3px rgba(0, 0, 0, .24),
               inset 0 1px 0 color-mix(in srgb, var(--accent-fg) 18%, transparent);
 }
 button.primary:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent-fg) 12%, var(--accent));
-  border-color: color-mix(in srgb, var(--accent-fg) 28%, var(--accent));
+  background: var(--accent-hover, var(--accent));
+  color: var(--accent-fg);
+  border-color: var(--accent-hover, var(--accent));
+}
+button.primary:active:not(:disabled) {
+  background: var(--accent-active, var(--accent-hover, var(--accent)));
+  color: var(--accent-fg);
+  border-color: var(--accent-active, var(--accent));
 }
 button.danger {
   background: var(--danger); color: var(--danger-fg);
-  border-color: color-mix(in srgb, var(--danger-fg) 22%, var(--danger));
+  border-color: var(--danger);
   font-weight: 600;
   box-shadow: 0 1px 3px rgba(0, 0, 0, .24),
               inset 0 1px 0 color-mix(in srgb, var(--danger-fg) 16%, transparent);
 }
 button.danger:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--danger-fg) 12%, var(--danger));
-  border-color: color-mix(in srgb, var(--danger-fg) 28%, var(--danger));
+  background: var(--danger-hover, var(--danger));
+  color: var(--danger-fg);
+  border-color: var(--danger-hover, var(--danger));
+}
+button.danger:active:not(:disabled) {
+  background: var(--danger-active, var(--danger-hover, var(--danger)));
+  color: var(--danger-fg);
+  border-color: var(--danger-active, var(--danger));
 }
 button.ghost {
-  background: color-mix(in srgb, #ffffff 4%, var(--surface-alt));
-  border-color: color-mix(in srgb, #ffffff 12%, var(--border));
-  color: color-mix(in srgb, var(--text) 90%, var(--muted));
+  background: transparent;
+  border-color: var(--control-border, var(--border));
+  color: var(--text);
   box-shadow: none;
 }
 button.ghost:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent) 14%, var(--surface-alt));
-  border-color: var(--accent);
+  background: var(--hover-bg, var(--accent-soft));
+  border-color: var(--focus-ring, var(--accent));
   color: var(--text);
 }
 button.small { font-size: 12px; padding: 2px 8px; }
 
-/* Option A (Crisp Elevated Surface) for light built-in & engine themes */
-:where(html[data-scheme="light"], html[data-theme="light"], html[data-theme="daylight"], html[data-theme="jazz_solo"], html[data-theme="trapper_keeper"]) button:not(.primary):not(.danger) {
-  background: color-mix(in srgb, #ffffff 88%, var(--surface));
-  border-color: color-mix(in srgb, var(--text) 20%, var(--border));
+/* Crisp Elevated Surface for light built-in & engine themes (uses derived --btn-bg so warm themes avoid stark white) */
+:where(html[data-scheme="light"], html[data-theme="light"], html[data-theme="daylight"], html[data-theme="jazz_solo"], html[data-theme="trapper_keeper"]) button:not(.primary):not(.danger):not(.lang-btn.on) {
+  background: var(--btn-bg, var(--surface));
+  border-color: var(--btn-border, var(--control-border, var(--border)));
+  color: var(--text);
   box-shadow: 0 1px 2px rgba(15, 23, 42, .08);
 }
-:where(html[data-scheme="light"], html[data-theme="light"], html[data-theme="daylight"], html[data-theme="jazz_solo"], html[data-theme="trapper_keeper"]) button:not(.primary):not(.danger):hover:not(:disabled) {
-  background: var(--accent-soft);
-  border-color: var(--accent);
+:where(html[data-scheme="light"], html[data-theme="light"], html[data-theme="daylight"], html[data-theme="jazz_solo"], html[data-theme="trapper_keeper"]) button:not(.primary):not(.danger):not(.lang-btn.on):hover:not(:disabled) {
+  background: var(--btn-hover, var(--accent-soft));
+  border-color: var(--focus-ring, var(--accent));
+  color: var(--text);
 }
 :where(html[data-scheme="light"], html[data-theme="light"], html[data-theme="daylight"], html[data-theme="jazz_solo"], html[data-theme="trapper_keeper"]) button.ghost {
-  background: color-mix(in srgb, #ffffff 82%, var(--surface-alt));
-  border-color: color-mix(in srgb, var(--text) 14%, var(--border));
+  background: transparent;
+  border-color: var(--control-border, var(--border));
   color: var(--text);
-  box-shadow: 0 1px 1px rgba(15, 23, 42, .05);
+  box-shadow: none;
 }
 :where(html[data-scheme="light"], html[data-theme="light"], html[data-theme="daylight"], html[data-theme="jazz_solo"], html[data-theme="trapper_keeper"]) button.ghost:hover:not(:disabled) {
-  background: var(--accent-soft);
-  border-color: var(--accent);
+  background: var(--hover-bg, var(--accent-soft));
+  border-color: var(--focus-ring, var(--accent));
   color: var(--text);
 }
 
@@ -146,7 +162,7 @@ button.small { font-size: 12px; padding: 2px 8px; }
   box-shadow: none;
 }
 button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
-  outline: 2px solid var(--accent); outline-offset: -1px;
+  outline: 2px solid var(--focus-ring, var(--accent)); outline-offset: -1px;
 }
 input[type=checkbox], input[type=radio] {
   width: auto; min-width: 0; max-width: none; height: auto;
@@ -188,10 +204,10 @@ textarea { resize: none; background: var(--surface); }
 .brand { display: inline-flex; align-items: center; gap: 6px; flex: none; font-size: 16px; font-weight: 700; letter-spacing: .5px; }
 .brand-icon { width: 20px; height: 20px; flex: none; display: block; }
 .brand-word { display: inline; }
-.brand-word span { color: var(--accent); font-weight: 800; }
+.brand-word span { color: var(--accent-text, var(--accent)); font-weight: 800; }
 #mobileTopbarToggle { display: none; }
 #projectBar { display: flex; align-items: center; gap: 6px; flex: 1 1 200px; min-width: 0; flex-wrap: wrap; max-width: 100%; }
-#projectBar input, #projectBar select { border-color: var(--border); background: var(--surface-alt); }
+#projectBar input, #projectBar select { border-color: var(--control-border, var(--border)); background: var(--surface-alt); }
 #path { flex: 1 1 120px; min-width: 90px; max-width: 340px; font-family: var(--mono); font-size: 12px; }
 #topRight { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; margin-left: auto; flex-wrap: nowrap; max-width: 100%; min-width: 0; }
 #tbRow2 .tb-right { display: flex; align-items: center; gap: 6px; flex: none; margin-left: auto; flex-wrap: wrap; max-width: 100%; min-width: 0; }
@@ -200,24 +216,27 @@ textarea { resize: none; background: var(--surface); }
   text-transform: uppercase; color: var(--muted); }
 #profile { max-width: 180px; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #theme { font-size: 12px; width: auto; min-width: 155px; padding-right: 24px; }
-#settingsBtn { border-color: color-mix(in srgb, #ffffff 16%, var(--border)); }
+#settingsBtn { border-color: var(--btn-border, var(--control-border, var(--border))); }
 .lang-switch { display: inline-flex; align-items: center;
-  background: color-mix(in srgb, #ffffff 5%, var(--surface-alt));
-  border: 1px solid color-mix(in srgb, #ffffff 14%, var(--border));
+  background: var(--btn-bg, var(--surface-alt));
+  border: 1px solid var(--btn-border, var(--control-border, var(--border)));
   border-radius: 999px; padding: 1px; gap: 1px; }
 .lang-switch select { border: 0; background: transparent; color: var(--text);
   font-size: 11px; font-weight: 700; letter-spacing: .4px; padding: 3px 7px;
   border-radius: 999px; line-height: 1.1; cursor: pointer; max-width: 150px; }
-.lang-switch select:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+.lang-switch select:focus-visible { outline: 2px solid var(--focus-ring, var(--accent)); outline-offset: -1px; }
 .lang-switch .lang-btn { border: 0; background: transparent; color: var(--muted);
   font-size: 11px; font-weight: 700; letter-spacing: .4px; padding: 3px 7px;
   border-radius: 999px; line-height: 1.1; cursor: pointer; }
 .lang-switch .lang-btn:hover { color: var(--text); }
 .lang-switch .lang-btn.on { background: var(--accent); color: var(--accent-fg); }
+.lang-switch .lang-btn.on:hover:not(:disabled) {
+  background: var(--accent-hover, var(--accent)); color: var(--accent-fg); border-color: transparent;
+}
 #exitBtn {
-  border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
-  background: color-mix(in srgb, #ffffff 4%, var(--surface-alt));
-  color: var(--danger);
+  border-color: var(--danger-text, var(--danger));
+  background: var(--btn-bg, var(--surface-alt));
+  color: var(--danger-text, var(--danger));
 }
 #exitBtn:hover { background: var(--danger); color: var(--danger-fg); border-color: var(--danger); }
 
@@ -225,25 +244,26 @@ textarea { resize: none; background: var(--surface); }
   background: var(--surface-alt); border: 1px solid var(--border); border-radius: 999px;
   padding: 3px 10px; max-width: 420px; overflow: hidden; white-space: nowrap; }
 button.chip, label.chip, #modelChip, #indexChip, #autoRouteChip, #subagentsChip, #postEditVerifyChip {
-  background: color-mix(in srgb, #ffffff 5%, var(--surface-alt));
-  border-color: color-mix(in srgb, #ffffff 14%, var(--border));
+  background: var(--btn-bg, var(--surface-alt));
+  border-color: var(--btn-border, var(--control-border, var(--border)));
   box-shadow: 0 1px 1px rgba(0, 0, 0, .22);
   transition: background .12s ease, border-color .12s ease;
 }
 button.chip:hover:not(:disabled), label.chip:hover,
 #modelChip:hover, #indexChip:hover:not(:disabled),
 #autoRouteChip:hover, #subagentsChip:hover, #postEditVerifyChip:hover {
-  background: color-mix(in srgb, var(--accent) 14%, var(--surface-alt));
-  border-color: var(--accent);
+  background: var(--btn-hover, var(--hover-bg, var(--accent-soft)));
+  border-color: var(--focus-ring, var(--accent));
 }
 :where(html[data-scheme="light"], html[data-theme="light"], html[data-theme="daylight"], html[data-theme="jazz_solo"], html[data-theme="trapper_keeper"]) :is(#settingsBtn, .lang-switch, button.chip, label.chip, #modelChip, #indexChip, #autoRouteChip, #subagentsChip, #postEditVerifyChip) {
-  background: color-mix(in srgb, #ffffff 90%, var(--surface));
-  border-color: color-mix(in srgb, var(--text) 16%, var(--border));
+  background: var(--btn-bg, var(--surface));
+  border-color: var(--btn-border, var(--control-border, var(--border)));
   box-shadow: 0 1px 1px rgba(15, 23, 42, .05);
 }
 :where(html[data-scheme="light"], html[data-theme="light"], html[data-theme="daylight"], html[data-theme="jazz_solo"], html[data-theme="trapper_keeper"]) #exitBtn {
-  background: #ffffff;
-  border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
+  background: var(--btn-bg, var(--surface));
+  border-color: var(--danger-text, var(--danger));
+  color: var(--danger-text, var(--danger));
   box-shadow: 0 1px 2px rgba(15, 23, 42, .06);
 }
 :where(html[data-scheme="light"], html[data-theme="light"], html[data-theme="daylight"], html[data-theme="jazz_solo"], html[data-theme="trapper_keeper"]) #exitBtn:hover {
@@ -252,8 +272,8 @@ button.chip:hover:not(:disabled), label.chip:hover,
   border-color: var(--danger);
 }
 :where(html[data-scheme="light"], html[data-theme="light"], html[data-theme="daylight"], html[data-theme="jazz_solo"], html[data-theme="trapper_keeper"]) :is(button.chip, label.chip, #modelChip, #indexChip, #autoRouteChip, #subagentsChip, #postEditVerifyChip):hover:not(:disabled) {
-  background: var(--accent-soft);
-  border-color: var(--accent);
+  background: var(--btn-hover, var(--accent-soft));
+  border-color: var(--focus-ring, var(--accent));
 }
 .chip b { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .chip .small-text { margin-left: 2px; }
@@ -754,33 +774,59 @@ body[data-popout="1"] #popout { display: flex; flex: 1 1 0; min-height: 0;
 #popout .review-pane { flex: 1 1 0; min-height: 0; }
 
 /* ------------------------------------- universal high contrast (WCAG AAA) -- */
-html[data-high-contrast="true"] { --accent-soft: var(--surface-alt) !important; }
+html[data-high-contrast="true"],
+:is(html[data-theme="high_contrast_dark"], html[data-theme="high_contrast_light"]) {
+  --accent-soft: var(--surface-alt) !important; --selected-bg: var(--surface-alt) !important;
+  --hover-bg: var(--surface-alt) !important; --active-bg: var(--surface) !important; --shadow: none !important; }
 html[data-high-contrast="true"] *,
-html[data-high-contrast="true"] *::before,
-html[data-high-contrast="true"] *::after {
-  background-image: none !important; box-shadow: none !important;
-  text-shadow: none !important; }
-html[data-high-contrast="true"] button,
-html[data-high-contrast="true"] input,
-html[data-high-contrast="true"] select,
-html[data-high-contrast="true"] textarea {
-  border-color: var(--border) !important; }
-html[data-high-contrast="true"] #securityNotice,
-html[data-high-contrast="true"] #rateLimitCard,
-html[data-high-contrast="true"] #updateNotice {
+html[data-high-contrast="true"] *::before, html[data-high-contrast="true"] *::after,
+:is(html[data-theme="high_contrast_dark"], html[data-theme="high_contrast_light"]) *,
+:is(html[data-theme="high_contrast_dark"], html[data-theme="high_contrast_light"]) *::before,
+:is(html[data-theme="high_contrast_dark"], html[data-theme="high_contrast_light"]) *::after {
+  background-image: none !important; border-image: none !important;
+  box-shadow: none !important; text-shadow: none !important; }
+:is(html[data-high-contrast="true"], html[data-theme="high_contrast_dark"], html[data-theme="high_contrast_light"]) #topbar {
+  background: var(--surface) !important; background-image: none !important;
+  border-image: none !important; border-bottom: 2px solid var(--border) !important; }
+:is(html[data-high-contrast="true"], html[data-theme="high_contrast_dark"], html[data-theme="high_contrast_light"]) :is(button, input, select, textarea) {
+  border-color: var(--control-border, var(--border)) !important; }
+:is(html[data-high-contrast="true"], html[data-theme="high_contrast_dark"], html[data-theme="high_contrast_light"]) :is(#securityNotice, #rateLimitCard, #updateNotice) {
   background: var(--surface) !important; }
-html[data-high-contrast="true"] :focus-visible {
+:is(html[data-high-contrast="true"], html[data-theme="high_contrast_dark"], html[data-theme="high_contrast_light"]) :focus-visible {
   outline: 2px solid var(--accent) !important; outline-offset: 2px !important; }
+:where(html[data-high-contrast="true"], html[data-theme="high_contrast_dark"], html[data-theme="high_contrast_light"]) :is(.theme-pill.on, #wsTabs button.on, .stabs button.on, .sess-tab.on, .pitem.on, .live-tab.on, .tr-chip.on, .cp-node.on, .fb-item.sel, #mobileTabs button.on, .lang-switch .lang-btn.on, [aria-selected="true"]) {
+  outline: 2px solid var(--focus-ring, var(--accent)) !important; outline-offset: -2px !important; border-color: var(--focus-ring, var(--accent)) !important; }
 :where(html[data-theme="high_contrast_dark"], html[data-theme="high_contrast_light"]) button {
-  background: var(--surface-alt); border-color: var(--border); box-shadow: none; }
+  background: var(--surface-alt); border-color: var(--control-border, var(--border)); box-shadow: none; }
 :where(html[data-theme="high_contrast_dark"], html[data-theme="high_contrast_light"]) button:hover:not(:disabled) {
-  background: var(--surface-alt); border-color: var(--accent); }
+  background: var(--surface-alt); border-color: var(--focus-ring, var(--accent)); }
 :where(html[data-theme="high_contrast_dark"], html[data-theme="high_contrast_light"]) button.primary {
   background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+:where(html[data-theme="high_contrast_dark"], html[data-theme="high_contrast_light"]) button.primary:hover:not(:disabled) {
+  background: var(--accent-hover, var(--accent)); color: var(--accent-fg); border-color: var(--accent-hover, var(--accent)); }
 :where(html[data-theme="high_contrast_dark"], html[data-theme="high_contrast_light"]) button.danger {
   background: var(--danger); color: var(--danger-fg); border-color: var(--danger); }
+:where(html[data-theme="high_contrast_dark"], html[data-theme="high_contrast_light"]) button.danger:hover:not(:disabled) {
+  background: var(--danger-hover, var(--danger)); color: var(--danger-fg); border-color: var(--danger-hover, var(--danger)); }
 :where(html[data-theme="high_contrast_dark"], html[data-theme="high_contrast_light"]) button.ghost {
-  background: transparent; color: var(--text); border-color: var(--border); }
+  background: transparent; color: var(--text); border-color: var(--control-border, var(--border)); }
+
+/* Interaction role alignment across imported workspace & component styles */
+.badge, .queue-mode, #undoRefineBtn, #creativeBtn.on { color: var(--accent-text, var(--accent)); }
+#creativeBtn.on { background: var(--selected-bg, var(--accent-soft)); border-color: var(--focus-ring, var(--accent)); }
+#wsTabs button:not(.on) { background: var(--btn-bg, var(--surface)); border-color: var(--btn-border, var(--control-border, var(--border))); color: var(--text); }
+#wsTabs button:not(.on):hover { background: var(--btn-hover, var(--hover-bg, var(--accent-soft))); border-color: var(--focus-ring, var(--accent)); color: var(--text); }
+#wsTabs button.on, .live-tab.on, .tr-chip.on, .pitem.on,
+#wsTabs button.on:hover, .live-tab.on:hover, .tr-chip.on:hover {
+  background: var(--selected-bg, var(--accent-soft)); color: var(--selected-fg, var(--accent-text, var(--accent))); border-color: var(--focus-ring, var(--accent)); }
+.how-chip { border-color: var(--focus-ring, var(--accent)); color: var(--accent-text, var(--accent)); background: var(--selected-bg, var(--accent-soft)); }
+.how-chip:hover { background: var(--accent); color: var(--accent-fg); }
+.phase.gather { color: var(--accent-text, var(--accent)); border-color: var(--focus-ring, var(--accent)); }
+.phase.edit { color: var(--warning-text, var(--warning)); border-color: var(--warning-text, var(--warning)); }
+.phase.verify { color: var(--success-text, var(--success)); border-color: var(--success-text, var(--success)); }
+.phase.repair { color: var(--danger-text, var(--danger)); border-color: var(--danger-text, var(--danger)); }
+.badge-out.applied { background: var(--add-bg); color: #ffffff; }
+.badge-out.rejected, .badge-out.cancelled { background: var(--del-bg); color: #ffffff; }
 
 /* Live Campaign Cockpit (views/campaign.js). */
 .campaign-mount { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
