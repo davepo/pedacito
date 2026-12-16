@@ -1321,6 +1321,24 @@ class Config:
     # single-file execution tasks local. Needs `roles.escalate` configured;
     # off by default so existing reactive-only escalation is unchanged.
     proactive_escalation: bool = False
+
+    # --- v0.9.3 reversible kill-switches -------------------------------------
+    # Enable deterministic task-profile adaptive execution strategy selection
+    # (WP-9310). False keeps the v0.9.2 fixed strategy.
+    adaptive_execution: bool = False
+    # Enable dependency-link enrichment during repository retrieval (WP-9311 11A).
+    # False keeps the v0.9.2 retrieval ranking.
+    retrieval_dep_links: bool = False
+    # Enable v2 dynamic context budget allocation (WP-9311 11B). False keeps
+    # the v0.9.2 context budgeting.
+    context_budget_v2: bool = False
+    # Enable v2 structured failure recovery routing (WP-9312). False keeps the
+    # v0.9.2 repair and escalation paths.
+    failure_recovery_v2: bool = False
+    # Enable v2 local inference headroom tuning (WP-9313). False keeps the
+    # v0.9.2 inference settings.
+    inference_headroom_v2: bool = False
+
     # Hook commands per event, e.g. hooks = { post_edit = ["ruff format {file}"] }
     # -- run without a shell, JSON event on stdin.
     hooks: dict = field(default_factory=dict)
