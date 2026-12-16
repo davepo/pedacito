@@ -1715,7 +1715,8 @@ def run_gather(agent, task: str, verbose: bool = True,
     if callable(stale_fn):
         try:
             stale_changed, stale_missing = stale_fn()
-            if stale_changed or stale_missing:
+            stale_added = list(getattr(agent.index, "added_files", None) or ())
+            if stale_changed or stale_missing or stale_added:
                 if hasattr(agent, "invalidate_files"):
                     agent.invalidate_files(*(list(stale_changed) + list(stale_missing)),
                                            reason="index_stale")
@@ -1723,8 +1724,9 @@ def run_gather(agent, task: str, verbose: bool = True,
                 if isinstance(agent.index, _idx_mod.Index):
                     for _rel in stale_missing:
                         agent.index.forget(_rel)
-                    if stale_changed:
-                        _fresh = _idx_mod.reindex_files(agent.index, list(stale_changed), agent.cfg)
+                    to_reindex = list(dict.fromkeys(list(stale_changed) + stale_added))
+                    if to_reindex:
+                        _fresh = _idx_mod.reindex_files(agent.index, to_reindex, agent.cfg)
                         agent.index.__dict__.update(_fresh.__dict__)
         except Exception:
             pass

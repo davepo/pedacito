@@ -730,3 +730,370 @@ def test_gather_preserves_carried_evidence_only_when_adaptive_enabled(tmp_path):
     stale_agent = Agent(idx, SimpleNamespace(stats={}), cfg)
     assert stale_agent.carry_evidence_from(prev_agent) == 0
     assert stale_agent.evidence.spans == []
+
+
+# ---------------------------------------------------------------------------
+# 6. Gate N1 fixes: real RunCoordinator+ladder escalation, specialist fallback,
+#    EvidenceStore/diagnostics invalidation, and Advisories 1 & 2
+# ---------------------------------------------------------------------------
+
+class _ScriptedChatClient:
+    """Minimal chat client for real two-phase Agent.gather/answer runs."""
+
+    def __init__(self, replies, *, cfg=None):
+        self._replies = list(replies)
+        self.cfg = cfg
+        self.stats = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
+        self.cancel_event = None
+        self.stream_truncated = False
+
+    def chat(self, messages, max_tokens=1000, stream=False, **kw):
+        self.stats["calls"] += 1
+        self.stats["completion_tokens"] += 10
+        if self._replies:
+            item = self._replies.pop(0)
+            return item(messages) if callable(item) else item
+        return '{"action": "finish"}'
+
+    def chat_json(self, messages, schema, max_tokens=1000, **kw):
+        import json as _json
+        raw = self.chat(messages, max_tokens=max_tokens, **kw)
+        if isinstance(raw, dict):
+            return raw
+        return _json.loads(raw)
+
+
+def test_coordinator_with_real_run_task_ladder_escalation_and_rollback(tmp_path, monkeypatch):
+    from pedacito import roles as roles_mod
+    from pedacito.loop.phases import execute_step
+
+    # Case A: worker lands nothing (attempt 1) -> _run_ladder_inner escalates to
+    # `escalate` client (attempt 2), which lands the edit; RunCoordinator publishes it.
+    root, idx, cfg = _make_project(tmp_path / "case_a")
+    cfg.auto_escalate = True
+    cfg.adaptive_execution = True
+    cfg.auto_green_ratchet = False
+    cfg.incremental_edit_loop = False
+    cfg.interface_lock = False
+    cfg.best_of = 1
+    cfg.verify_answer = "off"
+    plan_path = root / "PLAN.md"
+    plan_path.write_text("- [ ] Update compute in app.py\n", encoding="utf-8")
+
+    worker_client = _ScriptedChatClient([
+        '{"action": "read", "file": "app.py", "start": 1, "end": 5}',
+        '{"action": "done"}',
+        "I am not sure what to edit.",
+        "Still no blocks.",
+        "Still no blocks.",
+    ], cfg=cfg)
+    esc_client = _ScriptedChatClient([
+        '{"action": "read", "file": "app.py", "start": 1, "end": 5}',
+        '{"action": "done"}',
+        "--- FILE: app.py\n<<<<<<< SEARCH\nreturn x + 1\n=======\nreturn x + 10\n>>>>>>> REPLACE\n",
+    ], cfg=cfg)
+
+    monkeypatch.setattr(
+        roles_mod, "client_for",
+        lambda c, role, default: esc_client if role == "escalate" else default,
+    )
+    # Restore real run_task on pedacito.loop in case another test patched it,
+    # and run through RunCoordinator.
+    monkeypatch.setattr(loop, "run_task", execute_step.run_task)
+
+    rc = coord_mod.RunCoordinator(
+        root, cfg, worker_client, idx, plan_path,
+        apply=True, verify="", validate_plan=False,
+    ).run()
+    assert rc == 0
+    assert "return x + 10" in (root / "app.py").read_text(encoding="utf-8")
+    assert "- [x] Update compute in app.py" in plan_path.read_text(encoding="utf-8")
+    assert loop_types.task_context(cfg).attempt_id >= 2
+
+    # Case B: worker lands an edit with a pending escalation reason (attempt 1),
+    # escalate client runs (attempt 2) and lands nothing -> _run_ladder_inner
+    # rolls back tr2 and returns tr stamped with current attempt_id (2),
+    # and RunCoordinator still publishes tr cleanly.
+    root_b, idx_b, cfg_b = _make_project(tmp_path / "case_b")
+    cfg_b.auto_escalate = True
+    cfg_b.adaptive_execution = True
+    cfg_b.auto_green_ratchet = False
+    cfg_b.incremental_edit_loop = False
+    cfg_b.interface_lock = False
+    cfg_b.best_of = 1
+    cfg_b.verify_answer = "off"
+    cfg_b._pending_escalation_reason = "prior semantic miss"
+    plan_b = root_b / "PLAN.md"
+    plan_b.write_text("- [ ] Update compute in app.py\n", encoding="utf-8")
+
+    worker_b = _ScriptedChatClient([
+        '{"action": "read", "file": "app.py", "start": 1, "end": 5}',
+        '{"action": "done"}',
+        "--- FILE: app.py\n<<<<<<< SEARCH\nreturn x + 1\n=======\nreturn x + 20\n>>>>>>> REPLACE\n",
+    ], cfg=cfg_b)
+    esc_b = _ScriptedChatClient([
+        '{"action": "read", "file": "app.py", "start": 1, "end": 5}',
+        '{"action": "done"}',
+        "Prose without blocks.",
+        "Prose without blocks.",
+        "Prose without blocks.",
+    ], cfg=cfg_b)
+
+    monkeypatch.setattr(
+        roles_mod, "client_for",
+        lambda c, role, default: esc_b if role == "escalate" else default,
+    )
+    rc_b = coord_mod.RunCoordinator(
+        root_b, cfg_b, worker_b, idx_b, plan_b,
+        apply=True, verify="", validate_plan=False,
+    ).run()
+    assert rc_b == 0
+    assert "- [x] Update compute in app.py" in plan_b.read_text(encoding="utf-8")
+    assert loop_types.task_context(cfg_b).attempt_id >= 2
+
+
+def test_coordinator_does_not_mutate_stub_task_result_attempt_id_across_retries(tmp_path, monkeypatch):
+    root, idx, cfg = _make_project(tmp_path)
+    cfg.adaptive_execution = True
+    plan_path = root / "PLAN.md"
+    plan_path.write_text("- [ ] Update app.py\n", encoding="utf-8")
+
+    # Shared stub TaskResult with _attempt_id unset (None) reused across retry & repair.
+    shared_noop_tr = loop_types.TaskResult([], "No changes: wait", False, [], idx)
+    shared_ok_tr = loop_types.TaskResult(
+        [Result(True, "app.py", "applied", "", "", "", "")],
+        "edited", True, ["app.py"], idx,
+    )
+    calls = {"n": 0}
+
+    def fake_run_task(r, c, cl, ag, ix, task, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # First call triggers a retry (incomplete with no edits).
+            shared_noop_tr.reply = "I still need to update app.py later."
+            return shared_noop_tr
+        return shared_ok_tr
+
+    verify_n = {"n": 0}
+
+    def fake_verify(r, cmd, cfg=None):
+        verify_n["n"] += 1
+        return (verify_n["n"] >= 2), ("FAILED" if verify_n["n"] == 1 else "1 passed")
+
+    monkeypatch.setattr(loop, "run_task", fake_run_task)
+    monkeypatch.setattr(loop, "run_verify", fake_verify)
+
+    rc = coord_mod.run_loop(
+        root, cfg, SimpleNamespace(stats={}), idx, plan_path,
+        apply=True, verify="pytest -q", repair_rounds=1, validate_plan=False,
+    )
+    assert rc == 0
+    assert calls["n"] == 3  # initial (retried), retry (succeeded), repair (passed verify)
+    assert getattr(shared_noop_tr, "_attempt_id", None) is None
+    assert getattr(shared_ok_tr, "_attempt_id", None) is None
+    assert "- [x] Update app.py" in plan_path.read_text(encoding="utf-8")
+
+
+def test_specialist_zero_edit_fallback_guards_and_budget_inheritance(tmp_path, monkeypatch):
+    from pedacito import roles as roles_mod
+    from pedacito.llm import BudgetExceeded
+    from pedacito.loop.phases import execute_step
+
+    root, idx, cfg = _make_project(tmp_path)
+    cfg.max_task_seconds = 30.0
+    cfg.max_task_completion_tokens = 1000
+    cfg.max_total_model_calls = 10
+    specialist = SimpleNamespace(
+        cfg=cfg, stats={}, active_model_role={"role": "specialist", "profile": "math"},
+    )
+    fb_client = SimpleNamespace(
+        cfg=cfg, stats={}, cancel_event=None,
+        active_model_role={"role": "specialist", "profile": "coder"},
+    )
+    monkeypatch.setattr(roles_mod, "select_coding_fallback", lambda c, exclude=(): "coder")
+    monkeypatch.setattr(roles_mod, "switch_specialist_client", lambda c, cl, name: fb_client)
+
+    # 1. Short-circuit when tr.budget_hit is True.
+    ladder_calls = {"n": 0}
+    monkeypatch.setattr(
+        loop, "_run_ladder",
+        lambda *a, **kw: ladder_calls.__setitem__("n", ladder_calls["n"] + 1),
+    )
+    tr_budget = loop_types.TaskResult([], "stopped", False, [], idx, budget_hit=True, budget_reason="max_task_seconds")
+    out = execute_step._specialist_zero_edit_fallback(
+        root, cfg, specialist, idx, "Edit app.py", tr_budget,
+        {"apply": True, "review": False, "is_repair": False, "answer_system": None},
+    )
+    assert out is tr_budget
+    assert ladder_calls["n"] == 0
+
+    # 2. Short-circuit when remaining budget from tr.stats is already exhausted.
+    tr_spent_all = loop_types.TaskResult(
+        [], "attempted edit but failed", False, [], idx,
+        stats={"seconds": 5.0, "completion_tokens": 1000, "calls": 4},
+    )
+    out2 = execute_step._specialist_zero_edit_fallback(
+        root, cfg, specialist, idx, "Edit app.py", tr_spent_all,
+        {"apply": True, "review": False, "is_repair": False, "answer_system": None},
+    )
+    assert out2.budget_hit is True
+    assert ladder_calls["n"] == 0
+
+    # 3. Remaining budget inherited inside _run_ladder and restored in finally; _attempt_id stamped.
+    seen_caps = {}
+
+    def fake_ladder(r, c, cl, ag, ix, t, **kw):
+        seen_caps["sec"] = c.max_task_seconds
+        seen_caps["tok"] = c.max_task_completion_tokens
+        seen_caps["calls"] = c.max_total_model_calls
+        return loop_types.TaskResult([], "still empty", False, [], ix)
+
+    monkeypatch.setattr(loop, "_run_ladder", fake_ladder)
+    tr_partial = loop_types.TaskResult(
+        [], "attempted edit but failed", False, [], idx,
+        stats={"seconds": 10.0, "completion_tokens": 350, "calls": 3},
+    )
+    out3 = execute_step._specialist_zero_edit_fallback(
+        root, cfg, specialist, idx, "Edit app.py", tr_partial,
+        {"apply": True, "review": False, "is_repair": False, "answer_system": None},
+    )
+    assert seen_caps == {"sec": 20.0, "tok": 650, "calls": 7}
+    assert cfg.max_task_seconds == 30.0
+    assert cfg.max_task_completion_tokens == 1000
+    assert cfg.max_total_model_calls == 10
+    assert out3._attempt_id == loop_types.task_context(cfg).attempt_id
+
+    # 4. Cancellation check before _run_ladder and BudgetExceeded re-raise.
+    def raise_budget(*a, **kw):
+        raise BudgetExceeded("cap")
+
+    monkeypatch.setattr(loop, "_run_ladder", raise_budget)
+    with pytest.raises(BudgetExceeded):
+        execute_step._specialist_zero_edit_fallback(
+            root, cfg, specialist, idx, "Edit app.py",
+            loop_types.TaskResult([], "attempted edit but failed", False, [], idx, stats={"seconds": 1.0, "completion_tokens": 10, "calls": 1}),
+            {"apply": True, "review": False, "is_repair": False, "answer_system": None},
+        )
+    assert cfg.max_task_seconds == 30.0
+
+    cancel_ev = threading.Event()
+    cancel_ev.set()
+    fb_client.cancel_event = cancel_ev
+    with pytest.raises(CancelledError):
+        execute_step._specialist_zero_edit_fallback(
+            root, cfg, specialist, idx, "Edit app.py",
+            loop_types.TaskResult([], "attempted edit but failed", False, [], idx, stats={"seconds": 1.0, "completion_tokens": 10, "calls": 1}),
+            {"apply": True, "review": False, "is_repair": False, "answer_system": None},
+        )
+
+
+def test_invalidate_prunes_evidence_store_and_active_diagnostics(tmp_path):
+    from pedacito.loop import answer as answer_mod
+    from pedacito.loop import verify as loop_verify_mod
+
+    root, idx, cfg = _make_project(tmp_path)
+    agent = Agent(idx, _ScriptedChatClient([]), cfg)
+    agent.evidence.record("app.py", 1, 2, "def compute(x: int) -> int:\n    return x + 1", 1)
+    agent.evidence.record("helper.py", 1, 2, "def double(n: int) -> int:\n    return n * 2", 1)
+    agent.record_read_span("app.py", 1, 2)
+    agent.record_read_span("helper.py", 1, 2)
+
+    # Targeted invalidation prunes EvidenceStore spans for app.py only.
+    agent.invalidate_files("app.py", reason="mutation")
+    assert [s.file for s in agent.evidence.spans] == ["helper.py"]
+
+    # Full rollback invalidation clears all EvidenceStore spans.
+    agent.invalidate_all(reason="rollback")
+    assert agent.evidence.spans == []
+
+    # bind_active_diagnostics + valid_active_diagnostics evict stale entries on file change.
+    agent.bind_active_diagnostics({"app.py": ["line 2: bad"], "helper.py": ["line 1: warn"]})
+    (root / "app.py").write_text("def compute(x: int) -> int:\n    return x + 9\n", encoding="utf-8")
+    valid = agent.valid_active_diagnostics()
+    assert "app.py" not in valid
+    assert "helper.py" in valid
+
+    # answer.intent_source uses valid_active_diagnostics() (evicts changed helper.py too).
+    (root / "helper.py").write_text("def double(n: int) -> int:\n    return n * 9\n", encoding="utf-8")
+    _ = answer_mod.intent_source(agent, "### app.py\nx\n", max_source_tokens=100)
+    assert agent.active_diagnostics == {}
+
+    # loop.verify._post_edit_lint_incremental binds diagnostics via bind_active_diagnostics.
+    cfg.post_edit_check = True
+    cfg.repair_rounds = 1
+    from pedacito import diagnostics as diag_mod
+    orig_qf = diag_mod.quick_findings
+    orig_nf = diag_mod.new_findings
+    try:
+        diag_mod.quick_findings = lambda r, ch: {"app.py": ["err"]}
+        diag_mod.new_findings = lambda b, c: {"app.py": ["err"]}
+        agent.client = _ScriptedChatClient(["NOTHING MORE"])
+        loop_verify_mod._post_edit_lint_incremental(
+            root, cfg, agent, "fix", [Result(True, "app.py", "ok", "", "", "", "")],
+            "", None, {},
+        )
+        assert agent._diagnostics_revision is not None
+        assert "app.py" in agent._diagnostics_hashes
+    finally:
+        diag_mod.quick_findings = orig_qf
+        diag_mod.new_findings = orig_nf
+
+
+def test_coordinator_budget_snap_keyed_by_client_and_stale_added_files_reindexed(tmp_path, monkeypatch):
+    # Advisory 1: specialist task_client and worker client have independent stats snapshots.
+    root, idx, cfg = _make_project(tmp_path / "adv1")
+    cfg.adaptive_execution = True
+    cfg.max_total_model_calls = 10
+    cfg.max_task_completion_tokens = 1000
+    plan_path = root / "PLAN.md"
+    plan_path.write_text("- [ ] Fix app.py\n", encoding="utf-8")
+
+    worker = SimpleNamespace(stats={"calls": 50, "completion_tokens": 5000})
+    spec_client = SimpleNamespace(stats={"calls": 0, "completion_tokens": 0})
+    monkeypatch.setattr(
+        loop, "_specialist_route",
+        lambda r, c, cl, ag, ix, t, is_repair=False: (spec_client, ag),
+    )
+
+    seen_caps = []
+
+    def fake_run_task(r, c, cl, ag, ix, task, **kw):
+        seen_caps.append((kw.get("is_repair", False), c.max_total_model_calls, c.max_task_completion_tokens))
+        cl.stats["calls"] += 2
+        cl.stats["completion_tokens"] += 100
+        return loop_types.TaskResult(
+            [Result(True, "app.py", "ok", "", "", "", "")],
+            "ok", True, ["app.py"], ix,
+            stats={"calls": 2, "completion_tokens": 100, "seconds": 1.0},
+        )
+
+    v_n = {"n": 0}
+
+    def fake_verify(r, cmd, cfg=None):
+        v_n["n"] += 1
+        return (v_n["n"] >= 2), ("FAIL" if v_n["n"] == 1 else "PASS")
+
+    monkeypatch.setattr(loop, "run_task", fake_run_task)
+    monkeypatch.setattr(loop, "run_verify", fake_verify)
+    rc = coord_mod.run_loop(
+        root, cfg, worker, idx, plan_path,
+        apply=True, verify="pytest -q", repair_rounds=1, validate_plan=False,
+    )
+    assert rc == 0
+    # Repair round ran on `worker` (which already had lifetime calls=50, tokens=5000);
+    # remaining budget must be 10-2=8 calls and 1000-100=900 tokens, NOT exhausted!
+    assert seen_caps == [(False, 10, 1000), (True, 8, 900)]
+
+    # Advisory 2: gather & interleaved pass idx.added_files to reindex_files on stale().
+    root2, idx2, cfg2 = _make_project(tmp_path / "adv2")
+    (root2 / "new_mod.py").write_text("def added_fn():\n    return 7\n", encoding="utf-8")
+    ag2 = Agent(idx2, _ScriptedChatClient(['{"action": "done"}']), cfg2)
+    ag2.gather("Inspect project", verbose=False)
+    assert "new_mod.py" in ag2.index.files
+
+    (root2 / "new_mod2.py").write_text("def added_fn2():\n    return 8\n", encoding="utf-8")
+    cl2 = ScriptedInterleavedClient([[("finish", {"summary": "done"})]])
+    ag3 = Agent(ag2.index, cl2, cfg2)
+    res2 = interleaved.run_interleaved(ag3, "Inspect project", apply=False)
+    assert res2.ok is True
+    assert "new_mod2.py" in ag3.index.files

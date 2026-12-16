@@ -2910,7 +2910,8 @@ class _Loop:
                 stale_fn = getattr(idx_obj, "stale", None)
                 if callable(stale_fn):
                     sc, sm = stale_fn()
-                    if sc or sm:
+                    sa = list(getattr(idx_obj, "added_files", None) or ())
+                    if sc or sm or sa:
                         if hasattr(self.agent, "invalidate_files"):
                             self.agent.invalidate_files(*(list(sc) + list(sm)),
                                                         reason="index_stale")
@@ -2918,8 +2919,9 @@ class _Loop:
                         if isinstance(idx_obj, _idx_mod.Index):
                             for _rel in sm:
                                 idx_obj.forget(_rel)
-                            if sc:
-                                _fresh = _idx_mod.reindex_files(idx_obj, list(sc), cfg)
+                            to_reindex = list(dict.fromkeys(list(sc) + sa))
+                            if to_reindex:
+                                _fresh = _idx_mod.reindex_files(idx_obj, to_reindex, cfg)
                                 idx_obj.__dict__.update(_fresh.__dict__)
             except Exception:
                 pass

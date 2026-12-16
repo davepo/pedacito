@@ -524,6 +524,15 @@ class Agent:
                 self._read_spans.pop(key, None)
                 meta_map.pop(key, None)
                 self._evict_diagnostics_key(key)
+        if evicted:
+            evicted_set = set(evicted)
+            ev_store = getattr(self, "evidence", None)
+            ev_spans = getattr(ev_store, "spans", None)
+            if isinstance(ev_spans, list) and ev_spans:
+                ev_store.spans = [
+                    sp for sp in ev_spans
+                    if _norm_key(getattr(sp, "file", "") or "") not in evicted_set
+                ]
         return evicted
 
     def _evict_diagnostics_key(self, key: str) -> None:
@@ -551,6 +560,13 @@ class Agent:
                 self._read_span_meta.pop(k, None)
         for k in keys:
             self._evict_diagnostics_key(k)
+        ev_store = getattr(self, "evidence", None)
+        ev_spans = getattr(ev_store, "spans", None)
+        if isinstance(ev_spans, list) and ev_spans:
+            ev_store.spans = [
+                sp for sp in ev_spans
+                if _norm_key(getattr(sp, "file", "") or "") not in keys
+            ]
         req_inv = getattr(getattr(self, "requirements", None), "invalidate_files", None)
         if callable(req_inv):
             try:
@@ -573,6 +589,10 @@ class Agent:
         if isinstance(getattr(self, "_diagnostics_hashes", None), dict):
             self._diagnostics_hashes.clear()
         self._diagnostics_revision = None
+        ev_store = getattr(self, "evidence", None)
+        ev_spans = getattr(ev_store, "spans", None)
+        if isinstance(ev_spans, list):
+            ev_spans.clear()
         req_rb = getattr(getattr(self, "requirements", None), "on_rollback", None)
         if callable(req_rb):
             try:

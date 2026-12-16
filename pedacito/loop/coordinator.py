@@ -511,23 +511,33 @@ class RunCoordinator:
             if not adaptive_on:
                 return ""
             has_s, orig_s, has_t, orig_t, has_c, orig_c = _orig_task_caps
+            cid = id(step_client) if step_client is not None else 0
             state = task_budget_track.get(task_key)
             if state is None:
                 state = {
                     "t0": time.monotonic(),
                     "tok": 0,
                     "calls": 0,
-                    "snap": _snapshot_stats(step_client),
+                    "snap": {cid: _snapshot_stats(step_client)} if step_client is not None else {},
                 }
                 task_budget_track[task_key] = state
                 return ""
+            snaps = state.setdefault("snap", {})
+            if not isinstance(snaps, dict):
+                snaps = {}
+                state["snap"] = snaps
             now_snap = _snapshot_stats(step_client)
-            prev_snap = state.get("snap") or {}
+            if cid not in snaps and step_client is not None:
+                snaps[cid] = now_snap
+                prev_snap = now_snap
+            else:
+                prev_snap = snaps.get(cid) or {}
+                if step_client is not None:
+                    snaps[cid] = now_snap
             c_tok = max(0, int(now_snap.get("completion_tokens", 0) or 0)
                         - int(prev_snap.get("completion_tokens", 0) or 0))
             c_calls = max(0, int(now_snap.get("calls", 0) or 0)
                           - int(prev_snap.get("calls", 0) or 0))
-            state["snap"] = now_snap
             tr_stats = (getattr(tr_obj, "stats", None) or {}) if tr_obj is not None else {}
             t_tok = int(tr_stats.get("completion_tokens", 0) or 0)
             t_calls = int(tr_stats.get("calls", 0) or 0)
@@ -1128,10 +1138,13 @@ class RunCoordinator:
                     tr = _svc.run_task(root, cfg, task_client, agent, idx,
                                   task_for_agent, apply=apply, review=False,
                                   answer_system=answer_system)
-                if getattr(tr, "_attempt_id", None) is None:
+                tr_att = getattr(tr, "_attempt_id", None)
+                if tr_att is not None:
                     try:
-                        tr._attempt_id = expected_attempt
-                    except Exception:
+                        tr_att_i = int(tr_att)
+                        if tr_att_i >= expected_attempt:
+                            expected_attempt = tr_att_i
+                    except (TypeError, ValueError):
                         pass
                 prev_agent_by_task[task] = agent
                 if adaptive_on:
@@ -1166,6 +1179,7 @@ class RunCoordinator:
                     raise CancelledError("Stopped by user; stale result discarded.")
                 workspace.log_event(root, f"attempt fence rejected stale TaskResult for '{task[:60]}'", "WARN")
                 continue
+            publish_tr = tr
             idx = tr.idx
 
             if _svc._policy_denied(tr):
@@ -1733,10 +1747,13 @@ class RunCoordinator:
                         print(f"  repair failed: {e}", file=sys.stderr)
                         workspace.log_event(root, f"repair failed: {e}", "ERROR")
                         break
-                    if getattr(tr2, "_attempt_id", None) is None:
+                    tr2_att = getattr(tr2, "_attempt_id", None)
+                    if tr2_att is not None:
                         try:
-                            tr2._attempt_id = repair_attempt
-                        except Exception:
+                            tr2_att_i = int(tr2_att)
+                            if tr2_att_i >= repair_attempt:
+                                repair_attempt = tr2_att_i
+                        except (TypeError, ValueError):
                             pass
                     if not _can_publish_result(repair_attempt, tr2):
                         if _svc._cancel_requested(cfg, client):
@@ -1747,10 +1764,7 @@ class RunCoordinator:
                     agent = repair_agent
                     prev_agent_by_task[task] = repair_agent
                     expected_attempt = repair_attempt
-                    try:
-                        tr._attempt_id = repair_attempt
-                    except Exception:
-                        pass
+                    publish_tr = tr2
                     if adaptive_on:
                         _record_and_apply_remaining_budget(task, client, tr2)
                     idx = tr2.idx
@@ -2025,7 +2039,7 @@ class RunCoordinator:
                 _svc.mark_failed(plan_path, task, notify=plan_changed)
                 continue
 
-            if not _can_publish_result(expected_attempt, tr):
+            if not _can_publish_result(expected_attempt, publish_tr):
                 if _svc._cancel_requested(cfg, client):
                     _svc._emit_run_cancelled(root, cfg, "publish", task=(task or "")[:200])
                     raise CancelledError("Stopped by user; result not published.")
