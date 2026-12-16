@@ -80,7 +80,7 @@ _STRATA_ENV_KEYS = ("STRATA_API_KEY", "AVALON_API_KEY")
 # as "custom"/"local" is upgraded to one of these when a later profile names it
 # explicitly, so load/unload route to the right daemon.
 _CONCRETE_KINDS = ("strata", "avalon", "lemonade", "llama-server", "ollama",
-                   "lmstudio", "vllm", "mlx-lm")
+                   "lmstudio", "vllm", "mlx-lm", "sglang")
 
 
 # --- small helpers ------------------------------------------------------------
@@ -837,6 +837,8 @@ def _kind_for(name: str, provider: str, base_url: str) -> str:
         return "lmstudio"
     if "vllm" in text:
         return "vllm"
+    if "sglang" in text:
+        return "sglang"
     if "mlx" in text:
         return "mlx-lm"
     if "local-moe" in text or "localmoe" in text:
@@ -2941,6 +2943,32 @@ def select_prefix_affinity_server(servers: list[dict], *, prefix_sha: str,
         servers, prefix_sha=prefix_sha, model_id=model_id)
 
 
+def runtime_fingerprint(server_kind: str, *, model: str = "",
+                        template: str = "", version: str = "",
+                        endpoint: str = "") -> dict:
+    """Stable runtime/model/template/version/endpoint identity fingerprint.
+
+    Thin wrapper over :func:`inference_opt.runtime_fingerprint`; covers
+    llama.cpp, ollama, LM Studio, Lemonade, MLX-LM, vLLM, SGLang and the
+    generic OpenAI-compatible runtime.
+    """
+    from . import inference_opt
+    return inference_opt.runtime_fingerprint(
+        server_kind, model=model, template=template, version=version,
+        endpoint=endpoint)
+
+
+def probe_server_capabilities(server_kind: str, *, probe_response=None) -> dict:
+    """Probe ``grammar`` / ``prompt_lookup`` / ``speculative`` support.
+
+    Thin wrapper over :func:`inference_opt.probe_server_capabilities`. It only
+    reports support and never enables options by default.
+    """
+    from . import inference_opt
+    return inference_opt.probe_server_capabilities(
+        server_kind, probe_response=probe_response)
+
+
 __all__ = [
     "GIB", "PROBE_TIMEOUT", "configured_local_servers",
     "evict_other_local_servers", "evict_resident_llms_for_image",
@@ -2948,7 +2976,8 @@ __all__ = [
     "get_hardware_memory", "hardware_label", "is_local_url",
     "is_remote_server_state", "is_remote_server_url", "list_server_states",
     "load_server_model", "memory_badge", "normalize_url",
-    "pin_server_model", "pull_model", "serve_model",
-    "select_prefix_affinity_server", "server_flag_advice", "server_summary",
-    "unload_all_local_servers", "unload_server_model",
+    "pin_server_model", "probe_server_capabilities", "pull_model",
+    "runtime_fingerprint", "select_prefix_affinity_server",
+    "server_flag_advice", "server_summary", "unload_all_local_servers",
+    "unload_server_model",
 ]
