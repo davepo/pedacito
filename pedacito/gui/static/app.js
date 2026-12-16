@@ -24,7 +24,7 @@ import { WorkspaceFilesView, openFileViewer } from './views/file_viewer.js';
 import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from './views/runner_drawer.js';
 import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, openThemeManagerModal, restoreThemeSnapshot, showThemeConflictDialog, snapshotThemeState } from './views/themes.js';
 import { Term, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, paintImageGenProfiles, promptDialog, renameThread, restoreDialog, securityPreflight, setTitleAttention, stopGuiServer, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
-import { LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, toggleComposer, useForceStopReady } from './views/workspace.js';
+import { LAYOUT_MINS, LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer, useForceStopReady } from './views/workspace.js';
 
 // ------------------------------------------------------------------ helpers ---
 const $ = (id) => document.getElementById(id);
@@ -1308,7 +1308,10 @@ function newGuiSession() {
 
 function scrollSessionTabs(dir) {
   const track = $('sessionTabs');
-  if (track) track.scrollBy({ left: dir * 180, behavior: 'smooth' });
+  if (!track) return;
+  const reduce = typeof window !== 'undefined' && window.matchMedia
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  track.scrollBy({ left: dir * 180, behavior: reduce ? 'auto' : 'smooth' });
 }
 
 function SessionTabBar() {
@@ -3209,8 +3212,69 @@ function TracePopout() {
     <div class="popout-body"><${TraceTab} /></div>`;
 }
 
+function ShellAlerts({ dm, isNarrow }) {
+  const s = S.status || {};
+  const alerts = [];
+  const pp = s.pending_permission;
+  if (pp) {
+    const label = pp.action_summary || pp.detail || pp.category || '';
+    alerts.push(html`
+      <div class="shell-alert shell-alert-warn" id="permAlertBanner" role="status">
+        <b>${PDC.t('gui.alerts.pending_permission', null, 'Permission approval pending')}</b>
+        ${label ? html`<span class="grow shell-alert-msg">${label}</span>` : html`<span class="grow"></span>`}
+        <button type="button" class="small primary"
+                onClick=${() => syncPermissionModal(s)}>${PDC.t('gui.alerts.review_permission', null, 'Review')}</button>
+      </div>`);
+  }
+  if (s.review && s.review.pending && isNarrow && S.ui.view === 'right') {
+    const fileCnt = (s.review.files || []).filter((f) => !f.source).length;
+    alerts.push(html`
+      <div class="shell-alert shell-alert-warn" id="reviewAlertBanner" role="region"
+           aria-label=${PDC.t('gui.diff.review_staged', null, 'Review staged')}>
+        <b>${PDC.t('gui.diff.review_staged', null, 'Review staged')}</b>
+        <span class="grow shell-alert-msg">${fileCnt ? fileCnt + ' ' + PDC.t('gui.files_unit', null, 'file(s)') : ''}</span>
+        <button type="button" class="small primary" disabled=${!!S.ui.reviewBusy}
+                onClick=${() => decide('apply')}>${S.ui.reviewBusy ? PDC.t('gui.diff.applying', null, 'Applying\u2026') : PDC.t('gui.diff.accept', null, 'Apply')}</button>
+        <button type="button" class="small danger" disabled=${!!S.ui.reviewBusy}
+                onClick=${() => decide('reject')}>${PDC.t('gui.diff.reject', null, 'Reject')}</button>
+        <button type="button" class="small ghost"
+                onClick=${() => { S.ui.diffOpen = true; setView('diff'); emit(); }}>${PDC.t('gui.diff.open_review', null, 'Open review')}</button>
+      </div>`);
+  }
+  const rawErr = (!s.job && s.error) ? String(s.error)
+    : (!s.job && s.last_job_error) ? String(s.last_job_error)
+    : (!s.job && s.last_turn_failure && s.last_turn_failure.error) ? String(s.last_turn_failure.error) : '';
+  const errLine = rawErr ? rawErr.split('\n')[0].trim() : '';
+  if (errLine && S.ui.dismissedError !== errLine) {
+    alerts.push(html`
+      <div class="shell-alert shell-alert-err" id="errorAlertBanner" role="alert">
+        <span class="grow shell-alert-msg">${errLine}</span>
+        <button type="button" class="ghost small"
+                onClick=${() => { S.ui.dismissedError = errLine; emit(); }}>${PDC.t('gui.alerts.dismiss_error', null, 'Dismiss')}</button>
+      </div>`);
+  }
+  const costWarn = String(s.cost_warning || s.budget_warning || '');
+  const budgetStopped = !s.job && (s.terminal_status === 'budget' || s.terminal_status === 'budget_exceeded');
+  const tele = s.telemetry || {};
+  const ctxPct = Number(tele.context_utilization_pct || 0);
+  const highCtx = ctxPct >= 85;
+  if (costWarn || budgetStopped || highCtx) {
+    const costMsg = costWarn
+      || (budgetStopped ? (errLine || PDC.t('gui.alerts.cost_warning', null, 'Budget / cost warning')) : '')
+      || (highCtx ? PDC.t('gui.alerts.context_high', { pct: Math.round(ctxPct) }, 'Context usage at ' + Math.round(ctxPct) + '%') : '');
+    alerts.push(html`
+      <div class="shell-alert shell-alert-warn" id="costAlertBanner" role="status">
+        <b>${PDC.t('gui.alerts.cost_warning', null, 'Budget / cost warning')}</b>
+        <span class="grow shell-alert-msg">${costMsg}</span>
+      </div>`);
+  }
+  if (!alerts.length) return null;
+  return html`<div id="shellAlerts" class="shell-alerts">${alerts}</div>`;
+}
+
 function App() {
   const [, force] = useState(0);
+  const [isNarrow, setIsNarrow] = useState(() => (typeof window !== 'undefined' ? window.innerWidth <= LAYOUT_MINS.narrowBreakpoint : false));
   const appRef = useRef(null);
   const rightRef = useRef(null);
   useEffect(() => {
@@ -3221,6 +3285,29 @@ function App() {
   const s = S.status;
   const dm = diffMode();
   const popout = S.ui.popout;
+  useEffect(() => {
+    if (dm === 'none' && S.ui.view === 'diff' && !popout) {
+      S.ui.view = 'chat';
+      if (typeof document !== 'undefined' && document.body) document.body.dataset.view = 'chat';
+    }
+    syncResponsiveLayout(appRef.current, rightRef.current, dm);
+  }, [dm, S.ui.view, S.ui.wsCollapsed, popout]);
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onResize = () => {
+      const narrowNow = window.innerWidth <= LAYOUT_MINS.narrowBreakpoint;
+      setIsNarrow((prev) => (prev === narrowNow ? prev : narrowNow));
+      syncResponsiveLayout(appRef.current, rightRef.current, diffMode());
+    };
+    window.addEventListener('resize', onResize);
+    const vv = window.visualViewport;
+    if (vv) vv.addEventListener('resize', onResize);
+    onResize();
+    return () => {
+      window.removeEventListener('resize', onResize);
+      if (vv) vv.removeEventListener('resize', onResize);
+    };
+  }, []);
   return html`
     <div id="shell">
       ${!popout ? html`<a class="skip-link" href="#mainContent"
@@ -3236,6 +3323,7 @@ function App() {
              style="padding:6px 14px;text-align:center;font-weight:600;background:var(--warning,#b45309);color:var(--primary-foreground,#fff);">
           ${PDC.t('gui.conn_lost', null, 'Disconnected \u2014 reconnecting\u2026')}
         </div>` : null}
+      ${!popout ? html`<${ShellAlerts} dm=${dm} isNarrow=${isNarrow} />` : null}
       <main id="mainContent" tabindex="-1">
       <div id="app" ref=${appRef} data-diff=${dm}>
         <section class="panel" id="chatPanel">
@@ -3312,7 +3400,10 @@ function App() {
         <button role="tab" aria-selected=${S.ui.view === 'diff' ? 'true' : 'false'}
                 tabIndex=${S.ui.view === 'diff' ? 0 : -1}
                 data-view="diff" class=${S.ui.view === 'diff' ? 'on' : ''}
-                disabled=${dm === 'none'} onClick=${() => { S.ui.diffOpen = true; setView('diff'); }}>${PDC.t('gui.panel.changes', null, 'Changes')}</button>
+                disabled=${dm === 'none'} onClick=${() => { S.ui.diffOpen = true; setView('diff'); }}>
+          ${PDC.t('gui.panel.changes', null, 'Changes')}
+          ${s.review && s.review.pending ? html`<span class="tab-badge" aria-hidden="true"> \u25CF</span>` : null}
+        </button>
         <button role="tab" aria-selected=${S.ui.view === 'right' ? 'true' : 'false'}
                 tabIndex=${S.ui.view === 'right' ? 0 : -1}
                 data-view="right" class=${S.ui.view === 'right' ? 'on' : ''} onClick=${() => setView('right')}>${PDC.t('gui.panel.activity', null, 'Activity')}</button>

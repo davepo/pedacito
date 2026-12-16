@@ -1998,5 +1998,15 @@
   "gui.theme.export_btn": "Exporter JSON",
   "gui.theme.exported": "JSON exporté pour {name}.",
   "gui.theme.prior_nord_btn": "Charger l’ancien Nord (Catppuccin)",
-  "gui.theme.preview_title": "Aperçu en direct"
+  "gui.theme.preview_title": "Aperçu en direct",
+  "gui.alerts.pending_permission": "Approbation de permission en attente",
+  "gui.alerts.review_permission": "Examiner",
+  "gui.alerts.cost_warning": "Avertissement de budget / coût",
+  "gui.alerts.context_high": "Utilisation du contexte à {pct}%",
+  "gui.alerts.dismiss_error": "Ignorer",
+  "tui.header.running": "[EN COURS]",
+  "tui.header.approval": "[APPROBATION]",
+  "tui.header.task": "tâche",
+  "tui.hint.cancel": "Échap/Ctrl+C : annuler",
+  "tui.hint.decision": "y/s/a/n ou Entrée : décider | Échap/Ctrl+C : refuser"
 }

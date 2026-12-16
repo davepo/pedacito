@@ -25,7 +25,8 @@ from .. import config as config_mod
 from .. import llm as llm_mod
 from ..llm.diagnostics import _MAX_INLINE_RATE_WAIT
 from ..llm.errors import RateLimitPausedError
-from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _SWAP_ARROW, _as_float, _as_int, _isatty, _safe_glyph, _screen_size, _untrusted_text, enable_vt_mode, screen_reader_requested
+from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _ANSI_RE, _MOUSE_SGR_ON, _SWAP_ARROW, _TOOL_CARD_ID_RE, _as_float, _as_int, _isatty, _safe_glyph, _screen_size, _untrusted_text, enable_vt_mode, screen_reader_requested
+from .diff import apply_semantic_style
 from .commands import CommandsMixin
 from .input import InputMixin, _fuzzy_subsequence_score
 from .render import RenderMixin
@@ -384,7 +385,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                  width: int | None = None, height: int | None = None,
                  color: bool | None = None, sidebar: bool = True,
                  lang: str | None = None,
-                 screen_reader: bool | None = None):
+                 screen_reader: bool | None = None,
+                 truecolor: bool | None = None,
+                 inherit_background: bool | None = None):
         self.root = Path(str(root)).expanduser().resolve()
         self.cfg = cfg if cfg is not None else config_mod.Config()
         # Unified composer (WP-8007): plain text defaults to auto-route; an
@@ -428,6 +431,26 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             color = not self.headless
         self._color_requested = bool(color)
         self.color = self._color_requested and not self.screen_reader
+        if truecolor is not None:
+            self.truecolor = bool(truecolor)
+        else:
+            env_tc = str(os.environ.get("PEDACITO_TRUECOLOR", "")).strip().lower()
+            env_ct = str(os.environ.get("COLORTERM", "")).strip().lower()
+            env_term = str(os.environ.get("TERM", "")).strip().lower()
+            if env_tc in ("0", "false", "no") or env_ct in ("256", "256color", "8bit"):
+                self.truecolor = False
+            elif env_term in ("vt100", "ansi", "screen", "linux"):
+                self.truecolor = False
+            else:
+                self.truecolor = True
+        if inherit_background is not None:
+            self.inherit_background = bool(inherit_background)
+        else:
+            self.inherit_background = (
+                str(os.environ.get("PEDACITO_TUI_INHERIT_BG", "")).strip().lower()
+                in ("1", "true", "yes", "on")
+                or bool(getattr(self.cfg, "tui_inherit_background", False))
+            )
         self.sidebar = bool(sidebar)
         self.sidebar_available = True
 
@@ -477,6 +500,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._last_render_scroll_total = 0
         self._scroll_seen_total = 0
         self._scroll_seen_width = 0
+        self._scroll_anchor = None
+        self._last_rendered_size = None
         self.folds = 0
         self.resume_context = ""
         self._resume_ctx_from_store: bool = False
@@ -711,14 +736,150 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         return bool(self.color) and not os.environ.get("NO_COLOR")
 
     def _style(self, text: str, token: str | None = None, *,
-               fg: str | None = None, bold: bool = False) -> str:
-        """Paint `text` with one token from the active shared palette."""
+               fg: str | None = None, bold: bool = False,
+               underline: bool = False, bg_token: str = "bg") -> str:
+        """Paint `text` using semantic theme roles + ANSI-256 verification."""
         if not self._colors_on():
             return text
-        color = fg or self.theme.get(token or "")
-        if not color:
+        tc = self._truecolor_on()
+        if fg:
+            return themes_mod.style_text(
+                text, fg=fg, bold=bold, truecolor=tc)
+        if not token:
             return text
-        return themes_mod.style_text(text, fg=color, bold=bold)
+        return apply_semantic_style(
+            text, token,
+            theme=self.theme,
+            roles=self._theme_roles(),
+            truecolor=tc,
+            bg=self._surface_bg_hex(bg_token),
+            high_contrast=self._is_high_contrast(),
+            bold=bold,
+            underline=underline,
+        )
+
+    def _sidebar_column(self, col: int) -> bool:
+        m = self._layout_metrics()
+        if m["right_mode"] == "none":
+            return False
+        return int(col) >= m["side_col_start"]
+
+    def handle_mouse_click(self, col: int, row: int) -> str | None:
+        """Map 1-based SGR mouse `(col, row)` coordinates using the unified
+        layout metrics so header, side-pane, scrollbar and tool-card zones
+        always agree (including 100-col sidebar vs `/diff` replacement)."""
+        m = self._layout_metrics()
+        width = m["width"]
+        col = max(1, int(col))
+        row = max(1, int(row))
+
+        if row == 2:
+            raw_h2 = _ANSI_RE.sub("", self.header_lines(width)[1])
+            for pill in ("[EN|es]", "[en|ES]"):
+                idx = raw_h2.find(pill)
+                if idx != -1:
+                    lang_label = i18n.t("tui.header.lang", lang=self.lang)
+                    lbl_idx = raw_h2.find(lang_label + ":")
+                    start_c = (lbl_idx + 1) if lbl_idx != -1 else (idx + 1)
+                    end_c = idx + len(pill) + 1
+                    if start_c <= col <= end_c:
+                        self._toggle_lang()
+                        return "lang_badge"
+            sb_label = i18n.t("tui.header.sidebar", lang=self.lang) + ":"
+            sb_idx = raw_h2.find(sb_label)
+            if sb_idx != -1 and (sb_idx + 1) <= col <= (sb_idx + len(sb_label) + 6):
+                if m["right_mode"] == "diff":
+                    self.diff_pane_open = False
+                else:
+                    self.sidebar = not self.sidebar
+                self._dirty = True
+                return "sidebar_toggle"
+
+        body_top = m["body_top"]
+        body_bottom = m["body_bottom"]
+        if not (body_top <= row <= body_bottom):
+            return None
+
+        if m["right_mode"] != "none" and col >= m["side_col_start"]:
+            if m["right_mode"] == "diff":
+                return "diff_pane"
+            vis_side = self._sidebar_lines(
+                m["side_inner_width"], m["body_height"])
+            s_idx = row - body_top
+            clicked_line = _ANSI_RE.sub("", vis_side[s_idx]).strip() \
+                if 0 <= s_idx < len(vis_side) else ""
+            title_lbl = i18n.t("tui.sidebar.title", lang=self.lang)
+            act_lbl = i18n.t("tui.sidebar.activity", lang=self.lang)
+            mod_lbl = i18n.t("tui.sidebar.modified", lang=self.lang)
+            if clicked_line.startswith(title_lbl):
+                order = ("all", "plan", "activity", "files")
+                cur = str(getattr(self, "sidebar_tab", "all") or "all")
+                nxt = order[(order.index(cur) + 1) % len(order)] \
+                    if cur in order else "all"
+                self.sidebar_tab = nxt
+                self.sidebar_scroll_offset = 0
+                self._dirty = True
+                return f"sidebar_tab:{nxt}"
+            if clicked_line.startswith("PLAN:"):
+                self.sidebar_tab = "plan" if self.sidebar_tab != "plan" else "all"
+                self.sidebar_scroll_offset = 0
+                self._dirty = True
+                return f"sidebar_tab:{self.sidebar_tab}"
+            if clicked_line.startswith(act_lbl):
+                self.sidebar_tab = "activity" if self.sidebar_tab != "activity" else "all"
+                self.sidebar_scroll_offset = 0
+                self._dirty = True
+                return f"sidebar_tab:{self.sidebar_tab}"
+            if clicked_line.startswith(mod_lbl):
+                self.sidebar_tab = "files" if self.sidebar_tab != "files" else "all"
+                self.sidebar_scroll_offset = 0
+                self._dirty = True
+                return f"sidebar_tab:{self.sidebar_tab}"
+            return "sidebar"
+
+        if row == body_top:
+            return "transcript_header"
+        t_row_idx = row - (body_top + 1)
+        t_height = m["transcript_viewport_height"]
+        t_width = m["transcript_width"]
+
+        if m["right_mode"] != "none" and col in (m["left_width"], m["divider_col"]):
+            half = max(1, t_height // 2)
+            if t_row_idx < t_height // 2:
+                self.scroll_transcript(half)
+                return "scrollbar_up"
+            self.scroll_transcript(-half)
+            return "scrollbar_down"
+
+        vis_rows = self._transcript_rows(t_width, t_height)
+        if 0 <= t_row_idx < len(vis_rows):
+            plain = _ANSI_RE.sub("", vis_rows[t_row_idx])
+            match = _TOOL_CARD_ID_RE.match(plain)
+            if match:
+                cid = int(match.group(1))
+                if self.toggle_tool_card(cid):
+                    return f"tool_card:{cid}"
+        return None
+
+    def handle_key(self, key: str, *, col: int | None = None,
+                   row: int | None = None) -> bool:
+        if (str(key) in ("WHEEL_UP", "WHEEL_DOWN")
+                and not getattr(self, "_switcher_open", False)
+                and not getattr(self, "btw_open", False)
+                and not getattr(self, "how_open", False)):
+            m = self._layout_metrics()
+            use_col = self._last_mouse_col if col is None else int(col)
+            if (m["right_mode"] == "diff"
+                    and use_col and use_col >= m["side_col_start"]):
+                delta = -3 if str(key) == "WHEEL_UP" else 3
+                room = max(0, m["body_height"] - 1)
+                total = len(getattr(self, "diff_pane_lines", ()) or ())
+                max_s = max(0, total - room)
+                self.diff_pane_scroll = max(
+                    0, min(max_s, int(self.diff_pane_scroll) + delta))
+                self._dirty = True
+                return True
+        return super().handle_key(key, col=col, row=row)
 
     def _tt(self, key: str, default: str, **kwargs) -> str:
         """`i18n.t(key)` with a clear English fallback: when the catalog has

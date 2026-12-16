@@ -1998,5 +1998,15 @@
   "gui.theme.export_btn": "导出 JSON",
   "gui.theme.exported": "已导出 {name} 的 JSON。",
   "gui.theme.prior_nord_btn": "加载旧版 Nord (Catppuccin)",
-  "gui.theme.preview_title": "实时示例预览"
+  "gui.theme.preview_title": "实时示例预览",
+  "gui.alerts.pending_permission": "等待权限批准",
+  "gui.alerts.review_permission": "查看",
+  "gui.alerts.cost_warning": "预算 / 费用警告",
+  "gui.alerts.context_high": "上下文使用率 {pct}%",
+  "gui.alerts.dismiss_error": "忽略",
+  "tui.header.running": "[运行中]",
+  "tui.header.approval": "[待审批]",
+  "tui.header.task": "任务",
+  "tui.hint.cancel": "Esc/Ctrl+C: 取消",
+  "tui.hint.decision": "y/s/a/n 或 Enter: 决定 | Esc/Ctrl+C: 拒绝"
 }

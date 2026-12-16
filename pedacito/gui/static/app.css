@@ -736,13 +736,14 @@ button.chip:hover:not(:disabled), label.chip:hover,
 #effortControl select { font-size: 12px; padding: 2px 4px; }
 
 @media (max-width: 760px) {
-  :root { font-size: 15px; }
-  #root { padding: 8px; }
+  :root { font-size: 14px; }
+  #root { padding: 0; }
   .app { grid-template-columns: 1fr !important; }
   .composer { position: sticky; bottom: 0; }
   .modal-card { width: min(96vw, 480px); }
   .perm-detail { max-height: 32vh; }
-  button, .menu-item { min-height: 40px; }
+  button, .menu-item { min-height: 28px; }
+  #mobileTabs button { min-height: 38px; }
   .modal-actions { flex-wrap: wrap; }
   .modal-actions button { flex: 1 1 45%; }
 }
@@ -957,4 +958,106 @@ html[data-high-contrast="true"] *::before, html[data-high-contrast="true"] *::af
   .progress > div, .tele-bar i, .campaign-bar > span {
     background: Highlight; forced-color-adjust: none;
   }
+}
+
+/* ------------------------------------------- WP-9308 Layout, Alerts & A11y -- */
+@media (min-width: 981px) {
+  #app {
+    padding: 6px;
+    grid-template-columns: minmax(300px, 1fr) 6px minmax(240px, var(--right));
+  }
+  #app[data-diff="expanded"] {
+    grid-template-columns: minmax(300px, var(--left)) 6px minmax(360px, 1fr) 6px minmax(240px, var(--right));
+  }
+  #chatPanel, #diffPanel, #rightPane { margin: 0; }
+}
+
+#panes { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.in-thread-search { flex: 1 1 120px; min-width: 0; max-width: 240px; }
+#composer { max-height: var(--composer-max-h, min(55vh, calc(var(--vvh, 100dvh) - 120px))); }
+
+#toast { pointer-events: none; }
+@media (max-width: 980px), (max-height: 500px) {
+  #toast { top: 12px; bottom: auto; right: 12px; max-width: min(360px, 85vw); }
+}
+
+.shell-alerts {
+  display: flex; flex-direction: column; gap: 4px; flex: none;
+  padding: 4px 10px; background: var(--surface);
+  border-bottom: 1px solid var(--border); z-index: 4;
+}
+.shell-alert {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 4px 10px; border-radius: 6px; font-size: 12px;
+  border: 1px solid var(--border); background: var(--surface-alt);
+}
+.shell-alert-warn {
+  border-color: var(--warning-text, var(--warning));
+  background: color-mix(in srgb, var(--warning) 12%, var(--surface));
+}
+.shell-alert-err {
+  border-color: var(--danger-text, var(--danger));
+  background: color-mix(in srgb, var(--danger) 12%, var(--surface));
+  color: var(--text);
+}
+.shell-alert-msg { min-width: 0; overflow-wrap: anywhere; }
+body[data-popout="1"] #shellAlerts { display: none !important; }
+#mobileTabs .tab-badge { color: var(--warning-text, var(--warning)); font-weight: 800; }
+
+@media (max-width: 980px) {
+  #shell, #topbar, #sessionArea, #mainContent, #app, #telemetryBar, #mobileTabs {
+    max-width: 100%; min-width: 0;
+  }
+  #panes { grid-template-columns: minmax(0, 1fr); grid-template-rows: 1fr 1fr; }
+  .in-thread-search { max-width: 100%; }
+  .chip, #modelChip, .chip.lease-wait b { max-width: 100%; }
+  .sess-tab { max-width: min(240px, 70vw); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .dot.busy, .llm-pulse, .live-dot, #refineBtn.busy, .sess-status.st-running {
+    animation: none !important;
+  }
+}
+
+/* Minimum legible label size (>=12px) and accessible control targets (>=24px) */
+.small-text, .tb-label, .lang-switch select, .lang-switch .lang-btn,
+#busyLbl, #planPath, #modeHint, #planHint, #sendHint, .route-badge,
+#telemetryBar, .tele-grid span, #wsTabs button, #composerBtns .composer-toggle,
+#attachRow .attach, #pinnedRow, #pinnedRow .pin-clear,
+#ctxMenu .ctx-head, #ctxMenu .ctx-foot, #ctxMenu .ctx-item .ctx-detail,
+.msg .tag, .msg-head-row .tag, .footer, .fchip, .msg-copy-btn, .msg-expand-btn,
+.card .title, .tag, .attn, .sess-pill, .sess-time, .sess-sub-toggle,
+.live-phase, .live-stat, .live-tab, .live-pane,
+.phase, .estat, .eng-sec > b, .reqs, .acts, .aline, .atool, .rq,
+.ilv, .ilv-turn, .ilv-name, .ilv-diffstat, .ilv-state, .ilv-meta,
+.pane-head, .code > .hunk-head, .code > .hunk-head .hunk-range, .hunk-cmt-btn,
+.badge, .badge-out, .perm-badge, .queue-mode, .queue-head b,
+.tr-badge, .tr-chip, .tr-timing, .tr-tok, .tr-table th, .tr-src, .tr-state,
+.prompt-head, .prompt-row, .prompt-disp, .prompt-method, .prompt-hash,
+.campaign-badge, .campaign-chip, .pal-group, .pal-pin,
+.ws-dir, .tag.idx, .md-codehead, .md-copy-btn, .itc-tool, .itc-args, .itc-exit, .itc-pill, .itc-copy,
+.ir-badge, .ir-body, .pgroup-head, .pgroup-sort, .pdrag-handle {
+  font-size: 12px;
+}
+
+@media (max-height: 500px) and (min-width: 600px) {
+  #modeHint { font-size: 12px; }
+  #chatPanel #composerBtns button { min-height: 24px; padding: 2px 7px; font-size: 12px; }
+}
+
+button, select, input:not([type="checkbox"]):not([type="radio"]),
+.chk, .chip, .menuitem, .mode-item, .tr-chip, .live-tab,
+#wsTabs button, #mobileTabs button, .sess-tab-main, .sess-tab-close,
+.sess-scroll, .live-toggle, .fileitem .fedit, .ws-at, .tr-toggle, .pmove-btn {
+  min-height: 24px;
+}
+.sess-scroll, .live-toggle, .fileitem .fedit, .ws-at, .tr-toggle, .pmove-btn {
+  min-width: 24px;
 }

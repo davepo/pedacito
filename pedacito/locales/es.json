@@ -1998,5 +1998,15 @@
   "gui.theme.export_btn": "Exportar JSON",
   "gui.theme.exported": "JSON exportado para {name}.",
   "gui.theme.prior_nord_btn": "Cargar Nord anterior (Catppuccin)",
-  "gui.theme.preview_title": "Vista previa en vivo"
+  "gui.theme.preview_title": "Vista previa en vivo",
+  "gui.alerts.pending_permission": "Aprobación de permiso pendiente",
+  "gui.alerts.review_permission": "Revisar",
+  "gui.alerts.cost_warning": "Aviso de presupuesto / costo",
+  "gui.alerts.context_high": "Uso de contexto al {pct}%",
+  "gui.alerts.dismiss_error": "Descartar",
+  "tui.header.running": "[EJECUTANDO]",
+  "tui.header.approval": "[APROBACIÓN]",
+  "tui.header.task": "tarea",
+  "tui.hint.cancel": "Esc/Ctrl+C: cancelar",
+  "tui.hint.decision": "y/s/a/n o Enter: decidir | Esc/Ctrl+C: denegar"
 }

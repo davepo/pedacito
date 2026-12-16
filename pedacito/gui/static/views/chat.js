@@ -2421,18 +2421,23 @@ function ensureKeyboardInsetStyle() {
     body.keyboard-open { height: var(--layout-viewport-height, 100vh); }
     body.keyboard-open #composer {
       position: fixed;
-      left: 0;
-      right: 0;
+      left: var(--kb-left, 0px);
+      width: var(--kb-width, 100%);
       bottom: var(--keyboard-inset, 0px);
       z-index: 40;
-      max-height: calc(var(--vvh, 100dvh) - 8px);
+      max-height: var(--composer-max-h, calc(var(--vvh, 100dvh) - 8px));
       padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px));
       flex: none;
       overflow-y: auto;
     }
+    body.keyboard-open #messages {
+      min-height: 0;
+      padding-bottom: var(--keyboard-composer-h, 0px);
+      scroll-padding-bottom: var(--keyboard-composer-h, 0px);
+    }
     @media (max-width: 980px) {
       #composer { padding-bottom: calc(8px + var(--keyboard-inset, 0px) + env(safe-area-inset-bottom, 0px)); }
-      body.keyboard-open #composer { padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px)); }
+      body.keyboard-open #composer { left: 0; right: 0; width: auto; padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px)); }
       body.keyboard-open #messages { min-height: 0; }
     }`;
   document.head.appendChild(st);
@@ -2451,12 +2456,27 @@ function syncKeyboardInset() {
   root.style.setProperty('--vvh', Math.round(vvHeight) + 'px');
   root.style.setProperty('--keyboard-inset', inset + 'px');
   root.style.setProperty('--visual-viewport-top', Math.round(offsetTop) + 'px');
+  const composerMaxH = vvHeight > 260
+    ? Math.max(120, Math.round(vvHeight * 0.62))
+    : Math.max(80, Math.round(vvHeight - 8));
+  root.style.setProperty('--composer-max-h', composerMaxH + 'px');
   const keyboardOpen = inset > 1;
   if (document.body) document.body.classList.toggle('keyboard-open', keyboardOpen);
+  const chatPanel = document.getElementById('chatPanel');
+  if (chatPanel && keyboardOpen && window.innerWidth > 980) {
+    const cr = chatPanel.getBoundingClientRect();
+    root.style.setProperty('--kb-left', Math.round(cr.left) + 'px');
+    root.style.setProperty('--kb-width', Math.max(240, Math.round(cr.width)) + 'px');
+  } else {
+    root.style.removeProperty('--kb-left');
+    root.style.removeProperty('--kb-width');
+  }
   const composer = document.getElementById('composer');
   if (composer) {
     composer.dataset.keyboardInset = String(inset);
     if (keyboardOpen) {
+      const compH = Math.min(composerMaxH, Math.round(composer.getBoundingClientRect().height || 0));
+      root.style.setProperty('--keyboard-composer-h', (compH > 0 ? compH + 8 : 0) + 'px');
       const reveal = () => {
         const target = document.getElementById('sendBtn') || composer;
         if (target && typeof target.scrollIntoView === 'function') {
@@ -2465,6 +2485,8 @@ function syncKeyboardInset() {
       };
       if (typeof requestAnimationFrame === 'function') requestAnimationFrame(reveal);
       else reveal();
+    } else {
+      root.style.removeProperty('--keyboard-composer-h');
     }
   }
 }

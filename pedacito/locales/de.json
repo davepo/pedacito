@@ -1998,5 +1998,15 @@
   "gui.theme.export_btn": "JSON exportieren",
   "gui.theme.exported": "JSON für {name} exportiert.",
   "gui.theme.prior_nord_btn": "Früheres Nord laden (Catppuccin)",
-  "gui.theme.preview_title": "Live-Vorschau"
+  "gui.theme.preview_title": "Live-Vorschau",
+  "gui.alerts.pending_permission": "Berechtigungsfreigabe ausstehend",
+  "gui.alerts.review_permission": "Prüfen",
+  "gui.alerts.cost_warning": "Budget- / Kostenwarnung",
+  "gui.alerts.context_high": "Kontextauslastung bei {pct}%",
+  "gui.alerts.dismiss_error": "Schließen",
+  "tui.header.running": "[LÄUFT]",
+  "tui.header.approval": "[FREIGABE]",
+  "tui.header.task": "Aufgabe",
+  "tui.hint.cancel": "Esc/Strg+C: abbrechen",
+  "tui.hint.decision": "y/s/a/n oder Enter: entscheiden | Esc/Strg+C: ablehnen"
 }

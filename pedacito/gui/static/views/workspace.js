@@ -1244,6 +1244,17 @@ function WorkspaceBackupsTab() {
 }
 
 // ---- layout splitters & composer resizer ------------------------------------
+const LAYOUT_MINS = { chat: 300, diff: 360, right: 240, maxRight: 620, splitter: 6, narrowBreakpoint: 980 };
+const preferredLayout = { left: 460, right: 340, term: 220 };
+try {
+  const savedLayout = JSON.parse(localStorage.getItem('pedacito_layout') || '{}');
+  if (savedLayout && typeof savedLayout === 'object') {
+    if (Number(savedLayout.left) > 0) preferredLayout.left = Math.max(LAYOUT_MINS.chat, Math.round(Number(savedLayout.left)));
+    if (Number(savedLayout.right) > 0) preferredLayout.right = Math.max(LAYOUT_MINS.right, Math.min(LAYOUT_MINS.maxRight, Math.round(Number(savedLayout.right))));
+    if (Number(savedLayout.term) > 0) preferredLayout.term = Math.max(60, Math.round(Number(savedLayout.term)));
+  }
+} catch (e) {}
+
 function setVar(name, px) { document.documentElement.style.setProperty(name, px + 'px'); }
 function startDrag(e, onMove) {
   e.preventDefault();
@@ -1259,49 +1270,146 @@ function startDrag(e, onMove) {
   document.addEventListener('mouseup', up);
 }
 function saveLayout() {
-  const cs = getComputedStyle(document.documentElement);
   try {
     localStorage.setItem('pedacito_layout', JSON.stringify({
-      left: parseInt(cs.getPropertyValue('--left')) || 460,
-      right: parseInt(cs.getPropertyValue('--right')) || 340,
-      term: parseInt(cs.getPropertyValue('--term-h')) || 220,
+      left: Math.round(preferredLayout.left) || 460,
+      right: Math.round(preferredLayout.right) || 340,
+      term: Math.round(preferredLayout.term) || 220,
     }));
   } catch (e) {}
 }
+function getPreferredLayout() { return { ...preferredLayout }; }
+
+function computeEffectiveLayout(appWidth, diffExpanded, rightHeight) {
+  const vw = typeof window !== 'undefined' ? (Number(window.innerWidth) || appWidth) : appWidth;
+  if (vw <= LAYOUT_MINS.narrowBreakpoint || appWidth <= LAYOUT_MINS.narrowBreakpoint) {
+    return { narrow: true, left: preferredLayout.left, right: preferredLayout.right, term: preferredLayout.term };
+  }
+  const avail = Math.max(0, Number(appWidth) || 0);
+  let left = Math.max(LAYOUT_MINS.chat, preferredLayout.left);
+  let right = Math.max(LAYOUT_MINS.right, Math.min(LAYOUT_MINS.maxRight, preferredLayout.right));
+  if (diffExpanded) {
+    const budget = Math.max(0, avail - LAYOUT_MINS.splitter * 2);
+    const minTotal = LAYOUT_MINS.chat + LAYOUT_MINS.diff + LAYOUT_MINS.right;
+    if (budget <= minTotal) {
+      left = LAYOUT_MINS.chat;
+      right = LAYOUT_MINS.right;
+    } else {
+      const maxSum = budget - LAYOUT_MINS.diff;
+      if (left + right > maxSum) {
+        const excess = (left + right) - maxSum;
+        const leftEx = Math.max(0, left - LAYOUT_MINS.chat);
+        const rightEx = Math.max(0, right - LAYOUT_MINS.right);
+        const reducible = leftEx + rightEx;
+        if (reducible > 0) {
+          left = Math.round(left - excess * (leftEx / reducible));
+          left = Math.max(LAYOUT_MINS.chat, Math.min(left, maxSum - LAYOUT_MINS.right));
+          right = Math.max(LAYOUT_MINS.right, Math.min(LAYOUT_MINS.maxRight, maxSum - left));
+          if (left + right > maxSum) left = Math.max(LAYOUT_MINS.chat, maxSum - right);
+        }
+      }
+    }
+  } else {
+    const budget = Math.max(0, avail - LAYOUT_MINS.splitter);
+    const maxRight = Math.max(LAYOUT_MINS.right, Math.min(LAYOUT_MINS.maxRight, budget - LAYOUT_MINS.chat));
+    right = Math.max(LAYOUT_MINS.right, Math.min(maxRight, right));
+  }
+  let term = Math.max(60, preferredLayout.term);
+  if (Number(rightHeight) > 0) {
+    const maxTerm = Math.max(60, Math.round(Number(rightHeight) - 140));
+    term = Math.max(60, Math.min(term, maxTerm));
+  }
+  return { narrow: false, left, right, term };
+}
+
+function syncResponsiveLayout(appEl, rightEl, dm) {
+  if (typeof document === 'undefined' || !appEl) return;
+  const r = appEl.getBoundingClientRect();
+  const cs = typeof getComputedStyle === 'function' ? getComputedStyle(appEl) : null;
+  const padX = cs ? ((parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0)) : 0;
+  const appW = Math.max(0, (r.width || window.innerWidth || 0) - padX);
+  const rh = rightEl ? rightEl.getBoundingClientRect().height : 0;
+  const expanded = (dm != null ? dm : appEl.getAttribute('data-diff')) === 'expanded';
+  const eff = computeEffectiveLayout(appW, expanded, rh);
+  if (!eff.narrow) {
+    setVar('--left', eff.left);
+    setVar('--right', eff.right);
+    setVar('--term-h', eff.term);
+  }
+  setVar('--composer-h', clampComposerH(preferredComposerH));
+}
+
 function dragChat(appRef) {
   return (e) => startDrag(e, (ev) => {
-    const r = appRef.current.getBoundingClientRect();
-    setVar('--left', Math.max(300, Math.min(ev.clientX - r.left, r.width - 340)));
+    const el = appRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    const padL = parseFloat(cs.paddingLeft) || 0;
+    const padR = parseFloat(cs.paddingRight) || 0;
+    const avail = Math.max(0, r.width - padL - padR);
+    const curRight = Math.max(LAYOUT_MINS.right, parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--right')) || preferredLayout.right);
+    const maxLeft = Math.max(LAYOUT_MINS.chat, avail - (LAYOUT_MINS.splitter * 2) - curRight - LAYOUT_MINS.diff);
+    const nextLeft = Math.round(Math.max(LAYOUT_MINS.chat, Math.min(ev.clientX - r.left - padL, maxLeft)));
+    preferredLayout.left = nextLeft;
+    setVar('--left', nextLeft);
   });
 }
 function dragRight(appRef) {
   return (e) => startDrag(e, (ev) => {
-    const r = appRef.current.getBoundingClientRect();
-    setVar('--right', Math.max(240, Math.min(r.right - ev.clientX, 620)));
+    const el = appRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    const padL = parseFloat(cs.paddingLeft) || 0;
+    const padR = parseFloat(cs.paddingRight) || 0;
+    const avail = Math.max(0, r.width - padL - padR);
+    const expanded = el.getAttribute('data-diff') === 'expanded';
+    const curLeft = Math.max(LAYOUT_MINS.chat, parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--left')) || preferredLayout.left);
+    const maxRight = expanded
+      ? Math.max(LAYOUT_MINS.right, Math.min(LAYOUT_MINS.maxRight, avail - (LAYOUT_MINS.splitter * 2) - curLeft - LAYOUT_MINS.diff))
+      : Math.max(LAYOUT_MINS.right, Math.min(LAYOUT_MINS.maxRight, avail - LAYOUT_MINS.splitter - LAYOUT_MINS.chat));
+    const nextRight = Math.round(Math.max(LAYOUT_MINS.right, Math.min(r.right - padR - ev.clientX, maxRight)));
+    preferredLayout.right = nextRight;
+    setVar('--right', nextRight);
   });
 }
 function dragTerm(paneRef) {
   return (e) => startDrag(e, (ev) => {
+    if (!paneRef.current) return;
     const r = paneRef.current.getBoundingClientRect();
-    setVar('--term-h', Math.max(60, Math.min(r.bottom - ev.clientY, r.height - 120)));
+    const maxTerm = Math.max(60, r.height - 140);
+    const nextTerm = Math.round(Math.max(60, Math.min(r.bottom - ev.clientY, maxTerm)));
+    preferredLayout.term = nextTerm;
+    setVar('--term-h', nextTerm);
   });
 }
 
 let composerH = 110;
+let preferredComposerH = 110;
 try {
   const stored = parseInt(localStorage.getItem('pedacito_composer_height') || '', 10);
-  if (stored) composerH = stored;
+  if (stored) {
+    composerH = stored;
+    preferredComposerH = Math.max(64, stored);
+  }
 } catch (e) {}
 function clampComposerH(px) {
-  return Math.max(64, Math.min(Math.round(px), Math.round(window.innerHeight * 0.65)));
+  const vvH = (typeof window !== 'undefined' && window.visualViewport && Number(window.visualViewport.height)) || 0;
+  const winH = (typeof window !== 'undefined' && Number(window.innerHeight)) || 800;
+  const vh = Math.max(200, vvH > 0 ? Math.min(vvH, winH || vvH) : winH);
+  const minH = vh <= 500 ? 40 : 64;
+  const maxH = vh <= 500 ? Math.max(40, Math.round(vh * 0.25)) : Math.max(64, Math.round(vh * 0.45));
+  return Math.max(minH, Math.min(Math.round(px), maxH));
 }
 function setComposerH(px, save) {
   composerH = clampComposerH(px);
+  if (save) preferredComposerH = Math.max(64, Math.round(px));
   setVar('--composer-h', composerH);
   const el = $('input');
   if (el) el.style.height = '';
   if (save) {
-    try { localStorage.setItem('pedacito_composer_height', String(composerH)); } catch (e) {}
+    try { localStorage.setItem('pedacito_composer_height', String(preferredComposerH)); } catch (e) {}
   }
 }
 function composerHeightNow() {
@@ -1437,11 +1545,11 @@ function sessionPickItems(query) {
 }
 
 export {
-  LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab,
+  LAYOUT_MINS, LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab,
   WorkspacePromptTab, addMsg, askHow, buildIndex, captureScrollAnchor,
-  collapseDone, composerHeightNow, computeVirtualWindow, connect, dragChat,
+  collapseDone, composerHeightNow, computeEffectiveLayout, computeVirtualWindow, connect, dragChat,
   dragComposer, dragRight, dragTerm, ensureIndexVisible, fmtTime,
-  handleTablistKeyDown, helpClose,
+  getPreferredLayout, handleTablistKeyDown, helpClose,
   helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles,
   loadPreview, loadSnapshot, markPlanGenerating, newThread, openProject, peek,
   placeDropdown, planIsComplete, previewSrc, reconcileMessages,
@@ -1451,6 +1559,6 @@ export {
   setAutoRoute, setComposerH, setPostEditVerify, setPreviewPage,
   setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject,
   startRun, stepLinearSelection, stop, stopButtonLabel, stopButtonTitle,
-  swapTranscript, switchSessionProfile, switchToTaskMode, toggleComposer,
+  swapTranscript, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer,
   useForceStopReady,
 };
