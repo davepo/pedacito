@@ -20,6 +20,7 @@ from .. import config_editor
 from .. import fileio
 from .. import i18n
 from .. import imagegen
+from .. import modelcard
 from .. import providers
 from .. import themes as themes_mod
 from .._lazy import LazyModule
@@ -51,6 +52,14 @@ class RawConfigConflictError(Exception):
         self.current_revision = current_revision
         self.current_text = current_text
         self.submitted_text = submitted_text
+
+
+class ConfigRevisionConflictError(RawConfigConflictError, ConfigError):
+    """Raised when a structured TOML edit targets a stale file revision.
+
+    It is both a RawConfigConflictError (so the settings write route answers
+    409 with revision comparison fields) and a ConfigError (so callers that
+    only handle configuration errors still report the conflict cleanly)."""
 
 
 def _config_revision(text: str, exists: bool) -> str:
@@ -99,21 +108,51 @@ def _harden_user_paths() -> None:
             pass
 
 
-def write_config(path: Path, text: str) -> None:
-    """Validate, back up the old file as `<name>.bak`, and write atomically."""
+def _write_config_locked(path: Path, text: str) -> None:
+    """Write one validated config file while the caller holds
+    ``_CONFIG_WRITE_LOCK`` (backup + atomic replace + permission floor)."""
     if text.startswith(fileio.BOM):
         text = text[1:]
     settings.validate_text(text, str(path))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        try:
+            config_editor.write_config_backup(
+                Path(str(path) + ".bak"), path.read_bytes())
+        except OSError:
+            pass
+    fileio.write_bytes(path, text.encode("utf-8"))
+    if path.resolve() == USER_CONFIG.resolve():
+        _harden_user_paths()
+
+
+def write_config(path: Path, text: str) -> None:
+    """Validate, back up the old file as `<name>.bak`, and write atomically."""
     with _CONFIG_WRITE_LOCK:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists():
-            try:
-                Path(str(path) + ".bak").write_bytes(path.read_bytes())
-            except OSError:
-                pass
-        fileio.write_bytes(path, text.encode("utf-8"))
-        if path.resolve() == USER_CONFIG.resolve():
-            _harden_user_paths()
+        _write_config_locked(path, text)
+
+
+def _check_config_revision(
+    path: Path,
+    current_text: str,
+    expected_revision: str | None,
+) -> None:
+    """Raise ConfigRevisionConflictError when a supplied revision is stale.
+
+    Must be called while holding ``_CONFIG_WRITE_LOCK`` so the comparison and
+    the subsequent read-modify-write are one atomic step."""
+    if expected_revision is None:
+        return
+    current_rev = _config_revision(current_text, path.exists())
+    if str(expected_revision) != current_rev:
+        raise ConfigRevisionConflictError(
+            "The config file changed since you loaded it. Reload before "
+            "saving.",
+            expected_revision=str(expected_revision),
+            current_revision=current_rev,
+            current_text=settings.redact_secrets(current_text),
+            submitted_text="",
+        )
 
 
 def _mask(body: dict) -> dict:
@@ -290,10 +329,11 @@ def _thinking_specs(cfg, out: dict) -> dict:
 
 def payload() -> dict:
     cfg = STATE.cfg
-    if cfg is None and STATE.root is None:
-        # A GUI session can start with no project open. The Settings dialog
-        # still needs the user's global profiles and the active model, so read
-        # the global config instead of falling back to bare Config defaults.
+    project_opening = STATE.root is not None and cfg is None
+    if cfg is None:
+        # A GUI session can start with no project open, or `open_project` may
+        # still be loading/indexing. Fall back to global config instead of
+        # returning bare Config() defaults.
         try:
             cfg = STATE.global_config()
         except Exception:
@@ -325,6 +365,7 @@ def payload() -> dict:
         "project": file_info("project"),
         "user_config_path": str(USER_CONFIG),
         "project_open": STATE.root is not None,
+        "project_opening": project_opening,
         "specialty_tags": [{"tag": t, "label": m["label"]}
                            for t, m in config_mod.SPECIALTIES.items()],
         "semantic_router": _semantic_router_status(cfg),
@@ -365,14 +406,11 @@ def _changes_clean(changes: dict) -> dict:
 
 
 def apply_changes(which: str, profile: str | None, changes: dict,
-                  removes: list[str]) -> dict:
+                  removes: list[str],
+                  expected_revision: str | None = None) -> dict:
     from .. import personas as personas_mod
 
     path = config_path(which)
-    text = _read_text(path)
-    if not text and not path.exists() and which == "user":
-        raise ConfigError("No user config file yet. Use \u201cCreate config\u201d "
-                          "first.")
     cleaned = _changes_clean(changes)
     if not profile:
         if "persona_pack" in cleaned:
@@ -390,9 +428,15 @@ def apply_changes(which: str, profile: str | None, changes: dict,
             cleaned["persona_pack"] = (
                 "the_captain" if bool(cleaned["picard_mode"]) else "default"
             )
-    new = settings.set_values(text, cleaned, removes,
-                              profile=profile or None)
-    write_config(path, new)
+    with _CONFIG_WRITE_LOCK:
+        text = _read_text(path)
+        if not text and not path.exists() and which == "user":
+            raise ConfigError("No user config file yet. Use \u201cCreate config\u201d "
+                              "first.")
+        _check_config_revision(path, text, expected_revision)
+        new = settings.set_values(text, cleaned, removes,
+                                  profile=profile or None)
+        _write_config_locked(path, new)
     if which == "user" and not profile and "gui_high_contrast" in cleaned:
         themes_mod.set_high_contrast(bool(cleaned["gui_high_contrast"]))
     with STATE.lock:
@@ -419,21 +463,24 @@ def apply_changes(which: str, profile: str | None, changes: dict,
 
 
 def profile_action(which: str, action: str, name: str, values: dict,
-                   source: str = "") -> dict:
+                   source: str = "",
+                   expected_revision: str | None = None) -> dict:
     path = config_path(which)
-    text = _read_text(path)
-    if action == "create":
-        new = settings.add_profile(text, name, _changes_clean(values))
-    elif action == "delete":
-        new = settings.remove_profile(text, name)
-    elif action == "duplicate":
-        body = settings.profile_body(text, source)
-        if not body and source not in settings.profile_names(text):
-            raise ConfigError(f"no profile named '{source}'")
-        new = settings.add_profile(text, name, body)
-    else:
-        raise ConfigError(f"unknown profile action {action!r}")
-    write_config(path, new)
+    with _CONFIG_WRITE_LOCK:
+        text = _read_text(path)
+        _check_config_revision(path, text, expected_revision)
+        if action == "create":
+            new = settings.add_profile(text, name, _changes_clean(values))
+        elif action == "delete":
+            new = settings.remove_profile(text, name)
+        elif action == "duplicate":
+            body = settings.profile_body(text, source)
+            if not body and source not in settings.profile_names(text):
+                raise ConfigError(f"no profile named '{source}'")
+            new = settings.add_profile(text, name, body)
+        else:
+            raise ConfigError(f"unknown profile action {action!r}")
+        _write_config_locked(path, new)
     if action == "delete":
         with STATE.lock:
             was_selected = (
@@ -451,7 +498,8 @@ def profile_action(which: str, action: str, name: str, values: dict,
     return payload()
 
 
-def rename_profile(which: str, old_name: str, new_name: str) -> dict:
+def rename_profile(which: str, old_name: str, new_name: str,
+                   expected_revision: str | None = None) -> dict:
     """Rename `[profiles.OLD]` to `[profiles.NEW]` in place (comments and
     every other key survive), retarget `default_profile` and `roles`
     references, and reload STATE so the header dropdown and the settings
@@ -467,15 +515,18 @@ def rename_profile(which: str, old_name: str, new_name: str) -> dict:
             "'_' (starting with a letter or digit, max "
             f"{_MAX_PROFILE_NAME} characters)")
     path = config_path(which)
-    text = _read_text(path)
-    known = config_editor.profile_names(text)
-    if old_name not in known:
-        raise ConfigError(f"no profile named '{old_name}' in this file")
-    if new_name == old_name:
-        raise ConfigError(f"the profile is already named '{old_name}'")
-    if new_name in known:
-        raise ConfigError(f"a profile named '{new_name}' already exists")
-    write_config(path, config_editor.rename_profile(text, old_name, new_name))
+    with _CONFIG_WRITE_LOCK:
+        text = _read_text(path)
+        _check_config_revision(path, text, expected_revision)
+        known = config_editor.profile_names(text)
+        if old_name not in known:
+            raise ConfigError(f"no profile named '{old_name}' in this file")
+        if new_name == old_name:
+            raise ConfigError(f"the profile is already named '{old_name}'")
+        if new_name in known:
+            raise ConfigError(f"a profile named '{new_name}' already exists")
+        _write_config_locked(
+            path, config_editor.rename_profile(text, old_name, new_name))
     # Keep the selection following the renamed profile: an explicit
     # user-chosen profile (STATE.profile_request) or the active one.
     with STATE.lock:
@@ -525,7 +576,8 @@ def save_raw(
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
             try:
-                Path(str(path) + ".bak").write_bytes(path.read_bytes())
+                config_editor.write_config_backup(
+                    Path(str(path) + ".bak"), path.read_bytes())
             except OSError:
                 pass
         fileio.write_bytes(path, restored.encode("utf-8"))
@@ -538,6 +590,47 @@ def save_raw(
         STATE._global_cfg = None
         STATE._user_cfg = None
     return payload()
+
+
+def _finalize_first_run_workspace() -> None:
+    """Ensure workspace scaffolding (.git/info/exclude, .pedacitoignore) and
+    clear stale first-run `vram_gb` bootstrap errors once config is valid."""
+    from .. import workspace as workspace_mod
+    with STATE.lock:
+        root = STATE.root
+        if "vram_gb" in str(STATE.error or "").lower():
+            STATE.error = ""
+        if isinstance(STATE.last_job_done, dict) and "vram_gb" in str(STATE.last_job_done.get("error") or "").lower():
+            STATE.last_job_done = None
+            STATE.last_job_terminal_status = ""
+        if isinstance(getattr(STATE, "messages", None), list):
+            kept_live = [
+                m for m in STATE.messages
+                if not ("vram_gb" in str((m or {}).get("text") or "").lower()
+                        and str((m or {}).get("role") or "") in ("system", "error"))
+            ]
+            if len(kept_live) != len(STATE.messages):
+                STATE.messages[:] = kept_live
+        rec = STATE.threads.get(STATE.thread_id) if isinstance(STATE.threads, dict) else None
+        if isinstance(rec, dict) and isinstance(rec.get("messages"), list):
+            kept = [
+                m for m in rec["messages"]
+                if not ("vram_gb" in str((m or {}).get("text") or "").lower()
+                        and str((m or {}).get("role") or "") in ("system", "error"))
+            ]
+            if len(kept) != len(rec["messages"]):
+                rec["messages"] = kept
+                STATE.save_active_thread(force=True)
+    if root is not None:
+        try:
+            cfg = STATE.global_config()
+            workspace_mod.ensure(
+                Path(root),
+                bool(getattr(cfg, "manage_gitignore", True)),
+                bool(getattr(cfg, "create_ignore_file", True)),
+            )
+        except Exception:
+            pass
 
 
 def create_user_config(base_url: str, model: str, vram_gb) -> dict:
@@ -556,6 +649,7 @@ def create_user_config(base_url: str, model: str, vram_gb) -> dict:
         STATE._global_cfg_stamp = None
         STATE._global_cfg = None
         STATE._user_cfg = None
+    _finalize_first_run_workspace()
     return payload()
 
 
@@ -685,6 +779,7 @@ def create_hosted_config(
         STATE._global_cfg_stamp = None
         STATE._global_cfg = None
         STATE._user_cfg = None
+    _finalize_first_run_workspace()
     return payload()
 
 
@@ -1011,10 +1106,12 @@ def reset_to_baseline() -> dict:
         if path.exists():
             stamp = time.strftime("%Y%m%d-%H%M%S")
             bp = Path(f"{path}.reset.{stamp}.bak")
-            bp.write_bytes(path.read_bytes())
+            config_editor.write_config_backup(bp, path.read_bytes())
             backup = str(bp)
         path.parent.mkdir(parents=True, exist_ok=True)
         fileio.write_bytes(path, text.encode("utf-8"))
+        if path.resolve() == USER_CONFIG.resolve():
+            _harden_user_paths()
     out = reload_state_config()
     out["backup"] = backup
     return out
@@ -1022,7 +1119,8 @@ def reset_to_baseline() -> dict:
 
 # --- GUI theme ------------------------------------------------------------------
 
-def save_theme(name: str) -> dict:
+def save_theme(name: str,
+               expected_revision: str | None = None) -> dict:
     """Persist `gui_theme` in the user config and reflect it in the live
     theme state only. Purely cosmetic, so nothing is reloaded or restarted and
     live `STATE.client`/`STATE.agent` are never swapped (safe mid-job). When no
@@ -1033,9 +1131,13 @@ def save_theme(name: str) -> dict:
     if name not in themes:
         raise ConfigError(f"unknown theme {name!r}. Use one of: "
                           + ", ".join(themes))
-    created = not USER_CONFIG.exists()
-    text = _read_text(USER_CONFIG) if not created else config_mod.TEMPLATE
-    write_config(USER_CONFIG, settings.set_values(text, {"gui_theme": name}))
+    with _CONFIG_WRITE_LOCK:
+        created = not USER_CONFIG.exists()
+        current_text = _read_text(USER_CONFIG)
+        _check_config_revision(USER_CONFIG, current_text, expected_revision)
+        text = current_text if not created else config_mod.TEMPLATE
+        _write_config_locked(
+            USER_CONFIG, settings.set_values(text, {"gui_theme": name}))
     with STATE.lock:
         if STATE.cfg is not None:
             STATE.cfg.gui_theme = name
@@ -1195,6 +1297,78 @@ def _mcp_config():
         return config_mod.Config()
 
 
+def _reload_mcp_config_all_tabs() -> None:
+    """Refresh ``cfg.mcp_servers`` on every registered GUI tab State.
+
+    MCP edits are global/project config changes, but each GUI tab owns a
+    cloned ``State.cfg``. Reloading only the initiating tab left sibling tabs
+    with the old server table, so their next listing respawned the edited or
+    deleted child process. Update every tab's MCP fields in place (keeping its
+    profile/client wiring intact) and invalidate its cached global/user config.
+    """
+    import copy
+    from .core import REGISTRY
+    with REGISTRY._lock:
+        states = list(REGISTRY._states.values())
+    for st in states:
+        with st.lock:
+            root = st.root
+            old_cfg = st.cfg
+            requested = str(getattr(st, "profile_request", "") or "").strip()
+            st._user_cfg_stamp = None
+            st._user_raw_prefs = None
+            st._global_cfg_stamp = None
+            st._global_cfg = None
+        if old_cfg is None:
+            if root is None:
+                continue
+            fresh = None
+            for candidate in (requested or None, None):
+                try:
+                    fresh = config_mod.load(
+                        root=root, profile=candidate,
+                        require_hardware=False, warn_budgets=False,
+                        upgrade_user_config=False)
+                    break
+                except (ConfigError, OSError):
+                    fresh = None
+            if fresh is not None:
+                with st.lock:
+                    if st.cfg is None:
+                        st.cfg = fresh
+            continue
+        profile = requested or str(
+            getattr(old_cfg, "active_profile", "") or "").strip()
+        fresh = None
+        for candidate in (profile or None, None):
+            try:
+                fresh = config_mod.load(
+                    root=root,
+                    profile=candidate,
+                    require_hardware=False,
+                    warn_budgets=False,
+                    upgrade_user_config=False,
+                )
+                break
+            except (ConfigError, OSError):
+                fresh = None
+        if fresh is None:
+            continue
+        with st.lock:
+            if st.cfg is old_cfg:
+                try:
+                    old_cfg.mcp_servers = copy.deepcopy(
+                        getattr(fresh, "mcp_servers", {}) or {})
+                    old_cfg.enable_mcp = bool(
+                        getattr(fresh, "enable_mcp", True))
+                    if hasattr(old_cfg, "allow_mcp"):
+                        old_cfg.allow_mcp = bool(
+                            getattr(fresh, "allow_mcp",
+                                    getattr(old_cfg, "allow_mcp", False)))
+                except (AttributeError, TypeError, ValueError):
+                    pass
+
+
 def mcp_servers_payload() -> dict:
     """Every named MCP server plus the tools each enabled one exposes.
 
@@ -1337,10 +1511,8 @@ def save_mcp_server(body: dict) -> dict:
         # The user just approved this exact edit; re-mark it so the server is
         # live immediately instead of lapsed by the write's own hash change.
         config_mod.trust_project(path)
+    _reload_mcp_config_all_tabs()
     mcp.forget_server(name)
-    with STATE.lock:
-        keep = STATE.profile_request or None
-    reload_state_config(profile=keep)
     out = mcp_servers_payload()
     out["saved"] = name
     out["path"] = str(path)
@@ -1360,10 +1532,8 @@ def delete_mcp_server(body: dict) -> dict:
     write_config(path, new)
     if which == "project":
         config_mod.trust_project(path)
+    _reload_mcp_config_all_tabs()
     mcp.forget_server(name)
-    with STATE.lock:
-        keep = STATE.profile_request or None
-    reload_state_config(profile=keep)
     out = mcp_servers_payload()
     out["deleted"] = name
     out["path"] = str(path)
@@ -1475,10 +1645,8 @@ def add_mcp_recipe(body: dict) -> dict:
     write_config(path, new)
     if which == "project":
         config_mod.trust_project(path)
+    _reload_mcp_config_all_tabs()
     mcp.forget_server(name)
-    with STATE.lock:
-        keep = STATE.profile_request or None
-    reload_state_config(profile=keep)
     out = mcp_servers_payload()
     out["added"] = name
     out["path"] = str(path)
@@ -1801,10 +1969,20 @@ def scan_models(urls=(), vram_gb=0, budget=20.0) -> dict:
     # (Strata/Avalon) is listed instead of answering 401 and disappearing.
     profile_urls = _scan_profile_urls(flat, existing)
     auth = _endpoint_auth(flat, existing)
-    found = discovery.discover_servers(timeout=2.0, urls=explicit,
-                                       profile_urls=profile_urls,
-                                       deadline=discovery_deadline,
-                                       auth=auth)
+    # One discovery call keeps the configured profile URLs/auth together so
+    # the GUI scan and the CLI see the same candidate list. Bound each request
+    # tightly against the shared discovery deadline so a hanging TCP listener
+    # (e.g. localhost:9000) cannot consume the whole budget and starve healthy
+    # local servers listed after it.
+    discovery_span = max(0.05, discovery_deadline - time.monotonic())
+    request_timeout = min(1.5, max(0.15, discovery_span / 20.0))
+    found = discovery.discover_servers(
+        timeout=request_timeout,
+        urls=explicit,
+        profile_urls=profile_urls,
+        deadline=discovery_deadline,
+        auth=auth,
+    )
     imported = {(_norm_url(b.get("base_url", flat.get("base_url", ""))),
                  str(b.get("model") or "")) for b in existing.values()}
     taken = set(existing)
@@ -1831,8 +2009,16 @@ def scan_models(urls=(), vram_gb=0, budget=20.0) -> dict:
             seen_models.add((skey, mid))
             already = (skey, mid) in imported
             name = _suggest_profile_name(mid, taken, label)
+            labels = rec.get("labels")
+            recipe = rec.get("recipe")
             is_img = imagegen.is_image_model(
-                mid, labels=rec.get("labels"), recipe=rec.get("recipe"))
+                mid, labels=labels, recipe=recipe,
+                modality=rec.get("modality"))
+            vision = modelcard.vision_from_labels(labels)
+            if labels is not None or recipe:
+                modelcard.save_server_metadata(
+                    base_url, mid, labels=labels, recipe=recipe,
+                    vision=vision)
             row = {"server_url": base_url, "provider": label, "model_id": mid,
                    "base_url": base_url, "loaded": rec.get("loaded"),
                    "context_length": int(rec.get("context_length") or 0),
@@ -1840,6 +2026,9 @@ def scan_models(urls=(), vram_gb=0, budget=20.0) -> dict:
                    "quant": str(rec.get("quant") or ""),
                    "modality": "image" if is_img else "text",
                    "is_image_model": bool(is_img),
+                   "labels": labels,
+                   "recipe": recipe,
+                   "vision": vision,
                    "requires_api_key": bool(rec.get("requires_api_key")),
                    "suggested_profile_name": name,
                    "already_imported": bool(already)}
@@ -1906,9 +2095,23 @@ def import_models(models) -> dict:
                 "'_' (starting with a letter or digit, max "
                 f"{_MAX_PROFILE_NAME} characters)")
         name = fixed
-        is_img = bool(sel.get("is_image_model")) \
-            or str(sel.get("modality") or "").strip() == "image" \
-            or imagegen.is_image_model(mid)
+        labels = sel.get("labels")
+        recipe = sel.get("recipe")
+        if labels is not None or recipe:
+            modelcard.save_server_metadata(
+                base, mid, labels=labels, recipe=recipe,
+                vision=(sel.get("vision")
+                        if isinstance(sel.get("vision"), bool)
+                        else modelcard.vision_from_labels(labels)))
+        sel_modality = str(sel.get("modality") or "").strip().lower()
+        if labels or recipe or sel_modality:
+            effective_modality = imagegen.profile_modality(
+                mid, labels=labels, recipe=recipe,
+                modality=sel_modality or None)
+            is_img = effective_modality == "image"
+        else:
+            is_img = bool(sel.get("is_image_model"))
+            effective_modality = "image" if is_img else None
         if name in config_editor.profile_names(text):
             skipped.append(name)
             if sel.get("set_default"):
@@ -1919,6 +2122,12 @@ def import_models(models) -> dict:
             values["modality"] = "image"
         else:
             imported_text = True
+            if effective_modality == "text":
+                values["modality"] = "text"
+        if labels:
+            values["labels"] = labels
+        if recipe:
+            values["recipe"] = recipe
         # The scan's provider label (Strata/Avalon/Lemonade) becomes the
         # profile's provider, normalized BEFORE the tier guess so a Strata
         # import lands on provider="strata" and tier="local-moe".
@@ -2146,6 +2355,14 @@ def add_provider_preset(body: dict) -> dict:
 # Dropping them keeps a coding agent's model picker honest about its size.
 _NON_CHAT_HINTS = ("embedding", "whisper", "tts", "dall-e", "moderation",
                    "audio", "speech", "transcribe", "imagen", "image")
+_EMBED_TOKEN_RE = re.compile(r"(?:^|[-_./:])embed(?:$|[-_./:])")
+
+
+def _is_non_chat_model_id(mid: str) -> bool:
+    low = str(mid or "").lower()
+    if any(tok in low for tok in _NON_CHAT_HINTS):
+        return True
+    return bool(_EMBED_TOKEN_RE.search(low))
 
 # Anthropic's OpenAI-compatible surface (and its native /v1/messages) take the
 # key as `x-api-key` with a version stamp; sending both spellings costs nothing
@@ -2319,7 +2536,7 @@ def _provider_rows(items, base_url: str, taken: set, imported: set,
         mid = _clean_model_id(raw)
         if not mid or mid in seen:
             continue
-        if any(tok in mid.lower() for tok in _NON_CHAT_HINTS):
+        if _is_non_chat_model_id(mid):
             continue        # embeddings/audio/moderation never lead a picker
         seen.add(mid)
 

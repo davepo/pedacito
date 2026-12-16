@@ -232,6 +232,150 @@ def changes_between(before: dict[str, tuple[int, int]],
                   if before.get(rel) != after.get(rel))
 
 
+def _git_capture_dirty(repo: Path):
+    """Capture tracked diff + untracked files, then stash them out of `repo`.
+
+    Returns ``(stash_created, patch_bytes, tmp_dir, untracked_rel_paths,
+    error)``. The stash temporarily cleans the tree so ``run_task_guarded``
+    can cut its worktree (``dirty_policy="refuse"``); the captured changes are
+    re-applied inside that isolated worktree so the triggered task sees the
+    edited files, and the stash is restored afterwards.
+    """
+    import subprocess
+    import tempfile
+    from . import worktree
+
+    dirty = worktree.dirty_files(repo)
+    if not dirty:
+        return False, b"", None, [], ""
+    patch_proc = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "diff", "--binary", "HEAD"],
+        cwd=str(repo), capture_output=True)
+    patch = patch_proc.stdout if patch_proc.returncode == 0 else b""
+    ls_proc = subprocess.run(
+        ["git", "-c", "core.quotepath=false", "ls-files", "--others",
+         "--exclude-standard", "-z"],
+        cwd=str(repo), capture_output=True)
+    raw_untracked = ls_proc.stdout if ls_proc.returncode == 0 else b""
+    untracked = [p for p in raw_untracked.decode("utf-8", "replace").split("\0")
+                 if p and not p.startswith(".pedacito/") and p != ".pedacito"]
+    tmp_dir = Path(tempfile.mkdtemp(prefix="pedacito-watch-carry-"))
+    for rel in untracked:
+        src = repo / rel
+        try:
+            if not src.is_file() or src.is_symlink():
+                continue
+            dst = tmp_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(src.read_bytes())
+        except OSError:
+            continue
+    stash_proc = subprocess.run(
+        ["git", "stash", "push", "-u", "-m", "pedacito-watch-carry", "--",
+         ".", ":(exclude).pedacito"],
+        cwd=str(repo), capture_output=True, text=True, encoding="utf-8",
+        errors="replace")
+    if stash_proc.returncode != 0:
+        import shutil
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        detail = ((stash_proc.stderr or "") + (stash_proc.stdout or "")).strip()
+        return False, b"", None, [], detail or "git stash failed"
+    return True, patch, tmp_dir, untracked, ""
+
+
+def _apply_carried_changes(workdir: Path, patch: bytes, tmp_dir: Path | None,
+                           untracked: list[str]) -> str:
+    """Apply captured dirty changes inside the watcher worktree; "" on ok."""
+    import subprocess
+    if patch:
+        proc = subprocess.run(
+            ["git", "-C", str(workdir), "apply", "--binary",
+             "--whitespace=nowarn"], input=patch, capture_output=True)
+        if proc.returncode != 0:
+            detail = (proc.stderr or b"").decode("utf-8", "replace").strip()
+            return detail or "git apply of carried changes failed"
+    if tmp_dir is not None:
+        for rel in untracked:
+            src = tmp_dir / rel
+            if not src.is_file():
+                continue
+            dst = Path(workdir) / rel
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(src.read_bytes())
+            except OSError as exc:
+                return f"could not carry untracked file {rel}: {exc}"
+    return ""
+
+
+def _restore_stash(repo: Path) -> str:
+    """Restore the watcher's stash; "" on success else a warning detail."""
+    import subprocess
+    for args in (["stash", "pop", "--index"], ["stash", "pop"]):
+        proc = subprocess.run(["git", *args], cwd=str(repo),
+                              capture_output=True, text=True, encoding="utf-8",
+                              errors="replace")
+        if proc.returncode == 0:
+            return ""
+    return (((proc.stderr or "") + (proc.stdout or "")).strip()
+            or "git stash pop failed")
+
+
+def _run_task_with_dirty_carry(cfg, root: Path, task: str, *,
+                               max_cost_usd: float, max_minutes: float,
+                               session_id: str, runner=None) -> dict[str, Any]:
+    """Run a watcher-triggered task, carrying a dirty git tree into its worktree.
+
+    The watched edit itself always dirties the git checkout. Temporarily stash
+    the user's tracked/untracked changes (never touching ``.pedacito/``), let
+    the shared guard create a clean isolated worktree, replay the carried
+    changes inside that worktree, then restore the user's stash untouched.
+    Non-git projects and clean trees use the guard directly.
+    """
+    from . import worktree
+    try:
+        repo = worktree._root(root)
+    except Exception:
+        repo = None
+    dirty = bool(repo is not None and worktree.dirty_files(repo))
+    if not dirty:
+        return run_task_guarded(
+            cfg, root, task, max_cost_usd=max_cost_usd,
+            max_minutes=max_minutes, session_id=session_id, runner=runner)
+
+    import shutil
+    stashed, patch, tmp_dir, untracked, _stash_err = _git_capture_dirty(repo)
+    if not stashed:
+        return run_task_guarded(
+            cfg, root, task, max_cost_usd=max_cost_usd,
+            max_minutes=max_minutes, session_id=session_id, runner=runner)
+
+    def _wrapped(workdir, task_text, task_cfg, **kwargs):
+        apply_err = _apply_carried_changes(Path(workdir), patch, tmp_dir,
+                                           untracked)
+        if apply_err:
+            return {"ok": False, "output": apply_err, "cost_usd": 0.0}
+        base_runner = runner
+        if base_runner is None:
+            from .scheduler import default_runner
+            base_runner = default_runner
+        return base_runner(workdir, task_text, task_cfg, **kwargs)
+
+    outcome: dict[str, Any] = {}
+    restore_err = ""
+    try:
+        outcome = run_task_guarded(
+            cfg, root, task, max_cost_usd=max_cost_usd,
+            max_minutes=max_minutes, session_id=session_id, runner=_wrapped)
+    finally:
+        restore_err = _restore_stash(repo)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    if restore_err:
+        outcome = dict(outcome or {})
+        outcome["watch_stash_restore_error"] = restore_err
+    return outcome
+
+
 def watch_once(rule: WatchRule, cfg, *, runner=None, session_id: str = "",
                wait: bool = False,
                _snapshot=snapshot, _sleep: Callable[[float], None] = time.sleep,
@@ -252,11 +396,10 @@ def watch_once(rule: WatchRule, cfg, *, runner=None, session_id: str = "",
         changed = changes_between(before, after)
         if not changed:
             return {"fired": False, "changed": [], "waited": False}
-        outcome = run_task_guarded(cfg, root, rule.task,
-                                   max_cost_usd=rule.max_cost_usd,
-                                   max_minutes=rule.max_minutes,
-                                   session_id=session_id or rule.id,
-                                   runner=runner)
+        outcome = _run_task_with_dirty_carry(
+            cfg, root, rule.task, max_cost_usd=rule.max_cost_usd,
+            max_minutes=rule.max_minutes,
+            session_id=session_id or rule.id, runner=runner)
         return {"fired": True, "changed": changed, "waited": False,
                 "outcome": outcome}
 
@@ -270,7 +413,7 @@ def watch_once(rule: WatchRule, cfg, *, runner=None, session_id: str = "",
         after = _snapshot(root, patterns=rule.patterns, ignore=rule.ignore)
         changed = changes_between(before, after)
         if changed:
-            outcome = run_task_guarded(
+            outcome = _run_task_with_dirty_carry(
                 cfg, root, rule.task, max_cost_usd=rule.max_cost_usd,
                 max_minutes=rule.max_minutes,
                 session_id=session_id or rule.id, runner=runner)
@@ -298,10 +441,10 @@ def run_watcher(rule: WatchRule, cfg, *, runner=None,
         _sleep(float(rule.debounce_ms) / 1000.0)
         after = _snapshot(root, patterns=rule.patterns, ignore=rule.ignore)
         if changes_between(before, after):
-            run_task_guarded(cfg, root, rule.task,
-                             max_cost_usd=rule.max_cost_usd,
-                             max_minutes=rule.max_minutes,
-                             session_id=rule.id, runner=runner)
+            _run_task_with_dirty_carry(
+                cfg, root, rule.task, max_cost_usd=rule.max_cost_usd,
+                max_minutes=rule.max_minutes,
+                session_id=rule.id, runner=runner)
             fired += 1
         before = after
     return {"fired": fired}

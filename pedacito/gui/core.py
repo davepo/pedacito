@@ -204,6 +204,19 @@ def thinking_status_fields(cfg: Any) -> dict[str, Any]:
     }
 
 
+def _budget_mode_for_cfg(cfg) -> str:
+    """Canonical GUI budget mode: strict vs advisory (or uncapped)."""
+    if cfg is None:
+        return "uncapped"
+    if bool(getattr(cfg, "strict_cost_budget", False)):
+        return "strict"
+    try:
+        cap = float(getattr(cfg, "max_cost", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        cap = 0.0
+    return "advisory" if cap > 0.0 else "uncapped"
+
+
 def cost_state_fields(client) -> dict:
     """Pure in-memory cache-TTL and dollar telemetry for ``/api/state``.
 
@@ -1166,6 +1179,11 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
     from .. import providers as providers_mod
 
     calibration = calibration or {}
+    try:
+        from .. import modelcard as modelcard_mod
+        raw_cards = modelcard_mod._load_all()
+    except Exception:
+        raw_cards = {}
     out: list[dict] = []
     for name in sorted((cfg.profiles or {}) if cfg is not None else {}):
         body = (cfg.profiles or {}).get(name) or {}
@@ -1218,30 +1236,53 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
             else:
                 is_hosted = bool(cal.get("is_hosted"))
 
+        # Cached authoritative metadata (from scan/import/calibration cards)
+        # is a fallback when the profile body and calibration view carry no
+        # labels/recipe (the loader keeps only known profile settings).
+        card = raw_cards.get(f"{base_url.rstrip('/')}|{model_id}") \
+            if isinstance(raw_cards, dict) and model_id else None
+        card = card if isinstance(card, dict) else {}
         modality = str(
             body.get("modality")
             or (getattr(cfg, "modality", "")
                 if cfg is not None and name == cfg.active_profile else "")
             or ""
         ).strip().lower()
-        recipe = str(body.get("recipe") or cal.get("recipe") or "").strip().lower()
-        labels = body.get("labels") or cal.get("labels")
+        recipe_raw = (body.get("recipe") or cal.get("recipe")
+                      or card.get("recipe") or "")
+        recipe = str(recipe_raw).strip().lower()
+        labels_raw = (body.get("labels") or cal.get("labels")
+                      or card.get("labels"))
+        if isinstance(labels_raw, str):
+            labels_list = [p.strip() for p in labels_raw.split(",")
+                           if p.strip()]
+        elif isinstance(labels_raw, (list, tuple, set, frozenset)):
+            labels_list = [str(p).strip() for p in labels_raw
+                           if str(p or "").strip()]
+        else:
+            labels_list = []
+        labels = labels_list or None
+        meta_mod = imagegen_mod.metadata_modality(
+            labels=labels, recipe=recipe or None)
+        # Reconcile a legacy contradictory modality="image" badge only when
+        # authoritative server metadata proves the model is a text/vision chat
+        # model. With no contradicting metadata the explicit setting stands.
+        effective_modality = modality
+        if modality == "image" and meta_mod == "text":
+            effective_modality = "text"
         is_img = bool(
-            modality == "image"
+            effective_modality == "image"
             or imagegen_mod.is_image_model(
                 model_id,
                 labels=labels,
                 recipe=recipe or None,
-                modality=modality or None,
+                modality=effective_modality or None,
             )
-            or (cal.get("is_image_model") and modality not in ("text", "audio", "embedding"))
+            or (cal.get("is_image_model")
+                and effective_modality not in ("text", "audio", "embedding")
+                and meta_mod != "text")
         )
-        if not is_img and modality not in ("text", "audio", "embedding"):
-            low_model = model_id.lower()
-            is_vl = any(vl in low_model for vl in imagegen_mod._VISION_LANG_MARKERS)
-            if not is_vl and any(tok in low_model for tok in ("image", "flux", "sd-cpp", "sdcpp")):
-                is_img = True
-        out.append({
+        entry = {
             "name": name,
             "model": model_id,
             "base_url": base_url,
@@ -1274,7 +1315,25 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
             "max_concurrency": (
                 int(getattr(cfg, "max_concurrency", 0) or 0)
                 if cfg is not None and name == cfg.active_profile else 0),
-        })
+        }
+        # Authoritative server labels/recipe are forwarded to the GUI vision
+        # gate; a `"vision"` label marks a vision-capable chat model even when
+        # its name lacks a vendor vision marker (e.g. qwen3_5-4b-3d-coder).
+        if labels_list:
+            entry["labels"] = labels_list
+        if recipe:
+            entry["recipe"] = recipe
+        vision_flag = cal.get("vision") if isinstance(
+            cal.get("vision"), bool) else None
+        if vision_flag is None and isinstance(body.get("vision"), bool):
+            vision_flag = bool(body.get("vision"))
+        if vision_flag is None and isinstance(card.get("vision"), bool):
+            vision_flag = bool(card.get("vision"))
+        if labels_list:
+            vision_flag = bool(imagegen_mod.labels_support_vision(labels_list))
+        if isinstance(vision_flag, bool):
+            entry["vision"] = vision_flag
+        out.append(entry)
     return out
 
 
@@ -1469,6 +1528,14 @@ class State:
         # after `job_payload` empties so /api/state, the tab badge and the
         # hidden-tab notification still see "failed"/"cancelled"/"success".
         self.last_job_terminal_status = ""
+        # Last resolved unified-chat route (WP-8007); cleared on project open
+        # and reset with the rest of State so a reused State never inherits a
+        # stale ask->task escalation guard.
+        self.last_resolved_route = ""
+        self._last_echoed_turn_id = ""
+        # WP-9208-B2: last active run's billing mode + exported receipt path.
+        self.last_budget_mode = ""
+        self.last_receipt_path = ""
         # Active rate-limit countdown metadata (WP-9105 5C): the single source
         # of truth the page hydrates RateLimitCard from on reload/tab switch.
         # None while no hosted call is parked; set by `gui.jobs` when a call
@@ -1536,13 +1603,14 @@ class State:
         self.pending_permission: dict | None = None
         self._perm_slots: dict[tuple[str, str], dict] = {}
         self._perm_seq = 0
-        # "Allow for Run" grants, cleared when a new job claims the slot.
+        # "Allow for Run" grants, cleared at run end and pause/resume boundaries.
         self.run_allow: set[tuple[str, str]] = set()
-        # "Always Allow" for categories without a config knob (sensitive
-        # file paths): remembered for the life of this GUI process.
+        # "Allow for Session" / "Always Allow" grants for this GUI session;
+        # expired automatically whenever managed or project policy changes.
         self.session_allow: set[tuple[str, str]] = set()
         # Loopback ports approved for `CAT_LOCAL_SERVICE` commands this session.
         self.local_service_ports: set[int] = set()
+        self._policy_fingerprint: str | None = None
 
         self.steer_queue: queue.Queue[str] = queue.Queue()
         self._qid = 0
@@ -1745,6 +1813,7 @@ class State:
             self.session_allow.clear()
             self.run_allow.clear()
             self.local_service_ports.clear()
+            self._policy_fingerprint = None
             self.threads = {r["id"]: r for r in records}
             if records:
                 self._attach_thread(records[0])
@@ -3046,9 +3115,15 @@ class State:
                 not error and not job.cancelled
                 and job.terminal_status not in ("failed", "blocked", "partial"))
             self.last_job_terminal_status = job.terminal_status
+            job_budget_mode = str(getattr(job, "budget_mode", "") or "")
+            if job_budget_mode:
+                self.last_budget_mode = job_budget_mode
+                self.last_receipt_path = str(
+                    getattr(job, "receipt_path", "") or "")
             self.updated_at = time.time()
             if job.kind in RUN_KINDS:
                 self.phase = "done"    # the panel keeps the finished run's feed
+                self.run_allow.clear()
             if job.kind == "new" and job.project_root:
                 self.new_project_root = job.project_root
             if self.rate_limit and job.terminal_status == "blocked":
@@ -3112,6 +3187,11 @@ class State:
             self.last_job_done = False
             job.terminal_status = "cancelled"
             self.last_job_terminal_status = job.terminal_status
+            job_budget_mode = str(getattr(job, "budget_mode", "") or "")
+            if job_budget_mode:
+                self.last_budget_mode = job_budget_mode
+                self.last_receipt_path = str(
+                    getattr(job, "receipt_path", "") or "")
             self.updated_at = time.time()
             if job.kind in RUN_KINDS:
                 self.phase = "done"
@@ -4022,16 +4102,64 @@ class State:
             self.plan_issues = []
 
 
+    def clear_run_grants(self) -> None:
+        """W074: clear run-scoped (`allow_run`) grants at run end / pause / resume."""
+        with self.lock:
+            self.run_allow.clear()
+
+    def clear_session_grants(self) -> None:
+        """W074: expire all run- and session-scoped grants when policy changes."""
+        with self.lock:
+            self.run_allow.clear()
+            self.session_allow.clear()
+            self.local_service_ports.clear()
+
+    def revalidate_policy_grants(self, cfg=None, root=None) -> bool:
+        """W074: recompute policy fingerprint and expire session grants on change.
+
+        Returns True when the policy fingerprint changed and grants were cleared.
+        """
+        from .. import policy as policy_mod
+        with self.lock:
+            eff_cfg = cfg if cfg is not None else self.cfg
+            eff_root = root if root is not None else self.root
+        if eff_cfg is None:
+            try:
+                eff_cfg = self.global_config()
+            except Exception:
+                eff_cfg = None
+        fp = policy_mod.policy_fingerprint(eff_cfg, eff_root)
+        changed = False
+        with self.lock:
+            if self._policy_fingerprint is None:
+                self._policy_fingerprint = fp
+            elif fp != self._policy_fingerprint:
+                self._policy_fingerprint = fp
+                self.run_allow.clear()
+                self.session_allow.clear()
+                self.local_service_ports.clear()
+                changed = True
+        return changed
+
     def request_permission(self, info: dict) -> tuple[bool, str]:
         """The broker hook (installed into `pedacito.security`). Blocks the
         calling worker thread until the user answers the GUI modal.
 
-        Order of checks: the "Allow for Run" cache, then the live request to
-        the browser (timeout `PERMISSION_TIMEOUT`, interruptible by Stop).
+        Order of checks: policy revalidation, "Allow for Run"/"Allow for
+        Session" cache, then the live request to the browser (timeout
+        `PERMISSION_TIMEOUT`, interruptible by Stop).
         Returns `(allowed, message for the model)`."""
         category = str(info.get("category") or "")
-        key = str(info.get("key") or info.get("detail") or "")
+        raw_key = str(info.get("key") or info.get("detail") or "")
         setting_key = str(info.get("setting_key") or "")
+        project_root = str(info.get("project_root") or "")
+        if category == security.CAT_MODE_ESCALATION:
+            with self.lock:
+                fallback_root = str(self.root or "")
+            key = security._broker_key(security.mode_escalation_scope_key(
+                raw_key, setting_key, project_root or fallback_root))
+        else:
+            key = raw_key
         # GUI-05: raise the silent 4,000-char diff clip so the modal's
         # expandable line-numbered toggle has the full diff to show.
         diff_preview = str(info.get("diff_preview") or "")[:40_000]
@@ -4048,6 +4176,26 @@ class State:
             if isinstance(p, int) and not isinstance(p, bool)
             and 1 <= int(p) <= 65535
         )
+        # W074: revalidate policy & expire session grants before checking cache.
+        self.revalidate_policy_grants(root=project_root or None)
+        with self.lock:
+            eff_cfg = self.cfg
+            eff_root = project_root or self.root
+        if eff_cfg is None:
+            try:
+                eff_cfg = self.global_config()
+            except Exception:
+                eff_cfg = None
+        try:
+            from .. import policy as policy_mod
+            if policy_mod.policy_active(eff_cfg, eff_root):
+                pol = policy_mod.PolicyEngine(eff_cfg, root=eff_root)
+                if pol.approval_policy == "never" or pol.schema_errors:
+                    self.bus.publish("status")
+                    return False, security.DENIED_MESSAGE
+        except Exception:
+            return False, security.DENIED_MESSAGE
+
         with self.lock:
             if category == security.CAT_EXTERNAL_WRITE:
                 check_target = target_path or key
@@ -4066,9 +4214,12 @@ class State:
                         self._record_local_service_ports(service_ports)
                         return True, ""
             else:
-                if (category, key) in self.run_allow \
-                        or (category, key) in self.session_allow:
-                    return True, ""
+                if ((category, key) in self.run_allow
+                        or (category, key) in self.session_allow):
+                    cap = security._CATEGORY_CAPABILITY.get(category)
+                    if cap is None or not _taint_quarantined(
+                            cap, target_path or raw_key or key):
+                        return True, ""
                 if category == security.CAT_EXTERNAL_READ and _external_read_covered(
                         self.run_allow, self.session_allow, key):
                     return True, ""
@@ -4870,8 +5021,16 @@ class State:
     def files_signature(self) -> str:
         with self.lock:
             idx = self._idx
+            root = self.root
             n = len(idx.files) if idx is not None else int((self.index_meta or {}).get("files") or 0)
-            return f"{self.index_gen}:{n}"
+            gen = self.index_gen
+        dir_mtime = 0
+        if root is not None:
+            try:
+                dir_mtime = Path(root).stat().st_mtime_ns
+            except OSError:
+                dir_mtime = 0
+        return f"{gen}:{n}:{dir_mtime}"
 
     def usage_snapshot(self) -> dict:
         """Fast in-memory usage snapshot for SSE `usage` events (no disk I/O)."""
@@ -4907,10 +5066,13 @@ class State:
             cfg, client, idx = self.cfg, self.client, self._idx
             root = self.root
             rate_limit = self.rate_limit
-        if cfg is None and root is None:
-            # No project open: the topbar still offers every global profile,
-            # the selected model, and the auto-route/thinking toggles.
+        project_opening = bool(root is not None and cfg is None)
+        if cfg is None:
+            # No project open yet (either scratchpad or `open_project` is still
+            # indexing): the topbar, settings, and image dialog still need global
+            # profiles, calibration, and active model instead of empty defaults.
             cfg = self.global_config()
+        status_budget_mode = _budget_mode_for_cfg(cfg)
         extras_key = (str(root) if root else "",
                       (cfg.active_profile or "") if cfg else "",
                       (getattr(cfg, "model", "") or "") if cfg else "")
@@ -4941,6 +5103,37 @@ class State:
                 except _GUI_CORE_ERRORS as exc:
                     logger.debug("Could not load model calibration: %s", exc)
                     cal = {}
+            # Propagate authoritative server labels/recipe recorded on a
+            # saved model card into the calibration/catalog view so GUI vision
+            # gating can honor a server `"vision"` label.
+            try:
+                raw_cards = modelcard._load_all()
+            except Exception:
+                raw_cards = {}
+            if cfg is not None and isinstance(raw_cards, dict):
+                for pname, body in (cfg.profiles or {}).items():
+                    if not isinstance(body, dict):
+                        continue
+                    if body.get("labels") or body.get("recipe"):
+                        continue
+                    model = str(body.get("model")
+                                or getattr(cfg, "model", "") or "")
+                    base = str(body.get("base_url")
+                               or getattr(cfg, "base_url", "")
+                               or "").rstrip("/")
+                    card = raw_cards.get(f"{base}|{model}") if model else None
+                    if not isinstance(card, dict):
+                        continue
+                    labels = card.get("labels")
+                    recipe = card.get("recipe")
+                    if labels or recipe:
+                        cal[pname] = dict(cal.get(pname) or {})
+                        if labels:
+                            cal[pname].setdefault("labels", labels)
+                        if recipe:
+                            cal[pname].setdefault("recipe", recipe)
+                        if isinstance(card.get("vision"), bool):
+                            cal[pname].setdefault("vision", card["vision"])
             det = profile_catalog(cfg, cal)
             for item in det:
                 pname = item.get("name")
@@ -4949,6 +5142,9 @@ class State:
                     cal[pname]["is_hosted"] = bool(item.get("is_hosted"))
                     cal[pname]["is_image_model"] = bool(item.get("is_image_model"))
                     cal[pname]["modality"] = item.get("modality", "text")
+                    for key in ("labels", "recipe", "vision"):
+                        if key in item and item.get(key) is not None:
+                            cal[pname][key] = item[key]
             cal_hash = hashlib.sha256(
                 json.dumps(cal, sort_keys=True, default=str).encode("utf-8")
             ).hexdigest()[:16]
@@ -5067,6 +5263,10 @@ class State:
                         "reasoning_ms": job.reasoning_elapsed_ms,
                         "tool_timeline": tl_out,
                         "subagents": [dict(x) for x in job.subagents[-16:]],
+                        "budget_mode": str(
+                            getattr(job, "budget_mode", "") or status_budget_mode),
+                        "receipt_path": str(
+                            getattr(job, "receipt_path", "") or ""),
                     }
                 else:
                     job_payload = {
@@ -5087,12 +5287,17 @@ class State:
                         "reasoning_ms": job.reasoning_elapsed_ms,
                         "tool_timeline": [dict(x) for x in job.tool_timeline[-80:]],
                         "subagents": [dict(x) for x in job.subagents[-32:]],
+                        "budget_mode": str(
+                            getattr(job, "budget_mode", "") or status_budget_mode),
+                        "receipt_path": str(
+                            getattr(job, "receipt_path", "") or ""),
                     }
             else:
                 job_payload = None
             out = {
                 "session_id": self.session_id,
                 "root": str(self.root) if self.root else "",
+                "project_opening": project_opening,
                 "profile": cfg.active_profile if cfg else "",
                 "profiles": sorted(cfg.profiles) if cfg else [],
                 "profile_models": profile_models,
@@ -5139,6 +5344,10 @@ class State:
                 # notification read these on every /api/state poll (full + lite).
                 "terminal_status": self.last_job_terminal_status,
                 "last_job_done": self.last_job_done,
+                # WP-9208-B2: strict vs advisory budget mode + last receipt.
+                "budget_mode": status_budget_mode,
+                "last_receipt_path": str(
+                    getattr(self, "last_receipt_path", "") or ""),
                 # Live LLM heartbeat ({provider, model, phase, started} while
                 # a request is in flight, else {}): the pulsing indicator.
                 "llm_call": dict(self.llm_call),

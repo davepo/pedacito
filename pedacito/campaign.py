@@ -1605,7 +1605,31 @@ def plan_campaign(
     inferred = infer_dependencies(wps, index) or []
     inferred = list(inferred) + list(infer_file_dependencies(
         wps, project_root=root, index=index) or [])
+    # R8-NEW-12: remember author-declared mutex_groups from the spec BEFORE
+    # inference; the normalisation loop below used to overwrite them with
+    # only the inferred groups (silently discarding `["shared"]` to `[]`).
+    explicit_groups = {
+        wp.wp_id: list(dict.fromkeys(
+            str(g).strip() for g in (wp.mutex_groups or ()) if str(g).strip()))
+        for wp in wps
+    }
     mutex_locks, wp_groups = compute_mutex_locks(wps, index)
+    mutex_locks = {k: list(v) for k, v in mutex_locks.items()}
+    wp_groups = {k: list(v) for k, v in wp_groups.items()}
+    explicit_lock_members: dict[str, list[str]] = {}
+    for wp in wps:
+        for group in explicit_groups.get(wp.wp_id, ()):  # explicit author groups
+            explicit_lock_members.setdefault(group, [])
+            if wp.wp_id not in explicit_lock_members[group]:
+                explicit_lock_members[group].append(wp.wp_id)
+    for group, members in explicit_lock_members.items():
+        merged = sorted(set(mutex_locks.get(group, ())) | set(members))
+        if merged:
+            mutex_locks[group] = merged
+        for wid in merged:
+            wp_groups.setdefault(wid, [])
+            if group not in wp_groups[wid]:
+                wp_groups[wid].append(group)
 
     dag_warnings: list[str] = []
     if inferred:
@@ -1629,7 +1653,10 @@ def plan_campaign(
         if not wp.test_command:
             wp.test_command = default_test_command(wp.target_files,
                                                    project_root=root)
-        wp.mutex_groups = list(wp_groups.get(wp.wp_id, ()))
+        wp.mutex_groups = list(dict.fromkeys([
+            *explicit_groups.get(wp.wp_id, ()),
+            *wp_groups.get(wp.wp_id, ()),
+        ]))
         if explicit_test:
             if not isinstance(wp.micro_facts, dict):
                 wp.micro_facts = {}

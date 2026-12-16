@@ -61,8 +61,75 @@ _IMAGE_RECIPES = frozenset({
     "sd-cpp", "sdcpp", "stable-diffusion", "thenoise", "diffusers", "flux",
 })
 
+# Recipe spellings reported by known text/chat backends. These veto the
+# model-id heuristics just like a non-image `labels` list: a llama.cpp model
+# whose name contains "flux" or "image" is still a text/vision chat model.
+_TEXT_RECIPES = frozenset({
+    "llamacpp", "llama.cpp", "llama-cpp", "llama_cpp", "llama", "ollama",
+    "mlx", "mlx-lm", "mlx_lm", "vllm", "lmstudio", "lm-studio", "lm_studio",
+    "openai", "openai-compatible", "custom", "hosted", "transformers",
+    "tgi", "text-generation-inference", "exllama", "exllamav2",
+    "koboldcpp", "sglang", "tabbyapi",
+})
+
 # Non-image modalities that close the question even without server metadata.
 _NON_IMAGE_MODALITIES = frozenset({"text", "audio", "embedding"})
+
+
+def _clean_labels(labels) -> list[str]:
+    """Normalise a server `labels` value to a list of non-empty lowercase tags."""
+    if labels is None:
+        return []
+    if isinstance(labels, str):
+        labels = [labels]
+    if not isinstance(labels, (list, tuple, set, frozenset)):
+        return []
+    out: list[str] = []
+    for label in labels:
+        text = str(label or "").strip().lower()
+        if text:
+            out.append(text)
+    return out
+
+
+def labels_support_vision(labels) -> bool | None:
+    """Whether authoritative server labels mark a vision-language chat model.
+
+    Returns None when no labels are supplied (unknown), otherwise a bool: any
+    ``vision``/``multimodal`` tag (case-insensitive, including compound tags
+    like ``vision-language``) marks the model vision-capable; any other label
+    set is a known non-vision answer.
+    """
+    labs = _clean_labels(labels)
+    if not labs:
+        return None
+    return any(("vision" in lab) or lab == "multimodal" for lab in labs)
+
+
+def metadata_modality(*, labels=None, recipe=None) -> str | None:
+    """The modality implied by authoritative server metadata, or None when the
+    endpoint supplied no metadata at all.
+
+    Non-empty labels are decisive: any `"image"` label is an image generator,
+    any other label set is a non-image model. A recipe is decisive too: known
+    image recipes are image generators, every other recipe is a text/non-image
+    backend. The name heuristics must never override either answer."""
+    labs = _clean_labels(labels)
+    if labs:
+        return "image" if "image" in labs else "text"
+    rec = str(recipe or "").strip().lower()
+    if rec:
+        return "image" if rec in _IMAGE_RECIPES else "text"
+    return None
+
+
+def name_suggests_image_model(model_id: str) -> bool:
+    """Name-only image-generator heuristic, used strictly when no server
+    metadata exists. Vision-language chat families are always refused."""
+    name = str(model_id or "").lower()
+    if any(vl in name for vl in _VISION_LANG_MARKERS):
+        return False
+    return any(m in name for m in _IMAGE_MODEL_MARKERS)
 
 
 def is_image_model(model_id: str, *, labels=None, recipe=None,
@@ -70,9 +137,11 @@ def is_image_model(model_id: str, *, labels=None, recipe=None,
     """Whether `model_id` is an image GENERATOR (not a vision chat model).
 
     Decided in order: an explicit `modality` wins outright ("image" -> True,
-    a known non-image modality -> False); then server metadata (a lowercase
-    `labels` entry of "image", or a `recipe` in the known image set); then the
-    model-id heuristics, which first refuse the vision-language chat families.
+    a known non-image modality -> False); non-empty server `labels` are
+    authoritative (an `"image"` label -> True, any other label set -> False);
+    server `recipe` is authoritative (known image recipe -> True, any other
+    recipe -> False); only metadata-free endpoints fall through to the
+    model-id heuristics, which first refuse vision-language chat families.
     """
     if modality is not None:
         mod = str(modality).strip().lower()
@@ -81,27 +150,230 @@ def is_image_model(model_id: str, *, labels=None, recipe=None,
         if mod in _NON_IMAGE_MODALITIES:
             return False
 
-    if labels is not None:
-        if isinstance(labels, str):
-            labels = [labels]
-        for label in labels or ():
-            if str(label).strip().lower() == "image":
-                return True
+    labs = _clean_labels(labels)
+    if labs:
+        return "image" in labs
 
-    if recipe is not None:
-        if str(recipe).strip().lower() in _IMAGE_RECIPES:
+    rec = str(recipe or "").strip().lower()
+    if rec:
+        if rec in _IMAGE_RECIPES:
             return True
-
-    name = str(model_id or "").lower()
-    # Vision-language chat models understand images, they do not generate them.
-    if any(vl in name for vl in _VISION_LANG_MARKERS):
         return False
-    return any(m in name for m in _IMAGE_MODEL_MARKERS)
+
+    return name_suggests_image_model(model_id)
+
+
+def profile_modality(model_id: str, *, labels=None, recipe=None,
+                     modality=None) -> str | None:
+    """The profile `modality` value to persist for a scanned/imported model.
+
+    Returns "image" for an image generator, explicit `"text"` when
+    authoritative metadata contradicts image-looking name markers (or an
+    explicit image claim), and None when no modality annotation is needed.
+    A plain text model (e.g. `qwen2.5-coder` with `labels=["text"]`) keeps the
+    empty/default modality rather than gaining a redundant `modality = "text"`
+    line; a model whose name looks like a generator (`flux`, `qwen-image`, …)
+    gets explicit `"text"` so offline config readers cannot re-claim it.
+    """
+    mod = str(modality or "").strip().lower()
+    meta = metadata_modality(labels=labels, recipe=recipe)
+    if meta == "image":
+        return "image"
+    if meta == "text":
+        if mod == "image" or name_suggests_image_model(model_id):
+            return "text"
+        return None
+    # No server metadata: honour an explicit modality, then the name heuristic.
+    if mod == "image":
+        return "image"
+    if mod in _NON_IMAGE_MODALITIES:
+        if mod == "text" and name_suggests_image_model(model_id):
+            return "text"
+        return None
+    if name_suggests_image_model(model_id):
+        return "image"
+    return None
+
+
+def metadata_from_entry(entry) -> dict:
+    """Extract the classification and fingerprint fields from one `/v1/models`
+    entry (Lemonade-style `labels`/`recipe`, plus size/context/digest)."""
+    if not isinstance(entry, dict):
+        return {}
+    meta: dict = {}
+    labels = entry.get("labels")
+    if isinstance(labels, (list, tuple)):
+        clean = [str(x).strip() for x in labels if str(x or "").strip()]
+        if clean:
+            meta["labels"] = clean
+    elif labels:
+        text = str(labels).strip()
+        if text:
+            meta["labels"] = text
+    recipe = entry.get("recipe")
+    if recipe:
+        meta["recipe"] = str(recipe).strip()
+    modality = entry.get("modality")
+    if modality:
+        meta["modality"] = str(modality).strip().lower()
+
+    def _int(value) -> int:
+        try:
+            return int(value or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    size = entry.get("size_bytes")
+    if size is not None:
+        n = _int(size)
+        if n > 0:
+            meta["size_bytes"] = n
+    elif entry.get("size") is not None:
+        try:
+            n = int(float(entry["size"]) * (1024 ** 3))
+        except (TypeError, ValueError):
+            n = 0
+        if n > 0:
+            meta["size_bytes"] = n
+    ctx = (entry.get("context_length") or entry.get("max_context_length")
+           or entry.get("max_context_window"))
+    n_ctx = _int(ctx)
+    if n_ctx > 0:
+        meta["context_length"] = n_ctx
+    digest = (entry.get("digest") or entry.get("model_digest")
+              or entry.get("sha256") or "")
+    if digest:
+        meta["digest"] = str(digest).strip()
+    quant = entry.get("quantization") or entry.get("quant") or ""
+    if quant:
+        meta["quantization"] = str(quant).strip().lower()
+    resolved = entry.get("resolved_model") or entry.get("canonical_model")
+    if resolved:
+        meta["resolved_model"] = str(resolved).strip()
+    return meta
+
+
+def metadata_from_payload(payload) -> dict[str, dict]:
+    """`{model_id: metadata}` from a `/v1/models`-shaped JSON payload."""
+    if isinstance(payload, list):
+        entries = [e for e in payload if isinstance(e, dict)]
+    elif isinstance(payload, dict):
+        raw = payload.get("data")
+        if raw is None:
+            raw = payload.get("models")
+        if isinstance(raw, dict):
+            raw = [raw]
+        entries = [e for e in raw if isinstance(e, dict)] if isinstance(
+            raw, list) else []
+        if not entries:
+            entries = [payload]
+    else:
+        return {}
+    out: dict[str, dict] = {}
+    for entry in entries:
+        mid = str(entry.get("id") or entry.get("model")
+                  or entry.get("name") or "").strip()
+        if not mid:
+            continue
+        meta = metadata_from_entry(entry)
+        if meta:
+            out.setdefault(mid, {}).update(meta)
+        else:
+            out.setdefault(mid, {})
+    return out
+
+
+def fetch_server_models_metadata(base_url: str, *, headers=None,
+                                 timeout: float = 2.0) -> dict[str, dict]:
+    """Best-effort GET of a server's model listing with its metadata intact.
+
+    Reads `/v1/models` (or `/api/v1/models` for a root URL) and returns
+    `{model_id: {labels, recipe, modality, size_bytes, ...}}`. Never raises:
+    an unreachable endpoint or non-JSON reply yields `{}`."""
+    base = str(base_url or "").strip().rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        return {}
+    if base.endswith("/v1") or base.endswith("/api/v1"):
+        urls = [base + "/models"]
+    else:
+        urls = [base + "/v1/models", base + "/api/v1/models", base + "/models"]
+    seen: set[str] = set()
+    for url in urls:
+        if url in seen:
+            continue
+        seen.add(url)
+        try:
+            resp = requests.get(url, headers=headers or None,
+                                timeout=max(0.05, float(timeout or 2.0)))
+        except Exception:
+            continue
+        try:
+            if getattr(resp, "status_code", 0) != 200:
+                continue
+            try:
+                payload = resp.json()
+            except Exception:
+                continue
+            parsed = metadata_from_payload(payload)
+            if parsed:
+                return parsed
+        finally:
+            _close_quietly(resp)
+    return {}
+
+
+def fetch_server_model_metadata(base_url: str, model_id: str, *,
+                                headers=None, timeout: float = 2.0) -> dict:
+    """Best-effort metadata for one model id on `base_url` ({} when absent)."""
+    mid = str(model_id or "").strip()
+    if not mid:
+        return {}
+    found = fetch_server_models_metadata(base_url, headers=headers,
+                                         timeout=timeout)
+    if mid in found:
+        return dict(found[mid])
+    low = mid.lower()
+    for key, value in found.items():
+        if str(key).lower() == low:
+            return dict(value)
+    return {}
+
+
+def _reconcile_legacy_modality(model: str, modality: str, labels, recipe,
+                                base_url: str = "") -> tuple[str, object, object]:
+    """Reconcile a legacy contradictory ``modality="image"`` badge when
+    authoritative server metadata proves the model is a text/vision chat model.
+
+    The explicit modality is still honoured whenever no contradicting metadata
+    exists, so deliberate user image classifications are never overridden.
+    Cached model-card metadata is consulted when the profile body carries no
+    labels/recipe (e.g. pre-v0.9.2 configs and scan/import cards)."""
+    mod = str(modality or "").strip()
+    labs, rec = labels, recipe
+    meta_mod = metadata_modality(labels=labs, recipe=rec)
+    if mod.lower() == "image" and meta_mod is None:
+        try:
+            from . import modelcard
+            cached = modelcard.server_metadata_for(base_url, model)
+        except Exception:
+            cached = {}
+        if isinstance(cached, dict):
+            if labs is None and cached.get("labels") is not None:
+                labs = cached.get("labels")
+            if not rec and cached.get("recipe"):
+                rec = cached.get("recipe")
+            meta_mod = metadata_modality(labels=labs, recipe=rec)
+    if mod.lower() == "image" and meta_mod == "text":
+        mod = "text"
+    return mod, labs, rec
 
 
 def profile_is_image_model(cfg, name: str | None = None) -> bool:
     """True when profile `name` (the active profile when None) is an image
-    generator, from its `modality` and `model` (or the top-level config)."""
+    generator, from its `modality`, server labels/recipe, and `model` (or the
+    top-level config). A legacy explicit ``modality="image"`` contradicted by
+    authoritative server metadata (labels/recipe or a cached metadata card) is
+    reconciled to text; with no contradicting metadata it is preserved."""
     if name is None:
         name = str(getattr(cfg, "active_profile", "") or "")
     profiles = getattr(cfg, "profiles", None) or {}
@@ -110,10 +382,22 @@ def profile_is_image_model(cfg, name: str | None = None) -> bool:
         modality = str(body.get("modality", "") or "").strip()
         model = str(body.get("model", "") or "")
         if modality or model:
-            return is_image_model(model, modality=modality or None)
+            base_url = str(
+                body.get("base_url") or getattr(cfg, "base_url", "") or "")
+            modality, labels, recipe = _reconcile_legacy_modality(
+                model, modality, body.get("labels"), body.get("recipe"),
+                base_url)
+            return is_image_model(
+                model, labels=labels, recipe=recipe,
+                modality=modality or None)
     modality = str(getattr(cfg, "modality", "") or "").strip()
     model = str(getattr(cfg, "model", "") or "")
-    return is_image_model(model, modality=modality or None)
+    base_url = str(getattr(cfg, "base_url", "") or "")
+    modality, labels, recipe = _reconcile_legacy_modality(
+        model, modality, getattr(cfg, "labels", None),
+        getattr(cfg, "recipe", None), base_url)
+    return is_image_model(model, labels=labels, recipe=recipe,
+                          modality=modality or None)
 
 
 def _profile_cfg(cfg, name: str):
@@ -135,8 +419,34 @@ def _profile_cfg(cfg, name: str):
     return new
 
 
+def _image_profile_rank(cfg, name: str) -> int:
+    """Rank a configured image profile: 0 = not an image generator, 1 =
+    name-heuristic only, 2 = metadata-verified (explicit `modality = "image"`
+    or authoritative server `labels`/`recipe`)."""
+    if not profile_is_image_model(cfg, name):
+        return 0
+    profiles = getattr(cfg, "profiles", None) or {}
+    body = profiles.get(name) if isinstance(profiles, dict) else None
+    if isinstance(body, dict):
+        modality = str(body.get("modality", "") or "").strip().lower()
+        if modality == "image":
+            return 2
+        meta = metadata_modality(labels=body.get("labels"),
+                                 recipe=body.get("recipe"))
+        if meta == "image":
+            return 2
+    return 1
+
+
 def _find_image_profile_name(cfg, explicit: str | None = None) -> str | None:
-    """The image profile's NAME (no config derivation, no network)."""
+    """The image profile's NAME (no config derivation, no network).
+
+    Resolution order: explicit `--profile` -> `cfg.image_profile` -> the
+    active profile when it is an image generator -> metadata-verified image
+    profiles (`labels=["image"]` / `recipe="sd-cpp"` / explicit modality) ->
+    heuristic-only name matches. Dispatches therefore never silently pick a
+    different image-named profile from merged config over the active one.
+    """
     profiles = getattr(cfg, "profiles", None) or {}
     if explicit:
         name = str(explicit).strip()
@@ -144,10 +454,19 @@ def _find_image_profile_name(cfg, explicit: str | None = None) -> str | None:
     image_profile = str(getattr(cfg, "image_profile", "") or "").strip()
     if image_profile and image_profile in profiles:
         return image_profile
+    active = str(getattr(cfg, "active_profile", "") or "").strip()
+    if active and active in profiles and profile_is_image_model(cfg, active):
+        return active
+    best: str | None = None
+    best_rank = 0
     for name in profiles:
-        if profile_is_image_model(cfg, name):
-            return name
-    return None
+        rank = _image_profile_rank(cfg, name)
+        if rank > best_rank:
+            best = name
+            best_rank = rank
+            if rank >= 2:
+                break
+    return best
 
 
 def has_image_profile(cfg) -> bool:
@@ -535,8 +854,64 @@ def apply_image_preset(prompt: str, preset: str = "") -> str:
     return text.rstrip().rstrip(",.") + ". " + guidance
 
 
+_DETERMINISTIC_IMAGE_ERROR_CODES = frozenset({
+    "unsupported_operation", "model_load_error",
+})
+
+
+def _image_error_fields(resp) -> tuple[str, str, str, object]:
+    """Best-effort `(code, type, message, payload)` from a server response."""
+    payload = None
+    try:
+        payload = resp.json()
+    except Exception:
+        payload = None
+    code = err_type = message = ""
+    if isinstance(payload, dict):
+        err = payload.get("error")
+        if isinstance(err, dict):
+            code = str(err.get("code") or "").strip().lower()
+            err_type = str(err.get("type") or "").strip().lower()
+            message = str(err.get("message") or err.get("detail") or "")
+        elif isinstance(err, str):
+            message = err
+        if not code:
+            code = str(payload.get("code") or "").strip().lower()
+        if not err_type:
+            err_type = str(payload.get("type") or "").strip().lower()
+        if not message:
+            message = str(payload.get("message") or "")
+    # Lemonade sometimes puts the code only in `type` and vice versa.
+    if not code:
+        code = err_type
+    if not err_type:
+        err_type = code
+    return code, err_type, message, payload
+
+
+def _is_deterministic_image_error(resp) -> bool:
+    """True for a deterministic backend rejection that must never be retried
+    as VRAM contention or annotated with a VRAM hint."""
+    code, err_type, message, _payload = _image_error_fields(resp)
+    hay = " ".join((code, err_type, message)).lower()
+    if any(token in hay for token in _DETERMINISTIC_IMAGE_ERROR_CODES):
+        return True
+    if "not supported by gpu" in hay or "llama-server failed to start" in hay:
+        return True
+    if "failed to load model" in hay and not any(
+            token in hay for token in _VRAM_FAILURE_TOKENS):
+        return True
+    try:
+        text = str(getattr(resp, "text", "") or "").lower()
+    except Exception:
+        text = ""
+    return any(token in text for token in _DETERMINISTIC_IMAGE_ERROR_CODES)
+
+
 def _looks_like_vram_failure(resp) -> bool:
     """True for an error response whose body names VRAM/OOM pressure."""
+    if _is_deterministic_image_error(resp):
+        return False
     try:
         status = int(getattr(resp, "status_code", 0) or 0)
     except (TypeError, ValueError):
@@ -547,7 +922,10 @@ def _looks_like_vram_failure(resp) -> bool:
         text = str(getattr(resp, "text", "") or "").lower()
     except Exception:
         return False
-    return any(token in text for token in _VRAM_FAILURE_TOKENS)
+    if any(token in text for token in _VRAM_FAILURE_TOKENS):
+        return True
+    _code, _type, message, _payload = _image_error_fields(resp)
+    return any(token in message.lower() for token in _VRAM_FAILURE_TOKENS)
 
 
 # B-32: a local image server under VRAM pressure can answer a raw HTTP 500
@@ -558,25 +936,34 @@ _VRAM_RETRY_WAIT_S = 2.0
 
 
 def _looks_like_vram_contention(resp) -> bool:
-    """True for a raw server-side failure or an empty-results reply that the
-    OOM-token check misses (B-32). Only used for LOCAL servers."""
+    """True ONLY for an OOM/VRAM-token reply, an explicit "no results"
+    message, or an HTTP-200 empty-results reply. Deterministic backend errors
+    (`unsupported_operation`, `model_load_error`) and other raw HTTP 500s are
+    never misclassified as VRAM contention. Only used for LOCAL servers."""
+    if _is_deterministic_image_error(resp):
+        return False
     try:
         status = int(getattr(resp, "status_code", 0) or 0)
     except (TypeError, ValueError):
         return False
-    if status in (500, 502, 503, 507):
+    if _looks_like_vram_failure(resp):
         return True
     try:
         text = str(getattr(resp, "text", "") or "").lower()
     except Exception:
         text = ""
-    if "no results" in text:
+    _code, _type, message, payload = _image_error_fields(resp)
+    hay = (text + " " + message).lower()
+    if any(token in hay for token in _VRAM_FAILURE_TOKENS):
+        return True
+    if "no results" in hay:
         return True
     if status == 200:
-        try:
-            payload = resp.json()
-        except Exception:
-            return False
+        if not isinstance(payload, dict):
+            try:
+                payload = resp.json()
+            except Exception:
+                return False
         data = payload.get("data") if isinstance(payload, dict) else None
         if isinstance(data, list) and not data:
             return True
@@ -654,6 +1041,33 @@ def _slug(prompt: str) -> str:
     return s[:40] or "image"
 
 
+def _validate_image_destination(cfg, resolved_root: Path, dest: Path,
+                                rel: str, *, output_path_supplied: bool) -> None:
+    """Apply the write-policy, sensitive-path, and protected-path gates to a
+    resolved image destination. Both the route and `generate_image` call this
+    BEFORE any network request so refused paths fail fast. `.pedacito/images/`
+    is the GUI's generated-image area and stays allowed (it is not VCS state
+    written by the model)."""
+    from . import policy as policy_mod
+    from . import safety
+    try:
+        d = policy_mod.enforce(cfg, "write", rel, root=resolved_root)
+    except Exception as exc:
+        raise ImageGenError(f"policy evaluation error (write): {exc}")
+    if d is not None and d.decision == "deny":
+        raise ImageGenError(f"refused by policy ({d.matched_rule}): {d.reason}")
+    allowed, why = security.check_sensitive_write(
+        resolved_root, rel, action="write")
+    if not allowed:
+        raise ImageGenError(f"refused: {why}")
+    if output_path_supplied:
+        low = rel.replace("\\", "/").lower()
+        if not low.startswith(".pedacito/images/"):
+            why = safety.is_protected(rel, cfg)
+            if why:
+                raise ImageGenError(f"refused: {why}")
+
+
 def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
                    cfg_scale=None, seed=None, negative_prompt="", profile=None,
                    root=None, timeout=None, user_out: bool = False,
@@ -688,6 +1102,22 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
         raise ImageGenError(
             "The image profile is missing a model id or base_url. Set both in "
             f"the [profiles.{profile_name}] table (model and base_url).")
+
+    # Resolve and validate an explicit output path BEFORE eviction probes or
+    # the image POST, so a refused path never makes the server generate an
+    # image only to discard it.
+    early_dest = None
+    early_rel = ""
+    if output_path and not user_out:
+        early_dest = security.resolve_safe_path(resolved_root,
+                                                str(output_path))
+        try:
+            early_rel = early_dest.relative_to(resolved_root).as_posix()
+        except ValueError:
+            early_rel = str(early_dest)
+        _validate_image_destination(
+            cfg, resolved_root, early_dest, early_rel,
+            output_path_supplied=True)
 
     try:
         local_server = bool(_is_local_server(pcfg))
@@ -833,13 +1263,27 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
         resp = _post(body)
 
     if resp.status_code != 200:
+        deterministic_error = _is_deterministic_image_error(resp)
         try:
-            detail = str(resp.text or "")[:300]
+            detail = str(resp.text or "")[:2000]
         except Exception:
             detail = ""
-        if vram_handoff:
+        if not detail:
+            try:
+                _c, _t, _m, _payload = _image_error_fields(resp)
+                if _payload is not None:
+                    import json as _json
+                    detail = _json.dumps(_payload, ensure_ascii=False)[:2000]
+                elif _m:
+                    detail = _m[:2000]
+            except Exception:
+                detail = ""
+        if vram_handoff and not deterministic_error:
             detail = f"{detail}; {vram_handoff}"
-        if local_server and resp.status_code in (500, 502, 503, 507):
+        if local_server and not deterministic_error and (
+                _looks_like_vram_failure(resp)
+                or _looks_like_vram_contention(resp)
+                or vram_retried):
             detail += ("; the image model may not fit in free VRAM while "
                        "another model is resident -- wait for the lease to "
                        "free or evict the resident text model, then retry "
@@ -888,40 +1332,31 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
             dest = (out_p.resolve() if out_p.is_absolute()
                     else (resolved_root / out_p).resolve())
             dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                rel = dest.relative_to(resolved_root).as_posix()
+            except ValueError:
+                rel = str(dest)
         else:
-            dest = security.resolve_safe_path(resolved_root, str(output_path))
+            dest = early_dest
+            rel = early_rel
     else:
         ext = {"png": "png", "jpg": "jpg", "webp": "webp"}.get(fmt, "bin")
         name = f"{time.strftime('%Y%m%d-%H%M%S')}_{_slug(str(prompt or ''))}.{ext}"
         dest = security.resolve_safe_path(
             resolved_root, str(Path(".pedacito") / "images" / name))
-    try:
-        rel = dest.relative_to(resolved_root).as_posix()
-    except ValueError:
-        rel = str(dest)
+        try:
+            rel = dest.relative_to(resolved_root).as_posix()
+        except ValueError:
+            rel = str(dest)
 
     # H7: refuse to write the image bytes over a secret/credential path
     # (`.env`, `id_rsa`), a VCS/hook path (`.git/hooks/x`), or the trusted
-    # policy file (`.pedacito/policy.toml`). The default output lives under
-    # `.pedacito/images/`, which is exempt from the protected-path guard.
-    if not user_out:
-        from . import policy as policy_mod
-        from . import safety
-        try:
-            d = policy_mod.enforce(cfg, "write", rel, root=resolved_root)
-        except Exception as exc:
-            raise ImageGenError(f"policy evaluation error (write): {exc}")
-        if d is not None and d.decision == "deny":
-            raise ImageGenError(
-                f"refused by policy ({d.matched_rule}): {d.reason}")
-        allowed, why = security.check_sensitive_write(
-            resolved_root, rel, action="write")
-        if not allowed:
-            raise ImageGenError(f"refused: {why}")
-        if output_path:
-            why = safety.is_protected(rel, cfg)
-            if why:
-                raise ImageGenError(f"refused: {why}")
+    # policy file (`.pedacito/policy.toml`). Explicit paths were already
+    # validated before the server call; the default stays under
+    # `.pedacito/images/` (exempt from the protected-path guard).
+    if not user_out and not early_dest:
+        _validate_image_destination(
+            cfg, resolved_root, dest, rel, output_path_supplied=bool(output_path))
 
     fileio.write_bytes(dest, image_bytes)
 

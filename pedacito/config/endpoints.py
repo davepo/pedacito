@@ -89,15 +89,36 @@ def cost_blind_warning(cfg: Config) -> str:
 def is_hosted(cfg: Config) -> bool:
     """True when the config targets a remote API rather than a local server.
 
-    Signals: `tier = "hosted"`, a detected hosted server, or a non-local
-    base_url. `json_mode = "object"` is NOT a hosted signal (WP-8106): local
-    loopback/LAN servers may legitimately need JSON-object mode, and treating
-    it as hosted skipped every local budget fit. auto_fit and llm.py leave
-    hosted budgets unclamped because there is no hardware window to fit them
-    to.
+    Signals: `tier = "hosted"` / `active_tier = "hosted"`, a detected hosted
+    server, or a non-local base_url. `json_mode = "object"` is NOT a hosted
+    signal (WP-8106): local loopback/LAN servers may legitimately need
+    JSON-object mode, and treating it as hosted skipped every local budget fit.
+    auto_fit and llm.py leave hosted budgets unclamped because there is no
+    hardware window to fit them to.
     """
-    if cfg.active_tier == "hosted" or cfg._hosted_server:
+    tier = str(
+        getattr(cfg, "active_tier", "") or getattr(cfg, "tier", "") or ""
+    ).strip().lower()
+    if tier == "hosted" or bool(getattr(cfg, "_hosted_server", False)):
         return True
+    # R7V2-NEW-01: a profile-scoped explicit `tier = "hosted"` is a declared
+    # billing class even when its base_url is loopback/LAN (a local forward
+    # proxy or a hosted mock). Derived role/specialist/helper configs clear
+    # active_tier before re-deriving hosted-ness (roles._refresh_hosted_flags),
+    # so honor the active profile's own explicit tier here or a hosted helper
+    # silently degrades to local $0 billing.
+    try:
+        profile = str(getattr(cfg, "active_profile", "") or "").strip()
+        profiles = getattr(cfg, "profiles", None)
+        body = profiles.get(profile) if isinstance(profiles, dict) and profile else None
+        if isinstance(body, dict):
+            own_tier = str(
+                body.get("tier", "") or body.get("active_tier", "") or ""
+            ).strip().lower()
+            if own_tier == "hosted":
+                return True
+    except Exception:
+        pass
     return not _endpoint_is_local(cfg.base_url, getattr(cfg, "provider", ""))
 
 

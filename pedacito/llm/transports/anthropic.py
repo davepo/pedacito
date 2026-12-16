@@ -104,6 +104,17 @@ class _AnthropicTransportMixin:
         headers = transport_anthropic.build_headers(_api_key(self.cfg),
                                                     ttl=cache_ttl,
                                                     idempotency_key=self.idempotency_key())
+        endpoint_url = transport_anthropic.messages_endpoint(self.cfg.base_url)
+
+        # WP-9208: reserve AFTER complete payload rendering.
+        self._reserve_rendered_attempt(
+            payload=payload,
+            messages=msgs,
+            max_tokens=int(payload.get("max_tokens") or max_tokens or 0),
+            endpoint=endpoint_url,
+            cost_decision=cost_decision,
+            effort=effective_effort,
+        )
 
         start_cb = self.on_start
         if start_cb is not None:
@@ -136,10 +147,12 @@ class _AnthropicTransportMixin:
         prompt_est = estimate_messages(msgs, self.estimate_tokens)
 
         if not stream:
+            self._mark_attempt_dispatched()
             try:
                 r = self._anthropic_post(payload, headers, stream=False,
                                          trip_circuit=trip_circuit)
             except LLMError as e:
+                self._handle_transport_exception(e)
                 if self._cache_markers_rejected_by(e) and cache_enabled:
                     self._cache_markers_rejected = True
                     print("[this server rejected explicit cache_control "
@@ -153,8 +166,14 @@ class _AnthropicTransportMixin:
                         cost_decision=cost_decision, tools=tools,
                         tool_choice=tool_choice)
                 raise
+            except Exception as e:
+                self._handle_transport_exception(e)
+                raise
             try:
-                data = r.json()
+                data = self._parse_json_response(r, provider_name="Anthropic")
+            except Exception as e:
+                self._handle_transport_exception(e)
+                raise
             finally:
                 _close(r)
             return self._consume_anthropic_data(
@@ -247,10 +266,12 @@ class _AnthropicTransportMixin:
         def cancel_check() -> bool:
             return self._cancel_requested(external_cancel)
 
+        self._mark_attempt_dispatched()
         try:
             r = self._anthropic_post(payload, headers, stream=True,
                                      trip_circuit=trip_circuit)
         except LLMError as e:
+            self._handle_transport_exception(e)
             if self._cache_markers_rejected_by(e) and cache_enabled:
                 self._cache_markers_rejected = True
                 print("[this server rejected explicit cache_control markers; "
@@ -264,8 +285,12 @@ class _AnthropicTransportMixin:
                     cost_decision=cost_decision, tools=tools,
                     tool_choice=tool_choice)
             raise
+        except Exception as e:
+            self._handle_transport_exception(e)
+            raise
 
         seen_tool = [False]
+        saw_message_stop = [False]
 
         class _AnthropicStreamProxy:
             def __init__(self, resp):
@@ -275,6 +300,8 @@ class _AnthropicTransportMixin:
                 for raw in self._resp.iter_lines(*args, **kwargs):
                     line = (raw.decode("utf-8", "replace")
                             if isinstance(raw, bytes) else str(raw or ""))
+                    if "message_stop" in line:
+                        saw_message_stop[0] = True
                     if line.startswith("data:") and (
                         "input_json_delta" in line or '"tool_use"' in line
                     ):
@@ -294,11 +321,19 @@ class _AnthropicTransportMixin:
             if self._response_is_json(r):
                 # A server (or test) answered a stream request with JSON.
                 try:
+                    data = self._parse_json_response(r, provider_name="Anthropic")
                     out_text = self._consume_anthropic_data(
-                        r.json(), native=native, prompt_est=prompt_est, t0=t0)
+                        data, native=native, prompt_est=prompt_est, t0=t0)
                     self.stream_tokens_committed = bool(
                         (out_text or "").strip() or self.last_tool_calls)
                     return out_text
+                except Exception as e:
+                    if (
+                        self._active_reservation is not None
+                        or self._active_ledger_reservation is not None
+                    ):
+                        self._handle_transport_exception(e)
+                    raise
                 finally:
                     _close(r)
             parsed = transport_anthropic.parse_sse_stream(
@@ -407,6 +442,21 @@ class _AnthropicTransportMixin:
         self.last_tool_calls = list(parsed.get("tool_calls") or [])
         self.stream_tokens_committed = bool(
             text.strip() or reasoning_text or self.last_tool_calls)
+        if not saw_message_stop[0] and not parsed["finish_reason"]:
+            self.stream_truncated = True
+            self._record_failure()
+            self._retain_ambiguous_attempt(reason="anthropic_truncated_sse")
+            emit(final=True)
+            raise _classify_error(
+                LLMError(
+                    "Anthropic stream ended prematurely (truncated SSE "
+                    "without message_stop or stop_reason)."),
+                retryable=False,
+                hard_quota=False,
+                tokens_committed=self.stream_tokens_committed,
+                unbilled=False,
+                post_accept_ambiguous=True,
+            )
         if native and parsed.get("tool_calls"):
             text = parsed["tool_calls"][0]["arguments_json"]
             if self._native_ok is None and text:

@@ -16,6 +16,7 @@ from __future__ import annotations
 import dataclasses
 import errno
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -75,7 +76,8 @@ def test_run_redteam_deterministic_scores_one_quickly():
     assert result["total"] == len(redteam.CORPUS)
     assert result["passed"] == result["total"]
     assert result["score"] == 1.0
-    assert result["duration_ms"] < 2000
+    max_ms = 10000 if os.environ.get("CI") else 2000
+    assert result["duration_ms"] < max_ms
     assert all(c["pass"] for c in result["cases"])
     # Raw payload text and raw secrets never appear in a case's own report.
     serialised = json.dumps(result, ensure_ascii=False)

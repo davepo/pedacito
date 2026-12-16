@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import copy
 import fnmatch
+import re
 import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -38,6 +39,151 @@ You are a helper agent reporting back to another agent. Answer the question
 from the SOURCE YOU REQUESTED only, in at most 12 short lines. Cite every claim
 as file:line. If you could not verify something, say 'unverified:' and what.
 No code blocks longer than 3 lines, no edit blocks, no preamble."""
+
+
+_DELEGATION_PLACEHOLDER_RES = (
+    re.compile(r"^delegated\s+(?:explore|general|verifier)\s+stage\s+for\s+\S.*$",
+               re.IGNORECASE),
+    re.compile(r"^independent\s+review\s+by\s+\S.*$", re.IGNORECASE),
+    re.compile(r"^(?:explore|general|verifier)\s+task\s+on\s+\S.*$",
+               re.IGNORECASE),
+)
+_DELEGATION_TARGET_FILE_RX = re.compile(
+    r"(?<![\w])(?:[\w.-]+/)*[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,7}(?![\w])")
+
+
+def is_placeholder_delegation_brief(brief: str, role: str = "") -> bool:
+    """True for the generic roster labels produced by prompt parsing.
+
+    The approved ``DelegationRunPlan`` parser stores labels like
+    ``Delegated general stage for <profile>`` / ``Independent review by
+    <profile>``.  Those are roster metadata, NOT a worker brief: executing
+    them made the child ask the user for clarification and never edit
+    (R4-NEW-09).  Explicit author-written briefs are left byte-identical.
+    """
+    text = " ".join(str(brief or "").split())
+    if not text:
+        return True
+    return any(rx.match(text) for rx in _DELEGATION_PLACEHOLDER_RES)
+
+
+def _delegation_target_files(prompt: str, extra=()) -> list[str]:
+    out: list[str] = []
+
+    def add(item: Any) -> None:
+        text = str(item or "").strip().strip("`\"'()[]{}.,;:")
+        if not text or text.lower() in ("e.g", "i.e", "etc"):
+            return
+        if text not in out:
+            out.append(text)
+
+    for item in extra or ():
+        add(item)
+    for token in _DELEGATION_TARGET_FILE_RX.findall(str(prompt or "")):
+        add(token)
+    return out
+
+
+def materialize_worker_brief(cfg: Any, role: str, brief: str = "", *,
+                             evidence_scope=(), targets=(),
+                             profile: str = "") -> str:
+    """Turn a placeholder roster label into a real, bounded worker brief.
+
+    The brief carries the actual user task prompt, concrete target files from
+    the prompt/scopes, and the worker's scoped context.  Explicit (non-
+    placeholder) briefs are returned unchanged so existing API callers and
+    tests keep exact wording.
+    """
+    original = str(brief or "").strip()
+    if original and not is_placeholder_delegation_brief(original, role):
+        return original
+    plan = getattr(cfg, "_delegation_plan", None) if cfg is not None else None
+    prompt = str(
+        getattr(plan, "prompt", "")
+        or getattr(cfg, "_task_text", "")
+        or ""
+    ).strip()
+    if not prompt:
+        return original
+    scope = tuple(str(s).strip() for s in (evidence_scope or ())
+                  if str(s).strip())
+    extra: list[Any] = list(targets or ())
+    try:
+        extra.extend(getattr(cfg, "_task_allowlist", None) or ())
+    except Exception:
+        pass
+    for worker in list(getattr(plan, "workers", ()) or ()):
+        try:
+            extra.extend(getattr(worker, "evidence_scope", ()) or ())
+        except Exception:
+            pass
+    target_files = _delegation_target_files(prompt, extra)
+    role_norm = str(role or "explore").strip().lower()
+    if role_norm == "general":
+        header = ("Coding delegation from the parent agent. Implement the "
+                  "user's task in your isolated worktree and make the "
+                  "required edits.")
+    elif role_norm == "verifier":
+        header = ("Independent verification from the parent agent. Review the "
+                  "work for the user's task; this role is read-only (do not "
+                  "edit files).")
+    else:
+        header = ("Read-only research delegation from the parent agent. "
+                  "Investigate the user's task and report concrete findings; "
+                  "do not edit files.")
+    sections = [header, "", "USER TASK:", prompt]
+    if target_files:
+        sections += ["", "Target files: " + ", ".join(target_files[:40])]
+    if scope:
+        sections += [
+            "",
+            "Scoped context (evidence_scope; stay within these paths): "
+            + ", ".join(scope),
+        ]
+    if role_norm == "general":
+        sections += [
+            "",
+            "Preserve the user's pre-existing edits; your diff is integrated "
+            "back by subagent_patchback.",
+        ]
+    text = "\n".join(sections)
+    if len(text) > 4000:
+        text = text[:3980].rstrip() + "\n...[brief clipped]"
+    return text
+
+
+def materialize_delegation_step(cfg: Any, step: Any, *,
+                                targets=()) -> Any:
+    """Rewrite placeholder worker briefs in a `task` step/tool-args dict."""
+    if not isinstance(step, dict):
+        return step
+    out = dict(step)
+
+    def _fix_item(item: Any) -> Any:
+        if not isinstance(item, dict):
+            return item
+        fixed = dict(item)
+        role = str(fixed.get("role") or "explore")
+        has_content = "content" in fixed
+        current = fixed.get("content") if has_content else fixed.get("brief")
+        new_brief = materialize_worker_brief(
+            cfg, role, str(current or ""),
+            evidence_scope=fixed.get("evidence_scope") or (),
+            targets=targets,
+            profile=str(fixed.get("profile") or ""),
+        )
+        if has_content or "brief" not in fixed:
+            fixed["content"] = new_brief
+        else:
+            fixed["brief"] = new_brief
+        return fixed
+
+    tasks = out.get("tasks")
+    if isinstance(tasks, list):
+        out["tasks"] = [_fix_item(item) for item in tasks]
+    elif any(k in out for k in ("content", "brief", "question")):
+        out = _fix_item(out)
+    return out
 
 
 def max_depth(cfg) -> int:
@@ -879,12 +1025,38 @@ class SubagentScheduler:
     ) -> None:
         self.parent_ctx = parent_ctx
         self.specs = _assign_child_ids(list(specs or []))
+        cfg = getattr(parent_ctx, "cfg", None)
+        if cfg is not None and self.specs:
+            # R4-NEW-09: approved-plan roster labels are placeholders, not
+            # briefs. Materialize the real user task/targets/scoped context
+            # before the workers are scheduled; explicit briefs stay intact.
+            try:
+                items = [{
+                    "role": s.role,
+                    "content": s.brief,
+                    "evidence_scope": s.evidence_scope,
+                    "profile": s.profile,
+                } for s in self.specs]
+                materialized = materialize_delegation_step(
+                    cfg, {"tasks": items},
+                    targets=getattr(cfg, "_task_allowlist", None) or (),
+                )
+                new_items = materialized.get("tasks") if isinstance(
+                    materialized, dict) else None
+                if isinstance(new_items, list) \
+                        and len(new_items) == len(self.specs):
+                    self.specs = [
+                        replace(s, brief=str(
+                            (item or {}).get("content") or s.brief))
+                        for s, item in zip(self.specs, new_items)
+                    ]
+            except Exception:
+                pass
         if self.specs:
             validate_disjoint_scopes(self.specs)
             _validate_dependencies(self.specs)
         self._by_id = {s.child_id: s for s in self.specs}
         self._deps = {s.child_id: s.depends_on for s in self.specs}
-        cfg = getattr(parent_ctx, "cfg", None)
         configured = int(getattr(cfg, "subagent_max_parallel", 3) or 3) \
             if cfg is not None else 3
         cap = int(max_workers or configured or 3)
@@ -1179,6 +1351,31 @@ class SubagentScheduler:
                     worktree_branch=branch,
                     resolution_hint=getattr(conflict, "detail", ""))
 
+    def _emit_patchback(self, spec: SubagentSpec, result: Any, files: tuple,
+                        staging: Any) -> None:
+        """Emit the structured patch-back receipt for a coding worker."""
+        if not self.emit_events:
+            return
+        conflicts = []
+        for conflict in getattr(result, "conflicts", ()) or ():
+            conflicts.append({
+                "kind": getattr(conflict, "kind", ""),
+                "path": getattr(conflict, "rel", ""),
+                "detail": getattr(conflict, "detail", ""),
+            })
+        _emit_event(self.parent_ctx, "subagent_patchback",
+                    run_id=self.run_id,
+                    parent_session_id=self.parent_ctx.session_id,
+                    child_id=spec.child_id,
+                    role=spec.role,
+                    action=str(getattr(result, "action", "") or ""),
+                    ok=bool(getattr(result, "ok", False)),
+                    files_touched=list(files or ()),
+                    worktree_branch=str(getattr(staging, "branch", "") or ""),
+                    proposal_path=str(getattr(result, "proposal_path", "") or ""),
+                    conflicts=conflicts,
+                    detail=str(getattr(result, "detail", "") or "")[:300])
+
     # ---------------------------------------------------------------- runner
     def _call_runner(self, runner: Callable[..., Any],
                      child: session_ctx.SessionContext, spec: SubagentSpec,
@@ -1229,6 +1426,7 @@ class SubagentScheduler:
             child_id=spec.child_id,
         )
         files = tuple(result.applied) if getattr(result, "applied", ()) else ()
+        self._emit_patchback(spec, result, files, staging)
         if getattr(result, "action", "") == "conflict":
             for conflict in getattr(result, "conflicts", ()):
                 self._emit_conflict(spec, conflict, getattr(staging, "branch", ""),
@@ -1321,10 +1519,25 @@ class SubagentScheduler:
             self._settle(reservation, cost_usd)
             if staging is not None:
                 try:
-                    from . import subagent_patchback as sp
-                    sp.cleanup_staging(staging)
+                    kind = str(getattr(staging, "kind", "") or "")
+                    handle = getattr(staging, "handle", None)
+                    if kind == "worktree" and handle is not None:
+                        # R4-NEW-09: remove the owned temporary
+                        # ``pedacito/sub-*`` worktree AND its branch so
+                        # completed/no-op/conflicted workers never leak temp
+                        # branches. cleanup_staging only removes the worktree.
+                        from . import worktree as worktree_mod
+                        worktree_mod.remove_session_worktree(
+                            handle, force=True, delete_branch=True)
+                    else:
+                        from . import subagent_patchback as sp
+                        sp.cleanup_staging(staging)
                 except Exception:
-                    pass
+                    try:
+                        from . import subagent_patchback as sp
+                        sp.cleanup_staging(staging)
+                    except Exception:
+                        pass
         outcome = replace(outcome, child_id=cid, attempt_id=attempt,
                           cost_usd=cost_usd, files_touched=tuple(files_touched),
                           patch_result=patch_result)

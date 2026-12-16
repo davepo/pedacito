@@ -119,19 +119,56 @@ def _which(name: str, *, environment=None) -> str:
     return shutil.which(name) or ""
 
 
+def _local_node_bin(name: str, environment) -> str | None:
+    """An existing project-local ``node_modules/.bin/<name>`` executable, or
+    None. Detection only: never invokes npm/npx and never touches the network."""
+    roots: list[Path] = []
+    for attr in ("root", "workspace_root"):
+        value = getattr(environment, attr, None) if environment is not None else None
+        if value:
+            try:
+                roots.append(Path(value))
+            except (TypeError, ValueError):
+                pass
+    for root in roots:
+        base = root / "node_modules" / ".bin"
+        if os.name == "nt":
+            # Windows CreateProcess cannot run the extensionless POSIX shim;
+            # prefer the .cmd/.bat/.exe wrappers npm creates next to it.
+            candidates = [base / (name + ext)
+                          for ext in (".cmd", ".bat", ".exe")]
+            candidates.append(base / name)
+        else:
+            candidates = [base / name]
+        for candidate in candidates:
+            try:
+                if not candidate.is_file():
+                    continue
+                if os.name != "nt" and not os.access(str(candidate), os.X_OK):
+                    continue
+                return str(candidate)
+            except OSError:
+                continue
+    return None
+
+
 def _resolve_cmd(name: str, environment) -> list[str] | None:
     """The argv prefix that invokes ``name`` offline, or None when absent.
 
-    A directly-installed binary wins; otherwise a Node tool is reached through
-    ``npx --no-install`` (never installs, never touches the network). cargo/go
-    have no npx fallback."""
+    R12-NEW-02: resolve ONLY a directly-installed binary (project-local
+    ``node_modules/.bin`` from the resolved environment, or PATH). Never fall
+    back to ``npx``: modern npm probes the registry even with ``--no-install``
+    when the package is absent, stalling an offline edit for ~70s. cargo/go
+    have the same direct-only resolution.
+    """
     direct = _which(name, environment=environment)
     if direct:
         return [direct]
     if name in ("tsc", "biome", "eslint"):
-        npx = _which("npx", environment=environment)
-        if npx:
-            return [npx, "--no-install", name]
+        local = _local_node_bin(name, environment)
+        if local:
+            return [local]
+        return None
     return None
 
 
@@ -485,7 +522,7 @@ def run_ts_gate(root, changed_files, *, cfg=None, baseline=None,
     if (root / "tsconfig.json").is_file():
         prefix = _resolve_cmd("tsc", environment)
         if prefix is None:
-            results.append(_unavailable(language, "tsc", "tsc/npx not found"))
+            results.append(_unavailable(language, "tsc", "tsc not found offline (checked node_modules/.bin and PATH)"))
         else:
             argv = prefix + ["--noEmit", "--incremental", "--pretty", "false"]
             rc, out, stopped, secs = _run_tool(
@@ -499,7 +536,7 @@ def run_ts_gate(root, changed_files, *, cfg=None, baseline=None,
     if has_biome:
         prefix = _resolve_cmd("biome", environment)
         if prefix is None:
-            results.append(_unavailable(language, "biome", "biome/npx not found"))
+            results.append(_unavailable(language, "biome", "biome not found offline (checked node_modules/.bin and PATH)"))
         else:
             argv = prefix + ["check", "--reporter=json", *js_changed]
             rc, out, stopped, secs = _run_tool(
@@ -510,7 +547,7 @@ def run_ts_gate(root, changed_files, *, cfg=None, baseline=None,
     else:
         prefix = _resolve_cmd("eslint", environment)
         if prefix is None:
-            results.append(_unavailable(language, "eslint", "eslint/npx not found"))
+            results.append(_unavailable(language, "eslint", "eslint not found offline (checked node_modules/.bin and PATH)"))
         else:
             argv = prefix + ["--format=json", *js_changed]
             rc, out, stopped, secs = _run_tool(

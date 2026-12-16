@@ -517,6 +517,7 @@ function loadReview(force) {
     const isNew = !!meta && (!S.review || meta.id !== S.review.id);
     const changed = meta ? (!!force || isNew || meta.outcome !== S.review.outcome)
                          : !!S.review;
+    const wasEditing = !!S.editing;
     S.review = meta;
     if (!meta) {
       S.diff = null;
@@ -526,6 +527,13 @@ function loadReview(force) {
       S.ui.reviewConflict = '';
       emit();
       return;
+    }
+    if (!meta.pending && wasEditing) {
+      S.editing = false;
+      S.editAfterLoad = false;
+      S.ui.editDraft = null;
+      S.ui.editError = '';
+      PDC.toast('Review already resolved (' + (meta.outcome || 'done') + '); editor closed.');
     }
     if (!changed) { emit(); return; }
     if (isNew || !meta.pending) {
@@ -869,6 +877,8 @@ function openGitDialog() {
   let previewBranch = null;
   let driftWarning = '';
   let busy = false;
+  let notGit = false;
+  let initBusy = false;
 
   const showBanner = (findings) => {
     const list = Array.isArray(findings) ? findings : [];
@@ -889,6 +899,7 @@ function openGitDialog() {
       PDC.toast((j && j.detail) || 'Git command failed.', true);
       return false;
     }
+    notGit = false;
     status = j;
     if (j.staged_tree) previewTree = j.staged_tree;
     if (typeof j.branch === 'string') previewBranch = j.branch;
@@ -897,8 +908,29 @@ function openGitDialog() {
     return true;
   };
 
-  const reload = (opts) => PDC.api('/api/git/status').then((j) => {
+  const statusUrl = () => '/api/git/status' + (stageAll.checked ? '?stage_all=1' : '');
+
+  const reload = (opts) => PDC.api(statusUrl()).then((j) => {
+    if (j) {
+      const detail = String(j.detail || '');
+      if (j.not_git || j.is_git === false
+          || (!j.ok && /not a git repository|not a git work tree/i.test(detail))) {
+        notGit = true;
+        status = null;
+        previewTree = null;
+        previewBranch = null;
+        driftWarning = '';
+        render();
+        return false;
+      }
+    }
+    if (j && !j.ok) {
+      const detail = String(j.detail || '');
+      PDC.toast(detail || 'Git command failed.', true);
+      return false;
+    }
     if (j && j.ok) {
+      notGit = false;
       if (!(opts && opts.keepDrift)) driftWarning = '';
       if (opts && Object.prototype.hasOwnProperty.call(opts, 'tree')) previewTree = opts.tree;
       else previewTree = j.staged_tree || null;
@@ -916,7 +948,10 @@ function openGitDialog() {
   const post = (path, payload, clearMessage) => {
     if (busy) return;
     busy = true;
-    PDC.api(path, payload).then((j) => {
+    const bodyPayload = Object.assign({}, payload, {
+      stage_all: !!stageAll.checked,
+    });
+    PDC.api(path, bodyPayload).then((j) => {
       busy = false;
       if (j && j.ok) {
         driftWarning = '';
@@ -931,22 +966,25 @@ function openGitDialog() {
     });
   };
 
+  stageAll.addEventListener('change', () => {
+    if (notGit) return;
+    if (busy) return;
+    driftWarning = '';
+    reload();
+  });
+
   const doCommit = (allowSecrets) => {
     if (busy) return;
     const message = String(msg.value || '').trim();
+    // W030: bind approval to canonical (branch, staged_tree); the dead
+    // expected_staged_tree / expected_branch duplicate fields are removed.
     const payload = {
       message: message,
       allow_secrets: !!allowSecrets,
       stage_all: !!stageAll.checked,
+      staged_tree: previewTree,
+      branch: previewBranch,
     };
-    if (!stageAll.checked && previewTree !== null) {
-      payload.staged_tree = previewTree;
-      payload.expected_staged_tree = previewTree;
-    }
-    if (previewBranch !== null) {
-      payload.branch = previewBranch;
-      payload.expected_branch = previewBranch;
-    }
     busy = true;
     PDC.api('/api/git/commit', payload).then((j) => {
       busy = false;
@@ -965,7 +1003,7 @@ function openGitDialog() {
           ? 'Los archivos preparados cambiaron desde la vista previa. Revisa los archivos preparados y hallazgos actualizados abajo y vuelve a confirmar Commit.'
           : 'Staged files changed since preview. Review the refreshed staged files and findings below, then confirm Commit again.';
         driftWarning = (j.detail ? j.detail + ' ' : '') + fallbackDrift;
-        const nextTree = j.staged_tree || null;
+        const nextTree = (stageAll.checked ? (j.projected_tree || j.staged_tree) : j.staged_tree) || null;
         const nextBranch = typeof j.branch === 'string' ? j.branch : previewBranch;
         previewTree = nextTree;
         previewBranch = nextBranch;
@@ -998,7 +1036,7 @@ function openGitDialog() {
   const draft = () => {
     if (busy) return;
     busy = true;
-    PDC.api('/api/git/commit', { draft_only: true }).then((j) => {
+    PDC.api('/api/git/commit', { draft_only: true, stage_all: !!stageAll.checked }).then((j) => {
       busy = false;
       if (!j || !j.ok) {
         PDC.toast((j && j.detail) || 'Could not draft a commit message.', true);
@@ -1037,6 +1075,42 @@ function openGitDialog() {
 
   function render() {
     clear(body);
+    if (notGit) {
+      const es = PDC.lang === 'es';
+      body.appendChild(h('div', { class: 'note-box', id: 'gitNotRepoState' },
+        h('b', { text: es ? 'No es un repositorio Git' : 'Not a Git repository' }),
+        h('div', { class: 'muted small-text', style: 'margin-top:4px',
+          text: es
+            ? 'Esta carpeta todavía no tiene Git. Inicialízalo para preparar archivos, revisar secretos y hacer commits locales.'
+            : 'This folder is not under Git yet. Initialize a local repository to stage files, scan for secrets and commit locally.' })));
+      body.appendChild(h('div', { class: 'row', style: 'margin-top:8px' },
+        h('button', { class: 'small primary', id: 'gitInitBtn',
+          disabled: initBusy,
+          text: initBusy
+            ? (es ? 'Inicializando\u2026' : 'Initializing\u2026')
+            : (es ? 'Inicializar Git' : 'Initialize Git repository'),
+          onclick: () => {
+            if (initBusy) return;
+            initBusy = true;
+            render();
+            PDC.api('/api/git/init', {}).then((j) => {
+              initBusy = false;
+              if (!j || !j.ok) {
+                PDC.toast((j && j.detail) || 'Could not initialize Git repository.', true);
+                render();
+                return;
+              }
+              if (!(typeof j.branch === 'string')) previewBranch = null;
+              apply(j);
+              PDC.toast(es ? 'Repositorio Git inicializado.' : 'Git repository initialized.');
+            }, () => {
+              initBusy = false;
+              PDC.toast('Could not initialize Git repository.', true);
+              render();
+            });
+          } })));
+      return;
+    }
     if (!status) {
       body.appendChild(h('div', { class: 'tip', text: 'Loading git status\u2026' }));
       return;
@@ -1137,7 +1211,7 @@ function openCheckpointsDialog() {
     diff = null;
     renderBody();
     PDC.api('/api/checkpoints/diff?id=' + encodeURIComponent(selected)
-      + '&against=' + against).then((j) => {
+      + '&against=' + against + '&summary=1').then((j) => {
       if (j._status !== 200) {
         diff = null;
         renderBody();
@@ -1227,14 +1301,17 @@ function openCheckpointsDialog() {
           ? 'Base: parent \u21C4' : 'Base: workspace \u21C4',
         title: 'toggle the diff base',
         onclick: () => { against = against === 'parent' ? 'workspace' : 'parent'; diff = null; loadDiff(); } }),
-      h('button', { class: 'small danger', text: '\u21BA Restore Entire Workspace',
+      h('button', { class: 'small danger', text: '\u21BA ' + PDC.t('gui.cp.restore_all', null, 'Restore Entire Workspace'),
         onclick: () => {
-          const extNote = extPending.length
-            ? ('\n\nAlso reverts ' + extPending.length + ' pending external file write(s).')
-            : '';
-          PDC.confirm('Restore the whole workspace to ' + cp.id + '?\n\n'
+          let msg = PDC.t('gui.cp.restore_all_confirm', { id: cp.id },
+            'Restore the whole workspace to ' + cp.id + '?\n\n'
             + 'Dirty changes are saved in a safety checkpoint first. Files '
-            + 'created after that checkpoint are removed.' + extNote, 'Restore', true)
+            + 'created after that checkpoint are removed.');
+          if (extPending.length) {
+            msg += '\n\n' + PDC.t('gui.cp.restore_all_ext', { n: extPending.length },
+              'Also reverts ' + extPending.length + ' pending external file write(s).');
+          }
+          PDC.confirm(msg, PDC.t('common.restore', null, 'Restore'), true)
             .then((ok) => { if (ok) restoreCheckpoint(cp.id, null).then(loadDiff); });
         } }),
       h('button', { class: 'small primary', text: '\u2442 Branch Prompt From Here',
@@ -1246,11 +1323,30 @@ function openCheckpointsDialog() {
     }
     const files = h('div', { class: 'cp-files' });
     const pre = h('pre', { class: 'cp-diff' });
+    const emptyDiffMsg = diff.summary_only
+      ? ('Select a file above to load its diff (' + (diff.total_files || diff.count || (diff.files || []).length) + ' files changed).')
+      : (diff.diff || 'No differences against ' + against + '.');
     const showFile = (f) => {
       Array.from(files.children).forEach((row) => row.classList.remove('on'));
       if (f && f.row) f.row.classList.add('on');
-      pre.textContent = f ? (f.diff || '(binary file or no textual diff)')
-        : (diff.diff || 'No differences against ' + against + '.');
+      if (!f) { pre.textContent = emptyDiffMsg; return; }
+      if (f.lazy && !f.diff) {
+        pre.textContent = 'Loading diff for ' + f.path + '\u2026';
+        PDC.api('/api/checkpoints/diff?id=' + encodeURIComponent(cp.id)
+          + '&against=' + against + '&file=' + encodeURIComponent(f.path)).then((j) => {
+          if (j && j.ok) {
+            f.diff = j.diff || '';
+            f.added = j.added || 0;
+            f.removed = j.removed || 0;
+            f.lazy = false;
+            pre.textContent = f.diff || '(binary file or no textual diff)';
+          } else {
+            pre.textContent = (j && j.detail) || 'Could not load file diff.';
+          }
+        });
+        return;
+      }
+      pre.textContent = f.diff || '(binary file or no textual diff)';
     };
     files.appendChild(h('button', { class: 'cp-file-all small', text: 'All files ('
       + (diff.changed_files || []).length + ')', onclick: () => showFile(null) }));
@@ -1262,17 +1358,18 @@ function openCheckpointsDialog() {
       row.appendChild(h('span', { class: 'cp-path mono ellip', text: f.path }));
       row.appendChild(h('span', { class: 'muted small-text',
         text: '+' + (f.added || 0) + ' / -' + (f.removed || 0) }));
-      row.appendChild(h('button', { class: 'small', text: 'Restore Selected File',
+      row.appendChild(h('button', { class: 'small', text: PDC.t('gui.cp.restore_selected', null, 'Restore Selected File'),
         onclick: (e) => {
           e.stopPropagation();
-          PDC.confirm('Restore only \u201c' + f.path + '\u201d from ' + cp.id + '?',
-            'Restore file', true).then((ok) => {
+          PDC.confirm(PDC.t('gui.cp.restore_selected_confirm', { path: f.path, id: cp.id },
+              'Restore only \u201c' + f.path + '\u201d from ' + cp.id + '?'),
+            PDC.t('gui.cp.restore_file', null, 'Restore file'), true).then((ok) => {
               if (ok) restoreCheckpoint(cp.id, [f.path]).then(loadDiff);
             });
         } }));
       files.appendChild(row);
     });
-    pre.textContent = diff.diff || 'No differences against ' + against + '.';
+    pre.textContent = emptyDiffMsg;
     body.appendChild(files);
     body.appendChild(pre);
   }
@@ -1283,8 +1380,8 @@ function openCheckpointsDialog() {
       || (S.cp.items.length ? S.cp.items[S.cp.items.length - 1].id : '');
     loadDiff();
   });
-  cpModal = PDC.modal('Checkpoints / Undo', body,
-    [{ label: 'Close' }], { wide: true });
+  cpModal = PDC.modal(PDC.t('gui.cp.title', null, 'Checkpoints / Undo'), body,
+    [{ label: PDC.t('common.close', null, 'Close') }], { wide: true });
 }
 
 
@@ -1300,15 +1397,22 @@ function openArena() {
 
   const fillProfiles = () => {
     const s = S.status || {};
-    const names = s.profiles || [];
+    const cal = s.calibration || {};
+    const allNames = (s.profiles || []).filter((n) => !(cal[n] && cal[n].is_image_model));
+    const localNames = allNames.filter((n) => !(cal[n] && cal[n].is_hosted));
+    const ordered = localNames.concat(allNames.filter((n) => !!(cal[n] && cal[n].is_hosted)));
     const models = s.profile_models || {};
     [selA, selB].forEach((sel, i) => {
       clear(sel);
       sel.appendChild(h('option', { value: '',
         text: '(active' + (s.profile ? ': ' + s.profile : '') + ')' }));
-      names.forEach((n) => sel.appendChild(h('option', { value: n,
-        text: n + (models[n] ? ' \u00b7 ' + models[n] : '') })));
-      if (names.length > i) sel.value = names[i];
+      ordered.forEach((n) => {
+        const tag = (cal[n] && cal[n].is_hosted) ? ' [hosted]' : '';
+        sel.appendChild(h('option', { value: n,
+          text: n + (models[n] ? ' \u00b7 ' + models[n] : '') + tag }));
+      });
+      if (localNames.length > i) sel.value = localNames[i];
+      else if (ordered.length > i) sel.value = ordered[i];
     });
   };
   const spec = (sel) => sel.value || (S.status.profile || S.status.model || '');
@@ -1831,6 +1935,9 @@ function DiffPane() {
             <button class=${'small' + (unified ? '' : ' on')} onClick=${() => setDiffMode('split')}>${PDC.t('gui.diff.side_by_side', null, 'Side by side')}</button>
             <button class=${'small' + (unified ? ' on' : '')} onClick=${() => setDiffMode('unified')}>${PDC.t('gui.diff.unified', null, 'Unified')}</button>
           </span>
+          <button type="button" class="small ghost" id="diffPopoutBtn"
+                  title=${PDC.t('gui.popout.diff', null, 'Pop out Diff Review')}
+                  onClick=${() => PDC.popout('diff', 'Diff Review')}>\u2B08</button>
           ${pending ? html`
             <button class="small" id="editBtn" hidden=${!R.partial_ok} disabled=${!!S.ui.reviewBusy || !!S.ui.editSaving}
                     title=${PDC.t('gui.diff.edit_title', null, 'edit the proposed code for the selected file by hand before accepting')}
@@ -1958,8 +2065,8 @@ function DiffPane() {
                         onClick=${copyTargetText}>${PDC.t('gui.msg.copy', null, 'Copy')}</button>
               </span>
             </div>
-            <div class="code" hidden=${S.editing}>${uniRows}</div>
-            <textarea id="editBox" dir="auto" spellcheck="false" hidden=${!S.editing} disabled=${!!S.ui.editSaving}
+            <div class="code" hidden=${!!(pending && S.editing)}>${uniRows}</div>
+            <textarea id="editBox" dir="auto" spellcheck="false" hidden=${!(pending && S.editing)} disabled=${!!S.ui.editSaving}
                       value=${activeDraft}
                       onInput=${(e) => {
                         const v = e.target.value;
@@ -1989,8 +2096,8 @@ function DiffPane() {
                         onClick=${copyTargetText}>${PDC.t('gui.msg.copy', null, 'Copy')}</button>
               </span>
             </div>
-            <div class="code" ref=${newRef} hidden=${S.editing}>${newRows}</div>
-            <textarea id="editBox" dir="auto" spellcheck="false" hidden=${!S.editing} disabled=${!!S.ui.editSaving}
+            <div class="code" ref=${newRef} hidden=${!!(pending && S.editing)}>${newRows}</div>
+            <textarea id="editBox" dir="auto" spellcheck="false" hidden=${!(pending && S.editing)} disabled=${!!S.ui.editSaving}
                       value=${activeDraft}
                       onInput=${(e) => {
                         const v = e.target.value;

@@ -375,16 +375,21 @@ def _review(root: Path, results, task: str, cfg, backup_dir, stamp: str,
         print(f"  {detail}", file=sys.stderr)
         # The sign-off is the Task's write: record its checkpoint now, so the
         # next run branches from exactly what the user accepted.
-        try:
-            checkpoints_mod.create_checkpoint(
-                root, f"review: {task[:180]}", mode="task")
-        except Exception as e:
-            workspace.log_event(root, f"review checkpoint skipped: {e}", "WARN")
+        checkpoints_mod.record_checkpoint(
+            root, f"review: {task[:180]}", mode="task",
+            enabled=bool(getattr(cfg, "checkpoints", True)),
+            prefix="review checkpoint",
+            on_error=lambda message: workspace.log_event(
+                root, f"review checkpoint skipped: {message}", "WARN"))
         # A reviewer may sign off on only some files (the GUI can), dropping
         # the rest from `diffs`; only those were written.
-        written = {d.rel for d in diffs}
+        written = {
+            fileio.path_key(d.rel, root=root)
+            for d in diffs
+            if not getattr(d, "removed_source", False)
+        }
         return [replace(r, message="applied via review")
-                if r.ok and r.file in written
+                if r.ok and fileio.path_key(r.file, root=root) in written
                 else replace(r, message="not written (left out of the review)")
                 if r.ok else r
                 for r in results]
@@ -979,8 +984,20 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
             # baseline is recorded here and the accepted review adds its child.
             if writes:
                 _svc._recover_atomic(root, cfg)
-            pre_entry = _svc._checkpoint_task(
-                root, cfg, task, "pre")
+            try:
+                pre_entry = _svc._checkpoint_task(
+                    root, cfg, task, "pre", required=writes)
+            except checkpoints_mod.CheckpointRequiredError as exc:
+                msg = str(exc)
+                print(f"\nERROR: {msg}", file=sys.stderr)
+                try:
+                    workspace.log_event(root, f"ERROR: {msg}", "ERROR")
+                except Exception:
+                    pass
+                _svc._journal_close(cfg, status="failed")
+                return TaskResult([], msg, False, [], idx, None, [],
+                                  ok=False, settled=False,
+                                  no_change_needed=False)
         if not getattr(cfg, "_auto_step", 0):
             # Standalone task (ask/chat/eval): no outer loop owns the static or
             # contract baseline, so drop any leftover one and let _run_task_once
@@ -1021,7 +1038,44 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
         hybrid = None
         if ((apply or review) and not is_repair and answer_system is None
                 and not interleaved and _svc.hybrid_active(cfg)):
-            hybrid = _svc._hybrid_stage1(root, cfg, client, agent, idx, task)
+            # W057: preflight the architect planning prompt before model swap
+            # or warmup so an oversized prompt never dispatches to the architect.
+            _arch_ok = True
+            try:
+                from ... import roles as _roles_mod
+                from ..answer import preflight_context_budget as _preflight_ctx
+                from ..planner import _HYBRID_SYSTEM as _ARCH_SYS
+                _arch_cfg = _roles_mod.resolve_model_config(
+                    cfg,
+                    str(getattr(cfg, "architect_provider", "") or "").strip(),
+                    str(getattr(cfg, "architect_model", "") or "").strip(),
+                ) or cfg
+                try:
+                    _arch_map, _ = (agent._map(task) if agent is not None
+                                    else idx.map_for_prompt(_arch_cfg, task=task))
+                except Exception:
+                    _arch_map = ""
+                _arch_msgs = [
+                    {"role": "system", "content": _ARCH_SYS},
+                    {"role": "user", "content":
+                     f"TASK:\n{task}\n\nPROJECT MAP:\n{_arch_map}\n\n"
+                     "Write the HYBRID_BLUEPRINT for this task now."},
+                ]
+                _preflight_ctx(
+                    _arch_cfg, None, _arch_msgs,
+                    int(getattr(_arch_cfg, "max_tokens_plan", 2000) or 2000),
+                    phase="planning", task=task,
+                    min_reply_tokens=256, allow_shrink_reply=True,
+                )
+            except LLMError as _arch_exc:
+                _arch_ok = False
+                print(f"[hybrid] architect preflight refused "
+                      f"({str(_arch_exc).splitlines()[0][:120]}); the editor runs alone",
+                      file=sys.stderr)
+            except Exception:
+                _arch_ok = True
+            if _arch_ok:
+                hybrid = _svc._hybrid_stage1(root, cfg, client, agent, idx, task)
         saved_mode = getattr(cfg, "answer_mode", "")
         if hybrid is not None:
             # Stage 1 -> 2 handoff: give the editor's server the VRAM, then
@@ -1419,6 +1473,29 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                           settled=False, no_change_needed=False)
     print("\n--- looking things up ---", file=sys.stderr)
     cfg._task_refusals = []       # guard refusals of THIS attempt (BUG-03)
+    _prev_review_mode = getattr(cfg, "_review_mode", False)
+    _prev_dry_run_mode = getattr(cfg, "_dry_run_mode", False)
+    _prev_review_staged = getattr(cfg, "_review_staged_edits", None)
+    cfg._review_mode = bool(review)
+    cfg._dry_run_mode = bool(not apply and not review)
+    cfg._review_staged_edits = {} if review else None
+    try:
+        return _run_task_once_body(
+            root, cfg, client, agent, idx, task, apply=apply, review=review,
+            answer_system=answer_system, is_repair=is_repair, when=when,
+            wants_write=wants_write, backup_dir=backup_dir,
+            t_started=t_started, usage0=usage0)
+    finally:
+        cfg._review_mode = _prev_review_mode
+        cfg._dry_run_mode = _prev_dry_run_mode
+        cfg._review_staged_edits = _prev_review_staged
+
+
+def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
+                        apply: bool, review: bool,
+                        answer_system: str | None, is_repair: bool,
+                        when: str, wants_write: bool, backup_dir,
+                        t_started: float, usage0) -> TaskResult:
     gathered = agent.gather(task, backup_dir=backup_dir, is_repair=is_repair)
     blueprint = str(getattr(cfg, "_hybrid_blueprint", "") or "")
     if blueprint:
@@ -1433,6 +1510,48 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
     # the deepclitest pattern -- produces no answer-phase edit blocks, and
     # its mutations used to bypass post-edit verification entirely.
     gather_mut = list(getattr(cfg, "_task_mutations", None) or ())
+    if review and gather_mut:
+        # Defense-in-depth rollback guard (R1-NEW-01, R4-NEW-04): if anything
+        # mutated disk during gather in Diff Review mode, capture its diff into
+        # `_review_staged_edits` and revert disk to the pre-gather baseline so
+        # Reject leaves disk untouched and Accept never double-applies.
+        import hashlib as _hashlib
+        from ...edits._common import _unified_diff
+        staged_map = getattr(cfg, "_review_staged_edits", None)
+        if not isinstance(staged_map, dict):
+            staged_map = {}
+            cfg._review_staged_edits = staged_map
+        root_resolved = Path(root).resolve()
+        for rel in gather_mut:
+            key = fileio.path_key(rel, root=root_resolved)
+            if key in staged_map:
+                continue
+            target_p = root_resolved / rel
+            bak_p = (Path(backup_dir) / rel) if backup_dir is not None else None
+            before_txt = ""
+            sha = ""
+            if bak_p is not None and bak_p.is_file():
+                try:
+                    before_txt, _ = fileio.read(bak_p, errors="replace")
+                    sha = _hashlib.sha256(before_txt.encode("utf-8")).hexdigest()
+                except OSError:
+                    before_txt, sha = "", ""
+            if target_p.is_file():
+                try:
+                    after_txt, _ = fileio.read(target_p, errors="replace")
+                except OSError:
+                    continue
+                diff = _unified_diff(before_txt, after_txt, f"a/{rel}", f"b/{rel}")
+                staged_map[key] = Result(
+                    True, rel, "staged from pre-review write (dry run)",
+                    diff, before_txt, after_txt, sha,
+                    whole_file=bool(before_txt))
+        if backup_dir is not None:
+            idx = _svc._restore_backups(root, cfg, backup_dir, idx)
+            backup_dir = workspace.new_backup_dir(root, when, unique=True)
+            cfg._backup_dir = backup_dir
+        gather_mut = []
+        cfg._task_mutations = []
     gather_refused = list(getattr(cfg, "_task_refusals", None) or ())
     gather_gate = (_svc._lsp_gate_begin(root, cfg, gather_mut, written=True)
                    if gather_mut else None)
@@ -1708,9 +1827,10 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                                           f"block(s) ({files}); treated as a "
                                           f"refusal to edit", "WARN")
                 reply = _mark_fabricated(reply)
+    staged_map = getattr(cfg, "_review_staged_edits", None) or {}
     if not incremental and not structured and not results \
             and not _svc._is_noop(reply) \
-            and not contradicted and not gather_mut:
+            and not contradicted and not gather_mut and not staged_map:
         # Zero edit blocks: one bounded recovery (honour read tool-calls or
         # re-ask with the edit protocol). Skipped for no-op replies ("already
         # complete") and refusals, which are coherent about doing nothing,
@@ -1753,7 +1873,8 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
             reply = _mark_fabricated(reply)
     if (not incremental and not structured and not results
             and not contradicted and not fabricated
-            and not _svc._is_noop(reply) and not gather_mut):
+            and not _svc._is_noop(reply) and not gather_mut
+            and not staged_map):
         # A "no changes" declaration is a decision, not a parse failure, and
         # a gather-only run wrote its changes with tool actions instead of
         # blocks -- neither belongs in the log as an ERROR.
@@ -1805,7 +1926,26 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
     settled = False
     no_change_needed = False
     if review:
-        if not parse_edits(reply):
+        if staged_map:
+            ans_ok_keys = {
+                fileio.path_key(r.file, root=root)
+                for r in results
+                if getattr(r, "ok", False) and r.file
+            }
+            extra = [
+                sr for k, sr in staged_map.items()
+                if k not in ans_ok_keys
+            ]
+            if extra:
+                extra_keys = {
+                    fileio.path_key(sr.file, root=root) for sr in extra
+                }
+                results = [
+                    r for r in results
+                    if getattr(r, "ok", False)
+                    or fileio.path_key(r.file, root=root) not in extra_keys
+                ] + extra
+        if not parse_edits(reply) and not staged_map:
             print("\n  The model proposed no edits.", file=sys.stderr)
         results = _svc._review(root, results, task, cfg, backup_dir, when,
                           clauses=clauses, clause_texts=clause_texts)
@@ -1834,9 +1974,11 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
 
     changed: list[str] = []
     if settled:
+        from ...edits.validate_targets import is_external_edit_target
+        root_resolved = Path(root).resolve()
         reindex: list[str] = []
         for r in results:
-            if not r.ok:
+            if not r.ok or str(getattr(r, "message", "") or "").startswith("not written"):
                 continue
             if getattr(r, "deleted", False):
                 # A deleted file leaves the index for good; it must not join
@@ -1845,6 +1987,9 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
                     idx.forget(r.file)
                 except Exception:
                     pass
+                continue
+            if is_external_edit_target(root_resolved, r.file):
+                changed.append(r.file)
                 continue
             reindex.append(r.file)
             changed.append(r.file)

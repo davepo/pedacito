@@ -713,10 +713,15 @@ process.env.PEDACITO_PYTHON = "/custom/py";
 const argv = buildArgv(".");
 assert.equal(argv[0], "/custom/py");
 
-// W043: forward-compatible minor version allowed, major mismatch rejected
+// W043: same-major additive minors accepted in both directions; major
+// mismatch and malformed versions rejected identically to the Python SDK.
 checkProtocol("0.6.0");
+checkProtocol("0.5.2");
 checkProtocol("0.4.0");
-assert.throws(() => checkProtocol("1.0.0"), ProtocolMismatchError);
+for (const bad of ["1.0.0", "0.5.2-beta", "0.5.foo", "0.5.2.1",
+                   "0x.5", "0.6.0-extra", "v0.5.2", "", "nonsense"]) {{
+  assert.throws(() => checkProtocol(bad), ProtocolMismatchError, bad);
+}}
 
 const client = new PedacitoClient(".", {{ argv: [{json.dumps(sys.executable)}, {json.dumps(str(fake_srv))}] }});
 const hello1 = await client.start();

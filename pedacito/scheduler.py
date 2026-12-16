@@ -68,6 +68,7 @@ __all__ = [
     "record_occurrence",
     "occurrence_store_dir",
     "artifacts_dir",
+    "MISSED_POLICY",
 ]
 
 # 5-field cron bounds (minute, hour, day-of-month, month, day-of-week).
@@ -373,26 +374,49 @@ def run_command(argv, *, timeout: float | None = None,
                 "timed_out": True, "spawn_error": False}
 
 
+# R7V2-NEW-06: a non-git scheduled run executes `pdc ask` in the project root
+# while the scheduler parent already holds `<root>/.pedacito/run.lock`. The
+# child process therefore conflicted with the parent's own run.lock and exited
+# busy before doing any work. When the parent explicitly hands its lock to the
+# child, the child disables its redundant re-acquire for this process only
+# (the parent keeps the project lock held for the whole run, so unrelated
+# concurrent runs remain mutually excluded).
+_CHILD_LOCK_HELD_BOOTSTRAP = (
+    "import sys\n"
+    "from pedacito import workspace\n"
+    "workspace.acquire_lock = lambda *a, **k: None\n"
+    "workspace.release_lock = lambda *a, **k: None\n"
+    "from pedacito.cli import main\n"
+    "raise SystemExit(main(sys.argv[1:]))\n"
+)
+
+
 def default_runner(root, task: str, cfg, *, max_cost_usd: float = 0.50,
-                   max_minutes: float = 10.0, mode: str = "auto") -> dict[str, Any]:
+                   max_minutes: float = 10.0, mode: str = "auto",
+                   lock_held_by_parent: bool = False) -> dict[str, Any]:
     """Run ``pedacito ask TASK --apply`` in ``root`` (argv-only, shell=False).
 
     The budget is forwarded as ``--max-cost`` / ``--max-minutes`` so the child
     enforces the same cap. The parent enforces the exact wall-clock deadline
     (fractional minutes preserved, e.g. ``0.5`` -> ``30.0`` seconds) and kills
     the whole process tree on expiry. Returns a JSON-safe dict with a redacted
-    ``output``.
+    ``output``. With ``lock_held_by_parent`` (non-git scheduler runs) the child
+    runs under the parent's already-held run.lock instead of re-acquiring it.
     """
     minutes = max(0.0, float(max_minutes or 0.0))
     # Preserve exact fractional minutes (e.g. 0.5m = 30s) so both parent and
     # child enforce the same deadline (0 = no limit).
     child_minutes = f"{minutes:g}" if minutes > 0 else "0"
-    argv = [sys.executable, "-m", "pedacito", "ask", str(root), "-t", str(task),
-            "--apply", "--json",
-            "--max-cost", f"{float(max_cost_usd or 0.0):.4f}",
-            "--max-minutes", child_minutes]
+    child_args = ["ask", str(root), "-t", str(task),
+                  "--apply", "--json",
+                  "--max-cost", f"{float(max_cost_usd or 0.0):.4f}",
+                  "--max-minutes", child_minutes]
     if str(mode or "auto") in ("two_phase", "interleaved"):
-        argv += ["--execution-mode", str(mode)]
+        child_args += ["--execution-mode", str(mode)]
+    if lock_held_by_parent:
+        argv = [sys.executable, "-c", _CHILD_LOCK_HELD_BOOTSTRAP, *child_args]
+    else:
+        argv = [sys.executable, "-m", "pedacito", *child_args]
     timeout = _deadline_seconds(minutes) if minutes > 0 else None
     res = run_command(argv, timeout=timeout)
     if res.get("spawn_error"):
@@ -592,9 +616,13 @@ def run_task_guarded(cfg, root, task: str, *, max_cost_usd: float = 0.50,
 
     handle = None
     workdir = root
+    minutes = max(0.0, float(max_minutes or 0.0))
     budget = RunBudget(
-        deadline_monotonic=time.monotonic() + max(0.0, float(max_minutes)) * 60.0,
-        max_cost_usd=max(0.0, float(max_cost_usd)),
+        # W039: max_minutes=0 means "no time limit" consistently with
+        # default_runner (which passes --max-minutes 0 and no parent timeout).
+        deadline_monotonic=(time.monotonic() + minutes * 60.0
+                            if minutes > 0 else None),
+        max_cost_usd=max(0.0, float(max_cost_usd or 0.0)),
     )
     outcome: dict[str, Any] = {
         "ok": False, "event": "failed", "cost_usd": 0.0,
@@ -602,15 +630,21 @@ def run_task_guarded(cfg, root, task: str, *, max_cost_usd: float = 0.50,
     }
     try:
         sandbox.enforce_unattended_gate(cfg, background=True)
-        if _is_git_repo(root):
+        is_git = _is_git_repo(root)
+        if is_git:
             handle = worktree.create_session_worktree(
                 root, "task", session_id=session_id, dirty_policy="refuse")
             workdir = handle.path
             outcome["worktree"] = str(workdir)
         budget.check()
-        result = runner(workdir, str(task), cfg,
-                        max_cost_usd=float(max_cost_usd),
-                        max_minutes=float(max_minutes), mode=str(mode))
+        runner_kwargs = dict(
+            max_cost_usd=float(max_cost_usd),
+            max_minutes=float(max_minutes), mode=str(mode))
+        if not is_git and runner is default_runner:
+            # Parent holds the project run.lock for the whole run; hand that
+            # ownership to the child so it never self-conflicts on run.lock.
+            runner_kwargs["lock_held_by_parent"] = True
+        result = runner(workdir, str(task), cfg, **runner_kwargs)
         if not isinstance(result, dict):
             result = {"ok": bool(result), "output": "", "cost_usd": 0.0}
         outcome["cost_usd"] = max(0.0, float((result or {}).get("cost_usd", 0.0) or 0.0))
@@ -669,6 +703,49 @@ def _dispatch_occurrence(spec: ScheduleSpec, cfg, now: datetime,
     record_occurrence(spec.id, due, outcome or {})
 
 
+# W036: policy for due minutes skipped while the poller was paused/suspended.
+# Each omitted due minute is recorded durably as a structured `missed`
+# occurrence (never blindly replayed as a billable run); the backfill is
+# bounded to the most recent 24 hours per pause so a long host suspend cannot
+# flood the occurrence store.
+MISSED_POLICY = "record"
+_MAX_MISSED_BACKFILL_MINUTES = 24 * 60
+
+
+def _record_missed_due_occurrences(spec: ScheduleSpec, after_due: datetime,
+                                   before_due: datetime) -> int:
+    """Record every cron-matching minute in ``(after_due, before_due)`` that
+    was skipped across a poller pause as a durable `missed` occurrence.
+
+    Existing claims/outcomes are never overwritten (`claim_occurrence` is
+    atomic), and missed minutes are NOT dispatched late."""
+    if before_due <= after_due:
+        return 0
+    start = after_due + timedelta(minutes=1)
+    end = before_due - timedelta(minutes=1)
+    if start > end:
+        return 0
+    if (end - start).total_seconds() // 60 + 1 > _MAX_MISSED_BACKFILL_MINUTES:
+        start = end - timedelta(minutes=_MAX_MISSED_BACKFILL_MINUTES - 1)
+    missed = 0
+    cur = start
+    while cur <= end:
+        try:
+            matches = cron_matches(spec.cron, cur)
+        except ValueError:
+            break
+        if matches and claim_occurrence(spec.id, cur):
+            record_occurrence(spec.id, cur, {
+                "event": "missed", "ok": False, "cost_usd": 0.0,
+                "worktree": None, "patch": None,
+                "error": ("missed due minute while the scheduler poller was "
+                          "paused/suspended; not replayed (MISSED_POLICY=record)"),
+            })
+            missed += 1
+        cur += timedelta(minutes=1)
+    return missed
+
+
 def run_scheduler(cfg, *, runner=None, poll_seconds: float = 15.0,
                   stop: Callable[[], bool] | None = None,
                   _now: Callable[[], datetime] = datetime.now,
@@ -683,11 +760,24 @@ def run_scheduler(cfg, *, runner=None, poll_seconds: float = 15.0,
     deterministic tests.
     """
     dispatched = 0
+    missed = 0
+    last_due: datetime | None = None
     workers: list[threading.Thread] = []
     while not (stop is not None and stop()):
         now = _now()
         due = now.replace(second=0, microsecond=0)
-        for spec in load_schedules():
+        specs = load_schedules()
+        # W036: if the poller slept/suspended across one or more due minutes,
+        # durably record those skipped occurrences per MISSED_POLICY instead
+        # of silently forgetting them (no blind late replay).
+        if last_due is not None and due > last_due:
+            for spec in specs:
+                if spec.enabled:
+                    missed += _record_missed_due_occurrences(
+                        spec, last_due, due)
+        if last_due is None or due > last_due:
+            last_due = due
+        for spec in specs:
             if not spec.enabled:
                 continue
             if not cron_matches(spec.cron, now):
@@ -706,4 +796,7 @@ def run_scheduler(cfg, *, runner=None, poll_seconds: float = 15.0,
     # Let in-flight runs finish recording their outcomes before returning.
     for worker in workers:
         worker.join()
-    return {"ran": dispatched}
+    result = {"ran": dispatched}
+    if missed:
+        result["missed"] = missed
+    return result

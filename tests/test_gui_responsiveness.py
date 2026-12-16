@@ -130,10 +130,10 @@ def test_live_drawer_scroll_is_frame_throttled():
 
 
 def test_terminal_batches_lines_and_caps_replay():
-    app = _read("app.js")
-    assert "this.frag = document.createDocumentFragment();" in app
-    assert "this.el.appendChild(this.frag);" in app
-    assert "if (text && text.length > 65536) text = text.slice(-65536);" in app
+    dialogs = _read("views/dialogs.js")
+    assert "this.frag = document.createDocumentFragment();" in dialogs
+    assert "this.el.appendChild(this.frag);" in dialogs
+    assert "if (text && text.length > 65536) text = text.slice(-65536);" in dialogs
 
 
 def test_foldmsg_memoizes_line_count():

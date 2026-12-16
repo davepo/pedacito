@@ -45,11 +45,9 @@ import sys
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
-from typing import Any
 from urllib.parse import urlparse
-
-from . import channels
 
 __all__ = [
     "PAIRING_CODE_LENGTH",
@@ -85,12 +83,26 @@ PAIRING_RATE_CAPACITY = 5
 PAIRING_RATE_WINDOW_S = 300.0
 API_RATE_CAPACITY = 120
 API_RATE_WINDOW_S = 60.0
+# Static shell assets and Service-Worker precache fetches are public and
+# bursty (one paired PWA load fetches ~55 modules/CSS plus the whole SHELL
+# precache list). They get a separate, much wider bucket so they never drain
+# the 120/min API budget (R9-NEW-01).
+STATIC_RATE_CAPACITY = 1200
+STATIC_RATE_WINDOW_S = 60.0
 
 # Unambiguous pairing alphabet: no 0/O, 1/I/L.
 _PAIRING_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 _ALLOWED_DECISIONS = ("allow", "allow_once", "allow_run", "allow_session",
                       "allow_always", "allow_project", "deny")
+
+# W049: bounded idempotency receipts for remote permission decisions. A phone
+# that loses connectivity after POSTing a decision may retry the same
+# request_id/decision; the retry must confirm the applied decision without
+# double-applying it, while a conflicting decision for the same request must be
+# rejected with 409.
+PERMISSION_RECEIPT_CAPACITY = 1024
+PERMISSION_RECEIPT_TTL_S = 3600.0
 
 # Clear re-pair instructions for a rejected one-time pairing code (W048). The
 # code itself is never echoed back, so it cannot leak into logs or shell caches.
@@ -312,6 +324,13 @@ class RemoteTokenStore:
                 self._revoked.pop(token_id, None)
         return True
 
+    def csrf_for(self, token: str) -> str:
+        """The CSRF value bound to a valid token (empty when malformed)."""
+        parsed = self._parse(token)
+        if parsed is None or not self.validate(token):
+            return ""
+        return self._csrf_for(parsed[0])
+
     def validate_csrf(self, token: str, csrf: str | None) -> bool:
         if not self.validate(token):
             return False
@@ -437,10 +456,38 @@ class RemoteManager:
             PAIRING_RATE_CAPACITY, PAIRING_RATE_CAPACITY / PAIRING_RATE_WINDOW_S)
         self.api_limiter = RateLimiter(
             API_RATE_CAPACITY, API_RATE_CAPACITY / API_RATE_WINDOW_S)
+        self.static_limiter = RateLimiter(
+            STATIC_RATE_CAPACITY, STATIC_RATE_CAPACITY / STATIC_RATE_WINDOW_S)
         self.read_only = bool(read_only)
         self.secure = bool(secure)
-        self.relay: Any = None            # channels.PermissionRelay, if configured
+        self.relay = None                 # legacy attr; dead HMAC path removed (W049)
         self._local = threading.local()   # per-request validated token
+        self._permission_receipts: "OrderedDict[str, tuple[str, float]]" = OrderedDict()
+        self._receipt_lock = threading.Lock()
+
+    # -- W049: bounded permission-decision receipts --------------------------
+    def _receipt_lookup(self, request_id: str) -> str | None:
+        """Return the recorded decision for `request_id`, or None.
+
+        Receipts are bounded by count and TTL; an expired entry is removed."""
+        now = time.monotonic()
+        with self._receipt_lock:
+            entry = self._permission_receipts.get(request_id)
+            if entry is None:
+                return None
+            decision, stamp = entry
+            if now - stamp > PERMISSION_RECEIPT_TTL_S or now < stamp:
+                self._permission_receipts.pop(request_id, None)
+                return None
+            self._permission_receipts.move_to_end(request_id)
+            return decision
+
+    def _receipt_store(self, request_id: str, decision: str) -> None:
+        with self._receipt_lock:
+            self._permission_receipts[request_id] = (decision, time.monotonic())
+            self._permission_receipts.move_to_end(request_id)
+            while len(self._permission_receipts) > PERMISSION_RECEIPT_CAPACITY:
+                self._permission_receipts.popitem(last=False)
 
     def _is_api_path(self, path: str) -> bool:
         return (path.startswith("/api/")
@@ -491,8 +538,9 @@ class RemoteManager:
             return None
         is_remote_control = path.startswith("/api/remote/")
         if not self._is_api_path(path):
-            # Public static shell: rate-limited only, never requires a token.
-            if not self.api_limiter.allow(ip):
+            # Public static shell + SW precache: own generous bucket, never
+            # charged to (or blocked by) the 120/min API quota.
+            if not self.static_limiter.allow(ip):
                 return 429, {"ok": False, "detail": "rate limit exceeded"}
             return None
         if not self.api_limiter.allow(ip):
@@ -554,16 +602,27 @@ class RemoteManager:
         if decision not in _ALLOWED_DECISIONS:
             return 400, {"ok": False,
                          "detail": f"unknown decision {decision!r}"}
-        # A webhook-style approval carries an HMAC signature over the canonical
-        # body; verify it through the relay when one is configured.
-        signature = body.get("signature")
-        if signature and self.relay is not None:
-            canonical = channels.canonical_callback_body(request_id, decision)
-            if not self.relay.verify_callback(request_id, decision,
-                                              str(signature), canonical):
-                return 403, {"ok": False, "detail": "invalid permission callback"}
-            return 200, {"ok": True, "decided": decision}
-        # Otherwise resolve a parked GUI permission prompt directly.
+
+        def _replay(prior: str) -> tuple[int, dict]:
+            if prior == decision:
+                return 200, {"ok": True, "decided": decision,
+                             "idempotent": True, "receipt": True}
+            return 409, {
+                "ok": False,
+                "conflict": True,
+                "detail": (f"conflicting decision {decision!r} for request "
+                           f"{request_id!r}; it was already decided as "
+                           f"{prior!r}"),
+            }
+
+        prior = self._receipt_lookup(request_id)
+        if prior is not None:
+            return _replay(prior)
+
+        # Resolve a parked GUI permission prompt directly. The dead HMAC
+        # signature branch that used to return 200 without applying the
+        # decision was removed in W049: every decision now goes through the
+        # real broker and is recorded in the bounded receipt store.
         from .gui import server as server_mod
         from .gui import core as gui_core
         state = getattr(server_mod, "STATE", None) or getattr(gui_core, "STATE",
@@ -571,12 +630,25 @@ class RemoteManager:
         if state is None or not hasattr(state, "decide_permission"):
             return 409, {"ok": False, "detail": "no permission broker is active"}
         ok, detail = state.decide_permission(request_id, decision)
-        return (200, {"ok": True, "decided": decision}) if ok else \
-            (409, {"ok": ok, "detail": detail})
+        if ok:
+            self._receipt_store(request_id, decision)
+            return 200, {"ok": True, "decided": decision}
+        # A concurrent duplicate can have won the slot between our lookup and
+        # decide_permission(); replay its receipt rather than reporting 409.
+        prior = self._receipt_lookup(request_id)
+        if prior is not None:
+            return _replay(prior)
+        return 409, {"ok": ok, "detail": detail}
 
     def handle_status(self) -> tuple[int, dict]:
-        return 200, {"ok": True, "read_only": self.read_only,
-                     "paired_devices": 1}
+        token = getattr(self._local, "token", "") or ""
+        payload = {"ok": True, "read_only": self.read_only,
+                   "paired_devices": 1, "authenticated": bool(token)}
+        if token:
+            csrf = self.token_store.csrf_for(token)
+            if csrf:
+                payload["csrf"] = csrf
+        return 200, payload
 
 
 # -----------------------------------------------------------------------------
@@ -811,15 +883,6 @@ def run_remote(*, host: str = "127.0.0.1", port: int = 0,
     manager = RemoteManager(token_ttl_s=token_ttl_s,
                             read_only=read_only and not remote_write,
                             secure=bool(ctx))
-    # Wire the permission relay when channels are configured (trust-gated).
-    try:
-        cfg = server_mod._how_config()
-        entries = list(getattr(cfg, "permission_relay_channels", None) or [])
-        if entries:
-            manager.relay = channels.PermissionRelay(entries, cfg)
-    except Exception:
-        pass
-
     # Install the remote routes as closures over the manager.
     install_routes(manager)
 

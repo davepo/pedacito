@@ -1164,10 +1164,24 @@ def generate_tasks(spec_text: str, client, cfg,
     specialty_note = roles_mod.specialty_planner_note(cfg)
     if specialty_note:
         base_user += "\n\n" + specialty_note
-    raw = client.chat_json(
-        [{"role": "system", "content": plan_system},
-         {"role": "user", "content": base_user}],
-        schema, max_tokens=max_tokens, disable_thinking=True)
+    from .answer import preflight_context_budget
+
+    def _plan_reply(user_text: str):
+        # W057: enforce the model's context window before EVERY planner call
+        # (initial, cap re-ask and zero-task nudge), so standalone plan
+        # generation refuses oversized prompts with zero wire calls.
+        messages = [{"role": "system", "content": plan_system},
+                    {"role": "user", "content": user_text}]
+        call_max_tokens = preflight_context_budget(
+            cfg, client, messages, max_tokens,
+            phase="planning", task=body,
+            min_reply_tokens=min(max(1, int(max_tokens or 0)), 256),
+            allow_shrink_reply=True)
+        return client.chat_json(
+            messages, schema, max_tokens=call_max_tokens,
+            disable_thinking=True)
+
+    raw = _plan_reply(base_user)
     titles = _svc._titles_from(raw)
     cap = TASK_SCHEMA["properties"]["tasks"]["items"]["properties"][
         "title"]["maxLength"]
@@ -1187,10 +1201,7 @@ def generate_tasks(spec_text: str, client, cfg,
                    "title well under the cap (paraphrase the goal; never "
                    "copy a long passage), and split any check with "
                    "sub-items into one task per sub-item.")
-        raw = client.chat_json(
-            [{"role": "system", "content": plan_system},
-             {"role": "user", "content": retry}],
-            schema, max_tokens=max_tokens, disable_thinking=True)
+        raw = _plan_reply(retry)
         retried = _svc._titles_from(raw)
         if retried:
             titles = retried
@@ -1202,10 +1213,7 @@ def generate_tasks(spec_text: str, client, cfg,
         nudge = (base_user + "\n\nYou returned ZERO tasks. Every goal has at "
                  "least one concrete step. For a bug, list the steps to "
                  "reproduce, locate, fix, and verify it. Return the tasks now.")
-        raw = client.chat_json(
-            [{"role": "system", "content": plan_system},
-             {"role": "user", "content": nudge}],
-            schema, max_tokens=max_tokens, disable_thinking=True)
+        raw = _plan_reply(nudge)
         titles = _svc._titles_from(raw)
     if not titles:
         first = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")

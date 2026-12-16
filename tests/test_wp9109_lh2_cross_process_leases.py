@@ -159,9 +159,12 @@ def test_cross_process_stale_token_never_releases_newer(tmp_path):
     d = leases.CrossProcessDeviceLease(tmp_path, heartbeat_ttl_s=0.2)
     t_a = d.acquire("pool", session_id="a", server_url=LOCAL,
                     model_id="model-a")
-    # A goes silent (its heartbeat thread dies with it in a crash).
+    # Simulate A dying (heartbeat stopped + dead PID on disk).
     d._stop_heartbeat(t_a)
-    time.sleep(0.3)                       # heartbeat expires -> stale
+    rec_path = d._record_path(d._pool_hash("pool"))
+    rec = d._read_record(rec_path)
+    rec["pid"] = 999_999_999
+    d._write_record(rec_path, rec)
     d2 = leases.CrossProcessDeviceLease(tmp_path, heartbeat_ttl_s=0.2)
     t_b = d2.acquire("pool", session_id="b", server_url=LOCAL,
                      model_id="model-b", timeout_s=5.0)

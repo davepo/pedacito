@@ -159,21 +159,25 @@ def test_failed_update_reports_active_version_and_blocks_restart(monkeypatch):
 
 
 def test_restart_argv_preserves_profile_and_browser_without_project(monkeypatch):
-    """W095: _restart_argv() preserves --profile and --browser even without --project."""
+    """W095: _restart_argv() preserves --profile and the real --browser flag
+    (store_true, no value) even without --project."""
     fake_args = SimpleNamespace(
-        port=8765, open_browser=False, browser="chromium", profile="work", project=None
+        port=8765, open_browser=False, browser_only=True,
+        profile="work", project=None,
     )
     from pedacito.gui import server as gui_server
     monkeypatch.setattr(gui_server, "_RUN_ARGS", fake_args)
     argv = gui_jobs._restart_argv()
     assert "--port" in argv and "8765" in argv
     assert "--no-open" in argv
-    assert "--browser" in argv and "chromium" in argv
+    assert "--browser" in argv and "chromium" not in argv
+    assert argv[argv.index("--browser") + 1] == "--profile"
     assert "--profile" in argv and "work" in argv
 
 
-def test_windows_restart_closes_socket_before_spawning(monkeypatch):
-    """W095: On Windows, _close_for_restart() runs BEFORE subprocess.Popen()."""
+def test_windows_restart_spawns_before_closing_socket(monkeypatch):
+    """W095: On Windows, subprocess.Popen() runs BEFORE _close_for_restart();
+    a spawn failure leaves the old socket/serving state untouched."""
     events = []
     monkeypatch.setattr(gui_jobs.os, "name", "nt")
     monkeypatch.setattr(gui_jobs.time, "sleep", lambda _: None)
@@ -193,7 +197,7 @@ def test_windows_restart_closes_socket_before_spawning(monkeypatch):
     try:
         res = gui_jobs._restart_process(["python", "-m", "pedacito", "gui"])
         assert res["ok"] is True
-        assert events == ["close", "popen", "exit:0"]
+        assert events == ["popen", "close", "exit:0"]
     finally:
         with gui_jobs.STATE.lock:
             gui_jobs.STATE.job = prev_job

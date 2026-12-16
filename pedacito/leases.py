@@ -50,6 +50,10 @@ except ImportError:  # pragma: no cover - Windows
     fcntl = None
 
 
+class LeaseLostError(RuntimeError):
+    """Raised when an active GPU/device lease lost its ownership token or was revoked."""
+
+
 class LeasePriority(IntEnum):
     LOW = 10          # background indexing / probes
     NORMAL = 20       # interactive / rpc / acp tasks
@@ -144,6 +148,18 @@ class LeaseHandle:
     def release(self) -> None:
         if self._manager is not None:
             self._manager.release(self.lease_id)
+
+    def verify(self) -> None:
+        """Verify this handle's lease ownership is still active; raise
+        :class:`LeaseLostError` if the underlying device token was lost."""
+        if self._manager is not None:
+            self._manager.verify_lease(self.lease_id)
+
+    @property
+    def lost(self) -> bool:
+        if self._manager is None:
+            return False
+        return self._manager.is_lease_lost(self.lease_id)
 
     def __enter__(self) -> "LeaseHandle":
         return self
@@ -247,6 +263,8 @@ class _LeaseRecord:
     pinned: bool
     acquired_at: float
     pool_key: str | None = None     # None -> hosted (no pool)
+    lost: bool = False
+    cancel_event: threading.Event | None = None
 
 
 @dataclass
@@ -267,6 +285,7 @@ class _Waiter:
     record: "_LeaseRecord | None" = None
     handoff_ticket_id: str | None = None   # set -> reserved for a handoff
     handoff_resume: bool = False           # set -> the parent's return slot
+    cancel_event: threading.Event | None = None
 
 
 @dataclass
@@ -402,13 +421,24 @@ class ModelLeaseManager:
             deadline = self._clock() + float(timeout_s)
         while True:
             with self._cond:
-                if pool_key in self._device_tokens:
-                    return
-                if pool_key not in self._device_acquiring:
-                    self._device_acquiring.add(pool_key)
-                    is_acquirer = True
+                tok = self._device_tokens.get(pool_key)
+                if tok is not None:
+                    check_tok = tok
                 else:
-                    is_acquirer = False
+                    check_tok = None
+                if check_tok is None:
+                    if pool_key not in self._device_acquiring:
+                        self._device_acquiring.add(pool_key)
+                        is_acquirer = True
+                    else:
+                        is_acquirer = False
+            if check_tok is not None:
+                try:
+                    self._device_lease.verify_ownership(check_tok)
+                    return
+                except LeaseLostError:
+                    self._handle_device_token_lost(pool_key, check_tok)
+                    raise
             if is_acquirer:
                 if deadline is not None and self._clock() >= deadline:
                     with self._cond:
@@ -430,6 +460,11 @@ class ModelLeaseManager:
                         self._device_acquiring.discard(pool_key)
                         self._cond.notify_all()
                     raise
+                self._device_lease.register_loss_callback(
+                    tok,
+                    lambda lost_tok, pk=pool_key: self._handle_device_token_lost(
+                        pk, lost_tok),
+                )
                 with self._cond:
                     self._device_tokens[pool_key] = tok
                     self._device_acquiring.discard(pool_key)
@@ -443,8 +478,86 @@ class ModelLeaseManager:
                     f"timed out waiting for device lease on {pool_key}")
             with self._cond:
                 if pool_key in self._device_tokens:
-                    return
+                    continue
                 self._cond.wait(timeout=LEASE_POLL_INTERVAL_S)
+
+    def _handle_device_token_lost(self, pool_key: str, token: str) -> None:
+        """Mark active leases for ``pool_key`` lost and notify/abort owners."""
+        lost_records: list[tuple[str, ModelKey, threading.Event | None]] = []
+        with self._cond:
+            if self._device_tokens.get(pool_key) == token:
+                self._device_tokens.pop(pool_key, None)
+            for rec in self._leases.values():
+                if rec.pool_key == pool_key and not rec.lost:
+                    rec.lost = True
+                    lost_records.append(
+                        (rec.session_id, rec.key, rec.cancel_event))
+        for sid, key, ev in lost_records:
+            if ev is not None and hasattr(ev, "set"):
+                try:
+                    ev.set()
+                except Exception:
+                    pass
+            self._emit_event("lease_lost", {
+                "session_id": sid,
+                "model_id": key.model_id,
+                "server_url": key.server_url,
+                "pool_key": pool_key,
+            })
+
+    def is_lease_lost(self, lease_id: str) -> bool:
+        with self._cond:
+            rec = self._leases.get(lease_id)
+            return bool(rec.lost) if rec is not None else False
+
+    def verify_lease(self, lease_id: str) -> None:
+        """Verify ``lease_id`` still holds valid ownership; raise
+        :class:`LeaseLostError` when revoked or token lost."""
+        with self._cond:
+            rec = self._leases.get(lease_id)
+            if rec is None:
+                raise LeaseLostError(f"lease {lease_id} is no longer held")
+            if rec.lost:
+                raise LeaseLostError(
+                    f"device lease lost for {rec.key.server_url}/{rec.key.model_id}")
+            pool_key = rec.pool_key
+            tok = (self._device_tokens.get(pool_key)
+                   if pool_key is not None else None)
+        if pool_key is not None and self._device_lease is not None:
+            if tok is None:
+                raise LeaseLostError(
+                    f"device lease lost for pool {pool_key}")
+            try:
+                self._device_lease.verify_ownership(tok)
+            except LeaseLostError:
+                self._handle_device_token_lost(pool_key, tok)
+                raise
+
+    def verify_url(self, base_url: str, *, cfg: Any = None) -> None:
+        """If this manager currently holds a local device lease/token for
+        ``base_url``, verify ownership is still active on disk."""
+        if self._device_lease is None:
+            return
+        from . import servers as servers_mod
+        if not servers_mod.is_local_url(base_url):
+            return
+        url = servers_mod.normalize_url(base_url)
+        pool_key = self._pool_key(url, cfg)
+        with self._cond:
+            lost = any(
+                rec.pool_key == pool_key and rec.lost
+                for rec in self._leases.values()
+            )
+            tok = self._device_tokens.get(pool_key)
+        if lost:
+            raise LeaseLostError(
+                f"device lease lost for {url} (pool={pool_key})")
+        if tok is not None:
+            try:
+                self._device_lease.verify_ownership(tok)
+            except LeaseLostError:
+                self._handle_device_token_lost(pool_key, tok)
+                raise
 
     def _release_device_if_idle(self, pool_key: str) -> None:
         """Give the cross-process device token back when the pool is fully
@@ -560,7 +673,8 @@ class ModelLeaseManager:
         with self._cond:
             pool = self._pool(pool_key)
             waiter = _Waiter(key, priority, exclusive, do_not_evict, pin,
-                             session_id, mc, self._clock(), self._next_seq())
+                             session_id, mc, self._clock(), self._next_seq(),
+                             cancel_event=cancel_event)
             waiter.handoff_ticket_id = handoff_ticket_id
             waiter.handoff_resume = handoff_resume
             pool.waiters.append(waiter)
@@ -887,7 +1001,7 @@ class ModelLeaseManager:
         rec = _LeaseRecord(self._new_id(), waiter.session_id, waiter.key,
                            waiter.priority, waiter.exclusive,
                            waiter.do_not_evict, waiter.pinned, self._clock(),
-                           pool.key)
+                           pool.key, cancel_event=waiter.cancel_event)
         # Register atomically with the grant (ARCH-14): from the moment the
         # pool counts this lease, can_evict / release_session / snapshot see
         # it too. Caller holds ``self._cond``.
@@ -1320,22 +1434,28 @@ class ModelLeaseManager:
 
 
 def _pid_alive(pid: int) -> bool:
-    """Best-effort PID liveness (POSIX only). Windows skips this and relies on
-    the heartbeat TTL, because ``os.kill(pid, 0)`` there terminates the process
-    rather than probing it."""
-    if not pid:
-        return False
-    if os.name == "nt":  # pragma: no cover - Windows
-        return True
+    """Cross-OS PID liveness check (Linux/macOS/Windows, zombie-aware)."""
     try:
-        os.kill(int(pid), 0)
-    except ProcessLookupError:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
         return False
-    except PermissionError:
-        return True        # exists, owned by another user
-    except OSError:
+    if pid_int <= 0:
         return False
-    return True
+    try:
+        from . import workspace as workspace_mod
+        return bool(workspace_mod._pid_alive(pid_int))
+    except Exception:
+        if os.name == "nt":  # pragma: no cover - Windows fallback
+            return True
+        try:
+            os.kill(pid_int, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
 
 
 class _Flock:
@@ -1413,6 +1533,8 @@ class CrossProcessDeviceLease:
         self._started_at = _process_start_time(self._pid)
         self._owner_id = f"{self._pid}:{uuid.uuid4().hex[:8]}"
         self._held: dict[str, str] = {}            # pool_hash -> token
+        self._lost_tokens: set[str] = set()
+        self._on_lost_callbacks: dict[str, list[Any]] = {}
         self._heartbeats: dict[str, tuple[threading.Thread,
                                           threading.Event]] = {}
         self._lock = threading.Lock()
@@ -1459,13 +1581,96 @@ class CrossProcessDeviceLease:
     def _stale(self, record: dict[str, Any] | None) -> bool:
         if not record:
             return True
-        heartbeat = float(record.get("heartbeat_at", 0) or 0)
-        if time.time() - heartbeat > self.heartbeat_ttl_s:
-            return True
         pid = int(record.get("pid", 0) or 0)
-        if pid and pid != self._pid and not _pid_alive(pid):
+        if pid <= 0:
+            return True
+        if pid != self._pid:
+            if not _pid_alive(pid):
+                return True
+            rec_start = float(record.get("started_at", 0) or 0)
+            if rec_start > 0.0:
+                cur_start = _process_start_time(pid)
+                if cur_start > 0.0 and abs(rec_start - cur_start) > 2.0:
+                    return True
+            # Owner process is alive with matching identity: NEVER steal its
+            # GPU lease solely because wall-clock heartbeat TTL elapsed across
+            # host suspend/resume (W060).
+            return False
+        rec_start = float(record.get("started_at", 0) or 0)
+        if (rec_start > 0.0 and self._started_at > 0.0
+                and abs(rec_start - self._started_at) > 2.0):
             return True
         return False
+
+    def register_loss_callback(self, token: str, callback) -> None:
+        """Register ``callback(token)`` to be invoked if ``token`` is lost."""
+        if not token or not callable(callback):
+            return
+        already_lost = False
+        with self._lock:
+            if token in self._lost_tokens:
+                already_lost = True
+            else:
+                self._on_lost_callbacks.setdefault(token, []).append(callback)
+        if already_lost:
+            try:
+                callback(token)
+            except Exception:
+                pass
+
+    def _on_token_lost(self, token: str,
+                       record: dict[str, Any] | None = None) -> None:
+        del record
+        pool_hash = self._token_pool_hash(token)
+        with self._lock:
+            self._lost_tokens.add(token)
+            if len(self._lost_tokens) > 256:
+                self._lost_tokens = set(list(self._lost_tokens)[-128:])
+            if self._held.get(pool_hash) == token:
+                self._held.pop(pool_hash, None)
+            callbacks = self._on_lost_callbacks.pop(token, [])
+        self._stop_heartbeat(token)
+        for cb in callbacks:
+            try:
+                cb(token)
+            except Exception:
+                pass
+
+    def verify_ownership(self, token: str) -> None:
+        """Verify ``token`` still owns its on-disk lease record. Raises
+        :class:`LeaseLostError` when the record was revoked or overwritten."""
+        if not token:
+            raise LeaseLostError("missing device lease token")
+        with self._lock:
+            if token in self._lost_tokens:
+                raise LeaseLostError(
+                    f"device lease ownership lost (token={token})")
+        pool_hash = self._token_pool_hash(token)
+        record_path = self._record_path(pool_hash)
+        lost = False
+        record = None
+        with _Flock(str(self._lock_path(record_path))):
+            record = self._read_record(record_path)
+            if not record or record.get("token") != token:
+                lost = True
+        if lost:
+            self._on_token_lost(token, record)
+            raise LeaseLostError(
+                f"device lease ownership lost for {pool_hash} (token={token})")
+
+    def revoke(self, pool_key: str) -> bool:
+        """Explicitly revoke any held lease record for ``pool_key`` on disk."""
+        pool_hash = self._pool_hash(str(pool_key or ""))
+        record_path = self._record_path(pool_hash)
+        revoked_tok = ""
+        with _Flock(str(self._lock_path(record_path))):
+            record = self._read_record(record_path)
+            if record:
+                revoked_tok = str(record.get("token") or "")
+                self._write_record(record_path, None)
+        if revoked_tok:
+            self._on_token_lost(revoked_tok, None)
+        return bool(revoked_tok)
 
     # ------------------------------------------------------------- acquire
     def acquire(
@@ -1485,8 +1690,9 @@ class CrossProcessDeviceLease:
         pool_hash = self._pool_hash(pool_key)
         with self._lock:
             existing = self._held.get(pool_hash)
-            if existing is not None:
-                return existing
+        if existing is not None:
+            self.verify_ownership(existing)
+            return existing
         record_path = self._record_path(pool_hash)
         lock_path = self._lock_path(record_path)
         deadline = None
@@ -1509,6 +1715,7 @@ class CrossProcessDeviceLease:
                         "pid": self._pid,
                         "started_at": self._started_at,
                         "heartbeat_at": time.time(),
+                        "heartbeat_mono": time.monotonic(),
                         "server_url": str(server_url or ""),
                         "model_id": str(model_id or ""),
                         "session_id": str(session_id or ""),
@@ -1526,15 +1733,24 @@ class CrossProcessDeviceLease:
 
     # ------------------------------------------------------------ heartbeat
     def heartbeat(self, token: str) -> None:
-        """Refresh the record's liveness stamp. No-op when the token is stale
-        (a newer owner now holds the slot)."""
+        """Refresh the record's liveness stamp. Raises :class:`LeaseLostError`
+        when the token is no longer the active owner on disk."""
         pool_hash = self._token_pool_hash(token)
         record_path = self._record_path(pool_hash)
+        lost = False
+        record = None
         with _Flock(str(self._lock_path(record_path))):
             record = self._read_record(record_path)
             if record and record.get("token") == token:
                 record["heartbeat_at"] = time.time()
+                record["heartbeat_mono"] = time.monotonic()
                 self._write_record(record_path, record)
+            else:
+                lost = True
+        if lost:
+            self._on_token_lost(token, record)
+            raise LeaseLostError(
+                f"device lease ownership lost for {pool_hash} (token={token})")
 
     def _start_heartbeat(self, token: str) -> None:
         stop = threading.Event()
@@ -1542,14 +1758,21 @@ class CrossProcessDeviceLease:
         def loop() -> None:
             while not stop.wait(self.heartbeat_interval_s):
                 path = self._record_path(self._token_pool_hash(token))
+                lost = False
+                record = None
                 try:
                     with _Flock(str(self._lock_path(path))):
                         record = self._read_record(path)
                         if not record or record.get("token") != token:
-                            return          # reclaimed: stop refreshing
-                        record["heartbeat_at"] = time.time()
-                        self._write_record(path, record)
+                            lost = True
+                        else:
+                            record["heartbeat_at"] = time.time()
+                            record["heartbeat_mono"] = time.monotonic()
+                            self._write_record(path, record)
                 except Exception:
+                    return
+                if lost:
+                    self._on_token_lost(token, record)
                     return
 
         thread = threading.Thread(target=loop, daemon=True,
@@ -1574,6 +1797,7 @@ class CrossProcessDeviceLease:
             if held is not None and held != token:
                 return False
             self._held.pop(pool_hash, None)
+            self._on_lost_callbacks.pop(token, None)
         record_path = self._record_path(pool_hash)
         cleared = False
         with _Flock(str(self._lock_path(record_path))):
@@ -1597,11 +1821,15 @@ class CrossProcessDeviceLease:
 
 
 def _process_start_time(pid: int) -> float:
-    """The wall-clock birth of ``/proc/<pid>`` (0.0 when unavailable)."""
+    """Cross-OS immutable process start time (0.0 when unavailable)."""
     try:
-        return os.path.getmtime(f"/proc/{pid}")
+        from . import workspace as workspace_mod
+        return float(workspace_mod._process_start_time(int(pid)) or 0.0)
     except Exception:
-        return 0.0
+        try:
+            return float(os.path.getmtime(f"/proc/{int(pid)}"))
+        except Exception:
+            return 0.0
 
 
 # ------------------------------------------------------------------ singleton
@@ -1632,8 +1860,8 @@ def reset_default_lease_manager() -> None:
 
 
 __all__ = [
-    "LeasePriority", "HandoffState", "ModelKey", "LeaseHandle",
-    "LeaseWaitInfo", "HandoffTicket", "CrossProcessDeviceLease",
+    "LeaseLostError", "LeasePriority", "HandoffState", "ModelKey",
+    "LeaseHandle", "LeaseWaitInfo", "HandoffTicket", "CrossProcessDeviceLease",
     "ModelLeaseManager", "canonical_device_url", "default_lease_manager",
     "reset_default_lease_manager",
 ]

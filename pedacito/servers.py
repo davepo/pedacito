@@ -1314,10 +1314,26 @@ def _probe_server(server: dict, timeout: float = PROBE_TIMEOUT) -> dict:
     ids: list[str] = []
     loaded: list[str] = []
     loading: list[str] = []
+    model_metadata: dict[str, dict] = {}
     auth_required = False
     kind_raw = (server.get("kind") or server.get("provider")
                 or server.get("type") or "")
     kind = (_kind_for("", str(kind_raw), base) if kind_raw else "custom")
+
+    def _absorb_metadata(payload) -> None:
+        try:
+            from . import imagegen
+            parsed = imagegen.metadata_from_payload(payload)
+        except Exception:
+            return
+        for mid, meta in (parsed or {}).items():
+            if not isinstance(meta, dict):
+                continue
+            slot = model_metadata.setdefault(str(mid), {})
+            for key, value in meta.items():
+                if value and not slot.get(key):
+                    slot[key] = value
+
     for url in urls:
         if left() <= 0:
             break
@@ -1343,6 +1359,7 @@ def _probe_server(server: dict, timeout: float = PROBE_TIMEOUT) -> dict:
                     str(m.get("owned_by", "")).lower() == "lemonade"
                     for m in entries if isinstance(m, dict)):
                 kind = "lemonade"
+        _absorb_metadata(payload)
         got_ids, got_loaded, got_loading = _models_from_payload(payload, kind)
         for mid in got_ids:
             if mid not in ids:
@@ -1380,6 +1397,7 @@ def _probe_server(server: dict, timeout: float = PROBE_TIMEOUT) -> dict:
                     service = str(payload.get("service") or "").lower()
                     if service in ("strata", "avalon"):
                         kind = service
+                _absorb_metadata(payload)
                 got_ids, got_loaded, got_loading = _models_from_payload(
                     payload, kind)
                 ids.extend(m for m in got_ids if m not in ids)
@@ -1479,6 +1497,7 @@ def _probe_server(server: dict, timeout: float = PROBE_TIMEOUT) -> dict:
         "all_models_loaded": loaded,
         "pinned_models": pinned,
         "loading_models": loading,
+        "model_metadata": model_metadata,
         "kv_slots": kv_slots,
         "loaded": bool(loaded),
         "remote": is_remote_server_url(base),
@@ -2073,6 +2092,72 @@ def _evicted_servers_idle(states: list[dict], config) -> bool:
     return True
 
 
+def _resident_model_metadata(state: dict, model_id: str, config):
+    """(labels, recipe, modality) known for one resident model.
+
+    Server metadata from the probed listing wins; when it is unavailable the
+    matching configured profile's modality/labels/recipe is used. Returns
+    (None, None, None) when nothing is known, so the caller falls back to the
+    metadata-free name heuristic only for truly metadata-free endpoints."""
+    labels = recipe = modality = None
+
+    def _merge(meta) -> None:
+        nonlocal labels, recipe, modality
+        if not isinstance(meta, dict):
+            return
+        if labels is None and meta.get("labels") is not None:
+            labels = meta.get("labels")
+        if recipe is None and meta.get("recipe") is not None:
+            recipe = meta.get("recipe")
+        if modality is None and meta.get("modality") is not None:
+            modality = meta.get("modality")
+
+    for key in ("model_metadata", "models_metadata", "model_info",
+                "model_details", "metadata"):
+        mapping = state.get(key)
+        if isinstance(mapping, dict):
+            meta = mapping.get(model_id)
+            if meta is None:
+                low = str(model_id).lower()
+                for cand, value in mapping.items():
+                    if str(cand).lower() == low:
+                        meta = value
+                        break
+            _merge(meta)
+    for key in ("models", "model_list", "loaded_model_metadata",
+                "loaded_models", "resident_models", "all_models_loaded"):
+        rows = state.get(key)
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                rid = str(row.get("id") or row.get("model")
+                          or row.get("model_name") or row.get("name") or "")
+                if rid == model_id or rid.lower() == str(model_id).lower():
+                    _merge(row)
+    if labels is not None or recipe is not None or modality is not None:
+        return labels, recipe, modality
+
+    profiles = getattr(config, "profiles", None) or {}
+    if isinstance(profiles, dict):
+        for body in profiles.values():
+            if not isinstance(body, dict):
+                continue
+            if str(body.get("model") or "") != model_id:
+                continue
+            _merge(body)
+            if labels is not None or recipe is not None \
+                    or modality is not None:
+                return labels, recipe, modality
+    if str(getattr(config, "model", "") or "") == model_id:
+        _merge({
+            "labels": getattr(config, "labels", None),
+            "recipe": getattr(config, "recipe", None),
+            "modality": getattr(config, "modality", None),
+        })
+    return labels, recipe, modality
+
+
 def evict_resident_llms_for_image(server, image_model: str = "",
                                   config=None, *, kind: str = "") -> dict:
     """Evict resident non-image LLMs from the SAME server before image gen.
@@ -2124,13 +2209,34 @@ def evict_resident_llms_for_image(server, image_model: str = "",
         is_image_id = imagegen.is_image_model
     except Exception:                                  # pragma: no cover
         is_image_id = lambda _mid: False               # noqa: E731
-    loaded = [str(m) for m in (state.get("loaded_models") or []) if m]
+    loaded: list[str] = []
+    for item in (state.get("loaded_models") or []):
+        if isinstance(item, dict):
+            mid = str(item.get("id") or item.get("model")
+                      or item.get("model_name") or item.get("name") or "")
+            if mid and mid not in loaded:
+                loaded.append(mid)
+        elif item:
+            mid = str(item)
+            if mid not in loaded:
+                loaded.append(mid)
     pinned = {str(m) for m in (state.get("pinned_models") or []) if m}
     keep: list[str] = []
     targets: list[str] = []
     exact = str(image_model or "").strip()
     for model_id in loaded:
-        if model_id == exact or is_image_id(model_id):
+        if model_id == exact:
+            keep.append(model_id)
+            continue
+        labels, recipe, modality = _resident_model_metadata(
+            state, model_id, config)
+        try:
+            image_by_meta = bool(is_image_id(
+                model_id, labels=labels, recipe=recipe,
+                modality=modality or None))
+        except TypeError:                              # pragma: no cover
+            image_by_meta = bool(is_image_id(model_id))
+        if image_by_meta:
             keep.append(model_id)
         elif model_id in pinned:
             keep.append(model_id)

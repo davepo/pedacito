@@ -46,12 +46,12 @@ import ast
 import contextlib
 import contextvars
 import concurrent.futures
+import difflib
 import fnmatch
 import inspect
 import io
 import json
 import re
-import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -62,6 +62,7 @@ from . import events as events_mod
 from . import fileio, safety, security
 from . import tools as tools_mod
 from .edits import Result, locate
+from .edits.validate_targets import malformed_write_path_refusal
 from .workspace_overlay import (PathRefused, VirtualWorkspace, WorkspaceError)
 
 # Reasons a run can stop (InterleavedResult.stop_reason).
@@ -196,6 +197,41 @@ def _code_shaped_prose(text: str) -> bool:
         return False
     code = sum(1 for ln in lines if _CODE_LINE_RE.match(ln))
     return code >= 2 and code / max(1, len(lines)) >= 0.35
+
+
+_TOOL_PROSE_RE = re.compile(
+    r"(?i)\b(?:tool[_ ]?calls?|json|write_file|edit_file|read\b|run_test|"
+    r"i should (?:provide|call|write|create|respond)|"
+    r"let me (?:now )?(?:create|write|call|provide)|"
+    r"i(?:'ll| will) (?:call|write|create|use) (?:the )?\w+)\b")
+
+
+def _normalize_prose_loop(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "")).strip().lower()
+
+
+def _prose_similarity(left: str, right: str) -> float:
+    if not left or not right:
+        return 0.0
+    if left == right:
+        return 1.0
+    if len(left) < 80 or len(right) < 80:
+        return 0.0
+    a, b = left[:4000], right[:4000]
+    matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    if matcher.real_quick_ratio() < 0.78 or matcher.quick_ratio() < 0.78:
+        return 0.0
+    return matcher.ratio()
+
+
+def _intra_turn_prose_repetition(text: str) -> bool:
+    """True when one reply repeats the same long paragraph several times."""
+    paras = [_normalize_prose_loop(p) for p in re.split(r"\n\s*\n", text or "")]
+    paras = [p for p in paras if len(p) >= 60]
+    if len(paras) < 3:
+        return False
+    unique = set(paras)
+    return len(unique) <= max(1, len(paras) // 2)
 
 
 # Names a model sometimes uses for a tool we do offer under another name.
@@ -1200,11 +1236,16 @@ class _ModelIO:
             data = client.chat_turn(
                 messages, tools=tools, max_tokens=max_tokens,
                 cancel_event=external, stream=stream)
+        except llm_mod.errors.RateLimitPausedError:
+            # Rate-limit pauses belong to the caller/surface (W041); never
+            # reinterpret them as a tool-protocol rejection.
+            raise
         except llm_mod.LLMError as exc:
             if not isinstance(exc, (llm_mod.ContextOverflowError,
                                     llm_mod.CancelledError,
                                     llm_mod.RunCancelledError,
-                                    llm_mod.BudgetExceeded)) \
+                                    llm_mod.BudgetExceeded,
+                                    llm_mod.errors.RateLimitPausedError)) \
                     and client._tools_rejected(exc):
                 client._native_ok = False
                 raise NativeUnsupported(str(exc)) from exc
@@ -1757,7 +1798,11 @@ class _ToolRunner:
             return ToolOutcome(message, ok=False, file=raw)
         if not self.ws.apply:
             message = ("NOT WRITTEN (dry-run preview only — external file on "
-                       "disk was NOT modified).")
+                       "disk was NOT modified). Re-run with --apply to "
+                       "actually write it.")
+            # R5-NEW-03: an unwritten dry-run external write is NOT a green
+            # success card (matches the gather.py honesty fix).
+            return ToolOutcome(message, ok=False, file=raw)
         return ToolOutcome(message, ok=True, file=raw)
 
     def _t_edit_file(self, args: dict) -> ToolOutcome:
@@ -1768,6 +1813,9 @@ class _ToolRunner:
         end = _arg(args, "end_line", "end", default=None)
         if not file:
             return ToolOutcome("ERROR: edit_file needs a `file`.", ok=False)
+        malformed = malformed_write_path_refusal(file, verb="edit_file")
+        if malformed:
+            return ToolOutcome(malformed, ok=False)
         if not any(k in args for k in ("replace", "new", "new_string")):
             return ToolOutcome(
                 "ERROR: edit_file needs `replace` (the new text; an empty "
@@ -1806,6 +1854,9 @@ class _ToolRunner:
         file = _as_text(_arg(args, "file", "path", "filename")).strip()
         if not file:
             return ToolOutcome("ERROR: write_file needs a `file`.", ok=False)
+        malformed = malformed_write_path_refusal(file, verb="write_file")
+        if malformed:
+            return ToolOutcome(malformed, ok=False)
         if "content" not in args:
             return ToolOutcome("ERROR: write_file needs `content`.", ok=False)
         # External-path support (v0.8.5): an ABSOLUTE path routes through the
@@ -1817,12 +1868,13 @@ class _ToolRunner:
                 self.index, self.cfg, file, _as_text(args.get("content")),
                 verb="write", dry_run=not self.ws.apply)
             if not self.ws.apply and not obs.startswith("ERROR"):
-                # B-36: a dry-run external write must never read as a success.
-                # The full validation ran, but the disk was NOT touched.
+                # B-36 / R5-NEW-03: a dry-run external write must never read as
+                # a success (no green ok=True card when disk was untouched).
                 obs = ("NOT WRITTEN (dry-run preview only — external file on "
                        "disk was NOT modified). The proposed content passed "
                        "the external-write checks; re-run with --apply to "
                        "actually write it.")
+                return ToolOutcome(obs, ok=False)
             return ToolOutcome(obs, ok=not obs.startswith("ERROR"))
         blocked = self._allowlist_error(file)
         if blocked:
@@ -1839,6 +1891,9 @@ class _ToolRunner:
         file = _as_text(_arg(args, "file", "path", "filename")).strip()
         if not file:
             return ToolOutcome("ERROR: delete_file needs a `file`.", ok=False)
+        malformed = malformed_write_path_refusal(file, verb="delete_file")
+        if malformed:
+            return ToolOutcome(malformed, ok=False)
         blocked = self._allowlist_error(file)
         if blocked:
             return ToolOutcome(blocked, ok=False)
@@ -1856,6 +1911,10 @@ class _ToolRunner:
             return ToolOutcome(
                 "ERROR: move needs `file` (the old path) and `to` (the new "
                 "path).", ok=False)
+        malformed = (malformed_write_path_refusal(src_name, verb="move")
+                     or malformed_write_path_refusal(dst_name, verb="move"))
+        if malformed:
+            return ToolOutcome(malformed, ok=False)
         blocked = self._allowlist_error(src_name)
         if blocked:
             return ToolOutcome(blocked, ok=False)
@@ -2371,6 +2430,7 @@ class _Loop:
         self.seen: set[str] = set()
         self.no_progress = 0
         self.finish_refused = False
+        self._prose_turns: list[tuple[str, str]] = []
         self.pre_stop_intercepts = 0       # bounded (max 2) pre-stop gate
         self.text_nudges = 0
         self.envelope_nudges = 0           # consecutive BUG-010 nudges (max 1)
@@ -2605,8 +2665,40 @@ class _Loop:
             })
             self.emit("steer", turn=self.result.turns, chars=len(note))
 
+    def _preflight_step(self, max_tokens: int) -> int:
+        from .loop.answer import preflight_context_budget
+        # Duck-typed test/scripted clients do not expose a calibrated token
+        # estimator (and never hit a real server window); keep their historical
+        # raw budgets so folding/loop tests exercise the loop itself. Real
+        # LLMClient transports always expose estimate_tokens and stay guarded.
+        if self.agent is not None and self.agent.client is not None and not callable(
+                getattr(self.agent.client, "estimate_tokens", None)):
+            return int(max_tokens)
+        schema_tokens = (
+            _estimate_tokens(json.dumps(self.schemas))
+            if self.io.mode == "native" else 0
+        )
+        images = getattr(self.cfg, "_task_images", None) or None
+        pinned_ctx = str(getattr(self.agent, "pinned_context", "") or "")
+        est = getattr(self.agent.client, "estimate_tokens", None) or _estimate_tokens
+        pinned_tok = est(pinned_ctx) if pinned_ctx else 0
+        return preflight_context_budget(
+            self.cfg,
+            self.agent.client,
+            self.messages,
+            max_tokens,
+            phase="interleaved",
+            extra_tokens=schema_tokens,
+            images=images,
+            task=self.task,
+            pinned_tokens=pinned_tok,
+            min_reply_tokens=min(max(1, max_tokens), 256),
+            allow_shrink_reply=True,
+        )
+
     # -------------------------------------------------------------- run
     def run(self) -> InterleavedResult:
+        from . import llm as llm_mod
         res = self.result
         cfg = self.cfg
         try:
@@ -2622,6 +2714,40 @@ class _Loop:
             headroom = (max(256, ctx - reserve) if ctx > reserve
                         else max(256, ctx // 2))
             max_tokens = min(max_tokens, headroom)
+        try:
+            self._preflight_step(max_tokens)
+        except llm_mod.errors.RateLimitPausedError:
+            raise
+        except llm_mod.LLMError as exc:
+            # Try shrinking the project map before failing on initial entry.
+            last_exc = exc
+            saved_budget = getattr(cfg, "flat_map_token_budget", 1500)
+            fit_ok = False
+            try:
+                cur_budget = int(saved_budget or 1500)
+                for _ in range(2):
+                    cur_budget = max(200, cur_budget // 2)
+                    cfg.flat_map_token_budget = cur_budget
+                    self._user0 = build_first_user(self.agent, self.task)
+                    self._start_messages()
+                    try:
+                        self._preflight_step(max_tokens)
+                        fit_ok = True
+                        break
+                    except llm_mod.errors.RateLimitPausedError:
+                        raise
+                    except llm_mod.LLMError as inner_exc:
+                        last_exc = inner_exc
+            finally:
+                if not fit_ok:
+                    try:
+                        cfg.flat_map_token_budget = saved_budget
+                    except Exception:
+                        pass
+            if not fit_ok:
+                res.error = str(last_exc)
+                return self._finalize(STOP_ERROR)
+        self._run_approved_delegation()
         stop = ""
         while True:
             stop = self._lease_stop()
@@ -2657,6 +2783,10 @@ class _Loop:
                 stop = STOP_CANCELLED
                 break
             if not calls:
+                if turn.content.strip() and self._check_prose_repetition(
+                        turn.content, terminal):
+                    stop = STOP_ERROR
+                    break
                 if terminal in (FINISH_OUTPUT_CAP, FINISH_INCOMPLETE_STREAM,
                                 FINISH_REPEATED_TOKEN, FINISH_REASONING_ONLY):
                     stop = self._handle_truncated_text(turn, terminal)
@@ -2682,7 +2812,17 @@ class _Loop:
         retried_overflow = False
         while True:
             try:
-                return self.io.request(self.messages, self.schemas, max_tokens,
+                call_max_tokens = self._preflight_step(max_tokens)
+            except llm_mod.errors.RateLimitPausedError:
+                raise
+            except llm_mod.LLMError as exc:
+                if not retried_overflow and self._fold_if_needed(force=True):
+                    retried_overflow = True
+                    continue
+                raise _Stop(STOP_ERROR, str(exc))
+            try:
+                return self.io.request(self.messages, self.schemas,
+                                       call_max_tokens,
                                        self.cancel_event, self.valid,
                                        self.result.turns)
             except NativeUnsupported:
@@ -2692,6 +2832,11 @@ class _Loop:
                           note="server rejected native tools; using the JSON "
                                "text protocol")
                 continue
+            except llm_mod.errors.RateLimitPausedError:
+                # W041: propagate the pause to the surface (daemon/GUI/TUI/CLI)
+                # so it can park/resume in place instead of finishing the turn
+                # as a fake error reply.
+                raise
             except llm_mod.ContextOverflowError as exc:
                 if retried_overflow or not self._fold_if_needed(force=True):
                     raise _Stop(STOP_ERROR, f"context window exceeded: {exc}")
@@ -2715,6 +2860,104 @@ class _Loop:
                 json.dumps(c.arguments, default=str) for c in turn.tool_calls)
             used = _estimate_tokens(body)
         self.completion_tokens += used
+
+    def _check_prose_repetition(self, text: str, terminal: str) -> bool:
+        """Stop repeated prose tool-description loops (R5-NEW-04).
+
+        Small local models in JSON mode sometimes narrate "The user wants me
+        to continue with tool calls..." without a code fence or JSON call,
+        repeating the same paragraph until every turn hits output_cap. Detect
+        a near-duplicate consecutive prose turn (or an internally repeated
+        paragraph) before spending more calls. Returns True when it aborted.
+        """
+        raw = str(text or "").strip()
+        norm = _normalize_prose_loop(raw)
+        if not norm:
+            return False
+        # Leave malformed protocol envelopes to the dedicated schema-error
+        # paths in _text_only (they own the precise corrective message).
+        if (text_tool_calls_error(raw, self.valid)
+                or xml_tool_call_error(raw, self.valid)
+                or arguments_wrapper_error(raw)):
+            return False
+        prose_turns = getattr(self, "_prose_turns", None)
+        if not isinstance(prose_turns, list):
+            prose_turns = []
+            self._prose_turns = prose_turns
+        repeated = any(
+            _prose_similarity(norm, prev_norm) >= 0.82
+            for prev_norm, _prev_text in prose_turns[-4:])
+        if not repeated and terminal in (FINISH_OUTPUT_CAP,
+                                        FINISH_INCOMPLETE_STREAM,
+                                        FINISH_REPEATED_TOKEN):
+            repeated = _intra_turn_prose_repetition(raw)
+        tool_prose = bool(_TOOL_PROSE_RE.search(raw))
+        edit_without_change = bool(
+            self._is_edit_task() and not self.ws.changed_files())
+        if repeated and (tool_prose or edit_without_change):
+            msg = (
+                "the model repeated the same prose tool-description across "
+                "turns without emitting a tool call; no edit landed. Emit ONE "
+                "valid JSON tool call (or call `finish`) directly instead of "
+                "describing the call in prose. Valid tool names: "
+                + ", ".join(sorted(self.valid))
+            )
+            self.emit("schema_error", protocol="prose_repetition", message=msg)
+            self.result.error = msg
+            if terminal in (FINISH_OUTPUT_CAP, FINISH_INCOMPLETE_STREAM,
+                            FINISH_REPEATED_TOKEN):
+                self.result.incomplete = True
+            self.result.summary = _mark_incomplete_prose(raw, terminal) \
+                if terminal in (FINISH_OUTPUT_CAP, FINISH_INCOMPLETE_STREAM,
+                                FINISH_REPEATED_TOKEN) else raw
+            return True
+        prose_turns.append((norm, raw))
+        if len(prose_turns) > 8:
+            del prose_turns[:-8]
+        return False
+
+    def _run_approved_delegation(self) -> None:
+        """Execute an approved DelegationRunPlan roster before the first model
+        turn on 4B/9B tiers (R4-NEW-01), so approved workers actually run."""
+        if getattr(self.cfg, "_delegation_plan_executed", False):
+            return
+        if getattr(self.cfg, "_subagent_role", None) or \
+                getattr(self.agent, "_subagent_role", None):
+            return
+        try:
+            from .tools.schema import approved_delegation_step
+            step = approved_delegation_step(self.cfg)
+        except Exception:
+            step = None
+        if not step:
+            return
+        try:
+            self.cfg._delegation_plan_executed = True
+        except Exception:
+            pass
+        args = {k: v for k, v in step.items() if k != "action"}
+        # R4-NEW-09: replace placeholder roster labels with the real user
+        # task prompt, target files, and scoped context (explicit briefs stay
+        # unchanged). Without this the worker asked for clarification and
+        # produced no edits/patch-back.
+        try:
+            from .subagent import materialize_delegation_step
+            targets = tuple(getattr(self.cfg, "_task_allowlist", None) or ())
+            args = materialize_delegation_step(
+                self.cfg, args, targets=targets)
+        except Exception:
+            pass
+        call = ToolCall("approved_roster_1", "task", args)
+        self.emit("tool_call", name=call.name, id=call.id,
+                  args=_brief(call.arguments))
+        outcome = self.runner.run(call)
+        self.result.tool_calls += 1
+        self.emit("tool_result", name=call.name, id=call.id, ok=outcome.ok,
+                  chars=len(outcome.text), preview=outcome.text[:1000],
+                  novel=True, gate_errors=len(outcome.gate_errors),
+                  obs_code=autopsy_mod.classify_observation(outcome.text))
+        self._append({"turn": ModelTurn(), "calls": [call],
+                      "results": [outcome.text], "content": ""})
 
     def _text_only(self, turn: ModelTurn) -> str:
         """A reply with no tool call. Nudge once (it may be a plan); a second
@@ -2986,6 +3229,11 @@ class _Loop:
 
     def _run_calls(self, turn: ModelTurn, calls: list[ToolCall]) -> str:
         res = self.result
+        prose_turns = getattr(self, "_prose_turns", None)
+        if not isinstance(prose_turns, list):
+            prose_turns = []
+            self._prose_turns = prose_turns
+        prose_turns.clear()
         self.text_nudges = 0
         self.envelope_nudges = 0
         self.wrapper_nudges = 0
@@ -3025,7 +3273,7 @@ class _Loop:
                 progressed = True
             results[index] = outcome.text
             self.emit("tool_result", name=call.name, id=call.id, ok=outcome.ok,
-                      chars=len(outcome.text), preview=outcome.text[:300],
+                      chars=len(outcome.text), preview=outcome.text[:1000],
                       novel=novel, gate_errors=len(outcome.gate_errors),
                       obs_code=autopsy_mod.classify_observation(outcome.text))
             if outcome.finish:
@@ -3246,31 +3494,32 @@ class _Stop(Exception):
 # Public entry point
 # =========================================================================
 def _take_checkpoint(checkpoint, ws: VirtualWorkspace, task: str) -> str:
-    """Pre-run checkpoint. `True` snapshots the tree with
-    `checkpoints.create_checkpoint` (only when edits will really land on
-    disk); a string or dict names a checkpoint the caller already took; a
-    callable is invoked with the workspace and may return an id."""
+    """Pre-run checkpoint. `True` snapshots the tree through the central
+    fail-closed `checkpoints.acquire_pre_run_checkpoint` helper (only when
+    edits will really land on disk); a string or dict names a checkpoint the
+    caller already took; a callable is invoked with the workspace and may
+    return an id. A checkpoint failure propagates (fail-closed, W059) so
+    `run_interleaved` aborts before any mutating tool call runs."""
     if checkpoint is None or checkpoint is False:
         return ""
-    try:
-        if checkpoint is True:
-            if not ws.apply:
-                return ""
-            from . import checkpoints
-            entry = checkpoints.create_checkpoint(
-                ws.root, (task or "interleaved run")[:80], mode="task")
-            return str(entry.get("id", ""))
-        if isinstance(checkpoint, str):
-            return checkpoint
-        if isinstance(checkpoint, dict):
-            return str(checkpoint.get("id", ""))
-        if callable(checkpoint):
-            got = checkpoint(ws)
-            if isinstance(got, dict):
-                return str(got.get("id", ""))
-            return str(got or "")
-    except Exception as exc:
-        print(f"  [interleaved] checkpoint skipped: {exc}", file=sys.stderr)
+    if checkpoint is True:
+        if not ws.apply:
+            return ""
+        from . import checkpoints
+        entry = checkpoints.acquire_pre_run_checkpoint(
+            ws.root, (task or "interleaved run")[:80], mode="task",
+            enabled=bool(getattr(ws.cfg, "checkpoints", True)),
+            require=True)
+        return str(entry.get("id", "")) if isinstance(entry, dict) else ""
+    if isinstance(checkpoint, str):
+        return checkpoint
+    if isinstance(checkpoint, dict):
+        return str(checkpoint.get("id", ""))
+    if callable(checkpoint):
+        got = checkpoint(ws)
+        if isinstance(got, dict):
+            return str(got.get("id", ""))
+        return str(got or "")
     return ""
 
 
@@ -3353,6 +3602,11 @@ def run_interleaved(agent, task: str, *, apply: bool = True,
                            checkpoint_id=loop.result.checkpoint_id)
         return loop.run()
     except Exception as exc:                      # the loop never raises
+        from .llm.errors import RateLimitPausedError
+        if isinstance(exc, RateLimitPausedError):
+            # W041: a rate-limit pause must escape to the caller/surface; never
+            # turn it into a completed/failed InterleavedResult turn.
+            raise
         loop.result.error = f"{type(exc).__name__}: {exc}"
         return loop._finalize(STOP_ERROR)
     finally:

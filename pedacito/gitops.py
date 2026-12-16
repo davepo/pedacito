@@ -23,18 +23,26 @@ Safety rules, by construction:
 
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import fnmatch
 import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 from . import security
 
 __all__ = [
     "GitOpsError",
+    "CommitStaleError",
     "status_hunks",
+    "init_repo",
+    "projected_stage_all_tree",
+    "stage_all_preview",
+    "scan_diff_for_secrets",
     "stage_files",
     "stage_all_files",
     "unstage_files",
@@ -60,9 +68,21 @@ class GitOpsError(RuntimeError):
     """A guided git operation was refused or failed."""
 
 
+class CommitStaleError(GitOpsError):
+    """The approved commit preview drifted from the repository state (W030)."""
+
+    stale = True
+
+    def __init__(self, message: str, *, tree: str = "", branch: str = ""):
+        super().__init__(message)
+        self.tree = tree
+        self.branch = branch
+
+
 # --- process plumbing ----------------------------------------------------------
 
-def _run(argv: list[str], root: Path, timeout: int = _TIMEOUT):
+def _run(argv: list[str], root: Path, timeout: int = _TIMEOUT,
+         extra_env: dict[str, str] | None = None):
     """Run `argv` as a list in `root`; never through a shell."""
     exe = shutil.which(argv[0])
     if not exe:
@@ -77,6 +97,8 @@ def _run(argv: list[str], root: Path, timeout: int = _TIMEOUT):
         "NO_COLOR": "1",
         "GH_PROMPT_DISABLED": "1",
     })
+    if extra_env:
+        env.update({str(k): str(v) for k, v in extra_env.items()})
     try:
         return subprocess.run(
             [exe, *argv[1:]], cwd=str(root), shell=False,
@@ -87,8 +109,9 @@ def _run(argv: list[str], root: Path, timeout: int = _TIMEOUT):
         raise GitOpsError(f"`{argv[0]}` failed to start: {exc}") from exc
 
 
-def _git(root: Path, *args: str, timeout: int = _TIMEOUT):
-    return _run(["git", *args], root, timeout=timeout)
+def _git(root: Path, *args: str, timeout: int = _TIMEOUT,
+         extra_env: dict[str, str] | None = None):
+    return _run(["git", *args], root, timeout=timeout, extra_env=extra_env)
 
 
 def _gh(root: Path, *args: str, timeout: int = _TIMEOUT):
@@ -111,6 +134,41 @@ def _require_repo(root) -> Path:
     if proc.returncode != 0 or (proc.stdout or "").strip() != "true":
         raise GitOpsError(f"{resolved} is not a git repository.")
     return resolved
+
+
+def init_repo(root) -> dict:
+    """Initialize a Git repository at `root` (R1-NEW-07).
+
+    Never overwrites an existing repository and never commits anything."""
+    try:
+        resolved = Path(root).expanduser().resolve()
+    except OSError as exc:
+        raise GitOpsError(f"project root could not be resolved: {root} ({exc})")
+    if not resolved.is_dir():
+        raise GitOpsError(f"project root is not a directory: {resolved}")
+    check = _git(resolved, "rev-parse", "--is-inside-work-tree")
+    if check.returncode == 0 and (check.stdout or "").strip() == "true":
+        return {"ok": True, "initialized": False, "root": str(resolved)}
+    proc = _git(resolved, "init", "-b", "main")
+    if proc.returncode != 0:
+        proc = _git(resolved, "init")
+    if proc.returncode != 0:
+        raise GitOpsError(_output(proc) or "`git init` failed.")
+    return {"ok": True, "initialized": True, "root": str(resolved)}
+
+
+def _current_branch(root: Path) -> str:
+    proc = _git(root, "symbolic-ref", "--short", "HEAD")
+    if proc.returncode == 0:
+        return (proc.stdout or "").strip()
+    return ""
+
+
+def _write_tree(root: Path, *, extra_env: dict[str, str] | None = None) -> str:
+    proc = _git(root, "write-tree", extra_env=extra_env)
+    if proc.returncode != 0:
+        raise GitOpsError(_output(proc) or "`git write-tree` failed.")
+    return (proc.stdout or "").strip()
 
 
 # --- status --------------------------------------------------------------------
@@ -395,9 +453,7 @@ def _malformed_stage_error(paths: list[str]) -> GitOpsError:
         "  Remove the offending file, or add it to .gitignore, then retry.")
 
 
-def stage_all_files(root) -> dict:
-    """Stage every change (including deletions) in the repository."""
-    resolved = _require_repo(root)
+def _validate_stage_all(resolved: Path) -> None:
     # `git add -A` would sweep in an unignored .pedacito/ tree; refuse first.
     status = _git(resolved, "status", "--porcelain=v1")
     if status.returncode == 0:
@@ -409,7 +465,10 @@ def stage_all_files(root) -> dict:
     malformed = _malformed_paths(resolved)
     if malformed:
         raise _malformed_stage_error(malformed)
-    proc = _git(resolved, "add", "-A", "--", ".")
+
+
+def _add_all(resolved: Path, *, extra_env: dict[str, str] | None = None) -> None:
+    proc = _git(resolved, "add", "-A", "--", ".", extra_env=extra_env)
     if proc.returncode != 0:
         output = _output(proc)
         malformed = _paths_from_git_error(output) or _malformed_paths(resolved)
@@ -422,7 +481,63 @@ def stage_all_files(root) -> dict:
                 "  Run `git status` and remove or ignore the offending path, "
                 "then retry.")
         raise GitOpsError(output or "`git add -A` failed.")
+
+
+def stage_all_files(root) -> dict:
+    """Stage every change (including deletions) in the repository."""
+    resolved = _require_repo(root)
+    _validate_stage_all(resolved)
+    _add_all(resolved)
     return {"ok": True}
+
+
+def _git_index_file(resolved: Path) -> Path:
+    proc = _git(resolved, "rev-parse", "--git-path", "index")
+    if proc.returncode != 0:
+        raise GitOpsError(_output(proc) or "could not locate the git index.")
+    path = Path((proc.stdout or "").strip())
+    return path if path.is_absolute() else resolved / path
+
+
+@contextlib.contextmanager
+def _temp_index_env(resolved: Path):
+    """A throwaway copy of the current index, never touching the real one."""
+    with tempfile.TemporaryDirectory(prefix="pedacito-index-") as tmp:
+        target = Path(tmp) / "index"
+        source = _git_index_file(resolved)
+        try:
+            if source.is_file():
+                shutil.copyfile(source, target)
+        except OSError as exc:
+            raise GitOpsError(f"could not copy the git index: {exc}") from exc
+        yield {"GIT_INDEX_FILE": str(target)}
+
+
+def _stage_all_projection(resolved: Path) -> tuple[str, str]:
+    """(projected tree hash, projected staged diff) without mutating the index."""
+    _validate_stage_all(resolved)
+    with _temp_index_env(resolved) as env:
+        _add_all(resolved, extra_env=env)
+        tree = _write_tree(resolved, extra_env=env)
+        diff = _git(resolved, "diff", "--cached", "--no-color", "--unified=0",
+                    extra_env=env)
+        if diff.returncode != 0:
+            raise GitOpsError(_output(diff) or "`git diff --cached` failed.")
+        return tree, diff.stdout or ""
+
+
+def projected_stage_all_tree(root) -> str:
+    """The exact tree a `stage_all` commit would produce (W030 preview)."""
+    resolved = _require_repo(root)
+    tree, _ = _stage_all_projection(resolved)
+    return tree
+
+
+def stage_all_preview(root) -> dict:
+    """Projected `stage_all` tree hash and diff without mutating the index."""
+    resolved = _require_repo(root)
+    tree, diff = _stage_all_projection(resolved)
+    return {"tree": tree, "diff": diff}
 
 
 def unstage_files(root, paths) -> dict:
@@ -441,14 +556,79 @@ def unstage_files(root, paths) -> dict:
 
 # --- secret pre-flight ---------------------------------------------------------
 
-def scan_staged_secrets(root) -> list:
-    """Secret findings in the staged diff (`git diff --cached`)."""
+_DIFF_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def _git_diff_path(line: str, prefix: str) -> str:
+    raw = line[len(prefix):].rstrip("\r\n").strip()
+    if raw.startswith('"') and raw.endswith('"') and len(raw) >= 2:
+        raw = raw[1:-1]
+        raw = re.sub(r"\\([0-7]{3})",
+                     lambda m: chr(int(m.group(1), 8)), raw)
+        raw = (raw.replace('\\"', '"').replace("\\\\", "\\")
+               .replace("\\t", "\t").replace("\\n", "\n"))
+    if raw == "/dev/null":
+        return ""
+    if raw.startswith(("a/", "b/")):
+        raw = raw[2:]
+    return raw
+
+
+def _scan_diff_for_secrets(diff_text: str) -> list:
+    """Scan only added lines, attributed to the real `filename:line` (R1-NEW-09)."""
+    findings: list = []
+    path = ""
+    new_lineno: int | None = None
+    for line in diff_text.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            path = ""
+            new_lineno = None
+            continue
+        if line.startswith("+++ "):
+            path = _git_diff_path(line, "+++ ")
+            new_lineno = None
+            continue
+        if line.startswith("@@ "):
+            match = _DIFF_HUNK_RE.match(line)
+            new_lineno = int(match.group(1)) if match else None
+            continue
+        if new_lineno is None:
+            continue
+        if line.startswith("+"):
+            content = line[1:].rstrip("\r\n")
+            if content:
+                for finding in security.scan_text_for_secrets(
+                        content, path or "<staged diff>"):
+                    findings.append(dataclasses.replace(
+                        finding, file=path or finding.file,
+                        line=new_lineno + finding.line - 1))
+            new_lineno += 1
+        elif line.startswith("-"):
+            continue
+        elif line.startswith(" "):
+            new_lineno += 1
+        elif line.startswith("\\"):
+            continue
+    return findings
+
+
+def scan_staged_secrets(root, *, stage_all: bool = False) -> list:
+    """Secret findings in the staged (or projected stage-all) diff, keyed to
+    the real project-relative `filename:line`."""
     resolved = _require_repo(root)
-    proc = _git(resolved, "diff", "--cached", "--no-color", "--unified=0")
-    if proc.returncode != 0:
-        raise GitOpsError(_output(proc) or "`git diff --cached` failed.")
-    return security.scan_text_for_secrets(
-        proc.stdout or "", "<staged diff>")
+    if stage_all:
+        _, diff_text = _stage_all_projection(resolved)
+    else:
+        proc = _git(resolved, "diff", "--cached", "--no-color", "--unified=0")
+        if proc.returncode != 0:
+            raise GitOpsError(_output(proc) or "`git diff --cached` failed.")
+        diff_text = proc.stdout or ""
+    return _scan_diff_for_secrets(diff_text)
+
+
+def scan_diff_for_secrets(diff_text: str) -> list:
+    """Secret findings in a unified diff, attributed to real filename:line."""
+    return _scan_diff_for_secrets(diff_text)
 
 
 def _describe_findings(findings, limit: int = 8) -> str:
@@ -534,16 +714,34 @@ def _chat_without_thinking(client, messages, **kwargs):
         return client.chat(messages, **kwargs)
 
 
-def draft_commit_message(root, client=None, cfg=None) -> str:
+def draft_commit_message(root, client=None, cfg=None, *,
+                         stage_all: bool = False) -> str:
     """A concise Conventional Commit message for the staged change.
 
     `client` is an LLMClient-like object; when it is None (the `--no-model`
     path) or its call fails, the deterministic offline message is returned, so
-    committing never depends on a running model server.
+    committing never depends on a running model server. With `stage_all=True`
+    the draft previews every working-tree change without staging anything.
     """
     resolved = _require_repo(root)
     status = status_hunks(resolved)
-    if not status["staged"]:
+    if stage_all:
+        staged = sorted(dict.fromkeys(
+            list(status["staged"]) + list(status["unstaged"])
+            + list(status["untracked"])))
+        if not staged:
+            raise GitOpsError("nothing is staged; stage a file first.")
+        status = dict(status)
+        status["staged"] = staged
+        hunks = status.get("hunks") or {}
+        status["hunks"] = {
+            path: {"staged": ((hunks.get(path) or {}).get("staged") or "")
+                             + ((hunks.get(path) or {}).get("unstaged") or "")}
+            for path in staged
+        }
+        status["staged_diff"] = ((status.get("staged_diff") or "")
+                                 + (status.get("unstaged_diff") or ""))
+    elif not status["staged"]:
         raise GitOpsError("nothing is staged; stage a file first.")
     offline = _offline_commit_message(status)
     if client is None:
@@ -610,15 +808,65 @@ def _find_staged_conflict_markers(root: Path) -> list[tuple[str, int, str]]:
     return hits
 
 
+def _restore_git_index(resolved: Path, data: bytes | None) -> None:
+    path = _git_index_file(resolved)
+    try:
+        if data is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_bytes(data)
+    except OSError:
+        pass
+
+
 def create_commit(root, message, *, stage_all: bool = False,
-                  allow_secrets: bool = False) -> dict:
-    """Commit locally after a secret pre-flight; never pushes."""
+                  allow_secrets: bool = False,
+                  expected_tree: str | None = None,
+                  expected_branch: str | None = None) -> dict:
+    """Commit locally after a secret pre-flight; never pushes.
+
+    When an expected preview `(branch, staged_tree)` is supplied (W030),
+    revalidate it before touching the index and again after `stage_all`
+    staging; drift raises `CommitStaleError` without committing. Under
+    `stage_all`, `expected_tree` is the projected post-stage tree.
+    """
     resolved = _require_repo(root)
     text = str(message or "").strip()
     if not text:
         raise GitOpsError("a commit message is required.")
+    has_expected = expected_tree is not None or expected_branch is not None
+    if has_expected:
+        if expected_tree is None or expected_branch is None:
+            raise CommitStaleError(
+                "a commit preview (branch and staged_tree) is required.")
+        if stage_all:
+            current_tree = projected_stage_all_tree(resolved)
+        else:
+            current_tree = _write_tree(resolved)
+        current_branch = _current_branch(resolved)
+        if (str(expected_tree) != current_tree
+                or str(expected_branch) != current_branch):
+            raise CommitStaleError(
+                "The staged change drifted since the preview; re-review "
+                "before committing.", tree=current_tree, branch=current_branch)
     if stage_all:
+        index_backup = None
+        if has_expected:
+            try:
+                index_backup = _git_index_file(resolved).read_bytes()
+            except FileNotFoundError:
+                index_backup = None
         stage_all_files(resolved)
+        if has_expected:
+            actual_tree = _write_tree(resolved)
+            actual_branch = _current_branch(resolved)
+            if (str(expected_tree) != actual_tree
+                    or str(expected_branch) != actual_branch):
+                _restore_git_index(resolved, index_backup)
+                raise CommitStaleError(
+                    "The workspace changed while committing; re-review "
+                    "before committing.", tree=actual_tree,
+                    branch=actual_branch)
     staged_artifacts = find_pedacito_artifacts(_staged_paths(resolved))
     if staged_artifacts:
         raise _artifact_refusal(staged_artifacts, "commit")

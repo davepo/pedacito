@@ -75,15 +75,71 @@ _SOFT_RATE_CODES = frozenset({
 def _classify_error(err: LLMError, *, status_code: int | None = None,
                     retryable: bool = False, hard_quota: bool = False,
                     retry_after_s: float | None = None,
-                    tokens_committed: bool | None = None) -> LLMError:
-    """Attach uniform retry/quota/status metadata onto an LLMError instance."""
+                    tokens_committed: bool | None = None,
+                    unbilled: bool | None = None,
+                    post_accept_ambiguous: bool | None = None) -> LLMError:
+    """Attach uniform retry/quota/status/billing metadata onto an LLMError instance."""
     err.status_code = status_code
     err.retryable = bool(retryable)
     err.hard_quota = bool(hard_quota)
     err.retry_after_s = retry_after_s
     if tokens_committed is not None:
         err.tokens_committed = bool(tokens_committed)
+    if unbilled is not None:
+        err.unbilled = bool(unbilled)
+    if post_accept_ambiguous is not None:
+        err.post_accept_ambiguous = bool(post_accept_ambiguous)
     return err
+
+
+def _is_pre_connect_error(exc: BaseException) -> bool:
+    """True when a transport exception failed *before* request bytes could be
+    accepted by the remote server (DNS, connection refused, connect timeout,
+    TLS handshake). Post-accept disconnects (RemoteDisconnected,
+    ConnectionResetError, BrokenPipeError, ChunkedEncodingError, ReadTimeout)
+    return False so strict reservations retain upper-bound liability."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        name = type(cur).__name__
+        text = str(cur).lower()
+        if any(
+            marker in name or marker in text
+            for marker in (
+                "remotedisconnected",
+                "connectionreset",
+                "brokenpipe",
+                "chunkedencoding",
+                "incompleteread",
+                "readtimeout",
+                "remote end closed connection",
+                "connection aborted",
+            )
+        ):
+            return False
+        if any(
+            marker in name or marker in text
+            for marker in (
+                "connectionrefused",
+                "connecttimeout",
+                "nameresolution",
+                "newconnectionerror",
+                "gaierror",
+                "sslerror",
+                "failed to establish a new connection",
+                "connection refused",
+            )
+        ):
+            return True
+        nxt = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+        if nxt is None and getattr(cur, "args", None):
+            for a in cur.args:
+                if isinstance(a, BaseException):
+                    nxt = a
+                    break
+        cur = nxt
+    return False
 
 
 def _is_hosted_endpoint(cfg) -> bool:
@@ -222,9 +278,17 @@ class _HttpTransportMixin:
         with self._session_lock:
             old = self._session
             if type(old).__name__ == "_ThreadLocalSession":
-                self._session = type(old)()
+                self._session = type(old)(getattr(old, "_tracker", None))
             else:
-                self._session = requests.Session()
+                new_sess = requests.Session()
+                tracker = getattr(self, "_track_active_connection", None)
+                if tracker is not None:
+                    try:
+                        from ..routing import track_session_cancellation
+                        track_session_cancellation(new_sess, tracker)
+                    except Exception:
+                        pass
+                self._session = new_sess
             self._session_used = False
         try:
             old.close()
@@ -286,6 +350,9 @@ class _HttpTransportMixin:
                     self.url, headers=self.headers, json=payload,
                     timeout=req_timeout, stream=stream)
             except requests.exceptions.ConnectionError:
+                if self._cancel_requested():
+                    raise RunCancelledError(
+                        "Stopped by user; the request was cancelled.")
                 # A pooled keep-alive connection the server already closed
                 # looks like a refused connection; retry once on a fresh
                 # session before declaring the server unreachable.
@@ -300,16 +367,34 @@ class _HttpTransportMixin:
             with self._session_lock:
                 self._session_used = True
         except requests.exceptions.ConnectionError as e:
+            if self._cancel_requested():
+                raise RunCancelledError(
+                    "Stopped by user; the request was cancelled.") from e
             _fail()
-            raise LLMError(CONNECT_HELP.format(url=self.cfg.base_url)) from e
+            pre = _is_pre_connect_error(e)
+            raise _classify_error(
+                LLMError(CONNECT_HELP.format(url=self.cfg.base_url)),
+                unbilled=pre,
+                post_accept_ambiguous=not pre,
+            ) from e
         except requests.exceptions.Timeout as e:
             _fail()
-            raise _timeout_with_hint(self._timeout_error(req_timeout)) from e
+            pre = isinstance(e, requests.exceptions.ConnectTimeout)
+            raise _classify_error(
+                _timeout_with_hint(self._timeout_error(req_timeout)),
+                unbilled=pre,
+                post_accept_ambiguous=not pre,
+            ) from e
         except requests.exceptions.RequestException as e:
             _fail()
-            raise LLMError(
-                f"Request to {self.cfg.base_url} failed: "
-                f"{type(e).__name__}: {str(e)[:200]}") from e
+            pre = _is_pre_connect_error(e)
+            raise _classify_error(
+                LLMError(
+                    f"Request to {self.cfg.base_url} failed: "
+                    f"{type(e).__name__}: {str(e)[:200]}"),
+                unbilled=pre,
+                post_accept_ambiguous=not pre,
+            ) from e
         # Model output is UTF-8 end to end (BUG-204): requests defaults a
         # charset-less text/event-stream (and JSON) to ISO-8859-1, which
         # turns ▶ into "â¶" before any write path sees it. Force the
@@ -439,6 +524,9 @@ class _HttpTransportMixin:
                 r = self._http_post(url, headers=headers, json=payload,
                                     timeout=req_timeout, stream=stream)
             except requests.exceptions.ConnectionError:
+                if self._cancel_requested():
+                    raise RunCancelledError(
+                        "Stopped by user; the request was cancelled.")
                 with self._session_lock:
                     used = self._session_used
                 if not used:
@@ -449,16 +537,34 @@ class _HttpTransportMixin:
             with self._session_lock:
                 self._session_used = True
         except requests.exceptions.ConnectionError as e:
+            if self._cancel_requested():
+                raise RunCancelledError(
+                    "Stopped by user; the request was cancelled.") from e
             _fail()
-            raise LLMError(CONNECT_HELP.format(url=self.cfg.base_url)) from e
+            pre = _is_pre_connect_error(e)
+            raise _classify_error(
+                LLMError(CONNECT_HELP.format(url=self.cfg.base_url)),
+                unbilled=pre,
+                post_accept_ambiguous=not pre,
+            ) from e
         except requests.exceptions.Timeout as e:
             _fail()
-            raise self._timeout_error(req_timeout) from e
+            pre = isinstance(e, requests.exceptions.ConnectTimeout)
+            raise _classify_error(
+                self._timeout_error(req_timeout),
+                unbilled=pre,
+                post_accept_ambiguous=not pre,
+            ) from e
         except requests.exceptions.RequestException as e:
             _fail()
-            raise LLMError(
-                f"Request to {self.cfg.base_url} failed: "
-                f"{type(e).__name__}: {str(e)[:200]}") from e
+            pre = _is_pre_connect_error(e)
+            raise _classify_error(
+                LLMError(
+                    f"Request to {self.cfg.base_url} failed: "
+                    f"{type(e).__name__}: {str(e)[:200]}"),
+                unbilled=pre,
+                post_accept_ambiguous=not pre,
+            ) from e
         r.encoding = "utf-8"
         if r.status_code >= 400:
             try:
@@ -549,6 +655,9 @@ class _HttpTransportMixin:
                 r = self._http_post(url, headers=headers, json=payload,
                                     timeout=req_timeout, stream=stream)
             except requests.exceptions.ConnectionError:
+                if self._cancel_requested():
+                    raise RunCancelledError(
+                        "Stopped by user; the request was cancelled.")
                 with self._session_lock:
                     used = self._session_used
                 if not used:
@@ -559,16 +668,34 @@ class _HttpTransportMixin:
             with self._session_lock:
                 self._session_used = True
         except requests.exceptions.ConnectionError as e:
+            if self._cancel_requested():
+                raise RunCancelledError(
+                    "Stopped by user; the request was cancelled.") from e
             _fail()
-            raise LLMError(CONNECT_HELP.format(url=self.cfg.base_url)) from e
+            pre = _is_pre_connect_error(e)
+            raise _classify_error(
+                LLMError(CONNECT_HELP.format(url=self.cfg.base_url)),
+                unbilled=pre,
+                post_accept_ambiguous=not pre,
+            ) from e
         except requests.exceptions.Timeout as e:
             _fail()
-            raise self._timeout_error(req_timeout) from e
+            pre = isinstance(e, requests.exceptions.ConnectTimeout)
+            raise _classify_error(
+                self._timeout_error(req_timeout),
+                unbilled=pre,
+                post_accept_ambiguous=not pre,
+            ) from e
         except requests.exceptions.RequestException as e:
             _fail()
-            raise LLMError(
-                f"Request to {self.cfg.base_url} failed: "
-                f"{type(e).__name__}: {str(e)[:200]}") from e
+            pre = _is_pre_connect_error(e)
+            raise _classify_error(
+                LLMError(
+                    f"Request to {self.cfg.base_url} failed: "
+                    f"{type(e).__name__}: {str(e)[:200]}"),
+                unbilled=pre,
+                post_accept_ambiguous=not pre,
+            ) from e
         r.encoding = "utf-8"
         if r.status_code >= 400:
             try:
@@ -636,6 +763,44 @@ class _HttpTransportMixin:
         _ok()
         return r
 
+    def _parse_json_response(self, r, *, provider_name: str = "provider") -> dict:
+        """Decode a buffered JSON HTTP response into a dict, turning malformed
+        or truncated JSON into an actionable :class:`LLMError` instead of
+        leaking raw ``JSONDecodeError``."""
+        try:
+            data = r.json()
+        except (ValueError, json.JSONDecodeError) as e:
+            snippet = ""
+            try:
+                snippet = (getattr(r, "text", None) or "")[:200]
+            except Exception:
+                snippet = ""
+            status = getattr(r, "status_code", None)
+            detail = f" — body preview: {snippet!r}" if snippet else ""
+            raise _classify_error(
+                LLMError(
+                    f"The {provider_name} returned malformed or truncated JSON "
+                    f"(HTTP {status if status is not None else '?'}): {e}{detail}"),
+                status_code=status,
+                retryable=False,
+                hard_quota=False,
+                unbilled=False,
+                post_accept_ambiguous=True,
+            ) from e
+        if not isinstance(data, dict):
+            status = getattr(r, "status_code", None)
+            raise _classify_error(
+                LLMError(
+                    f"The {provider_name} returned unexpected JSON type "
+                    f"({type(data).__name__}); expected a JSON object."),
+                status_code=status,
+                retryable=False,
+                hard_quota=False,
+                unbilled=False,
+                post_accept_ambiguous=True,
+            )
+        return data
+
     def _run_native_stream_resilient(
         self,
         r,
@@ -680,9 +845,35 @@ class _HttpTransportMixin:
                 if on_reasoning is not None:
                     on_reasoning(delta)
 
-            return parse_stream_fn(
+            parsed = parse_stream_fn(
                 resp, on_text=_on_text, on_reasoning=_on_reasoning,
                 cancel_check=cancel_check)
+            if isinstance(parsed, dict) and not parsed.get("finish_reason"):
+                partial = str(parsed.get("text") or "")
+                self.stream_truncated = True
+                self.partial_text = partial
+                self.stream_tokens_committed = bool(
+                    partial.strip() or seen_reasoning or seen_tool[0]
+                    or parsed.get("tool_calls")
+                )
+                self._record_failure()
+                raise _classify_error(
+                    LLMError(
+                        f"{provider_name} stream ended prematurely (truncated "
+                        "SSE without terminal finish reason)."),
+                    retryable=False,
+                    hard_quota=False,
+                    tokens_committed=self.stream_tokens_committed,
+                    unbilled=False,
+                    post_accept_ambiguous=True,
+                )
+            return parsed
+
+        was_json = False
+        try:
+            was_json = bool(self._response_is_json(r))
+        except Exception:
+            was_json = False
 
         try:
             result = self._run_native_stream(
@@ -704,7 +895,31 @@ class _HttpTransportMixin:
                 (result or "").strip() or seen_reasoning or seen_tool[0]
                 or getattr(self, "last_tool_calls", None)
             )
+            if not was_json and not self.last_finish_reason and not self.stream_truncated:
+                # Truncated SSE stream: EOF without any terminal finish reason.
+                self.stream_truncated = True
+                self.partial_text = result or ""
+                self._record_failure()
+                raise _classify_error(
+                    LLMError(
+                        f"{provider_name} stream ended prematurely (truncated "
+                        "SSE without terminal finish reason)."),
+                    retryable=False,
+                    hard_quota=False,
+                    tokens_committed=self.stream_tokens_committed,
+                    unbilled=False,
+                    post_accept_ambiguous=True,
+                )
             return result
+        except (ValueError, json.JSONDecodeError) as e:
+            raise _classify_error(
+                LLMError(
+                    f"The {provider_name} returned malformed or truncated JSON: {e}"),
+                retryable=False,
+                hard_quota=False,
+                unbilled=False,
+                post_accept_ambiguous=True,
+            ) from e
         except requests.exceptions.RequestException as e:
             if self._cancel_requested(external_cancel):
                 partial = "".join(seen_text)

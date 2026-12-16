@@ -23,6 +23,7 @@ from .. import workspace
 from .. import agent as agent_mod
 from .. import config as config_mod
 from .. import llm as llm_mod
+from ..llm.diagnostics import _MAX_INLINE_RATE_WAIT
 from ..llm.errors import RateLimitPausedError
 from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _SWAP_ARROW, _as_float, _as_int, _isatty, _safe_glyph, _screen_size, _untrusted_text, enable_vt_mode, screen_reader_requested
 from .commands import CommandsMixin
@@ -126,6 +127,245 @@ def run_tui(root: Path, cfg: config_mod.Config, *, initial_task: str = "",
     return session.run()
 
 
+_TUI_BUDGET_REFUSAL_MARKERS = (
+    "strict cost cap",
+    "cost budget exhausted",
+    "cost budget spent",
+    "token budget spent",
+    "strict budget",
+    "budget ceiling",
+    "budget refused",
+    "worst-case bound cannot be reserved",
+    "output token bound",
+)
+
+
+def _tui_budget_active(cfg) -> bool:
+    if bool(getattr(cfg, "strict_cost_budget", False)):
+        return True
+    try:
+        return float(getattr(cfg, "max_cost", 0.0) or 0.0) > 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def _tui_is_budget_refusal(text) -> bool:
+    low = str(text or "").lower()
+    return any(marker in low for marker in _TUI_BUDGET_REFUSAL_MARKERS)
+
+
+class _TuiBudgetScope:
+    """Bind a durable ``BillingLedger`` around one TUI worker run + receipt."""
+
+    def __init__(self, session, holder: dict):
+        self.session = session
+        self.holder = holder
+        self.cfg = session.cfg
+        self.root = (Path(session.root).expanduser()
+                     if session.root is not None else None)
+        self.billing = None
+        self.ledger = None
+        self.active = False
+        self.strict = False
+        self.max_cost = 0.0
+        self.mode = "uncapped"
+        self.receipt_path: Path | None = None
+        self.root_task_id = ""
+        self.preflight_error = ""
+        self._ctx = None
+        self._closed = False
+        self._refused = False
+
+    def __enter__(self):
+        from .. import billing
+        self.billing = billing
+        self.strict = bool(getattr(self.cfg, "strict_cost_budget", False))
+        try:
+            self.max_cost = max(
+                0.0, float(getattr(self.cfg, "max_cost", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            self.max_cost = 0.0
+        if self.strict:
+            self.mode = billing.BUDGET_MODE_STRICT
+        elif self.max_cost > 0.0:
+            self.mode = billing.BUDGET_MODE_ADVISORY
+        else:
+            self.mode = "uncapped"
+        self.active = bool(self.strict or self.max_cost > 0.0)
+        if not self.active:
+            return self
+        try:
+            self.ledger = billing.create_task_ledger(
+                None,
+                strict=self.strict,
+                max_cost_usd=self.max_cost,
+                workspace_root=self.root,
+            )
+        except OSError:
+            if self.strict:
+                raise
+            self.ledger = None
+        if self.ledger is not None:
+            self._ctx = billing.use_ledger(self.ledger, self.cfg)
+            self._ctx.__enter__()
+            self.root_task_id = str(
+                getattr(self.ledger, "root_task_id", "") or "")
+            if self.root is not None and self.root_task_id:
+                self.receipt_path = (
+                    self.root / ".pedacito" / "receipts"
+                    / f"{self.root_task_id}.json")
+            self.preflight_error = self._preflight_strict_unknown_pricing()
+        return self
+
+    def _preflight_strict_unknown_pricing(self) -> str:
+        billing = self.billing
+        if not self.strict or self.max_cost > 0.0:
+            return ""
+        try:
+            rates = billing.resolve_rates(
+                self.cfg,
+                wire_model=str(getattr(self.cfg, "model", "") or ""),
+            )
+        except Exception:
+            return ""
+        if (rates.billing_mode == billing.BILLING_METERED_API
+                and rates.price_status == billing.PRICE_STATUS_UNKNOWN):
+            return (
+                f"Strict cost cap: pricing for model '{rates.model}' at "
+                f"{rates.endpoint or 'endpoint'} is unknown, so a worst-case "
+                "bound cannot be reserved. Set explicit price_* fields for "
+                "this model or switch to advisory mode."
+            )
+        return ""
+
+    def guard(self) -> None:
+        if self.preflight_error:
+            self._refused = True
+            raise llm_mod.BudgetExceeded(self.preflight_error)
+
+    def _export(self) -> dict:
+        if self.ledger is None:
+            return {}
+        try:
+            return self.billing.export_receipt(
+                self.ledger, output_path=self.receipt_path)
+        except Exception:
+            return {}
+
+    def _receipt(self) -> dict:
+        if self.ledger is None:
+            return {}
+        try:
+            return self.billing.export_receipt(self.ledger) or {}
+        except Exception:
+            return {}
+
+    def refused_attempts(self) -> int:
+        try:
+            return int((self._receipt().get("totals") or {}).get(
+                "refused_attempts") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _text_from_result(self, result) -> str:
+        if isinstance(result, str):
+            return result
+        if isinstance(result, dict):
+            for key in ("reply", "error", "budget_reason", "summary"):
+                if result.get(key):
+                    return str(result.get(key))
+            return ""
+        if result is not None:
+            for attr in ("reply", "error", "budget_reason", "summary"):
+                value = getattr(result, attr, None)
+                if value:
+                    return str(value)
+        return ""
+
+    def refusal_detail(self, result=None) -> str:
+        text = self._text_from_result(result)
+        if _tui_is_budget_refusal(text):
+            for segment in text.split("\n\n"):
+                seg = segment.strip().strip("[]").strip()
+                if seg and _tui_is_budget_refusal(seg):
+                    return seg[:800]
+            return text.strip()[:800]
+        if self.preflight_error:
+            return self.preflight_error
+        receipt = self._receipt()
+        refused = [e for e in (receipt.get("entries") or [])
+                   if isinstance(e, dict) and e.get("status") == "refused"]
+        if refused:
+            entry = refused[-1]
+            reason = str(entry.get("reason") or "")
+            model = str(entry.get("model") or "")
+            endpoint = str(entry.get("endpoint") or "")
+            if reason == "unknown_pricing":
+                return (
+                    f"Strict cost cap: pricing for model '{model}' at "
+                    f"{endpoint or 'endpoint'} is unknown, so a worst-case "
+                    "bound cannot be reserved. Set explicit price_* fields "
+                    "for this model or switch to advisory mode.")
+            if reason == "unbounded_output":
+                return (
+                    "Strict cost cap: output token bound is unknown or "
+                    "non-positive, so worst-case cost cannot be reserved.")
+            if reason == "cap_exceeded":
+                return (
+                    "Strict cost cap: reserving this call would exceed the "
+                    f"${float(self.max_cost or 0.0):.4f} cap.")
+            if reason == "poisoned":
+                return (
+                    "Strict cost cap poisoned (prior call had unknown pricing "
+                    "or usage); refusing to continue on estimates.")
+        if self.strict:
+            return "Strict cost cap refused the run."
+        return "Cost budget refused the run (advisory estimate)."
+
+    def check_refusal(self, result=None) -> str:
+        if not self.active:
+            return ""
+        if self._refused:
+            return self.refusal_detail(result)
+        text = self._text_from_result(result)
+        if _tui_is_budget_refusal(text) or self.refused_attempts() > 0:
+            self._refused = True
+            return self.refusal_detail(result)
+        return ""
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._closed:
+            return False
+        self._closed = True
+        receipt = self._export()
+        totals = (receipt.get("totals") or {}) if isinstance(receipt, dict) else {}
+        refused = bool(self._refused or int(
+            totals.get("refused_attempts") or 0) > 0)
+        info = {
+            "mode": self.mode,
+            "cap": float(self.max_cost),
+            "strict": bool(self.strict),
+            "receipt_path": (str(self.receipt_path)
+                             if self.receipt_path else ""),
+            "root_task_id": self.root_task_id,
+            "refused": refused,
+            "preflight_error": self.preflight_error,
+            "totals": dict(totals),
+        }
+        self.holder["budget"] = info
+        try:
+            self.session.last_budget = dict(info)
+        except Exception:
+            pass
+        if self._ctx is not None:
+            try:
+                self._ctx.__exit__(None, None, None)
+            except Exception:
+                pass
+            self._ctx = None
+        return False
+
+
 class TuiSession(InputMixin, RenderMixin, CommandsMixin):
     """One split-screen session.
 
@@ -210,7 +450,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._last_mouse_row = 0
         self.tool_cards: list[dict] = []
         self._tool_call_starts: dict[str, tuple[float, int]] = {}
-        self._last_step_t = time.monotonic()
+        self._last_step_t: float | None = None
         self.picker_open = False
         self.picker_query = ""
         self.picker_items: list[dict] = []
@@ -255,6 +495,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # are {"id", "text", "mode", "created_at"} (mode: "task" | "auto").
         self._prompt_queue: list[dict] = []
         self.last_telemetry: dict = {}
+        self.last_budget: dict = {}
         self._event_prompt = 0
         self._event_completion = 0
         self._event_speed = 0.0
@@ -315,6 +556,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # Ctrl+C double-press state (TUI-02).
         self._last_ctrl_c = 0.0
         self._sigint_pending = False
+        self._a11y_switched = False
+        self._cancel_started_at = 0.0
+        self._worker_cancel_events: dict[int, threading.Event] = {}
         # Worker -> main-loop modal prompt (permission or clarifying question).
         # The worker never reads stdin: it signals `_modal_ready` and waits on
         # `_modal_done`, and the main loop collects the answer (SEC-04).
@@ -361,9 +605,13 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._watch_thread: threading.Thread | None = None
         self._git_cache: tuple[float, dict] = (0.0, {})
         self._session_allows: set[str] = set()
+        self._run_allows: set[str] = set()
         self._external_write_allows: set[str] = set()
+        self._run_external_write_allows: set[str] = set()
         self._local_service_allows: set[str] = set()
+        self._run_local_service_allows: set[str] = set()
         self._local_service_ports: set[int] = set()
+        self._policy_fingerprint: str | None = None
         # Ctrl+K fuzzy session switcher: each session's unsent prompt, cursor
         # and transcript scroll, keyed by session id, plus the overlay state.
         self._active_session_id = TUI_DEFAULT_SESSION_ID
@@ -387,12 +635,14 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self.btw_question = ""
         self.btw_answer = ""
         self.btw_busy = False
+        self.btw_scroll = 0
         self._btw_seq = 0
         # Ephemeral /how help overlay: same zero-transcript contract as /btw.
         self.how_open = False
         self.how_question = ""
         self.how_answer = ""
         self.how_busy = False
+        self.how_scroll = 0
         self._how_seq = 0
         # Live fullscreen /diff pane (right split column, width >= 100).
         self.diff_pane_open = False
@@ -512,15 +762,27 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         except OSError:
             pass
 
-    def _append(self, text: str, kind: str = "system") -> None:
+    def _format_checkpoints_tui(self, entries: list[dict]) -> str:
+        """Compact checkpoint cards with the root/head header kept visible."""
+        body = super()._format_checkpoints_tui(entries)
+        from .. import checkpoints as checkpoints_mod
+        try:
+            head = str(checkpoints_mod.head_id(self.root) or "none")
+        except Exception:
+            head = "none"
+        return f"Checkpoints for {self.root} (head: {head})\n{body}"
+
+    def _append(self, text: str, kind: str = "system", *,
+                checkpoint_id: str = "") -> None:
         """Append a transcript row; assistant answers mirror into the durable
         SessionStore session (CORE-05). User turns are mirrored explicitly by
         the runners (so slash-command echoes never become store turns)."""
         if kind == "assistant":
-            self._mirror_turn(kind, text)
+            self._mirror_turn(kind, text, checkpoint_id=checkpoint_id)
         super()._append(text, kind)
 
-    def _mirror_turn(self, role: str, text: str) -> str:
+    def _mirror_turn(self, role: str, text: str, *,
+                     checkpoint_id: str = "") -> str:
         """Append one user/assistant turn to this TUI session's SessionStore.
 
         Returns the created ``turn_id`` (or ``""`` on skip/failure).
@@ -552,12 +814,29 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                     role,
                     text,
                     branch_name=self._store_branch or None,
+                    checkpoint_id=str(checkpoint_id or ""),
                 )
                 if getattr(turn, "branch_name", ""):
                     self._store_branch = str(turn.branch_name)
                 return str(getattr(turn, "turn_id", "") or "")
         except Exception:
             return ""
+
+    def _link_turn_checkpoint(self, turn_id: str, checkpoint_id: str) -> None:
+        """Attach a real pre/post checkpoint id to an already-mirrored turn
+        (BUG-5107 pattern) so TUI `/rewind` restores workspace files."""
+        tid = str(turn_id or "").strip()
+        cid = str(checkpoint_id or "").strip()
+        if not tid or not cid:
+            return
+        try:
+            with self._write_lock:
+                store = self._session_store
+                if store is None or self._closed:
+                    return
+                store.set_turn_checkpoint(tid, cid)
+        except Exception:
+            pass
 
     def _with_read_store(self, fn):
         """Run ``fn(store)`` against the open SessionStore or a read-only handle."""
@@ -766,10 +1045,12 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self._event_offset = 0
 
     def _event_key(self, kind: str, fields: dict) -> tuple:
+        normalized = {str(k): v for k, v in (fields or {}).items()
+                      if k not in ("t", "kind", "session_id", "seq")}
         try:
-            payload = json.dumps(fields, sort_keys=True, default=str)
+            payload = json.dumps(normalized, sort_keys=True, default=str)
         except (TypeError, ValueError):
-            payload = repr(fields)
+            payload = repr(normalized)
         return (str(kind), payload[:2000])
 
     def _remember_event(self, kind: str, fields: dict,
@@ -869,6 +1150,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._tool_call_card_ids.clear()
         self._tool_call_targets.clear()
         self._tool_step_targets.clear()
+        self._tool_call_starts.clear()
+        self._last_step_t = None
 
     def _on_event(self, kind: str, fields: dict) -> None:
         self._apply_event(kind, fields, source="live")
@@ -917,8 +1200,14 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             tail = f" ({phase})" if phase else ""
             self.activity.append(f"[llm] Waiting for {label}...{tail}")
         elif kind == "rate_limit":
+            cancel_ev = getattr(self, "_cancel_event", None)
+            if cancel_ev is not None and cancel_ev.is_set():
+                self._stream_status = "cancelling..."
+                self._dirty = True
+                return
             provider = str(fields.get("provider") or "provider")
             phase = str(fields.get("phase") or "")
+            hard_quota = bool(fields.get("hard_quota"))
             try:
                 reset_at = float(fields.get("reset_at") or 0.0)
             except (TypeError, ValueError):
@@ -936,14 +1225,42 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             if reset_at:
                 reset_txt = (", resets " +
                              time.strftime("%H:%M:%S", time.localtime(reset_at)))
-            self._stream_status = (
-                f"[rate limited by {provider} \u2014 resuming in "
-                f"{remaining:.0f}s; press Esc/Ctrl+C to cancel{reset_txt}]")
+            auto_resume = bool(getattr(
+                self.cfg, "auto_resume_rate_limits", False))
+            try:
+                retry_after = float(fields.get("retry_after_s") or remaining)
+            except (TypeError, ValueError):
+                retry_after = remaining
+            # Short cooldowns wait inline inside LLMClient even with
+            # auto_resume off; long cooldowns only wait in place when
+            # auto-resume is on (hook/authorized wait). Otherwise "resuming"
+            # would promise a continuation that already terminated.
+            will_resume = bool(
+                not hard_quota
+                and (auto_resume or retry_after <= _MAX_INLINE_RATE_WAIT))
+            if will_resume:
+                self._stream_status = (
+                    f"[rate limited by {provider} \u2014 resuming in "
+                    f"{remaining:.0f}s; press Esc/Ctrl+C to cancel{reset_txt}]")
+            else:
+                why = ("hard quota exhausted" if hard_quota
+                       else "auto-resume is off")
+                self._stream_status = (
+                    f"[rate limited by {provider} \u2014 paused ({why})"
+                    f"{reset_txt}; press Esc/Ctrl+C to cancel]")
             if phase != "waiting":
                 self.activity.append(self._stream_status)
+                self.clear_run_grants()
             self._dirty = True
             return
         elif kind == "rate_limit_resume":
+            cancel_ev = getattr(self, "_cancel_event", None)
+            if cancel_ev is not None and cancel_ev.is_set():
+                self._stream_status = "cancelling..."
+                self._dirty = True
+                return
+            self.clear_run_grants()
+            self.revalidate_policy_grants()
             self._stream_status = "[rate limit reset; resuming]"
             self.activity.append(self._stream_status)
             self._dirty = True
@@ -959,11 +1276,14 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             if fields.get("file") and fields.get("file") not in detail:
                 detail = f"{fields['file']} {detail}".strip()
             now_t = time.monotonic()
-            dur_ms = _as_int(fields.get("duration_ms"),
-                             max(1, int((now_t - self._last_step_t) * 1000)))
+            if fields.get("duration_ms") is not None:
+                dur_ms = max(0, _as_int(fields.get("duration_ms"), 0))
+            else:
+                dur_ms = 0
             self._last_step_t = now_t
             ok = not bool(fields.get("error", False))
-            output = str(fields.get("output") or fields.get("preview")
+            output = str(fields.get("output_preview")
+                         or fields.get("output") or fields.get("preview")
                          or fields.get("obs") or "")
             if not output and fields.get("obs_chars"):
                 output = f"({int(fields['obs_chars'])} chars observed)"
@@ -977,10 +1297,16 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                     self._tool_call_targets, target_key)
             if existing is not None:
                 # The same invocation was already recorded (as a tool_call or
-                # an earlier step). Keep one line/card; refresh its timing.
+                # an earlier step). Keep one line/card; refresh its timing and
+                # attach the persisted observation/error text when it arrives.
                 card = self.get_tool_card(existing)
-                if card is not None and dur_ms:
-                    card["duration_ms"] = dur_ms
+                if card is not None:
+                    if dur_ms:
+                        card["duration_ms"] = dur_ms
+                    if output and not card.get("output"):
+                        card["output"] = _untrusted_text(output)
+                    if not ok:
+                        card["ok"] = False
                 self._tool_dedupe_keys[key] = existing
                 self._dirty = True
                 return
@@ -1030,7 +1356,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             call_id = str(fields.get("id") or "")
             name = str(fields.get("name") or "tool")
             ok = bool(fields.get("ok", True))
-            preview = str(fields.get("preview") or fields.get("output") or "")
+            preview = str(fields.get("output_preview")
+                          or fields.get("preview")
+                          or fields.get("output") or "")
             dur_ms = _as_int(fields.get("duration_ms"), 0)
             started = self._tool_call_starts.pop(call_id, None)
             if started is not None:
@@ -1186,7 +1514,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                         continue
                     kind = str(record.get("kind") or "")
                     fields = {k: v for k, v in record.items()
-                              if k not in ("t", "kind")}
+                              if k not in ("t", "kind", "session_id", "seq")}
                     self._apply_event(kind, fields, source="file")
         except OSError:
             return
@@ -1238,11 +1566,55 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             and 1 <= p <= 65535
         ))
 
+    def clear_run_grants(self) -> None:
+        """W074: clear run-scoped grants at run end and pause/resume boundaries."""
+        self._run_allows.clear()
+        self._run_external_write_allows.clear()
+        self._run_local_service_allows.clear()
+        ctx = getattr(self, "_run_ctx", None)
+        broker = getattr(ctx, "permission_broker", None) if ctx is not None else None
+        clear = getattr(broker, "clear_run_grants", None)
+        if callable(clear):
+            try:
+                clear()
+            except Exception:
+                pass
+
+    def clear_session_grants(self) -> None:
+        """W074: expire all run- and session-scoped grants when policy changes."""
+        self.clear_run_grants()
+        self._session_allows.clear()
+        self._external_write_allows.clear()
+        self._local_service_allows.clear()
+        self._local_service_ports.clear()
+
+    def revalidate_policy_grants(self) -> bool:
+        """W074: recompute policy fingerprint and expire session grants on change."""
+        from .. import policy as policy_mod
+        fp = policy_mod.policy_fingerprint(self.cfg, self.root)
+        changed = False
+        if self._policy_fingerprint is None:
+            self._policy_fingerprint = fp
+        elif fp != self._policy_fingerprint:
+            self._policy_fingerprint = fp
+            self.clear_session_grants()
+            changed = True
+        ctx = getattr(self, "_run_ctx", None)
+        pol = getattr(ctx, "policy", None) if ctx is not None else None
+        if pol is not None and hasattr(pol, "revalidate"):
+            try:
+                if pol.revalidate():
+                    self.clear_session_grants()
+                    changed = True
+            except Exception:
+                pass
+        return changed
+
     def active_external_write_roots(self) -> tuple[Path, ...]:
         """Session-granted external write folders (non-broad, non-denylisted)
         for dynamic sandbox bind-mounts."""
         out: dict[str, Path] = {}
-        for k in list(self._external_write_allows):
+        for k in list(self._external_write_allows | self._run_external_write_allows):
             text = str(k or "").strip()
             if not text:
                 continue
@@ -1275,10 +1647,16 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         label = security.CATEGORY_LABELS.get(category, category)
         detail = (str(info.get("detail") or "")
                   or str(info.get("action_summary") or "")).strip()
-        key = str(info.get("key") or category)
+        raw_key = str(info.get("key") or category)
+        setting_key = str(info.get("setting_key") or "")
+        project_root_arg = str(info.get("project_root") or "") or str(self.root)
+        if category == security.CAT_MODE_ESCALATION:
+            key = security._broker_key(security.mode_escalation_scope_key(
+                raw_key, setting_key, project_root_arg))
+        else:
+            key = raw_key
         target_path = str(info.get("target_path") or "")
         diff_preview = str(info.get("diff_preview") or "")
-        setting_key = str(info.get("setting_key") or "")
         always_allow_blocked = bool(info.get("always_allow_blocked"))
         always_allow_block_reason = str(
             info.get("always_allow_block_reason") or "")
@@ -1291,6 +1669,16 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             if isinstance(p, int) and not isinstance(p, bool)
             and 1 <= int(p) <= 65535
         )
+        # W074: revalidate policy & expire session grants before checking cache.
+        self.revalidate_policy_grants()
+        try:
+            from .. import policy as policy_mod
+            if policy_mod.policy_active(self.cfg, self.root):
+                pol = policy_mod.PolicyEngine(self.cfg, root=self.root)
+                if pol.approval_policy == "never" or pol.schema_errors:
+                    return False, security.DENIED_MESSAGE
+        except Exception:
+            return False, security.DENIED_MESSAGE
         if category == security.CAT_EXTERNAL_WRITE:
             tainted = False
             try:
@@ -1302,7 +1690,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             if not tainted and not always_allow_blocked:
                 check_target = target_path or key
                 if any(security._external_write_grant_matches(check_target, gk)
-                       for gk in self._external_write_allows):
+                       for gk in (self._external_write_allows
+                                  | self._run_external_write_allows)):
                     return True, f"Allowed for this session ({label})."
         elif category == security.CAT_LOCAL_SERVICE:
             tainted = False
@@ -1311,10 +1700,15 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 tainted, _ = taint.quarantine_gate("local_service", key)
             except Exception:
                 tainted = False
-            if not tainted and key in self._local_service_allows:
+            if not tainted and (key in self._local_service_allows
+                                or key in self._run_local_service_allows):
                 self._local_service_ports.update(service_ports)
                 return True, f"Allowed for this session ({label})."
-        elif key in self._session_allows or f"{category}:*" in self._session_allows:
+        elif (key in self._session_allows
+              or key in self._run_allows
+              or (category != security.CAT_MODE_ESCALATION and (
+                  f"{category}:*" in self._session_allows
+                  or f"{category}:*" in self._run_allows))):
             # A cached mutating session allow (or the `f"{category}:*"` wildcard)
             # is refused while the turn is taint-quarantined: a prior shell/test
             # allow must never silently auto-approve a later quarantined action
@@ -1503,8 +1897,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             # External-read grants are scoped to the specific resolved
             # directory key -- never a `external_read:*` wildcard that would
             # cover every out-of-tree path (and an overly broad key is never
-            # widened to a prefix here).
-            if category != security.CAT_EXTERNAL_READ:
+            # widened to a prefix here). Mode-escalation grants are already
+            # scoped by escalation capability + root, so never wildcard across
+            # unrelated capabilities (write vs screenshots/browser).
+            if category not in (security.CAT_EXTERNAL_READ,
+                                security.CAT_MODE_ESCALATION):
                 self._session_allows.add(f"{category}:*")
             self._append("permission: allowed for this session", "receipt")
             self._dirty = True
@@ -1516,6 +1913,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             # allow so this run never re-asks.
             self._session_allows.add(key)
             if category != security.CAT_EXTERNAL_READ:
+                # Keep the legacy `category:*` marker for Always Allow. For
+                # CAT_MODE_ESCALATION it is a compatibility marker only: the
+                # cache check below never matches it (grants remain scoped by
+                # escalation capability + project root, WP-9202a).
                 self._session_allows.add(f"{category}:*")
             self._apply_always_allow(category, key, setting_key)
             self._append("permission: always allowed", "receipt")
@@ -1577,6 +1978,120 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                     pass
 
     # --- backend -----------------------------------------------------------
+    def _install_cancelable_http(self, client) -> None:
+        """Make buffered HTTP calls cancellable from Ctrl-C without touching
+        non-TUI transport code: stream at requests level so headers return
+        early and register the response for `client.cancel()` to close."""
+        if client is None or getattr(client, "_tui_cancelable_http", False):
+            return
+        orig = getattr(client, "_http_post", None)
+        if not callable(orig):
+            return
+
+        def _http_post(url, **kw):
+            kw2 = dict(kw)
+            if not kw2.get("stream"):
+                kw2["stream"] = True
+            r = orig(url, **kw2)
+            lock = getattr(client, "_active_response_lock", None)
+            if lock is not None:
+                try:
+                    with lock:
+                        client._active_response = r
+                except Exception:
+                    pass
+            return r
+
+        try:
+            client._http_post = _http_post
+            client._tui_cancelable_http = True
+        except Exception:
+            pass
+
+    def _install_cancel_aware_chat(self, client) -> None:
+        """Guard a real client's chat calls with the calling worker's cancel
+        token so a detached/timed-out run cannot start another model call."""
+        if client is None or getattr(client, "_tui_cancel_aware_chat", False):
+            return
+        orig = getattr(client, "chat", None)
+        if not callable(orig):
+            return
+
+        def _chat(*args, **kwargs):
+            ev = self._worker_cancel_events.get(threading.get_ident())
+            if ev is not None and ev.is_set():
+                raise llm_mod.CancelledError("Stopped by user.")
+            result = orig(*args, **kwargs)
+            if ev is not None and ev.is_set():
+                raise llm_mod.CancelledError("Stopped by user.")
+            return result
+
+        try:
+            client.chat = _chat
+            client._tui_cancel_aware_chat = True
+        except Exception:
+            pass
+
+    def _configure_client_for_tui(self, client) -> None:
+        """Disable echo_stream on every TUI client (including lazily created
+        ones) and bind the active per-run cancellation token."""
+        if client is None:
+            return
+        try:
+            client.echo_stream = False
+        except Exception:
+            pass
+        self._install_cancelable_http(client)
+        self._install_cancel_aware_chat(client)
+        # Clear a stale internal Stop flag from a previous interrupted probe
+        # before binding this run's token (the external token still controls
+        # cancellation if it is already set).
+        flag = getattr(client, "_cancel", None)
+        clear = getattr(flag, "clear", None)
+        if callable(clear):
+            try:
+                clear()
+            except Exception:
+                pass
+        event = getattr(self, "_cancel_event", None)
+        if event is None:
+            try:
+                event = getattr(self.cfg, "_cancel_event", None)
+            except Exception:
+                event = None
+        if event is not None:
+            setter = getattr(client, "set_cancel_event", None)
+            if callable(setter):
+                try:
+                    setter(event)
+                except Exception:
+                    pass
+
+    def _reset_client_cancel_state(self) -> None:
+        """Clear stale Stop state from the client so a later /think or /ask
+        probe/check never reports `model check cancelled (Stop pressed)`."""
+        client = self.client
+        if client is None:
+            return
+        try:
+            setter = getattr(client, "set_cancel_event", None)
+            if callable(setter):
+                setter(None)
+            elif hasattr(client, "cancel_event"):
+                try:
+                    client.cancel_event = None
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        flag = getattr(client, "_cancel", None)
+        clear = getattr(flag, "clear", None)
+        if callable(clear):
+            try:
+                clear()
+            except Exception:
+                pass
+
     def _ensure_client(self):
         if self.client is None:
             self.client = llm_mod.LLMClient(self.cfg)
@@ -1591,6 +2106,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             events_mod.attach(self.client, self.elog)
         except Exception:
             pass
+        self._configure_client_for_tui(self.client)
         return self.client
 
     def _ensure_backend(self):
@@ -1649,15 +2165,53 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         if self.agent is not None:
             self.agent.cfg = self.cfg
 
+    def _worker_cancel_requested(self) -> bool:
+        ev = self._worker_cancel_events.get(threading.get_ident())
+        return bool(ev is not None and ev.is_set())
+
+    def _evict_servers(self) -> None:
+        # WP-9208-B2: budgeted runs must not emit pre-budget server probes;
+        # the ledger-bound model call starts directly.
+        if _tui_budget_active(self.cfg):
+            return
+        return super()._evict_servers()
+
     def _refresh_warmup(self, client) -> None:
+        if _tui_budget_active(self.cfg):
+            return
         check = getattr(client, "check", None)
         warmup = getattr(client, "warmup", None)
+        worker_ev = self._worker_cancel_events.get(threading.get_ident())
+        run_ev = getattr(self, "_cancel_event", None)
+
+        def _was_cancelled() -> bool:
+            if self._worker_cancel_requested():
+                return True
+            for ev in (worker_ev, run_ev, getattr(self, "_cancel_event", None)):
+                try:
+                    if ev is not None and ev.is_set():
+                        return True
+                except Exception:
+                    continue
+            return False
+
         try:
+            if _was_cancelled():
+                raise llm_mod.CancelledError("Stopped by user.")
             if callable(check):
                 check(warn=False)
             if callable(warmup):
                 warmup()
         except llm_mod.LLMError as exc:
+            if _was_cancelled():
+                # A Ctrl-C during model warmup/check is a cancellation, not
+                # a model warning for the next turn; clear the stale client
+                # Stop flag only when this run still owns the token (never
+                # clobber a newer run's cancellation token).
+                if getattr(self, "_cancel_event", None) is run_ev:
+                    self._reset_client_cancel_state()
+                raise llm_mod.CancelledError(
+                    str(exc) or "Stopped by user.") from exc
             self._append(f"model warning: {exc}", "error")
         except Exception:
             pass
@@ -1675,23 +2229,28 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         import queue
         cancel_event = threading.Event()
         self._cancel_event = cancel_event
+        self._cancel_started_at = 0.0
+        self._worker_cancel_events: dict[int, threading.Event] = {}
+        self._last_step_t = None
         try:
             self.cfg._cancel_event = cancel_event
         except Exception:
             pass
+        try:
+            # W041: only auto-resume-enabled TUI runs get the in-place pause
+            # hook; without it a long cooldown parks the pending call instead
+            # of ending the task with a misleading "resuming" message.
+            if bool(getattr(self.cfg, "auto_resume_rate_limits", False)):
+                self.cfg._rate_limit_pause_hook = (
+                    self._make_rate_limit_pause_hook(cancel_event))
+            else:
+                self.cfg.__dict__.pop("_rate_limit_pause_hook", None)
+        except Exception:
+            pass
         if self.client is not None:
-            setter = getattr(self.client, "set_cancel_event", None)
-            if callable(setter):
-                try:
-                    setter(cancel_event)
-                except Exception:
-                    pass
             # Never echo streamed tokens to the real stdout while the
             # split-screen alt-buffer is active (the transcript renders them).
-            try:
-                self.client.echo_stream = False
-            except Exception:
-                pass
+            self._configure_client_for_tui(self.client)
         # Mid-run steering: lines typed while the task runs are queued and
         # delivered at the next step boundary (loop/steering).
         if self.interactive:
@@ -1733,15 +2292,27 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._reset_tool_dedupe()
         self._perm_cancel.clear()
         self._cancel_notice_emitted = False
+        self.revalidate_policy_grants()
         self._install_run_runtime()
         self._start_watcher()
         self._install_stream_capture()
 
+        run_cancel = self._cancel_event
+
         def runner():
+            worker_tid = threading.get_ident()
+            if run_cancel is not None:
+                self._worker_cancel_events[worker_tid] = run_cancel
             events_mod.begin_run()
             try:
-                with self._run_session_context():
-                    holder["result"] = work()
+                with _TuiBudgetScope(self, holder) as budget:
+                    budget.guard()
+                    with self._run_session_context():
+                        result = work()
+                    detail = budget.check_refusal(result)
+                    if detail:
+                        raise llm_mod.BudgetExceeded(detail)
+                    holder["result"] = result
             except KeyboardInterrupt:
                 holder["cancelled"] = True
                 holder["error"] = KeyboardInterrupt()
@@ -1754,8 +2325,16 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             except BaseException as exc:          # shown, never silently lost
                 holder["error"] = exc
             finally:
+                try:
+                    if (run_cancel is not None
+                            and self._worker_cancel_events.get(worker_tid)
+                            is run_cancel):
+                        self._worker_cancel_events.pop(worker_tid, None)
+                except Exception:
+                    pass
                 holder["telemetry"] = events_mod.end_run()
                 holder["done"] = True
+                self.clear_run_grants()
 
         thread = threading.Thread(target=runner, name="pdc-tui-task",
                                   daemon=True)
@@ -1805,14 +2384,72 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._run_ctx = ctx
         return session_ctx.use_session(ctx)
 
+    def _make_rate_limit_pause_hook(self, cancel_event):
+        """In-place TUI rate-limit pause/resume hook (W041, daemon parity).
+
+        Installed only when ``auto_resume_rate_limits`` is enabled. The pending
+        LLM call parks cooperatively until ``reset_at`` (or Ctrl-C/Esc wakes
+        ``cancel_event`` and returns False, so the client aborts with zero
+        further requests)."""
+        def hook(provider: str, cred_id: str, reset_at: float,
+                 retry_after_s: float, hard_quota: bool) -> bool:
+            provider = str(provider or "provider")
+            try:
+                reset_at = float(reset_at or 0.0)
+            except (TypeError, ValueError):
+                reset_at = 0.0
+            if reset_at <= 0.0:
+                reset_at = time.time() + max(0.0, float(retry_after_s or 0.0))
+            reset_txt = (", resets " + time.strftime(
+                "%H:%M:%S", time.localtime(reset_at))) if reset_at else ""
+            self.clear_run_grants()
+            while True:
+                if cancel_event.is_set():
+                    self._stream_status = "cancelling..."
+                    self._dirty = True
+                    return False
+                now = time.time()
+                remaining = max(0.0, reset_at - now)
+                auto_resume = bool(getattr(
+                    self.cfg, "auto_resume_rate_limits", False))
+                if auto_resume and not hard_quota:
+                    if remaining <= 0.0:
+                        self.clear_run_grants()
+                        self.revalidate_policy_grants()
+                        self._on_event("rate_limit_resume",
+                                       {"provider": provider})
+                        return True
+                    self._stream_status = (
+                        f"[rate limited by {provider} \u2014 resuming in "
+                        f"{remaining:.0f}s; press Esc/Ctrl+C to cancel"
+                        f"{reset_txt}]")
+                    wait_s = min(0.25, remaining)
+                else:
+                    why = ("hard quota exhausted" if hard_quota
+                           else "auto-resume is off")
+                    self._stream_status = (
+                        f"[rate limited by {provider} \u2014 paused ({why})"
+                        f"{reset_txt}; press Esc/Ctrl+C to cancel]")
+                    wait_s = 0.25
+                self._dirty = True
+                cancel_event.wait(wait_s)
+        return hook
+
     def _show_rate_limit_pause(self, exc) -> None:
-        """Surface a clear, actionable rate-limit pause (WP-9105 5C).
+        """Surface a clear, actionable rate-limit pause (W041).
 
         Called from the worker thread when ``RateLimitPausedError`` escapes the
-        run (auto_resume off / hard quota / budget). Appends the true reset
-        time + a hint to the activity pane (the same list the ``rate_limit``
-        event handler already writes from the worker), never raises."""
+        run (auto_resume off / hard quota / budget / retry cap). Appends the
+        true reset time + an honest hint to the activity pane, never falsely
+        promising an in-place continuation that already terminated."""
         try:
+            cancel_ev = getattr(self, "_cancel_event", None)
+            if cancel_ev is not None and cancel_ev.is_set():
+                self._stream_status = "cancelling..."
+                self._dirty = True
+                return
+            self.clear_run_grants()
+            self.revalidate_policy_grants()
             provider = str(getattr(exc, "provider", "") or "provider")
             try:
                 reset_at = float(getattr(exc, "reset_at", 0.0) or 0.0)
@@ -1821,12 +2458,17 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             label = (time.strftime("%H:%M:%S", time.localtime(reset_at))
                      if reset_at else "unknown")
             auto_resume = bool(getattr(self.cfg, "auto_resume_rate_limits", False))
-            hint = (
-                "auto-resume is on; the task will continue once the provider "
-                "cooldown expires"
-                if auto_resume
-                else "enable auto-resume (auto_resume_rate_limits = true) or "
-                     "re-run the task to continue")
+            hard_quota = bool(getattr(exc, "hard_quota", False))
+            if hard_quota:
+                hint = ("hard quota exhausted; top up or switch credentials/"
+                        "providers before retrying")
+            elif auto_resume:
+                hint = ("auto-resume is on but the task stopped before it could "
+                        "resume; re-run the task after the cooldown")
+            else:
+                hint = ("auto-resume is off; enable "
+                        "auto_resume_rate_limits = true or re-run the task to "
+                        "continue")
             msg = (f"Rate limited by {provider}: limits reset at {label}; the "
                    f"task is paused. {hint}.")
             self.activity.append(msg)
@@ -1912,8 +2554,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._terminate_active_procs()
         self._stream_status = "cancelling..."
         self._stream_phase = ""
-        self._append("cancelling the running task (the session stays open)",
-                     "system")
+        if not self._cancel_started_at:
+            self._cancel_started_at = time.monotonic()
+        if not self._cancel_notice_emitted:
+            self._append("cancelling the running task (the session stays open)",
+                         "system")
         self._cancel_notice_emitted = True
         self._dirty = True
 
@@ -1935,11 +2580,17 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # WP-9107: a cancelled run must not leave `_perm_cancel` set, or the
         # next Ask -> Task/Auto/Goal escalation silently auto-denies.
         self._perm_cancel.clear()
-        self._stream_status = ""
-        self._stream_phase = ""
+        self.clear_run_grants()
+        self._reset_client_cancel_state()
+        self._cancel_started_at = 0.0
+        self._worker_cancel_events: dict[int, threading.Event] = {}
         self._poll_events(force=True)
         self._stop_watcher()
         self._restore_stream_capture()
+        # Clear the transient status AFTER the final event poll so a late
+        # rate-limit countdown record cannot repopulate stale status text.
+        self._stream_status = ""
+        self._stream_phase = ""
         self._sync_telemetry()
         on_done = self._task_on_done
         self._task_thread = None
@@ -1955,6 +2606,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 self.cfg.__dict__.pop("_steer", None)
                 self.cfg.__dict__.pop("_ask_user", None)
                 self.cfg.__dict__.pop("_cancel_event", None)
+                self.cfg.__dict__.pop("_rate_limit_pause_hook", None)
         except Exception:
             pass
         if on_done is not None and not bool(getattr(self, "_quitting", False)):
@@ -1962,7 +2614,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
 
     def _poll_task(self) -> None:
         """Main-loop tick while a task runs: pump live redraws and, when the
-        worker finishes, run the finalizer. Also services a pending modal."""
+        worker finishes, run the finalizer. A blocked non-stream call that
+        ignores cancellation is detached after a short grace so the prompt can
+        never wedge on `cancelling...`."""
         thread = self._task_thread
         if thread is None or not self._task_running:
             return
@@ -1972,6 +2626,31 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                                            "telemetry": {}, "done": True,
                                            "cancelled": False}
             self._finish_task(holder)
+            return
+        cancel_event = getattr(self, "_cancel_event", None)
+        if (cancel_event is not None and cancel_event.is_set()
+                and self._cancel_started_at
+                and time.monotonic() - self._cancel_started_at >= 0.75):
+            self._abandon_cancelled_task(thread)
+
+    def _abandon_cancelled_task(self, thread) -> None:
+        """Detach a worker that is still blocked after Stop (e.g. a hung
+        non-stream HTTP response) so the interactive prompt returns cleanly."""
+        holder = self._task_holder or {"result": None, "error": None,
+                                       "telemetry": {}, "done": True,
+                                       "cancelled": False}
+        holder["done"] = True
+        holder["cancelled"] = True
+        if holder.get("error") is None:
+            holder["error"] = KeyboardInterrupt()
+        try:
+            client = self.client
+            cancel = getattr(client, "cancel", None)
+            if callable(cancel):
+                cancel()
+        except Exception:
+            pass
+        self._finish_task(holder)
 
     def _steer_line(self, line: str) -> None:
         """Queue one typed line as a mid-run steering note (TUI-01)."""
@@ -2203,10 +2882,48 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         line = events_mod.run_line(holder.get("telemetry") or {})
         if line:
             self._append(line, "receipt")
+        self._report_budget_telemetry(holder)
         # F-12: ring the terminal attention bell when a run finishes.
         ring = getattr(self, "_ring_bell", None)
         if callable(ring):
             ring()
+
+    def _report_budget_telemetry(self, holder: dict) -> None:
+        """WP-9208-B2: explicit strict-ceiling vs advisory-estimate summary."""
+        info = (holder or {}).get("budget") or {}
+        if not isinstance(info, dict) or not info:
+            return
+        mode = str(info.get("mode") or "")
+        try:
+            cap = float(info.get("cap") or 0.0)
+        except (TypeError, ValueError):
+            cap = 0.0
+        cap_text = f"{cap:g}"
+        if mode == "strict":
+            label_key = "cli.budget.label.strict"
+        elif mode == "advisory":
+            label_key = "cli.budget.label.advisory"
+        else:
+            label_key = "cli.budget.label.uncapped"
+        label = i18n.t(label_key, lang=self.lang, cap=cap_text)
+        if label:
+            self._append(label, "receipt")
+        err = (holder or {}).get("error")
+        refused = (bool(info.get("refused"))
+                   or _tui_is_budget_refusal(str(err or "")))
+        if refused:
+            detail = str(info.get("preflight_error") or err or
+                         "cost budget refused the run")
+            key = ("cli.budget.refusal.strict" if mode == "strict"
+                   else "cli.budget.refusal.advisory")
+            banner = i18n.t(key, lang=self.lang, message=detail)
+            if banner:
+                self._append(banner, "error")
+        receipt = str(info.get("receipt_path") or "")
+        if receipt:
+            self._append(
+                i18n.t("cli.budget.receipt", lang=self.lang, path=receipt),
+                "receipt")
 
     # --- prompt queue (WP-5403) --------------------------------------------
     def _queue_new_id(self) -> str:
@@ -2283,7 +3000,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         else:
             self.run_task(text)
 
-    def _record_result(self, task: str, tr) -> None:
+    def _record_result(self, task: str, tr, *,
+                       checkpoint_id: str = "") -> None:
         def field(row, name, default=None):
             if isinstance(row, dict):
                 return row.get(name, default)
@@ -2297,7 +3015,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             return
         reply = field(tr, "reply", "") or ""
         if reply:
-            self._append(reply, "assistant")
+            post_cp = (str(checkpoint_id or "")
+                       or str(field(tr, "checkpoint_id", "") or ""))
+            self._append(reply, "assistant", checkpoint_id=post_cp)
         for row in field(tr, "results", []) or []:
             ok = bool(field(row, "ok", False))
             rel = str(field(row, "file", "") or "?")
@@ -2762,6 +3482,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         reading stdin (the worker reads permission answers), so the SEC-04
         stdin race never occurs."""
         while not self._quit:
+            if not self.screen_reader:
+                self._a11y_switched = True
+                return 0
             if self._sigint_pending:
                 self._sigint_pending = False
                 self._handle_ctrl_c()
@@ -2804,6 +3527,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         all stay live instead of blocking on `thread.join()` (TUI-01).
         """
         while not self._quit:
+            if self.screen_reader:
+                self._a11y_switched = True
+                return 0
             if self._sigint_pending:
                 self._sigint_pending = False
                 self._handle_ctrl_c()
@@ -2937,10 +3663,18 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             if task:
                 self.handle_line(task)
                 self._redraw(force=True)
-            if self.interactive and not self.screen_reader:
-                return self._run_interactive()
-            if self.interactive and self.screen_reader:
-                return self._run_screen_reader()
+            if self.interactive:
+                while True:
+                    if self.screen_reader:
+                        rc = self._run_screen_reader()
+                    else:
+                        rc = self._run_interactive()
+                    if (self._a11y_switched and not self._quit
+                            and not self._closed):
+                        self._a11y_switched = False
+                        continue
+                    self._a11y_switched = False
+                    return rc
             return self._run_headless()
         except _TuiSignalExit as exc:
             if self.headless:

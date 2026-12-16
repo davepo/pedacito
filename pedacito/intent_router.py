@@ -113,9 +113,10 @@ _PLAN_RE = re.compile(
     r"generate|build)\s+(?:a|an|the)?\s*(?:detailed\s+|short\s+)?plan|"
     r"plan\s+(?:the|a|an|out|for|how)\b|break\s+.{0,40}?\binto\s+"
     r"(?:small\s+)?(?:steps|tasks)\b|"
-    # Spanish planning asks.
+    # Spanish planning asks (imperative/infinitive + first-person plural).
     r"(?:haz|hacer)(?:me)?\s+un\s+plan|cr[eé]a(?:r)?\s+un\s+plan|"
-    r"planifica(?:r)?|dise[ñn]a(?:r)?\s+un\s+plan)(?![\w-])",
+    r"planea(?:r)?|planifica(?:r)?|planifiquemos|planifiquen|"
+    r"dise[ñn]a(?:r)?\s+un\s+plan)(?![\w-])",
     re.IGNORECASE,
 )
 

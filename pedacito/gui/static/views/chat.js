@@ -162,6 +162,17 @@ function profileSupportsVision(s, profileName) {
   if (cal.is_image_model || cat.is_image_model || cal.modality === 'image' || cat.modality === 'image') {
     return { ok: false, reason: 'image_generator', model, profile: prof };
   }
+  // Authoritative server labels (e.g. ["chat","vision","tool-calling"]) win
+  // over model-name heuristics: qwen3_5-4b-3d-coder-q8-0 is vision-capable
+  // even though its id has no vendor vision marker.
+  const rawLabels = cat.labels != null ? cat.labels : cal.labels;
+  let serverLabels = [];
+  if (Array.isArray(rawLabels)) serverLabels = rawLabels.map((x) => String(x).trim().toLowerCase()).filter(Boolean);
+  else if (typeof rawLabels === 'string') serverLabels = rawLabels.split(',').map((x) => x.trim().toLowerCase()).filter(Boolean);
+  if (serverLabels.length) {
+    const canSee = serverLabels.some((x) => x === 'vision' || x === 'multimodal' || x.indexOf('vision') >= 0);
+    return { ok: canSee, reason: canSee ? 'server_labels' : 'text_only', model, profile: prof };
+  }
   if (typeof cat.vision === 'boolean') return { ok: cat.vision, reason: cat.vision ? 'catalog' : 'text_only', model, profile: prof };
   if (typeof cal.vision === 'boolean') return { ok: cal.vision, reason: cal.vision ? 'calibration' : 'text_only', model, profile: prof };
   const caps = cal.capabilities || cat.capabilities || (cal.card_choices && cal.card_choices.capabilities) || null;
@@ -716,10 +727,15 @@ function ToolTimelineCard({ item }) {
   const [copied, setCopied] = useState(false);
   const st = String(item.status || (item.ok === false ? 'error' : item.ok === true ? 'ok' : 'running'));
   const dur = fmtDurationMs(item.duration_ms);
-  const hasOut = !!(item.output_preview || item.exit_code != null);
+  // R1-NEW-03: render the persisted observation text (gather emits `preview`,
+  // core normalizes it to `output_preview`). Older/raw rows may still carry
+  // `preview`/`error`, so accept both instead of a silent collapsed "✗ error".
+  const outText = String(item.output_preview || item.preview || item.error || '');
+  const chars = Number(item.chars || item.obs_chars || 0);
+  const hasOut = !!(outText || item.exit_code != null || chars > 0);
   const onCopy = (e) => {
     e.stopPropagation();
-    const text = [item.tool, item.args_preview, item.output_preview].filter(Boolean).join('\n');
+    const text = [item.tool, item.args_preview, outText].filter(Boolean).join('\n');
     Promise.resolve(copyText(text)).then((ok) => {
       if (!ok) { setCopied(false); return; }
       setCopied(true);
@@ -739,8 +755,10 @@ function ToolTimelineCard({ item }) {
           title=${PDC.t('gui.tool.copy', null, 'Copy tool output')}
           onClick=${onCopy}>${copied ? '\u2713' : PDC.t('gui.msg.copy', null, 'Copy')}</button>` : null}
       </summary>
-      ${item.output_preview ? html`<pre class="itc-out">${item.output_preview}</pre>`
-        : (st === 'running' ? html`<div class="muted small-text itc-empty">${PDC.t('gui.tool.running', null, 'Running\u2026')}</div>` : null)}
+      ${outText ? html`<pre class="itc-out">${outText}</pre>`
+        : (item.exit_code != null ? html`<pre class="itc-out">exit ${item.exit_code}</pre>`
+        : (chars > 0 ? html`<div class="muted small-text itc-empty">${PDC.lang === 'es' ? '(' + PDC.fmtInt(chars) + ' caracteres observados)' : '(' + PDC.fmtInt(chars) + ' chars observed)'}</div>`
+        : (st === 'running' ? html`<div class="muted small-text itc-empty">${PDC.t('gui.tool.running', null, 'Running\u2026')}</div>` : null)))}
     </details>`;
 }
 
@@ -1039,6 +1057,37 @@ function stripToolProtocolJson(text) {
   return out.replace(/\n{3,}/g, '\n\n').trim();
 }
 
+function budgetModeLabel(mode, cap) {
+  const capText = String(Number(cap || 0));
+  if (mode === 'strict') {
+    return PDC.t('cli.budget.label.strict', { cap: capText },
+      'Budget mode: strict ceiling (hard cap $' + capText + '; reserved before each call)');
+  }
+  if (mode === 'advisory') {
+    return PDC.t('cli.budget.label.advisory', { cap: capText },
+      'Budget mode: advisory estimate (soft cap $' + capText + '; legacy estimate-only \u2014 pass --strict-cost for a hard ceiling)');
+  }
+  return PDC.t('cli.budget.label.uncapped', null,
+    'Budget mode: uncapped (no cost limit configured)');
+}
+
+function BudgetSummary(props) {
+  const m = props.m || {};
+  const s = props.s || {};
+  const mode = String(m.budget_mode || m.stats && m.stats.budget_mode || '').trim();
+  const receipt = String(m.receipt_path || m.stats && m.stats.receipt_path
+    || (mode ? (s.last_receipt_path || '') : '') || '');
+  if (!mode && !receipt) return null;
+  const cap = Number(m.budget_cap_usd != null ? m.budget_cap_usd
+    : (m.stats && m.stats.budget_cap_usd != null ? m.stats.budget_cap_usd : 0));
+  const tone = mode === 'strict' ? 'strict' : (mode === 'advisory' ? 'advisory' : 'uncapped');
+  return html`
+    <div class=${'budget-summary budget-' + tone} data-budget-mode=${mode || 'uncapped'}>
+      ${mode ? html`<span class=${'tag budget-label ' + tone}>${budgetModeLabel(mode, cap)}</span>` : null}
+      ${receipt ? html`<span class="muted small-text budget-receipt">${PDC.t('cli.budget.receipt', { path: receipt }, 'Cost receipt: ' + receipt)}</span>` : null}
+    </div>`;
+}
+
 function AssistantMsg(props) {
   const m = props.m;
   const visibleText = useMemo(() => stripToolProtocolJson(m.text), [m.text, m.rev]);
@@ -1085,6 +1134,7 @@ function AssistantMsg(props) {
           <div class="footer">${m.stats.calls + ' calls \u00B7 ' + PDC.fmtTokens(m.stats.tokens_in) + ' in / ' + PDC.fmtTokens(m.stats.tokens_out) + ' out'
             + (m.stats.cost ? ' \u00B7 $' + Number(m.stats.cost).toFixed(4) : '')
             + (m.stats.seconds ? ' \u00B7 ' + Math.round(m.stats.seconds) + 's' : '')}</div>` : null}
+        <${BudgetSummary} m=${m} s=${s} />
       </div>
     </div>`;
 }
@@ -1145,6 +1195,7 @@ function SystemMsg(props) {
       <span class="grow">${m.text}</span>
       <${MsgCopyButton} text=${m.text} />
     </div>
+    <${BudgetSummary} m=${m} s=${S.status || {}} />
     ${m.kind === 'opened' && m.needs_index && !S.status.has_index ? html`
       <div class="row" style="justify-content:center;margin-top:6px">
         <button class="small primary" disabled=${!!j} onClick=${() => buildIndex(false)}>${PDC.t('gui.menu.quick_index', null, 'Quick index (no summaries)')}</button>
@@ -1479,16 +1530,72 @@ function requestSlashSuggest(text, caret) {
   });
 }
 
+function splitCommandArguments(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return [];
+  const out = [];
+  let cur = '';
+  let quote = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === quote) { quote = ''; continue; }
+      if (ch === '\\' && quote === '"' && i + 1 < text.length) { cur += text[i + 1]; i += 1; continue; }
+      cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (/\s/.test(ch)) {
+      if (cur) { out.push(cur); cur = ''; }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+function expandSlashTemplate(template, args) {
+  const list = Array.isArray(args) ? args.map((x) => String(x)) : [];
+  const joined = list.join(' ');
+  return String(template || '').replace(/\$(ARGUMENTS|[1-9])\b/g, (match, token) => {
+    if (token === 'ARGUMENTS') return joined;
+    const idx = Number(token) - 1;
+    return idx >= 0 && idx < list.length ? list[idx] : '';
+  });
+}
+
+async function expandCustomSlashCommand(text) {
+  const raw = String(text || '').trim();
+  const m = /^\/([^\s]+)(?:\s+([\s\S]*))?$/.exec(raw);
+  if (!m) return text;
+  const name = String(m[1] || '').replace(/^\/+/, '').toLowerCase();
+  if (!name) return text;
+  let cmds = [];
+  try { cmds = await loadSlashCommands(false); } catch (e) { cmds = []; }
+  const cmd = (cmds || []).find((c) => {
+    const cname = String(c.name || '').replace(/^\/+/, '').toLowerCase();
+    const cslash = String(c.slash || '').replace(/^\/+/, '').toLowerCase();
+    return cname === name || cslash === name;
+  });
+  if (!cmd) return text;
+  const args = splitCommandArguments(m[2] || '');
+  const expanded = expandSlashTemplate(cmd.body || '', args).trim();
+  return expanded || text;
+}
+
 function insertSlashCommand(cmd) {
   const ta = inputEl || $('input');
   const st = S.ui.slashSuggest;
   if (!ta || !st || !cmd) return;
   const text = ta.value || '';
-  const body = String(cmd.body || cmd.slash || '').trim();
+  const cleanName = String(cmd.name || cmd.slash || '').replace(/^\/+/, '');
+  if (!cleanName) return;
+  const insert = '/' + cleanName + ' ';
   const after = text.slice(st.end);
-  const next = body + (after ? (after.startsWith(' ') ? after : ' ' + after) : ' ');
+  const next = insert + (after ? after.replace(/^\s+/, '') : '');
   ta.value = next;
-  const pos = body.length + 1;
+  const pos = insert.length;
   try { ta.setSelectionRange(Math.min(pos, next.length), Math.min(pos, next.length)); } catch (e) {}
   ta.focus();
   S.drafts[S.mode] = ta.value;
@@ -1642,6 +1749,7 @@ function editQueuedPrompt(item) {
     {
       multiline: true,
       preserveWhitespace: true,
+      noPersona: true,
       note: note,
       validate: (nextVal) => {
         if (!String(nextVal || '').trim()) {
@@ -1693,6 +1801,7 @@ function PromptQueueDrawer() {
       ${queue.map((q, i) => html`
         <div key=${q.id || i} class="queue-item">
           <span class="queue-mode">${q.mode || 'task'}</span>
+          ${((q.options && q.options.plan_only) || q.plan_only) ? html`<span class="tag warn queue-plan-only" title=${PDC.t('gui.queue.plan_only_title', null, 'plan only \u2014 writes the checklist, changes no files')}>${PDC.t('gui.queue.plan_only', null, 'plan only')}</span>` : null}
           <span class="queue-text" title=${q.text}>${q.text}</span>
           ${(q.attachments && q.attachments.length) ? html`<span class="muted small-text">\uD83D\uDCCE ${q.attachments.length}</span>` : null}
           <button class="ghost small" title=${PDC.t('gui.queue.edit', null, 'Edit')} onClick=${() => editQueuedPrompt(q)}>${PDC.t('gui.queue.edit', null, 'Edit')}</button>
@@ -1720,10 +1829,11 @@ function BtwOverlay() {
 
 // Hosted rate-limit pause card: a live countdown to reset_at plus the opt-in
 // auto-continue toggle (POST /api/rate-limit/auto-resume). S.rateLimit is set
-// by the rate_limit_pause SSE event and cleared by app.js on a new run or a
-// session switch. Once reset_at has passed the countdown clamps at 00:00: with
-// auto-continue on the card clears itself (the resume path publishes
-// rate_limit_resume); with it off the card stays so the toggle can still resume.
+// by the rate_limit_pause SSE event and cleared ONLY by a real backend clear
+// (rate_limit_resume / state.rate_limit === null) or a new run/session switch.
+// The countdown clamps at 00:00 but never locally hides the card: the backend
+// pause hook owns resume/clear, so the card stays truthful even if a cooldown
+// elapsed while auto-resume was off.
 function fmtRemaining(sec) {
   const t = Math.max(0, Math.ceil(sec));
   const hh = Math.floor(t / 3600), mm = Math.floor((t % 3600) / 60), ss = t % 60;
@@ -1735,21 +1845,44 @@ function RateLimitCard() {
   const rl = S.rateLimit;
   const [, setTick] = useState(0);
   const [busy, setBusy] = useState(false);
-  const autoResume = !!(rl && rl.auto_resume);
+  const sawBackendRateLimit = useRef(false);
+  const seenRateLimitRef = useRef(null);
+  const backendRateLimit = S.status && Object.prototype.hasOwnProperty.call(S.status, 'rate_limit')
+    ? S.status.rate_limit : undefined;
   useEffect(() => {
     if (!rl) return undefined;
-    const tick = setInterval(() => {
-      if (Date.now() / 1000 >= rl.reset_at) {
-        if (rl.auto_resume) {
+    if (seenRateLimitRef.current !== rl) {
+      seenRateLimitRef.current = rl;
+      sawBackendRateLimit.current = false;
+    }
+    // The backend is authoritative: once /api/state has confirmed this job's
+    // rate_limit, a later backend null (Stop, resume, completion) drops any
+    // stale local card. Never clear from an older status snapshot that simply
+    // predates the SSE rate_limit event that created the card.
+    const backendJobId = backendRateLimit && backendRateLimit.job_id != null
+      ? Number(backendRateLimit.job_id) : 0;
+    const matchesJob = !!backendRateLimit
+      && (!rl.jobId || !backendJobId || backendJobId === Number(rl.jobId));
+    if (matchesJob) {
+      sawBackendRateLimit.current = true;
+    } else if (backendRateLimit === null && sawBackendRateLimit.current) {
+      sawBackendRateLimit.current = false;
+      // Confirm against the current backend snapshot before dropping the card:
+      // an out-of-order /api/state response from before the 429 can still
+      // carry rate_limit=null after the SSE event already created the card.
+      PDC.api('/api/state?lite=1').then((st) => {
+        if (!st || st._status === 404) return;
+        if (st.rate_limit == null) {
           if (S.rateLimit === rl) { S.rateLimit = null; emit(); }
-          return;
+        } else if (S.rateLimit === rl) {
+          sawBackendRateLimit.current = true;
         }
-        clearInterval(tick);
-        setTick((n) => n + 1);
-      } else setTick((n) => n + 1);
-    }, 1000);
+      }, () => {});
+      return undefined;
+    }
+    const tick = setInterval(() => setTick((n) => n + 1), 1000);
     return () => clearInterval(tick);
-  }, [rl, autoResume]);
+  }, [rl, backendRateLimit]);
   if (!rl) return null;
   const toggle = (e) => {
     const box = e.currentTarget;
@@ -1766,6 +1899,8 @@ function RateLimitCard() {
     }).finally(() => { setBusy(false); emit(); });
   };
   const provider = rl.provider || PDC.t('gui.rate_limit.provider_fallback', null, 'hosted provider');
+  const terminal = !!(S.status && !S.status.job
+    && (S.status.terminal_status === 'blocked' || S.status.terminal_status === 'paused_rate_limit'));
   return html`
     <div id="rateLimitCard" role="status">
       <div class="rl-main">
@@ -1773,10 +1908,13 @@ function RateLimitCard() {
         <span class="muted">${provider}</span>
         <span class="rl-countdown">${PDC.t('gui.rate_limit.resets_in', null, 'Limits reset in')} ${fmtRemaining(rl.reset_at - Date.now() / 1000)}</span>
       </div>
-      <label class="chip composer-toggle" title=${PDC.t('gui.rate_limit.auto_resume_title', null, 'Resume this task automatically when the provider cooldown expires. Off = the task stays paused until you run it again.')}>
+      ${terminal ? html`<div class="muted small-text rl-terminal-hint">${PDC.lang === 'es'
+        ? 'La tarea se detuvo; vuelve a ejecutarla cuando pase el l\u00edmite.'
+        : 'The task stopped. Re-run it after the cooldown.'}</div>`
+      : html`<label class="chip composer-toggle" title=${PDC.t('gui.rate_limit.auto_resume_title', null, 'Resume this task automatically when the provider cooldown expires. Off = the task stays paused until you run it again.')}>
         <input type="checkbox" checked=${!!rl.auto_resume} disabled=${busy} onChange=${toggle} />
         <b>${PDC.t('gui.rate_limit.auto_resume', null, 'Auto-continue when limits reset')}</b>
-      </label>
+      </label>`}
     </div>`;
 }
 
@@ -2048,8 +2186,15 @@ async function launchApprovedDelegation(pfState) {
 async function submitComposer() {
   const s = S.status || {};
   const j = job();
-  const text = (S.drafts[S.mode] || '').trim();
+  let text = (S.drafts[S.mode] || '').trim();
   if (handleSideCommand(text)) return;
+  const expandedSlash = await expandCustomSlashCommand(text);
+  if (expandedSlash !== text) {
+    text = expandedSlash;
+    S.drafts[S.mode] = text;
+    writeDraft(text);
+    if (inputEl) inputEl.value = text;
+  }
   if (j) {
     const steerable = j.kind === 'task' && s.allow_steering;
     if (steerable) await send();
@@ -2202,6 +2347,99 @@ function RunPreflightCard() {
     </div>`;
 }
 
+// W050: mobile soft-keyboard / rotation viewport handling. `window.visualViewport`
+// reports the visible viewport above the software keyboard (and its offset when
+// the browser pans); expose the keyboard inset as a CSS variable so the composer
+// and Send/Stop controls stay reachable and the composer is scrolled into view.
+const KEYBOARD_INSET_STYLE_ID = 'pvKeyboardInsetStyle';
+
+function ensureKeyboardInsetStyle() {
+  if (typeof document === 'undefined' || document.getElementById(KEYBOARD_INSET_STYLE_ID)) return;
+  const st = document.createElement('style');
+  st.id = KEYBOARD_INSET_STYLE_ID;
+  st.textContent = `
+    body.keyboard-open { height: var(--layout-viewport-height, 100vh); }
+    body.keyboard-open #composer {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: var(--keyboard-inset, 0px);
+      z-index: 40;
+      max-height: calc(var(--vvh, 100dvh) - 8px);
+      padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px));
+      flex: none;
+      overflow-y: auto;
+    }
+    @media (max-width: 980px) {
+      #composer { padding-bottom: calc(8px + var(--keyboard-inset, 0px) + env(safe-area-inset-bottom, 0px)); }
+      body.keyboard-open #composer { padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px)); }
+      body.keyboard-open #messages { min-height: 0; }
+    }`;
+  document.head.appendChild(st);
+}
+
+function syncKeyboardInset() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const vv = window.visualViewport;
+  if (!vv) return;
+  const root = document.documentElement;
+  const layoutHeight = Math.max(0, Number(window.innerHeight) || Number(root.clientHeight) || 0);
+  const vvHeight = Math.max(0, Number(vv.height) || 0);
+  const offsetTop = Math.max(0, Number(vv.offsetTop) || 0);
+  const inset = Math.max(0, Math.round(layoutHeight - vvHeight - offsetTop));
+  root.style.setProperty('--layout-viewport-height', Math.round(layoutHeight) + 'px');
+  root.style.setProperty('--vvh', Math.round(vvHeight) + 'px');
+  root.style.setProperty('--keyboard-inset', inset + 'px');
+  root.style.setProperty('--visual-viewport-top', Math.round(offsetTop) + 'px');
+  const keyboardOpen = inset > 1;
+  if (document.body) document.body.classList.toggle('keyboard-open', keyboardOpen);
+  const composer = document.getElementById('composer');
+  if (composer) {
+    composer.dataset.keyboardInset = String(inset);
+    if (keyboardOpen) {
+      const reveal = () => {
+        const target = document.getElementById('sendBtn') || composer;
+        if (target && typeof target.scrollIntoView === 'function') {
+          try { target.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch (e) {}
+        }
+      };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(reveal);
+      else reveal();
+    }
+  }
+}
+
+function installKeyboardInsetHandlers() {
+  if (typeof window === 'undefined') return () => {};
+  ensureKeyboardInsetStyle();
+  syncKeyboardInset();
+  const vv = window.visualViewport;
+  const onViewport = () => syncKeyboardInset();
+  if (vv) {
+    vv.addEventListener('resize', onViewport);
+    vv.addEventListener('scroll', onViewport);
+  }
+  window.addEventListener('resize', onViewport);
+  window.addEventListener('orientationchange', onViewport);
+  const onFocusIn = () => {
+    if (vv) syncKeyboardInset();
+  };
+  document.addEventListener('focusin', onFocusIn);
+  return () => {
+    if (vv) {
+      vv.removeEventListener('resize', onViewport);
+      vv.removeEventListener('scroll', onViewport);
+    }
+    window.removeEventListener('resize', onViewport);
+    window.removeEventListener('orientationchange', onViewport);
+    document.removeEventListener('focusin', onFocusIn);
+    document.documentElement.style.removeProperty('--keyboard-inset');
+    if (document.body) document.body.classList.remove('keyboard-open');
+    const composer = document.getElementById('composer');
+    if (composer) delete composer.dataset.keyboardInset;
+  };
+}
+
 function Composer() {
   const s = S.status, j = job(), m = MODES[S.mode] || MODES['auto-route'];
   const taRef = useRef(null);
@@ -2210,6 +2448,7 @@ function Composer() {
   const histRef = useRef({ index: -1, savedDraft: '' });
   const [menuOpen, setMenuOpen] = useState(false);
   const forceStopReady = useForceStopReady(j);
+  useEffect(() => installKeyboardInsetHandlers(), []);
   useEffect(() => {
     loadSlashCommands(true);
   }, [s.root]);
@@ -2702,7 +2941,7 @@ function Composer() {
           const sendLabel = usePicard ? PDC.picardText(sendSem) : sendSem;
           const sendTitle = j ? stopButtonTitle(j, forceStopReady) : (usePicard ? PDC.picardTitle(sendSem) : '');
           const sendClass = (j ? 'danger' : 'primary') + (preflightBusy ? ' busy' : '');
-          return html`<button id="sendBtn" class=${sendClass}
+          return html`<button id="sendBtn" key=${j ? 'stop-' + j.id : 'send'} class=${sendClass}
                   title=${sendTitle || null}
                   aria-busy=${preflightBusy ? 'true' : null}
                   disabled=${preflightBusy || !!(j && j.cancelled && !forceStopReady)}
@@ -2727,15 +2966,19 @@ function OptField(props) {
   const set = useCallback((v) => { S.opts[mode][o.k] = v; saveOpts(); emit(); }, [o.k, mode]);
   let el;
   if (o.k === 'architect_provider') {
-    // Hybrid Stage-1 planner: the choices are the live profile list (the
-    // static OPTS table cannot know them), each labeled with its model.
+    // Hybrid Stage-1 planner: exclude image-only models and badge hosted ones.
     const s = S.status || {};
-    const names = s.profiles || [];
+    const cal = s.calibration || {};
+    const names = (s.profiles || []).filter((n) => !(cal[n] && cal[n].is_image_model));
     const models = s.profile_models || {};
     const cur = val || s.architect_provider || '';
     el = html`<select value=${cur} onchange=${(e) => set(e.target.value)}>
       <option value="">None (single-model runs)</option>
-      ${names.map((n) => html`<option key=${n} value=${n}>${n + (models[n] ? ' \u00b7 ' + models[n] : '')}</option>`)}
+      ${names.map((n) => {
+        const hosted = !!(cal[n] && cal[n].is_hosted);
+        const tag = hosted ? ' [hosted]' : '';
+        return html`<option key=${n} value=${n}>${n + (models[n] ? ' \u00b7 ' + models[n] : '') + tag}</option>`;
+      })}
     </select>`;
   } else if (o.type === 'select') {
     el = html`<select value=${val} onchange=${(e) => set(e.target.value)}>
@@ -2774,4 +3017,4 @@ function OptField(props) {
 }
 
 
-export { inputEl, stick, MAX_COMPOSE_TEXT_CHARS, MAX_GUI_BODY_BYTES, MAX_IMAGE_ATTACH_BYTES, MAX_IMAGE_ATTACHMENTS, ALLOWED_IMAGE_MIMES, inferImageMime, makeImageThumb, attachFiles, handlePromptPaste, MessageList, Hello, MessageView, UserMsg, AssistantMsg, FoldMsg, SystemMsg, confirmAiSummaries, QuestionCard, ReviewCard, HandoffButtons, SubagentTree, RunPreflightCard, submitComposer, sessionsTree, sessionsHandoff, refinePrompt, undoRefine, toggleCreative, ctxSuggestTimer, contextMention, clearContextSuggest, requestContextSuggest, insertPinned, removePinned, clearPinned, openRulesDialog, Composer, OptField, looksLikeScratchpadEdit, askScratchpadProjectChoice, composeTextPreview, askTruncatedInputDecision, profileSupportsVision, wireAttachmentItem, estimateJsonBytes, hasRedactedPlaceholder, restoreRedactedQueueText };
+export { inputEl, stick, MAX_COMPOSE_TEXT_CHARS, MAX_GUI_BODY_BYTES, MAX_IMAGE_ATTACH_BYTES, MAX_IMAGE_ATTACHMENTS, ALLOWED_IMAGE_MIMES, inferImageMime, makeImageThumb, attachFiles, handlePromptPaste, MessageList, Hello, MessageView, UserMsg, AssistantMsg, FoldMsg, SystemMsg, confirmAiSummaries, QuestionCard, ReviewCard, HandoffButtons, SubagentTree, RunPreflightCard, submitComposer, sessionsTree, sessionsHandoff, refinePrompt, undoRefine, toggleCreative, ctxSuggestTimer, contextMention, clearContextSuggest, requestContextSuggest, insertPinned, removePinned, clearPinned, openRulesDialog, Composer, OptField, looksLikeScratchpadEdit, askScratchpadProjectChoice, composeTextPreview, askTruncatedInputDecision, profileSupportsVision, wireAttachmentItem, estimateJsonBytes, hasRedactedPlaceholder, restoreRedactedQueueText, splitCommandArguments, expandSlashTemplate, expandCustomSlashCommand };

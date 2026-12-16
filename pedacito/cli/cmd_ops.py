@@ -544,6 +544,8 @@ def _cmd_pr(args) -> int:
     from .. import gitops
     if getattr(args, "watch", False):
         return _cmd_pr_watch(args)
+    json_out = bool(getattr(args, "json", False))
+    dry_run = bool(getattr(args, "dry_run", False))
     root = _root(args)
     client, cfg = _gitops_client(args)
     title = str(getattr(args, "title", None) or "").strip()
@@ -554,21 +556,62 @@ def _cmd_pr(args) -> int:
                                     base=args.base)
             title = title or draft["title"]
             body = body or draft["body"]
-        print(f"Base: {args.base}")
-        print(f"Title: {title}")
-        print("Body:")
-        print(body)
-        if getattr(args, "dry_run", False):
-            print("Dry run only: no pull request was created.", file=sys.stderr)
+        if not dry_run:
+            if not getattr(args, "yes", False) \
+                    and not _confirm_git_action(
+                        "Open this pull request? [y/N] "):
+                if json_out:
+                    print(json.dumps({
+                        "ok": False, "action": "pr", "cancelled": True,
+                        "base": args.base, "title": title, "body": body,
+                        "dry_run": False,
+                    }, ensure_ascii=False))
+                else:
+                    print("Pull request cancelled.", file=sys.stderr)
+                return 1
+        if dry_run:
+            payload = {
+                "ok": True,
+                "action": "pr",
+                "base": args.base,
+                "title": title,
+                "body": body,
+                "dry_run": True,
+                "created": False,
+            }
+            if json_out:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                print(f"Base: {args.base}")
+                print(f"Title: {title}")
+                print("Body:")
+                print(body)
+                print("Dry run only: no pull request was created.",
+                      file=sys.stderr)
             return 0
-        if not getattr(args, "yes", False) \
-                and not _confirm_git_action("Open this pull request? [y/N] "):
-            print("Pull request cancelled.", file=sys.stderr)
-            return 1
         result = gitops.create_pr(root, title, body, base=args.base,
                                   draft=getattr(args, "draft", False))
+        if json_out:
+            payload = {
+                "ok": True,
+                "action": "pr",
+                "base": args.base,
+                "title": title,
+                "body": body,
+                "dry_run": False,
+                "created": True,
+                "url": result.get("url") or "",
+                "output": result.get("output") or "",
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
     except gitops.GitOpsError as e:
-        print(f"pr: {e}", file=sys.stderr)
+        if json_out:
+            print(json.dumps({"ok": False, "action": "pr",
+                              "error": str(e), "dry_run": dry_run},
+                             ensure_ascii=False))
+        else:
+            print(f"pr: {e}", file=sys.stderr)
         return 1
     print(result.get("url") or result.get("output") or "Pull request created.")
     print("Pedacito did not push the branch; gh opened the PR from the "
@@ -776,12 +819,14 @@ def _cmd_pr_watch(args) -> int:
 
 
 def _cmd_daemon(args) -> int:
-    """`pedacito daemon [start|stop|status|sessions]` (loopback-only)."""
+    """`pedacito daemon [start|stop|restart|status|sessions]` (loopback-only)."""
     from .. import daemon as daemon_mod
 
     action = str(getattr(args, "action", "status") or "status").lower()
     json_out = bool(getattr(args, "json", False))
     state_dir = getattr(args, "state_dir", None)
+    restart_requested = action == "restart"
+    previous_pid = None
     if action == "status":
         status = daemon_mod.daemon_status(state_dir)
         status.pop("token", None)
@@ -856,6 +901,46 @@ def _cmd_daemon(args) -> int:
                   f"{ws.get('root')}{extra}")
         return 0
 
+    if action == "restart":
+        info = daemon_mod.read_daemon_info(state_dir)
+        if info is not None:
+            previous_pid = info.get("pid")
+            code, body = daemon_mod.daemon_request(
+                "POST", "/v1/shutdown", {}, state_dir=state_dir, timeout=3.0)
+            acknowledged = code in (200, 202) and bool(
+                body.get("stopping") or body.get("ok"))
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                if daemon_mod.read_daemon_info(state_dir) is None:
+                    break
+                time.sleep(0.05)
+            stopped = daemon_mod.read_daemon_info(state_dir) is None
+            if not stopped and not acknowledged:
+                if json_out:
+                    print(json.dumps({
+                        "ok": False, "running": True, "restarted": False,
+                        "error": body.get("error") or "daemon did not stop",
+                        "response": body,
+                    }))
+                else:
+                    print(
+                        "daemon restart failed: could not stop the running "
+                        "daemon", file=sys.stderr)
+                return 1
+            if not stopped:
+                # Acknowledged but the process/socket is still present: refuse
+                # to start a second daemon or claim a clean restart.
+                if json_out:
+                    print(json.dumps({
+                        "ok": False, "running": True, "restarted": False,
+                        "error": "daemon did not stop in time",
+                        "response": body,
+                    }))
+                else:
+                    print("daemon restart failed: stop timed out",
+                          file=sys.stderr)
+                return 1
+        action = "start"
     if action != "start":
         print(f"unknown daemon action: {action}", file=sys.stderr)
         return 2
@@ -869,6 +954,11 @@ def _cmd_daemon(args) -> int:
         else:
             print(f"daemon already running at {info.get('url')}")
         return 0
+    restart_prefix = {}
+    if restart_requested:
+        restart_prefix = {"restarted": True}
+        if previous_pid is not None:
+            restart_prefix["previous_pid"] = previous_pid
     port = int(getattr(args, "port", 0) or 0)
     channels_arg = getattr(args, "channels", None)
     cfg = (_light_config(args)
@@ -919,10 +1009,13 @@ def _cmd_daemon(args) -> int:
                 info = dict(info)
                 info.pop("token", "")   # the discovery file is the token carrier
                 if json_out:
-                    print(json.dumps({"ok": True, "running": True, **info},
+                    print(json.dumps({"ok": True, "running": True,
+                                      **restart_prefix, **info},
                                      default=str))
                 else:
-                    print(f"daemon started at {info.get('url')} "
+                    verb = ("daemon restarted" if restart_requested
+                            else "daemon started")
+                    print(f"{verb} at {info.get('url')} "
                           f"(pid {info.get('pid')})")
                 return 0
             time.sleep(0.1)
@@ -940,9 +1033,12 @@ def _cmd_daemon(args) -> int:
     if json_out:
         payload = dict(info)
         payload.pop("token", None)
+        if restart_requested:
+            payload.update(restart_prefix)
         print(json.dumps(payload, default=str))
     else:
-        print(f"daemon listening at {info['url']} (pid {info['pid']})")
+        verb = "daemon restarted" if restart_requested else "daemon listening"
+        print(f"{verb} at {info['url']} (pid {info['pid']})")
         print("the bearer token is in the discovery file (daemon.json)")
         print("Ctrl-C stops it.")
     try:
@@ -1808,19 +1904,27 @@ def _cmd_serve(args) -> int:
         # LAN gate in remote_server.validate_bind still applies unchanged.
         allow_remote = bool(getattr(args, "allow_remote", False)) \
             or bool(getattr(cfg, "remote_allow", False))
-        return remote_server.run_remote(
-            host=getattr(args, "host", None) or "127.0.0.1",
-            port=int(getattr(args, "port", None) or 0),
-            allow_remote=allow_remote,
-            tls_cert=getattr(args, "tls_cert", None),
-            tls_key=getattr(args, "tls_key", None),
-            tls_self_signed=bool(getattr(args, "tls_self_signed", False)),
-            insecure_lan_http=bool(getattr(args, "insecure_lan_http", False)),
-            remote_write=bool(getattr(args, "remote_write", False)),
-            token_ttl_s=int(getattr(cfg, "remote_token_ttl_s", 3600) or 3600),
-            read_only=bool(getattr(cfg, "remote_read_only", True)),
-            root=str(root) if root is not None else None,
-            profile=getattr(args, "profile", None) or None)
+        try:
+            return remote_server.run_remote(
+                host=getattr(args, "host", None) or "127.0.0.1",
+                port=int(getattr(args, "port", None) or 0),
+                allow_remote=allow_remote,
+                tls_cert=getattr(args, "tls_cert", None),
+                tls_key=getattr(args, "tls_key", None),
+                tls_self_signed=bool(getattr(args, "tls_self_signed", False)),
+                insecure_lan_http=bool(getattr(args, "insecure_lan_http", False)),
+                remote_write=bool(getattr(args, "remote_write", False)),
+                token_ttl_s=int(getattr(cfg, "remote_token_ttl_s", 3600) or 3600),
+                read_only=bool(getattr(cfg, "remote_read_only", True)),
+                root=str(root) if root is not None else None,
+                profile=getattr(args, "profile", None) or None)
+        except OSError as e:
+            # R9 §5.1: an unassignable bind address (e.g. an unreachable
+            # non-loopback IP) must print a clean one-line error and exit 2,
+            # never an unhandled traceback. Any LAN warning already printed
+            # by run_remote/validate_bind stays intact.
+            print(f"serve error: {e}", file=sys.stderr)
+            return 2
     from .. import processes
     root = _root(args)
     cfg = _light_config(args)

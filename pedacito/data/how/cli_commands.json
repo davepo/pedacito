@@ -1240,8 +1240,8 @@
   },
   {
     "name": "daemon",
-    "usage": "pedacito daemon [start|stop|status|sessions] [--port N] [--foreground] [--channels NAME[,NAME...]] [--json]",
-    "summary": "Headless loopback-only daemon: a warm index and model leases shared by isolated workspace sessions. Every endpoint requires the per-run bearer token and nothing is exposed beyond 127.0.0.1. `status` (the default) exits 0 cleanly when no daemon is running, and `sessions` lists attached clients. Also serves the scoped Blackboard and an optional Permission Relay.",
+    "usage": "pedacito daemon [start|stop|restart|status|sessions] [--port N] [--foreground] [--channels NAME[,NAME...]] [--json]",
+    "summary": "Headless loopback-only daemon: a warm index and model leases shared by isolated workspace sessions. Every endpoint requires the per-run bearer token and nothing is exposed beyond 127.0.0.1. `status` (the default) exits 0 cleanly when no daemon is running, `restart` stops a running daemon and starts a fresh one, and `sessions` lists attached clients. Also serves the scoped Blackboard and an optional Permission Relay.",
     "keywords": [
       "daemon",
       "background",
@@ -1254,15 +1254,21 @@
       "bearer token",
       "loopback",
       "warm index",
-      "shared lease"
+      "shared lease",
+      "restart"
     ],
     "examples": [
       "pedacito daemon status",
       "pedacito daemon start --foreground --port 8765",
       "pedacito daemon sessions --json",
-      "pedacito daemon stop"
+      "pedacito daemon stop",
+      "pedacito daemon restart"
     ],
     "flags": [
+      {
+        "flag": "start|stop|restart|status|sessions",
+        "help": "control action; restart stops the running daemon and starts a fresh one"
+      },
       {
         "flag": "--port N",
         "help": "loopback port; 0 lets the OS choose an ephemeral one"

@@ -72,8 +72,19 @@ def _find_wp(journal: CampaignJournal, wp_id: Any) -> Any:
     raise CockpitError(404, f"No work package {wid!r} in {journal.campaign_id}.")
 
 
-def _refuse_finished(journal: CampaignJournal, verb: str) -> None:
+def _has_pending_work(journal: CampaignJournal) -> bool:
+    """True when a campaign marked completed still has a restored pending WP."""
+    if journal.plan is None:
+        return False
+    return any(str(getattr(wp, "status", "") or "") == "pending"
+               for wp in journal.plan.work_packages)
+
+
+def _refuse_finished(journal: CampaignJournal, verb: str, *,
+                     allow_restored: bool = False) -> None:
     if journal.status in _FINISHED:
+        if allow_restored and _has_pending_work(journal):
+            return
         raise CockpitError(409, f"{journal.campaign_id} is already completed; "
                                 f"it cannot be {verb}.")
 
@@ -322,13 +333,14 @@ def pause_campaign(root: Path | str, campaign_id: Any) -> dict[str, Any]:
 
 def resume_campaign(root: Path | str, campaign_id: Any) -> dict[str, Any]:
     journal = _load(root, campaign_id)
-    _refuse_finished(journal, "resumed")
+    _refuse_finished(journal, "resumed", allow_restored=True)
     if journal.plan is None:
         raise CockpitError(409, f"{journal.campaign_id} has no plan to resume.")
     recovered = prepare_resume(journal)
     cleared = journal.takeover_wp_id
     journal.takeover_wp_id = ""
-    if journal.status in ("paused", "cooldown", "failed", "running"):
+    if journal.status in ("paused", "cooldown", "failed", "running",
+                          "completed"):
         journal.status = "pending"
     journal.ledger.cooldown_until = 0.0
     journal.ledger.resume_reason = "resumed by operator"
@@ -355,7 +367,7 @@ def validate_run_campaign(root: Path | str, campaign_id: Any, *,
                                    check_self_hosting_safety)
 
     journal = _load(root, campaign_id)
-    _refuse_finished(journal, "run")
+    _refuse_finished(journal, "run", allow_restored=True)
     plan = journal.plan
     if plan is None:
         raise CockpitError(409, f"{journal.campaign_id} has no plan to run.")
@@ -380,6 +392,40 @@ def validate_run_campaign(root: Path | str, campaign_id: Any, *,
         raise CockpitError(409, str(exc)) from exc
 
     return journal, cfg
+
+
+def _campaign_gate_stack(root: Path | str, cfg: Any):
+    """Build the production gate hook + repair controller for cockpit runs.
+
+    Mirrors ``cmd_campaign._campaign_gate_stack`` so GUI/TUI campaign runs
+    enforce the same review gates, local-only policy and repair escalation as
+    ``pdc campaign run``. Returns ``(gate_hook, enforcer, repair_controller)``;
+    ``gate_hook`` is ``None`` only for a truly profile-less config.
+    """
+    from .campaign_gates import (HostedRoutingBlockedError,
+                                 ProfilePolicyEnforcer,
+                                 RepairEscalationController,
+                                 TieredGateEvaluator, make_gate_hook)
+
+    enforcer = ProfilePolicyEnforcer(cfg)
+    controller = RepairEscalationController(
+        root, cfg=cfg, enforcer=enforcer, max_repair_attempts=2)
+    gate_profile = str(enforcer.resolve_role_name("gate") or "").strip()
+    if not gate_profile:
+        gate_profile = str(getattr(cfg, "active_profile", "") or "").strip()
+    if not gate_profile:
+        gate_profile = str(enforcer.local_fallback("gate") or "").strip()
+    if not gate_profile:
+        return None, enforcer, controller
+    try:
+        gate_profile = enforcer.enforce_local_profile(
+            "gate", gate_profile) or gate_profile
+    except HostedRoutingBlockedError:
+        return None, enforcer, controller
+    evaluator = TieredGateEvaluator(cfg=cfg, enforcer=enforcer,
+                                    profile_used=gate_profile)
+    return (make_gate_hook(evaluator, cfg=cfg, enforcer=enforcer),
+            enforcer, controller)
 
 
 def _read_pause_state(root: Path | str, campaign_id: str) -> tuple[bool, str]:
@@ -426,6 +472,8 @@ def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
     plan = journal.plan
     assert plan is not None
 
+    gate_hook, _enforcer, repair_controller = _campaign_gate_stack(root, cfg)
+
     executor = wp_executor if wp_executor is not None else \
         build_agent_wp_executor(cfg, index=load_or_build_index(root, cfg))
 
@@ -447,8 +495,11 @@ def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
 
     runner = CampaignRunner(
         plan, cfg=cfg, wp_executor=executor,
+        gate_hook=gate_hook,
         journal_hook=make_journal_hook(journal),
         event_callback=make_journal_event_callback(journal),
+        repair_controller=repair_controller,
+        max_repair_attempts=repair_controller.max_repair_attempts,
         run_test_commands=True,
     )
 
@@ -646,6 +697,10 @@ def restore_campaign_checkpoint(root: Path | str, campaign_id: Any,
     journal.record_wp(wp)
     rec = journal.wp_records[str(wp.wp_id)]
     rec["restored_checkpoint"] = str(checkpoint_id)
+    # R8-NEW-05: a restored WP re-opens a completed/failed campaign so the
+    # GUI/TUI Resume/Run controls can execute the pending package again.
+    if journal.status in ("completed", "failed"):
+        journal.status = "pending"
     _save(journal)
     return {
         "ok": True,
@@ -655,6 +710,7 @@ def restore_campaign_checkpoint(root: Path | str, campaign_id: Any,
         "restored_files": list(result.get("restored_files") or []),
         "deleted": list(result.get("deleted") or []),
         "status": wp.status,
+        "campaign_status": journal.status,
     }
 
 

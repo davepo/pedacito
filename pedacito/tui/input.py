@@ -384,7 +384,7 @@ class InputMixin:
         try:
             import termios
             fd = self.stdin.fileno()
-            termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
+            termios.tcsetattr(fd, termios.TCSANOW, attrs)
         except (AttributeError, ImportError, OSError, ValueError):
             pass
 
@@ -1114,21 +1114,48 @@ class InputMixin:
         key = str(key)
         if getattr(self, "_switcher_open", False):
             return self._switcher_handle_key(key)
+        # Ephemeral /how and /btw overlays scroll independently of the main
+        # transcript (PgUp/PgDn, arrows and mouse wheel) while open.
+        if (getattr(self, "btw_open", False) or getattr(self, "how_open", False)):
+            if key in ("PAGE_UP", "PAGE_DOWN", "UP", "DOWN",
+                       "SHIFT_UP", "SHIFT_DOWN", "WHEEL_UP", "WHEEL_DOWN"):
+                attr = "btw_scroll" if getattr(self, "btw_open", False) \
+                    else "how_scroll"
+                step = 5
+                up = key in ("PAGE_UP", "SHIFT_UP", "UP", "WHEEL_UP")
+                cur = int(getattr(self, attr, 0) or 0)
+                setattr(self, attr, max(0, cur + (-step if up else step)))
+                self._dirty = True
+                return True
         # Inline `/` slash-command popup: Up/Down move, Enter accepts, Esc
         # dismisses, while the user keeps typing to filter (F-01). Tab keeps
         # the existing completion path (`_complete`).
         if (getattr(self, "slash_popup_open", False)
                 and key in ("ENTER", "UP", "DOWN", "ESC")):
             if key == "ENTER":
-                self._slash_popup_accept()
-            elif key == "ESC":
-                self._slash_popup_dismiss()
-            elif key == "UP":
-                self._slash_popup_move(-1)
-            elif key == "DOWN":
-                self._slash_popup_move(1)
-            self._dirty = True
-            return True
+                query = str(getattr(self, "slash_popup_query", "") or "")
+                exact = (not getattr(self, "_slash_popup_navigated", False)
+                         and self.input_buf == query
+                         and query in list(getattr(self, "slash_popup_items",
+                                                   ()) or ()))
+                if exact:
+                    # The user typed a complete command (`/think`, `/profile`,
+                    # `/mode`, `/plan`): Enter submits it instead of inserting
+                    # a trailing space from the prefix-matching popup.
+                    self._slash_popup_dismiss()
+                else:
+                    self._slash_popup_accept()
+                    self._dirty = True
+                    return True
+            else:
+                if key == "ESC":
+                    self._slash_popup_dismiss()
+                elif key == "UP":
+                    self._slash_popup_move(-1)
+                elif key == "DOWN":
+                    self._slash_popup_move(1)
+                self._dirty = True
+                return True
         width, height = self._size()
         half = max(1, self._transcript_viewport_height(height) // 2)
         side_half = max(1, self._body_height(height) // 2)

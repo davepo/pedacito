@@ -175,8 +175,9 @@ class _ThreadLocalSession:
     attribute unchanged.
     """
 
-    def __init__(self):
+    def __init__(self, tracker=None):
         self._local = threading.local()
+        self._tracker = tracker
         self._sessions: list = []
         self._lock = threading.Lock()
 
@@ -184,6 +185,12 @@ class _ThreadLocalSession:
         sess = getattr(self._local, "session", None)
         if sess is None:
             sess = requests.Session()
+            if self._tracker is not None:
+                try:
+                    from .routing import track_session_cancellation
+                    track_session_cancellation(sess, self._tracker)
+                except Exception:
+                    pass
             self._local.session = sess
             with self._lock:
                 self._sessions.append(sess)
@@ -274,7 +281,11 @@ class LLMClient(
                       "total_tokens": 0, "reasoning_tokens": 0,
                       "cached_tokens": 0, "cache_write_tokens": 0,
                       "seconds": 0.0, "cost": 0.0, "by_site": {}}
-        self._session = _ThreadLocalSession()
+        self._active_connections: set = set()
+        self._active_connections_lock = threading.Lock()
+        self._active_cooldown_ticket = None
+        self._active_cooldown_key = None
+        self._session = _ThreadLocalSession(self._track_active_connection)
         self._session_used = False
         self._session_lock = threading.Lock()
         self._stats_lock = threading.Lock()
@@ -449,6 +460,8 @@ class LLMClient(
         # resolves the level from these plus the config for every call.
         self._call_thinking_level: str | None = None
         self._call_disable_thinking: bool | None = None
+        self.last_quote = None
+        self._ambiguous_reservations: list[dict] = []
 
     @property
     def _active_reservation(self):
@@ -462,6 +475,24 @@ class LLMClient(
     @_active_reservation.setter
     def _active_reservation(self, value) -> None:
         self._reservation_local.token = value
+
+    @property
+    def _active_quote(self):
+        """The current thread's immutable :class:`billing.Quote` (or None)."""
+        return getattr(self._reservation_local, "quote", None)
+
+    @_active_quote.setter
+    def _active_quote(self, value) -> None:
+        self._reservation_local.quote = value
+
+    @property
+    def _active_ledger_reservation(self) -> str | None:
+        """The current thread's durable :class:`billing.BillingLedger` reservation id."""
+        return getattr(self._reservation_local, "ledger_res_id", None)
+
+    @_active_ledger_reservation.setter
+    def _active_ledger_reservation(self, value: str | None) -> None:
+        self._reservation_local.ledger_res_id = value
 
     @property
     def context_tokens(self) -> int:
@@ -895,10 +926,42 @@ class LLMClient(
         caps = self._capabilities()
         return bool(caps is not None and caps.stream_resume is True)
 
+    def _track_active_connection(self, conn, active: bool) -> None:
+        with self._active_connections_lock:
+            if active:
+                self._active_connections.add(conn)
+            else:
+                self._active_connections.discard(conn)
+
+    def _abort_active_connections(self) -> None:
+        """Shutdown+close every live urllib3 connection from any thread.
+
+        A blocking non-stream request can be parked inside ``urlopen`` waiting
+        for response headers before any ``Response`` exists to register as
+        ``_active_response``; shutting down its socket aborts that read
+        promptly (Ctrl-C / Stop) instead of leaving the TCP connection ESTAB.
+        """
+        import socket as _socket
+        with self._active_connections_lock:
+            conns = list(self._active_connections)
+            self._active_connections.clear()
+        for conn in conns:
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(_socket.SHUT_RDWR)
+                except Exception:
+                    pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+
     def close(self) -> None:
         """Release the transport session and any in-flight SSE response
         (WP-8102). Idempotent and safe from any thread; a per-job client calls
         this when its job ends so a long-lived GUI never leaks socket pools."""
+        self._abort_active_connections()
         with self._session_lock:
             sess = self._session
         if sess is not None:
@@ -917,7 +980,9 @@ class LLMClient(
 
         The live SSE response is closed immediately as well, so a blocking
         socket read (a server that has not sent its next token yet) returns
-        at once instead of waiting for generation to finish.
+        at once instead of waiting for generation to finish. In-flight
+        connections are also shutdown so a blocking non-stream request parked
+        before response headers aborts and closes its TCP socket promptly.
         """
         self._cancel.set()
         event = getattr(self, "cancel_event", None)
@@ -927,6 +992,7 @@ class LLMClient(
                 setter()
             except Exception:
                 pass
+        self._abort_active_connections()
         with self._active_response_lock:
             response = self._active_response
         if response is not None:
@@ -1175,6 +1241,14 @@ class LLMClient(
         except Exception:
             return None
 
+    def _billing_ledger(self):
+        """The active task's durable ``BillingLedger``, or None when unbound."""
+        try:
+            from .. import billing
+            return billing.current_ledger(self.cfg)
+        except Exception:
+            return None
+
     def _run_deadline(self) -> float | None:
         """The active run's monotonic deadline, or None when uncapped."""
         budget = self._run_budget()
@@ -1245,12 +1319,37 @@ class LLMClient(
     def _await_shared_cooldown(self, cancel_event=None) -> None:
         """Wait out an active shared cooldown for this client's credential slot
         (staggered), before sending. Returns immediately when the slot is free,
-        so an unaffected credential proceeds without waiting (W019)."""
+        so an unaffected credential proceeds without waiting (W019).
+
+        R7V2-NEW-03: when a surface pause hook is installed (GUI/TUI/daemon),
+        joining an active shared slot surfaces the countdown card/hook
+        immediately instead of silently sleeping with no visible state. Stop
+        still cancels via cancel_event; unrelated credential slots and active
+        sibling registrations are left untouched."""
+        if self._cancel_requested(cancel_event):
+            raise RunCancelledError(
+                "Stopped by user during the rate-limit wait.")
         provider, cred_id = self._credential_identity()
-        wake = _cooldowns.join(provider, cred_id)
-        if wake is None:
+        info = _cooldowns.join_info(provider, cred_id)
+        if info is None:
             return
-        self._wait_until(wake, cancel_event=cancel_event)
+        reset_at = float(info.get("reset_at") or 0.0)
+        retry_after_s = float(info.get("retry_after_s") or 0.0)
+        pause_hook = self._resolve_rate_limit_pause_hook()
+        if callable(pause_hook):
+            resumed = pause_hook(
+                provider, cred_id, reset_at, retry_after_s, False)
+            if not resumed or self._cancel_requested(cancel_event):
+                raise RunCancelledError(
+                    "Stopped by user during the rate-limit wait.")
+            return
+        deadline = self._run_deadline()
+        if deadline is not None and \
+                time.monotonic() + retry_after_s > float(deadline):
+            raise self._rate_limit_paused(
+                None, provider, cred_id, reset_at, retry_after_s, False)
+        self._wait_until(float(info.get("wake") or reset_at),
+                         cancel_event=cancel_event)
 
     def _in_place_wait_authorized(self, retry_after_s: float) -> bool:
         """True when a LONG cooldown may be waited out in-place: auto_resume is
@@ -1264,19 +1363,81 @@ class LLMClient(
             return False
         return time.monotonic() + float(retry_after_s) <= float(deadline)
 
+    def _resolve_rate_limit_pause_hook(self):
+        """Return the surface-provided in-place pause/resume hook, or None.
+
+        Surfaces (daemon, GUI/TUI/CLI) may install a callable at
+        ``cfg._rate_limit_pause_hook`` (or on the client) with signature
+        ``(provider, credential_id, reset_at, retry_after_s, hard_quota) ->
+        bool``. It parks the pending call until the surface approves the
+        in-place resume (True) or cancels/refuses it (False)."""
+        for owner in (self.cfg, self):
+            hook = getattr(owner, "_rate_limit_pause_hook", None)
+            if callable(hook):
+                return hook
+        return None
+
     def _rate_limit_paused(self, cause, provider: str, cred_id: str,
                            reset_at: float, retry_after_s: float,
-                           hard_quota: bool) -> RateLimitPausedError:
+                           hard_quota: bool, *, reason: str = "cooldown"
+                           ) -> RateLimitPausedError:
         """A ``RateLimitPausedError`` carrying the full cooldown context the
-        surface needs (provider, credential_id, hard_quota, exact reset time)."""
+        surface needs (provider, credential_id, hard_quota, exact reset time)
+        plus an honest terminal message that never promises automatic resume
+        when auto-resume is disabled or no in-place resume path exists."""
+        who = str(provider or "provider")
+        try:
+            reset_label = (time.strftime("%H:%M:%S", time.localtime(reset_at))
+                           if reset_at > 0 else "soon")
+        except (OSError, OverflowError, ValueError):
+            reset_label = "soon"
+        auto_resume = bool(getattr(
+            self.cfg, "auto_resume_rate_limits", False))
+        if hard_quota:
+            msg = (
+                f"Rate limit hard quota exhausted for {who}; cooldown is "
+                f"{retry_after_s:.0f}s (reset at {reset_label}). Auto-resume "
+                "will not retry a hard quota; top up or switch credentials/"
+                "providers before retrying."
+            )
+        elif not auto_resume:
+            msg = (
+                f"Rate limit cooldown is {retry_after_s:.0f}s for {who}; "
+                "auto-resume is off (auto_resume_rate_limits = false), so the "
+                f"task is paused until {reset_label}. Re-run after the "
+                "cooldown or set auto_resume_rate_limits = true to resume "
+                "automatically."
+            )
+        elif reason == "retry_cap":
+            msg = (
+                f"Rate limit cooldown is {retry_after_s:.0f}s for {who}; the "
+                f"server kept rate-limiting requests "
+                f"({_MAX_RATE_LIMIT_RETRIES} retries), so the task is paused "
+                f"until {reset_label}. Wait for the cooldown or switch "
+                "providers before retrying."
+            )
+        else:
+            msg = (
+                f"Rate limit cooldown is {retry_after_s:.0f}s for {who}; "
+                "auto-resume is on but no in-place resume path is available, "
+                f"so the task is paused until {reset_label}. Re-run after the "
+                "cooldown or attach a pause/resume hook."
+            )
         err = RateLimitPausedError(
-            f"Rate limit cooldown is {retry_after_s:.0f}s; task paused for "
-            "automatic resume.",
-            provider=provider, retry_after_s=retry_after_s, reset_at=reset_at)
+            msg, provider=provider, retry_after_s=retry_after_s,
+            reset_at=reset_at)
         err.credential_id = str(cred_id or "")
         err.hard_quota = bool(hard_quota)
         err.__cause__ = cause
         return err
+
+    def _check_device_lease(self) -> None:
+        """Verify any held local GPU/device lease is still valid before sending."""
+        if not _is_local_server(self.cfg):
+            return
+        from .. import leases as leases_mod
+        leases_mod.default_lease_manager().verify_url(
+            self.cfg.base_url, cfg=self.cfg)
 
     def _execute_with_retry(self, fn, *args, **kwargs):
         """Run ``fn(*args, **kwargs)`` (one request attempt) under the SINGLE
@@ -1288,11 +1449,13 @@ class LLMClient(
         in-place when auto_resume is on and within budget, else handed back to
         the surface as ``RateLimitPausedError``. Never retries after partial
         output or a hard-quota/auth failure."""
+        from ..leases import LeaseLostError
+
         cancel_event = kwargs.get("cancel_event")
         policy = RetryPolicy(max_attempts=_MAX_RATE_LIMIT_RETRIES + 1,
                              base_s=2.0, cap_s=30.0)
         delay = 2.0
-        started = time.time()
+        active_load_waited = 0.0
         announced = False
         attempt = 0
         rate_waits = 0
@@ -1305,8 +1468,13 @@ class LLMClient(
             attempt += 1
             if attempt > 1:
                 self._check_run_deadline()
+            self._check_device_lease()
+            attempt_mono0 = time.monotonic()
+            attempt_wall0 = time.time()
             try:
                 return fn(*args, **kwargs)
+            except LeaseLostError:
+                raise
             except _Transient as e:
                 if getattr(self, "stream_tokens_committed", False):
                     # Partial output was already committed to the caller:
@@ -1343,7 +1511,7 @@ class LLMClient(
                         if auto_resume:
                             raise self._rate_limit_paused(
                                 e, provider, cred_id, reset_at, retry_after_s,
-                                hard_quota)
+                                hard_quota, reason="retry_cap")
                         raise LLMError(
                             f"The server kept rate-limiting requests "
                             f"({_MAX_RATE_LIMIT_RETRIES} retries). Last "
@@ -1353,8 +1521,10 @@ class LLMClient(
                                 retry_after_s):
                             # A real 429 marks the shared slot so siblings wait
                             # it out too (staggered, never in lockstep).
+                            ticket = None
                             if is_429:
-                                _cooldowns.register(provider, cred_id, reset_at)
+                                _wake, ticket = _cooldowns.register_ex(
+                                    provider, cred_id, reset_at)
                             print(f"[rate limited by {provider}; waiting "
                                   f"{retry_after_s:.0f}s in place "
                                   "(auto-resume)]", file=sys.stderr)
@@ -1366,24 +1536,64 @@ class LLMClient(
                                     credential_id=cred_id, hard_quota=hard_quota,
                                     phase="waiting",
                                     remaining_s=max(0.0, reset_at - time.time()))
-                            self._wait_until(reset_at, cancel_event=cancel_event,
-                                             emit=_countdown)
+                            try:
+                                self._wait_until(
+                                    reset_at, cancel_event=cancel_event,
+                                    emit=_countdown)
+                            except BaseException:
+                                if ticket is not None:
+                                    _cooldowns.forget(provider, cred_id, ticket)
+                                raise
+                            if self._cancel_requested(cancel_event):
+                                if ticket is not None:
+                                    _cooldowns.forget(provider, cred_id, ticket)
+                                raise RunCancelledError(
+                                    "Stopped by user during the rate-limit "
+                                    "wait.")
                             self._emit_event("rate_limit_resume",
                                              provider=provider,
                                              credential_id=cred_id)
                             continue
                         # A surface-provided pause hook owns the in-place
                         # resume (the daemon parks the session, journals the
-                        # pause and waits for its cooldown watcher). Keeping the
-                        # long wait INSIDE the pending call means the caller's
-                        # runner is never re-run from the top (no edit replay).
-                        pause_hook = getattr(
-                            self.cfg, "_rate_limit_pause_hook", None)
+                        # pause and waits for its cooldown watcher; GUI/TUI/CLI
+                        # attach their own hook with the same contract). Keeping
+                        # the long wait INSIDE the pending call means the
+                        # caller's runner is never re-run from the top (no edit
+                        # replay).
+                        pause_hook = self._resolve_rate_limit_pause_hook()
                         if auto_resume and callable(pause_hook):
+                            if self._cancel_requested(cancel_event):
+                                raise RunCancelledError(
+                                    "Stopped by user during the rate-limit "
+                                    "wait.")
+                            ticket = None
                             if is_429:
-                                _cooldowns.register(provider, cred_id, reset_at)
-                            if not pause_hook(provider, cred_id, reset_at,
-                                              retry_after_s, hard_quota):
+                                _wake, ticket = _cooldowns.register_ex(
+                                    provider, cred_id, reset_at)
+                            try:
+                                self._active_cooldown_ticket = ticket
+                                self._active_cooldown_key = (
+                                    provider, cred_id) if ticket else None
+                                resumed = pause_hook(
+                                    provider, cred_id, reset_at,
+                                    retry_after_s, hard_quota)
+                            except BaseException:
+                                if ticket is not None:
+                                    _cooldowns.forget(provider, cred_id, ticket)
+                                raise
+                            finally:
+                                self._active_cooldown_ticket = None
+                                self._active_cooldown_key = None
+                            # A Stop may land while the surface hook is parked
+                            # or in the same wakeup slice as its resume. Never
+                            # retry the pending request in that case; forget
+                            # this call's cooldown so the next Ask does not
+                            # silently wait out a cancelled slot.
+                            if not resumed or self._cancel_requested(
+                                    cancel_event):
+                                if ticket is not None:
+                                    _cooldowns.forget(provider, cred_id, ticket)
                                 raise RunCancelledError(
                                     "Stopped by user during the rate-limit "
                                     "wait.")
@@ -1396,14 +1606,22 @@ class LLMClient(
                             hard_quota)
                     # A real 429 marks the shared slot (siblings wait) before
                     # the inline retry.
+                    ticket = None
                     if is_429:
-                        _cooldowns.register(provider, cred_id, reset_at)
+                        _wake, ticket = _cooldowns.register_ex(
+                            provider, cred_id, reset_at)
                     wait = retry_after_s
                     wait += random.uniform(0, 0.25 * max(wait, 1.0))
                     print(f"[rate limited by the server; waiting {wait:.0f}s "
                           f"({rate_waits}/{_MAX_RATE_LIMIT_RETRIES})]",
                           file=sys.stderr)
-                    self._sleep_cancelable(wait, cancel_event=cancel_event)
+                    try:
+                        self._sleep_cancelable(
+                            wait, cancel_event=cancel_event)
+                    except BaseException:
+                        if ticket is not None:
+                            _cooldowns.forget(provider, cred_id, ticket)
+                        raise
                     # The inline (<= _MAX_INLINE_RATE_WAIT) cooldown finished
                     # and the call resumes: clear the surface's rate-limit
                     # indicator too, not only on the long in-place wait path.
@@ -1412,7 +1630,21 @@ class LLMClient(
                                      credential_id=cred_id)
                     continue
                 # rate_limited=False: the local model is still loading.
-                waited = time.time() - started
+                # Track active monotonic wait time with wake reconciliation so
+                # host suspend/resume or wall-clock jumps never prematurely
+                # expire an active load wait (W060).
+                now_mono = time.monotonic()
+                now_wall = time.time()
+                req_mono = max(0.0, now_mono - attempt_mono0)
+                req_wall = max(0.0, now_wall - attempt_wall0)
+                req_cap = max(
+                    10.0, float(getattr(self.cfg, "timeout", 60.0) or 60.0) + 5.0)
+                if req_wall > req_cap or req_mono > req_cap:
+                    active_load_waited += min(req_mono, 2.0)
+                    delay = min(delay, 2.0)
+                else:
+                    active_load_waited += req_mono
+                waited = active_load_waited
                 if waited >= self.cfg.load_wait_seconds:
                     raise LLMError(
                         f"The model server was still not ready for "
@@ -1429,9 +1661,19 @@ class LLMClient(
                 elif attempt % 5 == 0:
                     print(f"[still waiting, {waited:.0f}s elapsed]",
                           file=sys.stderr)
-                self._sleep_cancelable(delay + random.uniform(0, 0.5),
-                                       cancel_event=cancel_event)
-                delay = min(delay * 1.6, 10.0)
+                sleep_s = delay + random.uniform(0, 0.5)
+                pre_sleep_mono = time.monotonic()
+                pre_sleep_wall = time.time()
+                self._sleep_cancelable(sleep_s, cancel_event=cancel_event)
+                sleep_mono = max(0.0, time.monotonic() - pre_sleep_mono)
+                sleep_wall = max(0.0, time.time() - pre_sleep_wall)
+                wake_threshold = max(sleep_s + 5.0, sleep_s * 3.0)
+                if sleep_wall > wake_threshold or sleep_mono > wake_threshold:
+                    active_load_waited += min(sleep_mono, sleep_s + 1.0)
+                    delay = min(delay, 2.0)
+                else:
+                    active_load_waited += sleep_mono
+                    delay = min(delay * 1.6, 10.0)
                 continue
             except LLMError as e:
                 # A 0-token mid-stream connection drop is retryable: retry the
@@ -1729,47 +1971,200 @@ class LLMClient(
                 "continue.",
                 "max_cost")
 
-    def _reserve_call(self, messages: list[dict], max_tokens: int) -> str | None:
-        """Reserve this call against a strict :class:`RunBudget` (if active).
+    def _reserve_rendered_attempt(
+        self,
+        *,
+        payload: dict | None,
+        messages: list[dict] | None,
+        max_tokens: int,
+        endpoint: str = "",
+        cost_decision=None,
+        effort: str = "",
+    ):
+        """Quote and atomically reserve one fully rendered attempt (WP-9208).
 
-        Returns an opaque reservation token, or None when no strict run budget
-        is bound (legacy, uncapped behavior). A reservation left over from a
-        prior attempt in this thread that never reached ``_account`` (a 429/503
-        retry, a pre-send cancel, a fallback downgrade) is RELEASED cleanly as
-        ``$0`` -- never settled as unknown -- so it cannot poison a strict
-        budget.
+        Runs *after* compaction, routing, model/effort/tier selection, and
+        complete payload rendering (tools, schemas, images, cache markers).
+        Reserves against the durable :class:`billing.BillingLedger` (if bound)
+        and/or :class:`session_ctx.RunBudget` (if bound and strict). Unknown
+        pricing on a metered API fails closed under strict mode before any
+        request leaves the process.
         """
-        budget = self._run_budget()
-        if budget is None or not budget.strict:
-            self._active_reservation = None
-            return None
-        from ..session_ctx import RunBudgetError
-        if self._active_reservation is not None:
-            leftover = self._active_reservation
-            self._active_reservation = None
+        from .. import billing
+
+        wire_model = ""
+        if isinstance(payload, dict) and payload.get("model"):
+            wire_model = str(payload["model"])
+        elif cost_decision is not None:
+            wire_model = str(self._routed_wire_model(cost_decision) or "")
+        if not wire_model:
+            wire_model = str(getattr(self.cfg, "model", "") or "")
+
+        service_tier = ""
+        if isinstance(payload, dict) and payload.get("service_tier"):
+            service_tier = str(payload["service_tier"])
+
+        ledger = self._billing_ledger()
+        root_task_id = (
+            getattr(ledger, "root_task_id", "")
+            or str(getattr(self.cfg, "_root_task_id", "") or "")
+        )
+        child_id = str(getattr(self.cfg, "_child_task_id", "") or "")
+        quote = billing.quote_attempt(
+            self.cfg,
+            payload=payload,
+            messages=messages,
+            max_tokens=int(max_tokens or 0),
+            wire_model=wire_model,
+            endpoint=endpoint or str(getattr(self.cfg, "base_url", "") or ""),
+            effort=str(effort or ""),
+            service_tier=service_tier,
+            root_task_id=root_task_id,
+            child_id=child_id,
+            estimate_fn=self.estimate_tokens,
+        )
+        self._active_quote = quote
+        self.last_quote = quote
+        self._active_ledger_reservation = None
+        self._active_reservation = None
+
+        # 1. Durable cross-process ledger reservation (if bound).
+        if ledger is not None:
             try:
-                # The earlier attempt never billed anything (it was retried or
-                # cancelled before a usable response): release, never poison.
-                budget.settle_call(leftover, 0.0)
+                res_id = ledger.reserve(quote)
+            except billing.StrictBudgetRefusal as e:
+                raise self._budget_refusal(str(e), e.reason_code) from e
+            self._active_ledger_reservation = res_id
+
+        # 2. Session RunBudget reservation (if bound and strict).
+        budget = self._run_budget()
+        if budget is not None and budget.strict:
+            from ..session_ctx import RunBudgetError
+
+            prices = {
+                "input": quote.input_per_mtok,
+                "output": quote.output_per_mtok,
+                "cached": quote.cached_per_mtok,
+                "cache_write": quote.cache_write_per_mtok,
+            }
+            try:
+                token = budget.reserve_call(
+                    int(quote.estimated_input_tokens),
+                    int(quote.max_output_tokens),
+                    prices,
+                )
             except RunBudgetError as e:
+                # Roll back durable ledger reservation if RunBudget refused
+                # before anything was sent.
+                if ledger is not None and self._active_ledger_reservation:
+                    try:
+                        ledger.release_unbilled(
+                            self._active_ledger_reservation,
+                            reason="run_budget_refused",
+                        )
+                    except Exception:
+                        pass
+                    self._active_ledger_reservation = None
                 raise self._budget_refusal(str(e), "strict_cost") from e
-        p_in, p_out, p_cached, p_write = self._call_prices()
-        prices = {
-            "input": p_in,
-            "output": p_out,
-            "cached": p_cached,
-            "cache_write": p_write,
-        }
-        prompt_est = estimate_messages(messages, self.estimate_tokens)
-        try:
-            token = budget.reserve_call(prompt_est, int(max_tokens or 0), prices)
-        except RunBudgetError as e:
-            raise self._budget_refusal(str(e), "strict_cost") from e
-        self._active_reservation = token
-        return token
+            self._active_reservation = token
+        return quote
+
+    def _mark_attempt_dispatched(self) -> None:
+        """Record that the reserved attempt is now leaving the process."""
+        ledger = self._billing_ledger()
+        res_id = self._active_ledger_reservation
+        if ledger is not None and res_id:
+            try:
+                ledger.mark_dispatched(res_id)
+            except Exception:
+                pass
+
+    def _release_unbilled_attempt(
+        self, *, reason: str = "", status_code: int | None = None
+    ) -> None:
+        """Release the active reservation at ``$0`` ONLY when known unbilled."""
+        ledger = self._billing_ledger()
+        res_id = self._active_ledger_reservation
+        self._active_ledger_reservation = None
+        if ledger is not None and res_id:
+            try:
+                ledger.release_unbilled(
+                    res_id, reason=reason, status_code=status_code
+                )
+            except Exception:
+                pass
+
+        token = self._active_reservation
+        self._active_reservation = None
+        if token is not None:
+            budget = self._run_budget()
+            if budget is not None:
+                try:
+                    budget.settle_call(token, 0.0)
+                except Exception:
+                    pass
+
+    def _retain_ambiguous_attempt(
+        self, *, reason: str = "", poison: bool = False
+    ) -> None:
+        """Retain the worst-case upper-bound liability on an ambiguous failure."""
+        ledger = self._billing_ledger()
+        res_id = self._active_ledger_reservation
+        self._active_ledger_reservation = None
+        quote = self._active_quote
+        if ledger is not None and res_id:
+            try:
+                ledger.retain_ambiguous(res_id, reason=reason, poison=poison)
+            except Exception:
+                pass
+
+        # On RunBudget, DO NOT settle at $0: leave the reservation token in
+        # budget._reservations so reserved_usd continues to hold the upper
+        # bound against the cap, while clearing _active_reservation so a retry
+        # can never release it as $0.
+        token = self._active_reservation
+        self._active_reservation = None
+        if token is not None:
+            self._ambiguous_reservations.append({
+                "reservation_id": res_id or token,
+                "run_budget_token": token,
+                "attempt_id": getattr(quote, "attempt_id", ""),
+                "upper_bound_usd": getattr(quote, "upper_bound_usd", None),
+                "reason": str(reason or "ambiguous post-accept failure"),
+            })
+
+    def _handle_transport_exception(self, exc: BaseException) -> None:
+        """Release at $0 iff ``exc`` is known unbilled; else retain upper bound."""
+        status = getattr(exc, "status_code", None)
+        unbilled = bool(getattr(exc, "unbilled", False))
+        if not unbilled and status in (400, 401, 402, 403, 404, 422, 429, 502, 503, 529):
+            unbilled = True
+        if not unbilled and isinstance(
+            exc, (CircuitOpenError, SecretConfirmationRequired)
+        ):
+            unbilled = True
+        if unbilled and not bool(getattr(exc, "post_accept_ambiguous", False)):
+            self._release_unbilled_attempt(
+                reason=f"{type(exc).__name__}:{status or 'pre_send'}",
+                status_code=status,
+            )
+        else:
+            self._retain_ambiguous_attempt(
+                reason=f"{type(exc).__name__}:{status or 'post_accept'}",
+                poison=False,
+            )
+
+    def _reserve_call(self, messages: list[dict], max_tokens: int) -> str | None:
+        """Legacy reservation entry point; delegates to :meth:`_reserve_rendered_attempt`."""
+        self._reserve_rendered_attempt(
+            payload=None,
+            messages=messages,
+            max_tokens=int(max_tokens or 0),
+        )
+        return self._active_reservation or self._active_ledger_reservation
 
     def _settle_call(self, token, actual_usd=None) -> None:
-        """Settle a reservation.
+        """Settle a reservation on :class:`session_ctx.RunBudget`.
 
         Two spellings are accepted:
           * ``_settle_call(token, actual_usd)`` -- settle a specific
@@ -1805,35 +2200,22 @@ class LLMClient(
     def _call_prices(self) -> tuple[float, float, float, float]:
         """Resolve USD-per-million-token prices for the call being accounted.
 
-        Returns ``(input, output, cached, cache_write)``. A ``token_plan``
-        billing mode is $0 marginal spend. A hosted endpoint with no configured
-        ``price_input_per_mtok`` / ``price_output_per_mtok`` falls back to the
-        cached ``models.dev`` catalog (offline-safe: zero network when
-        ``allow_fetch=False``), priced at the actual wire model the cost router
-        chose rather than the session identity.
+        Returns ``(input, output, cached, cache_write)`` using scoped
+        :func:`billing.resolve_rates` (never leaking parent profile prices onto
+        a different helper/routed wire model). Unknown prices return ``0.0``
+        here for legacy float callers; strict accounting reads ``Quote`` where
+        unknown is ``None`` and explicit zero is ``0.0``.
         """
-        p_in = float(getattr(self.cfg, "price_input_per_mtok", 0) or 0)
-        p_out = float(getattr(self.cfg, "price_output_per_mtok", 0) or 0)
-        p_cached = float(getattr(self.cfg, "price_cached_per_mtok", 0) or 0)
-        p_write = float(getattr(self.cfg, "price_cache_write_per_mtok", 0) or 0)
-        if str(getattr(self.cfg, "billing_mode", "") or "").strip() == "token_plan":
-            return 0.0, 0.0, 0.0, 0.0
-        if p_in or p_out:
-            return p_in, p_out, p_cached, p_write
-        try:
-            from .. import model_catalog
-            wire_model = self._routed_wire_model(self.last_cost_route)
-            meta = model_catalog.lookup_model_meta(
-                str(getattr(self.cfg, "base_url", "") or ""),
-                str(wire_model or getattr(self.cfg, "model", "") or ""),
-                allow_fetch=False, cfg=self.cfg)
-            p_in = float(meta.get("price_input_per_mtok", 0) or 0)
-            p_out = float(meta.get("price_output_per_mtok", 0) or 0)
-            p_cached = p_cached or float(meta.get("price_cached_per_mtok", 0) or 0)
-            p_write = p_write or float(meta.get("price_cache_write_per_mtok", 0) or 0)
-        except Exception:
-            pass
-        return p_in, p_out, p_cached, p_write
+        from .. import billing
+
+        wire_model = str(self._routed_wire_model(self.last_cost_route) or "")
+        rates = billing.resolve_rates(self.cfg, wire_model=wire_model)
+        return (
+            float(rates.input_per_mtok or 0.0),
+            float(rates.output_per_mtok or 0.0),
+            float(rates.cached_per_mtok or 0.0),
+            float(rates.cache_write_per_mtok or 0.0),
+        )
 
     def _recorded_thinking_level(self) -> str:
         """The canonical thinking level the call being accounted for asked for.
@@ -1856,42 +2238,71 @@ class LLMClient(
                  prompt_est: int, out_text: str = "") -> dict:
         """Fold one response's usage into the stats; returns the call record
         handed to `on_call`."""
+        from .. import billing
+
         usage = usage or {}
         try:
             self.cache_metrics = self.context_manager.record_cache_metrics(usage)
         except Exception:
             pass
-        pt = int(usage.get("prompt_tokens") or 0)
-        ct = int(usage.get("completion_tokens") or 0)
-        reported_prompt = pt
-        if not pt and not ct:
-            # The server reported nothing: keep estimates so budgets and the
-            # per-task summary still mean something.
-            pt = prompt_est
-            ct = self.estimate_tokens(out_text) if out_text else 0
-        # Hosted APIs report a grand total and (reasoning models) how many of
-        # the completion tokens were hidden thinking; local servers rarely do.
+        out_tokens_est = self.estimate_tokens(out_text) if out_text else 0
+        quote = self._active_quote
+        if quote is None:
+            wire_model = str(self._routed_wire_model(self.last_cost_route) or "")
+            quote = billing.quote_attempt(
+                self.cfg,
+                payload=None,
+                messages=None,
+                max_tokens=0,
+                wire_model=wire_model,
+                estimate_fn=self.estimate_tokens,
+            )
+            self.last_quote = quote
+        # If actual reported prompt tokens crossed a long-context tier
+        # threshold that the pre-send estimate missed, requote at actual tier!
+        reported_prompt_raw = int(usage.get("prompt_tokens") or 0)
+        if reported_prompt_raw > 0:
+            actual_rates = billing.resolve_rates(
+                self.cfg,
+                wire_model=quote.model,
+                endpoint=quote.endpoint,
+                prompt_tokens=reported_prompt_raw,
+            )
+            if actual_rates.context_tier != quote.context_tier:
+                quote = billing.Quote(
+                    **{
+                        **quote.to_dict(),
+                        "context_tier": actual_rates.context_tier,
+                        "input_per_mtok": actual_rates.input_per_mtok,
+                        "output_per_mtok": actual_rates.output_per_mtok,
+                        "cached_per_mtok": actual_rates.cached_per_mtok,
+                        "cache_write_per_mtok": actual_rates.cache_write_per_mtok,
+                    }
+                )
+                self._active_quote = quote
+                self.last_quote = quote
+
+        attempt_cost = billing.compute_actual_cost(
+            quote,
+            usage,
+            prompt_est=prompt_est,
+            out_tokens_est=out_tokens_est,
+            timings=timings,
+        )
+        pt = attempt_cost.prompt_tokens
+        ct = attempt_cost.completion_tokens
+        reported_prompt = reported_prompt_raw
         total = int(usage.get("total_tokens") or 0) or (pt + ct)
-        details = usage.get("completion_tokens_details")
-        reasoning = int((details or {}).get("reasoning_tokens") or 0) \
-            if isinstance(details, dict) else 0
-        # Cache reads: OpenAI `cached_tokens`, DeepSeek's implicit hit tokens,
-        # Anthropic/DashScope `cache_read_input_tokens`, or a local server's KV
-        # reuse. Cache writes are the explicit-cache creation tokens.
-        cached = _usage_tokens(usage, "cached_tokens", "prompt_cache_hit_tokens",
-                               "cache_read_input_tokens")
-        cached = cached or (_positive_int((timings or {}).get("cache_n")) or 0)
-        written = _usage_tokens(usage, "cache_creation_input_tokens",
-                                "cache_write_tokens")
-        # Spend: token-plan runs bill $0; a hosted endpoint with no configured
-        # pricing falls back to the cached models.dev catalog (offline-safe).
-        p_in, p_out, p_cached, p_write = self._call_prices()
-        cost = 0.0
-        if p_in or p_out:
-            fresh = max(0, pt - cached - written)
-            cost = (fresh * p_in + cached * (p_cached or p_in)
-                    + written * (p_write or p_in)
-                    + ct * p_out) / 1_000_000
+        reasoning = attempt_cost.reasoning_tokens
+        cached = attempt_cost.cached_tokens
+        written = attempt_cost.cache_write_tokens
+        # Advisory/legacy stats show actual_usd when known, else estimated_usd
+        # (with `estimated=True` clearly flagged on the record).
+        cost = (
+            float(attempt_cost.actual_usd)
+            if attempt_cost.actual_usd is not None
+            else float(attempt_cost.estimated_usd or 0.0)
+        )
         site = self.site or "call"
         # Speed: the server's own measurement when it reports one (llama.cpp
         # `timings`); otherwise decode speed is completion tokens over the time
@@ -1979,9 +2390,19 @@ class LLMClient(
                   "ttft_s": round(ttft, 3),
                   "prefill_tok_per_sec": round(prefill_speed, 1),
                   "decode_tok_per_sec": round(decode_speed, 1),
-                  "cost": round(cost, 6), "model": self.cfg.model,
+                  "cost": round(cost, 6), "model": quote.model or self.cfg.model,
                   "provider": self.provider_label(),
                   "hosted": _hosted_call,
+                  "billing_mode": quote.billing_mode,
+                  "price_status": quote.price_status,
+                  "rate_source": quote.rate_source,
+                  "context_tier": quote.context_tier,
+                  "usage_reported": attempt_cost.usage_reported,
+                  "estimated": attempt_cost.is_estimated,
+                  "root_task_id": quote.root_task_id,
+                  "child_id": quote.child_id,
+                  "attempt_id": quote.attempt_id,
+                  "request_id": quote.request_id,
                   "thinking_level": self._recorded_thinking_level(),
                   "finish": self.last_finish_reason}
         try:
@@ -2009,17 +2430,34 @@ class LLMClient(
                 cb(record)
             except Exception:
                 pass          # telemetry must never break a call
-        # Strict cost reservation: settle the reserved maximum with the actual
-        # cost when the server reported real usage; a response without usage
-        # settles as unknown and (strict) refuses rather than estimating.
+        # Durable BillingLedger settlement (if bound).
+        ledger = self._billing_ledger()
+        ledger_res_id = self._active_ledger_reservation
+        self._active_ledger_reservation = None
+        ledger_err: Exception | None = None
+        if ledger is not None and ledger_res_id:
+            try:
+                ledger.settle(
+                    ledger_res_id,
+                    attempt_cost,
+                    seconds=seconds,
+                    site=site,
+                    finish_reason=self.last_finish_reason,
+                )
+            except billing.StrictBudgetRefusal as e:
+                ledger_err = self._budget_refusal(str(e), e.reason_code)
+        # Strict RunBudget settlement: settle the reserved maximum with the
+        # actual cost when the server reported real usage; a response without
+        # usage settles as unknown and (strict) refuses rather than estimating.
         if self._active_reservation is not None:
             budget = self._run_budget()
             if budget is not None and budget.strict:
-                reported = bool(usage) and bool(
-                    int(usage.get("prompt_tokens") or 0)
-                    or int(usage.get("completion_tokens") or 0))
-                self._settle_call(self._active_reservation,
-                                  cost if reported else None)
+                settle_usd = (
+                    attempt_cost.actual_usd
+                    if (attempt_cost.usage_reported or quote.billing_mode != billing.BILLING_METERED_API)
+                    else None
+                )
+                self._settle_call(self._active_reservation, settle_usd)
                 try:
                     from .. import events as events_mod
                     events_mod.note_budget(
@@ -2028,6 +2466,9 @@ class LLMClient(
                     pass
             else:
                 self._active_reservation = None
+        self._active_quote = None
+        if ledger_err is not None:
+            raise ledger_err
         return record
 
     def _retry_echo_safe(self, messages: list[dict], raw: str) -> bool:

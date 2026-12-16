@@ -47,7 +47,27 @@ function _presets() {
 }
 
 // First-run wizard state.
-const WIZ = { tab: 'local' };
+const WIZ = { tab: 'local', hwMem: undefined, hwLoaded: false, hwWaiters: null };
+function ensureWizardHardware(onMemory) {
+  if (WIZ.hwLoaded) { onMemory(WIZ.hwMem || null); return; }
+  if (WIZ.hwWaiters) { WIZ.hwWaiters.push(onMemory); return; }
+  WIZ.hwWaiters = [onMemory];
+  PDC.api('/api/hardware').then((j) => {
+    const mem = (j && (j.memory || j.hardware)) || null;
+    WIZ.hwMem = mem;
+    WIZ.hwLoaded = true;
+    if (mem && PDC.setMemory) PDC.setMemory(mem);
+    const waiters = WIZ.hwWaiters || [];
+    WIZ.hwWaiters = null;
+    waiters.forEach((fn) => { try { fn(mem); } catch (e) {} });
+  }, () => {
+    WIZ.hwLoaded = true;
+    WIZ.hwMem = null;
+    const waiters = WIZ.hwWaiters || [];
+    WIZ.hwWaiters = null;
+    waiters.forEach((fn) => { try { fn(null); } catch (e) {} });
+  });
+}
 const WHZ = {
   preset: '', base: '', model: '', key: '', env: '', busy: false,
   err: '', tested: false, ok: false,
@@ -59,12 +79,20 @@ function wizardLocal(ctx) {
   const model = h('input', { type: 'text', value: '', class: 'grow', list: 'modelOptions', placeholder: 'model id as the server reports it' });
   const detectedVram = _localGpuVramGb();
   const vram = h('input', {
+    id: 'wizardVram',
     type: 'number',
     min: '1',
     step: '1',
     required: true,
     value: detectedVram ? String(detectedVram) : '',
     placeholder: detectedVram ? (detectedVram + ' GB (auto-detected)') : 'GB of GPU VRAM (required, e.g. 8)',
+  });
+  ensureWizardHardware((mem) => {
+    const gb = _vramGbFromMemory(mem);
+    if (gb >= 1 && !String(vram.value || '').trim()) {
+      vram.value = String(gb);
+      vram.placeholder = gb + ' GB (auto-detected)';
+    }
   });
   const list = h('datalist', { id: 'modelOptions' });
   const found = h('div', { class: 'row', style: 'margin-top:6px' });
@@ -662,8 +690,7 @@ function _isLoopbackUrl(u) {
   return host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || host === '::1' || host === '[::1]';
 }
 
-function _localGpuVramGb() {
-  const mem = PDC.getMemory && PDC.getMemory();
+function _vramGbFromMemory(mem) {
   const v = mem && mem.vram;
   if (!v) return 0;
   const cards = v.cards || [];
@@ -671,6 +698,11 @@ function _localGpuVramGb() {
   cards.forEach((c) => { const n = Number(c.total_gb || 0); if (n > gb) gb = n; });
   if (!gb) gb = Number(v.total_gb || 0);
   return gb >= 1 ? Math.round(gb) : 0;
+}
+
+function _localGpuVramGb() {
+  const mem = PDC.getMemory && PDC.getMemory();
+  return _vramGbFromMemory(mem);
 }
 
 function doImport(ctx) {
@@ -688,6 +720,9 @@ function doImport(ctx) {
       base_url: r.server_url, model: r.model_id,
       context_length: r.context_length || 0, vram_gb: rowVram,
       is_image_model: !!r.is_image_model,
+      modality: r.modality || '',
+      labels: r.labels || null,
+      recipe: r.recipe || '',
       set_default: SCAN.def === k,
     };
     const key = (SCAN.apiKey[normUrl(r.server_url)] || '').trim();
@@ -737,7 +772,7 @@ function calibrateModal(name, mode, ctx) {
   if (cal.is_image_model) {
     const imgMsg = t('gui.cal.probe_image_confirm', { name },
       'Probe image profile \u201c' + name + '\u201d?\n\nRuns one fast 512\u00d7512 image check to verify the server and measure latency.');
-    PDC.confirm(imgMsg, t('gui.cal.probe_image', null, 'Probe image')).then((ok) => {
+    PDC.confirm(imgMsg, t('gui.cal.probe_image', null, 'Probe image'), { noPersona: true }).then((ok) => {
       if (!ok) return;
       PDC.api('/api/models/calibrate', { profile: name, mode: 'quick' }).then((j) => {
         if (!j.ok) { PDC.toast(j.detail || 'could not start the calibration', true); return; }

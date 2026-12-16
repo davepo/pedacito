@@ -461,6 +461,61 @@ def _completed_plan_titles(markdown: str) -> set[str]:
             for m in _COMPLETED_PLAN_ITEM.finditer(markdown or "")}
 
 
+_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _last_fenced_code_block(text: str) -> str | None:
+    """Extract the last CommonMark fenced code block from `text`, preserving
+    its literal content/whitespace.
+
+    Line-based scanner (replaces the old ``re.findall`` regex, W067):
+    * a fence opens with >=3 backticks or tildes (up to 3 leading spaces);
+      backtick info strings may not themselves contain a backtick;
+    * it closes only on the SAME fence character with AT LEAST the opening
+      length and no info string, so a 4-backtick block can contain literal
+      3-backtick blocks and ~~~ fences work too;
+    * an unclosed final fence runs to end of document, as in CommonMark.
+    Returns the last block's content exactly (including its trailing newline
+    when the closing fence was present), or None when there is no fence."""
+    lines = str(text or "").splitlines(keepends=True)
+    blocks: list[tuple[int, int]] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        raw = lines[i]
+        line = raw.rstrip("\r\n")
+        m = _FENCE_OPEN_RE.match(line)
+        if not m:
+            i += 1
+            continue
+        fence = m.group(1)
+        info = m.group(2)
+        marker = fence[0]
+        if marker == "`" and "`" in info:
+            i += 1
+            continue
+        close_re = re.compile(
+            rf"^ {{0,3}}{re.escape(marker)}{{{len(fence)},}}[ \t]*$")
+        start_content = i + 1
+        j = start_content
+        while j < n:
+            cand = lines[j].rstrip("\r\n")
+            if close_re.match(cand):
+                blocks.append((start_content, j))
+                i = j + 1
+                break
+            j += 1
+        else:
+            # Unclosed fence: CommonMark treats the rest of the document as
+            # code content.
+            blocks.append((start_content, n))
+            i = n
+    if not blocks:
+        return None
+    first, end = blocks[-1]
+    return "".join(lines[first:end])
+
+
 class CommandsMixin:
     """Slash-command handlers and task runners."""
 
@@ -682,6 +737,15 @@ class CommandsMixin:
                 self._write(_ALT_SCREEN_OFF)
                 self._restore_raw_mode()
                 self._terminal_ready = False
+                pending = getattr(self, "_raw_buf", "")
+                if pending:
+                    try:
+                        self._sr_buf = (
+                            getattr(self, "_sr_buf", b"") or b""
+                        ) + str(pending).encode("utf-8")
+                        self._raw_buf = ""
+                    except Exception:
+                        pass
             except Exception:
                 pass
         elif not enable and self.interactive and not self._terminal_ready:
@@ -691,6 +755,15 @@ class CommandsMixin:
                 self._write(_ALT_SCREEN_ON)
                 if self.mouse_sgr:
                     self._write(_MOUSE_SGR_ON)
+                pending_sr = getattr(self, "_sr_buf", b"")
+                if pending_sr:
+                    try:
+                        self._raw_buf = (
+                            getattr(self, "_raw_buf", "") or ""
+                        ) + bytes(pending_sr).decode("utf-8", "replace")
+                        self._sr_buf = b""
+                    except Exception:
+                        pass
             except Exception:
                 pass
         if enable:
@@ -841,28 +914,74 @@ class CommandsMixin:
                 "Artifact was written but not reloaded (offline evaluation "
                 "did not pass, or auto-reload was disabled).", "system")
 
+    @staticmethod
+    def _strip_command_frontmatter(text: str) -> str:
+        """Remove a `.pedacito/commands/*.md` YAML frontmatter block."""
+        raw = str(text or "").replace("\r\n", "\n")
+        lines = raw.split("\n")
+        if lines and lines[0].strip() == "---":
+            for i in range(1, min(len(lines), 40)):
+                if lines[i].strip() == "---":
+                    return "\n".join(lines[i + 1:]).lstrip("\n").strip()
+        return raw.strip()
+
+    def _direct_command_files(self, base_dir: Path) -> list[Path]:
+        """Safe `*.md` files in a project/user commands directory."""
+        if not base_dir.is_dir():
+            return []
+        out: list[Path] = []
+        try:
+            resolved_base = base_dir.resolve()
+            candidates = sorted(resolved_base.rglob("*.md"))
+        except OSError:
+            return []
+        for path in candidates:
+            try:
+                resolved = security.resolve_safe_path(resolved_base, path)
+                rel = resolved.relative_to(resolved_base)
+            except (security.SecurityError, OSError, ValueError):
+                continue
+            if not resolved.is_file() or security.is_sensitive_path(rel):
+                continue
+            out.append(resolved)
+        return out
+
     def _custom_command(self, name: str, arguments: str) -> bool:
-        """Run a command asset as a prompt template, never as executable code."""
+        """Run a direct `.pedacito/commands/*.md` or package command template
+        as a prompt, never as executable code.
+
+        Project `.pedacito/commands/*.md` overrides user commands and package
+        assets with the same name, matching the GUI `/api/commands` scan.
+        """
+        from .. import config as config_mod
         from .. import packages as packages_mod
         try:
+            command_files: list[Path] = []
+            # Project direct commands (highest precedence).
+            command_files.extend(self._direct_command_files(
+                Path(self.root) / ".pedacito" / "commands"))
+            # User direct commands (`~/.config/pedacito/commands`).
+            command_files.extend(self._direct_command_files(
+                Path(config_mod.USER_CONFIG).parent / "commands"))
+            # Trusted package command assets (project then user).
             paths = packages_mod.package_asset_paths(
-                "commands", cfg=self.cfg)
-            paths += packages_mod.package_asset_paths(
                 "commands",
                 root=packages_mod._packages_root("project", self.root),
                 cfg=self.cfg)
-            command_files = []
+            paths += packages_mod.package_asset_paths(
+                "commands", cfg=self.cfg)
             for asset in paths:
                 if asset.is_file():
                     command_files.append(asset)
                 elif asset.is_dir():
                     command_files.extend(
-                        p for p in asset.rglob("*.md") if p.is_file())
+                        p for p in sorted(asset.rglob("*.md")) if p.is_file())
             match = next((p for p in command_files
                           if p.stem.casefold() == name.casefold()), None)
             if match is None:
                 return False
-            template = match.read_text(encoding="utf-8")
+            template = self._strip_command_frontmatter(
+                match.read_text(encoding="utf-8"))
             prompt = packages_mod.expand_command(template, arguments, self.root)
         except (OSError, ValueError, security.SecurityError) as exc:
             self._append(f"Custom command failed: {exc}", "error")
@@ -1363,6 +1482,15 @@ class CommandsMixin:
             self._redraw(force=True)
         self._dispatch_task(work, on_done)
 
+    def _worker_was_cancelled(self, error) -> bool:
+        if isinstance(error, KeyboardInterrupt):
+            return True
+        if isinstance(error, llm_mod.LLMError) \
+                and getattr(error, "kind", "") == "cancelled":
+            return True
+        ev = getattr(self, "_cancel_event", None)
+        return bool(ev is not None and ev.is_set())
+
     # --- read-only Q&A -----------------------------------------------------
     def run_ask(self, question: str, *, plan: bool = False) -> None:
         """Read-only Q&A turn (`ask`/`plan` routes): explain, never edit."""
@@ -1380,7 +1508,14 @@ class CommandsMixin:
         except Exception:
             pass
         from .. import explain as explain_mod
-        self._append(f"\u00bb {'/plan' if plan else '/ask'} {question}", "user")
+        run_images = self._collect_task_images(question)
+        if run_images:
+            names = ", ".join(img.get("name", "image") for img in run_images)
+            self._append(
+                f"\u00bb {'/plan' if plan else '/ask'} {question}  "
+                f"[\U0001f5bc {len(run_images)} img: {names}]", "user")
+        else:
+            self._append(f"\u00bb {'/plan' if plan else '/ask'} {question}", "user")
         user_turn_id = self._mirror_turn("user", question)
         if not self._security_outbound_guard(question):
             self._redraw(force=True)
@@ -1393,6 +1528,10 @@ class CommandsMixin:
                 except Exception:
                     pass
             self.resume_context = ""
+        # Clear staged images once the ask/plan turn is accepted for dispatch.
+        if self.pending_images:
+            self.pending_images.clear()
+            self._dirty = True
         # WP-9107: paint an immediate status frame, then move the heavy
         # backend setup (evict, ensure, warmup) onto the worker so the UI
         # never freezes on the model/index handshake.
@@ -1403,18 +1542,20 @@ class CommandsMixin:
             client, agent, _idx = self._ensure_backend()
             self._sync_pins()
             self._refresh_warmup(client)
+            if run_images:
+                return explain_mod.answer(agent, question, verbose=False,
+                                          stream=not no_stream,
+                                          images=run_images)
             return explain_mod.answer(agent, question, verbose=False,
                                       stream=not no_stream)
 
         def on_done(holder):
             error = holder.get("error")
             if error is not None:
-                cancelled = (isinstance(error, llm_mod.LLMError)
-                             and getattr(error, "kind", "") == "cancelled")
-                if not isinstance(error, KeyboardInterrupt) and not cancelled:
-                    self._append(f"ERROR: {error}", "error")
-                elif cancelled:
+                if self._worker_was_cancelled(error):
                     self._emit_cancelled("stopped by user (the session stays open)")
+                else:
+                    self._append(f"ERROR: {error}", "error")
             else:
                 answer = str(holder.get("result") or "").strip()
                 if not answer:
@@ -1497,10 +1638,7 @@ class CommandsMixin:
         def on_done(holder):
             error = holder.get("error")
             if error is not None:
-                if isinstance(error, KeyboardInterrupt):
-                    pass
-                elif isinstance(error, llm_mod.LLMError) \
-                        and getattr(error, "kind", "") == "cancelled":
+                if self._worker_was_cancelled(error):
                     self._emit_cancelled("stopped by user (the session stays open)")
                 elif isinstance(error, llm_mod.LLMError):
                     self._append(f"ERROR: {error}", "error")
@@ -1511,7 +1649,19 @@ class CommandsMixin:
                 self._report_run_telemetry(holder)
                 self._redraw(force=True)
                 return
-            self._record_result(task, holder.get("result"))
+            result = holder.get("result")
+            if result is not None and not isinstance(result, int):
+                if isinstance(result, dict):
+                    pre_cp = str(result.get("pre_checkpoint_id") or "")
+                    post_cp = str(result.get("checkpoint_id") or "")
+                else:
+                    pre_cp = str(getattr(result, "pre_checkpoint_id", "") or "")
+                    post_cp = str(getattr(result, "checkpoint_id", "") or "")
+                if pre_cp:
+                    self._link_turn_checkpoint(user_turn_id, pre_cp)
+                self._record_result(task, result, checkpoint_id=post_cp)
+            else:
+                self._record_result(task, result)
             self.refresh_diff_pane()
             self._security_notice()
             self._report_run_telemetry(holder)
@@ -1599,8 +1749,13 @@ class CommandsMixin:
         # WP-9107: immediate status frame, then heavy backend setup on the
         # worker so the UI stays live.
         self._redraw(force=True)
+        run_cps: dict[str, str] = {}
 
         def work():
+            try:
+                run_cps["pre"] = str(checkpoints_mod.head_id(self.root) or "")
+            except Exception:
+                run_cps["pre"] = ""
             self._evict_servers()
             client, _agent, idx = self._ensure_backend()
             self._sync_pins()
@@ -1638,23 +1793,28 @@ class CommandsMixin:
             if granted:
                 self._append(f"granted test command for the run: {granted}",
                              "system")
-            return loop.run_loop(
+            rc = loop.run_loop(
                 self.root, cfg, client, idx, plan_path, apply=self.apply,
                 verify=cfg.auto_verify, repair_rounds=cfg.auto_repair_rounds,
                 max_tasks=cfg.auto_max_tasks, max_minutes=cfg.auto_max_minutes,
                 stop_on_fail=True, auto_install=cfg.auto_install_deps,
                 goal=goal)
+            try:
+                run_cps["post"] = str(checkpoints_mod.head_id(self.root) or "")
+            except Exception:
+                run_cps["post"] = ""
+            return rc
 
         def on_done(holder):
             error = holder.get("error")
             if error is not None:
-                cancelled = (isinstance(error, llm_mod.LLMError)
-                             and getattr(error, "kind", "") == "cancelled")
-                if not isinstance(error, KeyboardInterrupt) and not cancelled:
-                    self._append(f"ERROR: {error}", "error")
-                elif cancelled:
+                if self._worker_was_cancelled(error):
                     self._emit_cancelled("stopped by user (the session stays open)")
+                else:
+                    self._append(f"ERROR: {error}", "error")
             else:
+                if run_cps.get("pre"):
+                    self._link_turn_checkpoint(user_turn_id, run_cps["pre"])
                 result = holder.get("result")
                 if isinstance(result, int):
                     self._append(f"auto finished with exit code {result}",
@@ -1758,9 +1918,7 @@ class CommandsMixin:
         def on_done(holder):
             error = holder.get("error")
             if error is not None:
-                cancelled = (isinstance(error, llm_mod.LLMError)
-                             and getattr(error, "kind", "") == "cancelled")
-                if isinstance(error, KeyboardInterrupt) or cancelled:
+                if self._worker_was_cancelled(error):
                     self._emit_cancelled("goal cancelled (the session stays open)")
                 else:
                     self._append(f"ERROR: {error}", "error")
@@ -1877,12 +2035,10 @@ class CommandsMixin:
         def on_done(holder):
             error = holder.get("error")
             if error is not None:
-                cancelled = (isinstance(error, llm_mod.LLMError)
-                             and getattr(error, "kind", "") == "cancelled")
-                if not isinstance(error, KeyboardInterrupt) and not cancelled:
-                    self._append(f"ERROR: {error}", "error")
-                elif cancelled:
+                if self._worker_was_cancelled(error):
                     self._emit_cancelled("stopped by user (the session stays open)")
+                else:
+                    self._append(f"ERROR: {error}", "error")
             else:
                 code = holder.get("result")
                 if code == 0:
@@ -2746,18 +2902,85 @@ class CommandsMixin:
         # (ARCH-27: /compact must not reset the session-wide prompt total).
         self._event_prompt = int(result["after_tokens"])
         self._context_override = int(result["after_tokens"])
+        path_display = str(result["path"])
+        try:
+            path_display = Path(result["path"]).resolve().relative_to(
+                self.root.resolve()).as_posix()
+        except Exception:
+            path_display = Path(result["path"]).name
         self._append(
             f"consolidated: ~{result['before_tokens']:,} -> "
-            f"~{result['after_tokens']:,} tokens; the next task starts from "
-            f"the handoff ({result['path']})", "system")
+            f"~{result['after_tokens']:,} tokens\n"
+            f"  next task starts from the handoff: {path_display}", "system")
         if compact_result is not None and compact_result.compacted:
             self._append(i18n.t(
                 "tui.compact.result", lang=self.lang,
                 before=compact_result.tokens_before,
                 after=compact_result.tokens_after), "system")
-        self._append(result["summary"], "receipt")
+        self._append(self._format_handoff_tui(result.get("summary") or ""),
+                     "receipt")
         self._sync_telemetry()
         self._dirty = True
+
+    def _format_handoff_tui(self, summary: str) -> str:
+        """Render the compacted handoff as clean TUI lines (no raw `#`)."""
+        lines: list[str] = []
+        for raw in str(summary or "").splitlines():
+            stripped = raw.strip()
+            if not stripped:
+                if lines and lines[-1] != "":
+                    lines.append("")
+                continue
+            if stripped.startswith("#"):
+                title = stripped.lstrip("#").strip()
+                if title:
+                    lines.append(title)
+            elif stripped.startswith(("- ", "* ")):
+                lines.append("  - " + stripped[2:].strip())
+            else:
+                lines.append("  " + stripped)
+        while lines and lines[-1] == "":
+            lines.pop()
+        return "\n".join(lines)
+
+    def _format_profiles_tui(self, rows: list[dict]) -> str:
+        """Narrow-friendly profile summary: one block per profile, no rigid
+        CLI table columns that shatter mid-word in the transcript."""
+        lines = [f"Profiles ({len(rows)}):"]
+        for p in rows:
+            mark = "*" if p.get("active") else " "
+            name = str(p.get("name") or "?")
+            model = str(p.get("model") or "-")
+            lines.append(f"{mark} {name} \u2014 {model}")
+            meta: list[str] = []
+            tier = str(p.get("tier") or "-")
+            meta.append(f"tier {tier}")
+            if p.get("is_image"):
+                meta.append("fit n/a")
+            else:
+                fit = f"{p['fit']:.2f}" if p.get("fit") is not None else "-"
+                if p.get("spread"):
+                    fit += f" +-{p['spread']:.2f}"
+                meta.append(f"fit {fit}")
+            if p.get("eval") is not None:
+                meta.append(f"eval {p['eval']:.0%}")
+            if p.get("tok_per_s") is not None:
+                meta.append(f"{p['tok_per_s']:.0f} tok/s")
+            if p.get("context_fits"):
+                meta.append(f"ctx {p['context_fits'] / 1000:.0f}k")
+            status = str(p.get("status") or "-")
+            if status == "ok" and p.get("age_days") is not None:
+                status = f"ok ({p['age_days']:.0f}d)"
+            if p.get("warnings"):
+                status += " !"
+            meta.append(f"status {status}")
+            lines.append("  " + " \u00b7 ".join(meta))
+            tags = ", ".join(p.get("specialties") or ()) or "-"
+            lines.append(f"  specialties: {tags}")
+            for warning in p.get("warnings") or ():
+                lines.append(
+                    f"  ! {profiles_mod._compact_warning(warning)}")
+        return "\n".join(lines)
 
     def _profiles(self, arg: str) -> None:
         if not arg:
@@ -2770,7 +2993,7 @@ class CommandsMixin:
                 self._append("No profiles defined in the config. The default "
                              "profile is in use.", "system")
                 return
-            self._append(profiles_mod.render(rows), "system")
+            self._append(self._format_profiles_tui(rows), "system")
             return
         if arg not in (getattr(self.cfg, "profiles", None) or {}):
             self._append(f"No profile named '{arg}'.", "error")
@@ -2786,6 +3009,7 @@ class CommandsMixin:
             return
         self.cfg = new_cfg
         self.client = llm_mod.LLMClient(new_cfg)
+        self._configure_client_for_tui(self.client)
         self._event_active = ""
         try:
             events_mod.attach(self.client, events_mod.get(self.root, new_cfg))
@@ -5024,6 +5248,7 @@ class CommandsMixin:
             self.how_busy = False
             self.how_question = ""
             self.how_answer = ""
+            self.how_scroll = 0
             self._dirty = True
             return
         if not text:
@@ -5044,6 +5269,7 @@ class CommandsMixin:
         self.how_answer = ""
         self.how_busy = True
         self.how_open = True
+        self.how_scroll = 0
         self._dirty = True
         if self.headless:
             self._run_how(seq, question)
@@ -5074,6 +5300,7 @@ class CommandsMixin:
             self.btw_busy = False
             self.btw_question = ""
             self.btw_answer = ""
+            self.btw_scroll = 0
             self._dirty = True
             return
         if not text:
@@ -5097,6 +5324,7 @@ class CommandsMixin:
         self.btw_busy = True
         self.btw_open = True
         self.btw_unread = False
+        self.btw_scroll = 0
         self._dirty = True
         snapshot = self._btw_snapshot()
         if self.headless:
@@ -5231,11 +5459,17 @@ class CommandsMixin:
         if show_all:
             limit = 0
         try:
-            total = len(checkpoints_mod.list_checkpoints(self.root))
+            entries = list(checkpoints_mod.list_checkpoints(self.root))
+            total = len(entries)
             body = checkpoints_mod.render_list(self.root, limit=limit)
         except OSError as exc:
             self._append(f"checkpoints: {exc}", "error")
             return
+        is_real_listing = body.lstrip().startswith(
+            ("Checkpoints for", "No checkpoints yet"))
+        if is_real_listing and entries:
+            window = entries[-limit:] if limit and limit > 0 else entries
+            body = self._format_checkpoints_tui(window)
         if total:
             shown = min(total, limit) if limit else total
             if shown < total:
@@ -5246,6 +5480,44 @@ class CommandsMixin:
                                 total=total)
             body = header + "\n" + body
         self._append(body, "system")
+
+    def _format_checkpoints_tui(self, entries: list[dict]) -> str:
+        """One compact block per checkpoint so IDs, modes, parents and labels
+        stay readable at 80 columns instead of a wide tree table."""
+        head = ""
+        try:
+            head = str(checkpoints_mod.head_id(self.root) or "")
+        except Exception:
+            head = ""
+        dot_on = _safe_glyph("\u25cf", "*")
+        dot_off = _safe_glyph("\u25cb", "o")
+        lines: list[str] = []
+        for cp in entries:
+            cid = str(cp.get("id") or "?")
+            mode = str(cp.get("mode") or "task")
+            nfiles = len(cp.get("files_changed") or [])
+            depth = max(0, min(int(cp.get("depth") or 0 or 0), 3))
+            indent = "  " * depth
+            mark = dot_on if cid == head else dot_off
+            head_tag = "  <- head" if cid == head else ""
+            lines.append(
+                f"{indent}{mark} {cid}  [{mode}]  {nfiles} file(s){head_tag}")
+            meta: list[str] = []
+            try:
+                ts = checkpoints_mod._render_timestamp(cp.get("timestamp"))
+            except Exception:
+                ts = str(cp.get("timestamp") or "")
+            if ts:
+                meta.append(ts)
+            parent = str(cp.get("parent_id") or "")
+            if parent:
+                meta.append(f"parent {parent}")
+            if meta:
+                lines.append(f"{indent}  " + " \u00b7 ".join(meta))
+            label = str(cp.get("label") or "").strip()
+            if label:
+                lines.append(f"{indent}  {label}")
+        return "\n".join(lines)
 
     def _export(self, arg: str = "") -> None:
         from .. import export as export_mod, sessions as sessions_mod
@@ -5607,6 +5879,11 @@ class CommandsMixin:
             f"rewound to {result.target_turn_id}: "
             f"{result.files_restored} file(s) restored, "
             f"{result.files_unchanged} unchanged", "system")
+        for rel in getattr(result, "restored_files", ()) or ():
+            self._append(f"  restored {rel}", "system")
+        if getattr(result, "safety_checkpoint_id", ""):
+            self._append(
+                f"  safety snapshot: {result.safety_checkpoint_id}", "system")
 
     def _worktree(self, arg: str) -> None:
         """`/worktree [list|diff NAME|merge NAME|cherry-pick NAME|delete NAME|
@@ -5837,11 +6114,8 @@ class CommandsMixin:
             self._append("copy: no assistant reply to copy yet.", "system")
             return
         if arg.strip().lower() in ("code", "block", "--code"):
-            blocks = re.findall(r"```[^\n]*\n(.*?)```", text, re.DOTALL)
-            if blocks:
-                text = blocks[-1]
-            else:
-                text = text.strip()
+            block = _last_fenced_code_block(text)
+            text = block if block is not None else text.strip()
         try:
             ok, where = self._copy_to_clipboard(text)
         except Exception as exc:

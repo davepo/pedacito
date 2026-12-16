@@ -1,7 +1,7 @@
 // pedacito gui view -- Project & helper modals: Browse, Security preflight,
 // BTW, Thread rename/delete, Restore, Rename Symbol, Memory, Consolidate,
 // Checks, Prune & Reset (extracted from app.js).
-import { PDC, S, applyStatus, clear, emit, h, job, refreshState } from '../app.js';
+import { BASE_DOC_TITLE, PDC, S, applyStatus, callSettings, clear, emit, h, job, loadSettingsModule, lsGet, lsSet, refreshState, sanitizeDesktopBody } from '../app.js';
 import { swapTranscript } from './workspace.js';
 
 function _needRoot() {
@@ -183,10 +183,10 @@ async function securityPreflight(body) {
 function restoreDialog() {
   const snaps = S.status.snapshots || [];
   const sel = h('select', {}, snaps.map((n, i) => h('option', { value: n, text: n + (i === 0 ? '  (newest)' : '') })));
-  PDC.modal('Restore a backup', h('div', {}, h('p', { text: 'Copies the chosen snapshot back over the working tree. Files changed since then are overwritten; files created since stay on disk.' }), sel), [
-    { label: 'Cancel' },
+  PDC.modal(PDC.t('gui.menu.restore_backup', null, 'Restore a backup'), h('div', {}, h('p', { text: PDC.t('gui.restore_backup.body', null, 'Copies the chosen snapshot back over the working tree. Files changed since then are overwritten; files created since stay on disk.') }), sel), [
+    { label: PDC.t('common.cancel', null, 'Cancel') },
     {
-      label: 'Restore', danger: true,
+      label: PDC.t('common.restore', null, 'Restore'), danger: true,
       onclick: () => {
         PDC.api('/api/restore', { snapshot: sel.value }).then((j) => { PDC.toast(j.detail || (j.ok ? 'restored' : 'failed'), !j.ok); refreshState(); });
       },
@@ -434,12 +434,12 @@ function openResetDialog() {
   const out = h('div', { class: 'note-box', style: 'margin-top:10px' });
   const confirm = h('input', { type: 'checkbox' });
   const body = h('div', {},
-    h('p', { class: 'small-text', text: 'Deletes this project\u2019s .pedacito/ runtime state (index, sessions, consolidated handoff, backups, events, memory unless kept, generated rules without the authored checkbox) and the auto-plan file (PLAN.md). Source code and .pedacito.toml are never touched. Running background servers are stopped first.' }),
+    h('p', { class: 'small-text', text: PDC.t('gui.reset.body', null, 'Deletes this project\u2019s .pedacito/ runtime state (index, sessions, consolidated handoff, backups, events, memory unless kept, generated rules without the authored checkbox) and the auto-plan file (PLAN.md). Source code and .pedacito.toml are never touched. Running background servers are stopped first.') }),
     h('div', { class: 'reset-checks' },
-      h('label', { class: 'chk' }, keepMemory, ' Keep remembered facts (memory.md)'),
-      h('label', { class: 'chk' }, keepConfig, ' Keep authored rules, skills & prompts'),
-      h('label', { class: 'chk' }, reindex, ' Rebuild the static index after reset'),
-      h('label', { class: 'chk' }, confirm, ' I understand the index and backups will be removed')),
+      h('label', { class: 'chk' }, keepMemory, ' ' + PDC.t('gui.reset.keep_memory', null, 'Keep remembered facts (memory.md)')),
+      h('label', { class: 'chk' }, keepConfig, ' ' + PDC.t('gui.reset.keep_config', null, 'Keep authored rules, skills & prompts')),
+      h('label', { class: 'chk' }, reindex, ' ' + PDC.t('gui.reset.reindex', null, 'Rebuild the static index after reset')),
+      h('label', { class: 'chk' }, confirm, ' ' + PDC.t('gui.reset.confirm', null, 'I understand the index and backups will be removed'))),
     out);
   const options = () => ({
     keep_memory: keepMemory.checked,
@@ -450,10 +450,14 @@ function openResetDialog() {
     if (!j.ok) { out.className = 'note-box err'; out.textContent = j.detail || 'reset failed'; return; }
     out.className = 'note-box';
     PDC.clear(out);
-    out.appendChild(h('b', { text: dry ? 'Preview (nothing deleted)' : 'Reset complete' }));
+    out.appendChild(h('b', { text: dry ? PDC.t('gui.reset.preview_nothing', null, 'Preview (nothing deleted)') : PDC.t('gui.reset.complete', null, 'Reset complete') }));
     out.appendChild(h('div', {
       class: 'small-text',
-      text: (j.files || 0) + ' file(s), ' + _bytesText(j.bytes) + ' under .pedacito/ ' + (dry ? 'would be cleared.' : 'were cleared.'),
+      text: dry
+        ? PDC.t('gui.reset.preview_files', { files: j.files || 0, bytes: _bytesText(j.bytes) },
+            (j.files || 0) + ' file(s), ' + _bytesText(j.bytes) + ' under .pedacito/ would be cleared.')
+        : PDC.t('gui.reset.done_files', { files: j.files || 0, bytes: _bytesText(j.bytes) },
+            (j.files || 0) + ' file(s), ' + _bytesText(j.bytes) + ' under .pedacito/ were cleared.'),
     }));
     if ((j.running || []).length) {
       out.appendChild(h('div', {
@@ -468,29 +472,633 @@ function openResetDialog() {
     }
     if (j.reindex_started) out.appendChild(h('div', { class: 'small-text', text: 'Index rebuild started.' }));
   };
-  PDC.modal('Reset project state', body, [
-    { label: 'Cancel' },
+  PDC.modal(PDC.t('gui.menu.reset', null, 'Reset project state'), body, [
+    { label: PDC.t('common.cancel', null, 'Cancel') },
     {
-      label: 'Preview (Dry Run)',
+      label: PDC.t('gui.reset.preview_dry_run', null, 'Preview (Dry Run)'),
       onclick: () => {
         PDC.api('/api/project/reset', { ...options(), dry_run: true }).then((j) => show(j, true));
         return false;
       },
     },
     {
-      label: 'Reset State', danger: true,
+      label: PDC.t('gui.reset.confirm_ok', null, 'Reset it'), danger: true,
       onclick: () => {
-        if (!confirm.checked) { PDC.toast('Tick the confirmation first.', true); return false; }
+        if (!confirm.checked) { PDC.toast(PDC.t('gui.reset.tick_confirm', null, 'Tick the confirmation first.'), true); return false; }
         PDC.api('/api/project/reset', options()).then((j) => {
           show(j, false);
-          if (j.ok) { PDC.toast(j.summary || 'Project state reset.'); refreshState(); }
+          if (j.ok) { PDC.toast(j.summary || PDC.t('gui.reset.done', null, 'Project state reset.')); refreshState(); }
         });
         return false;
       },
     }], { wide: true });
 }
 
+
+// ---- shared dialog / helper functions (extracted from app.js) ----------------
+function promptDialog(title, initial, okLabel, placeholder, opts) {
+  return new Promise((resolve) => {
+  if (typeof okLabel === 'object' && okLabel !== null) {
+    opts = okLabel; okLabel = opts.okLabel; placeholder = opts.placeholder;
+  } else if (typeof placeholder === 'object' && placeholder !== null) {
+    opts = placeholder; placeholder = opts.placeholder;
+  }
+  opts = opts || {};
+  let done = false;
+  const semLabel = okLabel || 'OK';
+  const isMulti = !!opts.multiline;
+  const preserveWs = !!(opts.preserveWhitespace || isMulti);
+  const valOf = () => (preserveWs ? inp.value : inp.value.trim());
+  const inp = isMulti
+    ? h('textarea', {
+        value: initial || '',
+        rows: String(opts.rows || 8),
+        spellcheck: false,
+        class: 'grow mono queue-edit-ta',
+        style: 'width:100%;min-height:140px;white-space:pre;overflow:auto;',
+        placeholder: placeholder || '',
+      })
+    : h('input', {
+        type: opts.password ? 'password' : 'text',
+        value: initial || '',
+        autocomplete: opts.password ? 'off' : null,
+        class: 'grow',
+        placeholder: placeholder || '',
+      });
+  const body = isMulti
+    ? h('div', {},
+        opts.note ? h('p', { class: 'muted small-text', style: 'margin:0 0 8px', text: opts.note }) : null,
+        inp)
+    : h('div', { class: 'row' }, inp);
+  const submit = (closeFn) => {
+    const out = valOf();
+    if (opts.validate) {
+      const err = opts.validate(out);
+      if (err) { PDC.toast(err, true); return false; }
+    }
+    done = true;
+    if (closeFn) closeFn();
+    resolve(out);
+    return true;
+  };
+  const noPersona = !!opts.noPersona;
+  const cancelText = noPersona ? PDC.t('common.cancel', null, 'Cancel') : PDC.personaLabel('cancel', 'Cancel');
+  const okText = noPersona ? semLabel : PDC.picardText(semLabel);
+  const m = PDC.modal(title || 'Prompt', body, [
+    { label: cancelText, title: noPersona ? null : (PDC.picardTitle('Cancel') || null), noPersona: noPersona, onclick: () => { done = true; resolve(null); } },
+    { label: okText, title: noPersona ? null : PDC.picardTitle(semLabel), primary: true, noPersona: noPersona, stay: true, onclick: (close) => submit(close) }
+  ], { narrow: !isMulti, wide: isMulti, onClose: () => { if (!done) resolve(null); } });
+  inp.addEventListener('keydown', (e) => {
+    if (isMulti) {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(m.close); }
+      return;
+    }
+    if (e.key === 'Enter') { e.preventDefault(); submit(m.close); }
+  });
+  setTimeout(() => { inp.focus(); }, 30);
+  });
+}
+
+function showExitError(detail) {
+  const body = h('div', {},
+    h('div', {
+      id: 'exitError', class: 'note-box err', role: 'alert',
+      text: PDC.t('gui.exit_failed', { detail: detail }, 'Could not stop the GUI server: ' + detail),
+    }),
+    h('p', {
+      class: 'muted small-text', style: 'margin:8px 0 0',
+      text: PDC.t('gui.exit_failed_hint', null,
+        'Try again. If it still fails, close the terminal window running pedacito gui.'),
+    }));
+  PDC.modal(PDC.t('gui.exit_failed_title', null, 'Could not stop the server'), body, [
+    { label: PDC.t('common.close', null, 'Close'), noPersona: true },
+    { label: PDC.t('common.retry', null, 'Retry'), primary: true, noPersona: true,
+      onclick: () => { stopGuiServer(); } },
+  ], { narrow: true });
+}
+
+function stopGuiServer() {
+  return PDC.api('/api/shutdown', {}).then((j) => {
+    const statusOk = !j || j._status === undefined || (j._status >= 200 && j._status < 300);
+    if (!j || j.ok === false || !statusOk) {
+      const detail = (j && (j.detail || j.error)) || PDC.t('errors.unknown', null, 'Something went wrong.');
+      const err = new Error(detail);
+      err.detail = detail;
+      throw err;
+    }
+    document.body.replaceChildren(h('div', {
+      style: 'padding:80px 20px;text-align:center;font:16px sans-serif;color:#8b91a0',
+      text: PDC.t('gui.exit_stopped', null, 'pedacito gui has stopped. You can close this tab.'),
+    }));
+  }).catch((err) => {
+    const detail = (err && err.detail)
+      ? err.detail
+      : PDC.t('errors.connection_failed', null, 'Could not reach the server.');
+    showExitError(detail);
+  });
+}
+
+
+function showManualCopyModal(text, prevFocus) {
+  const es = PDC.lang === 'es';
+  const ta = h('textarea', {
+    readonly: true,
+    rows: '6',
+    spellcheck: false,
+    class: 'mono grow',
+    style: 'width:100%;min-height:110px;',
+    value: text,
+  });
+  const note = h('p', {
+    class: 'muted small-text',
+    style: 'margin:0 0 8px',
+    text: es
+      ? 'El portapapeles del navegador fue denegado. Selecciona y copia el texto manualmente (Ctrl/Cmd+C).'
+      : 'Clipboard access was denied. Select and copy the text manually (Ctrl/Cmd+C).',
+  });
+  PDC.modal(
+    es ? 'Copiar texto manualmente' : 'Copy text manually',
+    h('div', {}, note, ta),
+    [{ label: PDC.t('common.close', null, 'Close'), primary: true }],
+    {
+      wide: true,
+      onClose: () => {
+        try { if (prevFocus && typeof prevFocus.focus === 'function') prevFocus.focus(); } catch (e) {}
+      },
+    }
+  );
+  setTimeout(() => { try { ta.focus(); ta.select(); } catch (e) {} }, 25);
+}
+
+function fallbackCopy(text, prevFocus) {
+  const ta = h('textarea', {
+    value: text,
+    readonly: true,
+    style: 'position:fixed;left:-9999px;top:0;opacity:0',
+  });
+  document.body.appendChild(ta);
+  let ok = false;
+  try {
+    ta.focus();
+    ta.select();
+    if (typeof ta.setSelectionRange === 'function') ta.setSelectionRange(0, String(text || '').length);
+    ok = document.execCommand('copy') === true;
+  } catch (e) {
+    ok = false;
+  }
+  ta.remove();
+  try { if (prevFocus && typeof prevFocus.focus === 'function') prevFocus.focus(); } catch (e) {}
+  if (ok) {
+    PDC.toast(PDC.t('gui.copy.done', null, 'Copied to the clipboard.'));
+    return true;
+  }
+  const es = PDC.lang === 'es';
+  PDC.toast(es
+    ? 'No se pudo copiar al portapapeles; selecciona el texto manualmente.'
+    : 'Copy failed; select the text manually.', true);
+  showManualCopyModal(text, prevFocus);
+  return false;
+}
+
+function copyText(text) {
+  const val = String(text == null ? '' : text);
+  const prevFocus = document.activeElement;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    return navigator.clipboard.writeText(val).then(
+      () => {
+        PDC.toast(PDC.t('gui.copy.done', null, 'Copied to the clipboard.'));
+        return true;
+      },
+      () => fallbackCopy(val, prevFocus)
+    );
+  }
+  return Promise.resolve(fallbackCopy(val, prevFocus));
+}
+
+function openSetting(name) {
+  if (name === 'default_profile') { callSettings({ tab: 'profiles' }); return; }
+  callSettings({ tab: 'all', search: name });
+}
+
+function openPreviewTab() {
+  if (S.ws.page) window.open('/preview/' + String(S.ws.page).split('/').map(encodeURIComponent).join('/') + '?v=' + S.ws.previewRev, '_blank', 'noopener,noreferrer');
+}
+
+function fireWebNotification(title, body) {
+  if (!S.ui.webAlerts || typeof Notification === 'undefined') return;
+  if (Notification.permission !== 'granted') return;
+  try {
+    const safeTitle = sanitizeDesktopBody(title) || 'pedacito';
+    const safeBody = sanitizeDesktopBody(body);
+    const n = new Notification(safeTitle, { body: safeBody });
+    n.onclick = () => { try { window.focus(); } catch (e) {} };
+  } catch (e) {}
+}
+
+function toggleWebAlerts() {
+  if (S.ui.webAlerts) {
+    S.ui.webAlerts = false;
+    lsSet('pedacito_web_alerts', '0');
+    emit();
+    return;
+  }
+  if (typeof Notification === 'undefined') {
+    PDC.toast(PDC.t('gui.alerts.unsupported', null, 'Tab-badge alerts enabled (browser Web Notifications unavailable).'));
+    S.ui.webAlerts = true;
+    lsSet('pedacito_web_alerts', '1');
+    emit();
+    return;
+  }
+  if (Notification.permission === 'granted') {
+    S.ui.webAlerts = true;
+    lsSet('pedacito_web_alerts', '1');
+    PDC.toast(PDC.t('gui.alerts.enabled', null, 'Attention notifications enabled.'));
+    emit();
+    return;
+  }
+  Notification.requestPermission().then((perm) => {
+    S.ui.webAlerts = perm === 'granted';
+    lsSet('pedacito_web_alerts', S.ui.webAlerts ? '1' : '0');
+    PDC.toast(S.ui.webAlerts
+      ? PDC.t('gui.alerts.enabled', null, 'Attention notifications enabled.')
+      : PDC.t('gui.alerts.denied', null, 'Browser notification permission was denied.'), !S.ui.webAlerts);
+    emit();
+  }, () => {});
+}
+
+
+function calibrateProfile(name) {
+  if (!name) { PDC.toast('No active profile to calibrate.', true); return; }
+  const cal = (S.status.calibration || {})[name] || {};
+  if (cal.is_hosted) {
+    const model = (S.status.profile_models || {})[name] || S.status.model || '';
+    PDC.toast('Calibration is only for local models. Profile \'' + name + '\' (' + model + ') is a hosted provider model and uses provider-table defaults automatically.', true);
+    return;
+  }
+  const promptMsg = cal.is_image_model
+    ? PDC.t('gui.cal.probe_image_confirm', { name: name },
+        'Probe image profile \u201c' + name + '\u201d?\n\nRuns one fast 512\u00d7512 image check to verify the server and measure latency.')
+    : 'Calibrate \u201c' + name + '\u201d?\n\nA short probe: a few timed calls to measure how fast this model answers, how long a prompt it can actually hold, and how reliably it uses tools. The result is stored in its model card and the tuned limits are written to the profile.';
+  const okLabel = cal.is_image_model
+    ? PDC.t('gui.cal.probe_image', null, 'Probe image')
+    : 'Run it';
+  const confirmOpts = cal.is_image_model ? { noPersona: true } : undefined;
+  PDC.confirm(promptMsg, okLabel, confirmOpts).then((ok) => {
+    if (!ok) return;
+    PDC.api('/api/models/calibrate', { profile: name, mode: 'quick' }).then((j) => {
+      if (!j.ok) { PDC.toast(j.detail || 'could not start the calibration', true); return; }
+      PDC.toast((cal.is_image_model ? 'Probing image profile "' : 'Calibrating "') + name + '" \u2014 watch the Output tab.');
+      refreshState();
+    });
+  });
+}
+
+function calibrateAllProfiles() {
+  if (PDC.calibrateAll) { PDC.calibrateAll(); return; }
+  loadSettingsModule().then(() => { if (PDC.calibrateAll) PDC.calibrateAll(); });
+}
+
+const UPDATE_STAGE_RANK = { dev: 0, a: 1, alpha: 1, b: 2, beta: 2,
+                            c: 3, rc: 3, pre: 3, preview: 3,
+                            post: 5, rev: 5, r: 5 };
+function updateVersionKey(text) {
+  const m = /^\s*v?(\d+(?:\.\d+)*)(?:[-_.]?(a|alpha|b|beta|c|rc|pre|preview|dev|post|rev|r)[-_.]?(\d*))?/i
+    .exec(String(text || ''));
+  if (!m) return null;
+  const rank = UPDATE_STAGE_RANK[(m[2] || '').toLowerCase()];
+  return [m[1].split('.').map(Number),
+          rank === undefined ? 4 : rank,
+          Number(m[3] || 0)];
+}
+function isNewerVersion(candidate, base) {
+  const a = updateVersionKey(candidate), b = updateVersionKey(base);
+  if (!a) return false;
+  if (!b) return true;
+  const n = Math.max(a[0].length, b[0].length);
+  for (let i = 0; i < n; i++) {
+    const x = a[0][i] || 0, y = b[0][i] || 0;
+    if (x !== y) return x > y;
+  }
+  return a[1] > b[1] || (a[1] === b[1] && a[2] > b[2]);
+}
+
+function setTitleAttention(badge) {
+  try {
+    document.title = badge ? (badge + ' ' + BASE_DOC_TITLE) : BASE_DOC_TITLE;
+  } catch (e) {}
+}
+
+function terminalStatusAlert(termStatus) {
+  const es = PDC.lang === 'es';
+  if (termStatus === 'failed') {
+    return {
+      title: PDC.t('gui.alerts.job_failed', null, 'Pedacito: Run failed'),
+      badge: '\u26A0',
+      nonSuccess: true,
+    };
+  }
+  if (termStatus === 'cancelled') {
+    return {
+      title: PDC.t('gui.alerts.job_cancelled', null, es ? 'Pedacito: Ejecuci\u00f3n detenida' : 'Pedacito: Run stopped'),
+      badge: '\u26A0',
+      nonSuccess: true,
+    };
+  }
+  if (termStatus === 'partial') {
+    return {
+      title: PDC.t('gui.alerts.job_partial', null, es ? 'Pedacito: Ejecuci\u00f3n parcial' : 'Pedacito: Run partial'),
+      badge: '\u26A0',
+      nonSuccess: true,
+    };
+  }
+  if (termStatus === 'blocked') {
+    return {
+      title: PDC.t('gui.alerts.job_blocked', null, es ? 'Pedacito: Ejecuci\u00f3n bloqueada' : 'Pedacito: Run blocked'),
+      badge: '\u26A0',
+      nonSuccess: true,
+    };
+  }
+  return {
+    title: PDC.t('gui.alerts.job_done', null, 'Pedacito: Run finished'),
+    badge: '\u25CF',
+    nonSuccess: false,
+  };
+}
+
+function diffMode() {
+  if (!S.review) return 'none';
+  return S.ui.diffOpen ? 'expanded' : 'collapsed';
+}
+
+function collectImageProfiles(st) {
+  const src = st || {};
+  const calMap = src.calibration || {};
+  const catMap = (src.profile_catalog && typeof src.profile_catalog === 'object' && !Array.isArray(src.profile_catalog))
+    ? src.profile_catalog : {};
+  const details = Array.isArray(src.profile_details) ? src.profile_details : [];
+  const models = Object.assign({}, src.profile_models || {});
+  const names = [];
+  const add = (n) => { if (n && names.indexOf(n) < 0) names.push(n); };
+  Object.keys(calMap).forEach((n) => {
+    if (calMap[n] && calMap[n].is_image_model) add(n);
+  });
+  Object.keys(catMap).forEach((n) => {
+    if (catMap[n] && catMap[n].is_image_model) add(n);
+    if (catMap[n] && catMap[n].model && !models[n]) models[n] = catMap[n].model;
+  });
+  details.forEach((d) => {
+    if (d && d.is_image_model) add(d.name);
+    if (d && d.name && d.model && !models[d.name]) models[d.name] = d.model;
+  });
+  const activeProf = src.profile || src.default_profile || '';
+  return { names, models, activeProf };
+};
+
+function paintImageGenProfiles(profSel, setupNote, noProfileLabel, st) {
+  const info = collectImageProfiles(st);
+  const prev = profSel.value || '';
+  clear(profSel);
+  if (!info.names.length) {
+    profSel.appendChild(h('option', { value: '', text: noProfileLabel }));
+    profSel.disabled = true;
+    setupNote.hidden = false;
+    return;
+  }
+  profSel.disabled = false;
+  info.names.forEach((n) => {
+    const m = info.models[n] ? ' \u00B7 ' + info.models[n] : '';
+    profSel.appendChild(h('option', { value: n, text: n + m }));
+  });
+  const wanted = info.names.indexOf(prev) >= 0 ? prev
+    : (info.names.indexOf(info.activeProf) >= 0 ? info.activeProf : info.names[0]);
+  profSel.value = wanted;
+  setupNote.hidden = true;
+};
+
+// ---- skills library browser (extracted from skillsDialog) -------------------
+function createSkillsBrowser(opts) {
+  const { list, detail, pinBox, note, filter, task, openEditor } = opts;
+  let rows = [];
+  let matchNames = [];
+  function skillRef(name) { return 'skill:' + name; }
+  function isSkillPinned(name) { return S.pinned.some((p) => p.insert === skillRef(name)); }
+  function pinSkill(r) {
+    if (!isSkillPinned(r.name)) {
+      S.pinned.push({
+        kind: 'skill', label: r.name, insert: skillRef(r.name), skillName: r.name,
+        detail: (r.scope || 'skill') + ' skill: ' + (r.description || ''),
+      });
+    }
+    emit(); paintPins(); paintList();
+    PDC.toast('Skill \u201c' + r.name + '\u201d will be injected into the next task.');
+  }
+  function unpinSkill(name) {
+    S.pinned = S.pinned.filter((p) => p.insert !== skillRef(name));
+    emit(); paintPins(); paintList();
+    PDC.toast('Removed \u201c' + name + '\u201d from the next task.');
+  }
+  function paintPins() {
+    clear(pinBox);
+    const pins = S.pinned.filter((p) => String(p.insert || '').indexOf('skill:') === 0);
+    if (!pins.length) return;
+    const box = h('div', { class: 'note-box', style: 'margin:6px 0' },
+      h('div', { class: 'row' },
+        h('b', { text: 'Pinned for the next task' }),
+        h('span', { class: 'grow muted small-text', text: 'full checklist body, injected through the pinned-context block' }),
+        h('button', { class: 'ghost small', text: 'Clear skills', onclick: () => {
+          S.pinned = S.pinned.filter((p) => String(p.insert || '').indexOf('skill:') !== 0);
+          emit(); paintPins(); paintList();
+        } })));
+    pins.forEach((p) => {
+      const name = p.skillName || p.label;
+      const row = rows.find((x) => x.name === name) || {};
+      const chars = (row.body || '').length;
+      box.appendChild(h('div', { class: 'row small-text', style: 'padding:2px 0' },
+        h('span', { class: 'tag', text: row.scope || 'skill' }),
+        h('b', { text: name }),
+        h('span', { class: 'grow muted', text: (row.description || '') + (chars ? ' \u00b7 ' + chars + ' chars' : '') }),
+        h('button', { class: 'ghost small danger', text: 'Remove', onclick: () => unpinSkill(name) })));
+    });
+    pinBox.appendChild(box);
+  }
+  function previewMatches() {
+    const t = (task.value || '').trim();
+    if (!t) { matchNames = []; note.textContent = ''; paintList(); return; }
+    PDC.api('/api/skills?task=' + encodeURIComponent(t)).then((j) => {
+      if (!j.ok) { PDC.toast(j.detail || 'could not preview matches', true); return; }
+      matchNames = (j.matches || []).map((m) => m.name);
+      note.textContent = matchNames.length
+        ? 'This task injects: ' + matchNames.join(', ') + ' (top 2 matches, \u22641,200 chars of checklist).'
+        : 'No skill triggers match this task.';
+      paintList();
+    });
+  }
+  function paintList() {
+    clear(list);
+    const needle = (filter.value || '').trim().toLowerCase();
+    const shown = rows.filter((r) => !needle || r.name.indexOf(needle) >= 0 || (r.description || '').toLowerCase().indexOf(needle) >= 0);
+    if (!shown.length) { list.appendChild(h('div', { class: 'tip', text: 'No skills match the filter.' })); return; }
+    shown.forEach((r) => {
+      const matched = matchNames.indexOf(r.name) >= 0;
+      const custom = r.scope !== 'bundled';
+      const pinned = isSkillPinned(r.name);
+      list.appendChild(h('div', { class: 'row small-text', style: 'padding:3px 0;cursor:pointer', onclick: () => showDetail(r) },
+        h('span', { class: 'tag' + (matched ? ' act' : ''), text: r.scope }),
+        h('b', { text: r.name, style: 'min-width:200px' }),
+        matched ? h('span', { class: 'tag act', text: 'matches task' }) : null,
+        h('span', { class: 'grow muted', text: r.description }),
+        h('button', { class: pinned ? 'ghost small' : 'primary small', text: pinned ? 'Pinned for next task' : 'Use in next task',
+          onclick: (e) => { e.stopPropagation(); if (pinned) unpinSkill(r.name); else pinSkill(r); } }),
+        custom ? h('button', { class: 'ghost small', text: 'Edit', onclick: (e) => { e.stopPropagation(); openEditor(r); } }) : null,
+        custom ? h('button', { class: 'ghost small danger', text: 'Delete', onclick: (e) => {
+          e.stopPropagation();
+          PDC.confirm('Delete the ' + r.scope + ' skill \u201c' + r.name + '\u201d?', 'Delete', true).then((ok) => {
+            if (!ok) return;
+            PDC.api('/api/skills/delete', { name: r.name, scope: r.scope }).then((j) => {
+              if (!j.ok) { PDC.toast(j.detail || 'could not delete', true); return; }
+              PDC.toast('Skill deleted.'); rows = j.skills || []; paintList(); PDC.clear(detail);
+            });
+          });
+        } }) : null));
+    });
+  }
+  function showDetail(r) {
+    clear(detail);
+    const pinned = isSkillPinned(r.name);
+    detail.appendChild(h('div', { class: 'note-box', style: 'margin-top:10px' },
+      h('div', { class: 'row' },
+        h('b', { text: r.name }), h('span', { class: 'tag', text: r.scope }),
+        h('span', { class: 'muted small-text grow', text: r.source || '' }),
+        h('button', { class: pinned ? 'ghost small' : 'primary small', text: pinned ? 'Pinned for next task' : 'Use in next task',
+          onclick: () => { if (pinned) unpinSkill(r.name); else pinSkill(r); } })),
+      h('div', { class: 'small-text', style: 'margin:4px 0', text: 'triggers: ' + ((r.triggers || []).join(', ') || '(none)') }),
+      h('pre', { class: 'diffwrap', style: 'max-height:26vh;overflow:auto;margin:0;white-space:pre-wrap', text: r.body || '' })));
+  }
+  function setRows(next) { rows = next || []; paintList(); }
+  return { paintPins, previewMatches, paintList, setRows };
+}
+
+
+
+// ---- remote PWA pairing + CSRF rehydration ----------------------------------
+function rehydrateRemote() {
+  if (PDC.remote && PDC.remote.csrf) return Promise.resolve(true);
+  if (lsGet('pedacito_remote_session', '') !== '1') return Promise.resolve(false);
+  return PDC.api('/api/remote/status').then((j) => {
+    if (j && j.ok && j.authenticated && j.csrf) {
+      PDC.remote = Object.assign({}, PDC.remote || {}, { csrf: j.csrf });
+      if (!PDC.remote.token) PDC.remote.token = '';
+      return true;
+    }
+    return false;
+  }, () => false);
+}
+
+function initRemote() {
+  if ('serviceWorker' in navigator &&
+      (location.protocol === 'https:' ||
+       ['localhost', '127.0.0.1', '::1'].includes(location.hostname))) {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
+  const params = new URLSearchParams(location.search);
+  const code = params.get('pair');
+  if (code) {
+    history.replaceState(null, '', location.pathname + location.hash);
+    PDC.api('/api/remote/pair', { code: code }).then((j) => {
+      if (j.ok && j.token) {
+        PDC.remote = { token: j.token, csrf: j.csrf || '' };
+        lsSet('pedacito_remote_session', '1');
+        PDC.toast(PDC.t('gui.remote.paired', null, 'Paired with the remote workspace.'));
+        refreshState();
+      } else {
+        PDC.toast(j.detail || 'Pairing failed', true);
+      }
+    });
+  } else {
+    rehydrateRemote();
+  }
+  window.addEventListener('online', () => { rehydrateRemote(); });
+  window.addEventListener('focus', () => { rehydrateRemote(); });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) rehydrateRemote();
+  });
+}
+
+
+// ----------------------------------------------------------- ANSI terminal ----
+function Term(el) {
+  this.el = el; this.lines = []; this.cur = null; this.style = ''; this.fresh = false;
+  this.max = 4000; this.raf = 0; this.follow = true; this.frag = null; this.newLine();
+}
+Term.prototype.newLine = function () {
+  if (!this.el) return;
+  const div = h('div', { class: 'tl' });
+  if (this.frag) this.frag.appendChild(div);
+  else this.el.appendChild(div);
+  this.cur = div;
+  this.lines.push(div);
+  if (this.lines.length > this.max) { const old = this.lines.shift(); old.remove(); }
+};
+Term.prototype.span = function (text) {
+  if (!text || !this.el) return;
+  if (!this.cur) this.newLine();
+  if (!this.cur) return;
+  if (this.fresh) { clear(this.cur); this.fresh = false; }
+  if (this.style) this.cur.appendChild(h('span', { class: this.style, text: text }));
+  else this.cur.appendChild(document.createTextNode(text));
+};
+Term.prototype.sgr = function (codes) {
+  let cls = [];
+  if (!codes.length) codes = [0];
+  codes.forEach((c) => {
+    c = Number(c);
+    if (c === 0) cls = [];
+    else if (c === 1) cls.push('b');
+    else if (c === 2) cls.push('dim');
+    else if (c >= 30 && c <= 37) cls.push('c' + c);
+    else if (c >= 90 && c <= 97) cls.push('c' + (c - 60));
+  });
+  this.style = cls.join(' ');
+};
+Term.prototype.write = function (text) {
+  if (!this.el || !text) return;
+  this.frag = document.createDocumentFragment();
+  try {
+    if (!this.cur) this.newLine();
+    const re = /\x1b\[([0-9;?]*)([A-Za-z])|\r\n|\n|\r|\x1b[^[]/g;
+    let last = 0, m;
+    while ((m = re.exec(text))) {
+      this.span(text.slice(last, m.index));
+      last = m.index + m[0].length;
+      if (m[2] === 'm') this.sgr(m[1] ? m[1].split(';') : []);
+      else if (m[2] === 'K' || m[2] === 'J') { if (this.cur) clear(this.cur); }
+      else if (m[0] === '\n' || m[0] === '\r\n') { this.newLine(); this.fresh = false; }
+      else if (m[0] === '\r') this.fresh = true;
+    }
+    this.span(text.slice(last));
+  } finally {
+    this.el.appendChild(this.frag);
+    this.frag = null;
+  }
+  this.schedule();
+};
+Term.prototype.schedule = function () {
+  if (this.raf) return;
+  this.raf = requestAnimationFrame(() => {
+    this.raf = 0;
+    if (this.follow && this.el) this.el.scrollTop = this.el.scrollHeight;
+  });
+};
+Term.prototype.reset = function (text) {
+  if (!this.el) return;
+  if (text && text.length > 65536) text = text.slice(-65536);
+  clear(this.el); this.lines = []; this.cur = null; this.style = ''; this.fresh = false; this.newLine();
+  if (text) this.write(text);
+};
+
+
 export {
+  Term,
   askBtw,
   askSecurityChoice,
   browseDialog,
@@ -507,4 +1115,22 @@ export {
   renameThread,
   restoreDialog,
   securityPreflight,
+  stopGuiServer,
+  promptDialog,
+  copyText,
+  openSetting,
+  fireWebNotification,
+  toggleWebAlerts,
+  calibrateProfile,
+  calibrateAllProfiles,
+  isNewerVersion,
+  setTitleAttention,
+  terminalStatusAlert,
+  diffMode,
+  openPreviewTab,
+  collectImageProfiles,
+  paintImageGenProfiles,
+  createSkillsBrowser,
+  rehydrateRemote,
+  initRemote,
 };

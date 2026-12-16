@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -13,17 +14,45 @@ from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 
+
+class _TelemetrySuppressingStream:
+    """Drop scripted `telemetry:` writes for a bare non-TTY `pdc` launch.
+
+    A bare `pdc` injects the `tui` subcommand; on a pipe/EOF there are no
+    commands to run, so the single headless telemetry row was noise. Real
+    explicit `pdc tui --headless` output is left untouched.
+    """
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def write(self, text):
+        raw = str(text)
+        if raw.lstrip().startswith("telemetry:"):
+            return len(raw)
+        return self._inner.write(text)
+
+    def flush(self):
+        try:
+            self._inner.flush()
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
 from .. import i18n
 from . import registry as _registry
 
 
-def _rate_limit_banner(e) -> str:
+def _rate_limit_banner(e, cfg=None) -> str:
     """A clear, actionable rate-limit pause message with the true reset time.
 
     WP-9105 5C: surfaces (TUI/CLI) never replay the pending task after a
     ``RateLimitPausedError``; this banner tells the user when the provider
-    resets and what to do (enable auto-resume, or re-run once the cooldown
-    expires)."""
+    resets and what to do. When auto-resume is already enabled, never tell the
+    user to enable it: report the real reason the in-place wait could not run
+    (wall-clock budget/hard quota/retry cap) and the reset time."""
     provider = str(getattr(e, "provider", "") or "provider")
     try:
         reset_at = float(getattr(e, "reset_at", 0.0) or 0.0)
@@ -31,9 +60,102 @@ def _rate_limit_banner(e) -> str:
         reset_at = 0.0
     label = time.strftime("%H:%M:%S", time.localtime(reset_at)) if reset_at \
         else "unknown"
+    auto_resume = None
+    if cfg is not None:
+        auto_resume = bool(getattr(cfg, "auto_resume_rate_limits", False))
+    if auto_resume:
+        if bool(getattr(e, "hard_quota", False)):
+            return (f"Rate limited by {provider}: hard quota exhausted "
+                    f"(limits reset at {label}); auto-resume will not retry "
+                    "a hard quota. Top up or switch credentials/providers "
+                    "before retrying.")
+        return (f"Rate limited by {provider}: limits reset at {label}. "
+                "Auto-resume is already enabled (auto_resume_rate_limits = "
+                "true), but this cooldown exceeds the run's wall-clock "
+                "budget or hit the retry cap, so the task stopped here. "
+                "Re-run after the cooldown or raise --max-minutes / "
+                "max_task_seconds.")
     return (f"Rate limited by {provider}: limits reset at {label}. "
             "Enable auto-resume (auto_resume_rate_limits = true) to continue "
             "automatically, or re-run the task after the cooldown.")
+
+
+def _cli_bind_run_budget(args, cfg):
+    """Bind the CLI run's wall-clock RunBudget before the first model call.
+
+    R7V2-NEW-02: `pdc ask` and the planner call of `pdc auto -t` previously
+    ran without a RunBudget, so a long 429 could never be waited out in place
+    even when ``auto_resume_rate_limits = true`` and the deadline allowed it
+    (the coordinator only binds a budget once `run_loop` starts). Binding the
+    same budget here keeps budget deadlines and strict cost caps intact while
+    making ask/planner match `pdc auto`'s in-place resume behavior.
+    """
+    cmd = str(getattr(args, "cmd", "") or "")
+    if cmd not in ("ask", "auto"):
+        return None
+    try:
+        from .. import session_ctx
+        if session_ctx.current_run_budget(cfg) is not None:
+            return None
+        from ..loop import ensure_run_budget
+        max_minutes = 0
+        if cmd == "ask":
+            raw = getattr(args, "max_minutes", None)
+            if raw is not None:
+                val = float(raw)
+                cfg.max_task_seconds = (
+                    max(1, int(round(val * 60.0))) if val > 0 else 0)
+        else:
+            raw = getattr(args, "max_minutes", None)
+            max_minutes = (float(raw) if raw is not None
+                           else float(getattr(cfg, "auto_max_minutes", 0) or 0))
+        budget = ensure_run_budget(cfg, max_minutes)
+        try:
+            cfg._cli_run_budget_bound = True
+        except Exception:
+            pass
+        return budget
+    except Exception:
+        return None
+
+
+def _cli_evict_other_local_servers(cfg) -> bool:
+    """Local auto-evict guard for CLI runs (R7V2-NEW-04).
+
+    A hosted profile (including an explicit profile-scoped ``tier =
+    "hosted"`` on a loopback/LAN proxy) has no local VRAM to evict. Skip the
+    lifecycle probe storm entirely, and exclude hosted loopback sibling
+    profiles from a local profile's probe list so they are never treated as
+    local model servers."""
+    try:
+        from ..config import is_hosted
+        if is_hosted(cfg):
+            return False
+    except Exception:
+        pass
+    evict_fn = globals().get("_evict_other_local_servers")
+    if not callable(evict_fn):
+        try:
+            from .common import _evict_other_local_servers as evict_fn
+        except Exception:
+            return False
+    try:
+        profiles = getattr(cfg, "profiles", None)
+        if isinstance(profiles, dict) and profiles:
+            filtered = {
+                name: body for name, body in profiles.items()
+                if not (isinstance(body, dict)
+                        and str(body.get("tier", "") or "").strip().lower()
+                        == "hosted")
+            }
+            if len(filtered) != len(profiles):
+                evict_cfg = copy.copy(cfg)
+                evict_cfg.profiles = filtered
+                evict_cfg.sources = dict(getattr(cfg, "sources", None) or {})
+                return evict_fn(evict_cfg)
+    except Exception:
+        pass
+    return evict_fn(cfg)
 
 _RUNTIME = None
 _RUNTIME_DEFAULTS = None
@@ -460,6 +582,40 @@ def _configure_stdio_light() -> None:
             pass
 
 
+def _stream_is_tty(stream) -> bool:
+    """True only for a real terminal stream (not a pipe, capture, or NUL).
+
+    On Windows ``os.devnull`` is a character device and ``isatty()`` can
+    report True; additionally require a real console handle via GetConsoleMode.
+    """
+    if stream is None or getattr(stream, "closed", False):
+        return False
+    try:
+        if not stream.isatty():
+            return False
+    except (AttributeError, OSError, ValueError):
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            import msvcrt
+
+            handle = msvcrt.get_osfhandle(stream.fileno())
+            mode = ctypes.c_uint32()
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            if not kernel32.GetConsoleMode(
+                    ctypes.c_void_p(handle), ctypes.byref(mode)):
+                return False
+        except Exception:
+            return False
+    return True
+
+
+def _stdio_is_interactive() -> bool:
+    """True when both stdin and stdout are attached to a real terminal."""
+    return _stream_is_tty(sys.stdin) and _stream_is_tty(sys.stdout)
+
+
 def _user_config_path_light() -> Path:
     """Resolve USER_CONFIG without eagerly importing pedacito.config.loader."""
     cli_mod = sys.modules.get("pedacito.cli")
@@ -548,6 +704,7 @@ _WAIT_LOCK_VALUE_FLAGS = frozenset({
     "--project", "--port", "--message", "-m", "--condition", "-c",
     "--max-iterations", "--mode", "--permission-timeout", "--events",
     "--effort", "--think", "--permission-mode", "--approval-policy",
+    "--receipt",
 })
 
 
@@ -912,12 +1069,16 @@ def _main(argv=None) -> int:
     _configure_stdio_light()
     active_lang = _preparse_lang_light(argv)
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    from .parser import _normalize_package_alias, build_parser
+    from .parser import (_HELP_FLAGS, _command_position,
+                         _normalize_package_alias, build_parser)
     raw_argv = _normalize_package_alias(raw_argv)
     raw_argv, wait_lock_timeout, wait_lock_err = _extract_wait_lock_flag(raw_argv)
     if wait_lock_err and not any(t in ("-h", "--help", "--version") for t in raw_argv):
         print(wait_lock_err, file=sys.stderr)
         return 2
+    bare_invocation = (
+        _command_position(raw_argv) >= len(raw_argv)
+        and not any(t in _HELP_FLAGS for t in raw_argv))
     args = build_parser(lang=active_lang).parse_args(
         _default_codemod_action_light(raw_argv))
     if wait_lock_timeout is not None:
@@ -979,6 +1140,8 @@ def _main(argv=None) -> int:
     # start, reusing the same redirect the --jsonl path uses further down.
     json_stdout = sys.stdout
     ask_json_emitted = False
+    budget_scope = None
+    _budget_owned = False
 
     def _emit_ask_json_early_error(error_msg: str, code: int, cfg_obj=None) -> int:
         nonlocal ask_json_emitted
@@ -997,6 +1160,13 @@ def _main(argv=None) -> int:
                 verify_passed=None, tests_status="not_run")
             if clean_err:
                 payload["error"] = clean_err
+            try:
+                from .cmd_run import _attach_budget_json_fields
+                payload = _attach_budget_json_fields(
+                    payload, budget_scope,
+                    cfg_obj or getattr(budget_scope, "cfg", None), args)
+            except Exception:
+                pass
             json_stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
             json_stdout.flush()
         except BrokenPipeError:
@@ -1004,6 +1174,16 @@ def _main(argv=None) -> int:
         except Exception:
             pass
         return code
+
+    # R10-NEW-04: validate --image attachments BEFORE config loading/server
+    # probes, index work, client.check(), or client.warmup(), so malformed or
+    # missing inputs never cold-load a huge local model or hit the server.
+    try:
+        cli_images = _load_cli_images(args)
+    except (OSError, ValueError) as e:
+        msg = f"ERROR: {e}"
+        print(msg, file=sys.stderr)
+        return _emit_ask_json_early_error(msg, 2, None)
 
     if ask_json:
         # BUG-15: only an EXPLICIT --review is a conflict worth naming; the
@@ -1087,6 +1267,14 @@ def _main(argv=None) -> int:
     if getattr(args, "index_scope", False):
         return _cmd_index_scope(args, _root(args))
 
+    # A non-TTY `pdc setup` (including a bare `pdc` when no config exists)
+    # must never enter the interactive wizard: on Windows NUL stdin can look
+    # like a TTY and input() then raises EOFError. Treat it as non-interactive
+    # exactly like the POSIX pipe path, and keep EOFError as a last-resort
+    # clean exit rather than a traceback.
+    if args.cmd == "setup" and not _stdio_is_interactive():
+        args.non_interactive = True
+
     # Early offline dispatch (WP-8203b): these commands need no config, model
     # or index. Recovery is a local journal operation (even the preview must
     # work while another run holds the lock); imports are offline and
@@ -1097,6 +1285,14 @@ def _main(argv=None) -> int:
     # from the explicit registry, resolved through the synced runtime
     # namespace so monkeypatch overrides keep working.
     if args.cmd in _registry.EARLY_COMMANDS:
+        if args.cmd == "setup":
+            try:
+                return _resolve_handler(args.cmd)(args)
+            except EOFError:
+                print("Setup needs an interactive terminal; re-run with "
+                      "`pdc setup --yes` or `pdc setup --non-interactive`.",
+                      file=sys.stderr)
+                return 2
         return _resolve_handler(args.cmd)(args)
 
     # `acp` owns stdout for JSON-RPC 2.0. Point every human line at stderr
@@ -1303,6 +1499,13 @@ def _main(argv=None) -> int:
 
     locals_ref = None
     try:
+        if args.cmd in ("ask", "explain", "auto", "goal"):
+            from .cmd_run import _begin_budget_scope
+            budget_scope, _budget_owned = _begin_budget_scope(
+                args, cfg, _root(args), args.cmd)
+            if getattr(budget_scope, "preflight_error", ""):
+                raise LLMError(budget_scope.preflight_error)
+            _cli_bind_run_budget(args, cfg)
         if args.cmd == "config":
             return _resolve_handler("config")(args, cfg)
 
@@ -1352,15 +1555,17 @@ def _main(argv=None) -> int:
                     return 2
                 _LOCKED.append(root)
             headless = bool(getattr(args, "headless", False)) \
-                or sys.stdin is None or getattr(sys.stdin, "closed", False) \
-                or not sys.stdin.isatty()
+                or not _stdio_is_interactive()
+            tui_stdout = sys.stdout
+            if bare_invocation and headless:
+                tui_stdout = _TelemetrySuppressingStream(tui_stdout)
             width = getattr(args, "width", None)
             height = getattr(args, "height", None)
             screen_reader = True if getattr(args, "screen_reader", False) else None
             if width or height or resume_context:
                 session = tui_mod.TuiSession(
                     root, cfg, headless=headless, stdin=sys.stdin,
-                    stdout=sys.stdout, apply=bool(getattr(args, "apply", True)),
+                    stdout=tui_stdout, apply=bool(getattr(args, "apply", True)),
                     initial_task=str(getattr(args, "task", "") or ""),
                     initial_images=cli_images,
                     width=width, height=height,
@@ -1374,7 +1579,7 @@ def _main(argv=None) -> int:
                 root, cfg, initial_task=str(getattr(args, "task", "") or ""),
                 initial_images=cli_images,
                 apply=bool(getattr(args, "apply", True)),
-                headless=headless, stdin=sys.stdin, stdout=sys.stdout,
+                headless=headless, stdin=sys.stdin, stdout=tui_stdout,
                 lang=getattr(args, "lang", None),
                 screen_reader=screen_reader)
 
@@ -1426,7 +1631,22 @@ def _main(argv=None) -> int:
                 except checkpoints_mod.CheckpointError as e:
                     print(f"restore: {e}", file=sys.stderr)
                     return 2
-                result = checkpoints_mod.restore_checkpoint(root, cid)
+                dry = bool(getattr(args, "dry_run", False))
+                result = checkpoints_mod.restore_checkpoint(
+                    root, cid, dry_run=dry)
+                if dry:
+                    for rel in result["restored"]:
+                        print(f"  would restore {rel}", file=sys.stderr)
+                    for rel in result["deleted"]:
+                        print(f"  would delete  {rel}", file=sys.stderr)
+                    for rel in result.get("identical") or []:
+                        print(f"  unchanged {rel} (already byte-identical "
+                              "on disk)", file=sys.stderr)
+                    head = result.get("head_id") or checkpoints_mod.head_id(root)
+                    print(f"would restore {result['files']} file(s) from "
+                          f"checkpoint {cid}; head is unchanged ({head}) "
+                          "(dry run: nothing written)", file=sys.stderr)
+                    return 0
                 for rel in result["restored"]:
                     print(f"  restored {rel}", file=sys.stderr)
                 for rel in result["deleted"]:
@@ -1477,6 +1697,7 @@ def _main(argv=None) -> int:
 
         if args.cmd == "files":
             root = _root(args)
+            root_r = root.resolve()
             # `files` is the documented first command; bootstrap the workspace
             # so there is a .pedacitoignore to edit.
             workspace.ensure(root, cfg.manage_gitignore, cfg.create_ignore_file)
@@ -1486,19 +1707,68 @@ def _main(argv=None) -> int:
                 exts |= set(REFERENCE_EXTS)
             exts |= {e if e.startswith(".") else "." + e for e in cfg.extra_extensions}
             chosen = {f.resolve() for f in select(args.paths, root, m, exts)}
+            idx = index_mod.Index.load(root)
+            indexed_files = (
+                {rel for rel in idx.files if (root / rel).is_file()}
+                if idx is not None else None
+            )
+            seen_resolved: set[Path] = set()
             code = ref = skip = 0
             pruned: dict[str, int] = {}
             for p in args.paths:
                 pp = Path(p)
                 for f in sorted(pp.rglob("*")) if pp.is_dir() else [pp]:
+                    try:
+                        rel_raw = f.relative_to(root).as_posix()
+                    except ValueError:
+                        rel_raw = f.name
+                    if f.is_symlink():
+                        skip += 1
+                        try:
+                            resolved = f.resolve()
+                            exists = resolved.exists()
+                        except OSError:
+                            exists = False
+                            resolved = None
+                        if not exists or resolved is None:
+                            print(f"  skip  {rel_raw}   [broken symlink]",
+                                  file=sys.stderr)
+                            continue
+                        try:
+                            target_rel = resolved.relative_to(root_r).as_posix()
+                        except ValueError:
+                            print(f"  skip  {rel_raw}   [symlink outside root]",
+                                  file=sys.stderr)
+                            continue
+                        print(f"  skip  {rel_raw}   [symlink -> {target_rel}]",
+                              file=sys.stderr)
+                        continue
                     if not f.is_file():
                         continue
                     try:
-                        rel = f.resolve().relative_to(root).as_posix()
+                        resolved = f.resolve()
+                    except OSError:
+                        continue
+                    try:
+                        rel = f.relative_to(root).as_posix()
                     except ValueError:
-                        rel = f.name
-                    if f.resolve() in chosen:
-                        kind = "code " if f.suffix.lower() in CODE_EXTS else "ref  "
+                        try:
+                            rel = resolved.relative_to(root_r).as_posix()
+                        except ValueError:
+                            rel = f.name
+                    if resolved in chosen:
+                        if resolved in seen_resolved:
+                            continue
+                        seen_resolved.add(resolved)
+                        if indexed_files is not None and rel not in indexed_files:
+                            skip += 1
+                            print(f"  skip  {rel}   [not in index]",
+                                  file=sys.stderr)
+                            continue
+                        is_ref = (idx.is_reference(rel)
+                                  if indexed_files is not None and idx is not None
+                                  else f.suffix.lower() not in CODE_EXTS)
+                        kind = "ref  " if is_ref else "code "
                         code, ref = code + (kind == "code "), ref + (kind == "ref  ")
                         print(f"  {kind} {rel}")
                         continue
@@ -1565,7 +1835,13 @@ def _main(argv=None) -> int:
                     or args.cmd in _OFFLINE_INDEX_COMMANDS
                     or (args.cmd == "index"
                         and getattr(args, "no_summaries", False))):
-                client.check()
+                # A budgeted run avoids even the non-billable /models probe
+                # before the durable ledger is enforcing the ceiling.
+                _budget_active = bool(
+                    budget_scope is not None
+                    and getattr(budget_scope, "active", False))
+                if not _budget_active:
+                    client.check()
             if getattr(args, "record", False):
                 from .. import replay as replay_mod
                 rpath = replay_mod.record_path(_root(args))
@@ -1585,7 +1861,7 @@ def _main(argv=None) -> int:
             spec = scaffold.load_spec(
                 prompt=args.task, spec_file=args.spec,
                 max_chars=cfg.max_spec_chars)
-            _evict_other_local_servers(cfg)
+            _cli_evict_other_local_servers(cfg)
             # One run-scoped collector covers refine + plan + skeleton +
             # implementation, so the closing line aggregates the whole build.
             events_mod.begin_run()
@@ -1694,7 +1970,7 @@ def _main(argv=None) -> int:
                          summarise=not defer_model)
         # Evict resident models on other local servers (e.g. Strata <-> Lemonade)
         # before loading this profile so they never fight for VRAM/RAM.
-        if not defer_model and _evict_other_local_servers(cfg):
+        if not defer_model and _cli_evict_other_local_servers(cfg):
             cfg = _refit_after_evict(args, cfg)
             client = LLMClient(cfg)
         # Load the model here with a clear message rather than stalling
@@ -1768,13 +2044,6 @@ def _main(argv=None) -> int:
         # Slash commands rebind these, so share them through a dict.
         locals_ref = {"cfg": cfg, "client": client, "agent": agent, "idx": idx,
                       "resume_context": resume_context}
-
-        try:
-            cli_images = _load_cli_images(args)
-        except (OSError, ValueError) as e:
-            msg = f"ERROR: {e}"
-            print(msg, file=sys.stderr)
-            return _emit_ask_json_early_error(msg, 2, cfg)
 
         if args.cmd in ("ask", "auto"):
             # --allow-tool: task-local, validated, and cleared after the run.
@@ -1918,14 +2187,26 @@ def _main(argv=None) -> int:
 
         if args.cmd == "acp":
             # Agent Client Protocol bridge over the exact same warm engine.
-            return _resolve_handler("acp")(args, cfg, client, idx, root,
-                                           locals_ref, run, save_checkpoint,
-                                           elog)
+            from .. import rpc as _rpc_mod
+            _rpc_tok = _rpc_mod.bind_run_context(
+                cfg=cfg, root=root, args=args)
+            try:
+                return _resolve_handler("acp")(args, cfg, client, idx, root,
+                                               locals_ref, run,
+                                               save_checkpoint, elog)
+            finally:
+                _rpc_mod.reset_run_context(_rpc_tok)
         if args.cmd == "rpc" or getattr(args, "rpc", False):
             # machine-client transport instead of the terminal REPL
-            return _resolve_handler("rpc")(args, cfg, client, idx, root,
-                                           locals_ref, run, save_checkpoint,
-                                           elog)
+            from .. import rpc as _rpc_mod
+            _rpc_tok = _rpc_mod.bind_run_context(
+                cfg=cfg, root=root, args=args)
+            try:
+                return _resolve_handler("rpc")(args, cfg, client, idx, root,
+                                               locals_ref, run,
+                                               save_checkpoint, elog)
+            finally:
+                _rpc_mod.reset_run_context(_rpc_tok)
 
         if args.cmd == "auto" and _auto_mode_nudge(args, root):
             # The user accepted the nudge: run the very same prompt as a
@@ -2038,6 +2319,12 @@ def _main(argv=None) -> int:
                             if reply_text:
                                 payload["reply"] = loop.safe_text(
                                     _ask_reply_for_stdout(reply_text, False), cfg)
+                        try:
+                            from .cmd_run import _attach_budget_json_fields
+                            payload = _attach_budget_json_fields(
+                                payload, budget_scope, cfg, args)
+                        except Exception:
+                            pass
                         json_stdout.write(
                             json.dumps(payload, ensure_ascii=False) + "\n")
                         json_stdout.flush()
@@ -2070,7 +2357,11 @@ def _main(argv=None) -> int:
                 mirror.capture(getattr(agent, "_messages", None) or [])
                 if json_mode:
                     run_summary.update(events_mod.end_run())
-                print(f"\n{_rate_limit_banner(e)}", file=sys.stderr)
+                print(f"\n{_rate_limit_banner(e, cfg)}", file=sys.stderr)
+                try:
+                    e._cli_banner_emitted = True
+                except Exception:
+                    pass
                 elog.emit("exit", code=1)
                 _finish(1, ok=False, error=str(e))
                 raise
@@ -2116,6 +2407,15 @@ def _main(argv=None) -> int:
             from .. import replay as replay_mod
             replay_mod.report(client)
             tr = locals_ref.get("last_result")
+            from .cmd_run import (_is_budget_refusal_result,
+                                  _budget_refusal_detail,
+                                  _budget_refusal_banner)
+            if _is_budget_refusal_result(tr):
+                msg = _budget_refusal_banner(
+                    cfg, _budget_refusal_detail(tr, budget_scope))
+                print(f"\nERROR: {msg}", file=sys.stderr)
+                elog.emit("exit", code=1)
+                return _finish(1, ok=False, error=msg)
             if _safe_mode_policy_refusal(cfg, tr):
                 msg = ("SAFE MODE REFUSAL: the requested edit/apply was blocked "
                        "by policy; no changes were applied.")
@@ -2299,7 +2599,13 @@ def _main(argv=None) -> int:
             except KeyboardInterrupt:
                 # Ctrl-C stops the current task, never the whole session.
                 try:
-                    locals_ref["client"].cancel()
+                    c = locals_ref["client"]
+                    c.cancel()
+                    if hasattr(c, "_cancel"):
+                        c._cancel.clear()
+                    ev = getattr(c, "cancel_event", None)
+                    if ev is not None and callable(getattr(ev, "clear", None)):
+                        ev.clear()
                 except Exception:
                     pass
                 print("\n  [cancelled; the session is still open -- edits "
@@ -2309,10 +2615,16 @@ def _main(argv=None) -> int:
                 # WP-9105 5C: surface the pause, never re-run the prompt. The
                 # interactive loop stays open so the user can re-run later.
                 try:
-                    locals_ref["client"].cancel()
+                    c = locals_ref["client"]
+                    c.cancel()
+                    if hasattr(c, "_cancel"):
+                        c._cancel.clear()
+                    ev = getattr(c, "cancel_event", None)
+                    if ev is not None and callable(getattr(ev, "clear", None)):
+                        ev.clear()
                 except Exception:
                     pass
-                print(f"\n{_rate_limit_banner(e)}", file=sys.stderr)
+                print(f"\n{_rate_limit_banner(e, cfg)}", file=sys.stderr)
             except LLMError as e:
                 print(f"\nERROR: {e}", file=sys.stderr)
         _close_session_mirror(locals_ref)
@@ -2344,8 +2656,9 @@ def _main(argv=None) -> int:
         print("\n" + i18n.t("cli.cancelled"), file=sys.stderr)
         return _emit_ask_json_early_error("cancelled", 130, cfg)
     except RateLimitPausedError as e:
-        banner = _redact_cli_text(_rate_limit_banner(e), cfg)
-        print(f"\n{banner}", file=sys.stderr)
+        banner = _redact_cli_text(_rate_limit_banner(e, cfg), cfg)
+        if not getattr(e, "_cli_banner_emitted", False):
+            print(f"\n{banner}", file=sys.stderr)
         try:
             workspace.log_event(_root(args), f"ERROR: {banner}", "ERROR")
         except Exception:
@@ -2353,6 +2666,15 @@ def _main(argv=None) -> int:
         return _emit_ask_json_early_error(banner, 1, cfg)
     except LLMError as e:
         err_msg = _redact_cli_text(str(e), cfg)
+        try:
+            from .cmd_run import (_budget_refusal_banner,
+                                  _is_budget_refusal_text)
+            if _is_budget_refusal_text(err_msg) or (
+                    budget_scope is not None
+                    and getattr(budget_scope, "preflight_error", "")):
+                err_msg = _budget_refusal_banner(cfg, err_msg)
+        except Exception:
+            pass
         print(f"\nERROR: {err_msg}", file=sys.stderr)
         try:
             workspace.log_event(_root(args), f"ERROR: {err_msg}", "ERROR")
@@ -2360,5 +2682,17 @@ def _main(argv=None) -> int:
             pass                       # no project root yet; nothing to log to
         return _emit_ask_json_early_error(err_msg, 1, cfg)
     finally:
+        try:
+            if getattr(cfg, "_cli_run_budget_bound", False):
+                cfg.__dict__.pop("_run_budget", None)
+                cfg.__dict__.pop("_cli_run_budget_bound", None)
+        except Exception:
+            pass
+        try:
+            if budget_scope is not None and _budget_owned:
+                from .cmd_run import _end_budget_scope
+                _end_budget_scope(budget_scope, True)
+        except Exception:
+            pass
         _restore_tty_broker()
 

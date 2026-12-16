@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
 import time
+from pathlib import Path
 
 from .. import autopsy as autopsy_mod
 from .. import events as events_mod
@@ -31,10 +33,12 @@ from ..llm import (
     CancelledError,
     LLMError,
     _append_message_text,
+    estimate_messages,
     estimate_tokens,
 )
 from ..tools import TOOL_HELP, dispatch, mcp_injection, schema_for
 from ..tools.write import trim_to_complete_lines
+from ..edits.validate_targets import malformed_write_path_refusal
 from .context import (
     _OSCILLATION_WINDOW,
     _TAIL_PRIORITY_ACTIONS,
@@ -289,10 +293,7 @@ def _write_step_budget(agent, step_schema: dict,
         if messages:
             est = (getattr(getattr(agent, "client", None),
                            "estimate_tokens", None) or estimate_tokens)
-            prompt_tok = sum(
-                est(str(m.get("content", "") or "")) for m in messages
-                if isinstance(m, dict)
-            ) + len(messages) * 4
+            prompt_tok = estimate_messages(messages, est)
             avail = max(128, ctx - prompt_tok - min(256, max(64, reserve // 4)))
             headroom = min(headroom, avail)
         req_cap = int(getattr(agent.cfg, "request_max_tokens_cap", 0) or 0)
@@ -356,6 +357,86 @@ def _obs_code_fields(obs: str) -> dict:
     the observation carries no known harness marker)."""
     code = autopsy_mod.classify_observation(obs)
     return {"obs_code": code} if code else {}
+
+
+def _step_preview(obs: str, limit: int = 2000) -> str:
+    """Bounded actual observation text persisted on a `step` event.
+
+    R1-NEW-03: error cards used to carry only `obs_chars` (e.g. a silent
+    `✗ error` / `(33 chars observed)`) so the GUI/TUI could not show WHY a
+    tool failed. Persisting the real observation text makes the expandable
+    lookup card honest without unbounded event growth.
+    """
+    text = str(obs or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + "\n...[observation truncated for event]"
+
+
+def _execute_approved_delegation(agent, messages, gathered) -> bool:
+    """Execute an approved DelegationRunPlan worker roster once (R4-NEW-01).
+
+    On 4B/9B tiers a model often never emits a `task` call even when the user
+    approved a preflight roster. The approved roster is authoritative, so the
+    harness dispatches each planned worker (role/profile/scope, dependency
+    order preserved) through the normal `task` tool and feeds the findings
+    into the gather conversation. Returns True when a roster ran.
+    """
+    cfg = getattr(agent, "cfg", None)
+    if cfg is None or getattr(cfg, "_delegation_plan_executed", False):
+        return False
+    if getattr(cfg, "_subagent_role", None) or \
+            getattr(agent, "_subagent_role", None):
+        return False
+    try:
+        from ..tools.schema import approved_delegation_step
+        step = approved_delegation_step(cfg)
+    except Exception:
+        step = None
+    if not step:
+        return False
+    try:
+        cfg._delegation_plan_executed = True
+    except Exception:
+        pass
+    # R4-NEW-09: approved-plan roster labels ("Delegated general stage for
+    # <profile>", "Independent review by <profile>") are placeholders, not
+    # worker briefs. Replace them with the real user task prompt, target files
+    # and scoped context before dispatch (explicit briefs stay untouched).
+    try:
+        from ..subagent import materialize_delegation_step
+        targets = ()
+        try:
+            targets = tuple(agent._task_file_targets(
+                getattr(agent, "_targets_text", "") or ""))
+        except Exception:
+            targets = ()
+        step = materialize_delegation_step(cfg, step, targets=targets)
+    except Exception:
+        pass
+    action = str(step.get("action") or "task")
+    try:
+        obs = dispatch(agent.index, cfg, step, client=agent.client,
+                       agent=agent)
+    except Exception as exc:  # a delegation failure is an observation
+        obs = (f"ERROR: approved delegation failed "
+               f"({type(exc).__name__}: {str(exc)[:200]}).")
+    obs = safety.frame("task", obs, cfg)
+    obs = agent._cap_observation("task", obs)
+    gathered.append(f"--- task approved-roster\n{obs}")
+    agent.steps_log.append("0. task approved-roster (delegation plan)")
+    if messages:
+        messages.append({"role": "assistant", "content": _compact(step)})
+        messages.append({"role": "user",
+                         "content": f"RESULT:\n{obs}\n\n[Approved delegation "
+                                    "roster executed. Use these worker findings "
+                                    "to finish the task.]"})
+    agent._emit("step", n=0, action=action,
+               detail="approved-delegation-roster",
+               obs_chars=len(obs), preview=_step_preview(obs),
+               auto=True, delegated=True,
+               **_obs_code_fields(obs))
+    return True
 
 # Consecutive malformed steps (rejected before dispatch, so they never reach
 # the dispatched-error streak) before gather gives up and answers with what
@@ -1189,6 +1270,250 @@ def scoped_rules(agent, rel: str) -> str:
                    f"file; a hint, verify against source]\n{text}")
     return "".join(out)
 
+def _stage_review_or_dry_run_mutation(agent, action: str,
+                                        stepjson: dict) -> str | None:
+    """Guard mutating gather tools in Diff Review and dry-run modes.
+
+    In Diff Review mode (`cfg._review_mode`), `write`/`append` NEVER mutate
+    disk directly: they validate and stage a `Result` into
+    `cfg._review_staged_edits` so Reject leaves disk untouched and Accept
+    applies the diff once without duplication (R1-NEW-01, R4-NEW-04).
+
+    In dry-run mode (`cfg._dry_run_mode`), mutating tools never touch disk and
+    external writes return an honest `NOT WRITTEN` preview (R5-NEW-03).
+    """
+    review_mode = bool(getattr(agent.cfg, "_review_mode", False))
+    dry_run_mode = bool(getattr(agent.cfg, "_dry_run_mode", False))
+    if not (review_mode or dry_run_mode):
+        return None
+    if action not in ("write", "append", "move", "delete", "undo",
+                      "rename", "rename_symbol", "codemod"):
+        return None
+    if action not in ("write", "append"):
+        mode_label = "Diff Review" if review_mode else "dry-run"
+        return (f"ERROR: `{action}` cannot modify disk directly in "
+                f"{mode_label} mode. Emit search/replace (or DELETE_FILE) "
+                "edit blocks in your final reply instead.")
+
+    if not getattr(agent.cfg, "allow_write", False):
+        from ..tools import execution as _exec_mod
+        target_desc = str(stepjson.get("file") or "").strip()
+        err = _exec_mod._broker_approve_capability(
+            agent.cfg, agent.index, action,
+            setting_key="allow_write",
+            disabled_msg=(
+                f"ERROR: `{action}` is disabled (config allow_write = false). "
+                "Answer the task with search/replace edit blocks instead -- "
+                "`read` the lines you want to change, then emit them in your "
+                "final reply."),
+            detail=target_desc or action,
+        )
+        if err:
+            return err
+
+    raw_file = str(stepjson.get("file") or "").strip()
+    if not raw_file:
+        return f"ERROR: {action} needs a `file` path."
+    raw_content = stepjson.get("content", "")
+    if not isinstance(raw_content, str):
+        return (f"ERROR: {action} needs `content` to be a string of file "
+                f"text, not {type(raw_content).__name__}.")
+
+    from ..tools import write as _write_mod
+    from ..tools._common import _root_rel
+    from ..edits._common import Result, _unified_diff
+    from ..edits.guards import (
+        forbidden_target_refusal,
+        merge_conflict_refusal,
+        negative_file_scope,
+    )
+    from ..edits.validate_targets import fragment_refusal
+
+    root = Path(agent.index.root).resolve()
+    staged_map = getattr(agent.cfg, "_review_staged_edits", None)
+    if review_mode and not isinstance(staged_map, dict):
+        staged_map = {}
+        agent.cfg._review_staged_edits = staged_map
+
+    is_ext = False
+    if tools_mod._is_external_write_candidate(raw_file):
+        try:
+            security.resolve_safe_path(root, raw_file)
+        except security.SecurityError:
+            is_ext = True
+
+    if is_ext:
+        key = fileio.path_key(raw_file, root=root)
+        prev = staged_map.get(key) if isinstance(staged_map, dict) else None
+        if review_mode and prev is not None and action == "append":
+            new_part = raw_content.replace("\r\n", "\n").replace("\r", "\n")
+            base = prev.after
+            if base and not base.endswith("\n"):
+                base += "\n"
+            combined = base + new_part
+            info = _write_mod._external_write_run(
+                agent.index, agent.cfg, raw_file, combined,
+                append=False, verb="write", dry_run=True)
+            if not info.get("ok"):
+                return str(info.get("message")
+                           or f"ERROR: external {action} failed")
+            before_text = prev.before
+            after_text = str(info.get("after") or combined)
+            sha = prev.sha
+            diff = security.scrub(
+                _unified_diff(before_text, after_text,
+                              f"a/{raw_file}", f"b/{raw_file}"))
+        else:
+            info = _write_mod._external_write_run(
+                agent.index, agent.cfg, raw_file, raw_content,
+                append=(action == "append"), verb=action, dry_run=True)
+            if not info.get("ok"):
+                return str(info.get("message")
+                           or f"ERROR: external {action} failed")
+            before_text = str(info.get("before") or "")
+            after_text = str(info.get("after") or "")
+            sha = str(info.get("sha") or "")
+            diff = str(info.get("diff") or "")
+        if not review_mode:
+            return ("NOT WRITTEN (dry-run preview only — external file on "
+                    "disk was NOT modified). The proposed content passed the "
+                    "external-write checks; re-run with --apply to actually "
+                    "write it.")
+        staged_map[key] = Result(
+            True, raw_file,
+            str(info.get("message") or f"staged via {action} (dry run)"),
+            diff, before_text, after_text, sha,
+            whole_file=bool(before_text),
+        )
+        return (f"STAGED for Diff Review (external file {raw_file} NOT "
+                "modified on disk yet). Do NOT repeat this edit in your final "
+                "reply; choose `done` and the staged change will be presented "
+                "for Diff Review approval.")
+
+    rel = _root_rel(agent.index, raw_file)
+    if rel is None:
+        return f"ERROR: refusing to write outside the project root: {raw_file}"
+    content = _write_mod._strip_leading_self_path(rel, raw_content)
+    if not content.strip():
+        if action == "append":
+            return ("ERROR: append needs non-empty `content` (the next lines "
+                    "to add to the end of the file).")
+        return ("ERROR: write needs non-empty `content` (the complete new "
+                "file text). To change part of a file, use search/replace "
+                "edit blocks in your answer instead.")
+    suffix = Path(rel).suffix.lower()
+    if suffix in _write_mod.BINARY_ASSET_EXTS:
+        return (f"ERROR: binary asset protected: cannot overwrite {rel} with "
+                f"text. It is a binary {suffix} asset, which text "
+                "`write`/`append`/`create` cannot produce.")
+    path = (root / rel).resolve()
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return f"ERROR: refusing to write outside the project root: {raw_file}"
+    if path.is_dir():
+        return f"ERROR: {rel} is a directory, not a file."
+    policy_err = _write_mod._policy_denied(
+        agent.cfg, "write", rel, root=root)
+    if policy_err:
+        return policy_err
+    allowed, sensitive_error = security.check_sensitive_write(
+        root, rel, action=action, policy=getattr(agent.cfg, "policy", None))
+    if not allowed:
+        _write_mod._note_refusal(agent.cfg, rel)
+        return f"ERROR: {sensitive_error}"
+    err = (_write_mod._protected_error(agent.cfg, rel, action)
+           or _write_mod._task_allowlist_error(
+               agent.index, agent.cfg, rel, action))
+    if err:
+        return err
+
+    task_text = str(getattr(agent.cfg, "_task_text", "") or "")
+    deny_paths, forbids_existing, exempt_paths = negative_file_scope(task_text)
+    if deny_paths or forbids_existing:
+        created_keys = set(getattr(agent.cfg, "_task_created_keys", None) or ())
+        refusal = forbidden_target_refusal(
+            root, rel, deny_paths, forbids_existing, created_keys, exempt_paths)
+        if refusal:
+            return f"ERROR: {refusal}"
+    conflict = merge_conflict_refusal(root, rel)
+    if conflict:
+        return f"ERROR: {conflict}"
+
+    existed = path.is_file()
+    original = ""
+    if existed:
+        if fileio.is_git_lfs_pointer(path):
+            return f"ERROR: {fileio.git_lfs_pointer_refusal(rel)}"
+        try:
+            original, _style = fileio.read(path, errors="strict")
+        except UnicodeDecodeError:
+            return (f"ERROR: {rel} is not valid UTF-8. Refusing to rewrite it "
+                    "as UTF-8; edit it with another tool instead.")
+        except OSError as e:
+            return f"ERROR: could not read {rel} before writing: {e}"
+
+    if not review_mode:
+        return (f"NOT WRITTEN (dry-run preview only — {rel} on disk was NOT "
+                "modified). Re-run with --apply or --review to write or stage "
+                "changes.")
+
+    key = fileio.path_key(rel, root=root)
+    prev = staged_map.get(key)
+    if prev is not None:
+        baseline_before = prev.before
+        baseline_sha = prev.sha
+        cur_text = prev.after
+        cur_existed = bool(prev.sha) or existed
+    else:
+        baseline_before = original if existed else ""
+        baseline_sha = (hashlib.sha256(original.encode("utf-8")).hexdigest()
+                        if existed else "")
+        cur_text = original if existed else ""
+        cur_existed = existed
+
+    new_text = content.replace("\r\n", "\n").replace("\r", "\n")
+    if not new_text.endswith("\n"):
+        new_text += "\n"
+    if action == "append" and cur_existed:
+        base = cur_text
+        if base and not base.endswith("\n"):
+            base += "\n"
+        final = base + new_text
+    else:
+        final = new_text
+
+    max_chars = max(1, _as_step_int(getattr(agent.cfg, "max_write_chars", 200_000),
+                                    200_000))
+    if len(final) > max_chars:
+        return (f"ERROR: the resulting file is {len(final):,} chars, over the "
+                f"{max_chars:,} limit. Write a smaller file, or use edit "
+                "blocks.")
+    if existed and action != "append" and prev is None:
+        refusal = fragment_refusal(rel, original, new_text, task=task_text)
+        if refusal:
+            return refusal
+        if not _write_mod._parse_error(path, original):
+            syntax_err = _write_mod._parse_error(path, final)
+            if syntax_err:
+                return (f"ERROR: refusing to overwrite {rel}: the new content "
+                        f"has {syntax_err} while the file parses now. Fix the "
+                        "syntax, or use targeted search/replace edit blocks; "
+                        "the file was left untouched.")
+
+    diff = _unified_diff(baseline_before, final, f"a/{rel}", f"b/{rel}")
+    staged_map[key] = Result(
+        True, rel, f"staged via {action} (dry run)",
+        diff, baseline_before, final, baseline_sha,
+        whole_file=existed,
+    )
+    n = len(final.splitlines())
+    return (f"STAGED for Diff Review ({action} {rel}, {n} lines): disk was NOT "
+            "modified yet. Do NOT repeat this edit as a search/replace block "
+            "in your final reply; choose `done` and the staged change will be "
+            "presented for Diff Review approval.")
+
+
 def run_gather(agent, task: str, verbose: bool = True,
            on_step=None, base: str | None = None,
            backup_dir=None,
@@ -1669,6 +1994,19 @@ def run_gather(agent, task: str, verbose: bool = True,
     # Files the task text names but no `read` has covered yet, refreshed
     # after every successful read for the `done` nudge.
     agent._targets_text = getattr(agent, "task_targets", None) or task
+    # R1-NEW-02: remember the task's concrete target files on the requirement
+    # tracker so a successful read of a named target satisfies file-read
+    # requirements even when a clause's mined terms are generic.
+    try:
+        _wanted = agent._task_file_targets(agent._targets_text)
+        _target_keys = {
+            _norm_key(rel) for rel in agent.index.files
+            if any(file_token_match(_norm_key(rel), w) for w in _wanted)
+        }
+        if _target_keys:
+            agent.requirements.task_files = set(_target_keys)
+    except Exception:
+        pass
     agent._unread_files: list[str] = agent._compute_unread(agent._targets_text)
     # Inputs for the opt-in write allowlist (cfg.auto_allowlist): the live
     # read ledger (same dict object, so it grows as gather reads) and the
@@ -1706,6 +2044,100 @@ def run_gather(agent, task: str, verbose: bool = True,
     # reject two user messages in a row.
     _append_message_text(messages[-1], "\n\n" + nudge(1))
 
+    # W057: universal context-budget preflight before any prefetch/delegation
+    # or model call. In-budget prompts stay byte-identical; over-budget initial
+    # prompts degrade optional notes/fewshot/map first, then fail clearly with
+    # zero wire calls if task/pins/images still overflow context_tokens.
+    from .answer import preflight_context_budget as _preflight_ctx_budget
+
+    step_schema = _svc.schema_for(agent.cfg)
+    _plain_mode = getattr(agent.cfg, "tool_mode", "grammar") == "plain"
+    _est_fn = getattr(gclient, "estimate_tokens", None) or estimate_tokens
+    _schema_tokens = (0 if _plain_mode
+                      else _est_fn(json.dumps(step_schema)))
+    _pinned_tok = _est_fn(pinned_section) if pinned_section else 0
+
+    def _run_gather_preflight(cur_msgs: list[dict], cur_budget: int) -> int:
+        return _preflight_ctx_budget(
+            agent.cfg, gclient, cur_msgs, cur_budget,
+            phase="gather",
+            extra_tokens=_schema_tokens,
+            images=active_images,
+            task=task,
+            pinned_tokens=_pinned_tok,
+            min_reply_tokens=min(max(1, cur_budget), 256),
+            allow_shrink_reply=True,
+        )
+
+    _init_budget = _write_step_budget(agent, step_schema, messages=messages)
+    try:
+        _run_gather_preflight(messages, _init_budget)
+    except LLMError:
+        if prefix_messages:
+            raise
+        # Deterministic degradation before refusing: drop optional system
+        # catalogs / fewshot examples, then shrink the project map.
+        _base_sys = gather_text + ("" if lean else hint)
+        if getattr(agent.cfg, "tool_mode", "grammar") == "plain":
+            _base_sys += tools_mod.plain_step_instructions(
+                allow_write=bool(getattr(agent.cfg, "allow_write", False)))
+        if project_notes:
+            _base_sys += "\n\n" + project_notes
+
+        def _rebuild_user0(rmap: str, ex: str) -> str:
+            u = (lead + "\n\n" if lead else "") \
+                + pinned_section \
+                + f"PROJECT MAP\n\n{rmap}\n\n" \
+                + (ex + "\n\n" if ex else "") \
+                + nested_section \
+                + conv_section \
+                + f"TASK\n{task}"
+            if prior_failure:
+                u += "\n\n[Prior turn outcome]\n" + prior_failure
+            return u
+
+        _cur_sys = _base_sys
+        _cur_ex = ""
+        _cur_map = repo_map
+        _cand_u = _rebuild_user0(_cur_map, _cur_ex)
+        messages[0] = {"role": "system", "content": _cur_sys}
+        messages[1] = {
+            "role": "user",
+            "content": imagegen_mod.make_multimodal_content(_cand_u, active_images),
+        }
+        _append_message_text(messages[-1], "\n\n" + nudge(1))
+        try:
+            _run_gather_preflight(
+                messages, _write_step_budget(agent, step_schema, messages=messages))
+        except LLMError:
+            import copy as _copy
+            _small = _copy.copy(agent.cfg)
+            for _ in range(2):
+                _small.flat_map_token_budget = max(
+                    200, int(_small.flat_map_token_budget) // 2)
+                try:
+                    _cur_map, _ = agent.index.map_for_prompt(_small, task=task)
+                except TypeError:
+                    break
+                _cand_u = _rebuild_user0(_cur_map, _cur_ex)
+                messages[1] = {
+                    "role": "user",
+                    "content": imagegen_mod.make_multimodal_content(
+                        _cand_u, active_images),
+                }
+                _append_message_text(messages[-1], "\n\n" + nudge(1))
+                try:
+                    _run_gather_preflight(
+                        messages,
+                        _write_step_budget(agent, step_schema, messages=messages))
+                    break
+                except LLMError:
+                    continue
+            else:
+                _run_gather_preflight(
+                    messages,
+                    _write_step_budget(agent, step_schema, messages=messages))
+
     # Step-0 prefetch (opt-in): read the task-named files/symbols before
     # the first model step. Runs through the normal tool path so the read
     # ledger and SOURCE block are populated; the reads do not count toward
@@ -1714,8 +2146,11 @@ def run_gather(agent, task: str, verbose: bool = True,
         budget = agent._prefetch_step0(task, messages, gathered, spans,
                                       budget, nudge, verbose, gclient)
 
+    # R4-NEW-01: an approved preflight worker roster is executable even on
+    # 4B/9B tiers; dispatch it once before the model's first lookup turn.
+    if not is_repair:
+        _execute_approved_delegation(agent, messages, gathered)
     step = 0
-    step_schema = _svc.schema_for(agent.cfg)
     done_confirmed = False   # one-shot "are you really done?" after a truncated reply
     step_recoveries = 0      # re-asks after a step died at the output cap
     duplicate_reads = 0      # consecutive reads that added no new lines
@@ -1894,8 +2329,10 @@ def run_gather(agent, task: str, verbose: bool = True,
                              "content": _compact(payload)})
             messages.append({"role": "user",
                              "content": f"RESULT:\n{obs}\n\n{nudge(step + 1)}"})
-        agent._emit("step", n=step, action=act, detail=detail[:120],
-                   obs_chars=len(obs), auto=True)
+        agent._emit("step", n=step, action=act,
+                   detail=detail[:120], obs_chars=len(obs),
+                   preview=_step_preview(obs), auto=True,
+                   **_obs_code_fields(obs))
         return changed or True
 
     def _requirement_assist(tail: bool = False) -> bool:
@@ -1969,6 +2406,12 @@ def run_gather(agent, task: str, verbose: bool = True,
         raw = ""
         step_budget = _write_step_budget(agent, step_schema, messages=messages)
         try:
+            step_budget = _run_gather_preflight(messages, step_budget)
+        except LLMError:
+            agent._fit(messages, gclient)
+            step_budget = _write_step_budget(agent, step_schema, messages=messages)
+            step_budget = _run_gather_preflight(messages, step_budget)
+        try:
             if plain:
                 raw = gclient.chat(messages,
                                    max_tokens=step_budget,
@@ -2014,6 +2457,19 @@ def run_gather(agent, task: str, verbose: bool = True,
         stepjson = {k: v for k, v in stepjson.items() if v is not None}
         action = str(stepjson.get("action") or "").strip()
         why = str(stepjson.get("reasoning") or "").strip()
+        # R1-NEW-02: a small model sometimes emits a stray `symbol` alongside
+        # an explicit file+start/end range (e.g. symbol "END" or the filename
+        # itself). The explicit range is the actual request: drop the stray
+        # symbol so the ranged read succeeds and credits the file ledger.
+        if action == "read":
+            raw_file = str(stepjson.get("file") or "").strip()
+            raw_symbol = str(stepjson.get("symbol") or "").strip()
+            if raw_file and raw_symbol:
+                _rs = _as_step_int(stepjson.get("start", 0), 0)
+                _re = _as_step_int(stepjson.get("end", 0), 0)
+                if _rs > 0 and _re > 0 and _rs <= _re \
+                        and (_rs > 1 or _re > 1):
+                    stepjson.pop("symbol", None)
         # B9: clamp a plain-file read to the real EOF (and to one deliverable
         # page) before its signature is computed, so `L1-100` on a 57-line
         # file is the same successful `1-57` read every time and its range is
@@ -2222,21 +2678,41 @@ def run_gather(agent, task: str, verbose: bool = True,
             reject = ("ERROR: `read` needs a `file` (or a `symbol`) to read. "
                       "Pick an exact path from the PROJECT MAP, or use "
                       "`find`/`outline` to locate one first." + example)
+        # R1-NEW-D: reject malformed prose/placeholder write paths BEFORE
+        # dispatch so a label like "N/A (applies to a.txt, b.txt)" can never
+        # be resolved as a nested path and create bogus directories/files.
+        _WRITE_PATH_ACTIONS = {
+            "write", "append", "move", "delete", "create", "write_file",
+            "create_file", "rename",
+        }
+        malformed_write = ""
+        if not reject and action in _WRITE_PATH_ACTIONS:
+            malformed_write = malformed_write_path_refusal(
+                stepjson.get("file"), verb=action) or ""
+            if not malformed_write and action in ("move", "rename"):
+                malformed_write = malformed_write_path_refusal(
+                    stepjson.get("to"), verb=action) or ""
+        if malformed_write:
+            reject = malformed_write
         if reject:
             obs = reject
             inverted = reject.startswith("ERROR: inverted line")
+            missing_file = reject.startswith("ERROR: `read` needs")
             rejected_why = ("inverted range" if inverted
-                            else "no file or symbol given")
+                            else "no file or symbol given" if missing_file
+                            else "malformed path")
             rejected_label = ("(inverted range)" if inverted
-                              else "(no file)")
+                              else "(no file)" if missing_file
+                              else "(malformed path)")
             seen_failures.setdefault(
                 sig, (step, agent.index.generation, agent.fold_count,
                       mutations))
             agent.steps_log.append(
-                f"{step}. read (rejected: {rejected_why})")
+                f"{step}. {action} (rejected: {rejected_why})")
             agent._emit("step", n=step, action=action,
-                       detail=rejected_label,
-                       obs_chars=len(obs), error=True)
+                       detail=rejected_label, obs_chars=len(obs),
+                       preview=_step_preview(obs), error=True,
+                       **_obs_code_fields(obs))
             messages.append({"role": "assistant",
                              "content": _compact(stepjson)})
             messages.append({"role": "user",
@@ -2246,7 +2722,7 @@ def run_gather(agent, task: str, verbose: bool = True,
             malformed_streak += 1
             agent._emit("step_rejected", n=step, reason="malformed")
             if verbose:
-                print(f"  [step rejected: `read` {rejected_label} -- "
+                print(f"  [step rejected: `{action}` {rejected_label} -- "
                       f"{rejected_why} ({malformed_streak}/"
                       f"{_MAX_MALFORMED_STEPS})]", file=sys.stderr)
             # This path never dispatches, so the ERROR streak below
@@ -2303,6 +2779,10 @@ def run_gather(agent, task: str, verbose: bool = True,
             print(f"  step {step}: {action} {detail}  ({why[:80]})", file=sys.stderr)
 
         if action == "done":
+            # R1-NEW-02: derive the unread list from the current read ledger
+            # at done time (a successful ranged read of a target must satisfy
+            # the file-read requirement exactly like a full read).
+            agent._unread_files = agent._compute_unread(agent._targets_text)
             missing = list(agent._unread_files)
             at_limit = (not unlimited and step >= step_cap)
             # A `done` salvaged from a reply cut off at the token limit may
@@ -2480,7 +2960,8 @@ def run_gather(agent, task: str, verbose: bool = True,
         # unchanged action space re-picks it until the lease dies
         # (BUG-208's five identical reads). Mutating steps stay
         # dispatchable -- a re-run after a change is legitimate work.
-        dedup_step = is_repeat and action not in _MUTATING
+        dedup_step = (is_repeat and action not in _MUTATING
+                      and sig not in seen_failures)
         earlier = ran.get(sig) if action in _CACHEABLE_ACTIONS else None
         if earlier is not None and (earlier[1] != agent.index.generation
                                     or earlier[2] != agent.fold_count
@@ -2546,13 +3027,18 @@ def run_gather(agent, task: str, verbose: bool = True,
                     obs = (f"ERROR: `{action}` was blocked by a pre_tool "
                            f"hook: {hk.message}")
                 else:
-                    obs = _svc.dispatch(agent.index, agent.cfg, stepjson,
-                                   client=agent.client)
+                    staged_obs = _stage_review_or_dry_run_mutation(
+                        agent, action, stepjson)
+                    if staged_obs is not None:
+                        obs = staged_obs
+                    else:
+                        obs = _svc.dispatch(agent.index, agent.cfg, stepjson,
+                                       client=agent.client)
                     post = agent._hook("post_run"
                                        if action in ("run", "run_test")
                                        else "post_tool", action=action,
-                                       ok=not obs.startswith("ERROR"))
-                    if post.context and not obs.startswith("ERROR"):
+                                       ok=not obs.startswith(("ERROR", "NOT WRITTEN")))
+                    if post.context and not obs.startswith(("ERROR", "NOT WRITTEN")):
                         obs += f"\n[hook output: {post.context}]"
                 if (action in ("run", "run_test", "screenshot", "browser")
                         and not obs.startswith("ERROR")):
@@ -2584,7 +3070,8 @@ def run_gather(agent, task: str, verbose: bool = True,
                 seen_failures.setdefault(
                     sig, (step, agent.index.generation, agent.fold_count,
                           mutations))
-            if action in _MUTATING:
+            if action in _MUTATING and not obs.startswith((
+                    "ERROR", "NOT WRITTEN", "STAGED for Diff Review")):
                 mutations += 1
         # The cut almost always lands inside 'reasoning'; tell the model
         # so it stops writing essays.
@@ -2622,7 +3109,10 @@ def run_gather(agent, task: str, verbose: bool = True,
             # so the model does not lock onto one range.
             m = _READ_HEAD_RX.match(obs)
             if m:
-                key = _norm_key(m.group(1))
+                header_rel = m.group(1).strip()
+                canonical_rel = (agent.index.resolve_file(header_rel)
+                                 or header_rel)
+                key = _norm_key(canonical_rel)
                 s_, e_ = int(m.group(2)), int(m.group(3))
                 prior = list(spans.get(key, []))
                 new_lines = _read_has_new_lines(obs, prior)
@@ -2630,11 +3120,20 @@ def run_gather(agent, task: str, verbose: bool = True,
                 read_delta = _delta_len(obs, prior)
                 duplicate_read = (action == "read" and not new_lines)
                 spans.setdefault(key, []).append((s_, e_))
+                # Also credit the requested path alias so `_compute_unread`
+                # and requirement matching agree on ./ or resolved spellings.
+                raw_req = str(stepjson.get("file") or "").strip()
+                if raw_req and not str(stepjson.get("symbol") or "").strip():
+                    req_rel = (agent.index.resolve_file(raw_req)
+                               or fileio.normalise_rel(raw_req))
+                    req_key = _norm_key(req_rel) if req_rel else ""
+                    if req_key and req_key != key:
+                        spans.setdefault(req_key, []).append((s_, e_))
                 if agent.requirements:
                     agent.requirements.observe_read(
-                        m.group(1).strip(), s_, e_, obs, agent.index)
+                        canonical_rel, s_, e_, obs, agent.index)
                 if duplicate_read:
-                    obs = (f"{m.group(1).strip()} lines {s_}-{e_}: "
+                    obs = (f"{header_rel} lines {s_}-{e_}: "
                            "[already read; this range contains no new "
                            "source. Do not repeat it -- choose `done` or "
                            "a different file/range.]")
@@ -2658,14 +3157,35 @@ def run_gather(agent, task: str, verbose: bool = True,
                         if agent.requirements:
                             agent.requirements.observe_read(
                                 rel, s_, e_, obs, agent.index)
+            if action == "read" and m is None \
+                    and not skeleton_read_range(obs):
+                # R1-NEW-02 fallback: a successful ranged read whose
+                # observation shape did not match the numbered-header regex
+                # (e.g. wrapper/context prefix) still counts as real source
+                # evidence for its requested file/range; never leave the
+                # target "unread" or force a repeated read loop.
+                raw = str(stepjson.get("file") or "").strip()
+                if raw and not obs.startswith(("[This exact", "[already read")):
+                    rel = (agent.index.resolve_file(raw)
+                           or fileio.normalise_rel(raw))
+                    if rel:
+                        key = _norm_key(rel)
+                        s_ = max(1, _as_step_int(stepjson.get("start", 1), 1))
+                        e_ = _as_step_int(stepjson.get("end", 0), 0) \
+                            or _step_file_line_count(agent, rel) or s_
+                        if e_ >= s_:
+                            spans.setdefault(key, []).append((s_, e_))
+                            step_progress = True
+                            if agent.requirements:
+                                agent.requirements.observe_read(
+                                    rel, s_, e_, obs, agent.index)
             if not duplicate_read:
                 did_read = True
-                read_nudged = False     # progress re-arms the coverage nudge
                 # Path-scoped rules ride the OBSERVATION TAIL only, never
                 # the system prompt: mid-gather prompt edits would break
                 # the byte-stable prefix the server cache pins.
                 if m:
-                    obs += agent._scoped_rules(m.group(1).strip())
+                    obs += agent._scoped_rules(header_rel)
                 elif action == "context":
                     rel = str(stepjson.get("file") or "").strip()
                     if not rel:
@@ -2673,7 +3193,15 @@ def run_gather(agent, task: str, verbose: bool = True,
                         rel = fm.group(1) if fm else ""
                     if rel:
                         obs += agent._scoped_rules(rel)
+            _before_unread = set(agent._unread_files or ())
             agent._unread_files = agent._compute_unread(agent._targets_text)
+            # Re-arm the one-shot "read your targets" nudge only when this
+            # read actually cleared an unread target (not on duplicate /
+            # unrelated reads, which caused repeated read loops).
+            if _before_unread and len(agent._unread_files) < len(_before_unread):
+                read_nudged = False
+            elif not _before_unread:
+                read_nudged = False
         # Progress also means a lookup step RESOLVED a symbol the ledger
         # has never seen: naming a definition is information the answer
         # phase could not derive from an earlier turn.
@@ -2687,20 +3215,26 @@ def run_gather(agent, task: str, verbose: bool = True,
             # Exact public signatures are new evidence even though no
             # project file/line range was read.
             step_progress = True
-        # An ERROR is navigation feedback, not source: record it compactly
-        # so the SOURCE section does not look populated without code.
-        if obs.startswith("ERROR"):
+        if obs.startswith("STAGED for Diff Review"):
+            step_progress = True
+        # An ERROR or unwritten dry-run external write is navigation/dry-run
+        # feedback, not source or an applied mutation.
+        if obs.startswith("ERROR") or obs.startswith("NOT WRITTEN"):
+            is_unwritten_dry = obs.startswith("NOT WRITTEN")
             error_streak += 1
             duplicate_reads = 0      # an error is not a read
             arg = (stepjson.get("file") or stepjson.get("pattern")
                    or stepjson.get("symbol") or stepjson.get("command") or "")
             arg = arg if isinstance(arg, str) else str(arg)
-            agent._record_failed_hypothesis(
-                f"{action} {arg}".strip(), obs)
-            item = f"--- {action} {arg} failed: {obs[:160]}"
+            if not is_unwritten_dry:
+                agent._record_failed_hypothesis(
+                    f"{action} {arg}".strip(), obs)
+            item = f"--- {action} {arg} {'not written' if is_unwritten_dry else 'failed'}: {obs[:160]}"
             gathered.append(item)
-            agent._emit("step", n=step, action=action, detail=arg[:120],
-                       obs_chars=len(obs), error=True,
+            extra_step = {"dry_run": True} if is_unwritten_dry else {}
+            agent._emit("step", n=step, action=action,
+                       detail=arg[:120], obs_chars=len(obs),
+                       preview=_step_preview(obs), error=True, **extra_step,
                        **_obs_code_fields(obs))
             messages.append({"role": "assistant", "content": _compact(stepjson)})
             messages.append({"role": "user",
@@ -2820,9 +3354,12 @@ def run_gather(agent, task: str, verbose: bool = True,
             # any scoped-rule note, so the span records the delivered
             # lines, not the requested ones.
             agent._record_evidence(obs, step)
-        agent._emit("step", n=step, action=action, detail=str(detail)[:120],
-                   obs_chars=len(obs), duplicate=duplicate_read,
-                   **_obs_code_fields(obs))
+        step_extra = ({"staged": True, "dry_run": True}
+                      if obs.startswith("STAGED for Diff Review") else {})
+        agent._emit("step", n=step, action=action,
+                   detail=str(detail)[:120], obs_chars=len(obs),
+                   preview=_step_preview(obs), duplicate=duplicate_read,
+                   **step_extra, **_obs_code_fields(obs))
         messages.append({"role": "assistant", "content": _compact(stepjson)})
         messages.append({"role": "user",
                          "content": f"RESULT:\n{obs}\n\n{nudge(step + 1)}"})

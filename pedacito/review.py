@@ -495,8 +495,16 @@ class ReviewQueue:
               ttl_s: float | None = None) -> StagedReview:
         """Queue a review for this session; sensitive diffs are dropped and
         canonical-path duplicates are collapsed (WP-8103)."""
-        filtered = list(filter_sensitive_diffs(diffs))
-        filtered, dup_errors = dedupe_review_diffs(filtered)
+        sess = session_ctx.current_session()
+        sess_root = getattr(sess, "root", None) if sess is not None else None
+        kept = filter_sensitive_diffs(diffs)
+        if isinstance(diffs, list):
+            if kept is not diffs:
+                diffs[:] = kept
+            filtered = diffs
+        else:
+            filtered = list(kept)
+        filtered, dup_errors = dedupe_review_diffs(filtered, root=sess_root)
         if dup_errors:
             _log.warning("review staged with duplicate paths: %s",
                          "; ".join(dup_errors))
@@ -1825,7 +1833,9 @@ class _Handler(BaseHTTPRequestHandler):
                        "application/json")
 
 
-def dedupe_review_diffs(diffs: list[FileDiff]) -> tuple[list[FileDiff], list[str]]:
+def dedupe_review_diffs(diffs: list[FileDiff], *, root=None,
+                        case_sensitive: bool | None = None
+                        ) -> tuple[list[FileDiff], list[str]]:
     """Deduplicate staged review diffs by canonical path (WP-8103).
 
     Two diffs whose ``rel`` normalises to the same canonical key (``./a.py``
@@ -1851,7 +1861,7 @@ def dedupe_review_diffs(diffs: list[FileDiff]) -> tuple[list[FileDiff], list[str
                 "twice; merge its hunks into one entry and re-run the review")
             continue
         seen_exact.add(exact)
-        key = fileio.path_key(rel)
+        key = fileio.path_key(rel, root=root, case_sensitive=case_sensitive)
         if key in by_key:
             target = out[by_key[key]]
             # Canonical collision (not a literal duplicate): merge hunks in
@@ -1893,7 +1903,7 @@ def write_files(root: Path, diffs: list[FileDiff], backup_dir: Path | None):
     (``journal.begin_atomic``), so a mid-batch write/delete failure rolls the
     whole batch back to its pre-review state instead of leaving a partial
     sign-off on disk."""
-    diffs, dup_errors = dedupe_review_diffs(diffs)
+    diffs, dup_errors = dedupe_review_diffs(diffs, root=root)
     if dup_errors:
         return False, "Not written: " + "; ".join(dup_errors)
     EMPTY_SHA = _sha("")

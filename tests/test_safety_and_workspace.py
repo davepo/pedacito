@@ -215,10 +215,20 @@ def test_browser_eval_is_limited_to_local_hosts(tmp_path, monkeypatch):
 # ------------------------------------------------------------ path comparison
 def test_path_key_does_not_mangle_dotfiles_or_parent_paths():
     from pedacito import fileio
-    assert fileio.path_key("./src/A.py") == "src/a.py"
     assert fileio.path_key(".hidden/x") == ".hidden/x"
     assert fileio.path_key("../x") == "../x"
-    assert fileio.path_key("src\\App.py") == "src/app.py"
+    # Filesystem-aware W052: preserve case on case-sensitive filesystems, fold on
+    # case-insensitive filesystems.
+    assert fileio.path_key("./src/A.py", case_sensitive=True) == "src/A.py"
+    assert fileio.path_key("src\\App.py", case_sensitive=True) == "src/App.py"
+    assert fileio.path_key("./src/A.py", case_sensitive=False) == "src/a.py"
+    assert fileio.path_key("src\\App.py", case_sensitive=False) == "src/app.py"
+    if fileio.is_path_case_sensitive():
+        assert fileio.path_key("./src/A.py") == "src/A.py"
+        assert fileio.path_key("src\\App.py") == "src/App.py"
+    else:
+        assert fileio.path_key("./src/A.py") == "src/a.py"
+        assert fileio.path_key("src\\App.py") == "src/app.py"
 
 
 # ----------------------------------------------------------------- config trust

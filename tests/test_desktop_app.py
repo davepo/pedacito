@@ -95,12 +95,20 @@ def test_preflight_desktop_requires_pyside6(monkeypatch):
 
 # --- DesktopBridge -------------------------------------------------------------
 
-def test_bridge_capabilities():
+def test_bridge_capabilities(monkeypatch):
+    from pedacito.gui import desktop as desktop_mod
     from pedacito.gui.desktop import DesktopBridge
 
+    monkeypatch.setattr(desktop_mod, "_ACTIVE_CAPABILITIES", None)
+    monkeypatch.setattr(desktop_mod, "_has_qt_app", lambda: False)
     caps = DesktopBridge().get_capabilities()
-    assert caps == {"desktop": True, "native_pickers": True,
-                    "drag_drop_paths": True, "popouts": True}
+    assert caps == {"desktop": False, "native_pickers": False,
+                    "drag_drop_paths": False, "popouts": False}
+
+    monkeypatch.setattr(desktop_mod, "_has_qt_app", lambda: True)
+    caps_active = DesktopBridge().get_capabilities()
+    assert caps_active == {"desktop": True, "native_pickers": True,
+                           "drag_drop_paths": True, "popouts": True}
 
 
 def test_bridge_pick_folder_without_pyside6(monkeypatch):

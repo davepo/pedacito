@@ -22,11 +22,13 @@ Needs `tree-sitter` + `tree-sitter-language-pack`. If they are not importable,
 from __future__ import annotations
 
 import functools
+import os
 import re
 import threading
 import time
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version as _dist_version
+from urllib.parse import urlparse
 
 from .chunker import (
     Chunk, _attach_lex_and_lineage, _part_signature, _sha, _split_statements,
@@ -104,6 +106,8 @@ _TSPackError = OSError
 # first use.
 _TS_INIT_LOCK = threading.Lock()
 _TS_INITIALIZED = False
+_PACK_GET_PARSER = None
+_PACK_DOWNLOADED_LANGUAGES = None
 
 
 def _ensure_ts_loaded() -> None:
@@ -122,11 +126,19 @@ def _ensure_ts_loaded() -> None:
         reason = ""
         version = ""
         parser = None
+        downloaded = None
         download_error = OSError
         pack_error = OSError
         try:
             from tree_sitter_language_pack import get_parser as _gp
             parser = _gp
+            try:
+                from tree_sitter_language_pack import (
+                    downloaded_languages as _downloaded,
+                )
+                downloaded = _downloaded
+            except ImportError:                          # pragma: no cover
+                downloaded = None
             try:
                 from tree_sitter_language_pack import DownloadError as _de
                 download_error = _de
@@ -149,6 +161,8 @@ def _ensure_ts_loaded() -> None:
         except ImportError:                              # pragma: no cover
             reason = "tree-sitter-language-pack is not installed"
         globals()["get_parser"] = parser
+        globals()["_PACK_GET_PARSER"] = parser
+        globals()["_PACK_DOWNLOADED_LANGUAGES"] = downloaded
         _DownloadError = download_error
         _TSPackError = pack_error
         globals()["TS_AVAILABLE"] = parser is not None
@@ -248,6 +262,26 @@ def _clear_parsers() -> None:
         parsers.clear()
 
 
+def _offline_grammar_only() -> bool:
+    """Return True when the environment forbids downloading optional grammars."""
+    for key in ("PEDACITO_OFFLINE", "HF_HUB_OFFLINE", "NO_NETWORK"):
+        val = (os.environ.get(key) or "").strip().lower()
+        if val in ("1", "true", "yes", "on"):
+            return True
+    for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+                "ALL_PROXY", "all_proxy"):
+        raw = (os.environ.get(key) or "").strip()
+        if not raw:
+            continue
+        try:
+            parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+            if parsed.hostname in ("127.0.0.1", "localhost", "::1") and parsed.port == 9:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def _get_parser(language: str):
     """Return a thread-local cached tree-sitter Parser for `language`,
     building it once per thread so two threads never share a mutable Parser.
@@ -269,6 +303,28 @@ def _get_parser(language: str):
             # Another thread may have built the parser while we waited.
             p = parsers.get(language)
             if p is None:
+                # Offline/air-gapped guard (R11-NEW-03): when offline mode or
+                # a loopback discard proxy (e.g. http://127.0.0.1:9) is active,
+                # refuse to invoke tree-sitter-language-pack's GitHub fetch for
+                # grammars that are not already downloaded locally. Online runs
+                # (including fresh CI runners) can still fetch missing grammars
+                # on demand and degrade gracefully if the download fails.
+                if gp is globals().get("_PACK_GET_PARSER") and _offline_grammar_only():
+                    dl = globals().get("_PACK_DOWNLOADED_LANGUAGES")
+                    if dl is not None:
+                        try:
+                            local = set(dl() or [])
+                        except Exception as exc:
+                            raise TreeSitterUnavailableError(
+                                f"could not inspect local tree-sitter "
+                                f"grammars for {language!r}: {exc}") from exc
+                        if language not in local:
+                            raise TreeSitterUnavailableError(
+                                f"tree-sitter grammar {language!r} is not "
+                                "installed locally; refusing an offline "
+                                "network download (install the grammar or "
+                                "run tree-sitter-language-pack's download "
+                                "explicitly while online)")
                 last: BaseException | None = None
                 for wait in (0.15, 0.4, 0.8, 0.0):
                     try:

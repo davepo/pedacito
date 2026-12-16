@@ -2,7 +2,7 @@
 
 # <img src="pedacito/gui/static/icons/pedacito.png" alt="" width="32" height="32" align="absmiddle" /> Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.9.1-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.9.2-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
@@ -62,6 +62,21 @@ Machine clients can drive one warm session over stdio: `pedacito rpc` speaks
 newline-delimited JSONL-RPC, and `pedacito acp` speaks JSON-RPC 2.0 Agent
 Client Protocol for editors and agent hosts.
 
+## What's new in 0.9.2
+
+**v0.9.2** is a **stabilization, real-surface reliability, and strict hosted-budget release** — fixing daily-driver GUI, PySide6 Desktop, TUI, CLI, security, and local-GPU edge cases while remaining 100% pure Python 3.11+ with zero Node.js:
+
+| Feature | Summary | Docs link |
+|---|---|---|
+| **GUI, Desktop, ImageGen, Settings & Exit** | Authoritative server-metadata image classification and vision gating, deterministic ImageGen errors with cancellable cold loads, responsive project-open state, paginated large checkpoint diffs, leak-free SSE tab switching and popouts, mobile portrait/landscape and native layout fixes, locked CAS Settings saves with Retry UI, unambiguous Exit and destructive confirmations across all 7 locales, and a centralized modal stack. | [USAGE.md](docs/USAGE.md) |
+| **Edit Integrity, Recovery, Git & TUI** | Honest Diff Review staging and atomic external-target edit safety, fail-closed pre-run checkpoints with branch-checkpoint GC retention, filesystem-aware path identity and Git-LFS pointer protection, durable crash-resume and detached Linux `bwrap` servers, cooperative Stop with cross-surface rate-limit pause/resume, lazy SQLite indexing with retry-safe watching, `stage_all` Git preview binding, per-workspace Runner state, private notifications, and clean 2D TUI transcripts, streaming, and `Ctrl-C` handling. | [ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| **Security, Policy, Remote PWA, MCP & SDKs** | MCP `Authorization` bearer redaction, fail-closed mid-session managed policy and grant revalidation across all surfaces, `0o600` config backups, rate-limit-safe Remote PWA precaching with reload-persistent CSRF, ACP session-targeted cancel, cross-tab MCP invalidation, Python/JS SDK protocol parity, `pdc daemon restart`, and safe post-upgrade GUI restart. | [SECURITY.md](docs/SECURITY.md) |
+| **Strict Cost Accounting & Durable Receipts** | Immutable post-routing per-attempt quotes, hard strict cost ceilings enforced atomically across retries and concurrent processes, crash-durable liability reconciliation, machine-readable per-task receipts (`--receipt`), explicit-zero vs. unknown-price refusal, and strict hosted-tier isolation. | [CONFIG.md](docs/CONFIG.md) |
+| **Local-GPU Loop, CLI & Cross-OS Polish** | Multi-role 4B/9B delegation with real task briefs and clean patchback, ranged read-evidence tracking, interleaved prose-loop guards, universal context-budget preflight, suspend/resume-safe GPU leases with monotonic deadlines, offline-fast TS/JS checks, unified `SessionStore` `history`/`export`, unknown TOML key preservation, custom `.pedacito/commands/*.md` + `$ARGUMENTS`, and Node.js 24 GitHub Actions CI. | [MODEL_GUIDE.md](MODEL_GUIDE.md) |
+
+<details>
+<summary>Previous releases (v0.3.0 – v0.9.1)</summary>
+
 ## What's new in 0.9.1
 
 **v0.9.1** is a deep **hardening, single-GPU multi-model orchestration, and daily-driver polish release** across storage, reliability, desktop/TUI parity, and real-world unattended dogfooding — still 100% pure Python 3.11+ with zero Node.js:
@@ -72,9 +87,6 @@ Client Protocol for editors and agent hosts.
 | **Endurance, Hosted Retries & Tool Resilience** | Per-task `RunBudget` deadline refresh between Auto-loop tasks (preventing 15-minute subprocess timeouts on multi-hour unattended runs), unified hosted retries & provider cooldowns (with mid-countdown daemon/GUI opt-out parity), automatic `pytest` missing-plugin recovery (`-o addopts=`) in `run_test`/`run`, Qwen4 `<tool_call>` glitch recovery, and XML tool-call prose scrubbing. | [USAGE.md](docs/USAGE.md) |
 | **Session Naming, Nesting, Status & Daily-Driver GUI Polish** | Auto-cleaned session titles, slugged `.pedacito/sessions/*.md` logs, serialized `[sub-01 · role · model]` subagent labels nested behind a collapsible toggle under their parent session, live + persisted status glyphs (`●` / `⇄` / `⏸` / `✓` / `■` / `✕` / `○`) on both sidebar rows and session tabs, zero-friction on-demand Ask indexing, fresh empty `+ New Tab`, reactive `#sendBtn` preflight state, consistent persona Stop/Confirm/Approve labels across all 5 packs, and crisp elevated light/dark button styling. | [USAGE.md](docs/USAGE.md) |
 | **SQLite Hardening, PySide6 Desktop, TUI & Full Extras** | All-tag SQLite migrations, FTS5/BM25 query safety, Windows 8.3 incremental refresh fix, PySide6 desktop parity, zero-deadlock TUI event loop with safe Ctrl+C/signals/clipboard, `pedacito[full]` expanded to include all 6 user-facing extras (`vision`, `browser`, `keyring`, `voice`, `router`, `desktop`), and automated JS ES-module static integrity checks across Linux, macOS, and Windows CI. | [INSTALLATION.md](docs/INSTALLATION.md) |
-
-<details>
-<summary>Previous releases (v0.3.0 – v0.9.0)</summary>
 
 ## What's new in 0.9.0
 

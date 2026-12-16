@@ -57,7 +57,7 @@ from urllib.parse import parse_qs, urlparse
 
 from . import fileio, workspace
 from .session_ctx import SessionContext, spawn_thread_with_context, use_session
-from .llm.errors import RateLimitPausedError
+from .llm.errors import CancelledError, RateLimitPausedError
 
 logger = logging.getLogger(__name__)
 _DAEMON_BEST_EFFORT_ERRORS = (
@@ -72,6 +72,7 @@ DISCOVERY_FILENAME = "daemon.json"
 DAEMON_SESSION_STATES = (
     "idle", "running", "waiting_permission", "done", "failed",
     "draining", "closed", "paused_rate_limit", "paused_budget",
+    "cancelled",
 )
 # States that count as "busy" for the max_parallel_sessions ceiling.
 _ACTIVE_STATES = ("running", "waiting_permission")
@@ -223,6 +224,235 @@ def _format_url(host: str, port: int) -> str:
     return f"http://{host}:{int(port)}"
 
 
+def _daemon_budget_mode(cfg: Any) -> str:
+    """Canonical daemon session budget mode: strict vs advisory (or uncapped)."""
+    from . import billing
+    if bool(getattr(cfg, "strict_cost_budget", False)):
+        return billing.BUDGET_MODE_STRICT
+    try:
+        cap = float(getattr(cfg, "max_cost", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        cap = 0.0
+    return billing.BUDGET_MODE_ADVISORY if cap > 0.0 else "uncapped"
+
+
+class _DaemonBudgetScope:
+    """Bind a durable ``BillingLedger`` around one daemon prompt/background run."""
+
+    def __init__(self, ws: "WorkspaceSession", ctx: SessionContext):
+        self.ws = ws
+        self.ctx = ctx
+        self.cfg = ctx.cfg
+        self.root = Path(ctx.root).expanduser() if ctx.root is not None else None
+        self.billing = None
+        self.ledger = None
+        self.active = False
+        self.strict = False
+        self.max_cost = 0.0
+        self.mode = "uncapped"
+        self.receipt_path: Path | None = None
+        self.root_task_id = ""
+        self.preflight_error = ""
+        self._ctx = None
+        self._closed = False
+        self._refused = False
+
+    def __enter__(self):
+        from . import billing
+        self.billing = billing
+        self.strict = bool(getattr(self.cfg, "strict_cost_budget", False))
+        try:
+            self.max_cost = max(
+                0.0, float(getattr(self.cfg, "max_cost", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            self.max_cost = 0.0
+        self.mode = _daemon_budget_mode(self.cfg)
+        self.active = bool(self.strict or self.max_cost > 0.0)
+        self.ws.budget_mode = self.mode
+        self.ws.receipt_path = ""
+        self.ws.budget_root_task_id = ""
+        if not self.active:
+            return self
+        try:
+            self.ledger = billing.create_task_ledger(
+                None,
+                strict=self.strict,
+                max_cost_usd=self.max_cost,
+                workspace_root=self.root,
+            )
+        except OSError:
+            if self.strict:
+                raise
+            self.ledger = None
+        if self.ledger is not None:
+            self._ctx = billing.use_ledger(self.ledger, self.cfg)
+            self._ctx.__enter__()
+            self.root_task_id = str(
+                getattr(self.ledger, "root_task_id", "") or "")
+            if self.root is not None and self.root_task_id:
+                self.receipt_path = (
+                    self.root / ".pedacito" / "receipts"
+                    / f"{self.root_task_id}.json")
+            self.ws.receipt_path = (
+                str(self.receipt_path) if self.receipt_path else "")
+            self.ws.budget_root_task_id = self.root_task_id
+            self.preflight_error = self._preflight_strict_unknown_pricing()
+        return self
+
+    def _preflight_strict_unknown_pricing(self) -> str:
+        billing = self.billing
+        if not self.strict or self.max_cost > 0.0:
+            return ""
+        try:
+            rates = billing.resolve_rates(
+                self.cfg,
+                wire_model=str(getattr(self.cfg, "model", "") or ""),
+            )
+        except Exception:
+            return ""
+        if (rates.billing_mode == billing.BILLING_METERED_API
+                and rates.price_status == billing.PRICE_STATUS_UNKNOWN):
+            return (
+                f"Strict cost cap: pricing for model '{rates.model}' at "
+                f"{rates.endpoint or 'endpoint'} is unknown, so a worst-case "
+                "bound cannot be reserved. Set explicit price_* fields for "
+                "this model or switch to advisory mode."
+            )
+        return ""
+
+    def guard(self) -> None:
+        if self.preflight_error:
+            from .llm import BudgetExceeded
+            self._refused = True
+            raise BudgetExceeded(self.preflight_error)
+
+    def export(self) -> dict:
+        if self.ledger is None:
+            return {}
+        try:
+            return self.billing.export_receipt(
+                self.ledger, output_path=self.receipt_path)
+        except Exception as exc:
+            logger.debug("Could not export daemon cost receipt: %s", exc)
+            return {}
+
+    def _receipt(self) -> dict:
+        if self.ledger is None:
+            return {}
+        try:
+            return self.billing.export_receipt(self.ledger) or {}
+        except Exception:
+            return {}
+
+    def refused_attempts(self) -> int:
+        try:
+            return int((self._receipt().get("totals") or {}).get(
+                "refused_attempts") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _text_from_result(self, result) -> str:
+        if isinstance(result, str):
+            return result
+        if isinstance(result, dict):
+            for key in ("reply", "error", "budget_reason", "summary"):
+                if result.get(key):
+                    return str(result.get(key))
+            return ""
+        if result is not None:
+            for attr in ("reply", "error", "budget_reason", "summary"):
+                value = getattr(result, attr, None)
+                if value:
+                    return str(value)
+        return ""
+
+    def refusal_detail(self, result=None) -> str:
+        text = self._text_from_result(result)
+        if text:
+            low = text.lower()
+            if any(marker in low for marker in (
+                    "strict cost cap", "cost budget exhausted",
+                    "cost budget spent", "token budget spent",
+                    "strict budget", "budget ceiling", "budget refused",
+                    "worst-case bound cannot be reserved",
+                    "output token bound")):
+                for segment in text.split("\n\n"):
+                    seg = segment.strip().strip("[]").strip()
+                    if seg and any(marker in seg.lower() for marker in (
+                            "strict cost cap", "cost budget exhausted",
+                            "cost budget spent", "token budget spent",
+                            "strict budget", "budget ceiling",
+                            "budget refused")):
+                        return seg[:800]
+                return text.strip()[:800]
+        if self.preflight_error:
+            return self.preflight_error
+        receipt = self._receipt()
+        refused = [e for e in (receipt.get("entries") or [])
+                   if isinstance(e, dict) and e.get("status") == "refused"]
+        if refused:
+            entry = refused[-1]
+            reason = str(entry.get("reason") or "")
+            model = str(entry.get("model") or "")
+            endpoint = str(entry.get("endpoint") or "")
+            if reason == "unknown_pricing":
+                return (
+                    f"Strict cost cap: pricing for model '{model}' at "
+                    f"{endpoint or 'endpoint'} is unknown, so a worst-case "
+                    "bound cannot be reserved. Set explicit price_* fields "
+                    "for this model or switch to advisory mode.")
+            if reason == "unbounded_output":
+                return (
+                    "Strict cost cap: output token bound is unknown or "
+                    "non-positive, so worst-case cost cannot be reserved.")
+            if reason == "cap_exceeded":
+                return (
+                    "Strict cost cap: reserving this call would exceed the "
+                    f"${float(self.max_cost or 0.0):.4f} cap.")
+            if reason == "poisoned":
+                return (
+                    "Strict cost cap poisoned (prior call had unknown pricing "
+                    "or usage); refusing to continue on estimates.")
+        if self.strict:
+            return "Strict cost cap refused the run."
+        return "Cost budget refused the run (advisory estimate)."
+
+    def check_refusal(self, result=None) -> str:
+        if not self.active:
+            return ""
+        if self._refused:
+            return self.refusal_detail(result)
+        text = self._text_from_result(result).lower()
+        markers = ("strict cost cap", "cost budget exhausted",
+                   "cost budget spent", "token budget spent",
+                   "strict budget", "budget ceiling", "budget refused",
+                   "worst-case bound cannot be reserved",
+                   "output token bound")
+        if any(m in text for m in markers) or self.refused_attempts() > 0:
+            self._refused = True
+            return self.refusal_detail(result)
+        return ""
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._closed:
+            return False
+        self._closed = True
+        try:
+            self.export()
+        finally:
+            if self._ctx is not None:
+                try:
+                    self._ctx.__exit__(None, None, None)
+                except Exception:
+                    pass
+                self._ctx = None
+            self.ws.budget_mode = self.mode
+            self.ws.receipt_path = (
+                str(self.receipt_path) if self.receipt_path else "")
+            self.ws.budget_root_task_id = self.root_task_id
+        return False
+
+
 @dataclass
 class WorkspaceSession:
     """One daemon-owned session and its live lifecycle state."""
@@ -279,6 +509,10 @@ class WorkspaceSession:
     # WP-9009: explicit pinned context the currently-running prompt carries
     # (surfaced by the queue auto-drain so a queued `@file` pin is not dropped).
     pinned: list[str] = field(default_factory=list, repr=False)
+    # WP-9208-B2: durable billing mode + exported per-run receipt path.
+    budget_mode: str = ""
+    receipt_path: str = ""
+    budget_root_task_id: str = ""
 
     @property
     def session_id(self) -> str:
@@ -318,6 +552,10 @@ class WorkspaceSession:
             "relay_channels": self._relay_channel_names(),
             # --- WP-5403b additive prompt-queue supervision field ----------
             "queue_len": len(self.list_prompt_queue()),
+            # --- WP-9208-B2 additive billing supervision fields ------------
+            "budget_mode": str(
+                self.budget_mode or _daemon_budget_mode(cfg)),
+            "receipt_path": str(self.receipt_path or ""),
         }
 
     def _relay_channel_names(self) -> list[str]:
@@ -629,6 +867,8 @@ class DaemonServer:
             event_bus=bus,
             interactive=approval != "never",
             timeout_s=relay_timeout,
+            cfg=cfg,
+            root=root_path,
         )
         # The policy engine is bound AFTER any worktree re-root below: it must
         # resolve paths against the session's FINAL `ctx.root`, never the
@@ -647,7 +887,8 @@ class DaemonServer:
 
         ws = WorkspaceSession(ctx=ctx, state="idle",
                               project_root=root_path,
-                              last_activity=time.time())
+                              last_activity=time.time(),
+                              budget_mode=_daemon_budget_mode(cfg))
         ws.relay = self._build_relay(cfg)
         if worktree_name:
             from . import worktree as worktree_mod
@@ -666,6 +907,9 @@ class DaemonServer:
         ctx.policy = policy_mod.PolicyEngine(
             cfg, root=ctx.root, event_bus=bus,
             budget_ledger=ctx.budget_ledger)
+        if ctx.permission_broker is not None:
+            ctx.permission_broker._root = ctx.root
+            ctx.permission_broker.revalidate_policy(cfg, ctx.root)
         with self._lock:
             self._sessions[ctx.session_id] = ws
         bus.emit("session_created", root=str(ctx.root),
@@ -1532,10 +1776,14 @@ class DaemonServer:
         except (AttributeError, TypeError) as exc:
             logger.debug("Could not clear session cancel event: %s", exc)
             pass
-        worker = spawn_thread_with_context(
-            self._prompt_worker, args=(ws.session_id, task, apply_, ws.pinned),
-            name=f"pedacito-daemon-{ws.session_id[-6:]}", daemon=True)
-        ws.workers.append(worker)
+        with self._lock:
+            # Spawn and append atomically with respect to the worker's own
+            # finally-prune (which takes self._lock), so a fast finishing
+            # worker can never be appended after it already pruned itself.
+            worker = spawn_thread_with_context(
+                self._prompt_worker, args=(ws.session_id, task, apply_, ws.pinned),
+                name=f"pedacito-daemon-{ws.session_id[-6:]}", daemon=True)
+            ws.workers.append(worker)
 
     def _auto_resume(self, ws: WorkspaceSession,
                      body: dict[str, Any]) -> tuple[int, Any]:
@@ -1695,18 +1943,53 @@ class DaemonServer:
             pass
 
     def _clear_run_grants(self, ws: WorkspaceSession) -> None:
-        """W074: revalidate permissions after a long pause (never raises).
+        """W074: clear run-scoped grants at run end and pause/resume boundaries.
 
         Clears run-scoped (`allow_run`) grants and run-scoped external-write
-        grants so an admin-revoked permission is never revived from a stale
-        grant when the paused call resumes."""
+        grants so an admin-revoked permission or expired run grant is never
+        revived for the next run or after a pause."""
         broker = getattr(ws.ctx, "permission_broker", None)
         clear = getattr(broker, "clear_run_grants", None)
         if callable(clear):
             try:
                 clear()
             except Exception as exc:
-                logger.debug("Could not clear run grants after pause: %s", exc)
+                logger.debug("Could not clear run grants: %s", exc)
+
+    def _revalidate_session_policy_and_grants(self, ws: WorkspaceSession) -> None:
+        """W074: reload managed/project policy and expire session grants on change."""
+        from . import policy as policy_mod
+        ctx = ws.ctx
+        pol = getattr(ctx, "policy", None)
+        changed = False
+        if pol is not None and hasattr(pol, "revalidate"):
+            try:
+                changed = bool(pol.revalidate())
+            except Exception as exc:
+                logger.debug("Policy revalidation failed: %s", exc)
+        elif getattr(ctx, "cfg", None) is not None:
+            try:
+                ctx.policy = policy_mod.PolicyEngine(
+                    ctx.cfg, root=ctx.root,
+                    event_bus=getattr(ctx, "event_bus", None),
+                    budget_ledger=getattr(ctx, "budget_ledger", None))
+            except Exception as exc:
+                logger.debug("Policy creation failed: %s", exc)
+        broker = getattr(ctx, "permission_broker", None)
+        if broker is not None:
+            reval = getattr(broker, "revalidate_policy", None)
+            if callable(reval):
+                try:
+                    reval(getattr(ctx, "cfg", None), getattr(ctx, "root", None))
+                except Exception as exc:
+                    logger.debug("Broker policy revalidation failed: %s", exc)
+            if changed:
+                clear_sess = getattr(broker, "clear_session_grants", None)
+                if callable(clear_sess):
+                    try:
+                        clear_sess("policy_changed")
+                    except Exception as exc:
+                        logger.debug("Could not expire session grants: %s", exc)
 
     def _wait_rate_limit_resume(self, ws: WorkspaceSession, ctx: Any) -> bool:
         """W041: park the worker in-place until the cooldown watcher wakes it.
@@ -1803,9 +2086,14 @@ class DaemonServer:
                 # Cancelled during the wakeup race: park cleanly and abort.
                 ws.error = "cancelled during the rate-limit wait"
                 with self._lock:
-                    ws.state = "idle"
+                    ws.state = "cancelled" if ws.background else "idle"
                 ws.progress = {"phase": "cancelled", "step": 0, "max_steps": 0}
                 return False
+            # W041: the paused call resumed -- clear the stale pause error so a
+            # clean completion metadata never carries a rate-limit failure.
+            ws.error = ""
+            self._clear_run_grants(ws)
+            self._revalidate_session_policy_and_grants(ws)
             with self._lock:
                 ws.state = "running"
             return True
@@ -1845,7 +2133,9 @@ class DaemonServer:
             except (AttributeError, TypeError, ValueError) as exc:
                 logger.debug("Could not install rate-limit pause hook: %s", exc)
                 pass
-            with use_session(ctx):
+            self._revalidate_session_policy_and_grants(ws)
+            with use_session(ctx), _DaemonBudgetScope(ws, ctx) as budget:
+                budget.guard()
                 if self._runner is not None:
                     try:
                         result = self._runner(ctx, task, apply_, pins)
@@ -1856,6 +2146,10 @@ class DaemonServer:
                             result = self._runner(ctx, task)
                 else:
                     result = None
+                detail = budget.check_refusal(result)
+                if detail:
+                    from .llm import BudgetExceeded
+                    raise BudgetExceeded(detail)
             reply = ""
             changed: list[str] = []
             tokens: dict = {"prompt": 0, "completion": 0, "total": 0}
@@ -1876,37 +2170,86 @@ class DaemonServer:
                          "completion": int(tokens.get("completion") or 0),
                          "total": int(tokens.get("total") or 0)}
             ws.cost_usd = cost_usd
-            # Background sessions keep a rich terminal state; attached
-            # (foreground) sessions return to `idle` so an editor can prompt
-            # them again -- the pre-WP-4202A contract tests rely on that.
-            ws.state = "done" if ws.background else "idle"
-            ws.progress = {"phase": "done", "step": 1, "max_steps": 1}
-            if bus is not None:
-                bus.emit("prompt_finished", ok=True, reply=reply[:8000])
-            if ws.background and not ctx.cancel_event.is_set():
-                why = _exhausted_budget(ctx)
-                self._notify(ws, "budget" if why else "done", why or task)
-            drained_cleanly = not ctx.cancel_event.is_set()
+            if ctx.cancel_event.is_set():
+                # W041: /cancel during an active run is a cancellation, never
+                # `done`/success with an empty error.
+                existing = str(getattr(ws, "error", "") or "")
+                ws.error = (existing if "cancel" in existing.lower()
+                            else "cancelled")
+                ws.state = "cancelled" if ws.background else "idle"
+                ws.progress = {"phase": "cancelled", "step": 0,
+                               "max_steps": 0}
+                if bus is not None:
+                    bus.emit("prompt_finished", ok=False,
+                             reply=reply[:8000], cancelled=True)
+                drained_cleanly = False
+            else:
+                # Background sessions keep a rich terminal state; attached
+                # (foreground) sessions return to `idle` so an editor can
+                # prompt them again -- the pre-WP-4202A contract tests rely on
+                # that. W041: a successful completion clears any stale pause
+                # error (e.g. after an in-place rate-limit resume).
+                ws.error = ""
+                ws.state = "done" if ws.background else "idle"
+                ws.progress = {"phase": "done", "step": 1, "max_steps": 1}
+                if bus is not None:
+                    bus.emit("prompt_finished", ok=True, reply=reply[:8000])
+                if ws.background:
+                    why = _exhausted_budget(ctx)
+                    self._notify(ws, "budget" if why else "done", why or task)
+                drained_cleanly = True
         except RateLimitPausedError as exc:
-            # W041: park and STOP -- the in-place resume lives inside
-            # _execute_with_retry (5A). A pause surfacing here means
-            # auto_resume is off / hard quota / no pause hook, so NEVER re-run
-            # self._runner on an already-mutated task (no edit replay).
+            # W041: if the cancel landed around the pause, report cancelled
+            # rather than a parked/done state; otherwise park and STOP -- the
+            # in-place resume lives inside _execute_with_retry (5A). NEVER
+            # re-run self._runner on an already-mutated task (no edit replay).
+            if ctx.cancel_event.is_set():
+                existing = str(getattr(ws, "error", "") or "")
+                ws.error = (existing if "cancel" in existing.lower()
+                            else "cancelled")
+                ws.state = "cancelled" if ws.background else "idle"
+                ws.progress = {"phase": "cancelled", "step": 0,
+                               "max_steps": 0}
+                return
             self._park_for_rate_limit(ws, exc, task, apply_,
                                       parked_worker=False)
             ws.progress = {"phase": "paused", "step": 0, "max_steps": 0}
             if bus is not None:
                 bus.emit("prompt_error", ok=False, error=ws.error[:1000])
             return
+        except CancelledError as exc:
+            existing = str(getattr(ws, "error", "") or "")
+            if "cancel" in existing.lower():
+                ws.error = existing
+            else:
+                ws.error = str(exc) or "cancelled"
+            ws.state = "cancelled" if ws.background else "idle"
+            ws.progress = {"phase": "cancelled", "step": 0, "max_steps": 0}
+            if bus is not None:
+                bus.emit("prompt_finished", ok=False, reply="",
+                         cancelled=True)
+            return
         except Exception as exc:
+            if ctx.cancel_event.is_set():
+                existing = str(getattr(ws, "error", "") or "")
+                ws.error = (existing if "cancel" in existing.lower()
+                            else "cancelled")
+                ws.state = "cancelled" if ws.background else "idle"
+                ws.progress = {"phase": "cancelled", "step": 0,
+                               "max_steps": 0}
+                if bus is not None:
+                    bus.emit("prompt_finished", ok=False, reply="",
+                             cancelled=True)
+                return
             ws.error = f"{type(exc).__name__}: {exc}"
             ws.state = "failed" if ws.background else "idle"
             ws.progress = {"phase": "failed", "step": 0, "max_steps": 0}
             if bus is not None:
                 bus.emit("prompt_error", ok=False, error=ws.error[:1000])
-            if ws.background and not ctx.cancel_event.is_set():
+            if ws.background:
                 self._notify(ws, "failed", ws.error)
         finally:
+            self._clear_run_grants(ws)
             ws.last_activity = time.time()
             try:
                 cfg.__dict__.pop("_steer", None)
@@ -1953,11 +2296,29 @@ class DaemonServer:
         except (AttributeError, OSError, RuntimeError, ValueError) as exc:
             logger.debug("Could not cancel session context: %s", exc)
             pass
-        # WP-9009: publish the idle transition under the same lock the worker
-        # and admission paths use, so a cancel can never race a queue drain or a
-        # fresh `_prompt` into an incoherent state.
+        # W041: wake a parked rate-limit hook immediately; it checks
+        # cancel_event and aborts with zero further provider requests. Mark an
+        # honest cancelled outcome (never `done` with an empty error).
+        prior_paused = (
+            ws.state == "paused_rate_limit"
+            or bool(getattr(ws, "_rate_limit_worker_parked", False)))
+        was_running = bool(
+            ws.state in _ACTIVE_STATES
+            or getattr(ws, "workers", None)
+            or prior_paused)
+        try:
+            ws._rate_limit_resume.set()
+        except (AttributeError, RuntimeError, ValueError):
+            pass
         with self._lock:
-            ws.state = "idle"
+            if was_running or prior_paused:
+                ws.error = ("cancelled during the rate-limit wait"
+                            if prior_paused else "cancelled")
+                ws.progress = {"phase": "cancelled", "step": 0,
+                               "max_steps": 0}
+                ws.state = "cancelled" if ws.background else "idle"
+            else:
+                ws.state = "idle"
         ws.last_activity = time.time()
         return 200, {"ok": True, "session_id": ws.session_id,
                      "cancelled": True}
@@ -2002,8 +2363,17 @@ class DaemonServer:
         if ws is None:
             self._json(handler, 404, {"error": "session not found"})
             return
+        raw_after = str((query.get("after") or [""])[0] or "").strip()
+        if not raw_after:
+            headers = getattr(handler, "headers", None)
+            try:
+                raw_after = str(
+                    (headers.get("Last-Event-ID") if headers is not None
+                     else "") or "").strip()
+            except (AttributeError, TypeError, ValueError):
+                raw_after = ""
         try:
-            after = int((query.get("after") or ["0"])[0])
+            after = max(0, int(raw_after)) if raw_after else 0
         except (TypeError, ValueError):
             after = 0
         once = str((query.get("once") or ["0"])[0]).lower() in (

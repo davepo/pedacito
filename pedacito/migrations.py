@@ -230,14 +230,26 @@ class MigrationResult:
 # ---------------------------------------------------------------------------
 
 def _ensure_restricted_dir(path: Path) -> Path:
-    """Create ``path`` (and missing parents) and restrict it to ``0o700`` on POSIX."""
+    """Create ``path`` (and missing parents) and restrict it to ``0o700`` on POSIX.
+
+    Intermediate migration directories (``migrations/``, ``backups/``,
+    ``staging/``) are restricted too, not only the leaf directory, so a
+    ``mkdir(parents=True)`` can never leave a world-traversable parent behind.
+    """
     p = Path(path)
     p.mkdir(parents=True, exist_ok=True)
     if os.name == "posix":
-        try:
-            os.chmod(p, 0o700)
-        except OSError:
-            pass
+        cur = p
+        for _ in range(4):
+            try:
+                if cur == p or cur.name in (
+                        MIGRATION_DIR, BACKUPS_SUBDIR, STAGING_SUBDIR):
+                    os.chmod(cur, 0o700)
+            except OSError:
+                pass
+            if cur.name == MIGRATION_DIR or cur.parent == cur:
+                break
+            cur = cur.parent
     return p
 
 
@@ -2620,6 +2632,12 @@ def detect_and_migrate_workspace(
                     artifact=cfg_status.path,
                     phase=label_key,
                 ) from exc
+        if cfg_status.path:
+            cfg_file = Path(cfg_status.path)
+            for backup in [cfg_file.with_name(cfg_file.name + ".bak"),
+                           *cfg_file.parent.glob(cfg_file.name + ".reset.*.bak")]:
+                if backup.is_file():
+                    _ensure_restricted_file(backup)
 
     # 3. Project index & sessions DB (when root is given)
     if root is not None:

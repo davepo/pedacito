@@ -780,38 +780,46 @@ def _transport_outage(e: Exception) -> bool:
     ))
 
 
-def _checkpoint_task(root: Path, cfg, task: str, phase: str) -> dict | None:
+def _checkpoint_task(root: Path, cfg, task: str, phase: str, *,
+                     required: bool = True) -> dict | None:
     """Record the pre-run baseline or the post-run checkpoint for one task.
 
-    Checkpointing is best-effort: a full disk or a racing process must never
-    turn a working task into a failed one.  Dry runs leave the tree untouched;
-    a review task records its pre-sign-off baseline here and its accepted
-    write in `_review`. The checkpoint is bound to the task's WAL UUID so
-    recovery can verify the exact association before restoring.
+    Fail-closed on the pre-run baseline (W059): when checkpoints are enabled
+    and this is a mutating run, a snapshot failure raises
+    `CheckpointRequiredError` through the central helper so no edit can land
+    without a recovery point. Dry runs/review pass `required=False`; post-run
+    checkpoints stay best-effort but still go through the shared helper, which
+    cleans up any staged manifest on failure and never leaks orphans. The
+    checkpoint is bound to the task's WAL UUID so recovery can verify the
+    exact association before restoring.
     """
-    try:
-        mode = _loop_attr("checkpoint_mode", checkpoint_mode)(cfg)
-        title = _loop_attr("_task_title", _task_title)(task).strip()[:200] or "task"
-        wal_id = ""
-        journal = getattr(cfg, "_task_journal", None)
-        if journal is not None:
-            wal_id = str(getattr(journal, "wal_id", "") or "")
-        if phase == "pre":
-            entry = checkpoints_mod.ensure_pre_run_checkpoint(
-                root, f"baseline before {title}", mode=mode, wal_id=wal_id)
-        else:
-            entry = checkpoints_mod.create_checkpoint(
-                root, title, mode=mode, wal_id=wal_id)
-        if isinstance(entry, dict) and entry.get("id"):
-            _loop_attr("_journal_append", _journal_append)(cfg, "checkpoint", checkpoint_id=str(entry["id"]),
-                            phase=phase, mode=mode)
-        return entry
-    except Exception as e:
+    mode = _loop_attr("checkpoint_mode", checkpoint_mode)(cfg)
+    title = _loop_attr("_task_title", _task_title)(task).strip()[:200] or "task"
+    wal_id = ""
+    journal = getattr(cfg, "_task_journal", None)
+    if journal is not None:
+        wal_id = str(getattr(journal, "wal_id", "") or "")
+    enabled = bool(getattr(cfg, "checkpoints", True))
+
+    def _on_error(message: str) -> None:
         try:
-            workspace.log_event(root, f"checkpoint skipped: {e}", "WARN")
+            workspace.log_event(root, f"checkpoint skipped: {message}", "WARN")
         except Exception:
             pass
-        return None
+
+    if phase == "pre":
+        entry = checkpoints_mod.acquire_pre_run_checkpoint(
+            root, f"baseline before {title}", mode=mode, wal_id=wal_id,
+            enabled=enabled, require=required, on_error=_on_error)
+    else:
+        entry = checkpoints_mod.record_checkpoint(
+            root, title, mode=mode, wal_id=wal_id, enabled=enabled,
+            prefix="checkpoint", on_error=_on_error)
+    if isinstance(entry, dict) and entry.get("id"):
+        _loop_attr("_journal_append", _journal_append)(
+            cfg, "checkpoint", checkpoint_id=str(entry["id"]),
+            phase=phase, mode=mode)
+    return entry
 
 def _suggest_escalation(root, cfg, reason: str, *, pending: bool = False) -> None:
     """Record ONE escalation reason (the first wins) and surface it as an

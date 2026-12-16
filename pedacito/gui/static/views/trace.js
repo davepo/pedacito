@@ -225,6 +225,23 @@ function renderSpan(span, depth, ctx) {
     </li>`;
 }
 
+function incompleteBanner(d) {
+  if (!d) return null;
+  const malformed = num(d.malformed_count != null ? d.malformed_count : d.malformed_records);
+  const truncated = num(d.truncated_count != null ? d.truncated_count : d.truncated_records);
+  const incomplete = !!(d.incomplete || malformed || truncated);
+  if (!incomplete) return null;
+  const bits = [];
+  if (malformed) bits.push(malformed + ' ' + tt('malformed_records', 'malformed/truncated JSONL record(s)'));
+  if (truncated) bits.push(truncated + ' ' + tt('truncated_records', 'truncated at the log tail'));
+  return html`
+    <div id="traceIncomplete" class="note-box trace-incomplete" role="alert"
+         data-malformed-count=${malformed} data-truncated-count=${truncated}>
+      <b>${tt('incomplete_title', 'Incomplete trace data')}</b>
+      <span>${tt('incomplete_detail', 'Some event-log records could not be parsed and were skipped (not silently dropped); the valid spans below are still shown.')}${bits.length ? ' ' + bits.join(' · ') : ''}</span>
+    </div>`;
+}
+
 function runSummary(d) {
   const hit = d.kv_cache_hit_pct != null ? Number(d.kv_cache_hit_pct).toFixed(1) + '%' : '\u2014';
   const prefix = d.prefix_hash || d.prefix_boundary_idx != null;
@@ -315,6 +332,20 @@ function traceLoad() {
       const tr = Object.assign({}, j.trace);
       tr.spans = Array.isArray(tr.spans) ? tr.spans.slice() : [];
       tr.debug_report_ready = j.debug_report_ready !== false;
+      // W088: preserve the JSONL completeness diagnostics from either the
+      // nested trace payload or the top-level envelope; never hide truncation.
+      const malformed = Math.max(
+        num(tr.malformed_count != null ? tr.malformed_count : tr.malformed_records),
+        num(j.malformed_count != null ? j.malformed_count : j.malformed_records));
+      const truncated = Math.max(
+        num(tr.truncated_count != null ? tr.truncated_count : tr.truncated_records),
+        num(j.truncated_count != null ? j.truncated_count : j.truncated_records));
+      tr.malformed_count = malformed;
+      tr.truncated_count = truncated;
+      tr.malformed_records = malformed;
+      tr.truncated_records = truncated;
+      tr.total_lines = Math.max(num(tr.total_lines), num(j.total_lines));
+      tr.incomplete = !!(tr.incomplete || j.incomplete || malformed || truncated);
       t.data = tr;
       t.error = '';
     } else {
@@ -443,6 +474,7 @@ function TraceView() {
         ${!d && t.loading ? html`<div class="tip">${tt('loading', 'Loading the trace\u2026')}</div>` : null}
         ${!d && !t.loading ? html`<div class=${t.error ? 'note-box err' : 'tip'}>${t.error || tt('empty', 'No run recorded yet. Run a Task or Auto job and its trace appears here live.')}</div>` : null}
         ${d ? html`
+          ${incompleteBanner(d)}
           ${runSummary(d)}
           ${routingCard(d.routing)}
           ${thinkingPolicyCard(d.routing)}

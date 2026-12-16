@@ -188,7 +188,8 @@ def test_w001_w002_w017_w087_g5_runner_drawer(static_server: str):
     assert "isSensitiveCommand" in runner_src
     assert "truncatedChars" in runner_src
     assert "scrollHeight - el.scrollTop - el.clientHeight) < 40" in runner_src
-    assert "RUNNER.root" in runner_src
+    assert "RUNNERS = new Map()" in runner_src
+    assert "reattachRunnerRun" in runner_src
 
     with sync_playwright() as p:
         browser = p.chromium.launch()
@@ -245,11 +246,21 @@ def test_w001_w002_w017_w087_g5_runner_drawer(static_server: str):
                 const bannerText = banner ? banner.textContent : '';
                 const preText = document.querySelector('.runner-pre')?.textContent || '';
 
-                // Switch workspace to /proj/beta (W017): must isolate and clear /proj/alpha output
+                // Switch workspace to /proj/beta (W017): beta has no run; alpha state is retained
                 S.status.root = '/proj/beta';
                 mod.openRunnerDrawer();
-                const wraps = document.querySelectorAll('.runner-modal-wrap');
+                let wraps = document.querySelectorAll('.runner-modal-wrap');
                 const betaPre = wraps[wraps.length - 1].querySelector('.runner-pre');
+
+                // Switch back to /proj/alpha: output + Fix This Crash remain bound there
+                S.status.root = '/proj/alpha';
+                mod.openRunnerDrawer();
+                wraps = document.querySelectorAll('.runner-modal-wrap');
+                const alphaWrap = wraps[wraps.length - 1];
+                const alphaPre = alphaWrap.querySelector('.runner-pre');
+                const alphaFix = Array.from(alphaWrap.querySelectorAll('button'))
+                    .find((b) => /Fix This Crash/i.test(b.textContent || ''));
+                const alphaText = alphaPre ? alphaPre.textContent : '';
 
                 return {
                     histAfterScrub,
@@ -257,6 +268,9 @@ def test_w001_w002_w017_w087_g5_runner_drawer(static_server: str):
                     hasTail: preText.includes('TAIL_ERR'),
                     preLen: preText.length,
                     betaCleared: betaPre === null,
+                    alphaRetainedTail: alphaText.includes('TAIL_ERR'),
+                    alphaRetainedLen: alphaText.length,
+                    alphaFixVisible: !!alphaFix,
                 };
             }"""
         )
@@ -267,6 +281,9 @@ def test_w001_w002_w017_w087_g5_runner_drawer(static_server: str):
     assert res["hasTail"] is True
     assert res["preLen"] == 200000
     assert res["betaCleared"] is True
+    assert res["alphaRetainedTail"] is True
+    assert res["alphaRetainedLen"] == 200000
+    assert res["alphaFixVisible"] is True
 
 
 def test_w002_w087_runner_post_accept_history_legacy_scrub_and_crash_redaction(static_server: str):

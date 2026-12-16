@@ -12,7 +12,6 @@ answered in the chat, and reviews are signed off in the page.
 from __future__ import annotations
 
 import copy
-import ctypes
 import json
 import logging
 import re
@@ -36,7 +35,7 @@ from .. import session_ctx
 from .. import update as update_mod
 from ..agent import Agent
 from ..config import ConfigError
-from ..llm import CancelledError, LLMClient, LLMError
+from ..llm import BudgetExceeded, CancelledError, LLMClient, LLMError
 from ..llm.errors import RateLimitPausedError
 from .core import (REGISTRY, RUN_KINDS, STATE, Job, apply_thinking_override,
                    args_for, remember_recent, saved_thread_profile,
@@ -58,17 +57,389 @@ _EDIT_BLOCK_RE = re.compile(
 EMPTY_INDEX_MESSAGE = ("Index ready (0 files in workspace — run a Task or Auto "
                        "prompt to create files).")
 
+# WP-9208-B2: strict/advisory cost budget binding + receipt export for GUI runs.
+_BUDGET_REFUSAL_MARKERS = (
+    "strict cost cap",
+    "cost budget exhausted",
+    "cost budget spent",
+    "token budget spent",
+    "strict budget",
+    "budget ceiling",
+    "budget refused",
+    "worst-case bound cannot be reserved",
+    "output token bound",
+)
+
+
+def _budget_settings(cfg) -> tuple[bool, float, str]:
+    from .. import billing
+    strict = bool(getattr(cfg, "strict_cost_budget", False))
+    try:
+        cap = max(0.0, float(getattr(cfg, "max_cost", 0.0) or 0.0))
+    except (TypeError, ValueError):
+        cap = 0.0
+    if strict:
+        mode = billing.BUDGET_MODE_STRICT
+    elif cap > 0.0:
+        mode = billing.BUDGET_MODE_ADVISORY
+    else:
+        mode = "uncapped"
+    return strict, cap, mode
+
+
+def _budget_active(cfg) -> bool:
+    strict, cap, _mode = _budget_settings(cfg)
+    return bool(strict or cap > 0.0)
+
+
+def _is_budget_refusal_text(text) -> bool:
+    low = str(text or "").lower()
+    return any(marker in low for marker in _BUDGET_REFUSAL_MARKERS)
+
+
+class _JobBudgetScope:
+    """Bind a durable ``BillingLedger`` around one GUI run and export its receipt."""
+
+    def __init__(self, job: Job | None, cfg, root=None):
+        self.job = job
+        self.cfg = cfg
+        self.root = Path(root).expanduser() if root is not None else None
+        self.billing = None
+        self.ledger = None
+        self.active = False
+        self.strict = False
+        self.max_cost = 0.0
+        self.mode = "uncapped"
+        self.receipt_path: Path | None = None
+        self.root_task_id = ""
+        self.preflight_error = ""
+        self._ctx = None
+        self._closed = False
+        self._refused = False
+        self._exported = None
+
+    def __enter__(self):
+        from .. import billing
+        self.billing = billing
+        self.strict, self.max_cost, self.mode = _budget_settings(self.cfg)
+        self.active = bool(self.strict or self.max_cost > 0.0)
+        if not self.active:
+            return self
+        try:
+            self.ledger = billing.create_task_ledger(
+                None,
+                strict=self.strict,
+                max_cost_usd=self.max_cost,
+                workspace_root=self.root,
+            )
+        except OSError:
+            if self.strict:
+                raise
+            self.ledger = None
+        if self.ledger is not None:
+            self._ctx = billing.use_ledger(self.ledger, self.cfg)
+            self._ctx.__enter__()
+            self.root_task_id = str(
+                getattr(self.ledger, "root_task_id", "") or "")
+            if self.root is not None and self.root_task_id:
+                self.receipt_path = (
+                    self.root / ".pedacito" / "receipts"
+                    / f"{self.root_task_id}.json")
+            self.preflight_error = self._preflight_strict_unknown_pricing()
+        if self.job is not None:
+            try:
+                self.job._budget_scope = self
+                self.job.budget_mode = self.mode
+                self.job.budget_cap_usd = float(self.max_cost)
+                self.job.receipt_path = (
+                    str(self.receipt_path) if self.receipt_path else "")
+                self.job.budget_root_task_id = self.root_task_id
+            except (AttributeError, TypeError, ValueError):
+                pass
+        return self
+
+    def _preflight_strict_unknown_pricing(self) -> str:
+        billing = self.billing
+        if not self.strict or self.max_cost > 0.0:
+            return ""
+        try:
+            rates = billing.resolve_rates(
+                self.cfg,
+                wire_model=str(getattr(self.cfg, "model", "") or ""),
+            )
+        except Exception:
+            return ""
+        if (rates.billing_mode == billing.BILLING_METERED_API
+                and rates.price_status == billing.PRICE_STATUS_UNKNOWN):
+            return (
+                f"Strict cost cap: pricing for model '{rates.model}' at "
+                f"{rates.endpoint or 'endpoint'} is unknown, so a worst-case "
+                "bound cannot be reserved. Set explicit price_* fields for "
+                "this model or switch to advisory mode."
+            )
+        return ""
+
+    def guard(self) -> None:
+        if self.preflight_error:
+            from ..llm import BudgetExceeded
+            self._refused = True
+            raise BudgetExceeded(self.preflight_error)
+
+    def is_refusal(self, text=None) -> bool:
+        if self._refused:
+            return True
+        return text is not None and _is_budget_refusal_text(text)
+
+    def refusal_banner(self, detail: str) -> str:
+        from .. import i18n
+        lang = str(getattr(self.cfg, "language", "") or "") or None
+        key = ("cli.budget.refusal.strict" if self.mode == "strict"
+               else "cli.budget.refusal.advisory")
+        return i18n.t(key, lang=lang, message=str(detail or ""))
+
+    def export(self) -> dict:
+        if self.ledger is None:
+            return {}
+        try:
+            receipt = self.billing.export_receipt(
+                self.ledger, output_path=self.receipt_path)
+            self._exported = receipt
+            return receipt
+        except Exception as exc:
+            logger.debug("Could not export GUI cost receipt: %s", exc)
+            return {}
+
+    def _receipt(self) -> dict:
+        if self.ledger is None:
+            return {}
+        try:
+            return self.billing.export_receipt(self.ledger) or {}
+        except Exception:
+            return {}
+
+    def refused_attempts(self) -> int:
+        try:
+            return int((self._receipt().get("totals") or {}).get(
+                "refused_attempts") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def refusal_detail(self, result=None) -> str:
+        texts: list[str] = []
+        if isinstance(result, str):
+            texts.append(result)
+        elif result is not None:
+            for attr in ("reply", "error", "budget_reason", "summary"):
+                value = getattr(result, attr, None)
+                if value:
+                    texts.append(str(value))
+        for text in texts:
+            if not _is_budget_refusal_text(text):
+                continue
+            for segment in text.split("\n\n"):
+                seg = segment.strip().strip("[]").strip()
+                if seg and _is_budget_refusal_text(seg):
+                    return seg[:800]
+            return text.strip()[:800]
+        if self.preflight_error:
+            return self.preflight_error
+        receipt = self._receipt()
+        refused = [e for e in (receipt.get("entries") or [])
+                   if isinstance(e, dict) and e.get("status") == "refused"]
+        if refused:
+            entry = refused[-1]
+            reason = str(entry.get("reason") or "")
+            model = str(entry.get("model") or "")
+            endpoint = str(entry.get("endpoint") or "")
+            if reason == "unknown_pricing":
+                return (
+                    f"Strict cost cap: pricing for model '{model}' at "
+                    f"{endpoint or 'endpoint'} is unknown, so a worst-case "
+                    "bound cannot be reserved. Set explicit price_* fields "
+                    "for this model or switch to advisory mode.")
+            if reason == "unbounded_output":
+                return (
+                    "Strict cost cap: output token bound is unknown or "
+                    "non-positive, so worst-case cost cannot be reserved.")
+            if reason == "cap_exceeded":
+                return (
+                    "Strict cost cap: reserving this call would exceed the "
+                    f"${float(self.max_cost or 0.0):.4f} cap.")
+            if reason == "poisoned":
+                return (
+                    "Strict cost cap poisoned (prior call had unknown pricing "
+                    "or usage); refusing to continue on estimates.")
+        if self.strict:
+            return "Strict cost cap refused the run."
+        return "Cost budget refused the run (advisory estimate)."
+
+    def check_refusal(self, result=None) -> str:
+        if not self.active:
+            return ""
+        if self._refused:
+            return self.refusal_detail(result)
+        text_refused = False
+        texts: list[str] = []
+        if isinstance(result, str):
+            texts.append(result)
+        elif result is not None:
+            for attr in ("reply", "error", "budget_reason", "summary"):
+                value = getattr(result, attr, None)
+                if value:
+                    texts.append(str(value))
+        if any(_is_budget_refusal_text(t) for t in texts):
+            text_refused = True
+        if text_refused or self.refused_attempts() > 0:
+            self._refused = True
+            return self.refusal_detail(result)
+        return ""
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._closed:
+            return False
+        self._closed = True
+        try:
+            self.export()
+        finally:
+            if self._ctx is not None:
+                try:
+                    self._ctx.__exit__(None, None, None)
+                except Exception:
+                    pass
+                self._ctx = None
+            if self.job is not None:
+                try:
+                    self.job.receipt_path = (
+                        str(self.receipt_path) if self.receipt_path else "")
+                except (AttributeError, TypeError, ValueError):
+                    pass
+        return False
+
+
+def _job_budget_meta(job: Job | None) -> dict:
+    if job is None:
+        return {}
+    mode = str(getattr(job, "budget_mode", "") or "")
+    cap = getattr(job, "budget_cap_usd", 0.0)
+    receipt = str(getattr(job, "receipt_path", "") or "")
+    if not mode or mode == "uncapped":
+        return {}
+    out: dict = {
+        "budget_mode": mode,
+        "budget_cap_usd": float(cap or 0.0),
+    }
+    if receipt:
+        out["receipt_path"] = receipt
+    return out
+
+
 _PARKED_RATE_LIMITS: dict[str, dict] = {}
 _PARKED_RATE_LIMITS_LOCK = threading.RLock()
+
+
+def _clear_state_run_grants(state) -> None:
+    """W074: clear run-scoped grants at run end and pause/resume boundaries."""
+    if state is None:
+        return
+    clear_grants = getattr(state, "clear_run_grants", None)
+    if callable(clear_grants):
+        try:
+            clear_grants()
+        except Exception:
+            pass
+    else:
+        with state.lock:
+            run_allow = getattr(state, "run_allow", None)
+            if isinstance(run_allow, set):
+                run_allow.clear()
+
+
+def _rate_limit_provider(state) -> str:
+    """The provider named by the active rate-limit metadata, or ''."""
+    try:
+        rl = getattr(state, "rate_limit", None)
+    except Exception:
+        rl = None
+    if isinstance(rl, dict):
+        return str(rl.get("provider") or "")
+    return ""
+
+
+def _publish_rate_limit_resume(state, provider: str = "") -> None:
+    """Tell the page the backend rate-limit state cleared (card removal)."""
+    if state is None:
+        return
+    bus = getattr(state, "bus", None)
+    if bus is None:
+        return
+    try:
+        bus.publish("rate_limit_resume", provider=str(provider or ""))
+    except (OSError, ValueError, RuntimeError, AttributeError):
+        pass
+
+
+def _clear_state_rate_limit(state, provider: str = "") -> bool:
+    """Clear ``state.rate_limit`` and notify the page only when it was set."""
+    if state is None:
+        return False
+    try:
+        had = getattr(state, "rate_limit", None) is not None
+    except Exception:
+        had = False
+    clear = getattr(state, "clear_rate_limit", None)
+    if callable(clear):
+        try:
+            clear()
+        except Exception:
+            pass
+    if had:
+        _publish_rate_limit_resume(state, provider)
+    return had
+
+
+def _forget_job_cooldown(job) -> None:
+    """Release the stopped job's own shared-cooldown registration (R7V2-NEW-03).
+
+    Keyed by the job's exact ticket so unrelated credential slots (or a
+    sibling request still cooling on the same slot) stay intact."""
+    if job is None:
+        return
+    client = getattr(job, "client", None)
+    key = getattr(client, "_active_cooldown_key", None)
+    ticket = getattr(client, "_active_cooldown_ticket", None)
+    if not key or ticket is None:
+        return
+    try:
+        from ..llm import cooldowns as _cooldowns
+        _cooldowns.forget(key[0], key[1], ticket)
+    except Exception:
+        pass
+
+
+def _rate_limit_auto_enabled(target_state, job, fallback_cfg=None) -> bool:
+    """The user's live auto-resume preference (not the GUI-forced client flag)."""
+    if target_state is not None:
+        try:
+            with target_state.lock:
+                cfg = getattr(target_state, "cfg", None)
+                if cfg is not None:
+                    return bool(getattr(cfg, "auto_resume_rate_limits", False))
+        except Exception:
+            pass
+    if job is not None and hasattr(job, "_rate_limit_user_auto"):
+        try:
+            return bool(job._rate_limit_user_auto)
+        except Exception:
+            pass
+    return bool(getattr(fallback_cfg, "auto_resume_rate_limits", False))
 
 
 def cancel_parked_rate_limit(session_id: str) -> None:
     """Drop a parked prompt and clear its visible rate-limit countdown.
 
-    WP-9105 5C: the cooldown is NEVER replayed by re-running ``fn(job)``. This
-    hook only forgets the parked record (kept for callers that still invoke it
-    on Stop / session close) and clears the active countdown metadata so the
-    card disappears once the call is cancelled."""
+    W041: the cooldown is NEVER replayed by re-running ``fn(job)``. This hook
+    forgets any legacy parked record and clears the active countdown metadata
+    so the card disappears once the call is cancelled/closed."""
     with _PARKED_RATE_LIMITS_LOCK:
         record = _PARKED_RATE_LIMITS.pop(str(session_id), None)
     if record and record.get("timer") is not None:
@@ -80,25 +451,29 @@ def cancel_parked_rate_limit(session_id: str) -> None:
         except Exception:
             state = None
     if state is not None:
-        clear = getattr(state, "clear_rate_limit", None)
-        if callable(clear):
-            try:
-                clear()
-            except Exception:
-                pass
+        _clear_state_run_grants(state)
+        _clear_state_rate_limit(state)
 
 
 def set_auto_resume_rate_limits(target_state, enabled: bool) -> None:
-    """Update the active GUI config (no top-level replay) and mirror the
-    opt-in into the live countdown metadata so the card's toggle stays honest
-    across a reload. The actual in-place wait lives in
-    ``LLMClient._execute_with_retry`` (5A); this surface never re-runs the
-    task."""
+    """Update the active GUI auto-resume preference and wake a parked job.
+
+    W041: ``ctx.cfg.auto_resume_rate_limits`` keeps the configured user
+    preference, while the per-job pause hook parks the pending LLM call and
+    resumes it in place at the reset time (or immediately if the cooldown has
+    already elapsed). Toggling this on wakes the waiter; no top-level replay."""
     with target_state.lock:
         cfg = target_state.cfg
         if cfg is not None:
             cfg.auto_resume_rate_limits = bool(enabled)
         rl = target_state.rate_limit
+        job = target_state.job
+        if job is not None:
+            try:
+                job._rate_limit_user_auto = bool(enabled)
+            except Exception:
+                pass
+        wake = getattr(job, "_rate_limit_wake", None) if job is not None else None
     if isinstance(rl, dict):
         rl = dict(rl)
         rl["auto_resume"] = bool(enabled)
@@ -108,10 +483,110 @@ def set_auto_resume_rate_limits(target_state, enabled: bool) -> None:
                 setter(rl)
             except Exception:
                 pass
+    if enabled and wake is not None:
+        try:
+            wake.set()
+        except (RuntimeError, ValueError, AttributeError):
+            pass
+
+
+def _make_rate_limit_pause_hook(target_state, job, cfg):
+    """In-place GUI rate-limit pause/resume hook (W041, daemon parity).
+
+    The hook parks the pending LLM call (not the top-level job) on a
+    cooperative event/timer, mirrors the countdown into ``state.rate_limit`` so
+    the RateLimitCard stays honest across a reload, and resumes the same call
+    once the cooldown has elapsed and auto-resume is enabled. Stop/cancel sets
+    ``job.cancel_event`` and wakes the event; the hook returns False and the
+    client raises a cancelled error without retrying."""
+    def hook(provider: str, cred_id: str, reset_at: float,
+             retry_after_s: float, hard_quota: bool) -> bool:
+        provider = str(provider or "")
+        try:
+            reset_at = float(reset_at or 0.0)
+        except (TypeError, ValueError):
+            reset_at = 0.0
+        if reset_at <= 0.0:
+            reset_at = time.time() + max(0.0, float(retry_after_s or 0.0))
+        wake = getattr(job, "_rate_limit_wake", None)
+        if wake is None:
+            wake = threading.Event()
+            try:
+                job._rate_limit_wake = wake
+            except Exception:
+                pass
+        wake.clear()
+        _clear_state_run_grants(target_state)
+        auto_now = _rate_limit_auto_enabled(target_state, job, cfg)
+        fields = {
+            "provider": provider,
+            "retry_after_s": float(retry_after_s or 0.0),
+            "reset_at": reset_at,
+            "auto_resume": auto_now,
+            "credential_id": str(cred_id or ""),
+            "hard_quota": bool(hard_quota),
+            "job_id": job.id,
+        }
+        setter = getattr(target_state, "set_rate_limit", None)
+        if callable(setter):
+            try:
+                setter(fields)
+            except (OSError, ValueError, RuntimeError, AttributeError):
+                pass
+        reset_label = time.strftime("%H:%M:%S", time.localtime(reset_at))
+        if _owns_state(target_state, job):
+            try:
+                target_state.add_message(
+                    "system",
+                    f"Rate limited by {provider or 'provider'}; waiting until "
+                    f"{reset_label} for the provider cooldown to expire."
+                    + ("" if auto_now else
+                       " Auto-resume is off; enable it to continue "
+                       "automatically or press Stop."),
+                    kind="rate_limit_pause")
+            except (OSError, ValueError, RuntimeError, AttributeError):
+                pass
+            try:
+                target_state.bus.publish("rate_limit_pause", **fields)
+            except (OSError, ValueError, RuntimeError, AttributeError):
+                pass
+        while True:
+            if job.cancelled or job.cancel_event.is_set():
+                _clear_state_rate_limit(target_state, provider)
+                return False
+            with target_state.lock:
+                rl = target_state.rate_limit
+                live_reset = reset_at
+                if isinstance(rl, dict):
+                    try:
+                        candidate = float(rl.get("reset_at") or 0.0)
+                    except (TypeError, ValueError):
+                        candidate = 0.0
+                    if candidate > 0.0:
+                        live_reset = candidate
+                auto_now = _rate_limit_auto_enabled(
+                    target_state, job, cfg)
+            if auto_now and time.time() >= live_reset:
+                _clear_state_run_grants(target_state)
+                reval = getattr(target_state, "revalidate_policy_grants", None)
+                if callable(reval):
+                    try:
+                        reval()
+                    except Exception:
+                        pass
+                _clear_state_rate_limit(target_state, provider)
+                return True
+            wake.clear()
+            if auto_now and live_reset > 0.0:
+                timeout = min(0.25, max(0.01, live_reset - time.time()))
+            else:
+                timeout = 0.25
+            wake.wait(timeout)
+    return hook
 
 
 def _uninterruptible(fn, *args, **kwargs):
-    """Run a cleanup step to completion even if Stop injects KeyboardInterrupt."""
+    """Run a cleanup step to completion (Stop is cooperative, never injected)."""
     while True:
         try:
             return fn(*args, **kwargs)
@@ -186,6 +661,8 @@ def _is_llm_wait_phase(job: Job | None, target_state) -> bool:
     if job is None or not job.active:
         return False
     if job.kind not in RUN_KINDS or job.kind in _NON_LLM_KINDS:
+        return False
+    if getattr(target_state, "rate_limit", None) is not None:
         return False
     phase = str(getattr(target_state, "phase", "") or "").strip()
     if phase in _LOCAL_TOOL_PHASES:
@@ -419,6 +896,11 @@ def spawn(kind: str, title: str, fn, *, echo=None,
     job = target_state.begin_job(kind, title)
     if job is None:
         return None
+    try:
+        job._state = target_state
+        job._rate_limit_wake = threading.Event()
+    except Exception:
+        pass
     if echo is not None:
         try:
             echo()
@@ -476,7 +958,7 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                 fn(job)
             except KeyboardInterrupt:
                 job.terminal_status = "cancelled"
-                if _owns_state(target_state, job):
+                if _owns_state(target_state, job) and job.kind not in ("check", "check_model"):
                     target_state.add_message(
                         "system", "Stopped. Anything already written can be "
                         "undone with Restore (project menu).", kind="cancelled")
@@ -487,7 +969,7 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                 job.stop_reason = job.stop_reason or "Stopped by user"
                 job.stream_phase = "stopped"
                 job.terminal_status = "cancelled"
-                if _owns_state(target_state, job):
+                if _owns_state(target_state, job) and job.kind not in ("check", "check_model"):
                     target_state.add_message(
                         "system", "Stopped by user. Anything already written can "
                         "be undone with Restore (project menu).",
@@ -495,25 +977,23 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             except RateLimitPausedError as e:
                 err = str(e)
                 job.terminal_status = "blocked"
+                _clear_state_run_grants(target_state)
                 reset_at = e.reset_at or time.time() + e.retry_after_s
                 fields = {
                     "provider": e.provider,
                     "retry_after_s": e.retry_after_s,
                     "reset_at": reset_at,
-                    "auto_resume": bool(getattr(run_cfg,
-                                                "auto_resume_rate_limits",
-                                                False)),
+                    "auto_resume": _rate_limit_auto_enabled(
+                        target_state, job, run_cfg),
                     "credential_id": str(getattr(e, "credential_id", "") or ""),
                     "hard_quota": bool(getattr(e, "hard_quota", False)),
                     "job_id": job.id,
                 }
-                # WP-9105 5C: NEVER replay fn(job) from the top. Authorized
-                # auto-resume already waits in-place inside
-                # LLMClient._execute_with_retry() (5A); reaching this handler
-                # means auto_resume is off / hard quota / budget exceeded, so
-                # the surface only parks: store the countdown metadata for
-                # /api/state & /api/snapshot (RateLimitCard survives reload /
-                # tab switch) and stop. No timer re-runs the task.
+                # W041: NEVER replay fn(job) from the top. Authorized waits
+                # park/resume in-place inside the surface pause hook; reaching
+                # this handler means the call terminated (hard quota / retry
+                # cap / no resumable wait), so keep the countdown metadata for
+                # /api/state & /api/snapshot and show an honest terminal hint.
                 setter = getattr(target_state, "set_rate_limit", None)
                 if callable(setter):
                     try:
@@ -525,9 +1005,8 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                     target_state.add_message(
                         "system",
                         f"Rate limited by {e.provider or 'provider'}; task "
-                        f"paused until {reset_label}."
-                        + (" Auto-resume is enabled." if fields["auto_resume"]
-                           else " Enable auto-resume to continue automatically."),
+                        f"paused until {reset_label}. Re-run after the "
+                        "cooldown to continue.",
                         kind="rate_limit_pause")
                     try:
                         target_state.bus.publish("rate_limit_pause", **fields)
@@ -535,10 +1014,16 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                         logger.debug("Could not publish rate-limit pause event: %s", exc)
                         pass
             except (ConfigError, LLMError) as e:
-                err = str(e)
+                detail = str(e)
+                scope = getattr(job, "_budget_scope", None)
+                if scope is not None and scope.is_refusal(detail):
+                    err = scope.refusal_banner(detail)
+                else:
+                    err = detail
                 job.terminal_status = "failed"
                 if _owns_state(target_state, job):
-                    target_state.add_message("error", err)
+                    target_state.add_message(
+                        "error", err, **_job_budget_meta(job))
                     record_turn_failure(error=err)
             except SystemExit as e:
                 # index.build signals a fatal condition (e.g. the model cannot
@@ -582,14 +1067,14 @@ def spawn(kind: str, title: str, fn, *, echo=None,
             if _owns_state(target_state, job):
                 _uninterruptible(_merge_client_usage, STATE.client, job.client)
                 _uninterruptible(STATE.end_job, job, err)
-            # WP-9105 5C: clear the rate-limit countdown on any non-parked
-            # settle (resume / complete / cancel). A blocked run keeps it so
-            # the card stays visible for a manual re-run or an auto-resume
-            # toggle.
+            _uninterruptible(_clear_state_run_grants, target_state)
+            # W041: clear the rate-limit countdown on any non-parked settle
+            # (resume / complete / cancel) and tell the page immediately. A
+            # terminal blocked run keeps it visible until Stop/new run.
             if job.terminal_status != "blocked":
-                clear = getattr(target_state, "clear_rate_limit", None)
-                if callable(clear):
-                    _uninterruptible(clear)
+                provider = _rate_limit_provider(target_state)
+                _uninterruptible(_clear_state_rate_limit,
+                                 target_state, provider)
             # Auto-fire the next queued prompt ONLY when this run settled as a
             # clean success (WP-9103 item 7). A Stop (cancelled), a failed Auto,
             # a blocked or a partial run never auto-drains: the queued items stay
@@ -988,6 +1473,37 @@ def _attach_prior_turn_failure(cfg) -> str:
     return note
 
 
+def _align_default_thinking(cfg, task_text: str = "", route: str = "") -> None:
+    """Resolve GUI ``default`` thinking to the canonical level the orchestrator
+    / trace reports so outbound wire payloads never emit legacy union keys."""
+    if cfg is None:
+        return
+    tl = str(getattr(cfg, "thinking_level", "default") or "default").strip().lower()
+    if tl != "default":
+        return
+    try:
+        from .. import thinking as thinking_mod
+        dec = thinking_mod.resolve_orchestrator_thinking(
+            cfg, task_text or "", route=route or "")
+        eff = str(getattr(dec, "effective_level", "") or "").strip().lower()
+        if eff in ("off", "on", "low", "medium", "high", "xhigh"):
+            cfg.thinking_level = eff
+            cfg.disable_thinking = (eff == "off")
+            cfg.reasoning_effort = (
+                "max" if eff == "xhigh" else ("default" if eff == "on" else eff)
+            )
+            sources = getattr(cfg, "sources", None)
+            if isinstance(sources, dict):
+                sources["thinking_level"] = "GUI Thinking default"
+                sources["disable_thinking"] = "GUI Thinking default"
+                sources["reasoning_effort"] = "GUI Thinking default"
+        elif bool(getattr(cfg, "disable_thinking", False)):
+            cfg.thinking_level = "off"
+            cfg.reasoning_effort = "none"
+    except Exception:
+        pass
+
+
 def _begin_turn(cfg) -> str:
     """Start a fresh turn: capture the prior failure as follow-up context and
     reset the ledger so it only ever reflects the turn that just finished."""
@@ -1010,6 +1526,12 @@ def _escalation_blocked(cfg, root, opts: dict, to_route: str) -> str:
     if previous != "ask" or to_route not in ("task", "auto"):
         return ""
     from .. import policy as policy_mod
+    reval = getattr(STATE, "revalidate_policy_grants", None)
+    if callable(reval):
+        try:
+            reval(cfg, root)
+        except Exception:
+            pass
     try:
         engine = policy_mod.PolicyEngine(cfg, root=root)
         decision = engine.evaluate_escalation(
@@ -1043,7 +1565,11 @@ def _escalation_blocked(cfg, root, opts: dict, to_route: str) -> str:
 
 def _notify_job(job: Job, err: str, cfg, project: str, sid: str) -> None:
     """Finished, failed or budget-stopped run: every notification channel.
-    A run the user stopped is not news; the dispatch never raises."""
+    A run the user stopped is not news; the dispatch never raises.
+
+    Privacy (W020): by default only the generic localized status heading is
+    sent — never raw error text, the task title, project name or session ID.
+    Explicit `notify_detailed` opt-in restores redacted details."""
     if job.kind not in RUN_KINDS or job.cancelled:
         return
     try:
@@ -1052,9 +1578,12 @@ def _notify_job(job: Job, err: str, cfg, project: str, sid: str) -> None:
         event = ("budget" if "budget exceeded" in err
                  else "failed" if err or status in ("failed", "blocked", "partial")
                  else "done")
-        detail = err or job.title
+        detailed = notify_mod.notifications_detailed(cfg)
+        detail = (err or job.title) if detailed else ""
         note = notify_mod.make_notification(
-            event, detail, session_id=sid, project=project)
+            event, detail,
+            session_id=(sid if detailed else ""),
+            project=(project if detailed else ""))
         notify_mod.dispatch_async(cfg, note, gui_sink=STATE.notify_gui)
     except _GUI_JOB_ERRORS as exc:
         logger.debug("Could not dispatch job notification: %s", exc)
@@ -1062,54 +1591,84 @@ def _notify_job(job: Job, err: str, cfg, project: str, sid: str) -> None:
 
 
 def stop_job(force: bool = False) -> bool:
-    """Ask the running job to stop. The model client is told to drop an
-    in-flight stream, all blocked wait events (_perm_slots, _answers, review)
-    are woken immediately, and a KeyboardInterrupt is raised in the worker.
+    """Ask the running job to stop cooperatively.
 
-    If a cancelled job stays wedged past `_MANUAL_FORCE_CANCEL_S` (or `force`
-    is True), a subsequent Stop detaches the job slot so Stop and the
-    composer never remain permanently disabled.
+    Stop only sets ``cancel_event`` (which aborts cancellable HTTP/stream I/O
+    and any rate-limit pause wait), tells the model client to close its live
+    socket, clears the visible rate-limit card, and wakes agent waiters
+    (_perm_slots, _answers, review). It NEVER injects an asynchronous
+    KeyboardInterrupt into the worker thread, so a multi-file edit, checkpoint
+    or WAL write is never interrupted mid-transaction. If a cancelled job stays
+    wedged past ``_MANUAL_FORCE_CANCEL_S`` (or ``force`` is True), a subsequent
+    Stop detaches the job slot so Stop and the composer never remain disabled.
     """
     now = time.time()
+    job = None
+    force_target = None
+    client = None
+    rate_provider = ""
+    clear_rate = False
     with STATE.lock:
         job = STATE.job
+        rl = getattr(STATE, "rate_limit", None)
+        if isinstance(rl, dict):
+            rate_provider = str(rl.get("provider") or "")
+        clear_rate = rl is not None
         if job is None or not job.active:
-            # WP-9105 5C: a parked/blocked job is no longer active, but Stop
-            # must still clear the visible rate-limit countdown card.
-            clear = getattr(STATE, "clear_rate_limit", None)
-            if callable(clear):
-                try:
-                    clear()
-                except Exception:
-                    pass
-            return False
-        if job.cancelled:
-            cancelled_at = float(getattr(job, "cancelled_at", 0.0) or 0.0)
-            if not force and (not cancelled_at or (now - cancelled_at) < _MANUAL_FORCE_CANCEL_S):
-                return False
-            force_target = job
+            if clear_rate:
+                clear = getattr(STATE, "clear_rate_limit", None)
+                if callable(clear):
+                    try:
+                        clear()
+                    except Exception:
+                        pass
+            job = None
         else:
-            force_target = None
-            job.cancelled = True
-            job.cancelled_at = now
-            job.stop_reason = "Stopped by user"
-            job.stream_phase = "stopped"
-            event = getattr(job, "cancel_event", None)
-            if event is not None:
-                try:
-                    event.set()
-                except (RuntimeError, ValueError, AttributeError) as exc:
-                    logger.debug("Could not signal job cancellation event: %s", exc)
-            client = getattr(job, "client", None)
-            if client is not None and hasattr(client, "cancel_event"):
-                try:
-                    client.cancel_event = event
-                except (AttributeError, TypeError, ValueError) as exc:
-                    logger.debug("Could not attach cancellation event to client: %s", exc)
-            thread = job.thread
-            if thread is not None and thread.is_alive() and thread.ident:
-                ctypes.pythonapi.PyThreadState_SetAsyncExc(
-                    ctypes.c_ulong(thread.ident), ctypes.py_object(KeyboardInterrupt))
+            if job.cancelled:
+                cancelled_at = float(getattr(job, "cancelled_at", 0.0) or 0.0)
+                if not force and (not cancelled_at or (now - cancelled_at) < _MANUAL_FORCE_CANCEL_S):
+                    return False
+                force_target = job
+            else:
+                force_target = None
+                job.cancelled = True
+                job.cancelled_at = now
+                job.stop_reason = "Stopped by user"
+                job.stream_phase = "stopped"
+                event = getattr(job, "cancel_event", None)
+                if event is not None:
+                    try:
+                        event.set()
+                    except (RuntimeError, ValueError, AttributeError) as exc:
+                        logger.debug("Could not signal job cancellation event: %s", exc)
+                # W041: wake a parked rate-limit hook immediately; it observes
+                # cancel_event and returns False without sending another call.
+                wake = getattr(job, "_rate_limit_wake", None)
+                if wake is not None:
+                    try:
+                        wake.set()
+                    except (RuntimeError, ValueError, AttributeError):
+                        pass
+                client = getattr(job, "client", None)
+                if client is not None and hasattr(client, "cancel_event"):
+                    try:
+                        client.cancel_event = event
+                    except (AttributeError, TypeError, ValueError) as exc:
+                        logger.debug("Could not attach cancellation event to client: %s", exc)
+            if clear_rate:
+                clear = getattr(STATE, "clear_rate_limit", None)
+                if callable(clear):
+                    try:
+                        clear()
+                    except Exception:
+                        pass
+    if job is None:
+        if clear_rate:
+            _publish_rate_limit_resume(STATE, rate_provider)
+        return False
+    _forget_job_cooldown(job)
+    if clear_rate:
+        _publish_rate_limit_resume(STATE, rate_provider)
     if force_target is not None:
         return STATE.force_end_cancelled_job(force_target)
     try:
@@ -1175,6 +1734,7 @@ def _job_inline_meta(job: Job | None) -> dict:
         out["tool_timeline"] = tl
     if subs:
         out["subagents"] = subs
+    out.update(_job_budget_meta(job))
     return out
 
 
@@ -1588,6 +2148,13 @@ class _Feed:
         elif kind == "rate_limit_resume":
             # WP-9105 5C: the in-place cooldown finished and the call resumed;
             # clear the card immediately (not only when the whole job ends).
+            _clear_state_run_grants(STATE)
+            reval = getattr(STATE, "revalidate_policy_grants", None)
+            if callable(reval):
+                try:
+                    reval()
+                except Exception:
+                    pass
             clear = getattr(STATE, "clear_rate_limit", None)
             if callable(clear):
                 try:
@@ -1600,6 +2167,7 @@ class _Feed:
             # /api/state & /api/snapshot carry the same card a reload would
             # rebuild, and forward the typed event to the page for the live
             # tick. `phase == "waiting"` events arrive once per 0.25s slice.
+            _clear_state_run_grants(STATE)
             fields = {
                 "provider": str(f.get("provider") or ""),
                 "reset_at": float(f.get("reset_at") or 0.0),
@@ -1644,7 +2212,13 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
     unwinds after a newer job claimed the slot never releases the newer job's
     workspace lock nor restores the shared client/agent/cfg it no longer owns.
     """
-    target_state = target_state if target_state is not None else STATE
+    target_state = (target_state if target_state is not None
+                    else getattr(job, "_state", STATE))
+    if target_state is not None and hasattr(target_state, "_resolve"):
+        try:
+            target_state = target_state._resolve()
+        except Exception:
+            pass
     cfg, client, root = p.cfg, p.client, p.root
     if cfg is not None and cfg is STATE.cfg:
         cfg = session_ctx.clone_config(cfg)
@@ -1728,6 +2302,47 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
     had = {k: cfg.__dict__.get(k, _MISSING)
            for k in ("_steer", "_interactive", "_ask_user", "_cancel_event")}
     cfg._cancel_event = job.cancel_event
+    saved_gui_pause_hook = _MISSING
+    saved_auto_resume = _MISSING
+    saved_client_pause_hook = _MISSING
+    saved_inline_auth = _MISSING
+    gui_pause_hook = None
+    if cfg is not None:
+        user_auto = _rate_limit_auto_enabled(target_state, job, cfg)
+        try:
+            job._rate_limit_user_auto = user_auto
+        except Exception:
+            pass
+        saved_gui_pause_hook = cfg.__dict__.get(
+            "_rate_limit_pause_hook", _MISSING)
+        saved_auto_resume = getattr(
+            cfg, "auto_resume_rate_limits", _MISSING)
+        gui_pause_hook = _make_rate_limit_pause_hook(target_state, job, cfg)
+        try:
+            cfg._rate_limit_pause_hook = gui_pause_hook
+            # W041: the GUI hook parks/resumes long cooldowns cooperatively and
+            # reads the live user preference itself, so the client must always
+            # reach the hook (auto-resume off still parks until toggled on/Stop).
+            cfg.auto_resume_rate_limits = True
+        except (AttributeError, TypeError, ValueError) as exc:
+            logger.debug("Could not install GUI rate-limit pause hook: %s", exc)
+            pass
+    if client is not None and gui_pause_hook is not None:
+        saved_client_pause_hook = getattr(
+            client, "_rate_limit_pause_hook", _MISSING)
+        try:
+            client._rate_limit_pause_hook = gui_pause_hook
+        except (AttributeError, TypeError, ValueError):
+            pass
+        saved_inline_auth = getattr(
+            client, "_in_place_wait_authorized", _MISSING)
+        if callable(saved_inline_auth):
+            def _gui_no_inline_rate_wait(_retry_after_s):
+                return False
+            try:
+                client._in_place_wait_authorized = _gui_no_inline_rate_wait
+            except (AttributeError, TypeError, ValueError):
+                saved_inline_auth = _MISSING
     if interactive:
         cfg._interactive = True
         cfg._ask_user = STATE.ask_user
@@ -1786,6 +2401,34 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
                     cfg.__dict__.pop(k, None)
                 else:
                     cfg.__dict__[k] = v
+            if saved_gui_pause_hook is _MISSING:
+                cfg.__dict__.pop("_rate_limit_pause_hook", None)
+            else:
+                try:
+                    cfg._rate_limit_pause_hook = saved_gui_pause_hook
+                except (AttributeError, TypeError, ValueError):
+                    pass
+            if saved_auto_resume is not _MISSING:
+                try:
+                    cfg.auto_resume_rate_limits = saved_auto_resume
+                except (AttributeError, TypeError, ValueError):
+                    pass
+            if client is not None:
+                if saved_client_pause_hook is _MISSING:
+                    try:
+                        delattr(client, "_rate_limit_pause_hook")
+                    except (AttributeError, TypeError):
+                        pass
+                else:
+                    try:
+                        client._rate_limit_pause_hook = saved_client_pause_hook
+                    except (AttributeError, TypeError, ValueError):
+                        pass
+                if saved_inline_auth is not _MISSING:
+                    try:
+                        client._in_place_wait_authorized = saved_inline_auth
+                    except (AttributeError, TypeError, ValueError):
+                        pass
 
         owns = _owns_state(target_state, job)
         if owns:
@@ -1921,6 +2564,10 @@ def _evict_other_servers(cfg) -> None:
     The handshake is a no-op with one server, with `auto_evict_servers` off,
     or when every other server is asleep. It runs in the job's worker thread,
     so a slow unload never blocks the page."""
+    if _budget_active(cfg):
+        # WP-9208-B2: a budgeted/strict run must not make pre-budget server
+        # probes before its own ledger-bound calls; skip eviction handshake.
+        return
     try:
         from .. import servers
         result = servers.evict_other_local_servers(
@@ -2340,14 +2987,21 @@ def open_project(path: str, profile: str, announce: bool = True,
     if active_job is not None and active_job.cancel_event.is_set():
         raise CancelledError("Stopped by user")
     if announce and owns:
-        bits = [f"model {cfg.model}"]
-        if cfg.active_profile:
-            bits.insert(0, f"profile {cfg.active_profile}")
-        state = (f"index: {len(idx.files)} files" if idx is not None
-                 else "no index yet")
-        STATE.add_message("system", f"Opened {root} \u2014 {', '.join(bits)}; "
-                          f"{state}.", kind="opened",
-                          needs_index=idx is None)
+        root_str = str(root)
+        already_opened = any(
+            str((m or {}).get("kind") or "") == "opened"
+            and root_str in str((m or {}).get("text") or "")
+            for m in STATE.messages_snapshot()
+        )
+        if not already_opened:
+            bits = [f"model {cfg.model}"]
+            if cfg.active_profile:
+                bits.insert(0, f"profile {cfg.active_profile}")
+            state = (f"index: {len(idx.files)} files" if idx is not None
+                     else "no index yet")
+            STATE.add_message("system", f"Opened {root} \u2014 {', '.join(bits)}; "
+                              f"{state}.", kind="opened",
+                              needs_index=idx is None)
         if migration_note:
             STATE.add_message("system", migration_note, kind="system")
 
@@ -3666,6 +4320,8 @@ def run_arena(job: Job, opts: dict) -> None:
 
 def _security_post_run(root, cfg, files=None) -> None:
     """Refresh and announce the non-blocking workspace security banner."""
+    with STATE.lock:
+        STATE.index_gen += 1
     try:
         status = security_mod.security_status(
             root, cfg, files=files, use_cache=False)
@@ -3703,6 +4359,7 @@ def run_task(job: Job, opts: dict) -> None:
     _set_pinned_refs(cfg, opts)
     _report_pin_preflight(task, p.idx or root, cfg)
     _apply_execution_mode(cfg, opts)
+    _align_default_thinking(cfg, task, route="task")
     # E-03 + LH1: carry prior failure ledger AND bounded active-branch history.
     _begin_turn(cfg)
     _attach_conversation_context(
@@ -3738,7 +4395,9 @@ def run_task(job: Job, opts: dict) -> None:
     if "creative" in opts:
         cfg.creative_mode = bool(opts.get("creative"))
     try:
-        with session(p, job, interactive=True, lock=apply) as feed:
+        with session(p, job, interactive=True, lock=apply) as feed, \
+                _JobBudgetScope(job, cfg, root) as budget:
+            budget.guard()
             # WP-8102: session() installed a per-job client on `p`; use it (not
             # the shared client captured above) so streaming/cancel/stats are
             # this job's alone.
@@ -3746,7 +4405,8 @@ def run_task(job: Job, opts: dict) -> None:
             if opts.get("reindex"):
                 _refresh_index(p)
                 p.agent.index = STATE.idx
-            client.warmup()
+            if not _budget_active(cfg):
+                client.warmup()
             idx = STATE.idx
             want_plan = plan_pref == "always" or (
                 plan_pref == "auto" and plan_mod.should_plan(task, idx, cfg))
@@ -3765,6 +4425,9 @@ def run_task(job: Job, opts: dict) -> None:
                     if images and hasattr(cfg, "_task_images"):
                         delattr(cfg, "_task_images")
                 _note_plan_dir(root, started)
+                detail = budget.check_refusal()
+                if detail:
+                    raise BudgetExceeded(detail)
                 if apply:
                     _refresh_index(p)
                 feed.end_stream()
@@ -3779,6 +4442,23 @@ def run_task(job: Job, opts: dict) -> None:
             tr = loop.run_task(root, cfg, client, p.agent, idx, task,
                                apply=apply, review=reviewing,
                                images=images or None)
+            # Check Stop right after the commit window (R1 cooperative Stop):
+            # an atomic batch already in flight finishes safely (never
+            # interrupted mid-transaction), but the outcome must be reported
+            # honestly as cancelled -- not as a silent success -- noting any
+            # committed files that Restore can undo.
+            if job.cancel_event.is_set() or job.cancelled:
+                if getattr(tr, "idx", None) is not None:
+                    _swap_index(tr.idx)
+                if apply:
+                    _refresh_index(p)
+                feed.end_stream()
+                _note_cancelled_after_commit(
+                    job, _committed_files_from_result(tr))
+                return
+            detail = budget.check_refusal(tr)
+            if detail:
+                raise BudgetExceeded(detail)
             _swap_index(tr.idx)
             if apply:
                 # Pick up anything the run created beyond its edit results
@@ -3831,6 +4511,48 @@ def _usage_stats(client) -> dict:
     if run is not None and run.calls:
         out.update(run.summary())
     return out
+
+
+def _committed_files_from_result(tr) -> list[str]:
+    """Files a completed task result reports as successfully written."""
+    files: list[str] = []
+    for r in (getattr(tr, "results", None) or []):
+        if getattr(r, "ok", False):
+            name = str(getattr(r, "file", "") or "")
+            if name and name not in files:
+                files.append(name)
+    if not files:
+        for name in (getattr(tr, "changed", None) or []):
+            name = str(name or "")
+            if name and name not in files:
+                files.append(name)
+    return files
+
+
+def _note_cancelled_after_commit(job: Job, files: list[str] | None = None) -> None:
+    """Record an honest cancelled outcome after a commit already finished.
+
+    The atomic batch is never interrupted mid-transaction; when Stop lands in
+    its commit window we let it complete safely and then report cancelled,
+    naming committed files Restore can undo."""
+    job.terminal_status = "cancelled"
+    job.stop_reason = job.stop_reason or "Stopped by user"
+    job.stream_phase = "stopped"
+    names = [str(f) for f in (files or []) if str(f)]
+    shown = ", ".join(names[:8])
+    if len(names) > 8:
+        shown += f", ... (+{len(names) - 8} more)"
+    if names:
+        note = (
+            f"Cancelled after the atomic edit batch committed "
+            f"{len(names)} file(s) ({shown}). Nothing further was applied; "
+            "the committed files can be undone with Restore (project menu).")
+    else:
+        note = (
+            "Cancelled after the edit batch finished. Anything already "
+            "written can be undone with Restore (project menu).")
+    if _owns_state(STATE, job):
+        STATE.add_message("system", note, kind="cancelled")
 
 
 def _post_task_result(tr, client, reviewing: bool, opts: dict | None = None,
@@ -3901,6 +4623,7 @@ def run_explain(job: Job, opts: dict) -> None:
     if p.agent is not None:
         _report_pin_preflight(question, p.idx or p.root, p.cfg)
     _record_resolved_route(p.cfg, "ask")
+    _align_default_thinking(p.cfg, question, route="ask")
     # E-03: a follow-up question in the same thread sees the prior failure.
     prior_note = _begin_turn(p.cfg)
     if prior_note:
@@ -3919,8 +4642,11 @@ def run_explain(job: Job, opts: dict) -> None:
         priority=leases_mod.LeasePriority.NORMAL,
         cancel_event=job.cancel_event)
     _evict_other_servers(p.cfg)
-    with session(p, job, interactive=False, lock=False) as feed, lease:
-        p.client.warmup()
+    with session(p, job, interactive=False, lock=False) as feed, lease, \
+            _JobBudgetScope(job, p.cfg, p.root) as budget:
+        budget.guard()
+        if not _budget_active(p.cfg):
+            p.client.warmup()
         if p.agent is not None:
             answer = explain_mod.answer(
                 p.agent, question, verbose=True, stream=True,
@@ -3966,6 +4692,9 @@ def run_explain(job: Job, opts: dict) -> None:
             answer = p.client.chat(
                 messages,
                 max_tokens=p.cfg.max_tokens_answer, stream=True)
+        detail = budget.check_refusal(answer)
+        if detail:
+            raise BudgetExceeded(detail)
     text = (answer or "").strip()
     if not text and feed.stream_mid:
         text = STATE.message_text(feed.stream_mid).strip()
@@ -4115,6 +4844,7 @@ def run_auto(job: Job, opts: dict) -> None:
     if goal:
         _report_pin_preflight(goal, p.idx or root, cfg)
     _apply_execution_mode(cfg, opts)
+    _align_default_thinking(cfg, goal or plan_file, route="auto" if apply else "plan")
     # E-03 + LH1: carry prior failure ledger AND bounded active-branch history.
     _begin_turn(cfg)
     _attach_conversation_context(
@@ -4191,10 +4921,16 @@ def run_auto(job: Job, opts: dict) -> None:
     if images:
         cfg._task_images = list(images)
     try:
-        with session(p, job, interactive=False, lock=apply) as feed:
+        with session(p, job, interactive=False, lock=apply) as feed, \
+                _JobBudgetScope(job, cfg, root) as budget:
+            budget.guard()
             client = p.client      # per-job client installed by session()
-            client.warmup()
+            if not _budget_active(cfg):
+                client.warmup()
             code = cli_mod._cmd_auto(ns, cfg, client, STATE.idx, root)
+            detail = budget.check_refusal()
+            if detail:
+                raise BudgetExceeded(detail)
             feed.end_stream()
     finally:
         if images and hasattr(cfg, "_task_images"):
@@ -4223,6 +4959,11 @@ def run_auto(job: Job, opts: dict) -> None:
         _refresh_index(p)
         git_status = gitinfo.status(root)
         changed = _auto_changed_files(root, before_backups, before_git, git_status)
+    if apply and changed and (job.cancel_event.is_set() or job.cancelled):
+        _note_cancelled_after_commit(job, changed)
+        if _owns_state(STATE, job):
+            _security_post_run(root, cfg, files=changed or None)
+        return
     done, total = plan_progress(plan_path)
     # U-03: surface the exact `gate_plan()` blockers in the result card (and
     # the Plan tab banner) instead of a bare "see the Plan tab and terminal".
@@ -4345,7 +5086,7 @@ def run_new(job: Job, opts: dict) -> None:
         # session log opens on the very conversation that builds it.
         target.mkdir(parents=True, exist_ok=True)
         transcript = STATE.messages_snapshot()
-        open_project(str(target), profile, announce=False)
+        open_project(str(target), profile, announce=False, job=job)
         STATE.carry_transcript(transcript, title=spec_text)
         job.project_root = str(target)
         with STATE.lock:

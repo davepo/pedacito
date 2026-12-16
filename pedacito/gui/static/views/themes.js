@@ -284,6 +284,26 @@ function buildThemeManagerUI(initial, st, callbacks) {
   return { grid, nameInp, delBtn, say, syncInputs, clear };
 }
 
+function showThemeConflictDialog(j, sentRevision, onReload) {
+  const expected = (j && j.expected_revision) || sentRevision || '';
+  const current = (j && j.current_revision) || '';
+  const revNote = (expected || current)
+    ? ' (' + (expected ? expected.slice(0, 8) : '?') + ' \u2192 ' + (current ? current.slice(0, 8) : '?') + ')'
+    : '';
+  const detail = (j && j.detail) || PDC.t('settings.conflict.detail', null,
+    'The config file changed since you loaded it. Reload before saving.');
+  const body = h('div', { id: 'settingsConflictDialog' },
+    h('p', { id: 'settingsConflictDetail', style: 'white-space:pre-wrap;margin:0 0 8px',
+      text: detail + revNote }),
+    h('p', { class: 'muted small-text', style: 'margin:0',
+      text: PDC.t('settings.conflict.hint', null,
+        'Another window or tab saved a newer config. Reload to get the latest values, then reapply your edit.') }));
+  PDC.modal(PDC.t('settings.conflict.title', null, 'Settings conflict'), body, [
+    { label: PDC.t('settings.conflict.reload', null, 'Reload'), primary: true, noPersona: true,
+      onclick: () => { if (onReload) onReload(); } },
+  ], { narrow: true });
+}
+
 export {
   THEME_FIELDS,
   THEME_TOKEN_KEYS,
@@ -292,6 +312,7 @@ export {
   clearThemeTokens,
   expandThemeHex,
   openThemeManagerModal,
+  showThemeConflictDialog,
   themeContrast,
   themeCssProperties,
 };

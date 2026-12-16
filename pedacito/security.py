@@ -865,6 +865,32 @@ def _broker_key(key: str) -> str:
     return text
 
 
+def mode_escalation_scope_key(
+    raw_key: str,
+    setting_key: str = "",
+    project_root: str = "",
+) -> str:
+    """Canonical grant key for `CAT_MODE_ESCALATION` (R1-NEW-04).
+
+    Write-escalation (`setting_key="allow_write"` or `allow_write:<action>:...`)
+    scopes to the capability within `project_root` rather than a single file,
+    so 'Allow for Session' covers subsequent files in the same project/session
+    without over-broadening into unrelated capabilities or other projects.
+    """
+    raw = str(raw_key or "").strip()
+    if raw.startswith("mode_escalation:") or raw.startswith("sha256:"):
+        return raw
+    setting = str(setting_key or "").strip()
+    if setting:
+        scope = setting
+    elif raw.startswith(("allow_write:", "allow_screenshots:", "allow_browser:")):
+        scope = raw.split(":", 1)[0]
+    else:
+        scope = raw or CAT_MODE_ESCALATION
+    norm_root = normalize_project_root(project_root) if project_root else ""
+    return f"mode_escalation:{scope}@{norm_root}" if norm_root else f"mode_escalation:{scope}"
+
+
 class SessionPermissionBroker:
     """Isolated permission broker scoped strictly to one `session_id`.
 
@@ -887,14 +913,20 @@ class SessionPermissionBroker:
         cancel_event: threading.Event | None = None,
         event_bus: Any = None,
         interactive: bool = False,
+        cfg: Any = None,
+        root: Path | str | None = None,
     ) -> None:
         self.session_id = str(session_id)
         self._responder = responder
         self.timeout_s = float(timeout_s)
-        self.approval_policy = str(approval_policy or "ask").strip().lower()
+        self._base_approval_policy = str(approval_policy or "ask").strip().lower()
+        self.approval_policy = self._base_approval_policy
         self._cancel_event = cancel_event
         self._event_bus = event_bus
         self._interactive = bool(interactive)
+        self._cfg = cfg
+        self._root = Path(root) if root is not None else None
+        self._policy_fingerprint: str | None = None
         self._lock = threading.RLock()
         self._slots: dict[tuple[str, str], dict[str, Any]] = {}
         self._seq = 0
@@ -910,6 +942,8 @@ class SessionPermissionBroker:
         # request is approved, so WP-8502b can scope the dynamic sandbox to the
         # exact ports granted this run.
         self._local_service_ports: set[int] = set()
+        if self._cfg is not None or self._root is not None:
+            self.revalidate_policy(self._cfg, self._root)
 
     def _emit(self, kind: str, **fields: Any) -> None:
         bus = self._event_bus
@@ -1043,17 +1077,21 @@ class SessionPermissionBroker:
         risk_level = str(info.get("risk_level") or "medium")
         reason = str(info.get("reason") or "")
         raw_key = str(info.get("key") or detail or "")
+        setting_key = str(info.get("setting_key") or "")
+        project_root = normalize_project_root(info.get("project_root") or "")
         # An external read/write key is a resolved filesystem path; a local
         # service key carries the exact CLI and loopback port(s). Hashing any of
         # these would break the containment checks below, so they stay raw.
-        key = raw_key if category in (
-            CAT_EXTERNAL_READ, CAT_EXTERNAL_WRITE,
-            CAT_LOCAL_SERVICE) else _broker_key(raw_key)
-        setting_key = str(info.get("setting_key") or "")
+        if category in (CAT_EXTERNAL_READ, CAT_EXTERNAL_WRITE, CAT_LOCAL_SERVICE):
+            key = raw_key
+        elif category == CAT_MODE_ESCALATION:
+            key = _broker_key(mode_escalation_scope_key(
+                raw_key, setting_key, project_root))
+        else:
+            key = _broker_key(raw_key)
         suggested_pattern = str(info.get("suggested_pattern") or "")
         if not suggested_pattern and category in (CAT_SHELL, CAT_TEST_EXECUTION):
             suggested_pattern = suggest_shell_pattern(detail)
-        project_root = normalize_project_root(info.get("project_root") or "")
         diff_preview = str(info.get("diff_preview") or "")[:4000]
         target_path = str(info.get("target_path") or "")
         always_allow_blocked = bool(info.get("always_allow_blocked"))
@@ -1065,6 +1103,8 @@ class SessionPermissionBroker:
         service_ports = tuple(int(p) for p in (_raw_ports or ())
                               if isinstance(p, int) and not isinstance(p, bool)
                               and 1 <= int(p) <= 65535)
+
+        self.revalidate_policy(root=project_root or None)
 
         # `approval_policy == "never"` (or a headless broker) refuses BEFORE any
         # run/session grant is consulted, so a stale grant can never bypass an
@@ -1250,14 +1290,33 @@ class SessionPermissionBroker:
                 reason="user",
             )
             return True, message
-        if decision in ("allow_run", "run", "allow_session", "session"):
+        if decision in ("allow_run", "run"):
             if category == CAT_EXTERNAL_WRITE:
-                # Directory-scoped session grant, downgraded to single-file when
+                # Directory-scoped run grant, downgraded to single-file when
                 # the key is overly broad or host-denylisted (never a prefix).
                 self._cache_external_write_grant(key, "run")
             else:
                 with self._lock:
                     self._run_grants.add((category, key))
+            self._record_local_service_ports(service_ports)
+            self._emit(
+                "permission_decision",
+                session_id=self.session_id,
+                request_id=request_id,
+                category=category,
+                key=key,
+                decision=decision,
+                reason="user",
+            )
+            return True, message
+        if decision in ("allow_session", "session"):
+            if category == CAT_EXTERNAL_WRITE:
+                # Directory-scoped session grant, downgraded to single-file when
+                # the key is overly broad or host-denylisted (never a prefix).
+                self._cache_external_write_grant(key, "session")
+            else:
+                with self._lock:
+                    self._session_grants.add((category, key))
             self._record_local_service_ports(service_ports)
             self._emit(
                 "permission_decision",
@@ -1374,6 +1433,76 @@ class SessionPermissionBroker:
                 (scope, key) for scope, key in self._external_write_grants
                 if scope != "run"
             }
+
+    def clear_session_grants(self, reason: str = "policy_changed") -> None:
+        """Expire ALL run- and session-scoped grants (e.g. when policy narrows)."""
+        with self._lock:
+            had = bool(
+                self._run_grants
+                or self._session_grants
+                or self._external_write_grants
+                or self._local_service_ports
+            )
+            self._run_grants.clear()
+            self._session_grants.clear()
+            self._external_write_grants.clear()
+            self._local_service_ports.clear()
+        if had:
+            self._emit(
+                "grants_expired",
+                session_id=self.session_id,
+                reason=str(reason or "policy_changed"),
+            )
+
+    def revalidate_policy(self, cfg: Any = None,
+                          root: Path | str | None = None) -> bool:
+        """Revalidate managed & project policy; expire session grants if changed."""
+        from . import policy as policy_mod
+        sess = session_ctx.current_session()
+        eff_cfg = cfg if cfg is not None else (
+            self._cfg if self._cfg is not None else getattr(sess, "cfg", None))
+        eff_root = root if root is not None else (
+            self._root if self._root is not None else getattr(sess, "root", None))
+        if eff_cfg is None and eff_root is None:
+            return False
+        fp = policy_mod.policy_fingerprint(eff_cfg, eff_root)
+        changed = False
+        with self._lock:
+            if self._policy_fingerprint is None:
+                self._policy_fingerprint = fp
+            elif fp != self._policy_fingerprint:
+                self._policy_fingerprint = fp
+                changed = True
+        if changed:
+            self.clear_session_grants("policy_changed")
+        try:
+            pol = policy_mod.PolicyEngine(eff_cfg, root=eff_root)
+            if pol.schema_errors:
+                self.approval_policy = "never"
+            else:
+                eff = self._base_approval_policy
+                if self._cfg is not None:
+                    eff = policy_mod.narrow_approval_policy(
+                        eff, pol.approval_policy)
+                else:
+                    # Respect managed/trusted policy approval_policy even if
+                    # the broker was constructed without a cfg object.
+                    for doc in (pol.policy_doc, pol.managed_policy_doc):
+                        ptbl = doc.get("policy") if isinstance(doc, dict) else None
+                        raw_ap = (
+                            (ptbl.get("approval_policy")
+                             if isinstance(ptbl, dict) else None)
+                            or (doc.get("approval_policy")
+                                if isinstance(doc, dict) else None)
+                            or ""
+                        )
+                        if str(raw_ap or "").strip():
+                            eff = policy_mod.narrow_approval_policy(
+                                eff, str(raw_ap))
+                self.approval_policy = eff
+        except Exception:
+            self.approval_policy = "never"
+        return changed
 
 
 _hook = None
@@ -1534,6 +1663,14 @@ def request_permission(category: str, action_summary: str, detail: str = "",
         pattern = suggest_shell_pattern(detail)
     cat = str(category or CAT_SHELL)
     raw_key = str(key or detail or "")
+    norm_root = normalize_project_root(project_root)
+    if cat in (CAT_EXTERNAL_READ, CAT_EXTERNAL_WRITE, CAT_LOCAL_SERVICE):
+        norm_key = raw_key
+    elif cat == CAT_MODE_ESCALATION:
+        norm_key = _broker_key(mode_escalation_scope_key(
+            raw_key, setting_key, norm_root))
+    else:
+        norm_key = _broker_key(raw_key)
     if isinstance(service_ports, int):
         _ports = (service_ports,)
     else:
@@ -1543,12 +1680,10 @@ def request_permission(category: str, action_summary: str, detail: str = "",
             "detail": str(detail or "")[:4000],
             "risk_level": str(risk_level or "medium"),
             "reason": str(reason or ""),
-            "key": raw_key if cat in (
-                CAT_EXTERNAL_READ, CAT_EXTERNAL_WRITE,
-                CAT_LOCAL_SERVICE) else _broker_key(raw_key),
+            "key": norm_key,
             "setting_key": str(setting_key or ""),
             "suggested_pattern": pattern,
-            "project_root": normalize_project_root(project_root),
+            "project_root": norm_root,
             "diff_preview": str(diff_preview or "")[:4000],
             "target_path": str(target_path or ""),
             "always_allow_blocked": bool(always_allow_blocked),

@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -395,6 +396,11 @@ def _config(args) -> Config:
     cfg._root = str(_root(args)) \
         if (getattr(args, "paths", None) or getattr(args, "project", None)) \
         else ""
+    if (cmd in ("ask", "chat", "auto", "explain", "new", "goal")
+            and not getattr(args, "json", False)
+            and not getattr(args, "jsonl", False)
+            and not getattr(args, "rpc", False)):
+        _install_redacting_stdout(cfg)
     return cfg
 
 
@@ -656,8 +662,223 @@ def _allow_tool_names(args) -> tuple[str, ...] | None:
     return tuple(names)
 
 
+_ASSIGN_STDOUT_HINTS = (
+    "password", "passwd", "secret", "token", "apikey", "api_key", "api-key",
+    "auth_key", "auth-key", "access_key", "access-key", "private_key",
+    "private-key", "credential", "api_secret", "api-secret", "access_token",
+    "access-token", "auth_token", "auth-token", "client_secret",
+    "client-secret", "authorization", "-----begin ",
+)
+
+
+def _scrub_cli_stdout(text: str, cfg=None) -> str:
+    """Redact secret canaries identically to persisted logs."""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    if cfg is not None and not getattr(cfg, "redact_secrets", True):
+        return raw
+    return loop.safe_text(raw, cfg)
+
+
+class _RedactingStdout:
+    """Line/token-aware stdout wrapper redacting secret canaries (R6-NEW-06).
+
+    Buffers incomplete lines when assignment/PEM markers are present and holds
+    a trailing non-whitespace token during streaming flushes so split secret
+    canaries cannot slip across chunk boundaries, while still flushing normal
+    prompts (e.g. ``> ``) immediately.
+    """
+
+    def __init__(self, raw_stream, cfg=None) -> None:
+        self._raw = raw_stream
+        self._cfg = cfg
+        self._buf = ""
+        self._in_pem = False
+        self._lock = threading.RLock()
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, s: str) -> int:
+        text = str(s or "")
+        if not text:
+            return 0
+        if self._cfg is not None and not getattr(self._cfg, "redact_secrets", True):
+            with self._lock:
+                if self._buf:
+                    self._raw.write(self._buf)
+                    self._buf = ""
+                return self._raw.write(text)
+        with self._lock:
+            self._buf += text
+            self._drain_complete_locked()
+        return len(text)
+
+    def _drain_complete_locked(self) -> None:
+        while "\n" in self._buf:
+            idx = self._buf.find("\n")
+            line = self._buf[:idx + 1]
+            if "-----BEGIN " in line and "-----END " not in line:
+                self._in_pem = True
+            if self._in_pem:
+                end_pos = self._buf.find("-----END ")
+                if end_pos == -1:
+                    if len(self._buf) < 65_536:
+                        return
+                    self._in_pem = False
+                else:
+                    nl_after = self._buf.find("\n", end_pos)
+                    if nl_after == -1:
+                        if len(self._buf) < 65_536:
+                            return
+                        block = self._buf
+                        self._buf = ""
+                    else:
+                        block = self._buf[:nl_after + 1]
+                        self._buf = self._buf[nl_after + 1:]
+                    self._in_pem = False
+                    self._raw.write(_scrub_cli_stdout(block, self._cfg))
+                    continue
+            self._buf = self._buf[idx + 1:]
+            self._raw.write(_scrub_cli_stdout(line, self._cfg))
+        if len(self._buf) > 16_384 and not self._in_pem:
+            split_at = self._buf.rfind(" ", 0, len(self._buf) - 512)
+            if split_at <= 0:
+                split_at = len(self._buf) - 512
+            head = self._buf[:split_at]
+            self._buf = self._buf[split_at:]
+            self._raw.write(_scrub_cli_stdout(head, self._cfg))
+
+    def flush(self) -> None:
+        with self._lock:
+            if (self._buf and not self._in_pem
+                    and not any(h in self._buf.lower()
+                                for h in _ASSIGN_STDOUT_HINTS)):
+                # Flush everything up through the last whitespace so prompts
+                # (`> `) and completed words stream immediately, while any
+                # still-growing trailing token (potential split `sk-...`) waits
+                # for whitespace, newline, or flush_final().
+                last_ws = -1
+                for idx in range(len(self._buf) - 1, -1, -1):
+                    if self._buf[idx].isspace():
+                        last_ws = idx
+                        break
+                if last_ws >= 0:
+                    head = self._buf[:last_ws + 1]
+                    self._buf = self._buf[last_ws + 1:]
+                    self._raw.write(_scrub_cli_stdout(head, self._cfg))
+            self._raw.flush()
+
+    def flush_final(self) -> None:
+        with self._lock:
+            if self._buf:
+                rest = self._buf
+                self._buf = ""
+                self._in_pem = False
+                self._raw.write(_scrub_cli_stdout(rest, self._cfg))
+            self._raw.flush()
+
+    def __getattr__(self, name: str):
+        return getattr(self._raw, name)
+
+
+def _install_redacting_stdout(cfg=None) -> None:
+    """Wrap `sys.stdout` with `_RedactingStdout` for plain-text CLI output."""
+    if cfg is not None and not getattr(cfg, "redact_secrets", True):
+        return
+    cur = sys.stdout
+    if isinstance(cur, _RedactingStdout):
+        cur._cfg = cfg
+        return
+    sys.stdout = _RedactingStdout(cur, cfg)
+
+
+def _flush_redacting_stdout() -> None:
+    """Flush any buffered plain-text CLI stdout through redaction."""
+    cur = sys.stdout
+    fn = getattr(cur, "flush_final", None)
+    if callable(fn):
+        try:
+            fn()
+        except BrokenPipeError:
+            raise
+        except Exception:
+            pass
+
+
+_CLI_POLICY_FP: str | None = None
+
+
+def _clear_cli_grants(cfg_obj=None, *, clear_session: bool = False) -> None:
+    """W074: clear CLI run-scoped (or session-scoped) permission grants."""
+    from .. import session_ctx
+    sess = session_ctx.current_session()
+    brokers: list = []
+    if sess is not None and getattr(sess, "permission_broker", None) is not None:
+        brokers.append(sess.permission_broker)
+    disp = sys.modules.get("pedacito.cli.dispatch")
+    if disp is not None:
+        cb = getattr(disp, "_cli_broker", None)
+        if cb is not None and cb not in brokers:
+            brokers.append(cb)
+    cur_handler = security.permission_handler()
+    if cur_handler is not None and cur_handler not in brokers:
+        brokers.append(cur_handler)
+    for b in brokers:
+        fn = getattr(
+            b,
+            "clear_session_grants" if clear_session else "clear_run_grants",
+            None,
+        )
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+        if clear_session:
+            for attr in ("_session_allows", "_external_write_allows",
+                         "_local_service_allows", "_run_allows"):
+                s = getattr(b, attr, None)
+                if isinstance(s, set):
+                    s.clear()
+
+
+def _revalidate_cli_policy_and_grants(cfg_obj=None) -> bool:
+    """W074: expire CLI session grants whenever managed/project policy changes."""
+    global _CLI_POLICY_FP
+    from .. import policy as policy_mod
+    from .. import session_ctx
+    sess = session_ctx.current_session()
+    eff_cfg = cfg_obj if cfg_obj is not None else getattr(sess, "cfg", None)
+    root = (getattr(sess, "root", None)
+            or getattr(eff_cfg, "_root", None) or None)
+    if eff_cfg is None and root is None:
+        return False
+    fp = policy_mod.policy_fingerprint(eff_cfg, root)
+    changed = False
+    if _CLI_POLICY_FP is None:
+        _CLI_POLICY_FP = fp
+    elif fp != _CLI_POLICY_FP:
+        _CLI_POLICY_FP = fp
+        changed = True
+    pol = getattr(sess, "policy", None) if sess is not None else None
+    if pol is not None and hasattr(pol, "revalidate"):
+        try:
+            if pol.revalidate():
+                changed = True
+        except Exception:
+            pass
+    if changed:
+        _clear_cli_grants(eff_cfg, clear_session=True)
+    return changed
+
+
 def _clear_forced_tools(cfg_obj) -> None:
-    """Reset the task-local `--allow-tool` overrides once the task ends."""
+    """Reset task-local `--allow-tool` overrides, flush redacted stdout, and clear run grants."""
+    _flush_redacting_stdout()
+    _clear_cli_grants(cfg_obj, clear_session=False)
+    _revalidate_cli_policy_and_grants(cfg_obj)
     if cfg_obj is not None:
         cfg_obj._force_tools = ()
 
@@ -863,4 +1084,4 @@ def forward_handlers(namespace: dict, names: list[str]) -> None:
 
 
 
-__all__ = ['_load_cli_images', '_root', '_new_project_path', '_project_paths', '_matcher', '_fallback_profile_for_tui', '_config', '_light_config', '_refresh', '_evict_other_local_servers', '_refit_after_evict', '_get_index', '_tree_sitter_report', '_environment_report', '_allow_tool_names', '_clear_forced_tools', '_configure_stdio', '_preparse_lang', '_sync_cli_overrides', 'forward_handlers']
+__all__ = ['_load_cli_images', '_root', '_new_project_path', '_project_paths', '_matcher', '_fallback_profile_for_tui', '_config', '_light_config', '_refresh', '_evict_other_local_servers', '_refit_after_evict', '_get_index', '_tree_sitter_report', '_environment_report', '_allow_tool_names', '_clear_forced_tools', '_configure_stdio', '_preparse_lang', '_sync_cli_overrides', 'forward_handlers', '_scrub_cli_stdout', '_RedactingStdout', '_install_redacting_stdout', '_flush_redacting_stdout', '_clear_cli_grants', '_revalidate_cli_policy_and_grants']

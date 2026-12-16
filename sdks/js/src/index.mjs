@@ -19,6 +19,7 @@ export const PROTOCOL_VERSION = "0.5.2";
 export const DECISIONS = Object.freeze([
   "allow_once",
   "allow_run",
+  "allow_session",
   "allow_always",
   "always_allow",
   "deny",
@@ -46,27 +47,41 @@ export class ProtocolMismatchError extends PedacitoError {
   }
 }
 
+const VERSION_RE = /^([0-9]+)\.([0-9]+)(?:\.([0-9]+))?$/;
+
 function parseVersion(value) {
-  const parts = String(value || "").split(".");
-  const major = Number.parseInt(parts[0], 10);
-  const minor = Number.parseInt(parts[1] || "0", 10);
-  if (!Number.isFinite(major) || !Number.isFinite(minor)) {
+  const text = String(value ?? "").trim();
+  const match = VERSION_RE.exec(text);
+  if (!match) {
     throw new ProtocolMismatchError(
       `server reported an unparseable protocol version ${JSON.stringify(value)}`,
     );
   }
-  return [major, minor];
+  return [Number.parseInt(match[1], 10), Number.parseInt(match[2], 10)];
 }
 
 export function checkProtocol(serverVersion, expected = PROTOCOL_VERSION) {
-  const [sMajor, sMinor] = parseVersion(serverVersion);
+  const [sMajor] = parseVersion(serverVersion);
   const [eMajor] = parseVersion(expected);
-  if (sMajor !== eMajor || sMinor < 0) {
+  if (sMajor !== eMajor) {
     throw new ProtocolMismatchError(
       `server speaks protocol ${serverVersion}; this SDK speaks ${expected} ` +
         "(major version must match)",
     );
   }
+}
+
+function normaliseCapabilities(value) {
+  if (Array.isArray(value)) return value.map((c) => String(c));
+  if (value && typeof value === "object") {
+    return Object.entries(value)
+      .filter(([, enabled]) => {
+        if (typeof enabled === "boolean") return enabled;
+        return enabled !== null && enabled !== undefined && enabled !== false;
+      })
+      .map(([key]) => String(key));
+  }
+  return [];
 }
 
 /** Build the argv used to start a warm RPC session. */
@@ -167,12 +182,16 @@ export class PedacitoClient extends EventEmitter {
         }
       });
     }
-    const hello = await this.hello();
-    checkProtocol(String(hello.protocol_version || ""));
+    let hello;
+    try {
+      hello = await this.hello();
+      checkProtocol(String(hello.protocol_version || ""));
+    } catch (error) {
+      await this.close();
+      throw error;
+    }
     this.helloResult = hello;
-    this.capabilities = Array.isArray(hello.capabilities)
-      ? hello.capabilities.map((c) => String(c))
-      : [];
+    this.capabilities = normaliseCapabilities(hello.capabilities);
     return hello;
   }
 
@@ -191,16 +210,24 @@ export class PedacitoClient extends EventEmitter {
 
   async _answerPermission(frame) {
     let decision = "deny";
+    const hasVocabulary = Array.isArray(frame.decision_vocabulary) &&
+      frame.decision_vocabulary.length > 0;
+    const vocabulary = hasVocabulary
+      ? frame.decision_vocabulary.map((d) => String(d))
+      : DECISIONS;
+    const request = hasVocabulary
+      ? frame
+      : { ...frame, decision_vocabulary: Array.from(vocabulary) };
     const callback = this.options.onPermission;
     if (typeof callback === "function") {
       try {
-        const candidate = await callback(frame);
+        const candidate = await callback(request);
         decision = String(candidate || "deny");
       } catch {
         decision = "deny";
       }
     }
-    if (!DECISIONS.includes(decision)) decision = "deny";
+    if (!vocabulary.includes(decision)) decision = "deny";
     this._write({
       id: this._newId(),
       method: "permission_reply",

@@ -989,6 +989,37 @@ def _attach_web_channel(page: Any, bridge: DesktopBridge | None) -> bool:
         channel.registerObject("DesktopBridge", qbridge)
         setter(channel)
         try:
+            from PySide6.QtCore import QFile, QIODevice
+            from PySide6.QtWebEngineCore import QWebEngineScript
+            qwc_file = QFile(":/qtwebchannel/qwebchannel.js")
+            qwc_src = ""
+            if qwc_file.open(QIODevice.OpenModeFlag.ReadOnly):
+                qwc_src = bytes(qwc_file.readAll()).decode("utf-8", "replace")
+                qwc_file.close()
+            if qwc_src:
+                boot = (
+                    qwc_src
+                    + "\n;(function(){"
+                    "if(typeof window==='undefined'||!window.qt||!window.qt.webChannelTransport)return;"
+                    "if(typeof window.QWebChannel!=='function')return;"
+                    "new window.QWebChannel(window.qt.webChannelTransport,function(ch){"
+                    "if(ch&&ch.objects&&ch.objects.DesktopBridge){"
+                    "window.DesktopBridge=ch.objects.DesktopBridge;"
+                    "try{window.dispatchEvent(new CustomEvent('pedacito:desktop-bridge'));}catch(e){}"
+                    "}"
+                    "});"
+                    "})();"
+                )
+                script = QWebEngineScript()
+                script.setName("pedacito-desktop-bridge")
+                script.setSourceCode(boot)
+                script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+                script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+                script.setRunsOnSubFrames(False)
+                page.scripts().insert(script)
+        except Exception:
+            pass
+        try:
             page._pedacito_web_channel = channel
             page._pedacito_qbridge = qbridge
         except Exception:
@@ -1207,6 +1238,15 @@ def _open_popout(url: str, title: str, *, debug: bool = False,
         return False
 
 
+def _has_qt_app() -> bool:
+    """True only when a live QApplication instance exists in this process."""
+    try:
+        from PySide6.QtWidgets import QApplication
+        return QApplication.instance() is not None
+    except Exception:
+        return False
+
+
 class DesktopBridge:
     """The desktop shell's native-picker/pop-out/clipboard API.
 
@@ -1223,13 +1263,16 @@ class DesktopBridge:
         """The desktop shell's capabilities, reported by the page."""
         if _ACTIVE_CAPABILITIES is not None:
             return dict(_ACTIVE_CAPABILITIES)
+        if not _has_qt_app():
+            return {"desktop": False, "native_pickers": False,
+                    "drag_drop_paths": False, "popouts": False}
         return {"desktop": True, "native_pickers": True,
                 "drag_drop_paths": True, "popouts": True}
 
     def pick_folder(self, initial_dir: str = "") -> str | None:
         """Native OS folder dialog; ``None`` when cancelled or unavailable."""
         available, _ = desktop_available()
-        if not available:
+        if not available or not _has_qt_app():
             return None
         try:
             from PySide6.QtWidgets import QFileDialog
@@ -1248,7 +1291,7 @@ class DesktopBridge:
     def pick_files(self, initial_dir: str = "", multiple: bool = True) -> list[str]:
         """Native OS file picker; ``[]`` when cancelled or unavailable."""
         available, _ = desktop_available()
-        if not available:
+        if not available or not _has_qt_app():
             return []
         try:
             from PySide6.QtWidgets import QFileDialog

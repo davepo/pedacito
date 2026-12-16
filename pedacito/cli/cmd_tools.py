@@ -229,11 +229,26 @@ def _cmd_evolve(args) -> int:
             return 1
         candidate_id = getattr(args, "candidate_id", None)
         if not candidate_id:
-            print("evolve promote needs a candidate id", file=sys.stderr)
+            detail = ("evolve promote requires a candidate id "
+                      "(usage: pdc evolve promote <candidate-id> [--apply] "
+                      "[--root PATH])")
+            if as_json:
+                print(json.dumps({"ok": False, "detail": detail}))
+            else:
+                print(detail, file=sys.stderr)
             return 2
-        result = evolve_mod.promote_candidate(
-            root, archive.run_id, candidate_id,
-            dry_run=not bool(getattr(args, "apply", False)))
+        try:
+            result = evolve_mod.promote_candidate(
+                root, archive.run_id, candidate_id,
+                dry_run=not bool(getattr(args, "apply", False)))
+        except evolve_mod.EvolutionError as exc:
+            detail = f"evolve promote failed: {exc}"
+            if as_json:
+                print(json.dumps({"ok": False, "candidate_id": candidate_id,
+                                  "detail": str(exc)}))
+            else:
+                print(detail, file=sys.stderr)
+            return 1
         if as_json:
             print(json.dumps(result, ensure_ascii=False, indent=2,
                              default=str))
@@ -958,7 +973,13 @@ def _cmd_deps(args) -> int:
 
 
 def _cmd_lsp(args) -> int:
-    """`pedacito lsp`: definition/references/hover/diagnostics via a server."""
+    """`pedacito lsp`: definition/references/hover/diagnostics via a server.
+
+    Returns nonzero for operational failures (missing file/server, crash,
+    timeout) and unverified/stale diagnostics so scripts and CI can tell a
+    real answer from an error. A normal empty result (for example no
+    definition at that position) still exits 0.
+    """
     from .. import lsp
     root = _root(args)
     cfg = _light_config(args)
@@ -967,8 +988,13 @@ def _cmd_lsp(args) -> int:
         rel = Path(rel).resolve().relative_to(root).as_posix()
     except (ValueError, OSError):
         pass
-    print(lsp.result(root, cfg, args.op, rel,
-                     line=args.line, column=args.column))
+    out = lsp.result(root, cfg, args.op, rel,
+                     line=args.line, column=args.column)
+    print(out)
+    low = str(out or "").strip().lower()
+    if (low.startswith("error:") or "timed out" in low
+            or "(unverified:" in low):
+        return 1
     return 0
 
 
@@ -2405,13 +2431,17 @@ def _cmd_rename(args) -> int:
     if args.apply:
         # Record the exact pre-rename workspace so `pedacito undo` restores it
         # (a stale head would otherwise make Undo revert to before an earlier
-        # task, losing the rename's own baseline).
+        # task, losing the rename's own baseline). Fail closed (W059): a
+        # mutating rename must not write without a verified recovery point.
         try:
-            checkpoints_mod.ensure_pre_run_checkpoint(
+            checkpoints_mod.acquire_pre_run_checkpoint(
                 root, f"baseline before rename {args.old} -> {args.new}",
-                mode="manual")
-        except Exception as e:
-            print(f"rename: pre-run checkpoint skipped: {e}", file=sys.stderr)
+                mode="manual",
+                enabled=bool(getattr(cfg, "checkpoints", True)),
+                require=True)
+        except checkpoints_mod.CheckpointRequiredError as e:
+            print(f"rename refused: {e}", file=sys.stderr)
+            return 2
 
     res = refactor.rename_symbol_across_project(
         root, args.old, args.new, scope_file=args.file or None,
@@ -2497,11 +2527,13 @@ def _cmd_rename(args) -> int:
         if state["dir"] is not None:
             print(f"\noriginals snapshotted under {state['dir']}; "
                   "`pedacito restore` undoes the rename.")
-        try:
-            checkpoints_mod.create_checkpoint(
-                root, f"rename {args.old} -> {args.new}", mode="manual")
-        except Exception as e:
-            print(f"rename: post-run checkpoint skipped: {e}", file=sys.stderr)
+        checkpoints_mod.record_checkpoint(
+            root, f"rename {args.old} -> {args.new}", mode="manual",
+            enabled=bool(getattr(cfg, "checkpoints", True)),
+            prefix="rename: post-run checkpoint",
+            on_error=lambda message: print(
+                f"rename: post-run checkpoint skipped: {message}",
+                file=sys.stderr))
         _rename_docs_advisory(root, args.old)
     return 0
 
@@ -2610,11 +2642,12 @@ def _cmd_codemod(args) -> int:
         if refusal:
             return _codemod_fail(refusal)
     try:
-        checkpoints_mod.ensure_pre_run_checkpoint(
-            root, f"baseline before codemod {recipe}", mode="manual")
-    except Exception as exc:
-        print(i18n.t("cli.codemod.checkpoint_skipped", error=str(exc)),
-              file=sys.stderr)
+        checkpoints_mod.acquire_pre_run_checkpoint(
+            root, f"baseline before codemod {recipe}", mode="manual",
+            enabled=bool(getattr(cfg, "checkpoints", True)),
+            require=True)
+    except checkpoints_mod.CheckpointRequiredError as exc:
+        return _codemod_fail(str(exc), code=2)
     result = codemod_mod.apply(
         root, request, index=index, cfg=cfg, before_write=_gate)
     code = _print_codemod_result(result, recipe, applied=True, root=root)
@@ -2645,12 +2678,13 @@ def _cmd_codemod(args) -> int:
     except Exception as exc:                 # a stale index is not fatal
         print(i18n.t("cli.codemod.index_skipped", error=str(exc)),
               file=sys.stderr)
-    try:
-        checkpoints_mod.create_checkpoint(
-            root, f"codemod {recipe}", mode="manual")
-    except Exception as exc:
-        print(i18n.t("cli.codemod.checkpoint_skipped", error=str(exc)),
-              file=sys.stderr)
+    checkpoints_mod.record_checkpoint(
+        root, f"codemod {recipe}", mode="manual",
+        enabled=bool(getattr(cfg, "checkpoints", True)),
+        prefix="codemod checkpoint",
+        on_error=lambda message: print(
+            i18n.t("cli.codemod.checkpoint_skipped", error=message),
+            file=sys.stderr))
     return 0
 
 
@@ -3467,6 +3501,118 @@ def _print_model_drift(root, cfg, card=None) -> None:
               f"[suggest: {sig.get('suggest', 'recalibrate')}]")
 
 
+def _config_normalize_targets(args, root: Path) -> list[Path]:
+    explicit = getattr(args, "path", None) or getattr(args, "config", None)
+    if explicit:
+        return [Path(str(explicit))]
+    project = find_project_config(root)
+    out: list[Path] = []
+    for path in _config_candidates(root):
+        if project is not None and path == project:
+            try:
+                if not config.is_trusted(path):
+                    continue
+            except Exception:
+                continue
+        out.append(path)
+    return out
+
+
+def _normalize_mislabeled_image_profiles(root: Path, cfg, args=None) -> list[str]:
+    """Rewrite non-image profiles mislabeled as image generators to
+    `modality = "text"` (not merely removing `modality = "image"`).
+
+    Uses the active endpoint's `/v1/models` metadata only: profiles on other
+    endpoints are never probed or touched (C4-L1). The file is validated
+    before an atomic write and the previous contents are kept as `.bak`."""
+    from .. import imagegen
+    targets = _config_normalize_targets(args or SimpleNamespace(), root)
+    targets = [p for p in targets if p.is_file()]
+    if not targets:
+        return []
+    try:
+        key = llm_mod._api_key(cfg) or ""
+    except Exception:
+        key = ""
+    headers = {"Authorization": f"Bearer {key}"} if key else None
+    try:
+        metadata = imagegen.fetch_server_models_metadata(
+            str(getattr(cfg, "base_url", "") or ""),
+            headers=headers, timeout=2.0)
+    except Exception:
+        metadata = {}
+    if not metadata:
+        return []
+    active_url = discovery.normalize_url(getattr(cfg, "base_url", ""))
+    active_name = str(getattr(cfg, "active_profile", "") or "")
+    notes: list[str] = []
+    for path in targets:
+        try:
+            text = fileio.read_text(path)
+        except OSError:
+            continue
+        try:
+            flat, profiles = config_editor.validate_text(text, str(path))
+        except ConfigError:
+            continue
+        if not isinstance(profiles, dict):
+            continue
+        updated = text
+        changed: list[str] = []
+        for name, body in profiles.items():
+            if not isinstance(body, dict):
+                continue
+            model = str(body.get("model") or flat.get("model") or "").strip()
+            if not model:
+                continue
+            base = str(body.get("base_url") or flat.get("base_url") or "").strip()
+            if not base and name == active_name:
+                base = str(getattr(cfg, "base_url", "") or "")
+            if not base or discovery.normalize_url(base) != active_url:
+                continue
+            meta = metadata.get(model)
+            if meta is None:
+                low = model.lower()
+                for cand, value in metadata.items():
+                    if str(cand).lower() == low:
+                        meta = value
+                        break
+            if not isinstance(meta, dict) or not meta:
+                continue
+            labels = meta.get("labels")
+            recipe = meta.get("recipe")
+            meta_mod = imagegen.metadata_modality(labels=labels, recipe=recipe)
+            if meta_mod is None and str(
+                    meta.get("modality") or "").strip().lower() == "text":
+                meta_mod = "text"
+            if meta_mod != "text":
+                continue
+            current = str(body.get("modality") or "").strip().lower()
+            if current == "text" or current not in ("", "image"):
+                continue
+            if not (current == "image"
+                    or imagegen.name_suggests_image_model(model)):
+                continue
+            updated = config_editor.set_values(
+                updated, {"modality": "text"}, profile=str(name))
+            changed.append(str(name))
+        if not changed:
+            continue
+        try:
+            config_editor.validate_text(updated, str(path))
+            backup = path.with_name(path.name + ".bak")
+            backup.write_bytes(path.read_bytes())
+            fileio.write(path, updated)
+        except (OSError, ConfigError) as exc:
+            notes.append(f"{path}: could not normalize image profile "
+                         f"modalities: {exc}")
+            continue
+        notes.append(
+            f"{path}: normalized mislabeled image profile(s) to "
+            f"modality = \"text\": {', '.join(changed)}")
+    return notes
+
+
 def _cmd_config(args, cfg) -> int:
     """`pedacito config`: write a starter (--init) or the reference template,
     else show each resolved setting and its origin; --check also tests the
@@ -3735,6 +3881,11 @@ def _cmd_config(args, cfg) -> int:
         print(e, file=sys.stderr)
         return 1
     print(f"  reachable. Models available: {loaded}")
+    try:
+        for note in _normalize_mislabeled_image_profiles(root, cfg, args):
+            print(f"  [config] {note}")
+    except Exception:
+        pass
     if cfg.model not in loaded.split(", "):
         print(f"  configured model '{cfg.model}': NOT IN THE LIST above.",
               file=sys.stderr)

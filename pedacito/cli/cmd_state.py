@@ -344,19 +344,122 @@ def _cmd_tree(args) -> int:
 
 
 def _cmd_export(args) -> int:
-    """`pedacito export`: one session log, redacted, as md, json or html."""
+    """`pedacito export`: one session log, redacted, as md, json or html.
+
+    Resolves explicit ids/prefixes and `last` against the unified
+    `SessionStore` (`sessions.db`) first, rendering its turn transcript with
+    the same redaction and containment rules, then falls back to legacy
+    `.pedacito/sessions/*.md` logs for pre-SessionStore records.
+    """
     from .. import export as export_mod
+    from .. import session_store
     root = _root(args)
     if not root.is_dir():
         print(f"export: no such project directory: {root}", file=sys.stderr)
         return 2
     out = getattr(args, "out", None)
+    ref = getattr(args, "session", "last") or "last"
+    fmt = getattr(args, "format", "md") or "md"
+    include_artifacts = bool(getattr(args, "include_artifacts", False))
+
+    def _store_record():
+        try:
+            with session_store.SessionStore(root, read_only=True) as store:
+                if str(ref).strip().lower() in ("", "last"):
+                    active = store.list_sessions(limit=1,
+                                                 include_archived=False)
+                    rec = active[0] if active else store.latest_session()
+                else:
+                    rec = store.get_session(str(ref).strip())
+                if rec is None:
+                    return None
+                return rec, store.list_turns(rec.session_id)
+        except Exception:
+            return None
+
+    def _export_store(rec, turns):
+        if fmt not in export_mod.FORMATS:
+            raise export_mod.ExportError(
+                f"unknown format {fmt!r} (use html, md or json)")
+        if include_artifacts and fmt == "md":
+            raise export_mod.ExportError(
+                "--include-artifacts needs --format html or json")
+        stats: dict[str, int] = {}
+        first_user = next((str(t.content) for t in turns
+                           if str(t.role) == "user"), "")
+        transcript = "\n\n".join(
+            f"[{t.role}] {t.content}" for t in turns)
+        doc = {
+            "schema": export_mod.SCHEMA,
+            "session": rec.session_id,
+            "task": rec.title or first_user,
+            "mode": rec.mode,
+            "created_at": rec.created_at,
+            "updated_at": rec.updated_at,
+            "lookups": [],
+            "response": transcript,
+            "edits": [],
+            "turns": [{
+                "turn_id": t.turn_id,
+                "session_id": t.session_id,
+                "branch_name": t.branch_name,
+                "parent_turn_id": t.parent_turn_id,
+                "seq": t.seq,
+                "role": t.role,
+                "content": t.content,
+                "model": t.model,
+                "profile": t.profile,
+                "checkpoint_id": t.checkpoint_id,
+                "tokens_in": t.tokens_in,
+                "tokens_out": t.tokens_out,
+                "cost_usd": t.cost_usd,
+                "created_at": t.created_at,
+                "metadata": t.metadata,
+            } for t in turns],
+        }
+        if fmt == "md":
+            lines = [f"# {rec.session_id}", "",
+                     f"**Task:** {doc['task']}", ""]
+            for t in turns:
+                lines.extend([f"## {str(t.role or 'turn').capitalize()}",
+                              "", str(t.content or ""), ""])
+            body = export_mod.scrub(
+                "\n".join(lines).rstrip() + "\n", stats)
+        else:
+            if include_artifacts:
+                doc["artifacts"] = export_mod._artifact_docs(root)
+            doc = export_mod._scrubbed(doc, stats)
+            if fmt == "json":
+                body = json.dumps(doc, indent=2,
+                                  ensure_ascii=False) + "\n"
+            else:
+                body = export_mod._html(doc)
+        rel = None
+        if out is not None:
+            target, rel = export_mod._write(root, Path(out))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body, encoding="utf-8")
+        meta = {
+            "format": fmt,
+            "session": export_mod.scrub(rec.session_id),
+            "bytes": len(body.encode("utf-8")),
+            "path": rel,
+            "redactions": {
+                "redacted": stats.get("redacted", 0),
+                "masked": stats.get("masked", 0),
+            },
+        }
+        return body, meta
+
     try:
-        body, meta = export_mod.export_session(
-            root, getattr(args, "session", "last") or "last",
-            fmt=getattr(args, "format", "md") or "md",
-            out_path=Path(out) if out else None,
-            include_artifacts=bool(getattr(args, "include_artifacts", False)))
+        stored = _store_record()
+        if stored is not None:
+            body, meta = _export_store(*stored)
+        else:
+            body, meta = export_mod.export_session(
+                root, ref, fmt=fmt,
+                out_path=Path(out) if out else None,
+                include_artifacts=include_artifacts)
     except export_mod.ExportError as e:
         print(f"export: {e}", file=sys.stderr)
         return 2
@@ -524,17 +627,182 @@ def _cmd_context(args) -> int:
     return 0
 
 
+def _history_norm(text) -> str:
+    return " ".join(str(text or "").split()).lower()
+
+
+def _history_prompts_match(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    short, long = (a, b) if len(a) <= len(b) else (b, a)
+    return len(short) >= 8 and long.startswith(short)
+
+
+def _history_stamp_epoch(text) -> float | None:
+    m = re.search(r"(\d{8})-(\d{6})", str(text or ""))
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(0), "%Y%m%d-%H%M%S").timestamp()
+    except ValueError:
+        return None
+
+
 def _cmd_history(args) -> int:
-    """`pedacito history`: session logs, checkpoints and usage totals, redacted."""
+    """`pedacito history`: SessionStore sessions, legacy logs, checkpoints and
+    redacted usage totals as one newest-first timeline."""
+    from .. import export as export_mod
+    from .. import session_store
     from .. import sessions as sessions_mod
     root = _root(args)
     if not root.is_dir():
         print(f"history: no such project directory: {root}", file=sys.stderr)
         return 2
-    rows = sessions_mod.timeline(
-        root, limit=int(getattr(args, "limit", 0) or 0),
-        query=str(getattr(args, "search", "") or ""))
+    query = str(getattr(args, "search", "") or "")
+    rows = sessions_mod.timeline(root, limit=0, query="")
     totals = sessions_mod.usage_totals(root)
+    store_calls = 0
+    store_prompt = 0
+    store_completion = 0
+    store_cost = 0.0
+    store_models: set[str] = set()
+    store_rows: list[dict] = []
+    # Fingerprints for deduping legacy markdown logs that mirror a SessionStore
+    # session written by the same ask/chat run.
+    store_sigs: list[dict] = []
+    hit_ids: set[str] = set()
+    try:
+        with session_store.SessionStore(root, read_only=True) as store:
+            if query.strip():
+                try:
+                    hit_ids = {
+                        h.session_id for h in store.search(
+                            query.strip(), limit=100_000,
+                            include_archived=True)
+                    }
+                except Exception:
+                    hit_ids = set()
+            records = store.list_sessions(
+                limit=1_000_000, include_archived=True)
+            for rec in records:
+                turns = store.list_turns(rec.session_id)
+                first_user = next((str(t.content) for t in turns
+                                   if str(t.role) == "user"), "")
+                title = rec.title or first_user.strip().splitlines()[0] \
+                    if (rec.title or first_user.strip()) else "(no title)"
+                detail = (f"{rec.mode or 'session'}, "
+                          f"{len(turns)} turn(s)"
+                          + (" [archived]" if rec.archived else ""))
+                row = {
+                    "kind": "session",
+                    "time": datetime.fromtimestamp(
+                        float(rec.updated_at or 0)).strftime(
+                            "%Y%m%d-%H%M%S"),
+                    "id": rec.session_id,
+                    "title": export_mod.scrub(str(title)),
+                    "detail": detail,
+                    "mode": rec.mode,
+                    "turns": len(turns),
+                    "archived": bool(rec.archived),
+                    "pinned": bool(rec.pinned),
+                }
+                prompts = {
+                    _history_norm(export_mod.scrub(str(x)))
+                    for x in (rec.title, first_user, title) if str(x or "").strip()
+                }
+                stamps = []
+                for raw_ts in (rec.created_at, rec.updated_at):
+                    try:
+                        ts = float(raw_ts or 0)
+                    except (TypeError, ValueError):
+                        ts = 0.0
+                    if ts > 0:
+                        stamps.append(ts)
+                store_sigs.append({
+                    "id": str(rec.session_id),
+                    "prompts": prompts,
+                    "stamps": stamps,
+                })
+                for t in turns:
+                    store_prompt += int(t.tokens_in or 0)
+                    store_completion += int(t.tokens_out or 0)
+                    store_cost += float(t.cost_usd or 0.0)
+                    if str(t.role) == "assistant":
+                        store_calls += 1
+                    if t.model:
+                        store_models.add(export_mod.scrub(str(t.model)))
+                store_rows.append(row)
+    except Exception:
+        pass
+
+    def _legacy_is_dup(row: dict) -> bool:
+        if row.get("kind") != "session":
+            return False
+        rid = str(row.get("id") or "")
+        if not rid.endswith(".md"):
+            return False
+        text = ""
+        try:
+            p = sessions_mod._resolve(root, rid)
+            if p is not None:
+                text = sessions_mod._read_text(p)
+        except (OSError, ValueError, AttributeError):
+            text = ""
+        seen_ids = set(re.findall(r"ses_[0-9a-fA-F]{6,}", rid + " " + text))
+        if any(sig["id"] in seen_ids for sig in store_sigs):
+            return True
+        legacy_prompt = _history_norm(row.get("title"))
+        if not legacy_prompt:
+            legacy_prompt = _history_norm(
+                export_mod.scrub(sessions_mod._task(text)))
+        legacy_stamp = _history_stamp_epoch(
+            f"{row.get('time') or ''} {rid}")
+        for sig in store_sigs:
+            if sig["id"] and sig["id"] in rid:
+                return True
+            prompt_ok = any(_history_prompts_match(legacy_prompt, p)
+                            for p in sig["prompts"])
+            if not prompt_ok:
+                continue
+            if legacy_stamp is None or not sig["stamps"]:
+                # Same prompt with no usable timestamps on either side is a
+                # mirror only when the id itself carried the session id above.
+                continue
+            if any(abs(legacy_stamp - ts) <= 300.0 for ts in sig["stamps"]):
+                return True
+        return False
+
+    rows = [r for r in rows if not _legacy_is_dup(r)]
+    rows.extend(store_rows)
+    if query.strip():
+        q = query.strip().lower()
+
+        def _matches(row: dict) -> bool:
+            hay = " ".join((str(row.get("kind") or ""),
+                            str(row.get("id") or ""),
+                            str(row.get("title") or ""),
+                            str(row.get("detail") or ""))).lower()
+            return q in hay or str(row.get("id") or "") in hit_ids
+
+        rows = [r for r in rows if _matches(r)]
+    rows.sort(
+        key=lambda r: re.sub(r"\D", "", str(r.get("time") or ""))[:14]
+        .ljust(14, "0"),
+        reverse=True)
+    limit = int(getattr(args, "limit", 0) or 0)
+    if limit > 0:
+        rows = rows[:limit]
+    totals["calls"] = int(totals.get("calls") or 0) + store_calls
+    totals["prompt_tokens"] = int(
+        totals.get("prompt_tokens") or 0) + store_prompt
+    totals["completion_tokens"] = int(
+        totals.get("completion_tokens") or 0) + store_completion
+    totals["cost"] = round(
+        float(totals.get("cost") or 0.0) + store_cost, 6)
+    totals["models"] = sorted(
+        {str(m) for m in (totals.get("models") or [])} | store_models)
     if getattr(args, "json", False):
         print(json.dumps({"project": root.as_posix(), "timeline": rows,
                           "totals": totals,

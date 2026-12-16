@@ -81,6 +81,16 @@ class _GeminiTransportMixin:
             self.cfg.base_url, self._routed_wire_model(cost_decision),
             stream=stream)
 
+        # WP-9208: reserve AFTER complete payload rendering.
+        self._reserve_rendered_attempt(
+            payload=payload,
+            messages=msgs,
+            max_tokens=int(max_tokens or 0),
+            endpoint=url,
+            cost_decision=cost_decision,
+            effort=effective_effort,
+        )
+
         if _count_call:
             with self._stats_lock:
                 self.stats["calls"] += 1
@@ -93,9 +103,14 @@ class _GeminiTransportMixin:
             "api_key_keyring in the profile; it is sent as x-goog-api-key.")
 
         if not stream:
-            r = self._native_http_post(url, payload, headers, stream=False,
-                                       auth_hint=auth_hint,
-                                       trip_circuit=trip_circuit)
+            self._mark_attempt_dispatched()
+            try:
+                r = self._native_http_post(url, payload, headers, stream=False,
+                                           auth_hint=auth_hint,
+                                           trip_circuit=trip_circuit)
+            except Exception as e:
+                self._handle_transport_exception(e)
+                raise
             try:
                 with self._active_response_lock:
                     self._active_response = r
@@ -111,7 +126,14 @@ class _GeminiTransportMixin:
                         external_cancel=external_cancel, on_stream=on_stream,
                         provider_name="Gemini", stream=False,
                         reasoning_transport="gemini")
-                data = r.json()
+                data = self._parse_json_response(r, provider_name="Gemini")
+            except Exception as e:
+                if (
+                    self._active_reservation is not None
+                    or self._active_ledger_reservation is not None
+                ):
+                    self._handle_transport_exception(e)
+                raise
             finally:
                 with self._active_response_lock:
                     if self._active_response is r:
@@ -120,20 +142,33 @@ class _GeminiTransportMixin:
             return self._consume_gemini_data(
                 data, native=native, prompt_est=prompt_est, t0=t0)
 
-        r = self._native_http_post(url, payload, headers, stream=True,
-                                   auth_hint=auth_hint,
-                                   trip_circuit=trip_circuit)
-        return self._run_native_stream_resilient(
-            r,
-            parse_stream_fn=transport_gemini.parse_sse_stream,
-            stream_cancelled_cls=transport_gemini.StreamCancelled,
-            stream_error_cls=transport_gemini.StreamError,
-            on_json_fallback=lambda d: self._consume_gemini_data(
-                d, native=native, prompt_est=prompt_est, t0=t0),
-            native=native, prompt_est=prompt_est, t0=t0,
-            external_cancel=external_cancel, on_stream=on_stream,
-            provider_name="Gemini", stream=True,
-            reasoning_transport="gemini")
+        self._mark_attempt_dispatched()
+        try:
+            r = self._native_http_post(url, payload, headers, stream=True,
+                                       auth_hint=auth_hint,
+                                       trip_circuit=trip_circuit)
+        except Exception as e:
+            self._handle_transport_exception(e)
+            raise
+        try:
+            return self._run_native_stream_resilient(
+                r,
+                parse_stream_fn=transport_gemini.parse_sse_stream,
+                stream_cancelled_cls=transport_gemini.StreamCancelled,
+                stream_error_cls=transport_gemini.StreamError,
+                on_json_fallback=lambda d: self._consume_gemini_data(
+                    d, native=native, prompt_est=prompt_est, t0=t0),
+                native=native, prompt_est=prompt_est, t0=t0,
+                external_cancel=external_cancel, on_stream=on_stream,
+                provider_name="Gemini", stream=True,
+                reasoning_transport="gemini")
+        except Exception as e:
+            if (
+                self._active_reservation is not None
+                or self._active_ledger_reservation is not None
+            ):
+                self._handle_transport_exception(e)
+            raise
 
     def _consume_gemini_data(self, data: dict, *, native: bool,
                              prompt_est: int, t0: float) -> str:

@@ -2273,7 +2273,8 @@ class _LocalTransportMixin:
         try:
             self.chat([{"role": "system", "content": "You are a terse assistant."},
                        {"role": "user", "content": "Reply with the single word: ok"}],
-                      max_tokens=warmup_tokens, disable_thinking=True)
+                      max_tokens=warmup_tokens, stream=False,
+                      disable_thinking=True)
         finally:
             self._in_warmup = prev_in_warmup
             if has_post:

@@ -49,7 +49,36 @@ import {
     if (!X || X.tab !== 'profiles' || !X.profile) return null;
     return ((X.data && X.data.thinking_specs) || {})[X.profile] || null;
   }
-  var X = null;      // {data, which, tab, profile, target, pending, modal, body}
+  var X = null;      // {data, which, tab, profile, target, pending, modal, body, revisions, conflict}
+  var CAS_URLS = { '/api/settings/set': 1, '/api/settings/profile': 1, '/api/profiles/rename': 1 };
+
+  function rememberRevisions(d) {
+    if (!X || !d) return;
+    if (!X.revisions) X.revisions = {};
+    ['user', 'project'].forEach(function (k) {
+      var f = d[k];
+      if (f && typeof f.revision === 'string') X.revisions[k] = f.revision;
+    });
+  }
+  function setSettingsData(d) {
+    if (!X) return;
+    X.data = d;
+    rememberRevisions(d);
+  }
+  function fileRevision(which) {
+    if (!X) return '';
+    var k = which || X.which || 'user';
+    if (X.revisions && typeof X.revisions[k] === 'string' && X.revisions[k]) return X.revisions[k];
+    var f = X.data && X.data[k];
+    return (f && typeof f.revision === 'string') ? f.revision : '';
+  }
+  function withExpectedRevision(payload, url) {
+    if (!CAS_URLS[url] || !payload || typeof payload !== 'object') return payload;
+    var req = Object.assign({}, payload);
+    var rev = fileRevision(payload.file || X.which || 'user');
+    if (rev) req.expected_revision = rev;
+    return req;
+  }
   // Dual-GPU Scout + Architect pairing form state (Profiles tab).
   var PAIR = { open: false, architect: '', scout: '', starter: false,
                newName: 'scout', base: 'http://localhost:11434/v1',
@@ -60,12 +89,107 @@ import {
   var liveCalFingerprint = null, liveCalJob = '', liveSettingsBusy = false,
       liveSettingsAgain = false;
 
+  var SETTINGS_LOAD_TIMEOUT_MS = 15000;
+  var settingsLoadSeq = 0;
+  var settingsLoadAbort = null;
+
+  function closeExistingSettingsModal() {
+    if (X && X.modal && typeof X.modal.close === 'function') {
+      try { X.modal.close(); } catch (e) {}
+    }
+    var stale = document.querySelectorAll('.settings-modal');
+    for (var i = 0; i < stale.length; i++) {
+      var ov = stale[i].parentNode;
+      if (ov && ov.classList && ov.classList.contains('overlay')) ov.remove();
+      else if (stale[i].remove) stale[i].remove();
+    }
+  }
+
+  function fetchSettingsPayload() {
+    var ms = (typeof window !== 'undefined' && window.PDC_SETTINGS_LOAD_TIMEOUT_MS)
+      || SETTINGS_LOAD_TIMEOUT_MS;
+    var ctl = null;
+    try { if (typeof AbortController !== 'undefined') ctl = new AbortController(); } catch (e) {}
+    if (settingsLoadAbort) {
+      try { settingsLoadAbort.abort(); } catch (e) {}
+    }
+    settingsLoadAbort = ctl;
+    var timedOut = false;
+    var headers = {};
+    if (PDC.remote && PDC.remote.token) {
+      headers['Authorization'] = 'Bearer ' + PDC.remote.token;
+      if (PDC.remote.csrf) headers['X-Pedacito-CSRF'] = PDC.remote.csrf;
+    }
+    var opts = { method: 'GET', headers: headers };
+    if (ctl) opts.signal = ctl.signal;
+    var timer = setTimeout(function () {
+      timedOut = true;
+      if (ctl) { try { ctl.abort(); } catch (e) {} }
+    }, ms);
+    return fetch('/api/settings', opts).then(function (r) {
+      return r.json().then(function (j) {
+        if (!j || typeof j !== 'object') j = { ok: false, detail: 'invalid settings response' };
+        j._status = r.status;
+        return j;
+      }, function () {
+        return { ok: false, detail: 'invalid settings response', _status: r.status };
+      });
+    }, function (err) {
+      if (timedOut) throw new Error(t('settings.load_timeout', null, 'The settings request timed out.'));
+      throw err;
+    }).finally(function () {
+      clearTimeout(timer);
+      if (settingsLoadAbort === ctl) settingsLoadAbort = null;
+    });
+  }
+
+  function showSettingsLoadError(instance, detail) {
+    if (!instance || X !== instance || !instance.body) return;
+    var msg = detail || t('settings.load_failed', null, 'Could not load settings.');
+    var retry = h('button', {
+      id: 'settingsRetryBtn', type: 'button', class: 'small',
+      text: t('common.retry', null, 'Retry'),
+      onclick: function () { loadSettings(instance); },
+    });
+    var box = h('div', { id: 'settingsLoadError', class: 'note-box err', role: 'alert' },
+      h('div', { text: msg }),
+      h('div', { class: 'row', style: 'margin-top:8px' }, retry));
+    PDC.clear(instance.body).appendChild(box);
+  }
+
+  function loadSettings(instance) {
+    if (!instance || X !== instance || !instance.body) return;
+    var seq = ++settingsLoadSeq;
+    PDC.clear(instance.body).appendChild(h('div', { class: 'tip', text: t('common.loading', null, 'Loading\u2026') }));
+    fetchSettingsPayload().then(function (d) {
+      if (seq !== settingsLoadSeq || X !== instance || !document.body.contains(instance.body)) return;
+      if (!d || d.ok === false || !Array.isArray(d.schema)) {
+        var detail = (d && (d.detail || d.error)) || t('settings.load_failed', null, 'Could not load settings.');
+        showSettingsLoadError(instance, detail);
+        return;
+      }
+      setSettingsData(d);
+      pickDefaults();
+      render();
+    }).catch(function (err) {
+      if (seq !== settingsLoadSeq || X !== instance || !document.body.contains(instance.body)) return;
+      var detail = (err && err.message) || t('settings.load_failed', null, 'Could not load settings.');
+      showSettingsLoadError(instance, detail);
+    });
+  }
+
   PDC.openSettings = function (opts) {
     opts = opts || {};
+    closeExistingSettingsModal();
+    if (settingsLoadAbort) {
+      try { settingsLoadAbort.abort(); } catch (e) {}
+      settingsLoadAbort = null;
+    }
+    settingsLoadSeq++;
     X = { data: null, which: opts.which || 'user',
           tab: opts.tab || 'discovery', profile: opts.profile || '',
           target: opts.target || '', pending: {}, models: [],
-          rawDraft: {}, rawConflict: null,
+          rawDraft: {}, rawConflict: null, revisions: {}, conflict: null,
           search: opts.search || '', focusSearch: !!opts.search };
     liveCalFingerprint = null;
     liveCalJob = '';
@@ -74,14 +198,13 @@ import {
     X.modal = PDC.modal(t('gui.settings', null, 'Settings'), h('div', { class: 'tip', text: t('common.loading', null, 'Loading\u2026') }), [{ label: t('common.close', null, 'Close') }], { wide: true });
     if (X.modal && X.modal.box) X.modal.box.classList.add('settings-modal');
     X.body = X.modal.body;
-    PDC.api('/api/settings').then(function (d) { X.data = d; pickDefaults(); render(); })
-      .catch(function () { if (X && X.body) { PDC.clear(X.body).appendChild(h('div', { class: 'note-box err', text: 'Could not load settings.' })); } });
+    loadSettings(X);
   };
 
   function hasDirtyEdits() {
     if (!X) return false;
     if (X.pending && Object.keys(X.pending).length > 0) return true;
-    if (X.rawConflict) return true;
+    if (X.rawConflict || X.conflict) return true;
     if (X.rawDraft) {
       var dk = Object.keys(X.rawDraft);
       for (var i = 0; i < dk.length; i++) {
@@ -99,8 +222,8 @@ import {
   PDC.rerenderSettings = function () {
     if (!X || !X.data || !X.body || !document.body.contains(X.body)) return;
     if (hasDirtyEdits()) return;
-    if (X.modal && X.modal.el) {
-      var titleEl = X.modal.el.querySelector('.modal-head h3, .modal-head b, header h3');
+    if (X.modal && X.modal.box) {
+      var titleEl = X.modal.box.querySelector('.modal-head h3, .modal-head b, header h3');
       if (titleEl) titleEl.textContent = t('gui.settings', null, 'Settings');
     }
     render();
@@ -133,14 +256,17 @@ import {
     else if (jobChanged) PDC.rerenderSettings();
   };
 
+  var refreshSettingsSeq = 0;
   function refreshSettingsSnapshot() {
     if (liveSettingsBusy) { liveSettingsAgain = true; return; }
     if (!X || !X.body || !document.body.contains(X.body) || hasDirtyEdits()) return;
     var instance = X;
+    var seq = ++refreshSettingsSeq;
     liveSettingsBusy = true;
-    PDC.api('/api/settings').then(function (data) {
-      if (X !== instance || !X.body || !document.body.contains(X.body) || hasDirtyEdits()) return;
-      X.data = data;
+    fetchSettingsPayload().then(function (data) {
+      if (seq !== refreshSettingsSeq || X !== instance || !X.body || !document.body.contains(X.body) || hasDirtyEdits()) return;
+      if (!data || data.ok === false || !Array.isArray(data.schema)) return;
+      setSettingsData(data);
       PDC.rerenderSettings();
     }).catch(function () {}).finally(function () {
       liveSettingsBusy = false;
@@ -159,8 +285,53 @@ import {
     if (!X.target) X.target = '';
   }
 
+  function reloadSettingsAfterConflict() {
+    if (!X) return;
+    var instance = X;
+    X.conflict = null;
+    X.pending = {};
+    X.rawDraft = {};
+    X.rawConflict = null;
+    var seq = ++settingsLoadSeq;
+    PDC.clear(instance.body).appendChild(h('div', { class: 'tip', text: t('common.loading', null, 'Loading\u2026') }));
+    fetchSettingsPayload().then(function (d) {
+      if (seq !== settingsLoadSeq || X !== instance || !document.body.contains(instance.body)) return;
+      if (!d || d.ok === false || !Array.isArray(d.schema)) {
+        showSettingsLoadError(instance, (d && (d.detail || d.error)) || t('settings.load_failed', null, 'Could not load settings.'));
+        return;
+      }
+      setSettingsData(d);
+      pickDefaults();
+      render();
+      PDC.toast(t('settings.conflict.reloaded', null, 'Settings reloaded from disk.'));
+    }).catch(function (err) {
+      if (seq !== settingsLoadSeq || X !== instance || !document.body.contains(instance.body)) return;
+      showSettingsLoadError(instance, (err && err.message) || t('settings.load_failed', null, 'Could not load settings.'));
+    });
+  }
+
+  function conflictBanner() {
+    var c = X.conflict;
+    var revNote = (c.expectedRevision || c.currentRevision)
+      ? ' (' + (c.expectedRevision ? c.expectedRevision.slice(0, 8) : '?')
+        + ' \u2192 ' + (c.currentRevision ? c.currentRevision.slice(0, 8) : '?') + ')'
+      : '';
+    return h('div', { id: 'settingsConflictBanner', class: 'note-box err', role: 'alert', style: 'margin-bottom:10px' },
+      h('div', { style: 'font-weight:700;margin-bottom:4px', text: t('settings.conflict.title', null, 'Settings conflict') }),
+      h('div', { id: 'settingsConflictDetail', class: 'small-text', text: c.detail + revNote }),
+      h('div', { class: 'small-text', style: 'margin-top:4px', text: t('settings.conflict.hint', null, 'Another window or tab saved a newer config. Reload to get the latest values, then reapply your edit.') }),
+      h('div', { class: 'row', style: 'margin-top:8px' },
+        h('button', {
+          id: 'settingsConflictReloadBtn', type: 'button', class: 'small primary',
+          text: t('settings.conflict.reload', null, 'Reload'),
+          onclick: reloadSettingsAfterConflict,
+        })));
+  }
+
   function save(payload, url, okMsg) {
-    return PDC.api(url, payload).then(function (j) {
+    var req = withExpectedRevision(payload, url);
+    var structured = !!CAS_URLS[url];
+    return PDC.api(url, req).then(function (j) {
       if (!j || !j.ok) {
         if (j && j._status === 409 && j.stale && url === '/api/settings/raw') {
           var targetWhich = (payload && payload.file) || X.which;
@@ -179,12 +350,26 @@ import {
           PDC.toast(X.rawConflict.detail, true);
           return j;
         }
+        if (j && j._status === 409 && structured) {
+          var which = (payload && payload.file) || X.which;
+          X.conflict = {
+            url: url,
+            which: which,
+            detail: j.detail || t('settings.conflict.detail', null, 'The config file changed since you loaded it. Reload before saving.'),
+            expectedRevision: j.expected_revision || (req && req.expected_revision) || fileRevision(which) || '',
+            currentRevision: j.current_revision || '',
+          };
+          render();
+          PDC.toast(X.conflict.detail, true);
+          return j;
+        }
         PDC.toast((j && j.detail) || 'could not save', true);
         return j || { ok: false };
       }
       X.rawConflict = null;
+      X.conflict = null;
       if (X.rawDraft) X.rawDraft[X.which] = null;
-      X.data = j; X.pending = {};
+      setSettingsData(j); X.pending = {};
       if (PDC.S && PDC.S.status) {
         if (typeof j.persona_pack === 'string') PDC.S.status.persona_pack = j.persona_pack;
         else if (j.resolved && j.resolved.persona_pack) PDC.S.status.persona_pack = j.resolved.persona_pack.value || 'default';
@@ -384,6 +569,7 @@ import {
   function render() {
     var d = X.data, f = file();
     var body = PDC.clear(X.body);
+    if (X.conflict) body.appendChild(conflictBanner());
     var which = h('div', { class: 'row', style: 'margin-bottom:10px' },
       h('b', { text: t('settings.editing', null, 'Editing:') }),
       radio('user', t('settings.user_config', null, 'User config')),
@@ -526,7 +712,7 @@ import {
       save: save,
       createConfigLabel: function () { return picardText('Create config'); },
       createConfigTitle: function () { return picardTitle('Create config') || null; },
-      applySavedData: function (j) { X.data = j; X.pending = {}; pickDefaults(); render(); },
+      applySavedData: function (j) { setSettingsData(j); X.pending = {}; pickDefaults(); render(); },
     });
   }
 
@@ -580,7 +766,7 @@ import {
           if (HC.def === m.id) HC.def = '';
         }
       });
-      if (X) { X.data = j; X.pending = {}; pickDefaults(); render(); }
+      if (X) { setSettingsData(j); X.pending = {}; pickDefaults(); render(); }
       PDC.toast((j.imported || []).length + ' model-named profile(s) added'
         + ((j.skipped || []).length ? ', ' + j.skipped.length + ' already there' : '')
         + (j.default_profile ? '; default is "' + j.default_profile + '"' : ''));
@@ -810,7 +996,7 @@ import {
         onclick: function () {
           doImport({
             render: render,
-            applyImportedData: function (j) { X.data = j; pickDefaults(); render(); },
+            applyImportedData: function (j) { setSettingsData(j); pickDefaults(); render(); },
           });
         },
       }),
@@ -934,7 +1120,7 @@ import {
         PDC.api('/api/settings/scout', payload).then(function (j) {
           PAIR.busy = false;
           if (!j.ok) { PAIR.msg = j.detail || 'could not save the pairing'; render(); return; }
-          X.data = j;
+          setSettingsData(j);
           PAIR.msg = 'Paired ' + j.scout.architect + ' (architect) + ' + j.scout.scout + ' (scout).';
           PAIR.scout = j.scout.scout;
           PDC.toast(t('settings.pair.saved', null, 'Scout + Architect pairing saved.'));
@@ -1198,8 +1384,8 @@ import {
   function autotuneTab() {
     return renderAutotuneTab({
       data: X.data, file: file, render: render,
-      setPairResult: function (j) { X.data = j; PAIR.msg = 'Paired ' + j.scout.architect + ' + ' + j.scout.scout + '.'; },
-      applyPayload: function (p) { X.data = p; X.pending = {}; },
+      setPairResult: function (j) { setSettingsData(j); PAIR.msg = 'Paired ' + j.scout.architect + ' + ' + j.scout.scout + '.'; },
+      applyPayload: function (p) { setSettingsData(p); X.pending = {}; },
     });
   }
 
@@ -1368,7 +1554,8 @@ import {
               if (X.rawDraft) X.rawDraft[X.which] = null;
               X.rawConflict = null;
               PDC.api('/api/settings').then(function (d) {
-                if (X && d) { X.data = d; pickDefaults(); render(); }
+                if (X && d && d.ok !== false && Array.isArray(d.schema)) { setSettingsData(d); pickDefaults(); render(); }
+                else if (X) showSettingsLoadError(X, (d && (d.detail || d.error)) || t('settings.load_failed', null, 'Could not load settings.'));
               }).catch(function () {
                 f.text = conflict.currentText;
                 f.revision = conflict.currentRevision;
@@ -1416,22 +1603,25 @@ import {
   }
 
   function resetBox() {
+    var resetTitle = t('settings.reset.title', null, 'Reset to baseline defaults');
     return h('div', { class: 'reset-box' },
-      h('b', { text: 'Reset to baseline defaults' }),
-      h('div', { class: 'small-text', text: 'Start over from the settings pedacito recommends for a local GPU: every profile and every hand-edited value in the user config is removed, the tuned defaults are written back, and the file you have now is kept as config.toml.reset.<date>.bak. Project settings are not touched.' }),
+      h('b', { text: resetTitle }),
+      h('div', { class: 'small-text', text: t('settings.reset.desc', null, 'Start over from the settings pedacito recommends for a local GPU: every profile and every hand-edited value in the user config is removed, the tuned defaults are written back, and the file you have now is kept as config.toml.reset.<date>.bak. Project settings are not touched.') }),
       h('div', { class: 'row', style: 'margin-top:8px' },
         h('button', { class: 'danger small', disabled: X.which !== 'user', onclick: function () {
-          PDC.confirm('Reset the user config to the recommended baseline?\n\nAll profiles are removed and your current settings are replaced by the defaults pedacito recommends for a local GPU. The file as it stands is saved first as config.toml.reset.<date>.bak, so this can be undone.', 'Reset it', true).then(function (ok) {
+          PDC.confirm(
+            t('settings.reset.confirm', null, 'Reset the user config to the recommended baseline?\n\nAll profiles are removed and your current settings are replaced by the defaults pedacito recommends for a local GPU. The file as it stands is saved first as config.toml.reset.<date>.bak, so this can be undone.'),
+            t('settings.reset.confirm_ok', null, 'Reset it'), true).then(function (ok) {
             if (!ok) return;
             PDC.api('/api/settings/reset', {}).then(function (j) {
-              if (!j || !j.ok) { PDC.toast((j && j.detail) || 'could not reset', true); return; }
-              X.data = j; X.which = 'user'; X.profile = ''; X.pending = {}; X.rawDraft = {}; X.rawConflict = null; pickDefaults(); render();
-              PDC.toast('Reset done. Backup: ' + (j.backup || ''));
+              if (!j || !j.ok) { PDC.toast((j && j.detail) || t('settings.reset.failed', null, 'Could not reset the configuration.'), true); return; }
+              setSettingsData(j); X.which = 'user'; X.profile = ''; X.pending = {}; X.rawDraft = {}; X.rawConflict = null; pickDefaults(); render();
+              PDC.toast(t('settings.reset.done', { backup: j.backup || '' }, 'Reset done. Backup: ' + (j.backup || '')));
               try { localStorage.setItem('pedacito_settings_sync', String(Date.now())); } catch (e) {}
               PDC.refreshState();
-            }).catch(function () { PDC.toast('Could not reach the GUI server.', true); });
+            }).catch(function () { PDC.toast(t('errors.connection_failed', null, 'Could not reach the server.'), true); });
           });
-        } }, 'Reset to baseline defaults'),
-        X.which !== 'user' ? h('span', { class: 'muted small-text', text: 'switch to the user config to reset it' }) : null));
+        } }, resetTitle),
+        X.which !== 'user' ? h('span', { class: 'muted small-text', text: t('settings.reset.switch_user', null, 'switch to the user config to reset it') }) : null));
   }
 })();

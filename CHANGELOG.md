@@ -2,6 +2,18 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.9.2 — 2026-12-15
+
+**v0.9.2** is a focused stabilization and reliability release hardening everyday coding across the Web GUI, PySide6 Desktop app, interactive TUI, CLI, hosted budgets, and local GPU workflows — still 100% pure Python 3.11+ with zero Node.js.
+
+### Highlights
+- **GUI, Desktop & Modal Reliability:** Centralized modal stack (`inert` background chrome, topmost-only `Escape`, focus trap/restore), unambiguous literal `Cancel` / `Stop server` buttons on destructive dialogs across all 7 locales, structured Settings write locking with revision conflict (`409`) detection and Retry UI, paginated large checkpoint diffs, leak-free SSE tab switching and popouts, and fixed mobile portrait/landscape and native Desktop layouts.
+- **ImageGen & Local Vision:** Server metadata (`labels` / `recipe`) is now authoritative over model-name heuristics (persisted cleanly so chat/vision models aren't misclassified as image generators), deterministic backend errors surface without bogus VRAM retries, cold loads show elapsed progress with cancellation, and GUI/TUI vision attachments work reliably on local vision models.
+- **Edit, Checkpoint, Recovery & Git Integrity:** Honest Diff Review staging (preventing unrolled-back writes or double-apply duplicates), atomic external-target edit safety, fail-closed pre-run checkpoints with branch-checkpoint GC retention, filesystem-aware case-sensitive path identity, Git-LFS pointer protection, lazy SQLite index loading with retry-safe watching, cooperative Stop with cross-surface rate-limit pause/resume, detached Linux `bwrap` background servers, `stage_all` Git commit preview binding, and per-workspace Runner state.
+- **Security, Remote PWA, MCP & SDKs:** MCP `Authorization` bearer-token redaction, fail-closed mid-session managed policy and grant revalidation across CLI/TUI/GUI/Daemon/ACP, `0o600` config backups, rate-limit-safe Remote PWA precaching with reload-persistent CSRF, ACP session-targeted cancel, cross-tab MCP invalidation, Python/JS SDK protocol parity, `pdc daemon restart`, and safe post-upgrade GUI restart.
+- **Strict Hosted Cost Accounting & Receipts:** Immutable post-routing per-attempt quotes, atomic cross-process strict ceilings surviving crashes, explicit-zero vs. unknown-price refusal, per-task machine-readable receipts (`--receipt`), and clean handling of truncated SSE streams and malformed JSON responses.
+- **Local-GPU Agent Loop, TUI & CLI Polish:** Multi-role 4B/9B delegation with real task briefs and clean patchback, universal context-budget preflight, suspend/resume-safe GPU leases with monotonic deadlines, clean 2D TUI transcript formatting and non-blocking `Ctrl-C` cancellation, unified `SessionStore` `history`/`export`, custom `.pedacito/commands/*.md` + `$ARGUMENTS`, unknown TOML key preservation, offline-fast TS/JS checks, and Node.js 24 GitHub Actions CI.
+
 ## v0.9.1 — 2026-12-13
 
 Release delivering **v0.9.1** across three hardening, parity, and delegation waves.

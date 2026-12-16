@@ -186,6 +186,30 @@ def _forget_child(pid: int) -> None:
         _CHILDREN.pop(int(pid or 0), None)
 
 
+def reap_children() -> list[int]:
+    """Poll retained Popen children and forget the exited ones.
+
+    Reaps defunct ``[bwrap]``/server zombies owned by this process (a zombie
+    stays in the process table until its parent waits). Returns the reaped
+    pids. Safe to call from any thread; never raises.
+    """
+    with _CHILDREN_LOCK:
+        items = list(_CHILDREN.items())
+    reaped: list[int] = []
+    for pid, child in items:
+        poll = getattr(child, "poll", None)
+        if not callable(poll):
+            continue
+        try:
+            if poll() is not None:
+                reaped.append(pid)
+        except (OSError, ValueError):
+            reaped.append(pid)
+    for pid in reaped:
+        _forget_child(pid)
+    return reaped
+
+
 def _get_child(pid: int) -> subprocess.Popen | None:
     with _CHILDREN_LOCK:
         return _CHILDREN.get(int(pid or 0))
@@ -302,6 +326,14 @@ def start(root, command, *, name: str = "", cfg=None,
             argv = sandbox.wrap(argv, cfg, root, allow_loopback_bind=True)[0]
         except sandbox.SandboxRefused as exc:
             raise ValueError(f"sandbox refused: {exc}") from exc
+        # Background dev servers are intentionally detached: bwrap's
+        # --die-with-parent (PR_SET_PDEATHSIG bound to the spawning thread)
+        # would kill the server as soon as the GUI request thread or the
+        # short-lived `pdc serve` CLI process exits. Strip only that flag for
+        # this background-server path; every other sandbox guarantee stays.
+        if sys.platform.startswith("linux"):
+            from . import sandbox_linux
+            argv = sandbox_linux.strip_die_with_parent(argv)
     base = name or _default_name(command_text)
     with _START_LOCK, _root_lock(root):
         name = _unique_name(root, base)
@@ -403,6 +435,10 @@ def start(root, command, *, name: str = "", cfg=None,
     win_desc = _merge_descendants(win_desc, p.pid, born_ft)
     if win_desc:
         rec["descendants"] = win_desc
+    if p.poll() is not None:
+        rec["status"] = "exited"
+        rec["returncode"] = p.returncode
+        _forget_child(p.pid)
     with _root_lock(root):
         _write_record(root, rec)
     return rec
@@ -455,6 +491,7 @@ def _refresh_url(rec: dict, root=None) -> bool:
 def list_procs(root) -> list[dict]:
     """Registry records, newest first, with dead pids marked `exited`."""
     root = Path(root).resolve()
+    reap_children()
     with _root_lock(root):
         out: list[dict] = []
         for path in _dir(root).glob("*.json"):
@@ -1103,6 +1140,63 @@ def _merge_descendants(acc: list[list[int, int]], pid: int,
     return acc
 
 
+def _linux_children(pid: int) -> list[int]:
+    """Direct child pids from Linux procfs (empty when unavailable)."""
+    if os.name == "nt" or sys.platform != "linux" or pid <= 0:
+        return []
+    try:
+        raw = Path(f"/proc/{pid}/task/{pid}/children").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    out: list[int] = []
+    for token in raw.split():
+        try:
+            child = int(token)
+        except ValueError:
+            continue
+        if child > 0:
+            out.append(child)
+    return out
+
+
+def _linux_descendants(pid: int) -> list[tuple[int, int]]:
+    """All descendant ``(pid, start_ticks)`` of `pid`, breadth-first.
+
+    A Linux bwrap sandbox with ``--new-session``/``--unshare-pid`` forks an
+    inner monitor/init in a *different* session and process group, so killing
+    the outer process group alone leaves the inner sandbox + command alive.
+    Walking ``/proc/<pid>/task/<pid>/children`` BEFORE signalling captures the
+    whole tree (including the inner bwrap session) with start-time identities so
+    a recycled pid is never signalled.
+    """
+    out: list[tuple[int, int]] = []
+    seen = {int(pid)}
+    queue = [int(pid)]
+    while queue:
+        parent = queue.pop(0)
+        for child in _linux_children(parent):
+            if child in seen:
+                continue
+            seen.add(child)
+            ticks = _linux_proc_start_ticks(child)
+            out.append((child, ticks))
+            queue.append(child)
+    return out
+
+
+def _pid_identity_alive(pid: int, ticks: int) -> bool:
+    """True when `pid` is non-zombie and (if known) still has `ticks`."""
+    if pid <= 0:
+        return False
+    if ticks and sys.platform == "linux":
+        current = _linux_proc_start_ticks(pid)
+        if current and current != ticks:
+            return False
+    from .workspace import _pid_alive
+    return _pid_alive(pid)
+
+
 def _terminate_pid(pid: int, job: str = "", started: float = 0.0,
                    born: float = 0.0, born_ft: int = 0,
                    win_descendants: list | None = None) -> str:
@@ -1153,6 +1247,11 @@ def _terminate_pid(pid: int, job: str = "", started: float = 0.0,
     # PID is never killed. Legacy records without `born` keep existing behavior.
     if not _pid_matches_born(pid, born):
         return ""
+    # Capture the whole Linux descendant tree BEFORE signalling: bwrap's
+    # --new-session/--unshare-pid forks an inner monitor in a new session whose
+    # pgrp differs from the recorded leader; killing only the outer pgrp would
+    # orphan the real server inside the sandbox.
+    descendants = _linux_descendants(pid) if sys.platform == "linux" else []
     # `proc.spawn` makes the child a session/group leader, so its pid IS the
     # pgid. If the leader already exited, `getpgid(pid)` fails but orphaned
     # descendants still belong to that group: signal the group by the id we
@@ -1161,25 +1260,52 @@ def _terminate_pid(pid: int, job: str = "", started: float = 0.0,
         pgid = os.getpgid(pid)
     except (ProcessLookupError, PermissionError, OSError):
         pgid = pid
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError, OSError):
+    pgids = {pgid, pid}
+    for dpid, dticks in descendants:
+        if not _pid_identity_alive(dpid, dticks):
+            continue
         try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            pass
+            pgids.add(os.getpgid(dpid))
+        except (ProcessLookupError, PermissionError, OSError):
+            pgids.add(dpid)
+
+    def _signal_tree(sig: int) -> None:
+        for target_pgid in list(pgids):
+            if target_pgid <= 1:
+                continue
+            try:
+                os.killpg(target_pgid, sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        for target_pid in [pid, *[dpid for dpid, _dt in descendants]]:
+            try:
+                os.kill(target_pid, sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+
+    def _tree_alive() -> bool:
+        if _alive(pid):
+            return True
+        if any(_pid_identity_alive(dpid, dticks)
+               for dpid, dticks in descendants):
+            return True
+        for target_pgid in pgids:
+            if target_pgid > 1 and _group_alive(target_pgid):
+                return True
+        return False
+
+    _signal_tree(signal.SIGTERM)
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
-        if not _alive(pid) and not _group_alive(pgid):
+        if not _tree_alive():
             return ""
         time.sleep(0.05)
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
+    _signal_tree(signal.SIGKILL)
+    kill_deadline = time.monotonic() + 2.0
+    while time.monotonic() < kill_deadline:
+        if not _tree_alive():
+            break
+        time.sleep(0.05)
     child = _get_child(pid)
     if child is not None:
         try:
@@ -1199,6 +1325,7 @@ def stop(root, name: str) -> str:
     `stop_incomplete` plus `stop_note`, never a clean `stopped`.
     """
     root = Path(root).resolve()
+    reap_children()
     with _root_lock(root):
         rec = _find(root, name)
         if rec is None:

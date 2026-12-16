@@ -11,9 +11,15 @@ from __future__ import annotations
 
 import ast
 import re
+import sys
 from pathlib import Path
 
-from ..chunker_ts import LANG_BY_EXT, TS_AVAILABLE, has_syntax_error
+from ..chunker_ts import (
+    LANG_BY_EXT,
+    TS_AVAILABLE,
+    TreeSitterUnavailableError,
+    has_syntax_error,
+)
 
 # Binary asset extensions a text edit can never legitimately produce
 # (BUG-014 / WP-8512). Mirrors `pedacito.tools.schema.BINARY_ASSET_EXTS`; the
@@ -75,21 +81,61 @@ def generated_asset_text_skip(rel: str, generated) -> str | None:
             "is needed.")
 
 
-def _validate(path: Path, text: str) -> str | None:
-    """Return an error message if `text` does not parse as source of `path`'s
-    language, else None."""
+def _validate_checked(path: Path, text: str) -> tuple[str | None, bool]:
+    """(error, unavailable) for `text` as `path`'s language.
+
+    ``unavailable`` is True when the optional tree-sitter grammar could not be
+    loaded (offline/clean-cache install, R11-NEW-03): the syntax gate is
+    skipped cleanly instead of crashing the edit path.
+    """
     if path.suffix == ".py":
         try:
             ast.parse(text)
         except SyntaxError as e:
-            return f"a syntax error at line {e.lineno}: {e.msg}"
+            return f"a syntax error at line {e.lineno}: {e.msg}", False
         except ValueError as e:               # null bytes (Python < 3.12)
-            return f"a parse error: {e}"
+            return f"a parse error: {e}", False
     elif path.suffix.lower() in LANG_BY_EXT and TS_AVAILABLE:
-        bad, lineno = has_syntax_error(text, LANG_BY_EXT[path.suffix.lower()])
+        try:
+            bad, lineno = has_syntax_error(
+                text, LANG_BY_EXT[path.suffix.lower()])
+        except TreeSitterUnavailableError:
+            return None, True
+        except RuntimeError as e:
+            if "tree-sitter" in str(e).lower():
+                return None, True
+            raise
         if bad:
-            return f"a syntax error near line {lineno}"
-    return None
+            return f"a syntax error near line {lineno}", False
+    return None, False
+
+
+def _validate(path: Path, text: str) -> str | None:
+    """Return an error message if `text` does not parse as source of `path`'s
+    language, else None.
+
+    A missing optional tree-sitter grammar is skipped cleanly for edit paths
+    (R11-NEW-03). The refactor rename wrapper owns its own warning list and
+    catches ``TreeSitterUnavailableError`` to append the clean
+    ``syntax gate skipped`` note, so it still receives the exception.
+    """
+    err, unavailable = _validate_checked(path, text)
+    if unavailable:
+        try:
+            caller = sys._getframe(1).f_globals.get("__name__", "")
+        except Exception:
+            caller = ""
+        if caller == "pedacito.refactor":
+            raise TreeSitterUnavailableError(
+                f"tree-sitter grammar unavailable for {path.suffix or path.name} "
+                "(offline/clean cache)")
+    return err
+
+
+def syntax_check(path, text: str) -> tuple[str | None, bool]:
+    """Public (error, gate_unavailable) syntax check used by callers that
+    want to report an offline-skipped tree-sitter gate as a clean note."""
+    return _validate_checked(Path(path), text)
 
 
 def syntax_error(path, text: str) -> str | None:
@@ -164,6 +210,22 @@ _JS_FAMILY_EXT = (".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".mts",
 
 
 _IMPLAUSIBLE_PATH_CHARS = set('`${};=<>|"*?\x00\n\r\t\'()[]:,#@')
+_PLACEHOLDER_PATHS = frozenset({
+    "", "n/a", "na", "n.a.", "none", "null", "nil", "tbd", "todo",
+    "unknown", "target", "targets", "target file", "target files",
+    "file", "files", "all files", "each file",
+})
+_PROSE_PATH_RX = re.compile(
+    r"(?i)\b(?:applies\s+to|applies|target\s+files?|all\s+files?|each\s+file|"
+    r"n/a|not\s+applicable)\b")
+
+
+def _is_placeholder_path(rel: str) -> bool:
+    raw = str(rel or "").strip()
+    if raw.lower() in _PLACEHOLDER_PATHS:
+        return True
+    bare = raw.strip("`\"' ").rstrip(".,;:").lower()
+    return bare in _PLACEHOLDER_PATHS
 
 
 def _plausible_new_path(rel: str) -> bool:
@@ -184,7 +246,11 @@ def _plausible_new_path(rel: str) -> bool:
     """
     if not rel or len(rel) > 240:
         return False
+    if _is_placeholder_path(rel):
+        return False
     if any(ch in _IMPLAUSIBLE_PATH_CHARS for ch in rel):
+        return False
+    if _PROSE_PATH_RX.search(rel):
         return False
     parts = Path(rel).parts
     if not parts or not all(part and part == part.strip()
@@ -194,6 +260,41 @@ def _plausible_new_path(rel: str) -> bool:
     if " " in name and "." not in name:
         return False
     return True
+
+
+def malformed_write_path_refusal(rel, verb: str = "write") -> str | None:
+    """Clear refusal for a prose/placeholder write path, or None.
+
+    A small model can put an explanatory label where the tool's `file` argument
+    belongs (`N/A (applies to alpha.txt, beta.txt)`, `Target files: a.py`,
+    bare `N/A`).  Slash/space punctuation used to be treated as a normal nested
+    relative path, creating a bogus `N/` directory and file on disk.  Reject
+    these labels BEFORE any staging or write, while leaving genuine names
+    (`src/app.py`, `my file.txt`, `Q&A.md`) and explicit external absolute
+    paths untouched.
+    """
+    raw = str(rel if rel is not None else "").strip()
+    if not raw:
+        return f"ERROR: {verb} needs a file path."
+    probe = raw
+    while probe.startswith("./"):
+        probe = probe[2:]
+    if _is_placeholder_path(raw) or _is_placeholder_path(probe):
+        return (f"ERROR: refusing to {verb} {raw!r}: this looks like a "
+                "placeholder label, not a project file path. Pass an exact "
+                "file path.")
+    # Explicit external absolute/~ paths are validated by the external-write
+    # pipeline (and Windows drive letters carry ':' legitimately).
+    if Path(raw).expanduser().is_absolute() or raw.startswith("~"):
+        return None
+    # A relative traversal stays on the ordinary containment guard so its
+    # established "outside project root" refusal message is preserved.
+    if any(part == ".." for part in probe.replace("\\", "/").split("/")):
+        return None
+    if not _plausible_new_path(probe):
+        return ("refusing to create this file: its name looks like a copied "
+                f"source line, not a project path ({raw!r})")
+    return None
 
 
 def _wipe_refusal(rel: str) -> str:

@@ -89,7 +89,6 @@ class _OpenAICompatMixin:
         if self._token_set(external_cancel):
             raise RunCancelledError(
                 "Cancelled before the request left; nothing was sent.")
-        self._reserve_call(messages, max_tokens)
         # Reset the structured-output rung; a schema-less call stays "prompt_only"
         # (the meaning of the field is the ladder a JSON request actually used).
         self.last_schema_enforcement = "prompt_only"
@@ -462,6 +461,18 @@ class _OpenAICompatMixin:
                 strip_fields = hosted_provider_strip_fields(self._provider().id)
             payload = strip_unsupported_thinking_fields(
                 payload, allowed_keys=allowed, strip_fields=strip_fields)
+        # WP-9208: resolve -> render -> reserve -> send -> reconcile.
+        # Reserve atomically AFTER compaction, routing, model/effort/tier
+        # selection, and complete payload rendering (tools, schemas, images,
+        # cache markers, and field stripping).
+        self._reserve_rendered_attempt(
+            payload=payload,
+            messages=msgs,
+            max_tokens=int(payload.get("max_tokens") or max_tokens or 0),
+            endpoint=self.url,
+            cost_decision=cost_decision,
+            effort=effort,
+        )
         # Heartbeat: tell observers (GUI pulse, TUI wait line, event log) that
         # a request is about to leave, with who is serving it and for what.
         start_cb = self.on_start
@@ -497,9 +508,11 @@ class _OpenAICompatMixin:
         self.first_token_at = None
 
         if not stream:
+            self._mark_attempt_dispatched()
             try:
                 r = self._post(payload, trip_circuit=trip_circuit)
             except LLMError as e:
+                self._handle_transport_exception(e)
                 if self._cache_markers_rejected_by(e):
                     self._cache_markers_rejected = True
                     print("[this server rejected explicit cache_control "
@@ -538,10 +551,14 @@ class _OpenAICompatMixin:
                                            _count_call=False,
                                            trip_circuit=trip_circuit)
                 raise
+            except Exception as e:
+                self._handle_transport_exception(e)
+                raise
             try:
                 with self._active_response_lock:
                     self._active_response = r
                 if self._cancel_requested(external_cancel):
+                    self._retain_ambiguous_attempt(reason="cancelled_after_response")
                     raise RunCancelledError(
                         "Cancelled before the reply was read; nothing was "
                         "consumed.")
@@ -554,6 +571,13 @@ class _OpenAICompatMixin:
                         cancel_event=external_cancel, on_stream=on_stream)
                 return self._consume_buffered_response(
                     r, native=native, prompt_est=prompt_est, t0=t0)
+            except Exception as e:
+                if not isinstance(e, RunCancelledError) and (
+                    self._active_reservation is not None
+                    or self._active_ledger_reservation is not None
+                ):
+                    self._handle_transport_exception(e)
+                raise
             finally:
                 with self._active_response_lock:
                     if self._active_response is r:
@@ -577,9 +601,11 @@ class _OpenAICompatMixin:
         reasoning_cap_chars, reasoning_cap_tokens = \
             self._reasoning_cap_chars(max_tokens)
         visible_seen = False
+        self._mark_attempt_dispatched()
         try:
             r = self._post(payload, stream=True, trip_circuit=trip_circuit)
         except LLMError as e:
+            self._handle_transport_exception(e)
             if self._cache_markers_rejected_by(e):
                 self._cache_markers_rejected = True
                 print("[this server rejected explicit cache_control markers; "
@@ -606,7 +632,20 @@ class _OpenAICompatMixin:
                 # mistakenly strip cache_prompt first.
                 self._stream_usage_ok = False
                 payload.pop("stream_options", None)
-                r = self._post(payload, stream=True, trip_circuit=trip_circuit)
+                self._reserve_rendered_attempt(
+                    payload=payload,
+                    messages=msgs,
+                    max_tokens=int(payload.get("max_tokens") or max_tokens or 0),
+                    endpoint=self.url,
+                    cost_decision=cost_decision,
+                    effort=effort,
+                )
+                self._mark_attempt_dispatched()
+                try:
+                    r = self._post(payload, stream=True, trip_circuit=trip_circuit)
+                except Exception as retry_err:
+                    self._handle_transport_exception(retry_err)
+                    raise
             elif self._deny_accel_caps(payload, e):
                 return self._chat_once(messages, max_tokens, schema, stream,
                                        disable_thinking, thinking_level=thinking_level, json_schema=json_schema,
@@ -616,6 +655,9 @@ class _OpenAICompatMixin:
                                        trip_circuit=trip_circuit)
             else:
                 raise
+        except Exception as e:
+            self._handle_transport_exception(e)
+            raise
         if self._response_is_json(r):
             # A test mock or a server that ignores `stream: true` answered
             # with a normal completion: use the buffered parser transparently.
@@ -641,6 +683,7 @@ class _OpenAICompatMixin:
         chunks_since_emit = 0
         events_emitted = 0
         sse_data_seen = 0
+        saw_done = False
         # Raw lines before the first SSE data frame: a server that ignores
         # `stream: true` answers with a plain JSON body, and a real
         # requests.Response cannot .json() once iter_lines consumed it.
@@ -727,6 +770,7 @@ class _OpenAICompatMixin:
                 else:
                     continue
                 if body.strip() == "[DONE]":
+                    saw_done = True
                     break
                 try:
                     obj = json.loads(body)
@@ -911,6 +955,34 @@ class _OpenAICompatMixin:
                 return self._consume_buffered_data(
                     data, native=native, prompt_est=prompt_est, t0=t0)
 
+        # Detect truncated SSE streams (clean EOF without terminal finish_reason
+        # or [DONE]) so partial answers never silently succeed.
+        if (
+            dropped is None
+            and not cancelled
+            and not self.stream_repetition
+            and not self.reasoning_aborted
+            and sse_data_seen > 0
+            and not saw_done
+            and not self.last_finish_reason
+        ):
+            self.stream_truncated = True
+            committed = bool(text.strip() or reasoning_text or tool_call_parts)
+            self.stream_tokens_committed = committed
+            self._record_failure()
+            self._retain_ambiguous_attempt(reason="truncated_sse")
+            flush_stream(final=True)
+            raise _classify_error(
+                LLMError(
+                    f"Stream from {self.cfg.base_url} ended prematurely "
+                    "(truncated SSE without terminal finish_reason or [DONE])."),
+                retryable=False,
+                hard_quota=False,
+                tokens_committed=committed,
+                unbilled=False,
+                post_accept_ambiguous=True,
+            )
+
         # Usage fallback: servers that omit the final usage frame still get
         # deterministic counted tokens instead of zero telemetry.
         usage = dict(usage or {})
@@ -920,6 +992,14 @@ class _OpenAICompatMixin:
                 usage["completion_tokens"] = estimated
             if not _positive_int(usage.get("prompt_tokens")):
                 usage["prompt_tokens"] = prompt_est
+        if cancelled:
+            self._retain_ambiguous_attempt(reason="cancelled_mid_stream")
+            raise RunCancelledError(
+                "Stopped by user; the partial reply is kept in "
+                "client.partial_text.")
+        if dropped is not None and not usage:
+            # Retain upper-bound liability on mid-stream disconnect without usage.
+            self._retain_ambiguous_attempt(reason=f"stream_drop:{type(dropped).__name__}")
         self._account(usage, timings, time.time() - t0, prompt_est, text)
         reported_tokens = max(reported_tokens,
                               int(self.last_completion_tokens or 0))
@@ -934,10 +1014,6 @@ class _OpenAICompatMixin:
             "".join(reasoning_parts)[-_STREAM_LIVE_BUFFER:])
         self.last_stream_tokens = (reported_tokens or tokens_now())
         self.last_stream_tok_per_s = self.last_tok_per_s
-        if cancelled:
-            raise RunCancelledError(
-                "Stopped by user; the partial reply is kept in "
-                "client.partial_text.")
         if dropped is not None:
             self._record_failure()
             committed = bool(
@@ -973,7 +1049,7 @@ class _OpenAICompatMixin:
     def _consume_buffered_response(self, r, *, native: bool,
                                    prompt_est: int, t0: float) -> str:
         """Parse one standard JSON chat completion (the non-streaming path)."""
-        data = r.json()
+        data = self._parse_json_response(r, provider_name=self.provider_label())
         return self._consume_buffered_data(
             data, native=native, prompt_est=prompt_est, t0=t0)
 

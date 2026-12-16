@@ -216,7 +216,8 @@ def _update_sgr_state(active_sgr: list[str], seq: str) -> None:
     active_sgr.append(seq)
 
 
-def _wrap_ansi_text(text: str, width: int) -> list[str]:
+def _wrap_ansi_text(text: str, width: int, *,
+                    subsequent_indent: str = "") -> list[str]:
     """Wrap one logical line to at most `width` printable cells, preserving
     grapheme clusters, East Asian wide characters, and ANSI SGR styling.
 
@@ -224,6 +225,10 @@ def _wrap_ansi_text(text: str, width: int) -> list[str]:
     base character. Any SGR style active across a line break is reset with
     ``\\x1b[0m`` at the end of the line and re-applied at the start of the
     continuation line so colors/bold never bleed into adjacent panes.
+
+    ``subsequent_indent`` is prepended to every continuation line and its
+    display width is subtracted from the available cells, giving transcripts
+    a hanging/gutter indent instead of ragged column-0 wraps.
     """
     width = max(1, int(width))
     s = str(text or "")
@@ -259,12 +264,20 @@ def _wrap_ansi_text(text: str, width: int) -> list[str]:
     has_nonspace = False
     # (token_index_in_cur, sgr_snapshot_after_space, width_after_space)
     last_space: tuple[int, list[str], int] | None = None
+    cont_prefix = str(subsequent_indent or "")
+    cont_w = _display_width(cont_prefix)
+
+    def _line_prefix() -> str:
+        return cont_prefix if lines else ""
+
+    def _line_limit() -> int:
+        return max(1, width - (cont_w if lines else 0))
 
     def _emit_tokens(toks: list[tuple], sgr_end: list[str]) -> str:
         raw = "".join(t[1] for t in toks)
         if sgr_end and not raw.endswith("\x1b[0m"):
             raw += "\x1b[0m"
-        return raw
+        return _line_prefix() + raw
 
     idx = 0
     total_toks = len(tokens)
@@ -276,9 +289,10 @@ def _wrap_ansi_text(text: str, width: int) -> list[str]:
             idx += 1
             continue
 
+        limit = _line_limit()
         # Attach trailing reset-SGR right after a line reaches full width
         # rather than wrapping just `\x1b[0m` onto a blank continuation line.
-        if line_w + cw <= width or line_w == 0:
+        if line_w + cw <= limit or line_w == 0:
             cur.append((kind, val, cw))
             line_w += cw
             if val != " ":
@@ -288,7 +302,7 @@ def _wrap_ansi_text(text: str, width: int) -> list[str]:
             idx += 1
             # Greedily consume any immediately following SGR reset if we are
             # now at the exact width boundary.
-            if line_w >= width:
+            if line_w >= limit:
                 while idx < total_toks and tokens[idx][0] == "ansi":
                     nval = tokens[idx][1]
                     if nval in ("\x1b[0m", "\x1b[m"):
@@ -305,11 +319,16 @@ def _wrap_ansi_text(text: str, width: int) -> list[str]:
             head_toks = cur[:split_at]
             tail_toks = cur[split_at:]
             lines.append(_emit_tokens(head_toks, space_sgr))
-            cur = [("ansi", seq, 0) for seq in space_sgr] + tail_toks
-            line_w = sum(t[2] for t in cur)
-            has_nonspace = any(t[0] == "char" and t[1] != " " for t in cur)
+            # Re-process the tail against the continuation line's narrower
+            # limit (it may contain a long word or further wrap points).
+            cur = [("ansi", seq, 0) for seq in space_sgr]
+            cur_sgr = list(space_sgr)
+            tokens = tail_toks + tokens[idx:]
+            idx = 0
+            total_toks = len(tokens)
+            line_w = 0
+            has_nonspace = False
             last_space = None
-            # Re-add current token on next iteration
             continue
 
         lines.append(_emit_tokens(cur, cur_sgr))
@@ -321,7 +340,6 @@ def _wrap_ansi_text(text: str, width: int) -> list[str]:
     if cur or not lines:
         lines.append(_emit_tokens(cur, cur_sgr))
     return lines
-
 
 def _truncate_visible(text: str, width: int) -> str:
     """Cut `text` to `width` printable cells without splitting ANSI or a
@@ -348,6 +366,20 @@ def _truncate_visible(text: str, width: int) -> str:
     if "\x1b[" in result and not result.endswith("\x1b[0m"):
         result += "\x1b[0m"
     return result
+
+
+def _ellipsis_visible(text: str, width: int) -> str:
+    """Truncate `text` to `width` cells, appending an ellipsis when cut so a
+    clipped label is never silently severed."""
+    width = max(0, int(width))
+    if _display_width(text) <= width:
+        return text
+    if width <= 0:
+        return ""
+    if width == 1:
+        return "\u2026"
+    return _truncate_visible(text, width - 1) + "\u2026"
+
 
 def _fit(text: str, width: int) -> str:
     """Truncate (ANSI-aware) and pad one rendered line to `width`."""

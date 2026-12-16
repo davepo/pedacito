@@ -1008,6 +1008,85 @@ def _model_synthesis(question: str, matches: dict, cfg: Config,
     return text, ""
 
 
+def _spanish_render_matches(matches: dict) -> dict:
+    """A render-only copy of `matches` with unlocalized English prose removed.
+
+    `how_index` ships full translations for summaries (`es_summaries.json`)
+    and curated card strings (`es_card_text.json`), but older/rare cards can
+    still lack exact step translations. Rendering those verbatim produced
+    mixed EN/ES answers, so Spanish output keeps only strings that have a real
+    Spanish translation (or command syntax/identifiers), falling back to the
+    localized summary instead of leaking English checklist bullets.
+    """
+    def es_exact(text: str) -> str:
+        if not isinstance(text, str) or not text.strip():
+            return ""
+        table = how_index._ES_CARD_TEXT
+        return table.get(text, "")
+
+    def looks_like_syntax(text: str) -> bool:
+        t = str(text or "").strip()
+        if not t:
+            return False
+        # Commands, flags, paths, keyboard shortcuts and identifiers are fine
+        # as-is; English sentences end with punctuation or contain prose.
+        if re.match(r"^(?:\$\(|`?pdc\b|`?pedacito\b|/[A-Za-z]|--[A-Za-z])", t):
+            return True
+        if re.match(r"^[\w./-]+(?:\s*[|=:(]/)?[\w./<>-]*$", t):
+            return True
+        return False
+
+    out: dict = {}
+    gui_src = matches.get("gui") or []
+    gui_out: list[dict] = []
+    for item in gui_src:
+        copy_item = dict(item)
+        title_es = es_exact(copy_item.get("title", ""))
+        summary_es = str(copy_item.get("summary_es") or "").strip()
+        if not title_es:
+            title_es = how_index._first_sentence(summary_es, 90) if summary_es else ""
+        if not title_es:
+            continue
+        copy_item["title"] = title_es
+        steps_es = []
+        for step in copy_item.get("steps") or []:
+            tr = es_exact(step)
+            if tr:
+                steps_es.append(tr)
+            elif looks_like_syntax(step):
+                steps_es.append(str(step))
+        copy_item["steps"] = steps_es
+        notes_es = [es_exact(n) for n in (copy_item.get("notes") or [])]
+        copy_item["notes"] = [n for n in notes_es if n]
+        gui_out.append(copy_item)
+    out["gui"] = gui_out
+
+    cli_out: list[dict] = []
+    for item in matches.get("cli") or []:
+        if not item.get("summary_es"):
+            continue
+        copy_item = dict(item)
+        notes_es = [es_exact(n) for n in (copy_item.get("notes") or [])]
+        copy_item["notes"] = [n for n in notes_es if n]
+        cli_out.append(copy_item)
+    out["cli"] = cli_out
+
+    settings_out: list[dict] = []
+    for item in matches.get("settings") or []:
+        copy_item = dict(item)
+        if not copy_item.get("help_es"):
+            continue
+        if copy_item.get("gui"):
+            copy_item["gui"] = how_index.es_card_text(
+                copy_item["gui"], "es")
+        if copy_item.get("group"):
+            copy_item["group"] = how_index.es_card_text(
+                copy_item["group"], "es")
+        settings_out.append(copy_item)
+    out["settings"] = settings_out
+    return out
+
+
 def answer_structured(question: str, cfg: Config | None = None,
                       use_model: bool = False, client=None,
                       lang: str | None = None) -> dict:
@@ -1026,9 +1105,24 @@ def answer_structured(question: str, cfg: Config | None = None,
     pinned = _pin_named_setting(question, matches)
     if lang == "es":
         how_index.localize_matches(matches, lang, spanish_setting_help())
-    reference = (render_setting_answer(question, pinned, matches, lang=lang)
-                 if pinned
-                 else how_index.render_answer(question, matches, lang=lang))
+        if pinned is not None:
+            # The pinned setting card lives in `matches` too; keep result data
+            # intact and only localize its GUI/group labels for rendering.
+            pinned = dict(pinned)
+            if pinned.get("gui"):
+                pinned["gui"] = how_index.es_card_text(pinned["gui"], lang)
+            if pinned.get("group"):
+                pinned["group"] = how_index.es_card_text(pinned["group"], lang)
+        render_matches = _spanish_render_matches(matches)
+        reference = (render_setting_answer(question, pinned, render_matches,
+                                           lang=lang)
+                     if pinned
+                     else how_index.render_answer(question, render_matches,
+                                                  lang=lang))
+    else:
+        reference = (render_setting_answer(question, pinned, matches, lang=lang)
+                     if pinned
+                     else how_index.render_answer(question, matches, lang=lang))
     result = {
         "ok": True,
         "query": question,

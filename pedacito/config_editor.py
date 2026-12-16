@@ -21,6 +21,7 @@ loader uses before anything is written.
 
 from __future__ import annotations
 
+import os
 import re
 import tomllib
 from datetime import date
@@ -725,12 +726,43 @@ def upgrade_config_text(text: str, reference_text: str =
     return new_text, [b["key"] for b in missing]
 
 
+def write_config_backup(path: Path | str, data: bytes) -> Path:
+    """Write a config backup with restricted permissions on POSIX.
+
+    Config backups (``config.toml.bak`` and timestamped reset copies) can
+    contain API keys and provider credentials, so they must never be created
+    with the process umask's default group/world-readable mode. An existing
+    backup is tightened too. No-op mode-wise where POSIX modes do not exist.
+    """
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        try:
+            os.chmod(p, 0o600)
+        except OSError:
+            pass
+    else:
+        p.write_bytes(data)
+    return p
+
+
+def backup_config_file(path: Path | str) -> Path:
+    """Copy ``path`` to ``<path>.bak`` with restricted backup permissions."""
+    src = Path(path)
+    dst = src.with_name(src.name + ".bak")
+    return write_config_backup(dst, src.read_bytes())
+
+
 def upgrade_config_file(path: Path, dry_run: bool = False) -> list[str]:
     """Upgrade the config file at `path` in place; the added keys, or [] when
     the file is absent/empty or already documents every option.
 
-    The previous contents go to `<path>.bak` and the write is atomic (a unique
-    temp sibling plus os.replace). Nothing is written for a dry run."""
+    The previous contents go to `<path>.bak` (mode 0o600 on POSIX) and the
+    write is atomic (a unique temp sibling plus os.replace). Nothing is written
+    for a dry run."""
     p = Path(path)
     if not p.is_file() or p.stat().st_size == 0:
         return []
@@ -742,7 +774,7 @@ def upgrade_config_file(path: Path, dry_run: bool = False) -> list[str]:
     backup = p.with_name(p.name + ".bak")
     with p.open("rb") as fh:
         old_bytes = fh.read()
-    backup.write_bytes(old_bytes)
+    write_config_backup(backup, old_bytes)
     fileio.write_bytes(p, new_text.encode("utf-8"))
     return added
 
@@ -866,20 +898,25 @@ REDACTED_SECRET = "***REDACTED***"
 SECRET_KEYS = ("api_key",)
 _SECRET_ENV_KEY_RE = re.compile(
     r"(?i)(?:password|passwd|pwd|secret|token|api[-_]?key|apikey|"
-    r"auth[-_]?(?:key|token|secret|header)|access[-_]?key|private[-_]?key|"
-    r"credential|bearer|(?:^|_)key$)"
+    r"authorization|auth[-_]?(?:key|token|secret|header)|"
+    r"access[-_]?key|private[-_]?key|credential|bearer|cookie|(?:^|_)key$)"
+)
+_SECRET_ENV_VALUE_RE = re.compile(
+    r"(?i)^\s*(?:bearer|basic|token|digest)\s+\S+"
 )
 _UNPARSEABLE = object()
 
 
 def is_secret_env_entry(key: str, value: str) -> bool:
-    """True when an MCP `env` entry holds a credential-like key or secret value."""
+    """True when an MCP `env` or `headers` entry holds a credential-like key or secret value."""
     val = str(value or "")
     if not val or val == REDACTED_SECRET:
         return False
     if _SECRET_ENV_KEY_RE.search(str(key or "")):
         return True
-    return safety.has_secret(val)
+    if _SECRET_ENV_VALUE_RE.match(val):
+        return True
+    return safety.has_secret(val) or safety.scrub(val) != val
 
 
 def redact_mcp_env(env: dict | None) -> dict:
@@ -895,15 +932,16 @@ def redact_mcp_env(env: dict | None) -> dict:
 
 
 def redact_mcp_servers_dict(servers: dict | None) -> dict:
-    """Return a copy of `mcp_servers` with secret `env` values masked."""
+    """Return a copy of `mcp_servers` with secret `env`/`headers` values masked."""
     if not isinstance(servers, dict):
         return {}
     out: dict = {}
     for name, spec in servers.items():
         if isinstance(spec, dict):
             copy_spec = dict(spec)
-            if isinstance(copy_spec.get("env"), dict):
-                copy_spec["env"] = redact_mcp_env(copy_spec["env"])
+            for field in ("env", "headers"):
+                if isinstance(copy_spec.get(field), dict):
+                    copy_spec[field] = redact_mcp_env(copy_spec[field])
             out[name] = copy_spec
         else:
             out[name] = spec
@@ -1034,7 +1072,8 @@ def _decode_toml_scalar(snippet: str):
 
 
 def _is_mcp_env_path(path: tuple[str, ...]) -> bool:
-    return len(path) == 4 and path[0] == "mcp_servers" and path[2] == "env"
+    return (len(path) == 4 and path[0] == "mcp_servers"
+            and path[2] in ("env", "headers"))
 
 
 def _walk_inline_table(lines: list[str], hit: tuple[int, int, int, int],
@@ -1758,6 +1797,7 @@ def upsert_profiles(text: str, found, *, now: str | None = None) -> str:
                 values["context_tokens"] = entry["context_tokens"]
         for k in ("base_url", "model", "modality", "tier", "vram_gb",
                   "provider", "api_key_env",
+                  "labels", "recipe",
                   "prompt_cache", "json_mode", "tool_mode"):
             if entry.get(k):
                 values[k] = entry[k]

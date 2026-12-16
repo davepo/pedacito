@@ -900,6 +900,10 @@ def prepare_resume(journal: CampaignJournal) -> dict[str, Any]:
     resumed: list[str] = []
     rolled_back: list[str] = []
     handled: set[str] = set()
+    cleaned: list[dict[str, Any]] = []
+    cleaned_worktrees: list[str] = []
+    cleaned_branches: list[str] = []
+    cleanup_errors: list[str] = []
 
     def _resume(wid: str, *, note: str) -> None:
         rec = journal.wp_records.setdefault(wid, _empty_wp_record(wid))
@@ -908,7 +912,35 @@ def prepare_resume(journal: CampaignJournal) -> dict[str, Any]:
                         f"{rec.get('checkpoint_id')}")
         resumed.append(wid)
 
-    def _rollback(wid: str) -> None:
+    def _cleanup_orphan(wid: str, worktree_path: Any,
+                        worktree_branch: Any) -> None:
+        path_text = str(worktree_path or "").strip()
+        branch_text = str(worktree_branch or "").strip()
+        if not path_text and not branch_text:
+            return
+        try:
+            from . import journal as task_journal
+            res = task_journal.cleanup_worktree(
+                journal.project_root, path_text, branch=branch_text,
+                require_dead_owner=False, dry_run=False)
+        except Exception as exc:  # noqa: BLE001 - cleanup is best effort
+            res = {"ok": False, "path": path_text, "branch": branch_text,
+                   "detail": str(exc), "removed_worktree": False,
+                   "removed_branch": False}
+        entry = {"wp_id": wid, **dict(res)}
+        cleaned.append(entry)
+        if res.get("ok"):
+            if res.get("removed_worktree") and path_text:
+                cleaned_worktrees.append(path_text)
+            if res.get("removed_branch") and (res.get("branch") or branch_text):
+                cleaned_branches.append(str(res.get("branch") or branch_text))
+        else:
+            cleanup_errors.append(
+                f"{wid}: {res.get('detail') or 'worktree cleanup refused'}")
+
+    def _rollback(wid: str, *, worktree_path: Any = "",
+                  worktree_branch: Any = "") -> None:
+        _cleanup_orphan(wid, worktree_path, worktree_branch)
         rec = journal.wp_records.setdefault(wid, _empty_wp_record(wid))
         rec.update(status="pending", checkpoint_id=None, ratchet_id=None,
                    worktree_path=None, worktree_branch=None,
@@ -934,7 +966,9 @@ def prepare_resume(journal: CampaignJournal) -> dict[str, Any]:
             has_checkpoint = bool(getattr(wp, "checkpoint_id", None))
             dirty = bool(getattr(wp, "worktree_path", None)) or not has_checkpoint
             if dirty:
-                _rollback(wid)
+                _rollback(wid,
+                          worktree_path=getattr(wp, "worktree_path", None),
+                          worktree_branch=getattr(wp, "worktree_branch", None))
                 wp.checkpoint_id = None
                 wp.ratchet_id = None
                 wp.worktree_path = None
@@ -959,7 +993,8 @@ def prepare_resume(journal: CampaignJournal) -> dict[str, Any]:
         has_checkpoint = bool(rec.get("checkpoint_id"))
         dirty = bool(rec.get("worktree_path")) or not has_checkpoint
         if dirty:
-            _rollback(wid)
+            _rollback(wid, worktree_path=rec.get("worktree_path"),
+                      worktree_branch=rec.get("worktree_branch"))
         else:
             _resume(wid, note="interrupted")
 
@@ -968,7 +1003,18 @@ def prepare_resume(journal: CampaignJournal) -> dict[str, Any]:
     if journal.ledger.resume_reason == "":
         journal.ledger.resume_reason = "resumed after crash/restart"
     journal.save()
-    return {"resumed": resumed, "rolled_back": rolled_back}
+    result: dict[str, Any] = {
+        "resumed": resumed,
+        "rolled_back": rolled_back,
+    }
+    if cleaned or cleaned_worktrees or cleaned_branches or cleanup_errors:
+        result.update({
+            "cleaned": cleaned,
+            "cleaned_worktrees": cleaned_worktrees,
+            "cleaned_branches": cleaned_branches,
+            "cleanup_errors": cleanup_errors,
+        })
+    return result
 
 
 # --------------------------------------------------------------------------- #

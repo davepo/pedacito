@@ -2,7 +2,7 @@
 
 # <img src="pedacito/gui/static/icons/pedacito.png" alt="" width="32" height="32" align="absmiddle" /> Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.9.1-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/badge/PyPI-v0.9.2-blue)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
 [![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
@@ -59,6 +59,21 @@ Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp) 
 
 Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para la ayuda integrada.
 
+## Novedades en 0.9.2
+
+**v0.9.2** es un lanzamiento de **estabilización, fiabilidad en superficies reales y presupuestos alojados estrictos** — corrigiendo casos límite diarios en GUI, escritorio PySide6, TUI, CLI, seguridad y GPU local, manteniendo 100% Python 3.11+ puro sin Node.js:
+
+| Función | Resumen | Enlace a la documentación |
+|---|---|---|
+| **GUI, Escritorio, ImageGen, Ajustes y Salida** | Clasificación autoritativa de modelos de imagen y control de visión por metadatos del servidor, errores deterministas de ImageGen con cargas en frío cancelables, estado de apertura de proyecto, diffs de checkpoints paginados, pestañas y ventanas emergentes SSE sin fugas, diseño móvil vertical/horizontal y nativo corregido, guardado de ajustes CAS con bloqueo y botón Reintentar, confirmaciones destructivas y salida inequívocas en los 7 idiomas y pila centralizada de modales. | [USAGE.md](docs/es/USAGE.md) |
+| **Integridad de Edición, Recuperación, Git y TUI** | Preparación honesta en Diff Review y seguridad atómica con destinos externos, checkpoints pre-ejecución fail-closed con retención de ramas en GC, identidad de rutas sensible al sistema de archivos y protección de punteros Git-LFS, reanudación duradera y servidores Linux `bwrap` desacoplados, Stop cooperativo con pausa/reanudación de límites de tasa entre superficies, indexación SQLite perezosa con vigilante con reintentos, vinculación de vista previa `stage_all` en Git, estado del Runner por workspace, notificaciones privadas y TUI limpia en transcripciones, streaming y `Ctrl-C`. | [ARCHITECTURE.md](docs/es/ARCHITECTURE.md) |
+| **Seguridad, Políticas, PWA Remota, MCP y SDKs** | Redacción de tokens `Authorization` en MCP, revalidación fail-closed de políticas gestionadas y concesiones a mitad de sesión en todas las superficies, respaldos de configuración `0o600`, precarga segura de PWA remota sin 429 con CSRF persistente al recargar, cancelación ACP dirigida por sesión, invalidación MCP entre pestañas, paridad de protocolo en SDKs Python/JS, `pdc daemon restart` y reinicio seguro de GUI tras actualizar. | [SECURITY.md](docs/es/SECURITY.md) |
+| **Contabilidad de Costos Estricta y Recibos Duraderos** | Cotizaciones inmutables por intento tras el enrutamiento, límites estrictos aplicados atómicamente entre reintentos y procesos concurrentes, reconciliación duradera de pasivos tras fallos, recibos legibles por máquina por tarea (`--receipt`), distinción entre cero explícito y precio desconocido y aislamiento estricto de nivel alojado. | [CONFIG.md](docs/es/CONFIG.md) |
+| **Bucle GPU Local, CLI y Pulido Multiplataforma** | Delegación multirol 4B/9B con instrucciones reales y `subagent_patchback` limpio, seguimiento de evidencia en lecturas por rango, protección contra bucles de prosa, preflight universal de presupuesto de contexto, leases de GPU seguros ante suspensión con plazos monótonos, comprobaciones TS/JS rápidas sin red, `history`/`export` unificados en `SessionStore`, preservación de claves TOML desconocidas, comandos `.pedacito/commands/*.md` + `$ARGUMENTS` y CI de GitHub Actions en Node.js 24. | [MODEL_GUIDE.es.md](MODEL_GUIDE.es.md) |
+
+<details>
+<summary>Versiones anteriores (v0.3.0 – v0.9.1)</summary>
+
 ## Novedades en 0.9.1
 
 **v0.9.1** es un lanzamiento de **endurecimiento profundo, orquestación multimodelo en una sola GPU y pulido de uso diario** en almacenamiento, fiabilidad, paridad de escritorio/TUI y pruebas reales desatendidas — manteniendo 100% Python 3.11+ puro sin Node.js:
@@ -69,9 +84,6 @@ Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para
 | **Resistencia, reintentos alojados y resiliencia de herramientas** | Reinicio por tarea del límite `RunBudget` entre tareas del bucle Auto (evitando timeouts de subproceso a los 15 minutos en sesiones desatendidas largas), reintentos y cooldowns alojados unificados (con paridad de cancelación a mitad de cuenta atrás entre daemon y GUI), recuperación automática de plugins faltantes de `pytest` (`-o addopts=`) en `run_test`/`run`, recuperación de fallos `<tool_call>` de Qwen4 y limpieza de XML en la prosa del chat. | [USAGE.md](docs/es/USAGE.md) |
 | **Nombres de sesión, anidamiento, estado y pulido de GUI** | Títulos de sesión limpios automáticamente, registros `.pedacito/sessions/*.md` con slug legible, etiquetas serializadas `[sub-01 · rol · modelo]` para subagentes anidados bajo su sesión padre en un bloque plegable, indicadores de estado en vivo y persistidos (`●` / `⇄` / `⏸` / `✓` / `■` / `✕` / `○`) tanto en la barra lateral como en las pestañas de sesión, indexación bajo demanda sin fricción en Ask, pestañas `+ Nueva pestaña` limpias, botón `#sendBtn` reactivo, etiquetas de persona consistentes para Detener/Confirmar/Aprobar en los 5 paquetes y botones elevados claros/oscuros. | [USAGE.md](docs/es/USAGE.md) |
 | **Endurecimiento SQLite, escritorio PySide6, TUI y extras completos** | Migraciones SQLite en todas las etiquetas, seguridad FTS5/BM25, corrección de actualización incremental en rutas cortas 8.3 de Windows, paridad de escritorio PySide6, bucle TUI sin bloqueos con Ctrl+C/señales/portapapeles seguros, `pedacito[full]` ampliado a los 6 extras de usuario (`vision`, `browser`, `keyring`, `voice`, `router`, `desktop`) y verificación estática automatizada de módulos ES en CI para Linux, macOS y Windows. | [INSTALLATION.md](docs/es/INSTALLATION.md) |
-
-<details>
-<summary>Versiones anteriores (v0.3.0 – v0.9.0)</summary>
 
 ## Novedades en 0.9.0
 

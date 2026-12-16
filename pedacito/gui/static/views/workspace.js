@@ -173,10 +173,13 @@ function markPlanGenerating(payload) {
 }
 function startRun(payload, path) {
   markPlanGenerating(payload);
+  RT._lastStartAt = Date.now();
   return PDC.api(path || '/api/run', payload).then((j) => {
     if (!j.ok) {
       PDC.toast(j.detail || 'could not start', true);
       if (!job()) { S.ui.planGenerating = false; S.ui.planGenFrom = null; }
+    } else {
+      RT._lastStartAt = Date.now();
     }
     refreshState();
     return j;
@@ -187,6 +190,9 @@ function startRun(payload, path) {
 }
 function stop(force) {
   const j = S.status && S.status.job;
+  if (force !== true && RT._lastStartAt && (Date.now() - RT._lastStartAt) < 400) {
+    return Promise.resolve({ ok: false, ignored: 'debounce' });
+  }
   const nowSec = Date.now() / 1000;
   const forceReady = isForceStopReady(j, nowSec);
   const shouldForce = force === true || (force !== false && forceReady);
@@ -327,7 +333,7 @@ function scheduleSseReconnect(epoch, sid) {
 function ensureSseHealthCheck(forceOnLost) {
   if (typeof document !== 'undefined' && document.hidden) return;
   const es = RT.es;
-  if (!es || es.readyState === 2 || ((S.connLost || forceOnLost) && es.readyState !== 1)) {
+  if (!es || es.readyState === 2 || forceOnLost || (S.connLost && es.readyState !== 1)) {
     if (es) { try { es.close(); } catch (e) {} RT.es = null; }
     sseReconnectAttempt = 0;
     snapshotRetryAttempt = 0;
@@ -336,6 +342,19 @@ function ensureSseHealthCheck(forceOnLost) {
     loadSnapshot();
   } else if (es.readyState === 1) {
     refreshState();
+  }
+}
+
+function _closeAllSseStreams() {
+  if (RT.es) {
+    try { RT.es.onopen = null; RT.es.onerror = null; RT.es.close(); } catch (e) {}
+    RT.es = null;
+  }
+  if (RT._openStreams && RT._openStreams.size) {
+    RT._openStreams.forEach((s) => {
+      try { s.onopen = null; s.onerror = null; s.close(); } catch (e) {}
+    });
+    RT._openStreams.clear();
   }
 }
 
@@ -353,6 +372,8 @@ function installSseHealthListeners() {
   window.addEventListener('pageshow', () => {
     ensureSseHealthCheck(false);
   });
+  window.addEventListener('pagehide', _closeAllSseStreams);
+  window.addEventListener('beforeunload', _closeAllSseStreams);
 }
 
 function refreshLiveAgents() {
@@ -366,6 +387,12 @@ function refreshLiveAgents() {
     }
   }, () => {});
 }
+
+// Incremented on every rate-limit SSE transition. A `/api/state` snapshot
+// requested before such an event may still carry the old rate_limit value
+// (usually null right before the 429 pause); never let that stale response
+// overwrite the newer event state.
+let rateLimitEventEpoch = 0;
 
 function hydrateRateLimit(rl) {
   if (!rl) { S.rateLimit = null; return; }
@@ -402,7 +429,6 @@ function loadSnapshot() {
       return;
     }
     snapshotRetryAttempt = 0;
-    if (S.connLost) S.connLost = false;
     S.msgs = (snap.messages || []).map((m) => ({ ...m, rev: 0 }));
     S.msgTick++;
     const status = snap.status || {};
@@ -430,11 +456,26 @@ function loadSnapshot() {
 function connect(seq) {
   installTabEpochApiGuard();
   installSseHealthListeners();
-  if (RT.es) { RT.es.close(); RT.es = null; }
+  // Pop-out windows poll on demand instead of holding a persistent EventSource.
+  // Chromium allows only 6 HTTP/1.1 connections per origin; six popouts each
+  // holding an SSE stream starved the main GUI's fetch/Exit requests.
+  if (S.ui && S.ui.popout) {
+    if (RT.es) { try { RT.es.close(); } catch (e) {} RT.es = null; }
+    return;
+  }
   if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = 0; }
   const epoch = RT.sessionEpoch;
   const sid = S.activeSessionId;
-  const stream = new EventSource(eventsUrl(seq));
+  const url = eventsUrl(seq);
+  if (RT.es && RT.es.readyState !== 2 && RT.es._pdcUrl === url) {
+    if (RT.es.readyState === 1 && S.connLost) { S.connLost = false; emit(); }
+    return;
+  }
+  _closeAllSseStreams();
+  if (!RT._openStreams) RT._openStreams = new Set();
+  const stream = new EventSource(url);
+  stream._pdcUrl = url;
+  RT._openStreams.add(stream);
   RT.es = stream;
   const on = (type, fn) => stream.addEventListener(type, (e) => {
     if (RT.es !== stream || epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
@@ -541,19 +582,33 @@ function connect(seq) {
   ['step', 'call', 'fold', 'verify', 'gate_error', 'rate_limit', 'rate_limit_pause', 'finish'].forEach((t) => on(t, (e) => {
     if (PDC.traceEvent) PDC.traceEvent(t, e);
   }));
-  on('rate_limit', (e) => { hydrateRateLimit(e); emit(); });
-  on('rate_limit_pause', (e) => {
+  on('rate_limit', (e) => {
+    rateLimitEventEpoch++;
     hydrateRateLimit(e);
     emit();
   });
-  on('rate_limit_resume', () => { S.rateLimit = null; emit(); });
+  on('rate_limit_pause', (e) => {
+    rateLimitEventEpoch++;
+    hydrateRateLimit(e);
+    emit();
+  });
+  on('rate_limit_resume', () => {
+    rateLimitEventEpoch++;
+    S.rateLimit = null;
+    emit();
+  });
   on('status', () => {
+    const epoch = rateLimitEventEpoch;
     const p = refreshState();
-    if (p && p.then) p.then(() => { if (S.status) hydrateRateLimit(S.status.rate_limit || null); });
+    if (p && p.then) p.then(() => {
+      if (epoch !== rateLimitEventEpoch) return;
+      if (S.status) hydrateRateLimit(S.status.rate_limit || null);
+    });
   });
   ['review', 'review_done'].forEach((t) => on(t, () => refreshState()));
   stream.addEventListener('resync', () => {
     if (RT.es !== stream || epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
+    if (RT._openStreams) RT._openStreams.delete(stream);
     stream.close();
     if (RT.es === stream) RT.es = null;
     snapshotRetryAttempt = 0;
@@ -571,6 +626,7 @@ function connect(seq) {
     if (RT.es !== stream || epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
     if (!S.connLost) { S.connLost = true; emit(); }
     if (stream.readyState === 2) {
+      if (RT._openStreams) RT._openStreams.delete(stream);
       try { stream.close(); } catch (e) {}
       if (RT.es === stream) RT.es = null;
       scheduleSseReconnect(epoch, sid);
@@ -780,7 +836,7 @@ function loadFiles(force) {
   if (!S.status.root) { S.ws.files = []; S.ws.indexed = []; return Promise.resolve(); }
   if (!force && S.ws.sig === (S.status.files_sig || '')) { emit(); return Promise.resolve(); }
   S.ws.loading = true; emit();
-  return PDC.api('/api/files').then((j) => {
+  return PDC.api(force ? '/api/files?refresh=1' : '/api/files').then((j) => {
     if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
     S.ws.loading = false;
     if (j._status !== 200 || !Array.isArray(j.files)) { emit(); return; }
@@ -790,6 +846,13 @@ function loadFiles(force) {
     S.ws.sig = j.sig || '';
     S.ws.truncated = !!j.truncated;
     emit();
+    if (force) {
+      // Explicit Files Refresh (?refresh=1) must also revalidate the preview
+      // page list and state so a newly created index.html enables Preview
+      // without reopening the project.
+      loadPreview(true);
+      refreshState();
+    }
   }, () => {
     if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
     S.ws.loading = false; emit();
@@ -819,7 +882,7 @@ function loadPreview(force) {
     if (S.ws.pages.length || S.ws.page) { S.ws.pages = []; S.ws.page = ''; emit(); }
     return Promise.resolve();
   }
-  return PDC.api('/api/preview').then((j) => {
+  return PDC.api(force ? '/api/preview?refresh=1' : '/api/preview').then((j) => {
     if (epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
     if (j._status !== 200 || !Array.isArray(j.files)) return;
     S.ws.pages = j.files;

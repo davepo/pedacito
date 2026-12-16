@@ -84,7 +84,8 @@ def _trace_runs(q, body=None):
         limit = 30
     runs = trace_store.list_trace_runs(
         Path(root), session_id="" if all_runs else scoped, limit=limit)
-    return 200, {"ok": True, "runs": runs}
+    diag = trace_store.scan_event_log_diagnostics(Path(root))
+    return 200, {"ok": True, "runs": runs, **diag}
 
 _LATEST_RUN_ALIASES = ("", "last", "latest")
 
@@ -169,13 +170,24 @@ def _trace(q, body=None):
         started_val = run_started
     # Top-level aliases of the run's identity, so a consumer reading the
     # envelope does not see an empty trace. `trace` stays nested and unchanged.
+    malformed = int(payload.get("malformed_count",
+                                payload.get("malformed_records", 0)) or 0)
+    truncated = int(payload.get("truncated_count",
+                                payload.get("truncated_records", 0)) or 0)
+    incomplete = bool(payload.get("incomplete") or malformed or truncated)
     return 200, {"ok": True,
                  "run": run_val,
                  "model": model_val,
                  "provider": provider_val,
                  "started_at": started_val,
                  "trace": payload,
-                 "debug_report_ready": True}
+                 "debug_report_ready": True,
+                 "malformed_records": malformed,
+                 "malformed_count": malformed,
+                 "truncated_records": truncated,
+                 "truncated_count": truncated,
+                 "total_lines": int(payload.get("total_lines", 0) or 0),
+                 "incomplete": incomplete}
 
 def _security_cfg():
     """The live config (global fallback when no project is open)."""
@@ -802,20 +814,34 @@ def _reload_after_settings() -> dict:
     return jobs.reload_config_in_place(preserve_profile_request=True)
 
 
+def _expected_rev(b: dict | None):
+    if not isinstance(b, dict):
+        return None
+    if "expected_revision" in b:
+        return str(b.get("expected_revision") or "")
+    if "revision" in b:
+        return str(b.get("revision") or "")
+    return None
+
+
+def _conflict_reply(e: settings_api.RawConfigConflictError) -> tuple[int, dict]:
+    return 409, {
+        "ok": False,
+        "stale": True,
+        "detail": str(e),
+        "expected_revision": e.expected_revision,
+        "current_revision": e.current_revision,
+        "current_text": e.current_text,
+        "submitted_text": e.submitted_text,
+    }
+
+
 def _settings_write(fn):
     def route(q, body):
         try:
             data = fn(body)
         except settings_api.RawConfigConflictError as e:
-            return 409, {
-                "ok": False,
-                "stale": True,
-                "detail": str(e),
-                "expected_revision": e.expected_revision,
-                "current_revision": e.current_revision,
-                "current_text": e.current_text,
-                "submitted_text": e.submitted_text,
-            }
+            return _conflict_reply(e)
         except ConfigError as e:
             return 400, {"ok": False, "detail": str(e)}
         return 200, {"ok": True, **data, **_reload_after_settings()}
@@ -824,12 +850,14 @@ def _settings_write(fn):
 post("/api/settings/set")(_settings_write(
     lambda b: settings_api.apply_changes(
         b.get("file", "user"), b.get("profile") or None,
-        dict(b.get("changes") or {}), list(b.get("removes") or []))))
+        dict(b.get("changes") or {}), list(b.get("removes") or []),
+        expected_revision=_expected_rev(b))))
 
 post("/api/settings/profile")(_settings_write(
     lambda b: settings_api.profile_action(
         b.get("file", "user"), b.get("action", ""), str(b.get("name", "")),
-        dict(b.get("values") or {}), str(b.get("source", "")))))
+        dict(b.get("values") or {}), str(b.get("source", "")),
+        expected_revision=_expected_rev(b))))
 
 post("/api/settings/raw")(_settings_write(
     lambda b: settings_api.save_raw(
@@ -870,7 +898,10 @@ def _profiles_rename(q, body):
     try:
         return 200, {"ok": True, **settings_api.rename_profile(
             body.get("file", "user"), str(body.get("old_name", "")),
-            str(body.get("new_name", "")))}
+            str(body.get("new_name", "")),
+            expected_revision=_expected_rev(body))}
+    except settings_api.RawConfigConflictError as e:
+        return _conflict_reply(e)
     except ConfigError as e:
         return 400, {"ok": False, "detail": str(e)}
 
@@ -888,7 +919,10 @@ def _theme(q, body):
     project reload, no jobs touched."""
     try:
         return 200, {"ok": True, **settings_api.save_theme(
-            str(body.get("gui_theme", "")))}
+            str(body.get("gui_theme", "")),
+            expected_revision=_expected_rev(body))}
+    except settings_api.RawConfigConflictError as e:
+        return _conflict_reply(e)
     except ConfigError as e:
         return 400, {"ok": False, "detail": str(e)}
 

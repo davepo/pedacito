@@ -288,7 +288,7 @@ def test_gui_pin_payload_reaches_the_same_pinned_refs(tmp_path):
     jobs._set_pinned_refs(cfg, {"pinned": ["skill:add-a-test", "@app.py"]})
     assert cfg._pinned_refs == ["skill:add-a-test", "app.py"]
     js = (Path(__file__).resolve().parents[1] / "pedacito" / "gui" /
-          "static" / "app.js").read_text(encoding="utf-8")
+          "static" / "views" / "dialogs.js").read_text(encoding="utf-8")
     assert "Use in next task" in js
     assert "Pinned for the next task" in js
     assert "skillRef(r.name)" in js

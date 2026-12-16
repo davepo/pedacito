@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import fileio, safety, security
+from .config.schema import ConfigError
 from .index import BACKUP_DIR, SESSION_DIR, state_dir
 from .sessions import session_dir
 
@@ -117,6 +118,185 @@ def log_event(root: Path, message: str, kind: str = "INFO") -> None:
         fh.write(f"{ts}  {kind:<6} {text}\n")
 
 
+class WorkspaceReadOnlyError(ConfigError, PermissionError):
+    """A checkout/state directory cannot be written (W005).
+
+    Subclasses both :class:`ConfigError` (so CLI/GUI surfaces report it cleanly
+    without a raw traceback) and :class:`PermissionError` (so callers that
+    expect the original OS failure still match it). The diagnosis and concrete
+    writable-copy/worktree guidance are attached for programmatic callers.
+    """
+
+    def __init__(self, root: Path, state: Path, message: str,
+                 diagnosis: dict[str, Any] | None = None) -> None:
+        self.root = Path(root)
+        self.state_dir = Path(state)
+        self.diagnosis = dict(diagnosis or {})
+        self.source_preserved = True
+        super().__init__(message)
+
+
+def _dir_writable(path: Path) -> bool:
+    """True when `path` is an existing writable directory.
+
+    Checks the real access call AND the POSIX write bits so a read-only
+    checkout still reports unwritable even when the process happens to be
+    privileged (e.g. root in a container)."""
+    try:
+        if not path.is_dir():
+            return False
+        if not os.access(path, os.W_OK | os.X_OK):
+            return False
+        if os.name != "nt":
+            mode = path.stat().st_mode
+            if not (mode & 0o222):
+                return False
+        return True
+    except OSError:
+        return False
+
+
+def _suggest_sibling(root: Path, suffix: str) -> Path:
+    base = f"{root.name}{suffix}"
+    parent = root.parent
+    candidate = parent / base
+    n = 2
+    while candidate.exists():
+        candidate = parent / f"{base}-{n}"
+        n += 1
+    return candidate
+
+
+def diagnose_state_dir(root: Path) -> dict[str, Any]:
+    """Diagnose whether Pedacito can write its state directory for `root`.
+
+    Read-only (creates nothing). Returns a structured record naming the exact
+    state directory and why it is unwritable, plus concrete writable-copy and
+    git-worktree paths/commands that leave the source checkout untouched."""
+    root_p = Path(root).expanduser().resolve()
+    state = state_dir(root_p)
+    writable = True
+    reason = ""
+    if state.exists():
+        if not state.is_dir():
+            writable = False
+            reason = f"state path {state} exists but is not a directory"
+        elif not _dir_writable(state):
+            writable = False
+            reason = f"state directory {state} is not writable"
+    elif not root_p.is_dir():
+        writable = False
+        reason = f"project directory {root_p} does not exist"
+    elif not _dir_writable(root_p):
+        writable = False
+        reason = (f"project checkout {root_p} is read-only; cannot create "
+                  f"state directory {state}")
+    copy_path = _suggest_sibling(root_p, "-writable")
+    worktree_path = _suggest_sibling(root_p, "-worktree")
+    guidance = ""
+    if not writable:
+        guidance = (
+            f"Pedacito needs to write its state directory at {state}, but "
+            f"{reason}. Source files in {root_p} were left untouched (no "
+            "edits, deletes, or checkpoints were written). "
+            "Use a writable copy or git worktree instead:\n"
+            f"  - writable copy: cp -a {root_p} {copy_path} && "
+            f"chmod -R u+w {copy_path}  (or call "
+            f"pedacito.workspace.create_writable_copy({root_p!r}))\n"
+            f"  - git worktree: git -C {root_p} worktree add "
+            f"{worktree_path} -b pedacito-work\n"
+            f"  - then open the writable path with --root {copy_path} "
+            f"(or `pdc gui {copy_path}`)."
+        )
+    return {
+        "ok": bool(writable),
+        "writable": bool(writable),
+        "root": str(root_p),
+        "state_dir": str(state),
+        "reason": reason,
+        "source_preserved": True,
+        "copy_path": str(copy_path),
+        "worktree_path": str(worktree_path),
+        "guidance": guidance,
+    }
+
+
+def read_only_guidance(root: Path, error: str = "") -> str:
+    """Human-readable diagnosis + actionable writable-copy/worktree guidance."""
+    diag = diagnose_state_dir(root)
+    detail = f" ({error})" if error else ""
+    if diag.get("guidance"):
+        return diag["guidance"] + detail
+    return (f"Workspace state for {diag['root']} is writable "
+            f"({diag['state_dir']})." + detail)
+
+
+def _read_only_error(root: Path, error: object = "",
+                     action: str = "workspace") -> WorkspaceReadOnlyError:
+    diag = diagnose_state_dir(root)
+    detail = str(error or diag.get("reason") or "permission denied")
+    if not diag.get("guidance"):
+        # The directory became unwritable between check and write (or a
+        # specific child path failed): still provide the full diagnosis.
+        diag["writable"] = False
+        diag["ok"] = False
+        diag["reason"] = detail
+        diag["guidance"] = (
+            f"Read-only checkout: {action} could not write under "
+            f"{diag['state_dir']} ({detail}). Source files in {diag['root']} "
+            "were left untouched. Use a writable copy or git worktree:\n"
+            f"  - writable copy: cp -a {diag['root']} {diag['copy_path']} && "
+            f"chmod -R u+w {diag['copy_path']}\n"
+            f"  - git worktree: git -C {diag['root']} worktree add "
+            f"{diag['worktree_path']} -b pedacito-work\n"
+            f"  - then open {diag['copy_path']} (or pass --root "
+            f"{diag['copy_path']})."
+        )
+    message = diag["guidance"]
+    if detail and detail not in message:
+        message = f"Read-only checkout: {action} failed at "
+        message += f"{diag['state_dir']} ({detail}).\n" + diag["guidance"]
+    return WorkspaceReadOnlyError(root, Path(diag["state_dir"]), message, diag)
+
+
+def create_writable_copy(root: Path, dest: Path | str | None = None, *,
+                         include_git: bool = True) -> Path:
+    """Copy a read-only checkout to a writable sibling without touching source.
+
+    The `.pedacito/` runtime state and Python caches are intentionally omitted
+    so the new copy gets a fresh, writable workspace."""
+    import shutil
+    src = Path(root).expanduser().resolve()
+    if dest is None:
+        target = Path(diagnose_state_dir(src)["copy_path"])
+    else:
+        target = Path(dest).expanduser()
+        if not target.is_absolute():
+            target = src.parent / target
+        target = target.resolve()
+    if target == src or src in target.parents or target in src.parents:
+        raise ValueError("writable copy destination must be outside the source")
+    if target.exists():
+        raise FileExistsError(f"destination already exists: {target}")
+
+    def _ignore(_dir: str, names: list[str]) -> set[str]:
+        ignored = {".pedacito", "__pycache__", ".pytest_cache"}
+        if not include_git:
+            ignored.add(".git")
+        return {n for n in names if n in ignored}
+
+    shutil.copytree(src, target, symlinks=True, ignore=_ignore)
+    for p in [target, *target.rglob("*")]:
+        try:
+            if p.is_symlink():
+                continue
+            mode = p.stat().st_mode
+            p.chmod(mode | (0o700 if p.is_dir() else 0o600))
+        except OSError:
+            pass
+    return target
+
+
 def ensure(root: Path, manage_gitignore: bool = True,
            create_ignore: bool = True, *,
            update_gitignore: bool = False) -> Path:
@@ -126,25 +306,44 @@ def ensure(root: Path, manage_gitignore: bool = True,
     are registered in `.git/info/exclude` -- local-only, so a passive project
     open never dirties a tracked `.gitignore` (E-07). The tracked `.gitignore`
     is edited only when `update_gitignore=True` is explicitly passed, or when
-    no usable gitdir exists (the legacy scaffolding fallback)."""
+    no usable gitdir exists (the legacy scaffolding fallback).
+
+    W005: a read-only source checkout is diagnosed before any write is
+    attempted, and the error carries concrete writable-copy/worktree guidance.
+    """
     root = Path(root).resolve()
     d = state_dir(root)
+    diag = diagnose_state_dir(root)
+    if not diag.get("writable"):
+        raise _read_only_error(root, diag.get("reason") or "permission denied",
+                               action="workspace.ensure")
+    # A missing .pedacitoignore / .gitignore is a source-tree write; verify the
+    # checkout is writable before creating state so a read-only source stays
+    # byte-for-byte untouched and no half-initialized workspace is left behind.
+    needs_source_write = create_ignore and not (root / IGNORE_FILE).exists()
+    if needs_source_write and not _dir_writable(root):
+        raise _read_only_error(
+            root, f"project checkout {root} is read-only; cannot create "
+                  f"{(root / IGNORE_FILE)}", action="workspace.ensure")
     first_run = not d.exists()
-    d.mkdir(parents=True, exist_ok=True)
+    try:
+        d.mkdir(parents=True, exist_ok=True)
 
-    if create_ignore:
-        ig = root / IGNORE_FILE
-        if not ig.exists():
-            ig.write_text(IGNORE_TEMPLATE, encoding="utf-8")
-            print(f"  created {ig}", file=sys.stderr)
-        elif ".pedacito" not in ig.read_text(encoding="utf-8", errors="replace"):
-            with ig.open("a", encoding="utf-8") as fh:
-                fh.write("\n.pedacito/\n")
+        if create_ignore:
+            ig = root / IGNORE_FILE
+            if not ig.exists():
+                ig.write_text(IGNORE_TEMPLATE, encoding="utf-8")
+                print(f"  created {ig}", file=sys.stderr)
+            elif ".pedacito" not in ig.read_text(encoding="utf-8", errors="replace"):
+                with ig.open("a", encoding="utf-8") as fh:
+                    fh.write("\n.pedacito/\n")
 
-    if manage_gitignore:
-        excluded = _add_to_git_exclude(root)
-        if update_gitignore or not excluded:
-            _add_to_gitignore(root)
+        if manage_gitignore:
+            excluded = _add_to_git_exclude(root)
+            if update_gitignore or not excluded:
+                _add_to_gitignore(root)
+    except (PermissionError, OSError) as exc:
+        raise _read_only_error(root, exc, action="workspace.ensure") from exc
 
     if first_run:
         print(f"  state for this project lives in {d}", file=sys.stderr)
@@ -877,18 +1076,9 @@ def _safe_float(value, default: float = 0.0) -> float:
 
 
 def _norm_path_key(path: Path) -> str:
-    """A stable, normalized identity for a path, safe under concurrency.
-
-    Windows `Path.resolve()` intermittently returns the ``\\\\?\\`` extended-
-    length prefix (only once the target exists), which would split the same
-    file into two lock keys and race; strip it before normalizing case."""
-    try:
-        resolved = str(path.resolve())
-    except OSError:
-        resolved = str(path)
-    if resolved.startswith("\\\\?\\"):
-        resolved = resolved[4:]
-    return os.path.normcase(resolved)
+    """A stable, filesystem-aware normalized identity for a path, safe under
+    concurrency (delegates to ``fileio.norm_abs_path_key``)."""
+    return fileio.norm_abs_path_key(path)
 
 
 def _lock_key(path: Path) -> str:
@@ -1377,8 +1567,18 @@ def acquire_lock(root, *, mode: str = "exclusive", session_id: str = "",
     (dead pid, or a live pid whose creation time no longer matches) is taken
     over."""
     path = _lock_path(root)
-    owner = _DEFAULT_LOCK_MANAGER.acquire(
-        root, mode=mode, session_id=session_id, wait_timeout=wait_timeout)
+    try:
+        owner = _DEFAULT_LOCK_MANAGER.acquire(
+            root, mode=mode, session_id=session_id, wait_timeout=wait_timeout)
+    except (OSError, RuntimeError) as exc:
+        diag = diagnose_state_dir(Path(root))
+        if (not diag.get("writable")
+                or isinstance(exc, PermissionError)
+                or "Permission denied" in str(exc)
+                or "Read-only file system" in str(exc)):
+            raise _read_only_error(root, exc, action="workspace.acquire_lock") \
+                from exc
+        raise
     held = getattr(_LOCK_TLS, "owners", None)
     if held is None:
         held = {}
