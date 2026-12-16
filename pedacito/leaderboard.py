@@ -23,6 +23,7 @@ import hashlib
 import json
 import math
 import re
+import shutil
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,8 +40,31 @@ _HARNESS_ALIASES = {
     "claude-code": "claude-code",
     "claude_code": "claude-code",
     "claudecode": "claude-code",
+    "pi": "pi",
+    "deepseek": "deepseek",
     "generic": "generic",
 }
+
+
+def comparator_availability(
+    harnesses=("opencode", "pi", "claude-code", "deepseek"),
+) -> dict[str, dict]:
+    """Probe local comparator CLIs with `shutil.which` (offline).
+
+    Maps each canonical harness name to `{available, path, status}` where
+    status is READY when the executable is on PATH, else
+    BLOCKED_UNAVAILABLE."""
+    out: dict[str, dict] = {}
+    for name in harnesses:
+        raw = _text(name)
+        canonical = _HARNESS_ALIASES.get(raw.lower(), raw)
+        path = shutil.which(canonical) if canonical else None
+        out[canonical] = {
+            "available": path is not None,
+            "path": path,
+            "status": "READY" if path is not None else "BLOCKED_UNAVAILABLE",
+        }
+    return out
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
