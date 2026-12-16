@@ -12,9 +12,12 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from ... import safety
+from ... import test_classify
 from ... import tools as tools_mod
 from ..types import LoopServices
 from ..verify import pip_name, run_verify
@@ -463,15 +466,425 @@ def _live_kinds_of(agent):
     return None if kinds is None else tuple(sorted(kinds))
 
 
+_RUN_STEP_RE = re.compile(r"^\d+\.\s+(?:run|run_test)\b")
+
+_SELF_CERT_TEST_RE = re.compile(
+    r"\b(?:"
+    r"(?:all|every|the|unit|impacted|existing)\s+(?:tests?|checks?|specs?|suite)\s+"
+    r"(?:pass(?:ed|es|ing)?|are\s+passing|succeeded)"
+    r"|tests?\s+pass(?:ed|es)?\b"
+    r"|(?:test\s+suite|pytest|npm\s+test|vitest|jest|cargo\s+test|go\s+test)\s+"
+    r"(?:pass(?:ed|es)?|succeeded)"
+    r"|(?:0|zero|no)\s+(?:tests?\s+)?(?:fail(?:ed|ures?)?|errors?)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_SELF_CERT_FIX_RE = re.compile(
+    r"\b(?:"
+    r"(?:the\s+)?(?:bug|issue|problem|error|failure|regression|fix)\s+"
+    r"(?:is|has\s+been|was)\s+(?:now\s+)?(?:fixed|resolved|verified)"
+    r"|(?:everything|it)\s+(?:is|now)\s+(?:fixed|working|resolved)"
+    r"|(?:confirmed|verified)\s+(?:fixed|working|passing|that\s+it\s+works)"
+    r"|fixed\s+and\s+(?:verified|passing|tested)"
+    r"|works\s+as\s+expected"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_SKIPPED_CHECK_RE = re.compile(
+    r"collected\s+0\s+items|no\s+tests\s+ran|collected\s+no\s+tests|"
+    r"nothing\s+to\s+verify|tests?\s+(?:did\s+)?not\s+run|"
+    r"verify_tests/allow_shell\s+is\s+off|no\s+test\s+command\s+detected|"
+    r"no\s+test\s+files|doc-only|domcheck:\s*skipped|"
+    r"\bcheck\s+skipped\b|\bskipped\s+due\s+to\b",
+    re.IGNORECASE,
+)
+_PYTEST_SKIP_COUNT_RE = re.compile(r"\b([1-9]\d*)\s+skipped\b", re.IGNORECASE)
+_PASS_COUNT_RE = re.compile(
+    r"\b([1-9]\d*)\s+passed\b|^#\s*pass\s+([1-9]\d*)\b|^ℹ\s*pass\s+([1-9]\d*)\b",
+    re.M,
+)
+_FAIL_COUNT_RE = re.compile(
+    r"\b([1-9]\d*)\s+(?:failed|errors?)\b|^#\s*fail\s+([1-9]\d*)|^ℹ\s*fail\s+([1-9]\d*)",
+    re.M,
+)
+_ZERO_PASS_RE = re.compile(r"\b0\s+passed\b", re.IGNORECASE)
+
+_RUNNER_FAILURE_RE = re.compile(
+    r"command\s+not\s+found|executable\s+not\s+found|"
+    r"is\s+not\s+recognized\s+as\s+an\s+internal\s+or\s+external\s+command|"
+    r"Executable\s+doesn['\u2019]t\s+exist|pytest\s+is\s+not\s+installed|"
+    r"could\s+not\s+run\s+verification|could\s+not\s+run\s+|"
+    r"runner\s+(?:failed|error|missing|unavailable)|no\s+test\s+runner|"
+    r"missing\s+runner|verification\s+timed\s+out|\bTimeoutExpired\b|"
+    r"was\s+stopped\s+\((?:timeout|idle)|error(?:s)?\s+during\s+collection|"
+    r"ERROR\s+collecting\b|pytest:\s*error:|usage:\s*pytest\b|"
+    r"unrecognized\s+arguments|file\s+or\s+directory\s+not\s+found|"
+    r"exited\s+2\s+before\s+test\s+verdicts|"
+    r"safe\s+mode:\s*command\s+execution\s+is\s+disabled|"
+    r"denied\s+by\s+policy|SandboxRefused|PermissionError",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class VerificationVerdict:
+    """Structured independent verification verdict (WP-9312)."""
+
+    status: str
+    verified: bool
+    reason: str
+    self_certified: bool = False
+    skipped: bool = False
+    runner_failed: bool = False
+    baseline_only: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "verified": self.verified,
+            "reason": self.reason,
+            "self_certified": self.self_certified,
+            "skipped": self.skipped,
+            "runner_failed": self.runner_failed,
+            "baseline_only": self.baseline_only,
+        }
+
+
+def _has_runner_pass_evidence(output: str, returncode: int | None = None) -> bool:
+    text = output or ""
+    if returncode is not None and returncode != 0:
+        return False
+    if _FAIL_COUNT_RE.search(text):
+        return False
+    return bool(_PASS_COUNT_RE.search(text))
+
+
+def _is_skipped_output(output: str, returncode: int | None = None) -> bool:
+    text = output or ""
+    if returncode == 5:
+        return True
+    if _SKIPPED_CHECK_RE.search(text):
+        return True
+    has_pass = bool(_PASS_COUNT_RE.search(text))
+    has_fail = bool(_FAIL_COUNT_RE.search(text))
+    if _PYTEST_SKIP_COUNT_RE.search(text) and not has_pass and not has_fail:
+        return True
+    if _ZERO_PASS_RE.search(text) and not has_pass and not has_fail:
+        return True
+    return False
+
+
+def _has_run_step(steps) -> bool:
+    return any(_RUN_STEP_RE.match(s or "") for s in (steps or ()))
+
+
+def detect_self_certification(
+    reply: str,
+    *,
+    tr=None,
+    tests_ok: bool | None = None,
+    runner_output: str = "",
+    returncode: int | None = None,
+    steps=(),
+    live_ok: bool | None = None,
+) -> str:
+    """Return a rejection reason if `reply` claims tests pass or a fix is
+    verified without independent runner/check evidence; '' otherwise."""
+    if tr is not None:
+        if tests_ok is None:
+            tests_ok = getattr(tr, "tests_ok", None)
+        if not steps:
+            steps = getattr(tr, "steps", ()) or ()
+        if live_ok is None:
+            live_ok = getattr(tr, "live_ok", None)
+        if not runner_output:
+            runner_output = str(getattr(tr, "runner_output", "") or "")
+    tests_infra = str(getattr(tr, "tests_infra", "") or "") if tr is not None else ""
+    tests_preexisting = bool(getattr(tr, "tests_preexisting_only", False)) if tr is not None else False
+
+    prose = _report_prose(reply or "")
+    state, _ = _verdict_of(reply or "")
+    check_text = _strip_prior_attempt_prose(prose) if state == "PASSED" else prose
+
+    claims_tests = bool(_SELF_CERT_TEST_RE.search(check_text))
+    claims_fix = bool(_SELF_CERT_FIX_RE.search(check_text))
+    claims_passed_verdict = state == "PASSED"
+
+    if not (claims_tests or claims_fix or claims_passed_verdict):
+        return ""
+
+    if tests_infra:
+        return (
+            f"self-certification rejected: runner failed ({tests_infra}) "
+            "despite model pass/fix claim"
+        )
+    if tests_ok is False:
+        if tests_preexisting:
+            return (
+                "self-certification rejected: test suite has baseline failures "
+                "despite model pass/fix claim"
+            )
+        return (
+            "self-certification rejected: independent test runner failed "
+            "(tests_ok=False) despite model pass/fix claim"
+        )
+    if runner_output and _is_skipped_output(runner_output, returncode):
+        return (
+            "self-certification rejected: checks were skipped rather than "
+            "executed despite model pass/fix claim"
+        )
+
+    has_runner_pass = (
+        tests_ok is True
+        or _has_runner_pass_evidence(runner_output, returncode)
+        or (
+            _has_run_step(steps)
+            and (live_ok is True or (live_ok is None and _svc._used_live_evidence(steps)))
+        )
+    )
+    has_live_check = (
+        live_ok is True
+        or (live_ok is None and _svc._used_live_evidence(steps))
+    )
+
+    if claims_tests and not has_runner_pass:
+        return (
+            "self-certification rejected: prose claims tests passed without "
+            "independent test runner evidence"
+        )
+    if (claims_fix or claims_passed_verdict) and not (has_runner_pass or has_live_check):
+        return (
+            "self-certification rejected: prose claims fix/verification passed "
+            "without independent runner or live-check evidence"
+        )
+    return ""
+
+
+def is_self_certification(
+    reply: str,
+    *,
+    tr=None,
+    tests_ok: bool | None = None,
+    runner_output: str = "",
+    returncode: int | None = None,
+    steps=(),
+    live_ok: bool | None = None,
+) -> bool:
+    """Boolean convenience wrapper over :func:`detect_self_certification`."""
+    return bool(
+        detect_self_certification(
+            reply,
+            tr=tr,
+            tests_ok=tests_ok,
+            runner_output=runner_output,
+            returncode=returncode,
+            steps=steps,
+            live_ok=live_ok,
+        )
+    )
+
+
+def _baseline_id_set(baseline_failures) -> set[str]:
+    if not baseline_failures:
+        return set()
+    if isinstance(baseline_failures, str):
+        try:
+            from ..repair import failure_identities
+            return set(failure_identities(baseline_failures).keys())
+        except Exception:
+            return set()
+    if isinstance(baseline_failures, dict):
+        return {str(k) for k in baseline_failures.keys() if k}
+    out: set[str] = set()
+    for item in baseline_failures:
+        if hasattr(item, "test_id"):
+            out.add(str(item.test_id))
+        elif item:
+            s = str(item).strip()
+            if "::" in s:
+                try:
+                    from ..repair import _normalise_test_id
+                    s = _normalise_test_id(s)
+                except Exception:
+                    pass
+            out.add(s)
+    return out
+
+
+def classify_check_outcome(
+    runner_output: str = "",
+    *,
+    returncode: int | None = None,
+    tests_ok: bool | None = None,
+    baseline_failures=None,
+    tests_preexisting_only: bool = False,
+    tests_infra: str = "",
+    reply: str = "",
+    tr=None,
+    steps=(),
+    live_ok: bool | None = None,
+) -> VerificationVerdict:
+    """Classify a verification outcome using independent runner/check evidence.
+
+    Never trusts model self-certification; distinctly identifies skipped checks,
+    runner failures (non-zero/missing runner), and baseline-only failures.
+    """
+    if tr is not None:
+        if tests_ok is None:
+            tests_ok = getattr(tr, "tests_ok", None)
+        if not tests_infra:
+            tests_infra = str(getattr(tr, "tests_infra", "") or "")
+        if not tests_preexisting_only:
+            tests_preexisting_only = bool(getattr(tr, "tests_preexisting_only", False))
+        if not reply:
+            reply = str(getattr(tr, "reply", "") or "")
+        if not steps:
+            steps = getattr(tr, "steps", ()) or ()
+        if live_ok is None:
+            live_ok = getattr(tr, "live_ok", None)
+        if not runner_output:
+            runner_output = str(getattr(tr, "runner_output", "") or "")
+
+    out = str(runner_output or "")
+
+    # 1. Model self-certification check (never trust ungrounded prose claims).
+    self_cert_reason = detect_self_certification(
+        reply,
+        tests_ok=tests_ok,
+        runner_output=out,
+        returncode=returncode,
+        steps=steps,
+        live_ok=live_ok,
+    )
+    if self_cert_reason:
+        return VerificationVerdict(
+            status="self_certification_rejected",
+            verified=False,
+            reason=self_cert_reason,
+            self_certified=True,
+            skipped=_is_skipped_output(out, returncode),
+            runner_failed=bool(tests_infra),
+            baseline_only=bool(tests_preexisting_only),
+        )
+
+    # 2. Parse test node identities from runner output if present.
+    current_ids: dict[str, Any] = {}
+    if out.strip():
+        try:
+            from ..repair import failure_identities
+            current_ids = failure_identities(out)
+        except Exception:
+            current_ids = {}
+    has_node_failures = test_classify.has_test_node(current_ids)
+    has_fail_verdict = bool(current_ids) or bool(_FAIL_COUNT_RE.search(out))
+    has_pass_verdict = _has_runner_pass_evidence(out, returncode)
+
+    # 3. Skipped checks (must precede generic infra on pytest exit 5 / 0 items).
+    if _is_skipped_output(out, returncode) and not has_fail_verdict:
+        return VerificationVerdict(
+            status="skipped",
+            verified=False,
+            reason="checks were skipped or collected 0 tests; no verification pass recorded",
+            skipped=True,
+        )
+
+    # 4. Runner failures (missing binary, timeout, policy block, non-zero exit
+    # without test verdicts, or infrastructure stop).
+    infra_kind = tests_infra or test_classify.classify_output_kind(
+        out, has_node_failures=has_node_failures
+    )
+    if infra_kind:
+        return VerificationVerdict(
+            status="runner_error",
+            verified=False,
+            reason=f"runner failure ({infra_kind}): verification could not complete",
+            runner_failed=True,
+        )
+    if _RUNNER_FAILURE_RE.search(out) and not has_node_failures:
+        return VerificationVerdict(
+            status="runner_error",
+            verified=False,
+            reason="runner failure: test/check runner failed to execute",
+            runner_failed=True,
+        )
+    if returncode is not None and returncode != 0 and not has_fail_verdict:
+        return VerificationVerdict(
+            status="runner_error",
+            verified=False,
+            reason=f"runner failure: process exited {returncode} without test verdicts",
+            runner_failed=True,
+        )
+
+    # 5. Baseline failures vs new failures.
+    base_ids = _baseline_id_set(baseline_failures)
+    if tests_preexisting_only:
+        return VerificationVerdict(
+            status="baseline_failure",
+            verified=False,
+            reason="all failing checks match pre-existing baseline failures",
+            baseline_only=True,
+        )
+    if current_ids and base_ids:
+        new_ids = [k for k in current_ids if k not in base_ids]
+        if not new_ids:
+            return VerificationVerdict(
+                status="baseline_failure",
+                verified=False,
+                reason=(
+                    f"all {len(current_ids)} failure(s) match pre-existing "
+                    "baseline failures"
+                ),
+                baseline_only=True,
+            )
+        return VerificationVerdict(
+            status="failed",
+            verified=False,
+            reason=(
+                f"{len(new_ids)} new failure(s) detected outside baseline "
+                f"({len(current_ids) - len(new_ids)} baseline)"
+            ),
+        )
+
+    # 6. Explicit or parsed failure.
+    if tests_ok is False or has_fail_verdict or (returncode is not None and returncode != 0):
+        return VerificationVerdict(
+            status="failed",
+            verified=False,
+            reason="independent check runner reported failures",
+        )
+
+    # 7. Independent pass confirmation.
+    if tests_ok is True or has_pass_verdict or (
+        live_ok is True or (live_ok is None and _svc._used_live_evidence(steps))
+    ):
+        return VerificationVerdict(
+            status="passed",
+            verified=True,
+            reason="independent check runner/observation confirmed pass",
+        )
+
+    # 8. Nothing ran at all -> skipped/unverified.
+    return VerificationVerdict(
+        status="skipped",
+        verified=False,
+        reason="no independent check runner or live observation executed",
+        skipped=True,
+    )
+
+
 def _evidence_failure(task: str, tr) -> str:
     """A reason string when a verification checkpoint lacks evidence, else "".
 
     Pessimistic on ties. Checks, in order: the report is a real report (not
     the steps-log stand-in); its own VERDICT line is not FAILED; the prose
-    does not say the verification did not succeed; for titles promising live
-    observation, a run/browser/screenshot step actually happened; and, for
-    titles asking what the UI SHOWED, that step was a browser/screenshot
-    observation rather than a command that only launched the process."""
+    does not say the verification did not succeed; independent runner state
+    did not fail/infra-stop; prose self-certification without independent
+    evidence is rejected; for titles promising live observation, a
+    run/browser/screenshot step actually happened; and, for titles asking
+    what the UI SHOWED, that step was a browser/screenshot observation rather
+    than a command that only launched the process."""
     if not _svc._is_verification_task(task):
         return ""
     if (tr.reply or "").startswith("No prose report was produced"):
@@ -490,6 +903,16 @@ def _evidence_failure(task: str, tr) -> str:
                               else _strip_prior_attempt_prose(tr.reply)):
         return ("its report says the verification did not succeed "
                 "(could not be performed, or was performed and failed)")
+    tests_infra = str(getattr(tr, "tests_infra", "") or "")
+    if tests_infra:
+        return (f"independent runner failure ({tests_infra}): checks did not "
+                "produce a valid passing verdict")
+    tests_ok = getattr(tr, "tests_ok", None)
+    if tests_ok is False and not getattr(tr, "tests_preexisting_only", False):
+        return "independent test runner failed (tests_ok=False)"
+    self_cert = detect_self_certification(tr.reply or "", tr=tr)
+    if self_cert:
+        return self_cert
     live_ok = getattr(tr, "live_ok", None)
     if live_ok is None:                 # callers/tests predating the flag
         live_ok = _svc._used_live_evidence(getattr(tr, "steps", ()))
@@ -846,6 +1269,8 @@ __all__ = [
     "_looks_like_tool_calls_only", "_PROMISE_HEAD_RE", "_EDIT_BLOCK_MARK_RE",
     "_REPORT_EVIDENCE_RE", "_report_prose", "_looks_like_unexecuted_promise",
     "_unusable_report", "_prose_collapse",
+    "VerificationVerdict", "detect_self_certification", "is_self_certification",
+    "classify_check_outcome",
 ]
 
 
