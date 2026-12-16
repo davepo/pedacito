@@ -57,6 +57,7 @@ def _git(root: Path, *args: str) -> str:
         cwd=str(root),
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
     return proc.stdout.strip()

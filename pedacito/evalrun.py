@@ -794,6 +794,9 @@ def _run_tests(root: Path, task: EvalTask, *, grader_dir=None):
     return _run_tests_status(root, task, grader_dir=grader_dir)[0]
 
 
+_DEFAULT_RUN_TESTS = _run_tests
+
+
 def isolated_grade(root: Path, task: EvalTask, grader_dir=None):
     """Grade `task` using an immutable test directory outside `root`.
 
@@ -974,9 +977,20 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
                 row["criteria"] = build_criteria(task, tmp, tests_ok=False)
             else:
                 if ok_edit:
-                    tests_ok, test_status = _run_tests_status(
-                        tmp, task,
-                        grader_dir=getattr(task, "grader_dir", "") or None)
+                    grader_dir = getattr(task, "grader_dir", "") or None
+                    if _run_tests is not _DEFAULT_RUN_TESTS:
+                        if grader_dir is not None:
+                            try:
+                                tests_ok = _run_tests(
+                                    tmp, task, grader_dir=grader_dir)
+                            except TypeError:
+                                tests_ok = _run_tests(tmp, task)
+                        else:
+                            tests_ok = _run_tests(tmp, task)
+                        test_status = ""
+                    else:
+                        tests_ok, test_status = _run_tests_status(
+                            tmp, task, grader_dir=grader_dir)
                 else:
                     tests_ok = None if not task.test_cmd else False
                 row["tests_ok"] = tests_ok

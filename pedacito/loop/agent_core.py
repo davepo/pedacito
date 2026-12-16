@@ -560,14 +560,14 @@ class Agent:
                 self._read_span_meta.pop(k, None)
         for k in keys:
             self._evict_diagnostics_key(k)
-        ev_store = getattr(self, "evidence", None)
-        ev_spans = getattr(ev_store, "spans", None)
-        if isinstance(ev_spans, list) and ev_spans:
-            ev_store.spans = [
-                sp for sp in ev_spans
-                if _norm_key(getattr(sp, "file", "") or "") not in keys
-            ]
         if reason != "edit_applied":
+            ev_store = getattr(self, "evidence", None)
+            ev_spans = getattr(ev_store, "spans", None)
+            if isinstance(ev_spans, list) and ev_spans:
+                ev_store.spans = [
+                    sp for sp in ev_spans
+                    if _norm_key(getattr(sp, "file", "") or "") not in keys
+                ]
             req_inv = getattr(getattr(self, "requirements", None), "invalidate_files", None)
             if callable(req_inv):
                 try:

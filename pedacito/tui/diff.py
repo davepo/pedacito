@@ -240,11 +240,16 @@ def style_unified_diff_line(
     color: bool = True,
     theme: Mapping[str, str] | None = None,
     roles: Mapping[str, str] | None = None,
-    truecolor: bool = True,
+    truecolor: bool | None = None,
     bg: str | None = None,
     high_contrast: bool = False,
 ) -> str:
     """Syntax-highlight one unified diff line using semantic theme roles.
+
+    When `theme`, `roles`, `truecolor`, `bg` and `high_contrast` are all left at
+    their standalone defaults (`None`/`False`), emits classic ANSI codes
+    (`\\x1b[1m`, `\\x1b[36m`, `\\x1b[32m`, `\\x1b[31m`). Whenever a theme or
+    color-depth option is provided, resolves semantic theme roles instead.
 
     + added lines -> semantic `diff_add` (`success_text` / `success`)
     - removed lines -> semantic `diff_del` (`danger_text` / `danger`)
@@ -255,27 +260,43 @@ def style_unified_diff_line(
     raw = _untrusted_text(line)
     if not color or os.environ.get("NO_COLOR"):
         return raw
+    use_semantic = (
+        theme is not None
+        or roles is not None
+        or truecolor is not None
+        or bg is not None
+        or high_contrast
+    )
+    eff_truecolor = True if truecolor is None else bool(truecolor)
     stripped = raw.lstrip()
     if (stripped.startswith("diff --git")
             or stripped.startswith("index ")
             or stripped.startswith("--- ")
             or stripped.startswith("+++ ")
             or stripped in ("---", "+++")):
+        if not use_semantic:
+            return f"\x1b[1m{raw}\x1b[0m"
         return apply_semantic_style(
             raw, "text", theme=theme, roles=roles,
-            truecolor=truecolor, bg=bg, high_contrast=high_contrast, bold=True)
+            truecolor=eff_truecolor, bg=bg, high_contrast=high_contrast, bold=True)
     if stripped.startswith("@@"):
+        if not use_semantic:
+            return f"\x1b[36m{raw}\x1b[0m"
         return apply_semantic_style(
             raw, "diff_hunk", theme=theme, roles=roles,
-            truecolor=truecolor, bg=bg, high_contrast=high_contrast)
+            truecolor=eff_truecolor, bg=bg, high_contrast=high_contrast)
     if stripped.startswith("+"):
+        if not use_semantic:
+            return f"\x1b[32m{raw}\x1b[0m"
         return apply_semantic_style(
             raw, "diff_add", theme=theme, roles=roles,
-            truecolor=truecolor, bg=bg, high_contrast=high_contrast)
+            truecolor=eff_truecolor, bg=bg, high_contrast=high_contrast)
     if stripped.startswith("-"):
+        if not use_semantic:
+            return f"\x1b[31m{raw}\x1b[0m"
         return apply_semantic_style(
             raw, "diff_del", theme=theme, roles=roles,
-            truecolor=truecolor, bg=bg, high_contrast=high_contrast)
+            truecolor=eff_truecolor, bg=bg, high_contrast=high_contrast)
     return raw
 
 
@@ -285,7 +306,7 @@ def format_unified_diff(
     color: bool = True,
     theme: Mapping[str, str] | None = None,
     roles: Mapping[str, str] | None = None,
-    truecolor: bool = True,
+    truecolor: bool | None = None,
     bg: str | None = None,
     high_contrast: bool = False,
 ) -> list[str]:

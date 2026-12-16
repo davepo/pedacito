@@ -2518,8 +2518,11 @@ def _patch_fingerprint(call: ToolCall) -> str:
 
 def _workspace_state_fingerprint(ws: VirtualWorkspace) -> str:
     """Content-addressed fingerprint of all touched workspace files."""
+    changed_fn = getattr(ws, "changed_files", None)
+    if not callable(changed_fn):
+        return ""
     rows: list[str] = []
-    for rel in sorted(ws.changed_files()):
+    for rel in sorted(changed_fn()):
         try:
             if ws.is_deleted(rel):
                 h = "<DELETED>"
@@ -2921,7 +2924,9 @@ class _Loop:
                                 idx_obj.forget(_rel)
                             to_reindex = list(dict.fromkeys(list(sc) + sa))
                             if to_reindex:
-                                _fresh = _idx_mod.reindex_files(idx_obj, to_reindex, cfg)
+                                _fresh = _idx_mod.reindex_files(
+                                    idx_obj, to_reindex, cfg,
+                                    save=bool(self.ws.apply))
                                 idx_obj.__dict__.update(_fresh.__dict__)
             except Exception:
                 pass

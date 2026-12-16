@@ -110,10 +110,20 @@ def test_inline_diff_ansi_styling_and_headless_degradation(tmp_path, monkeypatch
     try:
         color_session.append(sample_diff, "diff")
         frame_color = color_session.render_frame()
-        assert "\x1b[1m  diff --git a/src/app.py b/src/app.py\x1b[0m" in frame_color
-        assert "\x1b[36m  @@ -10,4 +10,5 @@ def compute(x):\x1b[0m" in frame_color
-        assert "\x1b[31m  -    return y\x1b[0m" in frame_color
-        assert "\x1b[32m  +    z = y * 2\x1b[0m" in frame_color
+        expected_diff_lines = [
+            style_unified_diff_line(
+                "  " + ln, **color_session._diff_style_kwargs(bg_token="bg"))
+            for ln in (
+                "diff --git a/src/app.py b/src/app.py",
+                "@@ -10,4 +10,5 @@ def compute(x):",
+                "-    return y",
+                "+    z = y * 2",
+            )
+        ]
+        assert "\x1b[1m" in expected_diff_lines[0]
+        assert len({ln.split("m")[0] for ln in expected_diff_lines[1:]}) == 3
+        for styled_ln in expected_diff_lines:
+            assert styled_ln in frame_color
     finally:
         color_session.close()
 

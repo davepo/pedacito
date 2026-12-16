@@ -405,7 +405,9 @@ def test_refine_and_workspace_controls_are_not_project_gated():
     src = ((static / "app.js").read_text(encoding="utf-8") + "\n"
            + (static / "views" / "agents.js").read_text(encoding="utf-8")
            + "\n"
-           + (static / "views" / "chat.js").read_text(encoding="utf-8"))
+           + (static / "views" / "chat.js").read_text(encoding="utf-8")
+           + "\n"
+           + (static / "views" / "dialogs.js").read_text(encoding="utf-8"))
     for anchor in ("function memoryDialog()", "function procsDialog()",
                    "function pruneDialog()", "function resetDialog()"):
         start = src.index(anchor)
