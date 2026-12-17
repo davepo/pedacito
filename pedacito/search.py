@@ -30,6 +30,23 @@ from collections import defaultdict
 
 _WORD_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*|\d+")
 _CAMEL_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
+# CJK scripts are not word-delimited by unicode61 (a whole run becomes one
+# FTS token), so a literal substring query would miss inside a longer run.
+# Extract contiguous CJK runs and match them literally in both the SQLite
+# store and the in-memory BM25 index.
+_CJK_CLASS = (
+    "\u3040-\u30ff"          # Hiragana + Katakana
+    "\u31f0-\u31ff"          # Katakana phonetic extensions
+    "\u3400-\u4dbf"          # CJK Ext A
+    "\u4e00-\u9fff"          # CJK Unified Ideographs
+    "\uf900-\ufaff"          # CJK Compatibility Ideographs
+    "\uac00-\ud7af"          # Hangul syllables
+    "\u1100-\u11ff"          # Hangul Jamo
+    "\ua960-\ua97f"          # Hangul Jamo Ext A
+    "\ud7b0-\ud7ff"          # Hangul Jamo Ext B
+)
+_CJK_RE = re.compile("[" + _CJK_CLASS + "]+")
+_CJK_CHAR_RE = re.compile("[" + _CJK_CLASS + "]")
 
 STOPWORDS = frozenset("""
 a an and are as at be by for from has have how i if in into is it its of on or
@@ -64,10 +81,38 @@ def stem(w: str) -> str:
     return w
 
 
+def has_cjk(text: str) -> bool:
+    """True when `text` contains a CJK ideograph, kana or Hangul syllable."""
+    return bool(_CJK_CHAR_RE.search(str(text or "")))
+
+
+def cjk_runs(text: str) -> list[str]:
+    """Contiguous CJK runs in `text`, in order (no stemming/case folding)."""
+    return _CJK_RE.findall(str(text or ""))
+
+
+def literal_terms(text: str) -> list[str]:
+    """Query terms for literal matching (CJK runs and raw ASCII words)."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for t in cjk_runs(text):
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    for t in _WORD_RE.findall(str(text or "")):
+        t = t.lower()
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
 def tokenize(text: str, keep_whole: bool = True) -> list[str]:
     """Lower-cased, stemmed word tokens of `text`: identifiers are split at
     camelCase / snake_case boundaries, and (with `keep_whole`) the whole
-    identifier is kept too so an exact name still scores."""
+    identifier is kept too so an exact name still scores. CJK runs are kept
+    as whole tokens; callers use `literal_terms`/`cjk_runs` for substring
+    lookup inside a run."""
     out: list[str] = []
     for ident in _WORD_RE.findall((text or "").replace("_", " ")):
         parts = [p.lower() for p in _CAMEL_RE.findall(ident)] or [ident.lower()]
@@ -76,6 +121,8 @@ def tokenize(text: str, keep_whole: bool = True) -> list[str]:
                 out.append(stem(p))
         if keep_whole and len(parts) > 1:
             out.append(ident.lower())
+    for run in cjk_runs(text):
+        out.append(run)
     return out
 
 
@@ -163,10 +210,61 @@ class BM25Index:
                         del self.postings[t]
 
     # -------------------------------------------------------------- querying
+    @staticmethod
+    def _literal_fields(c) -> tuple[tuple[float, str], ...]:
+        """Raw fields searched literally for CJK queries (source too when
+        the in-memory chunk still carries it; persisted chunks keep the CJK
+        runs in their lexical sidecar)."""
+        lex = " ".join(getattr(c, "lex", ()) or ())
+        source = getattr(c, "source", "") or ""
+        return (
+            (3.0, getattr(c, "qualname", "") or ""),
+            (1.5, getattr(c, "signature", "") or ""),
+            (1.0, getattr(c, "file", "") or ""),
+            (1.0, f"{getattr(c, 'summary', '') or ''} "
+                  f"{getattr(c, 'docline', '') or ''}"),
+            (0.6, " ".join(getattr(c, "members", ()) or ()) + " "
+                  + " ".join(getattr(c, "calls", ()) or ())),
+            (0.3, f"{lex} {source}"),
+        )
+
+    def _query_literal_cjk(self, text: str, limit: int, kinds=None,
+                           files=None) -> list[tuple[float, object]]:
+        terms = literal_terms(text)
+        if not terms:
+            return []
+        scored: list[tuple[float, int, object]] = []
+        for doc_id in sorted(self.docs):
+            c = self.docs[doc_id][0]
+            if kinds is not None and c.kind not in kinds:
+                continue
+            if files is not None and c.file not in files:
+                continue
+            fields = self._literal_fields(c)
+            total = 0.0
+            matched_all = True
+            for t in terms:
+                low_t = t.lower()
+                found = False
+                for weight, value in fields:
+                    low = value.lower()
+                    if low_t in low:
+                        found = True
+                        total += weight * low.count(low_t)
+                if not found:
+                    matched_all = False
+                    break
+            if matched_all and total > 0.0:
+                scored.append((total, doc_id, c))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        return [(sc, c) for sc, _doc_id, c in scored[:limit]]
+
     def query(self, text: str, limit: int = 20, kinds=None,
               files=None) -> list[tuple[float, object]]:
         """Top `limit` (score, chunk) for the query words. `kinds` /
         `files` restrict the candidates."""
+        if has_cjk(text):
+            return self._query_literal_cjk(text, limit, kinds, files)
         terms = query_terms(text)
         if not terms or not self.docs:
             return []
@@ -212,7 +310,16 @@ class BM25Index:
 
     def matched_terms(self, chunk, text: str) -> list[str]:
         """Query words that matched `chunk` in any scored field. The sidecar
-        counts because it is persisted with the record, not hydrated."""
+        counts because it is persisted with the record, not hydrated. CJK
+        runs are matched literally so a substring inside a longer run works."""
+        if has_cjk(text):
+            fields = self._literal_fields(chunk)
+            out: list[str] = []
+            for t in literal_terms(text):
+                low_t = t.lower()
+                if any(low_t in value.lower() for _w, value in fields):
+                    out.append(t)
+            return out
         terms = query_terms(text)
         have = set()
         for toks in self._fields(chunk).values():

@@ -23,7 +23,9 @@ def _cmd_prune(args) -> int:
         else cfg.keep_sessions
     keep_b = args.keep_backups if args.keep_backups is not None \
         else cfg.keep_backups
-    removed = workspace.prune(root, keep_s, keep_b, cfg.keep_events,
+    keep_e = args.keep_events if args.keep_events is not None \
+        else cfg.keep_events
+    removed = workspace.prune(root, keep_s, keep_b, keep_e,
                               cfg.log_max_bytes, dry_run=args.dry_run)
     verb = "would remove" if args.dry_run else "removed"
     print(f"{verb}: {removed['sessions']} session(s), {removed['backups']} "

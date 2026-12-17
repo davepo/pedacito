@@ -265,11 +265,22 @@ def plan_scorecard(tiers=SCORECARD_TIERS, languages=SCORECARD_LANGUAGES, *,
 
 
 def validate_scorecard(data) -> list[str]:
-    """Every reason `data` is not a complete schema-v1 scorecard ([] = ok)."""
+    """Every reason `data` is not a complete scorecard ([] = ok).
+
+    Schema v1 is the stratified multi-language card this module produces;
+    a schema-v2 card is the eval-run card produced by ``evalrun`` and is
+    validated by that module's stricter corpus-aware validator, so the
+    renderer and readers accept exactly what either producer emits."""
     if not isinstance(data, dict):
         return ["scorecard must be a JSON object"]
+    version = data.get("schema_version")
+    if isinstance(version, int) and not isinstance(version, bool) \
+            and version == 2:
+        from . import evalrun
+        return evalrun.validate_scorecard(data)
     errors: list[str] = []
-    if data.get("schema_version") != SCHEMA_VERSION:
+    if not isinstance(version, int) or isinstance(version, bool) \
+            or version != SCHEMA_VERSION:
         errors.append(f"schema_version must be {SCHEMA_VERSION}")
     for key in ("generated_at", "pedacito_version"):
         if not isinstance(data.get(key), str):
@@ -369,12 +380,69 @@ def load_scorecard(path) -> dict:
     return data
 
 
+def _rate_cell(obj) -> tuple[str, str, str]:
+    """(passed, total, rendered rate) for a denominator-bearing rate dict."""
+    if not isinstance(obj, dict):
+        return "-", "-", "-"
+    num = obj.get("numerator")
+    den = obj.get("denominator")
+    rate = obj.get("rate")
+    passed = str(num) if isinstance(num, int) else "-"
+    total = str(den) if isinstance(den, int) else "-"
+    if isinstance(rate, (int, float)) and not isinstance(rate, bool):
+        rendered = f"{float(rate) * 100:.1f}%"
+    else:
+        rendered = "n/a"
+    return passed, total, rendered
+
+
+def _render_scorecard_v2_markdown(data: dict) -> str:
+    """ASCII-safe Markdown for a schema-v2 eval scorecard."""
+    lines = [
+        "# Pedacito scorecard (schema v2)",
+        "",
+        "Model: {} | Provider: {} | Harness: {}".format(
+            data.get("model", ""), data.get("provider", ""),
+            data.get("harness_version", "")),
+        "Corpus: {} | Seeds: {}".format(
+            data.get("corpus_id", ""),
+            ", ".join(str(s) for s in (data.get("seeds") or []))),
+        "",
+        "| Metric | Passed | Total | Rate |",
+        "|---|---|---|---|",
+    ]
+    summary = data.get("summary") if isinstance(data.get("summary"), dict) \
+        else {}
+    for key in ("pass", "first_apply_clean"):
+        passed, total, rate = _rate_cell(summary.get(key))
+        lines.append(f"| {key} | {passed} | {total} | {rate} |")
+    by_stratum = summary.get("by_stratum")
+    if isinstance(by_stratum, dict) and by_stratum:
+        lines.extend([
+            "",
+            "| Stratum | Runnable | Rows | Passed | Pass rate |",
+            "|---|---|---|---|---|",
+        ])
+        for name in sorted(by_stratum):
+            info = by_stratum[name]
+            if not isinstance(info, dict):
+                continue
+            passed, _total, rate = _rate_cell(info.get("pass"))
+            lines.append(
+                f"| {name} | {'yes' if info.get('runnable') else 'no'} "
+                f"| {info.get('rows', '-')} | {passed} | {rate} |")
+    return "\n".join(lines) + "\n"
+
+
 def render_scorecard_markdown(data) -> str:
     """A clean, ASCII-safe Markdown summary table for a scorecard dict
-    (``pdc scorecard render``). No Unicode glyphs: cp1252 consoles are safe."""
+    (``pdc scorecard render``). Accepts both schema v1 (stratified) and
+    schema v2 (eval run) cards. No Unicode glyphs: cp1252 consoles are safe."""
     errors = validate_scorecard(data)
     if errors:
         raise ScorecardError("invalid scorecard: " + "; ".join(errors))
+    if data.get("schema_version") == 2:
+        return _render_scorecard_v2_markdown(data)
     lines = [
         "# Pedacito scorecard (schema v{})".format(data["schema_version"]),
         "",
@@ -393,13 +461,14 @@ def render_scorecard_markdown(data) -> str:
     tier_idx = {t: i for i, t in enumerate(SCORECARD_TIERS)}
     lang_idx = {lang: i for i, lang in enumerate(SCORECARD_LANGUAGES)}
     for entry in sorted(entries, key=lambda e: (
-            tier_idx.get(e["tier"], 99), lang_idx.get(e["language"], 99),
-            e["model"])):
+            tier_idx.get(normalize_scorecard_tier(e["tier"]), 99),
+            lang_idx.get(e["language"], 99), e["model"])):
         model = entry["model"] or "(unset)"
+        tier = normalize_scorecard_tier(entry["tier"]) or entry["tier"]
         lines.append(
             "| {} | {} | {} | {}/{} | {:.1f}% | {:.1f}% | {} | {:.1f} "
             "| {:.1f}% |".format(
-                entry["tier"], model.replace("|", "\\|"), entry["language"],
+                tier, model.replace("|", "\\|"), entry["language"],
                 entry["tasks_passed"], entry["tasks_total"],
                 entry["pass_rate"] * 100, entry["first_apply_clean_rate"] * 100,
                 entry["median_tokens"], entry["median_seconds"],

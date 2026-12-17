@@ -721,12 +721,10 @@ def prune(root: Path, keep_sessions: int = 0, keep_backups: int = 0,
                 except OSError:
                     pass
     if keep_events > 0:
-        d = state_dir(root, "events")
-        files = sorted(d.glob("*.jsonl"), reverse=True) if d.is_dir() else []
-        for p in files[keep_events:]:
-            removed["events"] += 1
-            if not dry_run:
-                p.unlink(missing_ok=True)
+        from . import events
+        removed["events"] = events.prune(
+            root, keep_events, current=events.active_path(root),
+            dry_run=dry_run)
     if log_max_bytes > 0:
         lp = run_log_path(root)
         try:
