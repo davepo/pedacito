@@ -10,6 +10,7 @@ rules and are suggestions only -- nothing is written until the user confirms.
 
 from __future__ import annotations
 
+import re
 import time
 
 from . import i18n, modelcard
@@ -530,3 +531,289 @@ def render(profiles: list[dict], recommend_rows=None) -> str:
             elif rec:
                 lines.append(f"  {role:<16} -                 {rec['reason']}")
     return "\n".join(lines)
+
+
+# --- WP-9317 P1 (slice 17B): sanitized local profile import/export ----------
+#
+# A profile export is a portable, SANITIZED subset of `[profiles.NAME]`:
+# credentials, private paths, permission grants, command runners and hosted
+# routing never leave the machine, and an import never grants them back. The
+# sanitizer is whitelist-first -- anything not in `_PROFILE_SAFE_KEYS` is
+# stripped -- so a key added to the config later can never sneak into an
+# import unnoticed. Every strip is recorded in a note, so the user can re-add
+# anything deliberately. Nothing here touches the network or writes a file:
+# import validates and sanitizes, `merge_profiles` edits config TEXT, and the
+# caller still decides when to activate a profile.
+
+EXPORT_VERSION = 1
+
+# The profile settings a sanitized export/import may carry: identity, fit
+# metadata, sampling and context knobs -- nothing that grants permissions,
+# runs commands, carries credentials or triggers network contact.
+_PROFILE_SAFE_KEYS = frozenset({
+    "model", "base_url", "provider", "tier", "modality", "server_kind",
+    "chat_template", "template",
+    "vram_gb", "k_cache_quant", "v_cache_quant", "kv_cache_bytes_per_token",
+    "model_size_bytes", "model_params_b", "model_active_params_b",
+    "model_arch", "model_quant", "model_layers", "model_kv_heads",
+    "model_head_dim", "context_tokens",
+    "temperature", "temperature_answer", "temperature_repair",
+    "json_mode", "tool_mode",
+    "max_tokens_step", "max_tokens_answer", "max_tokens_summary",
+    "auto_fit", "auto_detect_context", "auto_clamp_context",
+    "specialties", "labels", "recipe", "sort_order",
+})
+
+# Denied even alongside the whitelist: credentials, commands, permission
+# grants, hosted routing and automatic network contact. `is_denied_profile_key`
+# also rejects anything command-shaped (`*_cmd`, `command`).
+_PROFILE_DENIED_KEYS = frozenset({
+    "api_key", "api_key_env", "api_key_keyring", "api_key_ref", "credentials",
+    "load_cmd", "unload_cmd", "whisper_cpp_bin",
+    "hooks", "mcp_servers", "lsp_servers",
+    "shell_allowlist", "shell_allowlist_by_project", "shell_deny",
+    "protected_paths", "workspace_roots", "allowed_read_roots",
+    "allowed_write_roots", "sandbox_writable", "env_passthrough",
+    "browser_eval_hosts", "fetch_allowed_hosts",
+    "allow_shell", "allow_write", "allow_mcp", "allow_browser", "allow_serve",
+    "enable_web", "auto_allowlist", "api_oracle_exec", "auto_install_deps",
+    "auto_route_allow_hosted", "hybrid_routing", "auto_route_specialties",
+    "auto_refresh_model_catalog", "profile_probe_on_load",
+    "default_projects_dir", "workspace_manifest",
+    "roles", "sampler",
+})
+
+# The profile-name rule `config_editor` enforces for `[profiles.NAME]`.
+_PROFILE_NAME_RE = re.compile(r"[A-Za-z0-9_.\- ]+")
+
+# A value that looks like a private filesystem path: a home-relative path,
+# an absolute POSIX path, a Windows drive or UNC path, or a file:// URL.
+_PRIVATE_PATH_RE = re.compile(r"(^~[/\\]|^/|^[A-Za-z]:[\\/]|^\\\\|file://)")
+
+_URL_SCHEME_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.\-]*://)")
+_USERINFO_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.\-]*://)([^/@]*)@(.*)$")
+
+
+def is_denied_profile_key(key) -> bool:
+    """Whether a profile key is denied outright: an explicit dangerous key,
+    or anything command-shaped."""
+    key = str(key or "")
+    return key in _PROFILE_DENIED_KEYS or key.endswith("_cmd") \
+        or key == "command"
+
+
+def has_private_path(value) -> bool:
+    """Whether a string value carries a private filesystem path."""
+    return isinstance(value, str) and bool(_PRIVATE_PATH_RE.search(value))
+
+
+def url_has_userinfo(value) -> bool:
+    """Whether a URL string carries credentials in its userinfo
+    (`http://user:pass@host`)."""
+    if not isinstance(value, str) or "@" not in value:
+        return False
+    m = _USERINFO_RE.match(value)
+    return bool(m and m.group(2))
+
+
+def audit_profile_body(name, body) -> list[str]:
+    """The dangerous things a profile body still carries: denied keys
+    (credentials, commands, permissions, hosted routing), command-shaped
+    keys, private path values and URL userinfo. One note per problem; an
+    empty list means the body is safe to keep. This is the re-audit behind
+    the doctor's `profile_safety` check and behind every import note."""
+    notes: list[str] = []
+    if not isinstance(body, dict):
+        return [f"profile {name!r}: body is not a table"]
+    for key in sorted(body):
+        value = body[key]
+        if is_denied_profile_key(key):
+            notes.append(f"{key}: denied (credential, command, permission "
+                         "or hosted-routing key)")
+        elif url_has_userinfo(value):
+            notes.append(f"{key}: URL carries credentials in its userinfo")
+        elif has_private_path(value):
+            notes.append(f"{key}: private filesystem path")
+        elif isinstance(value, (list, tuple)) \
+                and any(has_private_path(item) for item in value):
+            notes.append(f"{key}: list carries a private path")
+    return notes
+
+
+def _strip_url_userinfo(value):
+    """The URL without its userinfo credentials, or None when unusable."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    m = _USERINFO_RE.match(text)
+    if m:
+        text = m.group(1) + m.group(3)
+    if not _URL_SCHEME_RE.match(text):
+        return None
+    return text
+
+
+def sanitize_profile_body(name, body) -> tuple[dict, list[str]]:
+    """One profile body -> (sanitized body, stripped notes).
+
+    Whitelist-first: only `_PROFILE_SAFE_KEYS` survive; denied keys and
+    unknown keys are dropped with a note. String values are scrubbed of
+    private paths; a `base_url` keeps its endpoint but loses any userinfo
+    credentials. The notes record every drop so the user can re-add anything
+    deliberately. Idempotent: sanitizing a clean body returns it unchanged
+    with no notes (the export -> import -> export round trip is stable).
+    """
+    clean: dict = {}
+    notes: list[str] = []
+    if not isinstance(body, dict):
+        return {}, [f"profile {name!r}: body is not a table; nothing imported"]
+    for key in sorted(body):
+        value = body[key]
+        if is_denied_profile_key(key):
+            notes.append(f"{key}: denied (credential, command, permission "
+                         "or hosted-routing key)")
+            continue
+        if key not in _PROFILE_SAFE_KEYS:
+            notes.append(f"{key}: not a portable profile setting")
+            continue
+        if key == "base_url":
+            url = _strip_url_userinfo(value)
+            if url is None:
+                notes.append(f"{key}: not a usable URL; dropped")
+                continue
+            if url != value:
+                notes.append(f"{key}: credentials removed from the URL")
+            clean[key] = url
+            continue
+        if isinstance(value, str):
+            if has_private_path(value):
+                notes.append(f"{key}: private filesystem path")
+                continue
+            clean[key] = value
+            continue
+        if isinstance(value, bool) or isinstance(value, (int, float)):
+            clean[key] = value
+            continue
+        if isinstance(value, (list, tuple)):
+            items = []
+            dropped = False
+            for item in value:
+                if isinstance(item, bool) \
+                        or isinstance(item, (int, float)):
+                    items.append(item)
+                elif isinstance(item, str):
+                    if has_private_path(item):
+                        dropped = True
+                    else:
+                        items.append(item)
+                else:
+                    dropped = True
+            if dropped:
+                notes.append(f"{key}: dropped list items (private paths or "
+                             "non-scalars)")
+            clean[key] = tuple(items) if isinstance(value, tuple) else items
+            continue
+        notes.append(f"{key}: unsupported value type "
+                     f"{type(value).__name__}")
+    return clean, notes
+
+
+def export_profiles(cfg, names=None) -> dict:
+    """A sanitized, portable export of the configured profiles (WP-9317 P1
+    slice 17B).
+
+    `{"version": EXPORT_VERSION, "active": name or None, "profiles": {name:
+    body}, "stripped": {name: notes}}`. Credentials, private paths,
+    permissions, commands and hosted-routing keys never leave the machine;
+    `stripped` records what was dropped so the user can re-add them
+    deliberately. `names` restricts the export to the given profile names.
+    Pure data: no network, no writes.
+    """
+    source = getattr(cfg, "profiles", None) or {}
+    if not isinstance(source, dict):
+        source = {}
+    wanted = None if names is None else set(names)
+    exported: dict = {}
+    stripped: dict = {}
+    for name in sorted(source):
+        if wanted is not None and name not in wanted:
+            continue
+        clean, notes = sanitize_profile_body(name, source[name])
+        exported[name] = clean
+        if notes:
+            stripped[name] = notes
+    active = str(getattr(cfg, "active_profile", "") or "") or None
+    return {"version": EXPORT_VERSION,
+            "active": active if active in exported else None,
+            "profiles": exported, "stripped": stripped}
+
+
+def import_profiles(payload, cfg=None) -> dict:
+    """Validate and sanitize an export payload (WP-9317 P1 slice 17B).
+
+    PURE: no network contact, no file writes, no permissions granted. An
+    imported profile can never execute commands, enable hosted fallback,
+    grant permissions, or silently contact an endpoint: every denied key,
+    unknown key, private path and URL credential is stripped here, and the
+    `stripped` notes say exactly what was dropped. `cfg` is accepted for
+    symmetry but never consulted for credentials or endpoints.
+
+    Returns `{"version", "profiles": {name: clean body}, "active": name or
+    None, "stripped": {name: notes}, "rejected": [names], "errors": [...]}`;
+    `rejected` names entries that failed validation (bad name, non-table
+    body). The caller decides what to do with the result -- `merge_profiles`
+    writes it into config text, nothing else runs.
+    """
+    result = {"version": EXPORT_VERSION, "profiles": {}, "active": None,
+              "stripped": {}, "rejected": [], "errors": []}
+    if not isinstance(payload, dict):
+        result["errors"].append("payload is not an object")
+        return result
+    raw = payload.get("profiles")
+    if not isinstance(raw, dict):
+        result["errors"].append("payload has no 'profiles' table")
+        return result
+    for raw_name in sorted(raw):
+        name = str(raw_name).strip()
+        body = raw[raw_name]
+        if not name or not _PROFILE_NAME_RE.fullmatch(name):
+            result["rejected"].append(name)
+            result["errors"].append(
+                f"profile name {name!r} must use letters, digits, '-', '_' "
+                "and '.'")
+            continue
+        if not isinstance(body, dict):
+            result["rejected"].append(name)
+            result["errors"].append(f"profile {name!r}: body is not a table")
+            continue
+        clean, notes = sanitize_profile_body(name, body)
+        result["profiles"][name] = clean
+        if notes:
+            result["stripped"][name] = notes
+    active = str(payload.get("active") or "").strip()
+    if active and active in result["profiles"]:
+        result["active"] = active
+    return result
+
+
+def merge_profiles(text: str, payload: dict) -> str:
+    """Write an import payload's sanitized profiles into a config text
+    (WP-9317 P1 slice 17B).
+
+    Each profile's sanitized keys are upserted under `[profiles.NAME]`
+    (existing keys replaced, the table created when absent); every other
+    line of the config survives byte for byte. Rejected payload entries are
+    skipped (call `import_profiles` for their report). No network, no
+    execution: this only edits text, and keys the sanitizer dropped are
+    never written -- an existing profile keeps whatever the user already
+    configured there, the import only adds the sanitized subset.
+    """
+    from .config_editor import set_values
+    imported = import_profiles(payload)
+    for name in sorted(imported["profiles"]):
+        body = imported["profiles"][name]
+        if body:
+            text = set_values(text, dict(body), profile=name)
+    return text
