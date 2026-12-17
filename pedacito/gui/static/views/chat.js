@@ -2208,6 +2208,7 @@ async function launchApprovedDelegation(pfState) {
     profile: targetProfile,
     creative: !!S.creative,
     delegation_plan_id: pf.plan_id,
+    local_schedule_mode: pfState.scheduleMode || '',
     approved_grants: grants,
   };
   (OPTS[effectiveMode] || []).forEach((d) => { body[d.k] = opt(effectiveMode, d.k); });
@@ -2311,7 +2312,8 @@ async function submitComposer() {
       launching: false,
       error: '',
     };
-    if (pf.valid && pf.prior_authority_sufficient && !pf.requires_confirmation) {
+    const hasScheduleChoice = pf.schedule?.options.some(o => o.allowed && o.mode !== pf.schedule.mode);
+    if (!hasScheduleChoice && pf.valid && pf.prior_authority_sufficient && !pf.requires_confirmation) {
       await launchApprovedDelegation(pfState);
       return;
     }
@@ -2375,6 +2377,30 @@ function RunPreflightCard() {
             })}
           </ul>
         </div>` : null}
+
+      ${pf.schedule ? html`
+        <fieldset class="small-text" disabled=${!!pfState.launching}>
+          <legend>${PDC.t('gui.tools.schedule')}</legend>
+          <label class="chk">
+            <input type="radio" name="localSchedule" checked=${!pfState.scheduleMode}
+              onChange=${() => { pfState.scheduleMode = ''; emit(); }} />
+            ${PDC.t('gui.tools.auto')} · ${PDC.t('gui.tools.' + pf.schedule.mode)}
+          </label>
+          ${pf.schedule.options.map(o => html`
+            <div key=${o.mode}>
+              <label class="chk">
+                <input type="radio" name="localSchedule" disabled=${!o.allowed}
+                  checked=${pfState.scheduleMode === o.mode}
+                  onChange=${() => { pfState.scheduleMode = o.mode; emit(); }} />
+                ${PDC.t('gui.tools.' + o.mode)}
+                ${o.allowed ? ' · ' + PDC.t('gui.tools.estimated') + ': ' + o.estimated_seconds + ' s · '
+                  + PDC.t('gui.tools.loads') + ': ' + o.loads + '/' + o.swaps : ' · ' + o.reason}
+              </label>
+            </div>`)}
+          <details><summary>${PDC.t('gui.tools.policy')} · ${pf.default_policy.mode}</summary>
+            ${pf.schedule.reason} ${(pf.default_policy.reasons || []).join(' ')}
+          </details>
+        </fieldset>` : null}
 
       ${blockers.length ? html`
         <div id="delegationBlockers" class="note-box err small-text" role="alert" style="margin-bottom:6px">

@@ -2494,6 +2494,30 @@ def _normalize_provider_label(label: str) -> str:
     return low if low in _LOCAL_PROVIDER_LABELS else ""
 
 
+def portable_profiles(payload, *, apply=False) -> dict:
+    """Preview and add sanitized profiles without altering existing routes."""
+    from .. import profiles
+
+    result = profiles.import_profiles(payload)
+    path = config_path("user")
+    with _CONFIG_WRITE_LOCK:
+        text = _read_config_text(path)
+        existing = set(config_editor.profile_names(text))
+        result["skipped"] = sorted(existing.intersection(result["profiles"]))
+        for name in result["skipped"]:
+            del result["profiles"][name]
+        for name in list(result["profiles"]):
+            if not PROFILE_NAME_RE.fullmatch(name) or not result["profiles"][name]:
+                result["rejected"].append(name)
+                del result["profiles"][name]
+        if apply and result["profiles"] and not result["errors"]:
+            _write_config_locked(path, profiles.merge_profiles(text, result))
+            result["added"] = sorted(result["profiles"])
+    if result.get("added"):
+        reload_state_config()
+    return result
+
+
 def import_models(models) -> dict:
     """Write ONLY the user-selected profiles into the user config (with a
     .bak backup), then reload STATE so they appear in the header dropdown.

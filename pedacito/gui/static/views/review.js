@@ -1251,6 +1251,34 @@ function openGitDialog() {
 
 function openCheckpointsDialog() {
   const body = h('div', { class: 'cp-dialog' });
+  const root = S.status.root;
+  const tr = key => PDC.t('gui.tools.' + key);
+  const result = h('div', { role: 'status', style: 'white-space:pre-wrap;overflow-wrap:anywhere' });
+  async function selectiveUndo(rid, head) {
+    const request = { root, head, selective: true, root_task_id: rid };
+    const explain = j => {
+      const conflicts = (j.conflicts || []).map(c => [c.path, c.code, c.detail].filter(Boolean).join(': '));
+      result.textContent = [j.ok ? PDC.t('common.ok') : tr('refused'), j.detail, j.code,
+        ...conflicts, j.hint, ...(j.restored || []), ...(j.deleted || [])].filter(Boolean).join('\n');
+    };
+    try {
+      let prompt = tr('lastRun');
+      if (rid) {
+        const preview = await PDC.api('/api/undo', request);
+        if (!preview.ok) { explain(preview); return; }
+        prompt = [tr('undoTask'), rid, ...(preview.would_change || [])].join('\n');
+      }
+      if (!await PDC.confirm(prompt, PDC.t('gui.cp.revert'), true)) return;
+      const j = await PDC.api('/api/undo', { ...request, apply: true });
+      explain(j);
+      if (j.ok) {
+        refreshState();
+        await fetchCheckpoints();
+        selected = S.cp.head_id;
+        loadDiff();
+      }
+    } catch { result.textContent = PDC.t('errors.connection_failed'); }
+  }
   let selected = S.cp.head_id || '';
   let against = 'parent';
   let diff = null;
@@ -1326,6 +1354,11 @@ function openCheckpointsDialog() {
     if (!selected || !S.cp.items.some((c) => c.id === selected)) {
       selected = S.cp.head_id || S.cp.items[S.cp.items.length - 1].id;
     }
+    const head = S.cp.head_id;
+    body.append(h('div', { class: 'cp-actions', style: 'flex-wrap:wrap' },
+      h('button', { text: tr('lastRun'), onclick: () => selectiveUndo('', head) }),
+      cp?.root_task_id ? h('button', { text: tr('undoTask') + ': ' + cp.root_task_id,
+        onclick: () => selectiveUndo(cp.root_task_id, head) }) : null), result);
     const list = h('div', { class: 'cp-list' });
     S.cp.items.forEach((item) => {
       const node = h('button', {

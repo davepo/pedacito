@@ -1314,6 +1314,15 @@ class SubagentScheduler:
             cfg, workers=workers, parent=self._schedule_parent_info(),
             manager=mgr, telemetry=telemetry,
         )
+        mode = getattr(cfg, "_local_schedule_mode", "")
+        if mode:
+            # Reprice every local wave: capacity may have changed since
+            # preflight. Never substitute parallelism for a refused choice.
+            from dataclasses import replace
+            option = decision.option(mode)
+            if not option or not option.allowed:
+                option = decision.option("sequential_reuse")
+            decision = replace(decision, chosen=option, reason=option.reason)
         try:
             self._schedule_decisions.append(decision)
         except Exception:

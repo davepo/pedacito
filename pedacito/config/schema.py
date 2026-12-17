@@ -1577,8 +1577,11 @@ _FIELDS = {f.name: f for f in fields(Config)
 # import persists it so a model id with no `*B*` token still resolves a
 # size-based tier before the first calibration. It stays out of the top-level
 # settings so `pdc config` never advertises it as a user knob.
+# Preserve configured templates as profile metadata for the compatibility
+# fingerprint and doctor. They are inspected as text, never rendered here.
 PROFILE_EXTRA_FIELDS = {"model_size_bytes": int, "sort_order": int,
-                         "labels": list, "recipe": str}
+                         "labels": list, "recipe": str,
+                         "chat_template": str, "template": str}
 
 PROFILE_SORT_MODES = (
     "manual",

@@ -1088,6 +1088,66 @@ def _settings_reset(q, body):
     except ConfigError as e:
         return 400, {"ok": False, "detail": str(e)}
 
+@post("/api/models/diagnostics")
+def _models_diagnostics(q, body):
+    from pedacito import calibration, discovery, doctor, profiles
+    from urllib.parse import urlsplit
+
+    action = body.get("action", "report")
+    try:
+        if action == "import":
+            result = settings_api.portable_profiles(
+                body.get("payload"), apply=body.get("apply") is True)
+            return 200, {"ok": True, "preview": result}
+        name = str(body.get("profile") or "") if action == "trial" else ""
+        cfg = config_mod.load(root=_project_root(), profile=name or None,
+                              require_hardware=False, warn_budgets=False,
+                              upgrade_user_config=False)
+        if action == "export":
+            return 200, {"ok": True, "portable": profiles.export_profiles(cfg)}
+        rows = profiles.list_profiles(cfg)
+        local = [r for r in rows if not r["is_image"] and _profile_is_confirmed_local(cfg, r["name"])
+                 and urlsplit(r["server"]).hostname in ("localhost", "127.0.0.1", "::1")]
+        if action == "trial":
+            if (body.get("consent") is not True or not name
+                    or cfg.active_profile != name
+                    or not any(r["name"] == name and r["server"] == cfg.base_url
+                               and r["model"] == cfg.model for r in local)):
+                return 400, {"ok": False, "detail": i18n.t("gui.tools.trial")}
+            client = jobs.LLMClient(cfg)
+            try:
+                return 200, {"ok": True, "trial": calibration.mini_coding_trial(client)}
+            finally:
+                jobs._close_client(client)
+        if action not in ("report", "scan"):
+            return 400, {"ok": False, "detail": i18n.t("errors.invalid_value")}
+        scan = None
+        if action == "scan":
+            urls = [urlsplit(r["server"])._replace(query="", fragment="").geturl()
+                    for r in local if not urlsplit(r["server"]).username]
+            scan = discovery.scan_servers(urls=urls, ports=[] if urls else None, budget=5)
+        report = calibration.calibration_report(cfg, rows=rows)
+        by_name = {r["name"]: r for r in rows}
+        for entry in report["profiles"]:
+            row = by_name[entry["name"]]
+            # Diagnostics are downloadable. Keep the digest and provenance,
+            # but omit raw template bodies and credentials from the report.
+            fields = row["compat"].get("fingerprint", {}).get("fields", {})
+            if "template" in fields:
+                fields["template"].pop("value", None)
+            runtime = fields.get("endpoint_runtime", {}).get("value", {})
+            if "endpoint" in runtime:
+                parsed = urlsplit(runtime["endpoint"])
+                runtime["endpoint"] = parsed._replace(
+                    netloc=parsed.netloc.rsplit("@", 1)[-1], query="", fragment="").geturl()
+            entry.update(tier=row["tier"], fit=row.get("fit"), trial=row in local,
+                         tok_per_s=row.get("tok_per_s"), compatibility=row["compat"])
+        return 200, {"ok": True, "report": report, "scan": scan,
+                     "doctor": doctor.run_checks(cfg, rows=rows, scan=scan)}
+    except (ConfigError, OSError, ValueError, TypeError) as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+
+
 @post("/api/models/scan")
 def _models_scan(q, body):
     """Discover local model servers (and any explicit URLs) and list every
