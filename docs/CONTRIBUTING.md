@@ -6,6 +6,10 @@ Thanks for helping. Issues and pull requests are welcome; please open an issue b
 PR. Report security problems privately, as described in
 [SECURITY.md](SECURITY.md#reporting-a-vulnerability).
 
+Starting with v0.9.3, contributions must be compatible with
+[AGPL-3.0-only](../LICENSE). Preserve third-party copyright and license notices
+when adding or updating bundled code.
+
 ## Development environment
 
 ```bash

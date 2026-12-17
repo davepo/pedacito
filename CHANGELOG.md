@@ -4,9 +4,14 @@ All notable changes to Pedacito (`pdc`) are documented here.
 
 ## v0.9.3 — 2026-12-16 (Prerelease)
 
-**v0.9.3** is a **prerelease** focused on local intelligence, verified execution, 10k+ workspace virtualization, WCAG accessibility, 11-preset GUI/TUI visual polish, and v0.9.2 dogfooding carry-over ergonomics — still 100% pure Python 3.11+ with zero Node.js and zero external CDNs.
+**v0.9.3** improves navigation in large workspaces, adds optional local inference and recovery controls, and makes desktop and terminal layouts easier to use in smaller windows.
+
+### License change
+
+Pedacito v0.9.3 moves from MIT to **AGPL-3.0-only**. Earlier MIT distributions keep their original terms. Review [LICENSE](LICENSE), especially section 13 for modified versions offered over a network, and [third-party notices](THIRD_PARTY_NOTICES).
 
 ### Highlights
+- **Desktop and TUI layouts:** Long default profile names have more space, toolbar labels stay inside their buttons, and the collapsed toolbar can be reopened at the minimum window size. Long security notices scroll without overlapping their actions. Narrow terminal headers preserve more of the profile name.
 - **WP-9309 & WP-9319 (Benchmarks, Telemetry & Autopsy):** Anti-tampering protected-test SHA-256 verification and external `grader_dir` isolation in `evalrun.py`, 6 automated negative controls, `lh7_scorecard` with root-task deduplication, `comparator_availability` probing, canonical `WorkspaceRevision` & `TaskRunContext` identity, `first_useful_action` & measured vs unknown cache metrics, `EventLog` key/listener redaction, and `pdc autopsy` zero-edit / clean-trace fixes (`R5-NEW-07`, `R7V2-NEW-05`).
 - **WP-9310–9313 (Opt-In Local Execution, Retrieval, Recovery & Inference):** Five reversible opt-in kill-switches (all `False` by default to preserve v0.9.2 parity on small 4B models): `adaptive_execution` (deterministic task classifier, oscillation/loop fingerprints, unified cancel & monotonic `attempt_id` fencing), `retrieval_dep_links` (incremental `symbol_edges` SQLite v2 migration & lexical fallback), `context_budget_v2` (8K/16K allocation, byte-identical prefix verification, `DiagnosticRefStore`, scrubbed `context_inspector`), `failure_recovery_v2` (7-class failure taxonomy, self-certification guard, `RequirementTracker` invalidation/rollback, `RecoveryStore.selective_rollback`), and `inference_headroom_v2` (8-field telemetry, 8-runtime capability probes, headroom context clamping & OOM/lost-response lease/billing reconciliation).
 - **WP-9303 & WP-9308 (10k+ Virtualization, W008 A11y & GUI/TUI Visual Polish):** Independent 10k+ file tree & file viewer virtualization, static zero-exec `pnpm`/`nx`/`turbo` monorepo discovery, W008 skip-link/landmarks/roving-tabs/`role="log"` non-duplicate streaming, OS `LANG` detection, Local/Hosted/Image profile grouping with independent sort & manual order, all 11 theme presets audited to WCAG AA/AAA (`nord` Polar Night alignment, 4 distinct '90s motifs, live preview & draft rollback), protected responsive diff/chat/right-pane widths, and TUI semantic color roles / unified layout / CJK-aware resize reflow.

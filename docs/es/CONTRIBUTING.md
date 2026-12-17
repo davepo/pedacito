@@ -6,6 +6,10 @@ Gracias por ayudar. Los issues y pull requests son bienvenidos; por favor abre u
 grande. Reporta los problemas de seguridad de forma privada, como se describe en
 [SECURITY.md](SECURITY.md#reportar-una-vulnerabilidad).
 
+A partir de la versión 0.9.3, las contribuciones deben ser compatibles con
+[AGPL-3.0-only](../../LICENSE). Conserva los avisos de derechos de autor y de
+licencia de terceros al añadir o actualizar código incluido en el proyecto.
+
 ## Entorno de desarrollo
 
 ```bash

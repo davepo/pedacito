@@ -2,9 +2,9 @@
 
 # <img src="pedacito/gui/static/icons/pedacito.png" alt="" width="32" height="32" align="absmiddle" /> Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.9.2-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/pypi/v/pedacito)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
-[![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
+[![AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
 ![EN / ES](https://img.shields.io/badge/Docs-EN%20%2F%20ES-orange)
 
@@ -36,7 +36,7 @@ pdc ask "where is login handled?"    # CLI de un solo comando, desde la carpeta 
 Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp) — o añade una clave de API alojada durante el asistente `pdc`. Luego, en la GUI abre **Settings → Model discovery → Scan local servers**, o ejecuta `pdc models scan` / `pdc doctor --fix`.
 
 > [!TIP]
-> ¿Prefieres español? Usa el selector `EN | ES` en la barra superior de la GUI, presiona `F3` en la TUI o ejecuta
+> ¿Prefieres español? Elige `ES` en el menú de idioma de la GUI, presiona `F3` en la TUI o ejecuta
 > `pdc --lang es gui`. Consulta [Idioma y localización](docs/es/CONFIG.md#idioma-y-localización-language-llm_reply_language).
 
 ## Documentación
@@ -59,6 +59,19 @@ Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp) 
 
 Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para la ayuda integrada.
 
+## Novedades en 0.9.3
+
+- **Proyectos grandes:** El árbol de archivos y el visor solo muestran la parte visible de listas y archivos grandes. Pedacito detecta espacios de trabajo de pnpm, Nx y Turborepo sin ejecutar scripts del proyecto.
+- **Escritorio y terminal:** Los perfiles se agrupan en locales, alojados y de imagen. Los nombres largos tienen más espacio, la barra de herramientas se adapta a ventanas pequeñas y la TUI redistribuye los caracteres anchos al cambiar de tamaño. Usa `/models` para ver los perfiles y `/clear` para reiniciar la conversación.
+- **Revisión y recuperación:** Reordena las solicitudes en cola, abre Agentes y Traza en ventanas independientes y elige si quieres crear un PR en borrador. `pdc autopsy` distingue las ejecuciones sin cambios.
+- **Ajustes opcionales:** La ejecución adaptativa, la recuperación por dependencias, el presupuesto de contexto, la recuperación de fallos y el margen de inferencia están **desactivados por defecto**. Consulta los [cinco ajustes](docs/es/CONFIG.md#ajustes-de-v093) antes de activarlos.
+- **Cambio de licencia:** La versión 0.9.3 usa [AGPL-3.0-only](#licencia). Las versiones anteriores publicadas bajo MIT conservan sus condiciones originales.
+
+Consulta el [registro de cambios](CHANGELOG.md) para ver las notas de compatibilidad y los cambios en las pruebas de rendimiento.
+
+<details>
+<summary>Versiones anteriores (v0.3.0 – v0.9.2)</summary>
+
 ## Novedades en 0.9.2
 
 **v0.9.2** es un lanzamiento de **estabilización, fiabilidad en superficies reales y presupuestos alojados estrictos** — corrigiendo casos límite diarios en GUI, escritorio PySide6, TUI, CLI, seguridad y GPU local, manteniendo 100% Python 3.11+ puro sin Node.js:
@@ -70,9 +83,6 @@ Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para
 | **Seguridad, Políticas, PWA Remota, MCP y SDKs** | Redacción de tokens `Authorization` en MCP, revalidación fail-closed de políticas gestionadas y concesiones a mitad de sesión en todas las superficies, respaldos de configuración `0o600`, precarga segura de PWA remota sin 429 con CSRF persistente al recargar, cancelación ACP dirigida por sesión, invalidación MCP entre pestañas, paridad de protocolo en SDKs Python/JS, `pdc daemon restart` y reinicio seguro de GUI tras actualizar. | [SECURITY.md](docs/es/SECURITY.md) |
 | **Contabilidad de Costos Estricta y Recibos Duraderos** | Cotizaciones inmutables por intento tras el enrutamiento, límites estrictos aplicados atómicamente entre reintentos y procesos concurrentes, reconciliación duradera de pasivos tras fallos, recibos legibles por máquina por tarea (`--receipt`), distinción entre cero explícito y precio desconocido y aislamiento estricto de nivel alojado. | [CONFIG.md](docs/es/CONFIG.md) |
 | **Bucle GPU Local, CLI y Pulido Multiplataforma** | Delegación multirol 4B/9B con instrucciones reales y `subagent_patchback` limpio, seguimiento de evidencia en lecturas por rango, protección contra bucles de prosa, preflight universal de presupuesto de contexto, leases de GPU seguros ante suspensión con plazos monótonos, comprobaciones TS/JS rápidas sin red, `history`/`export` unificados en `SessionStore`, preservación de claves TOML desconocidas, comandos `.pedacito/commands/*.md` + `$ARGUMENTS` y CI de GitHub Actions en Node.js 24. | [MODEL_GUIDE.es.md](MODEL_GUIDE.es.md) |
-
-<details>
-<summary>Versiones anteriores (v0.3.0 – v0.9.1)</summary>
 
 ## Novedades en 0.9.1
 
@@ -298,4 +308,10 @@ contact@pedacito.dev. Reporta los problemas de seguridad de forma privada, como 
 
 ## Licencia
 
-MIT, consulta [LICENSE](LICENSE).
+Copyright © 2026 Dave Posocco. A partir de la versión 0.9.3, Pedacito se distribuye bajo la
+[Licencia Pública General Affero de GNU, solo versión 3](LICENSE) (`AGPL-3.0-only`).
+Si modificas Pedacito y permites que otras personas interactúen con tu versión
+modificada a través de una red, debes ofrecerles de forma destacada y gratuita
+el código fuente correspondiente. Consulta la sección 13 de la licencia. Las copias
+ya distribuidas bajo MIT conservan esa licencia. Consulta los [avisos de terceros](THIRD_PARTY_NOTICES)
+para las bibliotecas incluidas.

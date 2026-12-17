@@ -2,9 +2,9 @@
 
 # <img src="pedacito/gui/static/icons/pedacito.png" alt="" width="32" height="32" align="absmiddle" /> Pedacito
 
-[![PyPI](https://img.shields.io/badge/PyPI-v0.9.2-blue)](https://pypi.org/project/pedacito/)
+[![PyPI](https://img.shields.io/pypi/v/pedacito)](https://pypi.org/project/pedacito/)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)
-[![MIT License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
+[![AGPL-3.0-only](https://img.shields.io/badge/License-AGPL--3.0--only-green)](LICENSE)
 ![Local-First](https://img.shields.io/badge/Local--First-yes-brightgreen)
 ![EN / ES](https://img.shields.io/badge/Docs-EN%20%2F%20ES-orange)
 
@@ -36,7 +36,7 @@ pdc ask "where is login handled?"    # one-shot CLI, from the project folder
 Start a model server first (LM Studio, Ollama, Lemonade or llama.cpp) — or add a hosted API key during `pdc` setup. In the GUI open **Settings → Model discovery → Scan local servers**, or run `pdc models scan` / `pdc doctor --fix`.
 
 > [!TIP]
-> Prefer Spanish? Use the `EN | ES` switcher in the GUI top bar, press `F3` in the TUI, or run
+> Prefer Spanish? Choose `ES` in the GUI language menu, press `F3` in the TUI, or run
 > `pdc --lang es gui`. See [Language & localization](docs/CONFIG.md#language--localization-language-llm_reply_language).
 
 ## Documentation
@@ -62,6 +62,19 @@ Machine clients can drive one warm session over stdio: `pedacito rpc` speaks
 newline-delimited JSONL-RPC, and `pedacito acp` speaks JSON-RPC 2.0 Agent
 Client Protocol for editors and agent hosts.
 
+## What's new in 0.9.3
+
+- **Large workspaces:** The file tree and viewer render only the visible portion of large lists and files. Pedacito can discover pnpm, Nx and Turborepo workspaces without running project scripts.
+- **Desktop and terminal:** Profiles are grouped by local, hosted and image models. Long profile names have more room, toolbar controls wrap at smaller window sizes, and the TUI reflows wide characters on resize. Use `/models` to list profiles and `/clear` to reset the conversation.
+- **Review and recovery:** Reorder queued prompts, open Agents and Trace in separate windows, and choose whether to create a draft PR. `pdc autopsy` now distinguishes runs that made no edits.
+- **Optional tuning:** Adaptive execution, dependency retrieval, context budgeting, failure recovery and inference headroom are **off by default**. See the [five configuration switches](docs/CONFIG.md#v093-settings) before enabling them.
+- **License change:** v0.9.3 uses [AGPL-3.0-only](#license). Earlier MIT releases retain their original terms.
+
+See the [changelog](CHANGELOG.md) for compatibility notes and benchmark changes.
+
+<details>
+<summary>Previous releases (v0.3.0 – v0.9.2)</summary>
+
 ## What's new in 0.9.2
 
 **v0.9.2** is a **stabilization, real-surface reliability, and strict hosted-budget release** — fixing daily-driver GUI, PySide6 Desktop, TUI, CLI, security, and local-GPU edge cases while remaining 100% pure Python 3.11+ with zero Node.js:
@@ -73,9 +86,6 @@ Client Protocol for editors and agent hosts.
 | **Security, Policy, Remote PWA, MCP & SDKs** | MCP `Authorization` bearer redaction, fail-closed mid-session managed policy and grant revalidation across all surfaces, `0o600` config backups, rate-limit-safe Remote PWA precaching with reload-persistent CSRF, ACP session-targeted cancel, cross-tab MCP invalidation, Python/JS SDK protocol parity, `pdc daemon restart`, and safe post-upgrade GUI restart. | [SECURITY.md](docs/SECURITY.md) |
 | **Strict Cost Accounting & Durable Receipts** | Immutable post-routing per-attempt quotes, hard strict cost ceilings enforced atomically across retries and concurrent processes, crash-durable liability reconciliation, machine-readable per-task receipts (`--receipt`), explicit-zero vs. unknown-price refusal, and strict hosted-tier isolation. | [CONFIG.md](docs/CONFIG.md) |
 | **Local-GPU Loop, CLI & Cross-OS Polish** | Multi-role 4B/9B delegation with real task briefs and clean patchback, ranged read-evidence tracking, interleaved prose-loop guards, universal context-budget preflight, suspend/resume-safe GPU leases with monotonic deadlines, offline-fast TS/JS checks, unified `SessionStore` `history`/`export`, unknown TOML key preservation, custom `.pedacito/commands/*.md` + `$ARGUMENTS`, and Node.js 24 GitHub Actions CI. | [MODEL_GUIDE.md](MODEL_GUIDE.md) |
-
-<details>
-<summary>Previous releases (v0.3.0 – v0.9.1)</summary>
 
 ## What's new in 0.9.1
 
@@ -301,4 +311,9 @@ contact@pedacito.dev. Report security issues privately, as described in
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+Copyright © 2026 Dave Posocco. Starting with v0.9.3, Pedacito is licensed under the
+[GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
+If you modify Pedacito and let users interact with your modified version over a
+network, you must prominently offer those users its corresponding source at no
+charge. See section 13 of the license. Copies previously distributed under MIT
+remain under MIT. See [third-party notices](THIRD_PARTY_NOTICES) for bundled libraries.

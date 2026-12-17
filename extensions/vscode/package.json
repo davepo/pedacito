@@ -4,7 +4,7 @@
   "description": "Thin VS Code stdio client for the Pedacito ACP agent.",
   "version": "0.6.0",
   "publisher": "pedacito",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "engines": {
     "vscode": "^1.90.0"
   },
