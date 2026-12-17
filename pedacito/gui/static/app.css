@@ -206,15 +206,19 @@ textarea { resize: none; background: var(--surface); }
 .brand-word { display: inline; }
 .brand-word span { color: var(--accent-text, var(--accent)); font-weight: 800; }
 #mobileTopbarToggle { display: none; }
-#projectBar { display: flex; align-items: center; gap: 6px; flex: 1 1 200px; min-width: 0; flex-wrap: wrap; max-width: 100%; }
+#projectBar { display: flex; align-items: center; gap: 6px; flex: 1 1 560px; min-width: 0; flex-wrap: wrap; max-width: 100%; }
 #projectBar input, #projectBar select { border-color: var(--control-border, var(--border)); background: var(--surface-alt); }
 #path { flex: 1 1 120px; min-width: 90px; max-width: 340px; font-family: var(--mono); font-size: 12px; }
-#topRight { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; margin-left: auto; flex-wrap: nowrap; max-width: 100%; min-width: 0; }
+#topRight { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; margin-left: auto; flex-wrap: wrap; max-width: 100%; min-width: 0; }
+#topRight > button { white-space: nowrap; }
+@media (max-width: 1240px) {
+  #topRight > button { padding-inline: 6px; }
+}
 #tbRow2 .tb-right { display: flex; align-items: center; gap: 6px; flex: none; margin-left: auto; flex-wrap: wrap; max-width: 100%; min-width: 0; }
 #tbRow2 .chip { flex: none; max-width: 100%; }
 .tb-label { flex: none; font-size: 10.5px; font-weight: 700; letter-spacing: .5px;
   text-transform: uppercase; color: var(--muted); }
-#profile { max-width: 180px; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#profile { max-width: min(48ch, 100%); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #theme { font-size: 12px; width: auto; min-width: 155px; padding-right: 24px; }
 #settingsBtn { border-color: var(--btn-border, var(--control-border, var(--border))); }
 .lang-switch { display: inline-flex; align-items: center;
@@ -293,7 +297,7 @@ button.chip:hover:not(:disabled), label.chip:hover,
 .chip.lease-wait b { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sess-profile { padding: 2px 8px; gap: 4px; }
 .sess-profile select { border: 0; background: transparent; color: inherit; font-size: 12px;
-  max-width: 160px; padding: 0; cursor: pointer; }
+  max-width: 30ch; min-width: 0; text-overflow: ellipsis; padding: 0; cursor: pointer; }
 .sess-profile select:disabled { cursor: default; opacity: .6; }
 
 #promptQueue { display: flex; flex-direction: column; gap: 4px; margin: 2px 2px 6px;
@@ -462,7 +466,8 @@ button.chip:hover:not(:disabled), label.chip:hover,
 @media (max-height: 860px) {
   #securityNotice { max-height: min(22vh, 140px); }
 }
-#securityNotice .security-list { min-height: 0; }
+/* Scroll the whole notice; shrinking the list paints rows over the actions. */
+#securityNotice .security-list { flex: none; }
 #securityNotice .security-head { display: flex; align-items: center;
   gap: 8px; flex-wrap: wrap; font-weight: 700; color: var(--warning); }
 #securityNotice .security-head .grow { flex: 1; color: var(--text); font-weight: 400; }

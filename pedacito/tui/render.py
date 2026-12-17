@@ -882,7 +882,7 @@ class RenderMixin:
              "flex": True, "min_width": 4},
             {"id": "profile", "text": profile_seg, "priority": 55,
              "flex": True,
-             "min_width": max(10, _display_width(line1_profile + ":") + 3)},
+             "min_width": _display_width(line1_profile + ": ") + 11},
             {"id": "model", "text": model_seg, "priority": 75,
              "flex": True,
              "min_width": max(12, _display_width(line1_model + ":") + 4)},

@@ -2544,7 +2544,7 @@ function ProfileSelect(props) {
   const optionFor = (p) => {
     const model = (s.profile_models || {})[p] || '';
     const isImg = !!((s.calibration || {})[p] || {}).is_image_model;
-    const label = p + (model ? ' \u00B7 ' + model : '') + (isImg ? ' \u00B7 \uD83C\uDFA8 image' : '');
+    const label = p + (model && model !== p ? ' \u00B7 ' + model : '') + (isImg ? ' \u00B7 \uD83C\uDFA8 image' : '');
     const state = availability[p] || 'unknown';
     if (state === 'unavailable') return {
       label: label + ' \u00B7 unavailable', disabled: true,
@@ -2574,7 +2574,7 @@ function ProfileSelect(props) {
     }
   }, [active, profiles.join(','), S.activeSessionId]);
   return html`
-    <select id="profile" ref=${ref} title="active model profile -- switch it any time"
+    <select id="profile" ref=${ref} title=${active || defName || PDC.t('gui.profile', null, 'Profile')}
             disabled=${!!props.busy && !!s.root}
             onchange=${(e) => props.onChange(e.target.value)}>
       <option value="">(default${defName ? ': ' + defName : ''})</option>

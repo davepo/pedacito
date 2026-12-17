@@ -179,6 +179,47 @@ def _inject_pending_review(page) -> None:
 # ---------------------------------------------------------------------------
 
 @requires_pw
+def test_desktop_profile_and_toolbar_at_startup_and_minimum_size(gui):
+    from playwright.sync_api import sync_playwright
+
+    _setup_gui(gui)
+    profile = "qwen4-35b-a3b-gguf-ud-iq4-xs"
+
+    def mutate(status):
+        status.update(profile=profile, default_profile=profile, profiles=[profile],
+                      security={"findings": [
+                          {"file": "example", "line": i, "fingerprint": str(i)}
+                          for i in range(12)]})
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1180, "height": 820})
+            _route_state_mutator(page, mutate)
+            page.goto(f"http://127.0.0.1:{gui.port}/")
+            page.wait_for_selector(".security-actions")
+            _dismiss_overlays(page)
+            assert page.locator("#profile").get_attribute("title") == profile
+            assert page.locator("#profile").evaluate("""el => {
+                const ctx = document.createElement('canvas').getContext('2d');
+                const style = getComputedStyle(el);
+                ctx.font = `${style.fontSize} ${style.fontFamily}`;
+                const padding = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+                return ctx.measureText(el.selectedOptions[0].text).width + padding + 24 <= el.clientWidth;
+            }""")
+            assert page.locator("#topRight > button").evaluate_all(
+                "buttons => buttons.every(b => b.scrollHeight <= b.clientHeight)")
+            assert page.evaluate("""() =>
+                document.querySelector('.security-row:last-child').getBoundingClientRect().bottom
+                <= document.querySelector('.security-actions').getBoundingClientRect().top""")
+            page.set_viewport_size({"width": 720, "height": 480})
+            page.click("#mobileTopbarToggle", timeout=3000)
+            page.locator("#profile").scroll_into_view_if_needed(timeout=3000)
+            assert page.locator("#profile").is_visible()
+        finally:
+            browser.close()
+
+
 @pytest.mark.parametrize("width", [360, 768, 980, 981, 1024, 1440])
 def test_gui_responsive_widths_work_area_and_zero_overflow(gui, width):
     from playwright.sync_api import sync_playwright
@@ -527,6 +568,18 @@ def test_tui_frames_across_sizes_and_short_ptys(tmp_path, w, h):
             assert "sidebar: off" in plain
         if h < 20:
             assert "VRAM:" not in plain  # duplicate 3rd HW/perf row dropped on short PTY
+    finally:
+        session.close()
+
+
+def test_tui_long_profile_remains_identifiable_at_80_columns(tmp_path):
+    cfg = _cfg(active_profile="qwen4-35b-a3b-gguf-ud-iq4-xs", model="Qwen4-35B-A3B-GGUF-UD-IQ4_XS")
+    session = TuiSession(tmp_path, cfg, client=_FakeClient(), headless=False,
+                         stdin=_TtyIn(""), stdout=_TtyOut(), width=80, height=24)
+    try:
+        header = session.header_lines(80)[0]
+        assert "qwen4-35b" in _ANSI_RE.sub("", header)
+        assert _display_width(header) <= 80
     finally:
         session.close()
 
