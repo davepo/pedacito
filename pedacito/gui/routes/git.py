@@ -459,7 +459,8 @@ def _checkpoints_list(q, body=None):
         "ok": True,
         "root": str(root),
         "head_id": head,
-        "checkpoints": [dict(cp) for cp in items],
+        "checkpoints": [dict(cp, root_task_id=checkpoints_mod._checkpoint_root_task_id(cp))
+                        for cp in items],
         "count": len(items),
         "external_pending": ext_pending,
     }

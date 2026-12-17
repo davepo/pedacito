@@ -1514,3 +1514,30 @@ archivo de configuración, la GUI recuerda los proyectos recientes en
 `gui_recent.json`. `server_modes.json` almacena lo que admite cada servidor y modelo
 (modos JSON y tasa del tokenizador, actualizados por `--doctor`). `model_cards.json` contiene
 los resultados de `pedacito calibrate`. Todos estos se pueden eliminar sin riesgo.
+
+## Guía de escritorio: configuración, memoria y recuperación
+
+1. Abre **Proyecto → Configuración y diagnóstico de modelos**. Añade un
+   perfil en **Configuración**. El contexto estimado depende de la memoria; el
+   rendimiento y la velocidad medidos provienen de la calibración. Una raya
+   indica que no hay medición. Abre **Compatibilidad y evidencias** para ver
+   el origen de cada dato. **Ejecutar una prueba local de código** envía un
+   ejemplo al modelo local elegido solo después de tu confirmación.
+2. Si falla la plantilla, restaura la del servidor o cierra las etiquetas.
+   Si falta VRAM, elige una cuantización más pequeña. Pulsa **Reintentar**
+   para releer la configuración. Sin conexión, inicia el servidor, comprueba
+   el puerto y vuelve a **Buscar servidores**. Puedes descargar el diagnóstico
+   sin conexión. Revísalo antes de compartirlo: incluye direcciones y modelos.
+3. **Exportar perfiles portátiles** guarda un JSON depurado. En otro equipo,
+   abre la vista previa, revisa las claves eliminadas y pulsa **Añadir perfiles
+   nuevos**. Se omiten los nombres existentes. Configura las credenciales aparte.
+4. En la memoria del menú **Proyecto**, revisa las fuentes y el historial,
+   edita y guarda un dato o confirma **Olvidar**. La exportación sin secretos
+   incluye solo el proyecto salvo que marques **Todos los proyectos**.
+5. Antes de delegar, compara el tiempo estimado, las cargas y los intercambios.
+   Elige el modo automático, la reutilización secuencial o una opción paralela
+   disponible para esta ejecución. Se vuelve a comprobar la capacidad al iniciar.
+6. En los puntos de control del menú **Proyecto**, selecciona uno y revisa
+   la vista previa para deshacer toda la tarea o deshaz solo la última ejecución.
+   Si se solapan cambios, revisa los archivos indicados, guarda tu trabajo
+   aparte y resuelve el conflicto antes de reintentar. Usa Tab, Intro y Esc.

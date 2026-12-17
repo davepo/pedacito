@@ -1516,3 +1516,29 @@ config file, the GUI remembers recent projects in
 `gui_recent.json`. `server_modes.json` stores what each server and model supports
 (JSON modes and tokenizer rate, refreshed by `--doctor`). `model_cards.json` holds
 the `pedacito calibrate` results. All of these are safe to delete.
+
+## Desktop walkthrough: setup, memory and recovery
+
+1. Open **Project → Model setup and diagnostics**. Use **Settings** to add
+   a profile. Estimated context is a memory budget; measured fit and speed
+   come from calibration. A dash means no measurement. Expand **Compatibility
+   and evidence** to check the source of each value. **Run one local coding
+   trial** sends one sample to the selected local model only after confirmation.
+2. If a template is broken, restore the server template or close unmatched
+   tags. For low VRAM, select a smaller quantization. Use **Retry** to reread
+   settings. If offline, start the server, verify the port, then **Scan servers**
+   again. You can still download diagnostics offline. Review diagnostics
+   before sharing: they include endpoints and model names.
+3. **Export portable profiles** saves sanitized JSON. On another machine
+   preview that file, review stripped keys, then **Add new profiles**.
+   Existing names are skipped. Configure credentials separately.
+4. Under **Project → Memory & repo lessons**, inspect sources and history,
+   edit a fact and save, or confirm **Forget**. Redacted export includes
+   project memory by default; select **All projects** to include global facts.
+5. In delegation preflight compare estimated time, loads and swaps. Choose
+   automatic scheduling, sequential reuse, or an available parallel option
+   for this run. Capacity is checked again at dispatch.
+6. Under **Project → Checkpoints / Undo**, select a checkpoint and preview
+   undo across its task runs, or undo the last run selectively. If edits
+   overlap, inspect the named files, save your work separately and resolve
+   the conflict before retrying. Use Tab, Enter and Escape to navigate.

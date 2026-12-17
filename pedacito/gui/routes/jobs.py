@@ -1130,6 +1130,21 @@ def _restore(q, body):
     snap_id = str(body.get("snapshot") or body.get("id")
                   or body.get("checkpoint") or "").strip()
     root = _effective_root()
+    if body.get("selective") is True:
+        if not _project_root() or str(root) != body.get("root"):
+            return 409, {"ok": False, "detail": i18n.t("gui.tools.changed")}
+        ok, reason = workspace.check_maintenance_safe(root, action="undo", force=False)
+        if not ok:
+            return 409, {"ok": False, "detail": reason}
+        rid = str(body.get("root_task_id") or "").strip()
+        if rid:
+            result = checkpoints_mod.undo_root_task(
+                root, rid, selective=True, dry_run=body.get("apply") is not True)
+        elif body.get("apply") is True and body.get("head") == checkpoints_mod.head_id(root):
+            result = checkpoints_mod.undo_last_run(root, selective=True)
+        else:
+            return 409, {"ok": False, "detail": i18n.t("gui.tools.changed")}
+        return (200 if result.get("ok") else 409), result
     ok, reason = workspace.check_maintenance_safe(
         root, action="restore", force=bool(body.get("force")))
     if not ok:
@@ -2257,6 +2272,7 @@ def _install_delegation_hooks() -> None:
             if plan_obj is not None and cfg is not STATE.cfg:
                 try:
                     cfg._delegation_plan = plan_obj
+                    cfg._local_schedule_mode = opts.get("_local_schedule_mode", "")
                 except Exception:
                     pass
                 parent_prof = getattr(getattr(plan_obj, "parent", None), "profile_name", "")
@@ -2471,6 +2487,8 @@ def _build_preflight_payload(cfg, root, body: dict, *, lang: str = "en") -> tupl
     payload = {
         "ok": True,
         "plan_id": plan.plan_id,
+        "schedule": plan.hardware_schedule.to_dict() if plan.hardware_schedule else None,
+        "default_policy": delegation_plan.default_delegation_policy().to_dict(),
         "is_delegation": is_delegation,
         "valid": can_launch,
         "plan_valid_without_grants": plan.valid,
@@ -2575,7 +2593,13 @@ def _prepare_delegation_run_opts(body: dict, mode: str) -> tuple[tuple[int, dict
         detail = "; ".join(i.message for i in post_plan.blocking_issues) or "Delegation preflight blocked."
         return (403, {"ok": False, "detail": detail, "blockers": blockers}), {}
 
+    mode = str(body.get("local_schedule_mode") or "")
+    if mode:
+        option = post_plan.hardware_schedule.option(mode) if post_plan.hardware_schedule else None
+        if not option or not option.allowed:
+            return (409, {"ok": False, "detail": i18n.t("gui.tools.changed")}), {}
     extra = {
+        "_local_schedule_mode": mode,
         "_delegation_grants": grants,
         "_delegation_plan": post_plan,
     }

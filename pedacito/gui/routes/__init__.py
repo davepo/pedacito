@@ -185,6 +185,7 @@ _ROUTE_ORDER = {
         '/api/settings/scan',
         '/api/settings/reset',
         '/api/models/scan',
+        '/api/models/diagnostics',
         '/api/models/import',
         '/api/models/calibrate',
         '/api/calibrate',
