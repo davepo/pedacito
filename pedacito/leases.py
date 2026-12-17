@@ -42,7 +42,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 from urllib.parse import urlparse
 
 try:  # pragma: no cover - Windows has no fcntl; msvcrt is the equivalent.
@@ -1936,6 +1936,18 @@ class ModelLeaseManager:
         return {"ok": True, "server_url": url, "model_id": model_id,
                 "pinned": False, "server": server_result}
 
+    def recover_abandoned_leases(
+        self,
+        *,
+        abandoned_session_ids: Iterable[str] = (),
+        active_session_ids: Iterable[str] = (),
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Safe startup/recovery lease reclaim (see module helper)."""
+        return reclaim_abandoned_leases(
+            self, abandoned_session_ids=abandoned_session_ids,
+            active_session_ids=active_session_ids, dry_run=dry_run)
+
     # ------------------------------------------------------------- reconcile
     def reconcile(self, cfg: Any) -> dict[str, Any]:
         """Inspect server health / loaded models and reconcile stale pinned
@@ -2572,6 +2584,89 @@ class CrossProcessDeviceLease:
         out["stale"] = self._stale(record)
         return out
 
+    def reclaim_stale(self, *, dry_run: bool = False) -> list[dict[str, Any]]:
+        """Clear abandoned on-disk device leases whose owner is provably dead.
+
+        A record is stale only when its PID is gone (or reused with a
+        different process start time); a live owner is NEVER stolen even if
+        its wall-clock heartbeat is old. Returns the reclaimed stale records
+        (empty for a clean directory)."""
+        reclaimed: list[dict[str, Any]] = []
+        try:
+            paths = sorted(self.lease_dir.glob("*.lease"))
+        except OSError:
+            return reclaimed
+        for path in paths:
+            lock_path = self._lock_path(path)
+            try:
+                with _Flock(str(lock_path)):
+                    record = self._read_record(path)
+                    if not record or not self._stale(record):
+                        continue
+                    info = {
+                        "lease_file": path.name,
+                        "pool_key": str(record.get("pool_key") or ""),
+                        "session_id": str(record.get("session_id") or ""),
+                        "pid": int(record.get("pid") or 0),
+                        "token": str(record.get("token") or ""),
+                    }
+                    if not dry_run:
+                        self._write_record(path, None)
+                    reclaimed.append(info)
+            except Exception:
+                continue
+        return reclaimed
+
+
+def reclaim_abandoned_leases(
+    manager: Any,
+    *,
+    abandoned_session_ids: Iterable[str] = (),
+    active_session_ids: Iterable[str] = (),
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Release leases owned by abandoned worker sessions, never active ones.
+
+    ``abandoned_session_ids`` must come from an authoritative ownership marker
+    (for example an orphaned Pedacito worktree state dir). Any session still
+    named in ``active_session_ids`` is preserved. Stale cross-process device
+    records with provably dead owners are swept too; live/unrelated records
+    are untouched. Never raises."""
+    report: dict[str, Any] = {
+        "released": 0, "released_sessions": [], "skipped_active": [],
+        "stale_device_records": [], "errors": [],
+    }
+    abandoned = [str(s).strip() for s in (abandoned_session_ids or ())
+                 if str(s or "").strip()]
+    active = {str(s).strip() for s in (active_session_ids or ())
+              if str(s or "").strip()}
+    for sid in sorted(set(abandoned)):
+        if sid in active:
+            report["skipped_active"].append(sid)
+            continue
+        release = getattr(manager, "release_session", None) if manager is not None else None
+        if callable(release):
+            try:
+                n = int(release(sid))
+                if n:
+                    report["released"] += n
+                    report["released_sessions"].append(sid)
+            except Exception as exc:
+                report["errors"].append(
+                    f"{sid}: {type(exc).__name__}: {exc}")
+    # Sweep stale cross-process records even without an in-process manager.
+    device_lease = getattr(manager, "_device_lease", None) if manager is not None else None
+    if device_lease is not None:
+        sweeper = getattr(device_lease, "reclaim_stale", None)
+        if callable(sweeper):
+            try:
+                report["stale_device_records"] = list(
+                    sweeper(dry_run=dry_run) or ())
+            except Exception as exc:
+                report["errors"].append(
+                    f"device_lease: {type(exc).__name__}: {exc}")
+    return report
+
 
 def bound_context_by_headroom(
     requested_ctx: int,
@@ -2812,6 +2907,9 @@ def reconcile_lease_ownership(
     }
 
 
+reconcile_abandoned_leases = reclaim_abandoned_leases
+
+
 def _process_start_time(pid: int) -> float:
     """Cross-OS immutable process start time (0.0 when unavailable)."""
     try:
@@ -2856,6 +2954,7 @@ __all__ = [
     "LeaseHandle", "LeaseWaitInfo", "HandoffTicket", "CrossProcessDeviceLease",
     "ModelLeaseManager", "bound_context_by_headroom", "canonical_device_url",
     "default_lease_manager", "reconcile_lease_ownership",
+    "reclaim_abandoned_leases", "reconcile_abandoned_leases",
     "reset_default_lease_manager", "is_cpu_only_config",
     "is_cpu_only_target", "is_lan_url", "measure_hardware_headroom",
 ]
