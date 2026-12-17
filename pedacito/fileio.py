@@ -61,7 +61,8 @@ def resolve_path(path: Path | str) -> Path:
     transiently raise ``PermissionError`` (WinError 5 / 32) while another
     thread or process is atomically replacing the target via ``os.replace``.
     """
-    p = path if isinstance(path, Path) else Path(path)
+    # Lock identity also accepts wrappers with resolve() but no __fspath__.
+    p = path if hasattr(path, "resolve") else Path(path)
     for delay in _OS_REPLACE_DELAYS:
         try:
             return p.resolve()
@@ -671,11 +672,10 @@ def norm_abs_path_key(path: Path | str, *,
     applies ``os.path.normcase``, and folds case when the enclosing directory
     is on a case-insensitive filesystem (e.g. Windows NTFS or default macOS
     APFS)."""
-    p = path if hasattr(path, "resolve") else Path(path)
     try:
-        resolved = str(resolve_path(p))
+        resolved = str(resolve_path(path))
     except OSError:
-        resolved = str(p)
+        resolved = str(Path(path) if isinstance(path, str) else path)
     if resolved.startswith("\\\\?\\"):
         resolved = resolved[4:]
     if case_sensitive is None:
