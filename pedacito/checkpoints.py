@@ -1811,10 +1811,6 @@ def diff_hunk_revisions(root, hunk_id: str, rev_a: Any = None,
             "diff": diff, "changed": old_text != new_text}
 
 
-def _get_revision_int(entry: dict) -> int:
-    return int(entry.get("revision") or 0)
-
-
 # --- restore ------------------------------------------------------------------
 
 def _safe_relative(root: Path, rel) -> str:

@@ -39,12 +39,12 @@ def test_gui_selective_preview_refuses_overlap_even_with_force(gui, monkeypatch)
     body = dict(selective=True, root=str(root), root_task_id="root-task-1")
     status, preview = gui.post("/api/undo", body)
     assert status == 200 and "a.py" in preview["would_change"]
-    assert (root / "a.py").read_text() == "a = 2\n"
-    (root / "a.py").write_text("outside\n")
+    assert (root / "a.py").read_text(encoding="utf-8") == "a = 2\n"
+    (root / "a.py").write_text("outside\n", encoding="utf-8")
     status, conflict = gui.post("/api/undo", dict(body, apply=True, force=True))
     assert status == 409 and conflict["code"] == "overlap_conflict"
     assert "a.py" in conflict["conflict_paths"] and conflict["hint"]
-    assert (root / "a.py").read_text() == "outside\n"
+    assert (root / "a.py").read_text(encoding="utf-8") == "outside\n"
 
 
 def _local_config():
@@ -90,7 +90,7 @@ base_url = "{cfg.base_url}"
 model = "Qwen3-27B"
 chat_template = "{{{{ broken"
 model_size_bytes = {10 * 1024**3}
-''')
+''', encoding="utf-8")
     calls = []
     monkeypatch.setattr(discovery, "scan_servers", lambda **kw: calls.append("scan") or
                         {"servers": [], "unreachable": [cfg.base_url]})
@@ -108,8 +108,10 @@ model_size_bytes = {10 * 1024**3}
     assert calls == ["scan"]
     assert not gui.post(url, dict(trial, consent=True))[1]["trial"]["ok"]
     assert calls == ["scan", "trial"]
-    gui.cfg_path.write_text(gui.cfg_path.read_text().replace(
-        "{{ broken", "{{ messages }}").replace("vram_gb = 2", "vram_gb = 24"))
+    gui.cfg_path.write_text(
+        gui.cfg_path.read_text(encoding="utf-8").replace(
+            "{{ broken", "{{ messages }}").replace("vram_gb = 2", "vram_gb = 24"),
+        encoding="utf-8")
     monkeypatch.setattr(discovery, "scan_servers", lambda **kw: {"servers": []})
     after = gui.post(url, {"action": "scan"})[1]
     assert not any(f["check"] in {"chat_templates", "vram_fit", "server_reachability"}
@@ -126,7 +128,7 @@ def test_profile_preview_and_add_only_import(gui):
     assert "never-copy" not in json.dumps(preview) and preview["stripped"]
     assert (gui.cfg_path.read_bytes() if gui.cfg_path.exists() else None) == before
     assert gui.post(url, dict(body, apply=True))[1]["preview"]["added"] == ["portable"]
-    assert "never-copy" not in gui.cfg_path.read_text()
+    assert "never-copy" not in gui.cfg_path.read_text(encoding="utf-8")
     assert gui.post(url, dict(body, apply=True))[1]["preview"]["skipped"] == ["portable"]
     assert gui.post(url, {"action": "export"})[1]["portable"]["profiles"]["portable"]["model"] == "tiny"
 

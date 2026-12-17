@@ -228,5 +228,10 @@ def test_profile_select_disables_unavailable_and_offline_options():
     assert "update the profile in Settings" in block
     assert "disabled=${o.disabled}" in block
     # The default option is rendered before and apart from the profile map, so
-    # it can never be disabled.
-    assert '<option value="">(default' in block
+    # it can never be disabled. (16C i18n: its label now comes from
+    # PDC.t('gui.profile.default'), so guard the empty-value option and its
+    # localized label instead of the literal "(default" text.)
+    default_opt = block[block.index('<option value="">'):]
+    default_opt = default_opt[:default_opt.index("\n")]
+    assert "gui.profile.default" in default_opt
+    assert "disabled" not in default_opt

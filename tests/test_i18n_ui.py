@@ -136,7 +136,12 @@ def test_gui_scan_collapse_close_and_topbar_row2_layout():
     assert 'id="scoutChip"' in tb_row2
     assert 'id="autoRouteChip"' not in tb_row2
     assert 'id="postEditVerifyChip"' not in tb_row2
-    assert "!teleVisible && s.usage && s.usage.calls" in tb_row2
+    # 16D (WP-9316): the topbar telemetry chip moved out of #tbRow2 into the
+    # plan panel's TelemetryBar footer; the topbar no longer renders it.
+    assert "teleVisible" not in app_js
+    plan_js = (static_dir / "views" / "plan.js").read_text(encoding="utf-8")
+    assert 'id="telemetryBar"' in plan_js
+    assert "const u = s.usage || {};" in plan_js
 
     composer_btns = app_js[
         app_js.index('id="composerBtns"'):app_js.index("function OptField", app_js.index('id="composerBtns"'))

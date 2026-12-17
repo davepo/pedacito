@@ -2,6 +2,23 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.9.4 — 2026-12-17 (Prerelease)
+
+**v0.9.4** is a **prerelease** landing root-task continuity, scoped memory records, hardware-aware scheduling and delegation, shared control & steering, versioned criteria with checkpoint-linked hunk revisions, and discovery/doctor/calibration diagnostics services across GUI, Desktop, TUI and CLI — still 100% pure Python 3.11+ with zero Node.js, under AGPL-3.0-only.
+
+### Highlights
+- **WP-9314 (Root-Task Continuity & Scoped Memory, 14A–14D):** Root-task continuity across compaction and restart, memory records with scoped-rule metadata plus `inspect_entry` / `verify_record` / `contradict_record` services, revision-bound objective evidence and multi-run root-task undo, and desktop memory wiring.
+- **WP-9315 (Hardware-Aware Scheduling & Delegation, 15A–15D):** Hardware-aware scheduling telemetry and dispatch, subagent patch-back fan-in with conflict detection and parent verification, delegation-vs-baseline comparison with a default policy, and scheduling wiring.
+- **WP-9316 (Control, Steering & Compact Layouts, 16A–16D):** Control & steering APIs, versioned criteria with checkpoint-linked branches, attempts, append-only hunk revisions and explicit retry, shared live controls with safe-step steering and retry UX across GUI, TUI and CLI, and compact desktop and terminal layouts that prioritize live actions and context.
+- **WP-9317 (Diagnostics Services, 17A–17C):** Versioned compatibility fingerprint with data-only diagnostics, discovery / doctor / calibration services with deterministic byte-identical JSON reports, profile `chat_template` / `template` metadata preservation, and model-diagnostics wiring.
+- **Desktop & Recovery Wiring (14D/15D/17C):** Desktop memory, selective recovery, scheduling and model diagnostics wired into the GUI/Desktop surfaces with a new diagnostics view, settings API and updated locale catalogs across all seven locales, plus QUICKSTART updates in EN/ES.
+- **G1 Gate Fixes (F1–F8):** Control-plane correctness repairs plus root-task inter-run undo drift and spend-receipt dedupe fixes.
+- **WP-9319 (Phase 5 Release Integration):** Dead-code allowlist sync retiring two never-wired private helpers, two-file version bump, quality gates, full release-gate pytest and clean wheel/sdist packaging.
+
+### Known Limits & Compatibility
+- v0.9.4 adds no new opt-in flags or user-facing config fields; the five v0.9.3 optimization kill-switches stay `false` (opt-in) by default. Profile metadata now preserves `chat_template` / `template` for the compatibility fingerprint and doctor; they are inspected as text and never rendered.
+- Existing v0.9.3 SQLite stores, event logs and traces load cleanly; billing `RATE_VERSION` stays `v0.9.3` because the billing rate schema is unchanged.
+
 ## v0.9.3 — 2026-12-16 (Prerelease)
 
 **v0.9.3** improves navigation in large workspaces, adds optional local inference and recovery controls, and makes desktop and terminal layouts easier to use in smaller windows.
