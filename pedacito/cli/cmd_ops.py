@@ -4,9 +4,13 @@
 from __future__ import annotations
 
 import contextlib
+from importlib import import_module as _import_module
 
-from . import common as _common  # noqa: F401
+# Import the submodule directly (not `from . import common`) so loading
+# cmd_ops first never hits the package __getattr__ lazy-runtime hook while the
+# runtime itself is still importing cmd_ops.
 from .common import *  # noqa: F401, F403
+_common = _import_module(".common", __package__)
 globals().update({key: value for key, value in vars(_common).items()
                   if not (key.startswith("__") and key.endswith("__"))})
 
@@ -1299,14 +1303,50 @@ def _cmd_agents(args) -> int:
                   f"{ws.get('root')}{extra}{rinfo}  {task}")
         return 0
     if not sid:
-        print(f"usage: pedacito agents {action} SESSION_ID", file=sys.stderr)
-        return 2
+        # WP08: explicit identity OR an unambiguous workspace match.  A
+        # daemon attach never silently falls back to a local session.
+        if action not in ("attach", "status", "diff", "steer", "queue-next",
+                          "pause", "resume", "cancel", "branch", "compare",
+                          "retry", "revise-hunk", "update-criteria"):
+            print(f"usage: pedacito agents {action} SESSION_ID", file=sys.stderr)
+            return 2
+        raw_root = (getattr(args, "root", None)
+                    or getattr(args, "project", None))
+        root_val = (Path(str(raw_root)).expanduser().resolve()
+                    if raw_root else Path.cwd().resolve())
+        code, resolved = daemon_mod.resolve_session(
+            "", root=root_val, state_dir=state_dir,
+            client_id=("cli" if action == "attach" else ""),
+            timeout=3.0)
+        if code == 0:
+            print(f"daemon not running (state dir: {checked_dir})",
+                  file=sys.stderr)
+            return 1
+        if code != 200 or not resolved.get("session_id"):
+            err = (resolved.get("error") or resolved.get("detail")
+                   or f"could not resolve workspace {root_val}")
+            if json_out:
+                print(json.dumps(resolved, default=str))
+            else:
+                print(f"{action}: {err}", file=sys.stderr)
+            return 1
+        sid = str(resolved["session_id"])
+        if action == "attach":
+            if json_out:
+                print(json.dumps(resolved, default=str))
+            else:
+                print(_session_summary(resolved))
+            return 0
     code = 0
     body: dict = {}
     if action == "attach":
+        attach_body: dict = {"session_id": sid, "client_id": "cli"}
+        raw_root = (getattr(args, "root", None)
+                    or getattr(args, "project", None))
+        if raw_root:
+            attach_body["root"] = str(Path(str(raw_root)).expanduser().resolve())
         code, body = daemon_mod.daemon_request(
-            "POST", "/v1/sessions",
-            {"session_id": sid, "client_id": "cli"}, state_dir=state_dir,
+            "POST", "/v1/sessions", attach_body, state_dir=state_dir,
             timeout=3.0)
     elif action == "diff":
         code, body = daemon_mod.daemon_request(
