@@ -131,7 +131,7 @@ def run_tui(root: Path, cfg: config_mod.Config, *, initial_task: str = "",
             initial_images: list[dict] | None = None,
             headless: bool = False, stdin=None, stdout=None,
             client=None, apply: bool = True, lang: str | None = None,
-            screen_reader: bool | None = None) -> int:
+            screen_reader: bool | None = None, attach_daemon: bool = False) -> int:
     """Entry point for `pedacito tui`; returns the process exit code.
 
     `headless=True`, or any non-TTY stdin, reads commands from `stdin` and
@@ -148,7 +148,7 @@ def run_tui(root: Path, cfg: config_mod.Config, *, initial_task: str = "",
                           headless=headless, stdin=stdin, stdout=stdout,
                           initial_task=initial_task,
                           initial_images=initial_images, lang=lang,
-                          screen_reader=screen_reader)
+                          screen_reader=screen_reader, attach_daemon=attach_daemon)
     return session.run()
 
 
@@ -411,7 +411,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                  lang: str | None = None,
                  screen_reader: bool | None = None,
                  truecolor: bool | None = None,
-                 inherit_background: bool | None = None):
+                 inherit_background: bool | None = None,
+                 attach_daemon: bool = False):
         self.root = Path(str(root)).expanduser().resolve()
         self.cfg = cfg if cfg is not None else config_mod.Config()
         # Unified composer (WP-8007): plain text defaults to auto-route; an
@@ -732,6 +733,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self.update_info: dict | None = None
         self._update_thread = update_mod.check_for_update_async(
             self.cfg, on_done=self._note_update)
+        if attach_daemon or getattr(self.cfg, "_attach_daemon", False):
+            self._attach_workspace_daemon()
 
     @property
     def profile(self) -> str:
@@ -2971,9 +2974,21 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             approvals=["permission" if self._perm_waiting or self._modal_ready.is_set()
                        else None])
 
+    def _attach_workspace_daemon(self):
+        from .. import control_ui
+        try:
+            code, reply = control_ui.resolve_attachment(root=self.root)
+            sid = reply.get("session_id")
+            if code != 200 or not sid or not isinstance(reply.get("control"), dict):
+                raise ValueError(reply.get("error") or "Daemon session unavailable")
+            state = self._daemon_state(sid, reply["control"], reply)
+            self._set_attachment(sid, state)
+            self._append(self._control_report(state), "system")
+        except (OSError, ValueError) as exc:
+            self._append(f"Could not attach to daemon: {exc}", "error")
+
     @staticmethod
     def _daemon_snapshot(sid):
-        """Join the control version to the daemon-owned session metadata."""
         from .. import control_ui, daemon
         code, reply = control_ui.remote(sid)
         if code != 200 or not isinstance(reply.get("control"), dict):
@@ -2983,7 +2998,12 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         code, meta = daemon.daemon_request("GET", f"/v1/sessions/{sid}", timeout=3.0)
         if code != 200 or meta.get("session_id") != sid:
             raise ValueError(meta.get("error") or "Daemon session unavailable")
-        state = dict(reply["control"], session_id=sid, task=meta.get("task", ""),
+        return TuiSession._daemon_state(sid, reply["control"], meta)
+
+    @staticmethod
+    def _daemon_state(sid, control, meta):
+        """Join the control version to the daemon-owned session metadata."""
+        state = dict(control, session_id=sid, task=meta.get("task", ""),
                      session_state=meta.get("state"), root=meta.get("root"),
                      changed_files=meta.get("changed_files", []))
         context = dict(state.get("context") or {})
@@ -3050,9 +3070,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 if action == "attach" and not remote:
                     raise ValueError("Usage: /control attach SESSION_ID")
                 action = "status"
+            list_hunks = action == "hunks" or (action == "revise-hunk" and not text)
             if remote:
                 state = self._control_snapshot
-                if action == "status" or state is None or state.get("stale"):
+                if action == "status" or list_hunks or state is None or state.get("stale"):
                     state = self._daemon_snapshot(remote)
                     self._set_attachment(remote, state)
             else:
@@ -3072,7 +3093,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                     if self._control_blocked(latest):
                         self._set_attachment(remote, latest)
                         return
-            if action == "hunks" or (action == "revise-hunk" and not text):
+            if list_hunks:
                 self._show_staged_hunks(state)
                 return
             request = control_ui.command(state, action, text)
