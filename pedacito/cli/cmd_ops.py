@@ -1308,26 +1308,24 @@ def _cmd_agents(args) -> int:
             "POST", "/v1/sessions",
             {"session_id": sid, "client_id": "cli"}, state_dir=state_dir,
             timeout=3.0)
-    elif action == "steer":
-        message = str(getattr(args, "message", "") or "").strip()
-        if not message:
-            print("usage: pedacito agents steer SESSION_ID --message TEXT",
-                  file=sys.stderr)
-            return 2
-        code, body = daemon_mod.daemon_request(
-            "POST", f"/v1/sessions/{sid}/steer",
-            {"message": message}, state_dir=state_dir, timeout=3.0)
-    elif action == "cancel":
-        code, body = daemon_mod.daemon_request(
-            "POST", f"/v1/sessions/{sid}/cancel", {}, state_dir=state_dir,
-            timeout=3.0)
     elif action == "diff":
         code, body = daemon_mod.daemon_request(
             "GET", f"/v1/sessions/{sid}/diff", state_dir=state_dir,
             timeout=3.0)
     else:
-        print(f"unknown agents action: {action}", file=sys.stderr)
-        return 2
+        from .. import control_ui
+        try:
+            code, body = control_ui.remote(sid, state_dir=state_dir)
+            if code == 200 and action != "status":
+                request = control_ui.command(
+                    body["control"], action, getattr(args, "message", "") or "",
+                    command_id=getattr(args, "command_id", ""))
+                if getattr(args, "expected_version", ""):
+                    request["expected_version"] = args.expected_version
+                code, body = control_ui.remote(sid, request, state_dir=state_dir)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     if code == 0:
         print(f"daemon not running (state dir: {checked_dir})",
               file=sys.stderr)
@@ -1342,6 +1340,11 @@ def _cmd_agents(args) -> int:
                   file=sys.stderr)
     elif action == "diff":
         print(body.get("diff", "") or "(no diff)")
+    elif action == "status" and body.get("control"):
+        print(control_ui.describe(body["control"]))
+    elif body.get("status"):
+        print(f"{action} {sid}: {body['status']} · {body['detail']} "
+              f"({body['command_id']})")
     elif body.get("ok"):
         print(f"{action} {sid}: ok")
     else:

@@ -2,8 +2,9 @@
 // Shared state and actions live in ../app.js (one store, one PDC surface).
 // Background agents, daemon sessions, servers and models drawers.
 
-import { html, useEffect } from '../vendor.js';
+import { html, render, useEffect } from '../vendor.js';
 import { PDC, S, clear, emit, h, stop } from '../app.js';
+import { RunControls } from './controls.js';
 
 function _gb(n) { return Number(n || 0).toFixed(1); }
 
@@ -738,7 +739,6 @@ function PopoutAgents() {
             </div>`;
         }
         const st = a.state || 'idle';
-        const active = AGENT_ACTIVE.indexOf(st) >= 0;
         const prog = a.progress || {};
         const progText = prog.max_steps ? (prog.step || 0) + ' / ' + prog.max_steps : (prog.phase || '');
         const tokens = (a.tokens && a.tokens.total) || 0;
@@ -762,8 +762,7 @@ function PopoutAgents() {
             ${files.length ? html`<ul class="agent-files">${files.slice(0, 20).map((f) => html`<li key=${f}>${f}</li>`)}</ul>` : null}
             <div class="agent-actions">
               <button class="small" onClick=${() => act(a.session_id, 'attach', {}, PDC.t('gui.agents.attach_ok', { id: a.session_id }, 'Attached to ' + a.session_id + '.'))}>${PDC.t('gui.agents.attach', null, 'Attach')}</button>
-              <button class="small" disabled=${!active} onClick=${() => PDC.prompt(PDC.t('gui.agents.steer_prompt', null, 'Steer this session'), '', PDC.t('gui.agents.steer_ok', null, 'Send'), PDC.t('gui.agents.steer_ph', null, 'e.g. skip the migration and focus on tests')).then((text) => { if (text) act(a.session_id, 'steer', { message: text }, PDC.t('gui.agents.steer_sent', null, 'Note queued for the session.')); })}>${PDC.t('gui.agents.steer', null, 'Steer')}</button>
-              <button class="small danger" disabled=${!active} title=${PDC.picardTitle(PDC.t('gui.agents.cancel', null, 'Cancel')) || null} onClick=${() => PDC.confirm(PDC.t('gui.agents.cancel_confirm', null, "Cancel this session's run? Anything it already wrote stays on disk."), PDC.t('gui.agents.cancel', null, 'Cancel'), true).then((ok) => { if (ok) act(a.session_id, 'cancel', {}, PDC.t('gui.agents.cancelled', null, 'Cancel requested.')); })}>${PDC.personaLabel('cancel', PDC.t('gui.agents.cancel', null, 'Cancel'))}</button>
+              <${RunControls} agent=${a.session_id} />
               <button class="small" onClick=${() => showDiff(a)}>${PDC.t('gui.agents.diff', null, 'Diff')}</button>
             </div>
           </div>`;
@@ -828,6 +827,12 @@ function agentsDialog() {
     const names = files.length ? h('ul', { class: 'agent-files' }, files.map((f) => h('li', { text: f }))) : null;
     PDC.modal(PDC.t('gui.agents.diff_modal', { id: a.session_id }, 'Diff of ' + a.session_id), h('div', {}, names, note, pre),
       [{ label: 'Close' }], { wide: true });
+  };
+  const controls = (a) => {
+    const host = h('div');
+    render(html`<${RunControls} agent=${a.session_id} />`, host);
+    PDC.modal('Session controls · ' + a.session_id, host, [{ label: 'Close' }],
+      { wide: true, onClose: () => render(null, host) });
   };
   const childCard = (a) => {
     const cid = a.child_id || a.session_id || '';
@@ -920,6 +925,7 @@ function agentsDialog() {
       files.length ? h('ul', { class: 'agent-files' }, files.slice(0, 20).map((f) => h('li', { text: f })),
         files.length > 20 ? h('li', { class: 'muted', text: PDC.t('gui.agents.more_files', { count: files.length - 20 }, '+' + (files.length - 20) + ' more') }) : null) : null,
       h('div', { class: 'agent-actions' },
+        h('button', { class: 'small', text: 'Session controls', onclick: () => controls(a) }),
         h('button', { class: 'small', title: PDC.t('gui.agents.attach_title', null, 'attach this GUI to the session'),
           text: PDC.t('gui.agents.attach', null, 'Attach'),
           onclick: () => act(a, 'attach', {}, PDC.t('gui.agents.attach_ok', { id: a.session_id }, 'Attached to ' + a.session_id + '.')) }),

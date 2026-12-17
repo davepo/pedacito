@@ -1628,6 +1628,7 @@ class State:
         # that serialises idempotent control commands and answers each with a
         # stable accepted/pending_boundary/applied/rejected/superseded result.
         self.control: Any = None
+        self.retry_request = None
         self._qid = 0
         self._answers: dict[int, dict] = {}
         self.question_mid = 0
@@ -3357,6 +3358,7 @@ class State:
             for item in self.prompt_queue:
                 if item.get("id") == item_id:
                     item["text"] = text
+                    item.pop("held", None)
                     out = self._queue_item_view(item)
                     break
             else:
@@ -3464,7 +3466,7 @@ class State:
     def pop_next_prompt(self) -> dict | None:
         """Atomically pop the head of the queue (raw text), or None."""
         with self.lock:
-            if not self.prompt_queue:
+            if not self.prompt_queue or self.prompt_queue[0].get("held"):
                 return None
             item = self.prompt_queue.pop(0)
         self._publish_queue()
@@ -4639,11 +4641,12 @@ class State:
 
     def ensure_control(self):
         """Return (creating on first use) this session's WP-9316 control plane."""
-        if self.control is None:
-            from .. import steering
-            self.control = steering.ControlPlane(
-                root_task_id=str(self.session_id or ""))
-        return self.control
+        with self.lock:
+            if self.control is None:
+                from .. import steering
+                self.control = steering.ControlPlane(
+                    root_task_id=str(self.session_id or ""))
+            return self.control
 
     # --- review -------------------------------------------------------------
 

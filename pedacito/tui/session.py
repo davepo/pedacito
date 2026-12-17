@@ -645,6 +645,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # Ctrl+K fuzzy session switcher: each session's unsent prompt, cursor
         # and transcript scroll, keyed by session id, plus the overlay state.
         self._active_session_id = TUI_DEFAULT_SESSION_ID
+        self._control_planes = {}
+        self._control_remote = ""
+        self._control_snapshot = None
         self._session_ui_state: dict[str, dict] = {}
         self._switcher_open = False
         self._switcher_query = ""
@@ -2482,7 +2485,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # Mid-run steering: lines typed while the task runs are queued and
         # delivered at the next step boundary (loop/steering).
         if self.interactive:
-            self._steer_q = queue.Queue()
+            from ..steering import ControlInbox
+            self._steer_q = ControlInbox(self._local_control(), queue.Queue(), cancel_event)
             try:
                 self.cfg._steer = self._steer_q
             except Exception:
@@ -2521,6 +2525,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._perm_cancel.clear()
         self._cancel_notice_emitted = False
         self.revalidate_policy_grants()
+        if self._local_control().fenced:
+            self._control_planes.pop(self._active_session_id)
+        plane = self._local_control()
+        plane.start_turn()
         self._install_run_runtime()
         self._start_watcher()
         self._install_stream_capture()
@@ -2536,7 +2544,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 with _TuiBudgetScope(self, holder) as budget:
                     budget.guard()
                     with self._run_session_context():
+                        if plane.paused:
+                            plane.worker_boundary(run_cancel, finishing=True)
+                            plane.begin_atomic()
                         result = work()
+                        plane.worker_boundary(run_cancel, finishing=True)
                     detail = budget.check_refusal(result)
                     if detail:
                         raise llm_mod.BudgetExceeded(detail)
@@ -2553,6 +2565,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             except BaseException as exc:          # shown, never silently lost
                 holder["error"] = exc
             finally:
+                plane.end_atomic()
                 try:
                     if (run_cancel is not None
                             and self._worker_cancel_events.get(worker_tid)
@@ -2764,6 +2777,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         """Cleanly cancel the running task: flag the loop, close the live
         stream, deny pending prompts and terminate child subprocesses —
         never the TUI session itself."""
+        plane = getattr(self._steer_q, "plane", None)
+        if plane and not plane.fenced:
+            plane.submit({"kind": "cancel"})
+        for prompt in self._prompt_queue:
+            prompt["held"] = True
         cancel_event = getattr(self, "_cancel_event", None)
         if cancel_event is not None:
             try:
@@ -2904,19 +2922,87 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
 
     def _steer_line(self, line: str) -> None:
         """Queue one typed line as a mid-run steering note (TUI-01)."""
-        q = getattr(self, "_steer_q", None)
-        if q is None:
-            try:
-                q = getattr(self.cfg, "_steer", None)
-            except Exception:
-                q = None
-        if q is not None:
-            try:
-                q.put(line[:500])
-            except Exception:
-                pass
-        self._append(f"\u00bb steering note queued: {line}", "system")
+        self._control_action("steer", line, local=True)
         self._dirty = True
+
+    def _local_control(self):
+        from ..steering import ControlPlane
+        sid = self._active_session_id
+        if sid not in self._control_planes:
+            self._control_planes[sid] = ControlPlane(root_task_id=sid)
+        return self._control_planes[sid]
+
+    def _local_snapshot(self):
+        from ..control_ui import snapshot
+        return snapshot(
+            self._local_control(), cfg=self.cfg, queued=len(self._prompt_queue),
+            branch=self._store_branch, checkpoint=getattr(self, "_last_checkpoint", ""),
+            progress={"phase": self._session_attention(), "step": self._event_active},
+            tokens=self.last_telemetry, blockers=[self.last_run_failure],
+            approvals=["permission" if self._perm_waiting else None])
+
+    def _control_action(self, action, text="", *, local=False):
+        """Attach for supervision only; ordinary task input stays local."""
+        from .. import control_ui
+        remote = "" if local else self._control_remote
+        try:
+            if action in ("attach", "local"):
+                remote = text.strip() if action == "attach" else ""
+                if action == "attach" and not remote:
+                    raise ValueError("Usage: /control attach SESSION_ID")
+                action = "status"
+            if remote:
+                state = self._control_snapshot
+                if action == "status" or state is None:
+                    code, reply = control_ui.remote(remote)
+                    if code != 200:
+                        raise ValueError(reply.get("error") or "Daemon unavailable")
+                    state = reply["control"]
+                    self._control_snapshot = state
+                    self._control_remote = remote
+            else:
+                state = self._local_snapshot()
+                if not local:
+                    self._control_remote = ""
+                    self._control_snapshot = None
+            if action == "status":
+                self._append(f"Controls · {remote or self._active_session_id}\n"
+                             + control_ui.describe(state), "system")
+                return
+            request = control_ui.command(state, action, text)
+            if remote:
+                code, reply = control_ui.remote(remote, request)
+                self._control_snapshot = None
+            else:
+                def branch(data):
+                    if self._task_running:
+                        return "Wait for the current task before branching"
+                    previous = self._active_session_id
+                    if not self._fork(data["branch"], checkpoint_id=data["checkpoint_id"]):
+                        return "Could not fork this conversation"
+                    if previous != self._active_session_id:
+                        self._control_planes[self._active_session_id] = (
+                            self._control_planes.pop(previous))
+                    return ""
+
+                def retry(strategy):
+                    if not getattr(self, "_retry_task", "") or self._task_running:
+                        return "No settled task to retry"
+                    return ""
+
+                code, reply = control_ui.submit(
+                    self._local_control(), self._active_session_id, request,
+                    cfg=self.cfg, enqueue=lambda data: self.queue_add(data["text"]),
+                    cancel=self._cancel_task, retry=retry, branch=branch)
+                if code == 200 and action == "retry":
+                    self.run_task(f"{self._retry_task}\nRetry strategy: {text}")
+            self._append(f"{remote or 'local'} · {action} · {reply.get('status', code)}"
+                         f" · {reply.get('detail') or reply.get('error', '')}",
+                         "system" if code == 200 else "error")
+            if remote and code in (200, 409):
+                self._control_action("status")
+        except (ValueError, OSError) as exc:
+            self._append(str(exc), "error")
 
     def _submit_input(self) -> bool:
         """WP-9107: a slash command typed mid-run executes live, never as a
@@ -3209,6 +3295,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self._append(f"No queued prompt at #{index}.", "error")
             return
         self._prompt_queue[i]["text"] = text
+        self._prompt_queue[i].pop("held", None)
         self._append(f"queued #{index} updated: {text}", "system")
         self._dirty = True
 
@@ -3235,6 +3322,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         the chain, so a Stop/Cancel simply leaves the remaining items intact.
         """
         if not self._prompt_queue:
+            return
+        if self._prompt_queue[0].get("held"):
+            self._append("Queue held after Stop. Use /queue edit 1 TEXT to requeue.", "system")
+            return
+        if self._local_control().paused or self._local_control().fenced:
             return
         nxt = self._prompt_queue.pop(0)
         mode = str(nxt.get("mode") or "task")
@@ -3397,9 +3489,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self._write(_MOUSE_SGR_ON)
 
     def _restore_terminal(self) -> None:
-        if self._terminal_ready:
-            self._terminal_ready = False
-            self._write(_ALT_SCREEN_OFF)
+        try:
+            if self._terminal_ready:
+                self._terminal_ready = False
+                self._write(_ALT_SCREEN_OFF)
+        finally:
             self._restore_raw_mode()
         # Signal handlers are restored even when setup failed part-way, so an
         # exception during _prepare_terminal never leaves SIGINT rerouted.
@@ -3515,6 +3609,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         entry = self._session_ui_state.setdefault(self._active_session_id, {})
         entry.update({"draft": self.input_buf, "cursor": self.cursor_pos,
                       "scroll": self.scroll_offset,
+                      "retry_task": getattr(self, "_retry_task", ""),
+                      "checkpoint": getattr(self, "_last_checkpoint", ""),
+                      "queue": self._prompt_queue,
                       "attention": self._session_attention(),
                       "store_sid": self._store_sid,
                       "store_title": self._store_title,
@@ -3526,6 +3623,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self.cursor_pos = max(0, min(int(entry.get("cursor", len(self.input_buf))),
                                      len(self.input_buf)))
         self.scroll_offset = max(0, int(entry.get("scroll", 0)))
+        self._retry_task = entry.get("retry_task", "")
+        self._last_checkpoint = entry.get("checkpoint", "")
+        self._prompt_queue = entry.get("queue", [])
         self._sync_picker()
 
     def _hot_swap_session(self, sid: str, title: str) -> None:

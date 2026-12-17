@@ -1013,12 +1013,17 @@ COMMAND_SPECS = [
     ], "defaults": _defaults()},
     {"name": "agents", "help": t_("cli.cmd.agents"), "args": [
         arg(("action",), nargs="?", default="list",
-            choices=("list", "attach", "steer", "cancel", "diff"),
-            help="list (default), attach, steer, cancel or diff"),
+            choices=("list", "attach", "status", "steer", "queue-next", "pause",
+                     "resume", "cancel", "diff", "branch", "compare", "retry",
+                     "revise-hunk", "update-criteria"),
+            help="inspect or control a live daemon session"),
         arg(("session_id",), nargs="?", default="",
             help="the daemon session id (attach/steer/cancel/diff)"),
         arg(("--message",), metavar="TEXT", default="",
-            help="steering message (with steer)"),
+            help="note, prompt, retry strategy, branch [checkpoint], two attempt "
+                 "ids or HUNK_ID BASE_REVISION REPLACEMENT"),
+        arg(("--command-id",), default="", help="stable id for duplicate acknowledgments"),
+        arg(("--expected-version",), default="", help="require this status snapshot version"),
         arg(("--json",), action="store_true", help="print one JSON object"),
         arg(("--state-dir",), default=None,
             help="daemon state directory to read (default: the "

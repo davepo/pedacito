@@ -50,9 +50,6 @@ def _rpc(session: str, action: str, **extra: str | None) -> dict:
 
 
 def _pdc_cmd(repo: Path) -> list[str]:
-    candidate = Path(sys.executable).with_name("pdc")
-    if candidate.exists():
-        return [str(candidate), "tui", str(repo)]
     return [sys.executable, "-m", "pedacito", "tui", str(repo)]
 
 
@@ -76,6 +73,9 @@ def test_real_pty_models_theme_clear_quit_echo_restored():
     )
     session = f"wp9307-r2-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     env = dict(os.environ)
+    # The PTY starts inside an empty project. Exercise this worktree even
+    # when the interpreter has no editable install (or a different one).
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(REPO), env.get("PYTHONPATH"))))
     env["PEDACITO_CHECK_FOR_UPDATES"] = "0"
     started = False
     try:
@@ -104,7 +104,7 @@ def test_real_pty_models_theme_clear_quit_echo_restored():
         started = True
 
         wait = _rpc(session, "wait", text="pdc tui (alpha) >", timeout="15")
-        assert wait.get("matched") is True, wait
+        assert wait.get("matched") is True, wait.get("frame") or wait
 
         _rpc(session, "send", text="/models", enter=None)
         deadline = time.monotonic() + 5.0

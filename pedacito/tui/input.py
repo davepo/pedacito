@@ -358,6 +358,9 @@ class InputMixin:
             import tty
             fd = self.stdin.fileno()
             self._old_termios = termios.tcgetattr(fd)
+            # From the first tty mutation onward even a partial setup must
+            # restore ECHO on exit (including a signal during setcbreak).
+            self._raw_mode = True
             tty.setcbreak(fd)
             # Disable ICRNL so Enter arrives as \r and Ctrl+J arrives as \n.
             attrs = termios.tcgetattr(fd)
@@ -368,10 +371,8 @@ class InputMixin:
             # installed as a fallback for external kill -INT.
             attrs[3] &= ~termios.ISIG
             termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
-            self._raw_mode = True
         except (AttributeError, ImportError, OSError, ValueError):
-            self._old_termios = None
-            self._raw_mode = False
+            self._restore_raw_mode()
 
     def _restore_raw_mode(self) -> None:
         if not self._raw_mode:

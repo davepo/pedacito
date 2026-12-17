@@ -110,6 +110,11 @@ def _agent_diff(sid, body=None):
 def _agents_route(method: str, path: str, query, body):
     """Dispatch `/api/agents` (list) and `/api/agents/<id>/<action>` routes."""
     parts = [p for p in path.split("/") if p]
+    if len(parts) == 4 and parts[3] == "control" and method in ("POST", "GET"):
+        if not _agent_sid_ok(parts[2]):
+            return 400, {"ok": False, "detail": "bad session id"}
+        code, res = _agent_call(method, f"/v1/sessions/{parts[2]}/control", body)
+        return code or 503, res
     if method == "GET":
         if len(parts) == 2:
             return _agents_list(query, body)
@@ -735,7 +740,8 @@ def _sessions_fork(sid: str, body: dict):
             if not branch:
                 branch = f"fork-{int(time.time())}-{uuid.uuid4().hex[:4]}"
             branch = store.fork_branch(
-                rec.session_id, branch, from_turn_id=from_turn or None)
+                rec.session_id, branch, from_turn_id=from_turn or None,
+                checkpoint_id=str(body.get("checkpoint_id") or ""))
             store.switch_branch(rec.session_id, branch.branch_name)
     except Exception as exc:
         return 400, {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
