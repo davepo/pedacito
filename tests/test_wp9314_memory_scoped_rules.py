@@ -491,19 +491,55 @@ def test_scoped_rules_honour_branch_and_expiry_frontmatter(tmp_path):
 def test_concurrent_remember_keeps_both_stores_consistent(tmp_path):
     import threading
     root = _proj(tmp_path)
+    outcomes: list[tuple[int, bool, str]] = []
+    lock = threading.Lock()
 
     def rem(i):
-        memory.remember(root, f"fact: fact number {i}")
+        ok, msg = memory.remember(root, f"fact: fact number {i}")
+        with lock:
+            outcomes.append((i, ok, msg))
 
     threads = [threading.Thread(target=rem, args=(i,)) for i in range(10)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
+    assert len(outcomes) == 10
+    assert all(ok for _, ok, _ in outcomes), outcomes
     assert len([e for e in memory.entries(root) if "fact number" in e[2]]) \
         == 10
     assert len([r for r in memory.inspect_records(root)
                 if "fact number" in r["text"]]) == 10
+
+
+def test_resolve_safe_path_retries_transient_windows_permission_error(
+    tmp_path, monkeypatch
+):
+    from pedacito import fileio, security
+
+    root = _proj(tmp_path)
+    target = root / ".pedacito" / "memory.md"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("# mem\n", encoding="utf-8")
+
+    real_resolve = Path.resolve
+    attempts = {"n": 0}
+
+    def flaky_resolve(self, *args, **kwargs):
+        if self.name == "memory.md" and attempts["n"] < 2:
+            attempts["n"] += 1
+            exc = PermissionError(5, "Access is denied", str(self))
+            exc.winerror = 5  # type: ignore[attr-defined]
+            raise exc
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(fileio, "_is_transient_replace_error", lambda exc: True)
+    monkeypatch.setattr(fileio, "_OS_REPLACE_DELAYS", (0.0, 0.0, 0.0))
+    monkeypatch.setattr(Path, "resolve", flaky_resolve)
+
+    resolved = security.resolve_safe_path(root, ".pedacito/memory.md")
+    assert resolved == real_resolve(target)
+    assert attempts["n"] == 2
 
 
 # ------------------------------------------------------------ global scope
