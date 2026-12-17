@@ -415,6 +415,15 @@ button.chip:hover:not(:disabled), label.chip:hover,
   flex: 0 0 auto; flex: 0 1 auto; min-height: 0;
   max-height: 55vh; overflow-y: auto; position: relative; z-index: 3; }
 #chatPanel > #composer { flex: 0 1 auto; max-height: min(55%, calc(100% - 48px)); }
+/* Only the editor stack yields height. Neither action row overlays its siblings. */
+.run-controls { max-height: 12rem; overflow: auto; overflow-wrap: anywhere; }
+#composer > .run-controls { flex: none; max-height: min(12rem, 40%); }
+.composer-scroll { display: flex; flex-direction: column; gap: inherit;
+  min-height: 0; overflow-y: auto; }
+.composer-scroll > *, #promptQueue > * { flex: none; }
+@media (min-width: 981px) {
+  #chatPanel > #composer:has(#queueBtn) { max-height: min(75%, calc(100% - 48px)); }
+}
 #composer.drop { outline: 2px dashed var(--accent); outline-offset: -4px; }
 #modeBar { display: flex; align-items: center; gap: 8px; flex: none; min-width: 0; }
 .mode-pill { display: inline-flex; align-items: center; gap: 6px; max-width: 100%;

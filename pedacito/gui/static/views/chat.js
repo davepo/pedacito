@@ -2,8 +2,9 @@
 // Shared state and actions live in ../app.js (one store, one PDC surface).
 // Chat transcript, message cards and the composer.
 
-import { html, useCallback, useEffect, useMemo, useRef, useState } from '../vendor.js';
-import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, btwClose, btwToggle, buildIndex, callSettings, captureComposerOrigin, clearScopedDraft, composerHeightNow, consumeCancelledAttachNotice, copyText, currentScope, dismissUpdateReminder, dragComposer, emit, h, handleSideCommand, helpToggle, imageGenDialog, isComposerOriginMatch, isNewerVersion, isReminderDismissed, job, jobActive, lsSet, md, opt, refreshState, registerPendingAttach, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, stopButtonTitle, switchToTaskMode, toggleComposer, unregisterPendingAttach, useForceStopReady, writeDraft } from '../app.js';
+import { html, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from '../vendor.js';
+import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, btwClose, btwToggle, buildIndex, callSettings, captureComposerOrigin, clearScopedDraft, composerHeightNow, consumeCancelledAttachNotice, copyText, currentScope, dismissUpdateReminder, dragComposer, emit, h, handleSideCommand, helpToggle, imageGenDialog, isComposerOriginMatch, isNewerVersion, isReminderDismissed, job, jobActive, lsSet, md, opt, refreshState, registerPendingAttach, rememberComposerSelection, restoreComposerEditor, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, selectComposerMode, send, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, stopButtonTitle, switchToTaskMode, toggleComposer, unregisterPendingAttach, useForceStopReady, writeDraft } from '../app.js';
+import { scopeKey } from './sessions.js';
 import { AGENT_ACTIVE, CHILD_ACTIVE, agentsDialog, childStatusLabel, inspectChildDialog } from './agents.js';
 import { securityPreflight } from './dialogs.js';
 import { composerControl, RunControls } from './controls.js';
@@ -2243,8 +2244,8 @@ async function launchApprovedDelegation(pfState) {
     const r = await startRun(body, endpoint);
     if (r && r.ok) {
       S.ui.delegationPreflight = null;
-      clearScopedDraft(capturedScope);
-      if (RT.sessionEpoch === capturedEpoch && RT.composerRev === capturedRev) {
+      if (RT.sessionEpoch === capturedEpoch && RT.composerRev === capturedRev && S.mode === effectiveMode) {
+        clearScopedDraft(capturedScope);
         S.drafts[effectiveMode] = '';
         if (inputEl) inputEl.value = '';
         S.attachments = [];
@@ -2572,39 +2573,32 @@ function installKeyboardInsetHandlers() {
 function Composer() {
   const s = S.status, j = job(), m = MODES[S.mode] || MODES['auto-route'];
   const taRef = useRef(null);
-  const editor = useRef(null);
+  const editorKey = scopeKey(currentScope());
   const dragDepthRef = useRef(0);
   const composingRef = useRef(false);
   const histRef = useRef({ index: -1, savedDraft: '' });
   const [menuOpen, setMenuOpen] = useState(false);
   const forceStopReady = useForceStopReady(j);
   useEffect(() => installKeyboardInsetHandlers(), []);
-  // A reconnect or profile refresh can remount a toolbar. Restore the same
-  // editor only, never overwrite a newer draft or steal focus from a dialog.
-  useEffect(() => {
-    const el = taRef.current, saved = editor.current;
-    if (!el || !saved || saved.epoch !== RT.sessionEpoch || saved.mode !== S.mode ||
-        saved.text !== (S.drafts[S.mode] || '') || composingRef.current) return;
-    if (el.value !== saved.text) el.value = saved.text;
-    if (document.activeElement === document.body && saved.focused) el.focus({ preventScroll: true });
-    if (document.activeElement === el) el.setSelectionRange(saved.start, saved.end, saved.direction);
-  }, [s.profile, S.connLost]);
+  // Restore before paint, including when Stop disabled and blurred the editor.
+  // Selection can be restored without taking focus away from a dialog/button.
+  useLayoutEffect(() => {
+    const el = taRef.current;
+    inputEl = el;
+    histRef.current.index = -1;
+    return () => { if (inputEl === el) inputEl = null; };
+  }, [editorKey]);
+  useLayoutEffect(() => {
+    if (!composingRef.current && editorKey === scopeKey(currentScope()))
+      restoreComposerEditor(taRef.current, true);
+  }, [editorKey, s.profile, S.connLost, j?.id, j?.cancelled, forceStopReady]);
   const rememberEditor = (e) => {
-    const el = e.target;
-    editor.current = { epoch: RT.sessionEpoch, mode: S.mode, text: el.value,
-      start: el.selectionStart, end: el.selectionEnd, direction: el.selectionDirection,
-      focused: document.activeElement === el };
+    // The previous textarea may fire blur/select while Preact replaces it.
+    if (editorKey === scopeKey(currentScope())) rememberComposerSelection(e.target);
   };
   useEffect(() => {
     loadSlashCommands(true);
   }, [s.root]);
-  useEffect(() => {                       // swap drafts on mode change (the DOM
-    histRef.current.index = -1;
-    if (taRef.current) {                   // textarea is never re-created, so its
-      taRef.current.value = S.drafts[S.mode] || '';
-      inputEl = taRef.current;
-    }
-  }, [S.mode]);
   useEffect(() => {                       // the mode menu: Esc / Tab / outside click close it
     if (!menuOpen) return undefined;
     const items = () => Array.from(document.querySelectorAll('#modeMenu [role="menuitemradio"]'));
@@ -2638,14 +2632,8 @@ function Composer() {
   const steerable = j && j.kind === 'task' && s.allow_steering;
   const hasImageProfile = Object.values(s.calibration || {}).some((c) => c && c.is_image_model);
   const setMode = (k) => {
-    // One shared draft across the pill modes: the text in the box follows
-    // the user into whichever mode they pick.
-    const text = taRef.current ? taRef.current.value : (S.drafts[S.mode] || '');
-    S.drafts[S.mode] = text;
-    S.drafts[k] = text;
-    writeDraft(text);
+    selectComposerMode(k);
     S.howDrawer.open = false;              // leaving legacy How closes its drawer
-    S.mode = k;
     if (k === 'new' && !opt('new', 'project')) {
       S.opts.new.project = s.suggested_new_project || '';
     }
@@ -2654,7 +2642,6 @@ function Composer() {
     if (k !== 'auto') S.ui.modeCheck = null;
     else scheduleModeCheck(S.drafts.auto || '');
     lsSet('pedacito_mode', k);
-    writeDraft(S.drafts[k] || '');
     S.ui.optsOpen = false;
     emit();
   };
@@ -2775,12 +2762,13 @@ function Composer() {
            e.currentTarget.classList.remove('drop');
            if (e.dataTransfer && e.dataTransfer.files.length) attachFiles(e.dataTransfer.files);
          }}>
-      <${PromptQueueDrawer} />
-      <${RunControls} key=${S.activeSessionId} turn=${j && j.id} />
-      ${S.btw.open ? html`<${BtwOverlay} />` : null}
       <div class="composer-resizer"
            title="Drag to resize composer (double-click to toggle expand/compact)"
            onMousedown=${dragComposer} onDblclick=${toggleComposer}></div>
+      <${RunControls} key=${j?.id || 0} turn=${j && j.id} />
+      <div class="composer-scroll">
+      <${PromptQueueDrawer} />
+      ${S.btw.open ? html`<${BtwOverlay} />` : null}
       ${S.ui.modeConfirm ? html`
         <div id="modeConfirm" role="alertdialog" aria-label=${PDC.t('gui.mode_confirm.title', null, 'Run as a single-pass Task instead?')}>
           <b>${PDC.t('gui.mode_confirm.title', null, 'Run as a single-pass Task instead?')}</b>
@@ -2934,9 +2922,9 @@ function Composer() {
                 oncompositionstart=${() => { composingRef.current = true; }}
                 oncompositionend=${() => { composingRef.current = false; }}
                 oninput=${(e) => {
-                  rememberEditor(e);
                   histRef.current.index = -1;
                   S.drafts[S.mode] = e.target.value;
+                  rememberEditor(e);
                   if (S.ui && S.ui.delegationPreflight) S.ui.delegationPreflight = null;
                   writeDraft(e.target.value);       // F5 must not lose it
                   scheduleModeCheck(e.target.value);
@@ -2949,7 +2937,10 @@ function Composer() {
                   requestContextSuggest(e.target.value, e.target.selectionStart);
                   requestSlashSuggest(e.target.value, e.target.selectionStart);
                 }}
-                onblur=${() => setTimeout(() => { if (S.ui.suggest) clearContextSuggest(); if (S.ui.slashSuggest) clearSlashSuggest(); }, 180)}
+                onblur=${(e) => {
+                  rememberEditor(e);
+                  setTimeout(() => { if (S.ui.suggest) clearContextSuggest(); if (S.ui.slashSuggest) clearSlashSuggest(); }, 180);
+                }}
                 onkeydown=${(e) => {
                   // W011: commit IME composition before any autocomplete/submit key handling.
                   const isIme = !!(e.isComposing || (e.nativeEvent && e.nativeEvent.isComposing) || e.keyCode === 229 || composingRef.current);
@@ -3040,6 +3031,7 @@ function Composer() {
                     else submitComposer();
                   }
                 }} />
+      </div>
       <div id="composerBtns">
         <div class="composer-tools">
         <button id="btwBtn" class="small btw-btn" aria-expanded=${S.btw.open ? 'true' : 'false'}
