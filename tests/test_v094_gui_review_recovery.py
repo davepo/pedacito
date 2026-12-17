@@ -1,16 +1,20 @@
 """WP00-U: ownership starts at human acceptance, including after a restart."""
+# ruff: noqa: F811
 
 import errno
 import hashlib
 import json
 import shutil
+import subprocess
 
 import pytest
+from test_gui import gui  # noqa: F401
 
 from pedacito import checkpoints, edits, fileio, review, session_store
 from pedacito.config import Config
 from pedacito.gui import core, jobs, server
 from pedacito.loop.phases import execute_step
+from pedacito.loop.types import task_context
 
 
 @pytest.fixture
@@ -258,6 +262,84 @@ def test_review_reference_cannot_move_between_sessions_threads_or_roots(state):
     fresh.set_root(root, thread_records=[rec])
     assert fresh.review is None
     assert not (root / "new.txt").exists()
+
+
+def test_three_review_runs_undo_via_gui_preserves_external_and_staged(
+        gui, tmp_path, monkeypatch):
+    """G1: execute_step._review checkpoints keep root_task_id across runs."""
+    root = (tmp_path / "proj").resolve()
+    root.mkdir()
+    def git(*args):
+        return subprocess.run(
+            ["git", *args], cwd=str(root), check=True, capture_output=True,
+            text=True, encoding="utf-8")
+    git("init", "-q")
+    git("config", "user.email", "a@b.c")
+    git("config", "user.name", "test")
+    (root / "owned.py").write_text("owned v0\n", encoding="utf-8")
+    (root / "shared.py").write_text("shared v0\n", encoding="utf-8")
+    (root / "unrelated.txt").write_text("unrelated v0\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-qm", "init")
+
+    rid = "root-review-3runs"
+    cfg = Config(model="offline")
+    ctx = task_context(cfg)
+    ctx.root_task_id = rid
+    ctx.task_id = rid
+    core.STATE.set_root(root)
+    core.STATE.cfg = cfg
+    publish = core.STATE.bus.publish
+
+    def on_event(kind, **payload):
+        if kind == "review":
+            rv = core.STATE.review
+            status, data = server._decide({}, {
+                "session_id": core.STATE.session_id,
+                "review_id": rv.review_id, "action": "apply"})
+            assert status == 200, data
+        return publish(kind, **payload)
+
+    monkeypatch.setattr(core.STATE.bus, "publish", on_event)
+    post_ids = []
+    for n in range(1, 4):
+        old = (root / "owned.py").read_text(encoding="utf-8")
+        new = f"owned v{n}\n"
+        checkpoints.acquire_pre_run_checkpoint(
+            root, f"baseline before review run {n}", root_task_id=rid)
+        results = execute_step._review(
+            root, [_result("owned.py", old, new)],
+            f"update run {n}", cfg, None, f"review-{n}")
+        assert results[0].message == "applied via review"
+        post_ids.append(checkpoints.head_id(root))
+        assert (root / "owned.py").read_text(encoding="utf-8") == new
+    entries = checkpoints.list_checkpoints(root)
+    by_id = {c["id"]: c for c in entries}
+    assert [by_id[cid]["root_task_id"] for cid in post_ids] == [rid] * 3
+
+    (root / "shared.py").write_text("shared by B\n", encoding="utf-8")
+    (root / "unrelated.txt").write_text("unrelated by B\n", encoding="utf-8")
+    git("add", "unrelated.txt")
+    index_before = (root / ".git" / "index").read_bytes()
+    body = {"selective": True, "root": str(root), "root_task_id": rid}
+    status, preview = gui.post("/api/undo", body)
+    assert status == 200 and preview["ok"] is True, preview
+    assert preview["dry_run"] is True
+    assert preview["would_restore"] == ["owned.py"]
+    assert preview["runs"] == post_ids
+    assert "shared.py" in preview["preserved_external"]
+    assert "unrelated.txt" in preview["preserved_external"]
+    assert (root / "owned.py").read_text(encoding="utf-8") == "owned v3\n"
+
+    status, result = gui.post("/api/undo", {**body, "apply": True})
+    assert status == 200 and result["ok"] is True, result
+    assert result["runs"] == post_ids
+    assert result["restored"] == ["owned.py"]
+    assert (root / "owned.py").read_text(encoding="utf-8") == "owned v0\n"
+    assert (root / "shared.py").read_text(encoding="utf-8") == "shared by B\n"
+    assert (root / "unrelated.txt").read_text(encoding="utf-8") == "unrelated by B\n"
+    assert (root / ".git" / "index").read_bytes() == index_before
+    assert "unrelated.txt" in git("diff", "--cached", "--name-only").stdout
 
 
 def test_read_only_thread_save_warns_once_until_recovered(state, monkeypatch, capsys):
