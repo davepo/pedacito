@@ -1739,13 +1739,21 @@ class DaemonServer:
             payload=body.get("payload") if isinstance(
                 body.get("payload"), dict) else {},
             draft=bool(body.get("draft")))
+        # G1/F2: side effects fire only on a fresh, non-duplicate application.
+        # A draft is stored but never executed, and a command_id the plane
+        # already knows is a duplicate ack -- its side effect landed on the
+        # first submit and must never fire twice.
+        known = bool(cmd.command_id) \
+            and plane.result(cmd.command_id) is not None
         if cmd.draft:
             result = plane.save_draft(cmd)
+            fresh = False
         else:
             result = plane.submit(cmd)
+            fresh = not known
         ws.last_activity = time.time()
         # Side effects through the session's existing primitives.
-        if result.ok:
+        if fresh and result.ok:
             if kind == "steer":
                 note = str(cmd.payload.get("note")
                            or cmd.payload.get("text") or "").strip()
