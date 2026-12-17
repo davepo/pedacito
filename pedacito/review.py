@@ -29,7 +29,7 @@ import time
 import webbrowser
 from bisect import bisect_right
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from difflib import SequenceMatcher
 from http.server import BaseHTTPRequestHandler
 from itertools import accumulate
@@ -45,6 +45,13 @@ CONTEXT = 4          # unchanged lines kept either side of a change
 COLLAPSE_OVER = 10   # runs of unchanged lines longer than this get folded
 TOKEN_RE = re.compile(r"\w+|\s+|.")
 MAX_JSON_BODY_BYTES = 10 * 1024 * 1024
+# WP02: the durable staged-review record schema (mirrors
+# session_store.STAGED_REVIEW_SCHEMA_VERSION). Bump it together with a
+# migration reader; a record of another version is never re-armed.
+STAGED_REVIEW_VERSION = 1
+# Terminal lifecycle states of a durable staged review (the record's `status`
+# column and its in-memory `outcome` agree on these).
+_STAGED_DECIDED = ("applied", "cancelled", "expired", "stale")
 # A request body is read in bounded slices against a deadline. On Windows a
 # handler that answers before consuming the body makes the kernel reset the
 # connection, so the client sees WinError 10053 instead of our 403/404/413.
@@ -453,6 +460,13 @@ class StagedReview:
     unaccepted: list[str] = field(default_factory=list)
     accepted_hunks: dict[str, list[int]] = field(default_factory=dict)
     mid: int = 0
+    # WP02 durable-review bookkeeping -- all data, never serialized with a
+    # callback: the durable record revision, the root task this acceptance
+    # belongs to (effect identity), and the effect receipts recorded when the
+    # sign-off write actually succeeded.
+    revision: int = 1
+    root_task_id: str = ""
+    effect_receipt: dict | None = None
 
 
 class ReviewQueue:
@@ -464,7 +478,10 @@ class ReviewQueue:
     visible (and the GUI rejects it)."""
 
     def __init__(self, session_id: str, *,
-                 default_ttl_s: float = 1800.0) -> None:
+                 default_ttl_s: float = 1800.0,
+                 root: Path | str | None = None,
+                 store=None,
+                 durable: bool = False) -> None:
         self.session_id = str(session_id or "session")
         clean = re.sub(r"[^A-Za-z0-9]", "", self.session_id)
         if clean.lower().startswith("ses"):
@@ -477,6 +494,20 @@ class ReviewQueue:
         # A non-GUI host (TUI/RPC/daemon) sets this to be notified when a
         # review is staged; `review.run` then routes through this queue.
         self.listener = None
+        # WP02 durability (opt-in): with `durable=True` the queue keeps a
+        # versioned, data-only record of every staged review in the project's
+        # SessionStore -- identity, base hashes, hunk ids, selection state,
+        # replacement data and lifecycle -- and records accepted effects at
+        # the successful write boundary. Callbacks (writer/on_discard) are
+        # NEVER part of the record; a recovered review re-arms its writer
+        # from the host via `recover_staged_reviews(writer_factory=...)`.
+        # `root` names the project (default: the current session's); `store`
+        # injects a caller-owned SessionStore.
+        self.root = Path(root).resolve() if root is not None else None
+        self._store = store
+        self._owns_store = False
+        self._store_error = ""
+        self.durable = bool(durable) or store is not None
 
     # -- configuration -----------------------------------------------------
     def set_listener(self, listener) -> None:
@@ -487,6 +518,120 @@ class ReviewQueue:
     def has_listener(self) -> bool:
         with self._lock:
             return callable(self.listener)
+
+    # -- durability (WP02) ---------------------------------------------------
+    def _durable_root(self) -> Path | None:
+        """The project root durable records are keyed to: the queue's own, or
+        the current session's when the queue was built without one."""
+        if self.root is not None:
+            return self.root
+        sess = session_ctx.current_session()
+        root = getattr(sess, "root", None) if sess is not None else None
+        return Path(root).resolve() if root is not None else None
+
+    def _durable_store(self):
+        """The SessionStore holding durable review records, or None when this
+        queue is not durable, has no root, or the store cannot be opened.
+
+        Best-effort by design: a store failure degrades to the in-memory queue
+        with one logged warning and never breaks the review flow itself. An
+        injected `store` is used as-is and never closed by the queue.
+        """
+        if not self.durable:
+            return None
+        if self._store is not None:
+            return self._store
+        root = self._durable_root()
+        if root is None:
+            return None
+        with self._lock:
+            if self._store is None:
+                try:
+                    from . import session_store
+                    self._store = session_store.SessionStore(root)
+                    self._owns_store = True
+                except Exception as exc:
+                    if not self._store_error:
+                        self._store_error = str(exc)
+                        _log.warning(
+                            "review durability unavailable for session %s: %s",
+                            self.session_id, exc)
+            return self._store
+
+    def _persist_stage(self, review: StagedReview) -> None:
+        """Durably record a freshly staged review (pending, revision 1)."""
+        store = self._durable_store()
+        if store is None or review.on_discard is not None:
+            return
+        try:
+            record = staged_review_record(
+                review, revision=review.revision,
+                root=self._durable_root())
+            out = store.stage_staged_review(
+                review.session_id, review.review_id, record,
+                created_at=review.created_at, expires_at=review.expires_at)
+            if not out.get("ok"):
+                _log.warning("review %s was not persisted: %s",
+                             review.review_id, out.get("reason"))
+        except Exception as exc:
+            _log.warning("could not persist review %s: %s",
+                         review.review_id, exc)
+
+    def _persist_decision(self, review: StagedReview, status: str, *,
+                          detail: str = "",
+                          effect: dict | None = None) -> None:
+        """Move the durable record through its lifecycle.
+
+        Best-effort: the in-memory decision is authoritative for this process
+        and a lost record update is reconciled on recovery -- the effect ids
+        are deterministic, so a replayed acceptance re-records the same
+        receipts instead of adding new ones.
+        """
+        store = self._durable_store()
+        if store is None or review.on_discard is not None:
+            return
+        try:
+            record = staged_review_record(review, revision=review.revision,
+                                          status=status,
+                                          root=self._durable_root())
+            text = str(detail or review.detail or "")
+            patch = {
+                "files": record["files"],
+                "accepted_hunks": record["accepted_hunks"],
+                "unaccepted": record["unaccepted"],
+                "detail": text,
+            }
+            store.decide_staged_review(
+                review.session_id, review.review_id, status,
+                detail=text, record_patch=patch, effect=effect)
+        except Exception as exc:
+            _log.warning("could not record review %s as %s: %s",
+                         review.review_id, status, exc)
+
+    def _record_applied(self, review: StagedReview, root: Path,
+                        images: dict) -> None:
+        """Record the accepted effects AT the successful write boundary and
+        fill the durable record's effect slot.
+
+        The writer just committed; only the files it actually changed (the
+        pre/post image comparison, not the writer's claim) become effects.
+        Recording failure only warns -- the write already happened, and a
+        later recovery reconciles the missing receipts deterministically.
+        """
+        try:
+            recorded = _record_review_effects(root, review, images)
+        except Exception as exc:
+            _log.warning("review %s: effect recording failed after a "
+                         "successful write: %s", review.review_id, exc)
+            recorded = []
+        review.effect_receipt = {
+            "effect_ids": [str(r.get("effect_id") or "") for r in recorded
+                           if r.get("effect_id")],
+            "count": len(recorded),
+            "recorded_at": time.time(),
+        } if recorded else None
+        self._persist_decision(review, "applied", detail=review.detail,
+                               effect=review.effect_receipt)
 
     # -- staging -----------------------------------------------------------
     def stage(self, *, task: str, diffs: list[FileDiff], writer,
@@ -526,6 +671,20 @@ class ReviewQueue:
             )
             self._reviews[review.review_id] = review
             listener = self.listener
+        # WP02: durably record the pending proposal BEFORE the listener can
+        # decide it, so a crash right after staging still recovers the
+        # review. Post-build keep/discard flows (`new --review`) already
+        # changed disk and are never persisted as ordinary proposals.
+        if self.durable and review.on_discard is None:
+            root = self._durable_root()
+            if root is not None and not review.root_task_id:
+                try:
+                    from . import checkpoints
+                    ctx = checkpoints._peek_active_effect_run(root) or {}
+                    review.root_task_id = str(ctx.get("root_task_id") or "")
+                except Exception:
+                    pass
+            self._persist_stage(review)
         if callable(listener):
             try:
                 listener(review)
@@ -562,12 +721,24 @@ class ReviewQueue:
                files: list[str] | None = None,
                accepted_hunks: dict[str, list[int]] | None = None
                ) -> tuple[bool, str]:
-        """Apply or reject one review. Returns (ok, detail)."""
+        """Apply or reject one review. Returns (ok, detail).
+
+        WP02: decisions are EFFECT-idempotent -- replaying an accept on an
+        applied review (or a reject on a cancelled one) never writes or
+        records a second effect, and the durable record keeps its single
+        lifecycle state -- and a durable queue revalidates the staged base
+        hashes against the tree before the write boundary, so a review
+        recovered after a restart (or a file edited underneath it) is
+        refused with a recoverable explanation instead of silently applied.
+        """
         with self._lock:
             review = self._reviews.get(str(review_id or ""))
             if review is None:
                 return False, f"unknown review {review_id!r}"
             if review.outcome:
+                # WP02: a decided review is terminal -- the replay answer is
+                # the same refusal the concurrent case has always given, and
+                # nothing is written, recorded or effect-claimed again.
                 return False, f"this review was already {review.outcome}"
             now = time.time()
             if review.expires_at and now >= review.expires_at:
@@ -580,6 +751,13 @@ class ReviewQueue:
                 return True, detail or "cancelled"
             if verb != "apply":
                 return False, f"unknown review action {action!r}"
+            if review.writer is None:
+                # WP02: a record recovered without a host-attached writer can
+                # never re-arm a write on its own (callbacks are never
+                # serialized); re-stage the review to accept it.
+                return False, (
+                    "this review was recovered without a writer; "
+                    "re-stage it to accept")
 
             hmap = accepted_hunks if isinstance(accepted_hunks, dict) else {}
             # Snapshot the staged diffs and hunk bookkeeping BEFORE any
@@ -636,6 +814,23 @@ class ReviewQueue:
                     if d.rel in review.edits:
                         d.after_text = review.edits[d.rel]
 
+            # WP02 revalidation at the durable boundary: refuse (and record)
+            # when a staged file no longer matches its previewed base hash.
+            root = self._durable_root() if self.durable else None
+            if root is not None and review.on_discard is None:
+                stale = revalidate_staged_review(review, root)
+                if stale:
+                    _restore_diffs()
+                    detail = ("Not written: " + ", ".join(stale)
+                              + ". Re-run the task to rebuild the review.")
+                    review.detail = detail
+                    self._persist_decision(review, "stale", detail=detail)
+                    return False, detail
+
+            images = {}
+            if root is not None and review.on_discard is None:
+                images = _snapshot_review_images(root, review.diffs)
+
             try:
                 ok, detail = _call_staged_writer(
                     review.writer, review.diffs, files, hmap)
@@ -650,6 +845,8 @@ class ReviewQueue:
             review.outcome = "applied"
             review.detail = detail
             review.done.set()
+            if root is not None and review.on_discard is None:
+                self._record_applied(review, root, images)
             return True, detail
 
     def _discard_locked(self, review: StagedReview, outcome: str,
@@ -662,6 +859,10 @@ class ReviewQueue:
         review.outcome = outcome
         review.detail = detail or reason or outcome
         review.done.set()
+        # WP02: the durable lifecycle follows the in-memory decision
+        # (cancelled / expired); best-effort like every record write.
+        if self.durable and review.on_discard is None:
+            self._persist_decision(review, outcome, detail=review.detail)
         return review.detail
 
     def _expire_locked(self, review: StagedReview) -> None:
@@ -690,6 +891,217 @@ class ReviewQueue:
                     str(reason or "Cancelled; nothing was written."),
                     reason=reason)
             return len(pending)
+
+    # -- revision & recovery (WP02) ------------------------------------------
+    def revise(self, review_id: str, *, task: str | None = None,
+               diffs: list[FileDiff] | None = None, writer=None,
+               on_discard=None, partial_ok: bool | None = None,
+               clause_texts: dict[str, str] | None = None,
+               ttl_s: float | None = None) -> tuple[bool, str]:
+        """Replace a PENDING review's proposal with a new revision.
+
+        History is never mutated: the durable record gains revision N+1 and
+        the old revision flips to `superseded` with its record intact.
+        Revising twice with the same content is idempotent -- one revision,
+        no duplicate -- and a decided review is never revised. Without a
+        durable store the revision stays in memory only. Returns (ok, detail).
+        """
+        with self._lock:
+            review = self._reviews.get(str(review_id or ""))
+            if review is None:
+                return False, f"unknown review {review_id!r}"
+            if review.outcome:
+                return False, f"this review was already {review.outcome}"
+            if review.on_discard is not None:
+                return False, (
+                    "this review reverts disk on discard; it cannot be "
+                    "revised")
+            # Snapshot so a durable rejection (stale base / decided record)
+            # leaves the in-memory proposal exactly as it was.
+            snap = (list(review.diffs), review.task, review.writer,
+                    review.on_discard, review.partial_ok,
+                    dict(review.clause_texts), dict(review.edits),
+                    list(review.unaccepted),
+                    dict(review.accepted_hunks), review.created_at,
+                    review.expires_at, review.revision)
+
+            def _restore():
+                review.diffs[:] = snap[0]
+                (review.task, review.writer, review.on_discard,
+                 review.partial_ok, review.clause_texts, review.edits,
+                 review.unaccepted, review.accepted_hunks, review.created_at,
+                 review.expires_at, review.revision) = snap[1:]
+
+            new_diffs = list(diffs) if diffs is not None else list(review.diffs)
+            kept = filter_sensitive_diffs(new_diffs)
+            if kept is not new_diffs and isinstance(new_diffs, list):
+                new_diffs[:] = kept
+            sess = session_ctx.current_session()
+            sess_root = getattr(sess, "root", None) if sess is not None else None
+            kept, dup_errors = dedupe_review_diffs(new_diffs, root=sess_root)
+            if dup_errors:
+                _log.warning("review revised with duplicate paths: %s",
+                             "; ".join(dup_errors))
+            ttl = self.default_ttl_s if ttl_s is None else max(0.0, float(ttl_s))
+            review.task = review.task if task is None else str(task or "")
+            review.writer = review.writer if writer is None else writer
+            review.on_discard = (review.on_discard if on_discard is None
+                                 else on_discard)
+            review.partial_ok = (review.partial_ok if partial_ok is None
+                                 else bool(partial_ok))
+            review.clause_texts = (review.clause_texts if clause_texts is None
+                                   else dict(clause_texts))
+            review.diffs[:] = kept
+            review.edits.clear()
+            review.unaccepted.clear()
+            review.accepted_hunks.clear()
+            review.effect_receipt = None
+            review.expires_at = time.time() + ttl
+            revision = review.revision + 1
+            review.revision = revision
+            store = self._durable_store()
+            if store is None:
+                return True, "revised"
+            try:
+                out = store.revise_staged_review(
+                    review.session_id, review.review_id,
+                    staged_review_record(review, revision=revision,
+                                         root=self._durable_root()),
+                    base_revision=revision - 1)
+            except Exception as exc:
+                out = {"ok": False, "reason": str(exc)}
+            if out.get("ok"):
+                review.revision = int(out.get("revision") or revision)
+                return True, ("revision unchanged"
+                              if out.get("status") == "unchanged"
+                              else "revised")
+            _restore()
+            return False, (f"revision refused: "
+                           f"{out.get('reason') or out.get('status') or 'error'}")
+
+    def recover_staged_reviews(self, *, writer_factory=None,
+                               revalidate: bool = True
+                               ) -> list[StagedReview]:
+        """Re-attach this session's pending durable reviews after a restart.
+
+        * Terminal records (applied/cancelled/expired) are never re-armed: an
+          acknowledged write is never replayed.
+        * A pending record whose proposed target state already exists on disk
+          (the write landed but its lifecycle update or effect receipt was
+          lost) is reconciled from the record's own replacement data -- the
+          deterministic effect ids make the reconciliation idempotent -- and
+          closed as `applied` without re-running the writer.
+        * A pending record whose base hashes no longer match the tree is
+          marked `stale` with a recoverable explanation and skipped.
+        * Otherwise the review is re-attached. `writer_factory(record)` may
+          re-arm its writer from data only: a record NEVER carries an
+          executable, and a record without one is not decidable.
+
+        Returns the re-attached (decidable) reviews, oldest first.
+        """
+        store = self._durable_store()
+        if store is None:
+            return []
+        root = self._durable_root()
+        try:
+            rows = store.list_staged_reviews(self.session_id,
+                                             status="pending")
+        except Exception as exc:
+            _log.warning("could not read durable reviews for session %s: %s",
+                         self.session_id, exc)
+            return []
+        recovered: list[StagedReview] = []
+        with self._lock:
+            for row in rows:
+                rid = str(row.get("review_id") or "")
+                if not rid or rid in self._reviews:
+                    continue
+                record = row.get("record")
+                if not isinstance(record, dict):
+                    continue
+                rec_root = str(record.get("root") or "")
+                if rec_root and root is not None and rec_root != str(root):
+                    _log.warning("skipping review %s staged for another root",
+                                 rid)
+                    continue
+                try:
+                    writer = writer_factory(record) if callable(writer_factory) \
+                        else None
+                    review = staged_review_from_record(record, writer=writer)
+                except ValueError as exc:
+                    _log.warning("cannot recover review %s: %s", rid, exc)
+                    continue
+                if review.session_id != self.session_id:
+                    continue
+                if revalidate and root is not None:
+                    state, landed = _recovered_record_state(review, root)
+                    if state == "stale":
+                        detail = ("Not reattached: a file changed on disk "
+                                  "since this review was staged; re-run the "
+                                  "task to rebuild it.")
+                        try:
+                            store.decide_staged_review(
+                                self.session_id, rid, "stale", detail=detail)
+                        except Exception as exc:
+                            _log.warning("could not mark review %s stale: %s",
+                                         rid, exc)
+                        continue
+                    if state == "landed":
+                        effect = record.get("effect")
+                        if not (isinstance(effect, dict)
+                                and effect.get("effect_ids")):
+                            try:
+                                effects = _reconcile_recovered_effects(
+                                    review, root, landed)
+                                recorded = _record_effects(root, review,
+                                                           effects)
+                            except Exception as exc:
+                                _log.warning(
+                                    "could not reconcile review %s: %s",
+                                    rid, exc)
+                                continue
+                            review.effect_receipt = {
+                                "effect_ids": [
+                                    str(r.get("effect_id") or "")
+                                    for r in recorded if r.get("effect_id")],
+                                "count": len(recorded),
+                                "recorded_at": time.time(),
+                            } if recorded else None
+                        detail = ("Reconciled on recovery: the accepted write "
+                                  "already landed; the review was not "
+                                  "re-run.")
+                        try:
+                            store.decide_staged_review(
+                                self.session_id, rid, "applied",
+                                detail=detail,
+                                effect=review.effect_receipt)
+                        except Exception as exc:
+                            _log.warning("could not close review %s: %s",
+                                         rid, exc)
+                        continue
+                tail = re.search(r"_(\d+)$", rid)
+                if tail:
+                    try:
+                        self._seq = max(self._seq, int(tail.group(1)))
+                    except ValueError:
+                        pass
+                self._reviews[rid] = review
+                recovered.append(review)
+        return recovered
+
+    def close(self) -> None:
+        """Close the durable store this queue opened itself (an injected
+        store stays the caller's to close)."""
+        with self._lock:
+            store = self._store if self._owns_store else None
+            if store is not None:
+                self._store = None
+                self._owns_store = False
+        if store is not None:
+            try:
+                store.close()
+            except Exception:
+                pass
 
 
 def _call_staged_writer(writer, diffs: list[FileDiff],
@@ -723,6 +1135,432 @@ def _call_staged_writer(writer, diffs: list[FileDiff],
         return writer({fd.rel: fd.after_text for fd in diffs
                        if not fd.removed_source and not fd.deleted})
     return writer()
+
+
+# --------------------------------------------------------------------------
+# Durable staged-review records (WP02)
+#
+# Data only: identity, base hashes, hunk ids, selection state, replacement
+# data and lifecycle. No writer, no on_discard, no event -- a record is valid
+# JSON across a restart, and the recovering host re-arms the write.
+# --------------------------------------------------------------------------
+
+def _hunk_slice(text: str, start: int, count: int) -> str:
+    """The `count` lines of `text` starting at 1-based `start` (0 = empty)."""
+    if start <= 0 or count <= 0 or not text:
+        return ""
+    lines = text.split("\n")
+    return "\n".join(lines[start - 1:start - 1 + count])
+
+
+def hunk_id(rel: str, hunk, before_text: str = "",
+            after_text: str = "") -> str:
+    """A stable, content-derived identity for one hunk (WP02).
+
+    Deterministic for an identical diff (same file, geometry, changed lines
+    and clauses), so a recovered review re-derives the same ids and a
+    selection made before a restart points at the same change afterwards;
+    `hunk.index` keeps two identical hunks in one file distinct. This is an
+    identity for durable records, not a security boundary -- the base file
+    hash remains the staleness authority.
+    """
+    payload = json.dumps({
+        "rel": str(rel or ""),
+        "index": int(getattr(hunk, "index", 0)),
+        "a_start": int(getattr(hunk, "a_start", 0)),
+        "a_count": int(getattr(hunk, "a_count", 0)),
+        "b_start": int(getattr(hunk, "b_start", 0)),
+        "b_count": int(getattr(hunk, "b_count", 0)),
+        "added": int(getattr(hunk, "added", 0)),
+        "removed": int(getattr(hunk, "removed", 0)),
+        "before": _hunk_slice(before_text,
+                              int(getattr(hunk, "a_start", 0)),
+                              int(getattr(hunk, "a_count", 0))),
+        "after": _hunk_slice(after_text,
+                             int(getattr(hunk, "b_start", 0)),
+                             int(getattr(hunk, "b_count", 0))),
+        "clauses": sorted(str(c)
+                          for c in (getattr(hunk, "clauses", ()) or ())),
+    }, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+
+def staged_review_record(staged, *, revision: int = 1, status: str = "",
+                         root=None) -> dict:
+    """The durable, data-only record of a staged review (WP02).
+
+    Carries identity (review/session/task), per-file base hashes and hunk
+    ids, the selection state (accepted hunks, hand edits), the replacement
+    data (before/after text) and the lifecycle. It NEVER contains a writer,
+    an on_discard callback or any other executable, and it round-trips
+    through JSON unchanged (a non-serializable payload raises here, before
+    anything is stored).
+    """
+    files = []
+    for fd in staged.diffs:
+        before = getattr(fd, "before_text", "") or _before_from_rows(fd)
+        after = str(getattr(fd, "after_text", "") or "")
+        hunks = list(getattr(fd, "hunks", None) or ())
+        item = asdict(fd)
+        item["before_text"] = before
+        item["after_text"] = after
+        item["hunk_ids"] = [hunk_id(fd.rel, h, before, after)
+                            for h in hunks]
+        rel = str(getattr(fd, "rel", ""))
+        item["edited"] = rel in (staged.edits or {})
+        item["hand_edit"] = (staged.edits or {}).get(rel)
+        sel = getattr(fd, "hunk_selection", None)
+        item["hunk_selection"] = list(sel) if sel is not None else None
+        files.append(item)
+    outcome = str(getattr(staged, "outcome", "") or "")
+    record = {
+        "version": STAGED_REVIEW_VERSION,
+        "review_id": str(getattr(staged, "review_id", "") or ""),
+        "session_id": str(getattr(staged, "session_id", "") or ""),
+        "task": str(getattr(staged, "task", "") or ""),
+        "partial_ok": bool(getattr(staged, "partial_ok", True)),
+        "clause_texts": dict(getattr(staged, "clause_texts", None) or {}),
+        "revision": int(revision),
+        "status": status or (outcome or "pending"),
+        "outcome": outcome,
+        "detail": str(getattr(staged, "detail", "") or ""),
+        "created_at": float(getattr(staged, "created_at", 0.0) or 0.0),
+        "expires_at": float(getattr(staged, "expires_at", 0.0) or 0.0),
+        "root": str(getattr(staged, "root", "") or root or ""),
+        "root_task_id": str(getattr(staged, "root_task_id", "") or ""),
+        "accepted_hunks": {
+            str(k): list(v or ())
+            for k, v in (getattr(staged, "accepted_hunks", None) or {}).items()},
+        "unaccepted": list(getattr(staged, "unaccepted", None) or ()),
+        "files": files,
+        "effect": getattr(staged, "effect_receipt", None),
+    }
+    json.dumps(record)      # fail loudly on anything not JSON-serializable
+    return record
+
+
+def staged_review_from_record(data, *, writer=None,
+                              on_discard=None) -> StagedReview:
+    """Rebuild a StagedReview from its durable record (WP02).
+
+    The record is data only -- it never carries a writer, an on_discard
+    callback or any other executable, so the recovering host supplies them.
+    Raises ValueError on a wrong-version, corrupt, identity-mismatched or
+    sensitive record: a review is never re-armed from damaged state.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("staged review record is not an object")
+    try:
+        version = int(data.get("version"))
+    except (TypeError, ValueError):
+        version = None
+    if version != STAGED_REVIEW_VERSION:
+        raise ValueError(
+            f"unsupported staged review record version: {version!r}")
+    review_id = str(data.get("review_id") or "")
+    if not review_id:
+        raise ValueError("staged review record has no review_id")
+    items = [item for item in (data.get("files") or [])
+             if isinstance(item, dict)]
+    diffs = []
+    for item in items:
+        rows = [Row(**row) for row in (item.get("rows") or [])]
+        hunks = [Hunk(**h) for h in (item.get("hunks") or [])]
+        sel = item.get("hunk_selection")
+        try:
+            fd = FileDiff(
+                rel=str(item.get("rel") or ""),
+                rows=rows,
+                added=int(item.get("added") or 0),
+                removed=int(item.get("removed") or 0),
+                sha=str(item.get("sha") or ""),
+                after_text=str(item.get("after_text") or ""),
+                message=str(item.get("message") or ""),
+                renames_from=tuple(item.get("renames_from") or ()),
+                removed_source=bool(item.get("removed_source", False)),
+                deleted=bool(item.get("deleted", False)),
+                clauses=tuple(item.get("clauses") or ()),
+                hunks=hunks,
+                before_text=str(item.get("before_text") or ""),
+                hunk_selection=tuple(sel) if sel else None,
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"corrupt staged review record: {exc}") from exc
+        if is_sensitive_diff(fd):
+            raise ValueError(f"sensitive review path: {fd.rel}")
+        diffs.append(fd)
+    review = StagedReview(
+        review_id=review_id,
+        session_id=str(data.get("session_id") or ""),
+        task=str(data.get("task") or ""),
+        diffs=diffs,
+        writer=writer,
+        on_discard=on_discard,
+        partial_ok=bool(data.get("partial_ok", True)),
+        clause_texts=dict(data.get("clause_texts") or {}),
+        created_at=float(data.get("created_at") or 0.0),
+        expires_at=float(data.get("expires_at") or 0.0),
+    )
+    try:
+        review.revision = int(data.get("revision") or 1)
+    except (TypeError, ValueError):
+        review.revision = 1
+    review.root_task_id = str(data.get("root_task_id") or "")
+    review.accepted_hunks = {
+        str(k): list(v or ())
+        for k, v in (data.get("accepted_hunks") or {}).items()}
+    review.unaccepted = list(data.get("unaccepted") or ())
+    effect = data.get("effect")
+    review.effect_receipt = dict(effect) if isinstance(effect, dict) else None
+    for item in items:
+        if item.get("edited"):
+            rel = str(item.get("rel") or "")
+            text = item.get("hand_edit")
+            if rel and isinstance(text, str):
+                review.edits[rel] = text
+    status = str(data.get("status") or "")
+    if status and status != "pending":
+        outcome = str(data.get("outcome") or "")
+        review.outcome = outcome or (status if status in _STAGED_DECIDED
+                                     else "")
+        review.detail = str(data.get("detail") or "")
+        if review.outcome:
+            review.done.set()
+    return review
+
+
+def _disk_digest(p: Path) -> str:
+    """The LF-normalised text digest of a file, matching the preview-sha
+    convention (`Result.sha` / `FileDiff.sha`): a missing file hashes as the
+    empty text, and a CRLF/BOM file hashes as its normalised text (so a
+    Windows file never looks stale just because of its line endings)."""
+    try:
+        text, _ = fileio.read(p, errors="replace")
+    except FileNotFoundError:
+        return _sha("")
+    return _sha(text)
+
+
+def revalidate_staged_review(review, root) -> list[str]:
+    """The stale reasons for a review about to be applied (WP02).
+
+    Mirrors `write_files`' pass-one checks so a queue decision and the write
+    itself never disagree: an existing file whose LF-normalised digest is
+    neither the previewed base hash nor the proposed replacement hash, a
+    vanished previewed file, or a creation whose path now holds foreign
+    bytes. An empty list means the review may proceed; the writer re-checks
+    at the write boundary anyway.
+    """
+    root = Path(root)
+    EMPTY_SHA = _sha("")
+    stale: list[str] = []
+    for fd in review.diffs:
+        if getattr(fd, "removed_source", False):
+            continue
+        try:
+            p = security.resolve_safe_path(root, fd.rel)
+        except (security.SecurityError, OSError, ValueError):
+            stale.append(f"{fd.rel} (unreadable)")
+            continue
+        if not p.exists():
+            if fd.deleted:
+                continue         # the deletion's end state
+            if fd.sha and fd.sha != EMPTY_SHA:
+                stale.append(f"{fd.rel} (deleted)")
+            continue
+        digest = _disk_digest(p)
+        if digest not in (fd.sha, _sha(fd.after_text)):
+            stale.append(f"{fd.rel} (changed on disk)")
+        elif not fd.sha and digest != _sha(fd.after_text):
+            stale.append(f"{fd.rel} (created by something else)")
+    return stale
+
+
+def _recovered_record_state(review, root):
+    """`(state, landed)` for a pending durable record against the tree.
+
+    `state` is "clean" (every previewed base hash intact -- re-attachable),
+    "landed" (at least one proposed target state already exists -- the write
+    ran; `landed` lists the paths to reconcile) or "stale" (a file diverged
+    from its previewed base hash). Mirrors `write_files`' pass-one rules; a
+    deletion whose file is gone is the deletion's end state, not stale.
+    """
+    EMPTY_SHA = _sha("")
+    landed: list[str] = []
+    deleted_absent: list[str] = []
+    for fd in review.diffs:
+        if getattr(fd, "removed_source", False):
+            continue
+        try:
+            p = security.resolve_safe_path(root, fd.rel)
+        except (security.SecurityError, OSError, ValueError):
+            return "stale", []
+        if not p.exists():
+            if fd.deleted:
+                deleted_absent.append(fd.rel)
+                continue
+            if fd.sha and fd.sha != EMPTY_SHA:
+                return "stale", []
+            continue
+        try:
+            text, _ = fileio.read(p, errors="replace")
+        except OSError:
+            return "stale", []
+        digest = _sha(text)
+        if digest == fd.sha:
+            continue
+        if digest == _sha(fd.after_text):
+            landed.append(fd.rel)
+            continue
+        return "stale", []
+    if landed:
+        return "landed", landed + deleted_absent
+    return "clean", []
+
+
+def review_effect_id(review_id: str, rel: str) -> str:
+    """The deterministic accepted-effect id of one review-sign-off write.
+
+    Deriving the id from (review_id, path) alone makes a replayed or
+    reconciled acceptance re-record the SAME receipt instead of adding a new
+    one, so a path is never double-owned after a crash between the write and
+    the record update.
+    """
+    seed = f"{review_id}:{rel}"
+    return "ae_" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
+
+
+def _snapshot_review_images(root, diffs) -> dict:
+    """The exact pre-write bytes of every path a review sign-off can touch
+    (targets + rename sources); None = absent. Sensitive and unsafe paths are
+    skipped -- they never reach a review writer. Used to record effects at
+    the ACTUAL successful write boundary: only files the writer really
+    changed become effects, whatever the writer claims."""
+    out: dict[str, bytes | None] = {}
+    root = Path(root)
+    for fd in diffs:
+        if getattr(fd, "removed_source", False):
+            continue
+        rels = [getattr(fd, "rel", "")]
+        rels.extend(getattr(fd, "renames_from", ()) or ())
+        for rel in rels:
+            rel = str(rel or "").strip()
+            if not rel or Path(rel).is_absolute():
+                continue
+            try:
+                p = security.resolve_safe_path(root, rel)
+            except (security.SecurityError, OSError, ValueError):
+                continue
+            if security.is_sensitive_path(rel) or security.is_sensitive_path(p):
+                continue
+            try:
+                out[rel] = p.read_bytes() if p.is_file() else None
+            except OSError:
+                out[rel] = None
+    return out
+
+
+def _effect_metadata(review, rel: str) -> dict:
+    """The effect-receipt metadata of one accepted path (GUI parity)."""
+    return {
+        "review_id": str(getattr(review, "review_id", "") or ""),
+        "session_id": str(getattr(review, "session_id", "") or ""),
+        "thread_id": str(getattr(review, "thread_id", "") or ""),
+        "edited": rel in (getattr(review, "edits", None) or {}),
+        "accepted_hunks": (getattr(review, "accepted_hunks", None)
+                           or {}).get(rel),
+    }
+
+
+def _record_effects(root, review, effects) -> list[dict]:
+    """Record prepared effect receipts with the review's acceptance identity
+    (GUI WP00-U parity: acceptance_type "review", acceptance_id = review_id,
+    root_task_id preserved from the active effect run)."""
+    if not effects:
+        return []
+    from . import checkpoints
+    root = Path(root)
+    try:
+        ctx = checkpoints._peek_active_effect_run(root) or {}
+    except Exception:
+        ctx = {}
+    identity = {
+        "acceptance_type": "review",
+        "acceptance_id": review.review_id,
+        "root_task_id": str(getattr(review, "root_task_id", "")
+                            or ctx.get("root_task_id") or ""),
+        "task_id": str(ctx.get("task_id") or review.review_id),
+        "run_id": str(ctx.get("run_id") or review.review_id),
+    }
+    return checkpoints.record_accepted_effects(root, effects, **identity)
+
+
+def _record_review_effects(root, review, images) -> list[dict]:
+    """One accepted-effect receipt per path the successful writer ACTUALLY
+    changed (pre-image != post-image), recorded at the write boundary."""
+    root = Path(root)
+    effects: list[dict] = []
+    for rel, before in images.items():
+        try:
+            p = security.resolve_safe_path(root, rel)
+        except (security.SecurityError, OSError, ValueError):
+            continue
+        try:
+            after = p.read_bytes() if p.is_file() else None
+        except OSError:
+            continue
+        if before == after:
+            continue
+        effects.append({
+            "path": rel,
+            "before": before, "after": after,
+            "effect_id": review_effect_id(review.review_id, rel),
+            "sequence": len(effects) + 1,
+            "metadata": _effect_metadata(review, rel),
+        })
+    return _record_effects(root, review, effects)
+
+
+def _reconcile_recovered_effects(review, root, landed) -> list[dict]:
+    """Rebuild missing effect receipts from the record's own replacement data
+    when recovery finds the proposal's target state already on disk (the
+    write landed but its receipt/lifecycle update was lost). The pre-image is
+    the record's normalised before-text -- the exact original bytes are not
+    recoverable after the overwrite -- and only the paths recovery verified
+    as landed are recorded, so a partial state is never claimed as applied."""
+    root = Path(root)
+    landed_set = set(landed)
+    effects: list[dict] = []
+    for fd in review.diffs:
+        if getattr(fd, "removed_source", False):
+            continue
+        if fd.rel not in landed_set:
+            continue
+        before = getattr(fd, "before_text", "") or _before_from_rows(fd)
+        try:
+            p = security.resolve_safe_path(root, fd.rel)
+        except (security.SecurityError, OSError, ValueError):
+            continue
+        if fd.deleted:
+            if p.is_file():
+                continue
+            after: bytes | None = None
+        else:
+            try:
+                if not p.is_file():
+                    continue
+                after = p.read_bytes()
+            except OSError:
+                continue
+        effects.append({
+            "path": fd.rel,
+            "before": before.encode("utf-8"),
+            "after": after,
+            "effect_id": review_effect_id(review.review_id, fd.rel),
+            "sequence": len(effects) + 1,
+            "metadata": _effect_metadata(review, fd.rel),
+        })
+    return effects
 
 
 def hunk_clauses_for_file(fd: FileDiff,
@@ -1909,15 +2747,9 @@ def write_files(root: Path, diffs: list[FileDiff], backup_dir: Path | None):
     EMPTY_SHA = _sha("")
 
     def _digest(p: Path) -> str:
-        # Hash the same LF-normalised text the preview sha was recorded from.
-        # Hashing raw bytes here would make every CRLF file on Windows look
-        # "changed on disk" even though its text is identical.  A missing file
-        # is still reported as absent, not as an empty read.
-        try:
-            text, _ = fileio.read(p, errors="replace")
-        except FileNotFoundError:
-            return EMPTY_SHA
-        return _sha(text)
+        # Hash the same LF-normalised text the preview sha was recorded from
+        # (module-level `_disk_digest`, shared with the WP02 revalidation).
+        return _disk_digest(p)
 
     if not diffs:
         return False, ("Not written: this review contains no applicable "
