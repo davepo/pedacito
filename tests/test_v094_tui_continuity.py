@@ -8,7 +8,7 @@ import subprocess
 import pytest
 
 from pedacito import daemon, review, security
-from pedacito.tui import TuiSession, _display_width
+from pedacito.tui import Config, TuiSession, _display_width, run_tui
 from test_wp9316_control_steering import _make_session, daemon_server  # noqa: F401
 
 
@@ -106,6 +106,20 @@ def test_attachment_return_state_and_editor(tui, attached):
     assert (tui.input_buf, tui.cursor_pos) == ("remote draft", 2)
 
 
+@pytest.mark.parametrize("via_config", [False, True])
+def test_startup_attaches_before_first_command(tmp_path, daemon_server, monkeypatch,  # noqa: F811
+                                              via_config):
+    srv, info = daemon_server
+    monkeypatch.setenv("PEDACITO_CHECK_FOR_UPDATES", "0")
+    monkeypatch.setattr(daemon, "read_daemon_info", lambda state_dir=None: info)
+    sid = _make_session(info, srv, tmp_path)
+    cfg = Config()
+    cfg._attach_daemon = via_config
+    assert run_tui(tmp_path, cfg, attach_daemon=not via_config, initial_task="/pause",
+                   headless=True, stdin=io.StringIO(), stdout=io.StringIO()) == 0
+    assert srv.get_session(sid).control.paused
+
+
 def test_revision_targets_real_daemon_review_and_rejects_stale_base(tui, attached):
     ws = attached
     before, after = "answer = 1\n", "answer = 2\n"
@@ -114,24 +128,30 @@ def test_revision_targets_real_daemon_review_and_rejects_stale_base(tui, attache
     rows, added, removed, hunks = review.build_diff(before, after)
     diff = review.FileDiff("a.py", rows, added, removed, review._sha(before), after,
                            "edit", hunks=hunks, before_text=before)
-    queue = review.ReviewQueue(ws.session_id, root=root, durable=True)
-    try:
-        staged = queue.stage(task=ws.task, diffs=[diff], writer=lambda: (True, "ok"))
-        hid = review.hunk_id("a.py", hunks[0], before, after)
-        assert {"/control", "/hunks", "/revise-hunk"} <= set(tui._collect_slash_commands())
-        tui.handle_line("/hunks")
-        assert f"/revise-hunk {hid} 0" in tui.transcript[-1][1]
-        assert staged.review_id in tui.transcript[-1][1]
-        tui.handle_line(f"/revise-hunk {hid} 0 answer = 3")
-        tui.handle_line(f"/revise-hunk {hid} 0 answer = 4")
-        rev, = ws.control.take_hunk_revisions()
-        assert (rev["file"], rev["original"], rev["revised"]) == (
-            "a.py", after, "answer = 3")
-        assert "stale hunk revision" in tui.render_frame(100, 24)
-        assert (root / "a.py").read_text(encoding="utf8") == before
-        assert (tui.input_buf, tui.cursor_pos) == ("unsent draft", 4)
-    finally:
-        queue.close()
+    queue = ws.ctx.review_queue
+    staged = queue.stage(task=ws.task, diffs=[diff], writer=lambda: (True, "ok"))
+    hid = review.hunk_id("a.py", hunks[0], before, after)
+    assert {"/control", "/hunks", "/revise-hunk"} <= set(tui._collect_slash_commands())
+    tui.handle_line("/hunks")
+    assert f"/revise-hunk {hid} 0" in tui.transcript[-1][1]
+    assert staged.review_id in tui.transcript[-1][1]
+    assert "answer = 2" in tui.transcript[-1][1]
+
+    tui.handle_line(f"/revise-hunk {hid} 0 answer = 3")
+    rev, = ws.control.take_hunk_revisions()
+    assert (rev["hunk_id"], rev["file"], rev["original"], rev["revised"]) == (
+        hid, "a.py", before, "answer = 3")
+    assert queue.get(staged.review_id).diffs[0].after_text == "answer = 3\n"
+    tui.handle_line("/hunks")
+    assert f"/revise-hunk {hid} 1" in tui.transcript[-1][1]
+    assert "answer = 3" in tui.transcript[-1][1]
+
+    tui.handle_line(f"/revise-hunk {hid} 0 answer = 4")
+    assert "stale hunk revision" in tui.render_frame(100, 24)
+    assert not ws.control.take_hunk_revisions()
+    assert queue.get(staged.review_id).diffs[0].after_text == "answer = 3\n"
+    assert (root / "a.py").read_text(encoding="utf8") == before
+    assert (tui.input_buf, tui.cursor_pos) == ("unsent draft", 4)
 
 
 def test_git_index_hunk_is_revalidated_before_revision(tui):

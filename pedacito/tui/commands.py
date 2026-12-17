@@ -2361,18 +2361,33 @@ class CommandsMixin:
 
     def _staged_hunks(self, state):
         """Resolve only proposals belonging to the selected session/worktree."""
+        hunks = {}
+        if self._control_remote:
+            # Only the daemon can map a revised diff back to its stable ID.
+            # An empty target list is authoritative too.
+            for target in state.get("revision_targets") or ():
+                path = target["file"]
+                if security.is_sensitive_path(path):
+                    continue
+                source = f"review {target['review_id']} v{target['review_revision']}"
+                hunks[target["hunk_id"]] = (path, target["revised"], source,
+                                            target["base_revision"])
+            return hunks
+
         from .. import review, session_store
         sid = state.get("session_id") or self._store_sid or self._active_session_id
-        root = state.get("root") if self._control_remote else self.root
-        if not root:
-            raise ValueError("Session workspace unavailable")
-        root = Path(root)
+        root = self.root
         try:
             with session_store.SessionStore(root, read_only=True) as store:
                 pending = store.list_staged_reviews(sid, status="pending")
         except sqlite3.Error as exc:
             raise ValueError(f"Cannot inspect staged reviews: {exc}") from exc
-        hunks = {}
+
+        def add_local(hid, path, original, source):
+            history = state["hunks"].get(hid, [])
+            current = history[-1]["revised"] if history else original
+            hunks[hid] = (path, current, source, len(history))
+
         for row in pending:
             if row["expires_at"] and row["expires_at"] <= time.time():
                 continue
@@ -2383,7 +2398,7 @@ class CommandsMixin:
                 for hid, hunk in zip(file["hunk_ids"], file["hunks"]):
                     original = review._hunk_slice(
                         file["after_text"], hunk["b_start"], hunk["b_count"])
-                    hunks[hid] = (path, original, f"review {row['review_id']} v{row['revision']}")
+                    add_local(hid, path, original, f"review {row['review_id']} v{row['revision']}")
         if (root / ".git").exists():
             try:
                 diffs = gitops.status_hunks(root)["hunks"]
@@ -2396,7 +2411,7 @@ class CommandsMixin:
                     hid = hashlib.sha256(f"{path}\0{patch}".encode()).hexdigest()[:32]
                     original = "\n".join(line[1:] for line in patch.splitlines()[1:]
                                          if line.startswith(("+", " ")))
-                    hunks[hid] = (path, original, "Git index")
+                    add_local(hid, path, original, "Git index")
         return hunks
 
     def _show_staged_hunks(self, state):
@@ -2404,16 +2419,14 @@ class CommandsMixin:
         if not hunks:
             self._append("No staged hunks in this session. Stage a review or Git change first.")
             return
-        for hid, (path, original, source) in hunks.items():
-            history = state["hunks"].get(hid, [])
-            current = history[-1]["revised"] if history else original
-            self._append(f"{path} · {source} · base {len(history)}\n"
+        for hid, (path, current, source, base) in hunks.items():
+            self._append(f"{path} · {source} · base {base}\n"
                          f"{safety.scrub(current)[:500] or '(deletion)'}\n"
-                         f"/revise-hunk {hid} {len(history)} REPLACEMENT")
+                         f"/revise-hunk {hid} {base} REPLACEMENT")
 
     def _bind_staged_hunk(self, state, payload, *, explicit_control=False):
-        # Re-read the content-derived ID at submit time. Restaging invalidates
-        # the old target; the owner still checks the control and hunk versions.
+        # Revalidate local content IDs, but leave the submitted base and the
+        # daemon's preimage from control_ui.command intact for owner validation.
         hid = payload["hunk_id"]
         staged = self._staged_hunks(state)
         target = staged.get(hid)
@@ -2425,9 +2438,9 @@ class CommandsMixin:
                     and not re.fullmatch("[0-9a-f]{32}", hid)):
                 return
             raise ValueError("Unknown or stale staged hunk. Use /hunks to refresh.")
-        path, original, _source = target
+        path, current, _source, _base = target
         payload["file"] = path
-        payload.setdefault("original", original)
+        payload.setdefault("original", current)
 
     # --- dispatch ----------------------------------------------------------
     def handle_line(self, line: str) -> bool:
