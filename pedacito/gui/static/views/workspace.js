@@ -1566,7 +1566,7 @@ function pollServerAfterRestart() {
   const started = Date.now();
   const poll = () => {
     PDC.api('/api/state').then((j) => {
-      if (j && j._status === 200) {
+      if (j && j._status === 200 && !(j.update_run && j.update_run.ok)) {
         window.location.reload();
         return;
       }
@@ -1618,19 +1618,19 @@ function UpdateBanner() {
     if (S.ui.restarting) return;
     S.ui.restarting = true;
     emit();
-    PDC.api('/api/update/restart', {}).then((j) => {
-      if (!j || !j.ok) {
-        S.ui.restarting = false;
-        emit();
-        PDC.toast((j && j.detail) || 'Could not restart.', true);
-        return;
-      }
-      beginRestarting();
-    }).catch(() => {
-      // POSIX re-exec closes the HTTP socket before the new process listens;
-      // treat that expected disconnect as a restart in progress.
-      beginRestarting();
-    });
+    const failed = (j) => {
+      S.ui.restarting = false;
+      emit();
+      PDC.toast((j && j.detail) || 'Could not restart.', true);
+    };
+    PDC.api('/api/update/restart', { prepare: true }).then((j) => {
+      if (!j || !j.ok) return failed(j);
+      if (!j.confirm) return beginRestarting(); // Windows already spawned.
+      // Only the confirmation can lose its socket to a successful exec.
+      return PDC.api('/api/update/restart', { confirm: j.confirm }).then(
+        (result) => result && result.ok ? beginRestarting() : failed(result),
+        beginRestarting);
+    }).catch(() => failed());
   };
   const stopUpgrade = () => {
     PDC.api('/api/update/cancel', {}).then((j) => {
