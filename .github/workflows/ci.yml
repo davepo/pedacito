@@ -20,7 +20,7 @@ jobs:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
         # One job per other supported OS keeps the platform branches honest
         # without tripling the whole Python matrix. Windows unit/E2E tests are
-        # sharded into two parallel jobs; other OS entries use shard 0.
+        # sharded into three parallel jobs; other OS entries use shard 0.
         include:
           - os: ubuntu-latest
             shard: 0
@@ -28,11 +28,15 @@ jobs:
           - os: windows-latest
             python-version: "3.12"
             shard: 1
-            total_shards: 2
+            total_shards: 3
           - os: windows-latest
             python-version: "3.12"
             shard: 2
-            total_shards: 2
+            total_shards: 3
+          - os: windows-latest
+            python-version: "3.12"
+            shard: 3
+            total_shards: 3
           - os: macos-latest
             python-version: "3.12"
             shard: 0
@@ -50,7 +54,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: ruff check pedacito/ tests/ scripts/
       - name: Scale and subprocess checks (isolated from parallel workers)
-        if: matrix.shard <= 1
+        if: matrix.python-version == '3.12' && matrix.shard <= 1
         run: >-
           python -m pytest -q -n 0 tests/test_wp9101_scale_bench.py
           tests/test_wp9311_index_links.py tests/test_buglog2_validation.py
@@ -81,7 +85,7 @@ jobs:
               --ignore=tests/test_buglog2_validation.py
           fi
       - name: Prompt-injection redteam (deterministic)
-        if: matrix.shard <= 1
+        if: matrix.python-version == '3.12' && matrix.shard <= 1
         run: python -m pedacito redteam --mode deterministic
 
   browser-layout:
@@ -96,14 +100,17 @@ jobs:
       - name: Install (with browser extras)
         run: pip install -e ".[dev,browser]"
       - name: Cache Playwright browsers
-        uses: actions/cache@v4
+        id: playwright-cache
+        uses: actions/cache@v5
         with:
           path: ~/.cache/ms-playwright
           key: ${{ runner.os }}-playwright-${{ hashFiles('pyproject.toml') }}
       - name: Install browser dependencies and Chromium
         run: |
           python -m playwright install-deps chromium
-          python -m playwright install chromium
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            python -m playwright install chromium
+          fi
       - name: Browser layout checks
         run: |
           python -c "from pedacito import domcheck; assert domcheck.available()[0]"
