@@ -2645,6 +2645,13 @@ def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None) -> dict:
         card["recipe"] = recipe
     if isinstance(vision, bool):
         card["vision"] = vision
+    # WP-9317 P1: the versioned compatibility fingerprint rides on the image
+    # card too (best-effort, data-only).
+    try:
+        from . import inference_opt
+        card["compat"] = inference_opt.compatibility_diagnostics(cfg)
+    except Exception:
+        pass
     try:
         save_card(card)
     except OSError:
@@ -3156,6 +3163,18 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
                 f"decode {decode:.1f} tok/s")
     if thinking_fields:
         card.update(thinking_fields)
+    # WP-9317 P1: the versioned compatibility fingerprint and data-only
+    # diagnostics ride on the card, so a saved recommendation (the choices
+    # above) can be re-validated later with
+    # `inference_opt.recommendation_status` -- a model or template change
+    # behind the same endpoint flips the digest and invalidates it.
+    # Best-effort: a failure here never breaks calibration.
+    try:
+        from . import inference_opt
+        card["compat"] = inference_opt.compatibility_diagnostics(
+            cfg, info=info, thinking=thinking_fields or None)
+    except Exception:
+        pass
     return card
 
 
@@ -3465,7 +3484,17 @@ def micro_calibrate(client, cfg, *, verbose: bool = False) -> dict:
     fp = card_fingerprint(info, cfg)
     if fp.get("size_bytes"):
         measured["size_bytes"] = fp["size_bytes"]
+    # WP-9317 P1: the versioned compatibility fingerprint rides on the
+    # Tier-0 result too (best-effort, data-only).
+    compat: dict = {}
+    try:
+        from . import inference_opt
+        compat = inference_opt.compatibility_diagnostics(
+            cfg, info=info, thinking=thinking or None)
+    except Exception:
+        pass
     return {"measured": measured, "thinking": thinking, "fingerprint": fp,
+            "compat": compat,
             "info": info, "seconds": round(time.time() - t0, 2),
             "probes": probes, "chats_ok": chats_ok}
 
@@ -3529,7 +3558,10 @@ def auto_micro_calibrate(cfg, client=None, *, verbose: bool = False) -> dict | N
                 "ts": time.time(), "model": cfg.model, "url": cfg.base_url,
                 "measured": measured, "choices": choices, "notes": [],
                 "repeats": 1, "seconds": micro.get("seconds", 0.0),
-                "tier": 0, "fingerprint": micro.get("fingerprint") or {}}
+                "tier": 0, "fingerprint": micro.get("fingerprint") or {},
+                # WP-9317 P1: the versioned compatibility fingerprint from the
+                # Tier-0 probe rides on the card (data-only).
+                "compat": micro.get("compat") or {}}
         if thinking:
             card.update(thinking)
         save_card(card)

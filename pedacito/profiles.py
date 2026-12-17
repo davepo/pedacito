@@ -294,6 +294,40 @@ def list_profiles(cfg) -> list[dict]:
             # H5-03: even a hosted (or otherwise out-of-band) profile shows the
             # resolved context when its card or profile pin names one.
             rec["context_fits"] = ctx_fallback
+        # WP-9317 P1: a data-only compatibility fingerprint for the row, so a
+        # saved role recommendation can be re-validated later with
+        # `inference_opt.recommendation_status` -- a model or template change
+        # behind the same endpoint flips the digest and invalidates it.
+        try:
+            from types import SimpleNamespace
+            from . import inference_opt
+            row_probe = SimpleNamespace(
+                base_url=base_url,
+                model=model,
+                model_quant=body.get(
+                    "model_quant", getattr(cfg, "model_quant", "") or ""),
+                server_kind=body.get(
+                    "server_kind", getattr(cfg, "server_kind", "") or ""),
+                chat_template=body.get(
+                    "chat_template", getattr(cfg, "chat_template", "") or ""),
+                template=body.get("template", "") or "",
+                context_tokens=body.get(
+                    "context_tokens", getattr(cfg, "context_tokens", 0) or 0),
+                vram_gb=vram,
+                model_size_bytes=size_bytes,
+                k_cache_quant=body.get(
+                    "k_cache_quant", getattr(cfg, "k_cache_quant", "") or ""),
+                v_cache_quant=body.get(
+                    "v_cache_quant", getattr(cfg, "v_cache_quant", "") or ""),
+                kv_cache_bytes_per_token=body.get(
+                    "kv_cache_bytes_per_token",
+                    getattr(cfg, "kv_cache_bytes_per_token", 0) or 0),
+            )
+            rec["compat"] = inference_opt.compatibility_diagnostics(
+                row_probe,
+                card=card if isinstance(card, dict) else None)
+        except Exception:
+            rec["compat"] = {}
         out.append(rec)
     return out
 
@@ -414,6 +448,17 @@ def recommend(profiles: list[dict]) -> dict:
         conf = _confidence(next(p for p in profiles if p["name"] == rec["name"]))
         if conf:
             rec["reason"] += f" -- {conf}"
+
+    # WP-9317 P1: the picked profile's compatibility digest rides on the
+    # recommendation, so a later `recommendation_status` call can invalidate
+    # it when the model or template behind the same endpoint changed.
+    for role, rec in recs.items():
+        if not rec or not rec.get("name"):
+            continue
+        row = next((p for p in profiles if p.get("name") == rec["name"]), None)
+        digest = str(((row or {}).get("compat") or {}).get("digest") or "")
+        if digest:
+            rec["compat_digest"] = digest
     return recs
 
 
