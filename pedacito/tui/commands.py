@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import copy
 import difflib
+import hashlib
 import os
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -48,7 +50,8 @@ from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _FILES_LIMIT
 if "/create-skill" not in _tui_common._SLASH_COMMANDS:
     _tui_common._SLASH_COMMANDS.append("/create-skill")
 for _chat_cmd in ("/ask", "/how", "/chat-mode", "/resume", "/copy", "/auth",
-                  "/ignore", "/bell", "/think-view", "/agents"):
+                  "/ignore", "/bell", "/think-view", "/agents",
+                  "/control", "/hunks", "/revise-hunk", "/steer", "/pause"):
     if _chat_cmd not in _tui_common._SLASH_COMMANDS:
         _tui_common._SLASH_COMMANDS.append(_chat_cmd)
 for _prefix, _completion in (("/as", "/ask "),
@@ -88,7 +91,9 @@ Pedacito TUI commands
   /control [attach ID|local|status]  inspect session controls and pending commands
   /control steer TEXT | queue-next TEXT | pause | resume | cancel
   /control branch NAME CHECKPOINT | compare A B | retry STRATEGY
-  /control revise-hunk ID BASE REPLACEMENT | update-criteria TEXT
+  /hunks                    list staged review and Git hunk IDs and bases
+  /revise-hunk ID BASE REPLACEMENT  request a revision at the next step
+  /control update-criteria TEXT
   /auto-delegate [on|off]   specialist auto-delegation on/off
                             (/auto-route is the compatibility alias)
   /hybrid [off | PROVIDER MODEL]
@@ -296,6 +301,9 @@ Comandos de Pedacito TUI
                             se cumpla, con puertas deterministas y presupuesto
   /plan [OBJETIVO|execute]  revisar el diff del plan o ejecutar el plan revisado
   /plan clear               archivar y eliminar el plan activo (U-05)
+  /control [attach ID|local|status]  supervisar la sesión y ver sus controles
+  /hunks                    listar cambios preparados, sus ID y bases
+  /revise-hunk ID BASE TEXTO  solicitar una revisión en el siguiente paso
   /ask PREGUNTA             preguntas y respuestas de solo lectura sobre el
                             código (sin ediciones)
   /chat-mode [MODO]         modo del compositor unificado: auto-route (por
@@ -2351,6 +2359,76 @@ class CommandsMixin:
             lines.append(i18n.t("tui.files.hidden", lang=self.lang, n=hidden))
         self._append("\n".join(lines), "system")
 
+    def _staged_hunks(self, state):
+        """Resolve only proposals belonging to the selected session/worktree."""
+        from .. import review, session_store
+        sid = state.get("session_id") or self._store_sid or self._active_session_id
+        root = state.get("root") if self._control_remote else self.root
+        if not root:
+            raise ValueError("Session workspace unavailable")
+        root = Path(root)
+        try:
+            with session_store.SessionStore(root, read_only=True) as store:
+                pending = store.list_staged_reviews(sid, status="pending")
+        except sqlite3.Error as exc:
+            raise ValueError(f"Cannot inspect staged reviews: {exc}") from exc
+        hunks = {}
+        for row in pending:
+            if row["expires_at"] and row["expires_at"] <= time.time():
+                continue
+            for file in row["record"].get("files", []):
+                path = file["rel"]
+                if security.is_sensitive_path(path):
+                    continue
+                for hid, hunk in zip(file["hunk_ids"], file["hunks"]):
+                    original = review._hunk_slice(
+                        file["after_text"], hunk["b_start"], hunk["b_count"])
+                    hunks[hid] = (path, original, f"review {row['review_id']} v{row['revision']}")
+        if (root / ".git").exists():
+            try:
+                diffs = gitops.status_hunks(root)["hunks"]
+            except gitops.GitOpsError as exc:
+                raise ValueError(f"Cannot inspect Git index: {exc}") from exc
+            for path, changes in diffs.items():
+                if security.is_sensitive_path(path):
+                    continue
+                for patch in re.split(r"(?m)(?=^@@ -)", changes["staged"])[1:]:
+                    hid = hashlib.sha256(f"{path}\0{patch}".encode()).hexdigest()[:32]
+                    original = "\n".join(line[1:] for line in patch.splitlines()[1:]
+                                         if line.startswith(("+", " ")))
+                    hunks[hid] = (path, original, "Git index")
+        return hunks
+
+    def _show_staged_hunks(self, state):
+        hunks = self._staged_hunks(state)
+        if not hunks:
+            self._append("No staged hunks in this session. Stage a review or Git change first.")
+            return
+        for hid, (path, original, source) in hunks.items():
+            history = state["hunks"].get(hid, [])
+            current = history[-1]["revised"] if history else original
+            self._append(f"{path} · {source} · base {len(history)}\n"
+                         f"{safety.scrub(current)[:500] or '(deletion)'}\n"
+                         f"/revise-hunk {hid} {len(history)} REPLACEMENT")
+
+    def _bind_staged_hunk(self, state, payload, *, explicit_control=False):
+        # Re-read the content-derived ID at submit time. Restaging invalidates
+        # the old target; the owner still checks the control and hunk versions.
+        hid = payload["hunk_id"]
+        staged = self._staged_hunks(state)
+        target = staged.get(hid)
+        if target is None:
+            # Older daemon owners support named control-plane hunks without
+            # a local review store. Preserve their explicit /control protocol,
+            # but never fall back after a staged (content-derived) ID goes stale.
+            if (explicit_control and self._control_remote and not staged
+                    and not re.fullmatch("[0-9a-f]{32}", hid)):
+                return
+            raise ValueError("Unknown or stale staged hunk. Use /hunks to refresh.")
+        path, original, _source = target
+        payload["file"] = path
+        payload.setdefault("original", original)
+
     # --- dispatch ----------------------------------------------------------
     def handle_line(self, line: str) -> bool:
         """Handle one prompt line. Returns False when the session should end."""
@@ -2373,9 +2451,9 @@ class CommandsMixin:
         arg = parts[1].strip() if len(parts) > 1 else ""
         if cmd == "control":
             action, _, text = arg.partition(" ")
-            self._control_action(action or "status", text)
+            self._control_action(action or "status", text, explicit_control=True)
             return
-        if cmd in ("steer", "queue-next", "pause", "cancel",
+        if cmd in ("steer", "queue-next", "pause", "cancel", "hunks",
                    "retry", "revise-hunk", "compare") or (
                 cmd == "resume" and not arg and (
                     self._control_remote or self._local_control().paused)):
@@ -2435,6 +2513,9 @@ class CommandsMixin:
             self._mouse_command(arg)
             return
         if cmd in ("status", "telemetry"):
+            if self._control_remote and not arg:
+                self._control_action("status")
+                return
             self._append(self.status_report(route_prompt=arg), "system")
             return
         if cmd == "security":
@@ -2675,7 +2756,7 @@ class CommandsMixin:
             self._last_model_warning = ""
             self._sr_seen_keys = set()
             self.sidebar_scroll_offset = 0
-            self.scroll_offset = 0
+            self.scroll_to_bottom()
             self._scroll_seen_total = 0
             self._scroll_seen_width = 0
             self._append(i18n.t("tui.transcript_cleared", lang=self.lang),
@@ -2692,6 +2773,8 @@ class CommandsMixin:
         return self.handle_line(line)
 
     def status_report(self, *, route_prompt: str = "") -> str:
+        if self._control_remote and not route_prompt:
+            return self._control_report(self._control_snapshot or {})
         # F-09: `/status <prompt>` routes that prompt through the same
         # three-tier intent router a real turn uses (semantic when configured,
         # heuristic otherwise) and records its telemetry, so the table below
@@ -2814,6 +2897,11 @@ class CommandsMixin:
                     f"{_as_int(row.get('cached_tokens')):>8,} cached")
         else:
             lines.append(f"    {tr('no_calls')}")
+        if self.last_run_failure or self._perm_waiting or self._control_planes or self._prompt_queue:
+            state = self._local_snapshot()
+            if (state["pending_approvals"] or state["blockers"] or state["paused"]
+                    or state["pending"] or state["queued"]):
+                lines.extend(self._control_lines(state))
         return "\n".join(lines)
 
     def _router_status_lines(self, tr, *, decision=None) -> list[str]:
@@ -3284,7 +3372,6 @@ class CommandsMixin:
         else:
             try:
                 target = max(0, min(self.max_scroll(), int(action)))
-                self.scroll_offset = target
             except ValueError:
                 self._append("Usage: /scroll up|down|top|bottom|N", "error")
                 return
@@ -3292,11 +3379,12 @@ class CommandsMixin:
                      f"(live bottom = 0)", "system")
         # The receipt itself must not perturb the requested scripted position.
         if action == "top":
-            self.scroll_offset = self.max_scroll()
+            self.scroll_to_top()
         elif action in ("bottom", "live"):
-            self.scroll_offset = 0
+            self.scroll_to_bottom()
         elif action not in ("sidebar-up", "sidebar-down"):
-            self.scroll_offset = max(0, min(self.max_scroll(), int(target)))
+            self.scroll_to_bottom()
+            self.scroll_transcript(target)
 
     def _mouse_command(self, arg: str) -> None:
         value = arg.strip().lower()
@@ -6525,7 +6613,7 @@ class CommandsMixin:
         self.transcript = []
         self.activity = []
         self.modified = []
-        self.scroll_offset = 0
+        self.scroll_to_bottom()
         self.sidebar_scroll_offset = 0
         self._scroll_seen_total = 0
         self._scroll_seen_width = 0

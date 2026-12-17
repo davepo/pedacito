@@ -618,6 +618,16 @@ class InputMixin:
 
     def _submit_input(self) -> bool:
         line = self.input_buf.strip()
+        # A decision can arrive while the main loop is reading Enter. Don't
+        # consume the draft or send it to the steering inbox in that window.
+        if self._perm_waiting or self._modal_ready.is_set():
+            return not self._quit
+        if not line.startswith("/") or line.startswith(("/steer ", "/control steer ")):
+            state = self._control_snapshot
+            if not self._control_remote and self._task_running:
+                state = self._local_snapshot()
+            if self._control_blocked(state):
+                return not self._quit
         self.input_buf = ""
         self.cursor_pos = 0
         self.picker_open = False
@@ -629,7 +639,7 @@ class InputMixin:
         self.slash_popup_index = 0
         self._slash_popup_scroll = 0
         self._slash_popup_navigated = False
-        self.scroll_offset = 0
+        self.scroll_to_bottom()
         self.sidebar_scroll_offset = 0
         self._history_pos = len(self.command_history)
         self._history_draft = ""
@@ -642,7 +652,8 @@ class InputMixin:
         self._last_sent_input = line
         # TUI-01: a line typed while a task runs steers mid-run instead of
         # dispatching a competing task.
-        if getattr(self, "_task_running", False) and self.interactive:
+        if (not line.startswith("/") and getattr(self, "_task_running", False)
+                and self.interactive):
             self._steer_line(line)
             self._dirty = True
             return not self._quit
@@ -996,12 +1007,13 @@ class InputMixin:
           - `"tool_card:<id>"`: toggles expand/collapse on a tool-call card row
           - `"scrollbar_up"` / `"scrollbar_down"`: clicks near the transcript right edge
         """
-        width, height = self._size()
+        metrics = self._layout_metrics()
+        width = metrics["width"]
         col = max(1, int(col))
         row = max(1, int(row))
-        show_sidebar = self._show_sidebar(width)
-        side_width = min(46, max(32, width // 3)) if show_sidebar else 0
-        left_width = (width - side_width - 1) if show_sidebar else width
+        show_sidebar = metrics["show_sidebar"]
+        side_width = metrics["side_width"]
+        left_width = metrics["left_width"]
 
         # Header line 2 (1-based row 2): [EN|es] language badge & sidebar toggle
         if row == 2:
@@ -1023,9 +1035,9 @@ class InputMixin:
                 self._dirty = True
                 return "sidebar_toggle"
 
-        body_top = 3
-        body_h = self._body_height(height)
-        body_bottom = body_top + body_h - 1
+        body_top = metrics["body_top"]
+        body_h = metrics["body_height"]
+        body_bottom = metrics["body_bottom"]
         if not (body_top <= row <= body_bottom):
             return None
 
@@ -1068,8 +1080,8 @@ class InputMixin:
         if row == body_top:
             return "transcript_header"
         t_row_idx = row - (body_top + 1)
-        t_height = max(1, body_h - 1)
-        t_width = left_width - 1
+        t_height = metrics["transcript_viewport_height"]
+        t_width = metrics["transcript_width"]
 
         # Rightmost column of transcript pane acts as a clickable scrollbar
         if col in (left_width, left_width + 1):
@@ -1345,7 +1357,7 @@ class InputMixin:
         elif key == "END":
             _start, end = self._line_bounds()
             self.cursor_pos = end
-            self.scroll_offset = 0
+            self.scroll_to_bottom()
             self.sidebar_scroll_offset = 0
             self._sync_picker()
             self._dirty = True
