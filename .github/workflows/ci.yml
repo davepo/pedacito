@@ -34,10 +34,15 @@ jobs:
       - name: Lint (ruff)
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: ruff check pedacito/ tests/ scripts/
-      - name: Scale benchmark (isolated from parallel workers)
-        run: python -m pytest -q -n 0 tests/test_wp9101_scale_bench.py
+      - name: Scale and subprocess checks (isolated from parallel workers)
+        run: >-
+          python -m pytest -q -n 0 tests/test_wp9101_scale_bench.py
+          tests/test_wp9311_index_links.py tests/test_buglog2_validation.py
       - name: Unit + fake-server end-to-end tests
-        run: python -m pytest -q -o faulthandler_timeout=120 --ignore=tests/test_wp9101_scale_bench.py
+        run: >-
+          python -m pytest -q -o faulthandler_timeout=120
+          --ignore=tests/test_wp9101_scale_bench.py
+          --ignore=tests/test_wp9311_index_links.py --ignore=tests/test_buglog2_validation.py
       - name: Prompt-injection redteam (deterministic)
         run: python -m pedacito redteam --mode deterministic
       - name: Browser layout checks

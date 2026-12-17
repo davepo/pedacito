@@ -187,9 +187,7 @@ def _ok_body(text="ok", tool_calls=None):
 # =============================================================================
 
 
-def test_chat_single_retry_owner_exact_request_count(fault_server, monkeypatch):
-    sleeps = []
-    monkeypatch.setattr("pedacito.llm.time.sleep", sleeps.append)
+def test_chat_single_retry_owner_exact_request_count(fault_server, monkeypatch, fake_clock):
     monkeypatch.setattr("pedacito.llm.random.uniform", lambda a, b: 0.0)
     fault_server.plan = [
         {"kind": "http", "status": 429,
@@ -202,7 +200,7 @@ def test_chat_single_retry_owner_exact_request_count(fault_server, monkeypatch):
     out = LLMClient(cfg).chat([{"role": "user", "content": "hi"}], 20)
     assert out == "ok after 429"
     assert fault_server.calls == 2           # exactly one retry, zero nesting
-    assert sleeps and sum(sleeps) == pytest.approx(2.0, abs=0.01)
+    assert fault_server.times[1] - fault_server.times[0] == pytest.approx(2.0, abs=0.01)
 
 
 def test_chat_turn_single_retry_owner_exact_request_count(fault_server, monkeypatch):
