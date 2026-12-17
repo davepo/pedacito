@@ -830,7 +830,9 @@ def create_checkpoint(root, label: str, mode: str = "task",
                       parent_id: str | None = None,
                       wal_id: str = "",
                       require_complete: bool = False,
-                      content_addressed: bool = True) -> dict:
+                      content_addressed: bool = True,
+                      root_task_id: str = "",
+                      metadata: dict | None = None) -> dict:
     """Snapshot the tracked workspace and append one checkpoint.
 
     `parent_id` defaults to the active head, which makes the normal case a
@@ -1022,7 +1024,13 @@ def create_checkpoint(root, label: str, mode: str = "task",
                 "file_count": len(changed),
                 "changed_file_count": len(changed),
                 "snapshot_file_count": len(copied),
+                # Root-task attribution (WP-9314 / Slice 14C): lets a
+                # multi-run undo collect every checkpoint belonging to one
+                # durable root task without guessing from labels.
+                "root_task_id": str(root_task_id or ""),
             }
+            if metadata:
+                entry["metadata"] = dict(metadata)
             if branch_created:
                 entry["branch"] = True
             data["checkpoints"].append(entry)
@@ -1042,7 +1050,8 @@ def create_checkpoint(root, label: str, mode: str = "task",
         return dict(entry)
 
 
-def _baseline_checkpoint_strict(root, label: str, mode: str) -> dict:
+def _baseline_checkpoint_strict(root, label: str, mode: str,
+                                root_task_id: str = "") -> dict:
     """`ensure_baseline` without swallowing a snapshot failure."""
     with _ckpt_index_lock(root):
         data = _load_index(root)
@@ -1052,14 +1061,15 @@ def _baseline_checkpoint_strict(root, label: str, mode: str) -> dict:
                 return dict(entry)
             raise CheckpointError(
                 "the active checkpoint head is missing from index.json")
-    return create_checkpoint(root, label, mode=mode, require_complete=True)
+    return create_checkpoint(root, label, mode=mode, require_complete=True,
+                             root_task_id=root_task_id)
 
 
 _LAST_CHECKPOINT_ERROR: BaseException | None = None
 
 
 def ensure_baseline(root, label: str = "baseline",
-                    mode: str = "task") -> dict | None:
+                    mode: str = "task", root_task_id: str = "") -> dict | None:
     """Record the pre-run baseline only when no checkpoint exists yet.
 
     Returns the baseline entry (existing or newly created), or None when the
@@ -1067,7 +1077,7 @@ def ensure_baseline(root, label: str = "baseline",
     """
     global _LAST_CHECKPOINT_ERROR
     try:
-        return _baseline_checkpoint_strict(root, label, mode)
+        return _baseline_checkpoint_strict(root, label, mode, root_task_id)
     except (OSError, CheckpointError) as exc:
         _LAST_CHECKPOINT_ERROR = exc
         return None
@@ -1118,7 +1128,8 @@ def _probe_checkpoint_storage_writable(root) -> None:
 
 
 def _ensure_pre_run_checkpoint_strict(root, label: str, mode: str,
-                                      wal_id: str) -> dict:
+                                      wal_id: str,
+                                      root_task_id: str = "") -> dict:
     """The failing body of `ensure_pre_run_checkpoint` (raises on error)."""
     with _ckpt_index_lock(root):
         if not wal_id:
@@ -1141,14 +1152,16 @@ def _ensure_pre_run_checkpoint_strict(root, label: str, mode: str,
                         _probe_checkpoint_storage_writable(root)
                         return dict(head)
         entry = create_checkpoint(root, label, mode=mode, wal_id=wal_id,
-                                  require_complete=True)
+                                  require_complete=True,
+                                  root_task_id=root_task_id)
         _mark_pre_run(root, str(entry.get("id") or ""))
         entry["pre_run"] = True
         return entry
 
 
 def ensure_pre_run_checkpoint(root, label: str = "pre-run",
-                              mode: str = "task", wal_id: str = "") -> dict | None:
+                              mode: str = "task", wal_id: str = "",
+                              root_task_id: str = "") -> dict | None:
     """Record a pre-run checkpoint that ALWAYS matches the live workspace.
 
     Unlike :func:`ensure_baseline` (which only snapshots when no checkpoint
@@ -1170,7 +1183,8 @@ def ensure_pre_run_checkpoint(root, label: str = "pre-run",
     """
     global _LAST_CHECKPOINT_ERROR
     try:
-        return _ensure_pre_run_checkpoint_strict(root, label, mode, wal_id)
+        return _ensure_pre_run_checkpoint_strict(
+            root, label, mode, wal_id, root_task_id=root_task_id)
     except (OSError, CheckpointError) as exc:
         _LAST_CHECKPOINT_ERROR = exc
         return None
@@ -1192,7 +1206,8 @@ def _checkpoint_required_message(action: str, exc: BaseException,
 def acquire_pre_run_checkpoint(root, label: str = "pre-run", *,
                                mode: str = "task", wal_id: str = "",
                                enabled: bool = True, baseline: bool = False,
-                               require: bool = True, on_error=None) -> dict | None:
+                               require: bool = True, on_error=None,
+                               root_task_id: str = "") -> dict | None:
     """The ONE front-door helper for a pre-run checkpoint (W059).
 
     When ``enabled`` is false (``checkpoints = false``), returns None and the
@@ -1210,10 +1225,12 @@ def acquire_pre_run_checkpoint(root, label: str = "pre-run", *,
     try:
         _LAST_CHECKPOINT_ERROR = None
         if baseline:
-            entry = ensure_baseline(root, label, mode=mode)
+            entry = ensure_baseline(root, label, mode=mode,
+                                    root_task_id=root_task_id)
         else:
             entry = ensure_pre_run_checkpoint(
-                root, label, mode=mode, wal_id=wal_id)
+                root, label, mode=mode, wal_id=wal_id,
+                root_task_id=root_task_id)
         if entry is None:
             cause = _LAST_CHECKPOINT_ERROR
             raise (cause if cause is not None else CheckpointError(
@@ -1245,7 +1262,7 @@ def record_checkpoint(root, label: str, *, mode: str = "task",
                       wal_id: str = "", enabled: bool = True,
                       require_complete: bool = False,
                       prefix: str = "checkpoint",
-                      on_error=None) -> dict | None:
+                      on_error=None, root_task_id: str = "") -> dict | None:
     """Best-effort post-run checkpoint through one shared error boundary.
 
     Unlike a pre-run checkpoint, a post-run failure does not block a run whose
@@ -1257,7 +1274,8 @@ def record_checkpoint(root, label: str, *, mode: str = "task",
         return None
     try:
         entry = create_checkpoint(root, label, mode=mode, wal_id=wal_id,
-                                  require_complete=require_complete)
+                                  require_complete=require_complete,
+                                  root_task_id=root_task_id)
         if not isinstance(entry, dict) or not entry.get("id"):
             raise CheckpointError(
                 "checkpoint creation returned no checkpoint id")
@@ -1297,7 +1315,8 @@ def _mark_pre_run(root, checkpoint_id: str) -> None:
 
 def record_cancelled_checkpoint(root, label: str = "cancelled run",
                                 mode: str = "cancelled",
-                                wal_id: str = "") -> dict | None:
+                                wal_id: str = "",
+                                root_task_id: str = "") -> dict | None:
     """Record a `cancelled` partial-edit checkpoint after a run is interrupted
     mid-write (WP-9103.6).
 
@@ -1321,7 +1340,8 @@ def record_cancelled_checkpoint(root, label: str = "cancelled run",
     live = dict(iter_workspace_files(root))
     if not _changed_paths(head_map, live):
         return None
-    return create_checkpoint(root, label, mode=mode, wal_id=wal_id)
+    return create_checkpoint(root, label, mode=mode, wal_id=wal_id,
+                             root_task_id=root_task_id)
 
 
 class CheckpointList(list):
@@ -1807,7 +1827,491 @@ def _selective_undo_files(root, head_entry: dict, target_id: str) -> list[str]:
     return sorted(set(_changed_paths(target_map, head_map)))
 
 
-def undo_last_run(root, force: bool = False, selective: bool = False) -> dict:
+def _checkpoint_root_task_id(entry: dict) -> str:
+    """Best-effort root-task identity stored on a checkpoint entry."""
+    if not isinstance(entry, dict):
+        return ""
+    for key in ("root_task_id", "task_root_id", "root_task"):
+        val = entry.get(key)
+        if isinstance(val, dict):
+            val = (val.get("root_task_id") or val.get("id")
+                   or val.get("task_id") or "")
+        text = str(val or "").strip()
+        if text:
+            return text
+    meta = entry.get("metadata")
+    if isinstance(meta, dict):
+        for key in ("root_task_id", "task_root_id"):
+            text = str(meta.get(key) or "").strip()
+            if text:
+                return text
+    return ""
+
+
+def _verify_checkpoint_for_undo(root: Path, checkpoint_id: str) -> tuple[bool, str]:
+    """Fail-closed snapshot integrity check used before a multi-run undo."""
+    try:
+        snap = _checkpoint_snapshot_map(root, checkpoint_id)
+    except (CheckpointError, OSError, ValueError) as exc:
+        return False, str(exc)
+    manifest_path = snapshot_manifest_path(root, checkpoint_id)
+    if manifest_path.is_file():
+        try:
+            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            return False, f"snapshot manifest is unreadable/corrupt: {exc}"
+        if not isinstance(raw, dict):
+            return False, "snapshot manifest is not an object"
+        if raw.get("complete") is not True:
+            return False, "snapshot manifest is incomplete"
+        files = raw.get("files")
+        if not isinstance(files, dict):
+            return False, "snapshot manifest has no file table"
+        if int(raw.get("count") or 0) != len(files):
+            return False, "snapshot manifest file count is inconsistent"
+        for rel, digest in files.items():
+            if not isinstance(rel, str) or not isinstance(digest, str) \
+                    or not _MANIFEST_HASH_RE.fullmatch(digest):
+                return False, f"snapshot manifest entry is malformed for {rel!r}"
+            blob = snap.get(rel)
+            if blob is None:
+                return False, f"snapshot is missing file {rel!r}"
+            try:
+                actual = _file_sha256(blob)
+            except OSError as exc:
+                return False, f"snapshot file {rel!r} is unreadable: {exc}"
+            if actual != digest:
+                return False, f"snapshot file {rel!r} hash does not match"
+        extra = sorted(set(snap) - set(files))
+        if extra:
+            return False, "snapshot has files absent from manifest: " + ", ".join(extra[:5])
+    return True, ""
+
+
+def _snapshot_full_hashes(root: Path, checkpoint_id: str) -> dict[str, str]:
+    """``{rel: full_sha256}`` for an already-validated snapshot."""
+    out: dict[str, str] = {}
+    for rel, path in _checkpoint_snapshot_map(root, checkpoint_id).items():
+        out[rel] = _file_sha256(path)
+    return out
+
+
+def _git_dirty_paths(root: Path) -> list[str]:
+    """Read-only list of staged/unstaged/untracked paths for reporting."""
+    env = dict(os.environ)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain=v1", "-z"],
+            shell=False, capture_output=True, timeout=2,
+            stdin=subprocess.DEVNULL, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if proc.returncode != 0:
+        return []
+    entries = (proc.stdout or b"").decode("utf-8", "replace").split("\0")
+    out: list[str] = []
+    i = 0
+    while i < len(entries):
+        item = entries[i]
+        i += 1
+        if not item or len(item) < 4:
+            continue
+        code, rel = item[:2], item[3:]
+        if code[0] in "RC" or code[1] in "RC":
+            i += 1
+        if rel and rel not in out:
+            out.append(rel)
+    return sorted(out)
+
+
+def _root_task_runs(root: Path, data: dict, root_task_id: str) -> dict:
+    """Resolve the completed run entries belonging to `root_task_id`.
+
+    Walks the parent chain of the newest matching checkpoint so a branch that
+    merely shares an older root-task tag is not swept in. Returns a dict with
+    `runs`, `entries`, `target_id`, `latest_id`, and `files` (the union of
+    files changed by those runs)."""
+    rid = str(root_task_id or "").strip()
+    checkpoints_list = list(data.get("checkpoints") or [])
+    by_id = {str(c.get("id") or ""): c for c in checkpoints_list}
+    matches = [c for c in checkpoints_list
+               if rid and _checkpoint_root_task_id(c) == rid]
+    if not matches:
+        return {"runs": [], "entries": [], "target_id": "",
+                "latest_id": "", "files": []}
+    latest = matches[-1]
+    chain: list[dict] = []
+    seen: set[str] = set()
+    cur = latest
+    while isinstance(cur, dict):
+        cid = str(cur.get("id") or "")
+        if not cid or cid in seen:
+            break
+        seen.add(cid)
+        if _checkpoint_root_task_id(cur) == rid:
+            chain.append(cur)
+        parent = str(cur.get("parent_id") or "")
+        cur = by_id.get(parent) if parent else None
+    chain.reverse()
+    if not chain:
+        chain = matches
+    runs = [c for c in chain
+            if not c.get("pre_run") and str(c.get("mode") or "") != "restore"]
+    # A root-task-tagged baseline with no parent (ensure_baseline) is the
+    # pre-run target, not a run that changed every file.
+    baseline_target = ""
+    if (len(runs) >= 2 and runs[0] is chain[0]
+            and not runs[0].get("parent_id")):
+        baseline_target = str(runs[0].get("id") or "")
+        runs = runs[1:]
+    if not runs:
+        return {"runs": [], "entries": chain, "target_id": "",
+                "latest_id": "", "files": []}
+    first = runs[0]
+    target_id = baseline_target or str(
+        first.get("parent_id") or first.get("id") or "")
+    # If a tagged pre-run baseline exists earlier on the chain, its id is the
+    # true pre-first-run snapshot target.
+    pre_tagged = [c for c in chain
+                  if c.get("pre_run") and _checkpoint_root_task_id(c) == rid]
+    if pre_tagged:
+        first_pre_idx = next(
+            (i for i, c in enumerate(chain) if c is pre_tagged[0]), None)
+        first_run_idx = next(
+            (i for i, c in enumerate(chain) if c is first), None)
+        if first_pre_idx is not None and first_run_idx is not None \
+                and first_pre_idx < first_run_idx:
+            # The run's parent is normally this baseline; if a legacy record
+            # lacks the parent link, restore to the tagged pre-run snapshot.
+            if not first.get("parent_id"):
+                target_id = str(pre_tagged[0].get("id") or target_id)
+    latest_id = str(runs[-1].get("id") or "")
+    files: set[str] = set()
+    for run in runs:
+        own = run.get("files_changed")
+        if isinstance(own, list) and own:
+            files.update(str(p) for p in own if str(p or "").strip())
+            continue
+        rid_ = str(run.get("id") or "")
+        par_ = str(run.get("parent_id") or "")
+        try:
+            run_map = _checkpoint_snapshot_map(root, rid_)
+            par_map = _checkpoint_snapshot_map(root, par_) if par_ else {}
+            files.update(_changed_paths(par_map, run_map))
+        except (CheckpointError, OSError, ValueError):
+            pass
+    return {"runs": runs, "entries": chain, "target_id": target_id,
+            "latest_id": latest_id, "files": sorted(files)}
+
+
+def undo_root_task(root, root_task_id: str, *, force: bool = False,
+                   selective: bool = True, dry_run: bool = False,
+                   operation_id: str = "") -> dict:
+    """Undo every completed run belonging to one durable root task.
+
+    Uses the existing checkpoint snapshots as the target pre-first-run state
+    and the :class:`RecoveryStore` selective rollback machinery to revert only
+    the files the root task's runs changed. Outside edits (including staged
+    and unstaged git changes) are preserved byte-for-byte; an overlapping
+    target edit or staged index change refuses the whole reversal with a
+    recoverable explanation and modifies nothing. Each write/delete is wrapped
+    in durable effect receipts so a crash/retry never replays an acknowledged
+    write and reconciles an ambiguous one first.
+    """
+    root = Path(root).resolve()
+    rid = str(root_task_id or "").strip()
+    if not rid:
+        return {"ok": False, "detail": "A root task id is required.",
+                "code": "missing_root_task_id"}
+    with _ckpt_index_lock(root):
+        data = _load_index(root)
+        found = _root_task_runs(root, data, rid)
+        runs = found["runs"]
+        if not runs:
+            return {
+                "ok": False,
+                "code": "no_root_task_checkpoints",
+                "root_task_id": rid,
+                "detail": (f"No completed checkpoint runs recorded for root "
+                           f"task {rid!r}."),
+            }
+        target_id = str(found["target_id"] or "")
+        latest_id = str(found["latest_id"] or "")
+        own = list(found["files"])
+        run_ids = [str(r.get("id") or "") for r in runs]
+        head_entry = dict(runs[-1])
+        # Verify recorded git HEAD has not moved after the task (DF-005).
+        git_warning = _undo_git_head_warning(root, head_entry)
+        if git_warning and not force:
+            return {
+                "ok": False,
+                "code": "git_head_moved",
+                "clobber": True,
+                "git_head_moved": True,
+                "root_task_id": rid,
+                "runs": run_ids,
+                "detail": git_warning,
+                "hint": ("re-run with --force to revert anyway, or "
+                         "`pedacito checkout` to restore a chosen checkpoint."),
+                "recoverable": True,
+            }
+        # Fail closed on a missing/tampered/stale checkpoint before touching
+        # anything on disk.
+        needed_ids = []
+        for cid in (target_id, latest_id, *run_ids):
+            if cid and cid not in needed_ids:
+                needed_ids.append(cid)
+        for cid in needed_ids:
+            ok_snap, reason = _verify_checkpoint_for_undo(root, cid)
+            if not ok_snap:
+                return {
+                    "ok": False,
+                    "code": "stale_checkpoint",
+                    "stale_checkpoint": cid,
+                    "root_task_id": rid,
+                    "runs": run_ids,
+                    "detail": (f"checkpoint {cid!r} is stale or damaged: "
+                               f"{reason}"),
+                    "hint": ("The checkpoint snapshot must be intact before "
+                             "undo. Nothing was modified; restore or prune "
+                             "the checkpoint store, or use `pedacito "
+                             "checkout` to inspect another snapshot."),
+                    "recoverable": True,
+                }
+        if not own:
+            return {
+                "ok": False,
+                "code": "no_changes",
+                "root_task_id": rid,
+                "runs": run_ids,
+                "detail": "The root task's runs recorded no file changes.",
+            }
+        latest_map = _checkpoint_snapshot_map(root, latest_id)
+        target_map = _checkpoint_snapshot_map(root, target_id)
+        expected_hashes: dict[str, str] = {}
+        for rel in own:
+            if rel in latest_map:
+                expected_hashes[rel] = _file_sha256(latest_map[rel])
+            else:
+                expected_hashes[rel] = ""
+        store = _recovery_store(root)
+        target_manifest: dict[str, str | None] = {}
+        target_hashes: dict[str, str | None] = {}
+        for rel in own:
+            src = target_map.get(rel)
+            if src is None:
+                target_manifest[rel] = None
+                target_hashes[rel] = None
+                continue
+            try:
+                blob = src.read_bytes()
+            except OSError as exc:
+                return {
+                    "ok": False,
+                    "code": "stale_checkpoint",
+                    "stale_checkpoint": target_id,
+                    "root_task_id": rid,
+                    "detail": (f"snapshot file {rel!r} is unreadable: {exc}"),
+                    "hint": "Nothing was modified; repair the checkpoint store.",
+                    "recoverable": True,
+                }
+            digest = store.put(blob)
+            target_manifest[rel] = digest
+            target_hashes[rel] = digest
+
+        # Preflight overlap detection: outside edits on a target path refuse
+        # the whole reversal, including staged git index changes. Files not in
+        # `own` are never touched.
+        conflicts: list[dict] = []
+        live_changed = False
+        for rel in own:
+            dest = root / rel
+            if dest.is_symlink():
+                live_exists, live_sha = True, None
+            elif dest.is_file():
+                try:
+                    live_exists = True
+                    live_sha = _file_sha256(dest)
+                except OSError:
+                    live_exists, live_sha = True, None
+            elif dest.exists():
+                live_exists, live_sha = True, None
+            else:
+                live_exists, live_sha = False, None
+            tsha = target_hashes.get(rel)
+            at_target = ((tsha is not None and live_exists and live_sha == tsha)
+                         or (tsha is None and not live_exists))
+            if at_target:
+                continue
+            live_changed = True
+            exp = expected_hashes.get(rel, "")
+            live_cmp = live_sha if live_exists and live_sha is not None else ""
+            if not force and live_cmp != exp:
+                conflicts.append({
+                    "path": rel,
+                    "code": "overlap_conflict",
+                    "expected": exp,
+                    "actual": live_cmp,
+                    "detail": ("working-tree change overlaps reversal"),
+                })
+                continue
+            if not force:
+                try:
+                    is_repo, staged, index_sha, _err = \
+                        store._git_staged_index_state(root, rel)
+                except Exception:
+                    is_repo, staged, index_sha = False, False, None
+                if is_repo and staged:
+                    target_cmp = tsha if tsha is not None else None
+                    if index_sha != target_cmp:
+                        conflicts.append({
+                            "path": rel,
+                            "code": "staged_overlap",
+                            "expected": target_cmp or "",
+                            "actual": index_sha or "",
+                            "detail": ("staged git change overlaps reversal"),
+                        })
+        if conflicts:
+            paths = [c["path"] for c in conflicts]
+            kinds = sorted({c["code"] for c in conflicts})
+            code = "staged_overlap" if kinds == ["staged_overlap"] \
+                else "overlap_conflict"
+            listed = ", ".join(paths[:5])
+            more = f" (+{len(paths) - 5} more)" if len(paths) > 5 else ""
+            detail = (
+                f"undo of root task {rid!r} refused: outside edit(s) overlap "
+                f"the reversal in {listed}{more}.")
+            hint = (
+                "Preserve the outside edit (commit, stash or unstage staged "
+                "changes; reconcile working-tree changes), then retry. No "
+                "files were modified.")
+            return {
+                "ok": False,
+                "code": code,
+                "clobber": True,
+                "conflict": True,
+                "conflicts": conflicts,
+                "conflict_paths": paths,
+                "root_task_id": rid,
+                "runs": run_ids,
+                "undone_to": target_id,
+                "from": latest_id,
+                "detail": detail,
+                "hint": hint,
+                "recoverable": True,
+                "preserved_external": [
+                    p for p in _git_dirty_paths(root)
+                    if not p.startswith(".pedacito/") and p not in set(own)],
+            }
+        own_set = set(own)
+        external = sorted({
+            p for p in _changed_paths(
+                latest_map, dict(iter_workspace_files(root)))
+            if p not in own_set and not p.startswith(".pedacito/")
+        } | {
+            p for p in _git_dirty_paths(root)
+            if p not in own_set and not p.startswith(".pedacito/")
+        })
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "selective": True,
+                "root_task_id": rid,
+                "runs": run_ids,
+                "undone_to": target_id,
+                "from": latest_id,
+                "from_label": str(head_entry.get("label") or ""),
+                "would_restore": sorted(
+                    rel for rel in own
+                    if target_hashes.get(rel) is not None
+                    and expected_hashes.get(rel) != target_hashes.get(rel)),
+                "would_delete": sorted(
+                    rel for rel in own
+                    if target_hashes.get(rel) is None
+                    and expected_hashes.get(rel) not in (None, "")),
+                "would_change": sorted(own),
+                "preserved_external": external,
+            }
+        op_id = str(operation_id or "").strip() or (
+            f"root-task-undo:{rid}:{target_id}:{latest_id}")
+        safety = None
+        if live_changed:
+            safety = create_checkpoint(
+                root, f"Before undoing root task {rid}",
+                mode="restore", parent_id=str(data.get("head_id") or "") or None,
+                require_complete=True,
+                metadata={"undo_root_task_id": rid,
+                          "undo_operation_id": op_id})
+        try:
+            rb = store.selective_rollback(
+                root, target_manifest, targets=own,
+                expected_hashes=(None if force else expected_hashes),
+                operation_id=op_id, root_task_id=rid,
+                check_git_index=not force,
+                effect_intent={
+                    "root_task_id": rid,
+                    "checkpoint_id": target_id,
+                    "latest_checkpoint_id": latest_id,
+                    "operation_id": op_id,
+                },
+            )
+        except recovery_store.RecoveryConflictError as exc:
+            payload = exc.to_dict()
+            payload.update({
+                "clobber": True, "conflict": True,
+                "conflict_paths": list(exc.paths),
+                "conflicts": [{
+                    "path": exc.path, "code": exc.code,
+                    "expected": exc.expected, "actual": exc.actual,
+                    "detail": str(exc)}],
+                "root_task_id": rid, "runs": run_ids,
+                "undone_to": target_id, "from": latest_id,
+            })
+            return payload
+        except recovery_store.EffectAmbiguousError as exc:
+            payload = exc.to_dict()
+            payload.update({
+                "clobber": False, "root_task_id": rid,
+                "runs": run_ids, "undone_to": target_id, "from": latest_id,
+            })
+            return payload
+        except ValueError as exc:
+            return {
+                "ok": False, "code": "selective_rollback_failed",
+                "recoverable": True, "clobber": False,
+                "root_task_id": rid, "runs": run_ids,
+                "undone_to": target_id, "from": latest_id,
+                "detail": str(exc),
+                "hint": ("No further files were modified; resolve the "
+                         "reported conflict and retry the undo."),
+            }
+        _set_head(root, target_id)
+        result = dict(rb)
+        result.update({
+            "ok": True,
+            "dry_run": False,
+            "selective": True,
+            "root_task_id": rid,
+            "runs": run_ids,
+            "undone_to": target_id,
+            "from": latest_id,
+            "from_label": str(head_entry.get("label") or ""),
+            "preserved_external": external,
+            "conflicts": [],
+            "safety": safety,
+            "safety_id": str(safety.get("id")) if safety else "",
+        })
+        ext = _undo_pending_external_backup(root)
+        result["external_restored"] = ext.get("external_restored", [])
+        if ext.get("detail") and not ext.get("ok"):
+            result["external_note"] = ext.get("detail")
+        return result
+
+
+def undo_last_run(root, force: bool = False, selective: bool = False,
+                  *, root_task_id: str = "", dry_run: bool = False) -> dict:
     """Restore the state immediately before the active checkpoint's run.
 
     The active checkpoint's parent is the pre-run snapshot.  With a single
@@ -1826,6 +2330,10 @@ def undo_last_run(root, force: bool = False, selective: bool = False) -> dict:
     blocks the workspace undo, because reverting an external file never
     clobbers git history or in-repo work (WP-8521 BUG-019).
     """
+    if str(root_task_id or "").strip():
+        return undo_root_task(root, str(root_task_id).strip(),
+                              force=force, selective=True,
+                              dry_run=dry_run)
     data = _load_index(root)
     if not data["checkpoints"]:
         # WP-8501: even a workspace with no checkpoints may still have an
@@ -2088,3 +2596,8 @@ def count_regular_bytes(path: Path) -> int:
             except OSError:
                 pass
     return total
+
+
+# Convenience alias for callers that name the operation explicitly.
+undo_root_task_runs = undo_root_task
+undo_task_runs = undo_root_task

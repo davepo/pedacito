@@ -338,6 +338,12 @@ COMMAND_SPECS = [
         arg(("--selective",), action="store_true",
             help="revert only the files the last run touched, preserving "
                  "unrelated external edits"),
+        arg(("--root-task", "--root-task-id", "--task-root"),
+            dest="root_task_id", default="", metavar="ID",
+            help="undo every completed run belonging to root task ID "
+                 "(selectively preserves outside edits)"),
+        arg(("--dry-run",), action="store_true",
+            help="preview what undo would restore/delete without writing"),
     ]},
     {"name": "checkpoints", "help": t_("cli.cmd.checkpoints"), "args": [
         arg(("paths",), nargs="*", default=["."],

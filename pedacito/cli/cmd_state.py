@@ -905,15 +905,30 @@ def _cmd_undo(args) -> int:
         return 2
     force = bool(getattr(args, "force", False))
     selective = bool(getattr(args, "selective", False))
-    if selective:
+    root_task_id = str(getattr(args, "root_task_id", "")
+                       or getattr(args, "root_task", "") or "").strip()
+    dry_run = bool(getattr(args, "dry_run", False))
+    if root_task_id:
+        result = checkpoints_mod.undo_root_task(
+            root, root_task_id, force=force, selective=True, dry_run=dry_run)
+    elif selective:
         result = checkpoints_mod.undo_last_run(root, force=force,
                                                selective=True)
     else:
         result = checkpoints_mod.undo_last_run(root, force=force)
     if not result.get("ok"):
-        if result.get("clobber"):
+        if root_task_id or result.get("clobber") or result.get("recoverable") or result.get(
+                "code") in ("overlap_conflict", "staged_overlap",
+                            "stale_checkpoint", "ambiguous_effect",
+                            "git_head_moved"):
             print(f"undo refused: {result.get('detail')}", file=sys.stderr)
-            print(f"  {result.get('hint')}", file=sys.stderr)
+            for conflict in result.get("conflicts") or []:
+                if isinstance(conflict, dict) and conflict.get("path"):
+                    print(f"  conflict: {conflict.get('path')} "
+                          f"({conflict.get('code') or conflict.get('detail') or 'overlap'})",
+                          file=sys.stderr)
+            if result.get("hint"):
+                print(f"  {result.get('hint')}", file=sys.stderr)
             return 1
         # Old workspaces only have .pedacito/backups/<stamp>/ snapshots.
         snapshots = workspace.list_backups(root)
@@ -928,6 +943,19 @@ def _cmd_undo(args) -> int:
         print(f"undo: restored {len(restored)} file(s) from "
               f"{snapshot.name}", file=sys.stderr)
         return 0
+    if result.get("dry_run"):
+        if result.get("root_task_id"):
+            print(f"undo preview: root task {result.get('root_task_id')!r} "
+                  f"would revert {len(result.get('would_change') or [])} "
+                  f"file(s) across {len(result.get('runs') or [])} run(s)",
+                  file=sys.stderr)
+        else:
+            print("undo preview: no files modified", file=sys.stderr)
+        if result.get("preserved_external"):
+            print("  preserved external file(s): "
+                  + ", ".join(list(result["preserved_external"])[:5]),
+                  file=sys.stderr)
+        return 0
     # R2-BUG-08: `restore_checkpoint` copies every file in the snapshot and
     # reports the whole snapshot total as "restored", while also listing the
     # byte-identical files separately -- so a 2-file change in a 13-file
@@ -940,6 +968,14 @@ def _cmd_undo(args) -> int:
         print(f"  restored {rel}", file=sys.stderr)
     for rel in result["deleted"]:
         print(f"  deleted  {rel}", file=sys.stderr)
+    if result.get("root_task_id"):
+        runs = list(result.get("runs") or [])
+        print(f"  root task: {result.get('root_task_id')} "
+              f"({len(runs)} run(s))", file=sys.stderr)
+    if result.get("already_applied"):
+        print("  already applied (not replayed): "
+              + ", ".join(list(result["already_applied"])[:5]),
+              file=sys.stderr)
     source = result.get("from_label") or "checkpoint"
     summary = (f"undo: back to {result['undone_to']} "
                f"(undid {source!r} [{result.get('from', '?')}]; "
