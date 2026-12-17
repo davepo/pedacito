@@ -207,6 +207,14 @@ def _coerce_wp_status(value: Any) -> str:
     return _coerce_status(value, WP_STATUSES, "pending")
 
 
+def _coerce_root_task(value: Any) -> Any:
+    """Lazily normalize a root-task record so campaign_journal stays import-light."""
+    from .session_store import RootTaskRecord
+    if isinstance(value, RootTaskRecord):
+        return value
+    return RootTaskRecord.from_dict(value)
+
+
 def _scrub_obj(value: Any) -> Any:
     """Recursively scrub every string (keys AND values) through the canonical
     union secret scrubber before anything is persisted."""
@@ -549,6 +557,7 @@ class CampaignJournal:
         ledger: CampaignLedger | None = None,
         wp_records: dict[str, dict[str, Any]] | None = None,
         takeover_wp_id: str = "",
+        root_task: Any = None,
     ) -> None:
         self.project_root = Path(project_root).expanduser().resolve()
         self.campaign_id = _safe_campaign_id(campaign_id)
@@ -560,6 +569,9 @@ class CampaignJournal:
         self.takeover_wp_id = str(takeover_wp_id or "")
         self.wp_records: dict[str, dict[str, Any]] = {
             str(k): dict(v) for k, v in (wp_records or {}).items()}
+        self.root_task = _coerce_root_task(root_task)
+        if not self.root_task.root_task_id:
+            self.root_task.root_task_id = self.campaign_id
         self._sync_ledger_budget()
         self._rebuild_wp_records()
 
@@ -732,6 +744,28 @@ class CampaignJournal:
         return BudgetCheck(ok=False, exceeded=True,
                            reason="; ".join(reasons))
 
+    # ------------------------------------------------------------- root task
+    def set_root_task(self, root_task: Any) -> Any:
+        self.root_task = _coerce_root_task(root_task)
+        if not self.root_task.root_task_id:
+            self.root_task.root_task_id = self.campaign_id
+        return self.root_task
+
+    def get_root_task(self) -> Any:
+        return self.root_task
+
+    def update_root_task(self, patch: Any) -> Any:
+        """Merge a root-task snapshot/event idempotently into the journal."""
+        if isinstance(patch, dict) and (
+                "kind" in patch or "type" in patch) and "event_id" in patch:
+            self.root_task.apply_event(patch)
+        else:
+            self.root_task.merge(patch)
+        return self.root_task
+
+    def record_root_task_event(self, event: dict[str, Any]) -> bool:
+        return bool(self.root_task.apply_event(event))
+
     # ------------------------------------------------------------- (de)serialise
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -744,6 +778,7 @@ class CampaignJournal:
             "wp_records": {k: dict(v) for k, v in self.wp_records.items()},
             "ledger": self.ledger.to_dict(),
             "takeover_wp_id": self.takeover_wp_id,
+            "root_task": self.root_task.to_dict(),
         }
 
     def save(self) -> None:
@@ -845,6 +880,7 @@ def load_campaign_journal(project_root: Path | str,
         wp_records={str(k): dict(v) for k, v in (data.get("wp_records")
                                                   or {}).items()},
         takeover_wp_id=str(data.get("takeover_wp_id") or ""),
+        root_task=data.get("root_task"),
     )
     # B7: a paused campaign must never keep showing a WP as ``running``. A WP
     # that was mid-flight when the pause landed (or a hard kill) is demoted to
@@ -1772,3 +1808,14 @@ class PostCampaignPipeline:
         report.dogfood_results = self._run_dogfood(root)
         self._run_ci(root, report)
         return report
+
+
+def __getattr__(name):
+    if name in (
+        "RootTaskRecord", "RootTaskState", "RootTask",
+        "root_task_from_dict", "root_task_to_dict", "objective_met",
+        "evaluate_objective_evidence",
+    ):
+        from . import session_store
+        return getattr(session_store, name)
+    raise AttributeError(name)
