@@ -19,6 +19,8 @@ HTTP/SSE control surface:
     POST   /v1/sessions/<id>/steer      queue a steering message
     GET    /v1/sessions/<id>/queue      list queued prompts
     POST   /v1/sessions/<id>/queue      enqueue/edit/cancel/clear prompts
+    POST   /v1/sessions/<id>/control    idempotent control command (WP-9316)
+    GET    /v1/sessions/<id>/control    control-plane snapshot
     GET    /v1/sessions/<id>/diff       redacted unified diff
     POST   /v1/sessions/<id>/permission/relay   signed remote permission callback
     POST   /v1/blackboard/publish       publish a scoped message
@@ -513,10 +515,23 @@ class WorkspaceSession:
     budget_mode: str = ""
     receipt_path: str = ""
     budget_root_task_id: str = ""
+    # WP-9316: per-session control plane, created lazily by ensure_control().
+    # Serialises idempotent control commands (steer/queue_next/pause/resume/
+    # cancel) against the session's root/attempt/revision and answers each with
+    # a stable accepted/pending_boundary/applied/rejected/superseded result.
+    control: Any = field(default=None, repr=False, compare=False)
 
     @property
     def session_id(self) -> str:
         return self.ctx.session_id
+
+    def ensure_control(self) -> Any:
+        """Return (creating on first use) this session's :class:`ControlPlane`."""
+        if self.control is None:
+            from . import steering
+            self.control = steering.ControlPlane(
+                root_task_id=str(self.budget_root_task_id or self.session_id))
+        return self.control
 
     def metadata(self) -> dict[str, Any]:
         cfg = self.ctx.cfg
@@ -1478,6 +1493,8 @@ class DaemonServer:
                     return self._steer(ws, body)
                 if action == "queue":
                     return self._queue(ws, body)
+                if action == "control":
+                    return self._control(ws, body)
             if (len(parts) == 5 and method == "POST" and parts[3] == "permission"
                     and parts[4] == "relay"):
                 return self._permission_relay(ws, body)
@@ -1489,6 +1506,8 @@ class DaemonServer:
                     "session_id": sid,
                     "queue": ws.list_prompt_queue(),
                 }
+            if len(parts) == 4 and method == "GET" and parts[3] == "control":
+                return self._control_snapshot(ws)
         return 404, {"error": f"not found: {method} {path}"}
 
     # ------------------------------------------------------------------ #
@@ -1690,6 +1709,71 @@ class DaemonServer:
         ws.last_activity = time.time()
         return 200, {"ok": True, "session_id": ws.session_id,
                      "queued": True}
+
+    def _control(self, ws: WorkspaceSession,
+                 body: dict[str, Any]) -> tuple[int, Any]:
+        """WP-9316: submit one idempotent control command through the session's
+        control plane and answer with its stable outcome.
+
+        The plane serialises the command against the session's root/attempt/
+        revision and deduplicates by ``command_id``; this handler then applies
+        the command's side effect through the session's existing primitives
+        (steering inbox, prompt queue, cancel) so a steer lands at the next safe
+        step, a queued next prompt never touches the in-flight turn, and a
+        cancel fences the session.
+        """
+        from . import steering
+        body = body if isinstance(body, dict) else {}
+        kind = str(body.get("kind") or "").strip().lower()
+        if kind not in steering.CONTROL_COMMAND_KINDS:
+            return 400, {"ok": False, "error": "kind is required",
+                         "allowed": list(steering.CONTROL_COMMAND_KINDS)}
+        plane = ws.ensure_control()
+        cmd = steering.ControlCommand(
+            kind=kind,
+            command_id=str(body.get("command_id") or ""),
+            root_task_id=str(body.get("root_task_id")
+                             or ws.budget_root_task_id or ws.session_id),
+            attempt_id=body.get("attempt_id", 1),
+            revision=body.get("revision"),
+            payload=body.get("payload") if isinstance(
+                body.get("payload"), dict) else {},
+            draft=bool(body.get("draft")))
+        if cmd.draft:
+            result = plane.save_draft(cmd)
+        else:
+            result = plane.submit(cmd)
+        ws.last_activity = time.time()
+        # Side effects through the session's existing primitives.
+        if result.ok:
+            if kind == "steer":
+                note = str(cmd.payload.get("note")
+                           or cmd.payload.get("text") or "").strip()
+                cfg = getattr(ws.ctx, "cfg", None)
+                if note and getattr(cfg, "allow_steering", True):
+                    ws.queue_steering(note)
+            elif kind == "queue_next":
+                text = str(cmd.payload.get("text")
+                           or cmd.payload.get("prompt") or "").strip()
+                if text:
+                    try:
+                        ws.enqueue_prompt(
+                            text, mode=str(cmd.payload.get("mode") or "task"),
+                            pinned=cmd.payload.get("pinned"))
+                    except ValueError:
+                        pass  # queue full: the plane result still stands
+            elif kind == "cancel":
+                self._cancel(ws)  # fence the session via the existing cancel
+        status = int(200 if result.ok else 409)
+        return status, {"ok": bool(result.ok), "session_id": ws.session_id,
+                        "status": result.status, "command_id": result.command_id,
+                        "detail": result.detail, "result": result.to_dict()}
+
+    def _control_snapshot(self, ws: WorkspaceSession) -> tuple[int, Any]:
+        """WP-9316: the session's control-plane snapshot (commands + drafts)."""
+        plane = ws.ensure_control()
+        return 200, {"ok": True, "session_id": ws.session_id,
+                     "control": plane.snapshot()}
 
     def _queue(self, ws: WorkspaceSession,
                body: dict[str, Any]) -> tuple[int, Any]:
