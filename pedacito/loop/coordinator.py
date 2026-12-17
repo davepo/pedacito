@@ -58,6 +58,8 @@ from .types import (
     _snapshot_stats,
     _transport_outage,
     LoopServices,
+    bind_agent_attempt,
+    resume_task_lineage,
     task_context,
 )
 from .verify import (
@@ -415,6 +417,16 @@ class RunCoordinator:
         partial_tasks: list[tuple[str, int, int]] = []
         red_tasks: list[str] = []   # WP-8104: marked [?] unverified (gate RED / tests not run)
         started_at = time.monotonic()
+        # Resume an interrupted durable root lineage before TaskRunContext can
+        # mint a fresh ownership id for this run (P09 interrupt -> resume).
+        resume_title = ""
+        try:
+            _resume_next = next_task(read_plan(plan_path))
+            if _resume_next is not None:
+                resume_title = _resume_next[1]
+        except Exception:
+            resume_title = ""
+        resume_task_lineage(root, cfg, resume_title)
         # Attach the run's explicit TaskRunContext (ARCH-23) before any model
         # work, so the legacy cfg._* blackboard and its isolated per-run home
         # agree for the whole run.
@@ -1123,6 +1135,7 @@ class RunCoordinator:
                         continue
                 expected_attempt = int(getattr(task_context(cfg), "attempt_id", 1) or 1)
                 agent = Agent(idx, task_client, cfg)
+                bind_agent_attempt(agent, cfg, expected_attempt)
                 if adaptive_on and task in prev_agent_by_task:
                     if hasattr(agent, "carry_evidence_from"):
                         agent.carry_evidence_from(prev_agent_by_task[task])
@@ -1725,6 +1738,7 @@ class RunCoordinator:
                             break
                     repair_attempt = _advance_attempt()
                     repair_agent = Agent(idx, client, cfg)
+                    bind_agent_attempt(repair_agent, cfg, repair_attempt)
                     if adaptive_on and hasattr(repair_agent, "carry_evidence_from"):
                         repair_agent.carry_evidence_from(agent)
                     print(f"  [verification failed; asking the model to fix it "

@@ -407,6 +407,36 @@ class Agent:
         share one cancellation truth."""
         return _cancel_requested(self.cfg, self.client)
 
+    def bind_attempt(self, attempt_id: int | None = None) -> int:
+        """Explicitly bind this agent to the active attempt boundary (N0-C2).
+
+        Only valid task/attempt boundaries call this (a new ``run_task`` for a
+        persistent warm RPC/ACP agent, or a fresh coordinator attempt). The
+        stale-worker fence in :meth:`_attempt_is_current` remains an exact
+        equality check; an old attempt's agent is never implicitly rebound.
+        """
+        if attempt_id is None:
+            try:
+                ctx = task_context(self.cfg)
+                attempt_id = int(getattr(ctx, "attempt_id", 1) or 1)
+            except Exception:
+                attempt_id = int(getattr(self, "_attempt_id", 1) or 1)
+        cur = max(1, int(attempt_id or 1))
+        ctx = getattr(self.cfg, "_task_context", None)
+        if isinstance(ctx, TaskRunContext):
+            try:
+                ctx.attempt_id = cur
+            except Exception:
+                pass
+        try:
+            self.cfg._attempt_id = cur
+        except Exception:
+            pass
+        self._attempt_id = cur
+        return cur
+
+    rebind_attempt = bind_attempt
+
     def _attempt_is_current(self) -> bool:
         """True when this agent's bound attempt_id matches TaskRunContext and
         the run is not cancelled (N0-C2)."""
