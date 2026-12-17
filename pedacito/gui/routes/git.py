@@ -337,6 +337,56 @@ def _git_commit(q, body):
         except (gitops.GitOpsError, security.SecurityError, OSError) as e:
             return 400, {"ok": False, "detail": str(e)}
 
+@post("/api/git/pr/draft")
+def _git_pr_draft(q, body):
+    """Draft a PR title/body from the branch diff; never pushes or creates."""
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    body = body or {}
+    base = str(body.get("base") or "main").strip() or "main"
+    draft = bool(body.get("draft", False))
+    client, cfg = _git_draft_client()
+    try:
+        if draft:
+            result = gitops.draft_pr(
+                root, client=client, cfg=cfg, base=base, draft=True)
+        else:
+            result = gitops.draft_pr(
+                root, client=client, cfg=cfg, base=base, draft=False)
+    except (gitops.GitOpsError, security.SecurityError, OSError) as e:
+        return 400, {"ok": False, "detail": str(e)}
+    return 200, result
+
+
+@post("/api/git/pr/create")
+def _git_pr_create(q, body):
+    """Open a PR explicitly submitted by the user (optionally --draft).
+
+    The route never pushes the branch and never creates a PR implicitly;
+    `draft: true` is passed through to `gh pr create --draft`."""
+    root = _project_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    body = body or {}
+    title = str(body.get("title") or "").strip()
+    pr_body = str(body.get("body") or "").strip()
+    base = str(body.get("base") or "main").strip() or "main"
+    draft = bool(body.get("draft", False))
+    if not title:
+        return 400, {"ok": False, "detail": "A pull-request title is required."}
+    try:
+        if draft:
+            result = gitops.create_pr(
+                root, title, pr_body, base=base, draft=True)
+        else:
+            result = gitops.create_pr(
+                root, title, pr_body, base=base, draft=False)
+    except (gitops.GitOpsError, security.SecurityError, OSError) as e:
+        return 400, {"ok": False, "detail": str(e)}
+    return 200, result
+
+
 @post("/api/git/branch")
 def _git_branch(q, body):
     root = _project_root()

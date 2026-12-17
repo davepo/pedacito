@@ -951,10 +951,29 @@ class RpcServer:
                 return self._frame(req_id, method, error=str(exc))
         self._cancel.clear()
         with self._mu:
+            client = self._client
             self._steer_q = queue.Queue()
             # WP-9009: a new run clears only the run-scoped `allow_run` grants;
             # `allow_session`/`allow_always` grants survive across turns.
             self._run_allowed = set()
+        # A previous cancel sets the shared client's own `_cancel` flag;
+        # clear it so a warm server does not abort the next ask before its
+        # transport starts (R9-2-13 / R9-3-11).
+        if client is not None:
+            reset = getattr(client, "reset_cancel", None)
+            if callable(reset):
+                try:
+                    reset()
+                except Exception:
+                    pass
+            else:
+                flag = getattr(client, "_cancel", None)
+                clear = getattr(flag, "clear", None)
+                if callable(clear):
+                    try:
+                        clear()
+                    except Exception:
+                        pass
         # Per-request `events` lets a client ask for a quiet turn (only the
         # terminal frames); the server-wide `--events off` is the floor.
         if hasattr(self.out, "events"):

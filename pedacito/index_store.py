@@ -49,11 +49,12 @@ logger = logging.getLogger(__name__)
 INDEX_DIR = ".pedacito"
 INDEX_DB_FILE = "index.db"
 INDEX_DB_SCHEMA_VERSION = 1
+_SUPPORTED_SCHEMA_VERSIONS = frozenset({"1", "2"})
 # `PRAGMA user_version` marker, written on open so a reopened DB can be told
-# apart from a pre-FTS5 one. Kept separate from `meta.schema_version` (which
-# describes the table layout) so bumping the FTS backfill logic never forces a
-# table migration.
-INDEX_DB_USER_VERSION = 2
+# apart from a pre-FTS5 / pre-symbol_edges one. Kept separate from
+# `meta.schema_version` (which describes the core table layout) so additive
+# upgrades never break v1 compatibility or force a destructive rebuild.
+INDEX_DB_USER_VERSION = 3
 
 # Field weights for FTS5 bm25 ranking, in FTS column order.  They mirror
 # `search.FIELD_WEIGHTS` so a SQLite-backed query ranks the same way the
@@ -115,23 +116,37 @@ CREATE TABLE IF NOT EXISTS chunk_calls (
 
 CREATE INDEX IF NOT EXISTS idx_chunk_calls_name ON chunk_calls(call_name);
 CREATE INDEX IF NOT EXISTS idx_chunk_calls_chunk_id ON chunk_calls(chunk_id);
+
+CREATE TABLE IF NOT EXISTS symbol_edges (
+    src_file TEXT NOT NULL REFERENCES files(rel) ON DELETE CASCADE,
+    dst_file TEXT NOT NULL,
+    edge_kind TEXT NOT NULL,
+    symbol_name TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (src_file, dst_file, edge_kind, symbol_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_symbol_edges_src ON symbol_edges(src_file);
+CREATE INDEX IF NOT EXISTS idx_symbol_edges_dst ON symbol_edges(dst_file);
+CREATE INDEX IF NOT EXISTS idx_symbol_edges_kind ON symbol_edges(edge_kind);
 """
 
-# Every index the cascade-delete / caller-lookup hot paths depend on. A
-# populated DB opened writable must gain any missing one without wiping data,
-# even when `meta.schema_version` already matches (v0.8.1/v0.9.0 both report
-# INDEX_DB_SCHEMA_VERSION == 1 but predate `idx_chunk_calls_chunk_id`).
+# Every index the cascade-delete / caller-lookup / symbol-edge hot paths
+# depend on. A populated DB opened writable must gain any missing one without
+# wiping data, even when `meta.schema_version` already matches.
 _REQUIRED_INDEXES = (
     "idx_chunks_file",
     "idx_chunks_qualname",
     "idx_chunks_qualname_lower",
     "idx_chunk_calls_name",
     "idx_chunk_calls_chunk_id",
+    "idx_symbol_edges_src",
+    "idx_symbol_edges_dst",
+    "idx_symbol_edges_kind",
 )
 
-# Core tables the schema must carry (checked so a partially-built DB still
-# re-runs `_SCHEMA_SQL` instead of being treated as up-to-date).
-_REQUIRED_TABLES = ("meta", "files", "chunks", "chunk_calls")
+# Core tables the schema must carry (checked so a partially-built or v0.9.2 DB
+# self-heals additively with `_SCHEMA_SQL` on writable open).
+_REQUIRED_TABLES = ("meta", "files", "chunks", "chunk_calls", "symbol_edges")
 
 
 @dataclass(frozen=True)
@@ -241,7 +256,7 @@ class IndexStore(SQLiteStore):
             return False
         row = self._conn.execute(
             "SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-        if row is None or str(row[0]) != str(INDEX_DB_SCHEMA_VERSION):
+        if row is None or str(row[0]) not in _SUPPORTED_SCHEMA_VERSIONS:
             return False
         row = self._conn.execute(
             "SELECT value FROM meta WHERE key = 'root'").fetchone()
@@ -257,7 +272,7 @@ class IndexStore(SQLiteStore):
             self._conn.execute(f"PRAGMA user_version = {INDEX_DB_USER_VERSION}")
         row = self._conn.execute(
             "SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-        if row is None or str(row[0]) != str(INDEX_DB_SCHEMA_VERSION):
+        if row is None or str(row[0]) not in _SUPPORTED_SCHEMA_VERSIONS:
             self._conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                 ("schema_version", str(INDEX_DB_SCHEMA_VERSION)))
@@ -539,7 +554,167 @@ class IndexStore(SQLiteStore):
                 (name,)).fetchall()
         return [c for c in (self._chunk_from_row(r) for r in rows) if c is not None]
 
+    def _has_symbol_edges(self) -> bool:
+        """True when the additive ``symbol_edges`` table exists in this DB."""
+        if self._missing or self._conn is None:
+            return False
+        try:
+            row = self._conn.execute(
+                "SELECT 1 FROM sqlite_master"
+                " WHERE type = 'table' AND name = 'symbol_edges'"
+            ).fetchone()
+            return row is not None
+        except sqlite3.Error:
+            return False
+
+    def get_meta(self, key: str, default: str = "") -> str:
+        """Read one metadata string (read-only safe; returns ``default`` if absent)."""
+        if self._missing or self._conn is None:
+            return default
+        with self._lock:
+            try:
+                row = self._conn.execute(
+                    "SELECT value FROM meta WHERE key = ?", (str(key),)
+                ).fetchone()
+                return str(row[0]) if row is not None else default
+            except sqlite3.Error:
+                return default
+
+    def set_meta(self, key: str, value: str) -> None:
+        """Persist one metadata string inside a write transaction."""
+        with self.write_transaction():
+            self._conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+                (str(key), str(value)),
+            )
+
+    def get_edges_for_file(
+        self, rel: str, *, edge_kind: str | None = None
+    ) -> list[tuple[str, str, str, str]]:
+        """Return ``(src_file, dst_file, edge_kind, symbol_name)`` rows touching ``rel``.
+
+        Read-only safe on pre-v0.9.3 databases lacking ``symbol_edges`` (returns ``[]``).
+        """
+        if self._missing or self._conn is None:
+            return []
+        with self._lock:
+            if not self._has_symbol_edges():
+                return []
+            try:
+                if edge_kind:
+                    rows = self._conn.execute(
+                        "SELECT src_file, dst_file, edge_kind, symbol_name"
+                        " FROM symbol_edges"
+                        " WHERE (src_file = ? OR dst_file = ?) AND edge_kind = ?"
+                        " ORDER BY edge_kind, src_file, dst_file, symbol_name",
+                        (rel, rel, edge_kind),
+                    ).fetchall()
+                else:
+                    rows = self._conn.execute(
+                        "SELECT src_file, dst_file, edge_kind, symbol_name"
+                        " FROM symbol_edges"
+                        " WHERE src_file = ? OR dst_file = ?"
+                        " ORDER BY edge_kind, src_file, dst_file, symbol_name",
+                        (rel, rel),
+                    ).fetchall()
+            except sqlite3.Error:
+                return []
+        return [
+            (str(r[0]), str(r[1]), str(r[2]), str(r[3]))
+            for r in rows
+        ]
+
+    def get_all_edges(self) -> list[tuple[str, str, str, str]]:
+        """Return all persisted ``(src_file, dst_file, edge_kind, symbol_name)`` rows."""
+        if self._missing or self._conn is None:
+            return []
+        with self._lock:
+            if not self._has_symbol_edges():
+                return []
+            try:
+                rows = self._conn.execute(
+                    "SELECT src_file, dst_file, edge_kind, symbol_name"
+                    " FROM symbol_edges"
+                    " ORDER BY src_file, dst_file, edge_kind, symbol_name"
+                ).fetchall()
+            except sqlite3.Error:
+                return []
+        return [
+            (str(r[0]), str(r[1]), str(r[2]), str(r[3]))
+            for r in rows
+        ]
+
+    def find_files_defining(self, names: list[str]) -> dict[str, set[str]]:
+        """Targeted lookup of ``qualname_lower -> {file}`` for lazy edge resolution."""
+        cleaned = sorted({str(n).strip().lower() for n in names if str(n).strip()})
+        if not cleaned or self._missing or self._conn is None:
+            return {}
+        out: dict[str, set[str]] = {}
+        with self._lock:
+            for i in range(0, len(cleaned), 200):
+                batch = cleaned[i:i + 200]
+                placeholders = ",".join("?" * len(batch))
+                rows = self._conn.execute(
+                    f"SELECT DISTINCT qualname_lower, file FROM chunks"
+                    f" WHERE qualname_lower IN ({placeholders})",
+                    batch,
+                ).fetchall()
+                for r in rows:
+                    out.setdefault(str(r[0]), set()).add(str(r[1]))
+        return out
+
+    def find_files_calling(self, names: list[str]) -> dict[str, set[str]]:
+        """Targeted lookup of ``call_name -> {calling_file}`` via ``chunk_calls``."""
+        cleaned = sorted({str(n).strip() for n in names if str(n).strip()})
+        if not cleaned or self._missing or self._conn is None:
+            return {}
+        out: dict[str, set[str]] = {}
+        with self._lock:
+            for i in range(0, len(cleaned), 200):
+                batch = cleaned[i:i + 200]
+                placeholders = ",".join("?" * len(batch))
+                rows = self._conn.execute(
+                    f"SELECT DISTINCT cc.call_name, c.file"
+                    f" FROM chunk_calls cc JOIN chunks c ON c.id = cc.chunk_id"
+                    f" WHERE cc.call_name IN ({placeholders})",
+                    batch,
+                ).fetchall()
+                for r in rows:
+                    out.setdefault(str(r[0]), set()).add(str(r[1]))
+        return out
+
     # -- writes -----------------------------------------------------------
+    def _insert_edges(self, rel: str, edges: list[tuple[str, str, str]]) -> None:
+        """Insert ``(dst_file, edge_kind, symbol_name)`` edges for ``src_file = rel``."""
+        if not edges:
+            return
+        rows = [
+            (rel, str(dst), str(kind), str(sym or ""))
+            for dst, kind, sym in edges
+            if dst and kind
+        ]
+        if rows:
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO symbol_edges"
+                "(src_file, dst_file, edge_kind, symbol_name)"
+                " VALUES (?, ?, ?, ?)",
+                rows,
+            )
+
+    def replace_file_edges(
+        self, src_file: str, edges: list[tuple[str, str, str]]
+    ) -> None:
+        """Replace all outgoing ``symbol_edges`` for ``src_file`` atomically."""
+        with self.write_transaction():
+            self._conn.execute(
+                "DELETE FROM symbol_edges WHERE src_file = ?", (src_file,)
+            )
+            row = self._conn.execute(
+                "SELECT 1 FROM files WHERE rel = ?", (src_file,)
+            ).fetchone()
+            if row is not None and edges:
+                self._insert_edges(src_file, list(edges))
+
     def _insert_chunks(self, rel: str, chunks: list[Chunk]) -> None:
         """Insert a file's chunks and their ``chunk_calls`` rows.
 
@@ -582,6 +757,7 @@ class IndexStore(SQLiteStore):
         imports: list[str],
         file_summary: str = "",
         is_reference: bool = False,
+        edges: list[tuple[str, str, str]] | None = None,
     ) -> None:
         with self.write_transaction():
             self._conn.execute("DELETE FROM files WHERE rel = ?", (rel,))
@@ -592,6 +768,8 @@ class IndexStore(SQLiteStore):
                  1 if is_reference else 0, self._redact(file_summary),
                  _dumps(imports)))
             self._insert_chunks(rel, list(chunks))
+            if edges is not None:
+                self._insert_edges(rel, list(edges))
             self._conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                 ("updated_at", str(time.time())))
@@ -599,6 +777,7 @@ class IndexStore(SQLiteStore):
     def upsert_files_batch(self, records: list[dict[str, Any]],
                            cancel_event=None) -> int:
         count = 0
+        edge_rows: list[tuple[str, str, str, str]] = []
         with self.write_transaction():
             for rec in records:
                 if cancel_event is not None and \
@@ -606,19 +785,33 @@ class IndexStore(SQLiteStore):
                     from .llm.errors import CancelledError
                     raise CancelledError(
                         "index save cancelled (Stop pressed)")
+                rel = rec["rel"]
                 self._conn.execute(
-                    "DELETE FROM files WHERE rel = ?", (rec["rel"],))
+                    "DELETE FROM files WHERE rel = ?", (rel,))
                 self._conn.execute(
                     "INSERT INTO files(rel, hash, mtime_ns, size,"
                     " is_reference, summary, imports_json)"
                     " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (rec["rel"], rec.get("file_hash", ""),
+                    (rel, rec.get("file_hash", ""),
                      int(rec.get("mtime_ns", 0)), int(rec.get("size", 0)),
                      1 if rec.get("is_reference") else 0,
                      self._redact(rec.get("file_summary", "")),
                      _dumps(rec.get("imports", []))))
-                self._insert_chunks(rec["rel"], list(rec.get("chunks", [])))
+                self._insert_chunks(rel, list(rec.get("chunks", [])))
+                rec_edges = rec.get("edges")
+                if rec_edges:
+                    for dst, kind, sym in rec_edges:
+                        if dst and kind:
+                            edge_rows.append(
+                                (rel, str(dst), str(kind), str(sym or "")))
                 count += 1
+            if edge_rows:
+                self._conn.executemany(
+                    "INSERT OR IGNORE INTO symbol_edges"
+                    "(src_file, dst_file, edge_kind, symbol_name)"
+                    " VALUES (?, ?, ?, ?)",
+                    edge_rows,
+                )
             self._conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                 ("updated_at", str(time.time())))
@@ -627,6 +820,9 @@ class IndexStore(SQLiteStore):
     def remove_file(self, rel: str) -> None:
         with self.write_transaction():
             self._conn.execute("DELETE FROM files WHERE rel = ?", (rel,))
+            if self._has_symbol_edges():
+                self._conn.execute(
+                    "DELETE FROM symbol_edges WHERE dst_file = ?", (rel,))
             self._conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
                 ("updated_at", str(time.time())))

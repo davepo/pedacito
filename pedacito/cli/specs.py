@@ -335,6 +335,9 @@ COMMAND_SPECS = [
         arg(("--force",), action="store_true",
             help="revert anyway even when the working tree changed "
                  "outside the run's own edits"),
+        arg(("--selective",), action="store_true",
+            help="revert only the files the last run touched, preserving "
+                 "unrelated external edits"),
     ]},
     {"name": "checkpoints", "help": t_("cli.cmd.checkpoints"), "args": [
         arg(("paths",), nargs="*", default=["."],
@@ -1569,7 +1572,7 @@ COMMAND_SPECS = [
     {"name": "mcp", "help": t_("cli.cmd.mcp"), "args": [
         arg(("action",), nargs="?", default="list",
             choices=["list", "status", "login", "logout", "restart", "serve",
-                     "add"]),
+                     "add", "remove", "test", "probe"]),
         arg(("name",), nargs="?", default="",
             help="server name for login/logout/restart, or the recipe name "
                  "for add"),

@@ -4,13 +4,14 @@ This is the checklist for cutting a Pedacito (`pdc`) release. It covers the
 two-file version contract, the pre-flight gates, and the merge → tag → build →
 publish sequence.
 
-## Current release: v0.9.2
+## Current release: v0.9.3 (prerelease)
 
 | Item | State |
 |---|---|
-| Release branch | `v0.9.2-dev` (Stabilization & self-hosting: WP-9200 GUI/TUI/ImageGen/Settings/Git/Exit, WP-9201 edit/review/checkpoints/recovery/W041/lazy index/modal stack, WP-9202 security/W074/MCP/PWA/SDK/restart, WP-9208 strict cost accounting & durable liability ledger, WP-9207 local-GPU loop/W057/W060, WP-9206 P2 wargames/CLI/i18n/Node 24 CI) |
-| Version in the tree | `0.9.2` in `pyproject.toml` and `pedacito/__init__.py` (bump both together in this release; see step 2) |
-| CHANGELOG | `## v0.9.2 — 2026-12-15` covers all six v0.9.2 work packages |
+| Release branch | `v0.9.3-dev` |
+| License | `AGPL-3.0-only` starting with v0.9.3. Preserve previous MIT releases and tags. |
+| Version in the tree | `0.9.3` in `pyproject.toml` and `pedacito/__init__.py` (bump both together in this release; see step 2) |
+| CHANGELOG | `## v0.9.3 — 2026-12-16 (Prerelease)` covers all v0.9.3 work packages |
 | Merged to `main`, tagged, built for upload, or published | No. Each of these happens only after the release is approved (steps 1, 5, 6 and 9 below) |
 
 Check PyPI and `git tag --list` before quoting what is published. This file
@@ -57,7 +58,8 @@ python scripts/quality_gate.py --all
 python scripts/dogfood_smoke.py --all
 python -m pytest -q tests/test_release_hygiene.py tests/test_v080_release_hygiene.py \
   tests/test_wp9023_release_gate.py tests/test_i18n_and_docs_integrity.py \
-  tests/test_doc_sync.py tests/test_how.py
+  tests/test_doc_sync.py tests/test_how.py tests/test_packaging_spdx_v042.py \
+  tests/test_wp9308_layout_tui.py tests/test_v093_layout_overlaps.py
 python -m pytest -q
 ```
 
@@ -88,7 +90,9 @@ Add a heading for the exact version, in the existing style:
 
 Then list the notable changes below it. The drift-guard test fails when this
 heading is missing, so this is not optional paperwork. Commit the version bump
-and changelog together.
+and changelog together. Once approved, replace the prerelease heading with the
+actual release date, remove the prerelease marker and update the status table
+above. Keep the license change prominent in the release notes.
 
 ### 5. Merge the release branch into `main`
 
@@ -142,11 +146,15 @@ artifact uploaded by mistake would republish a previous version.
 
 Before uploading, confirm the wheel bundles the package data it needs (the
 locales, the GUI assets, the `how` JSON data, the architecture library and the
-v0.9.0 modules):
+runtime modules). Check the license expression and verify that both the wheel
+and sdist include the license and the third-party notices:
 
 ```bash
 python -m zipfile -l dist/pedacito-X.Y.Z-py3-none-any.whl | grep -E \
   "locales/(en|es)\.json|gui/static/(app\.js|views/)|data/how/|arch_library\.json|interleaved\.py|session_store\.py|sqlite_store\.py|grounding_gate\.py|rlm_exec\.py|evolve\.py|personas/packs\.py|secrets_store\.py"
+unzip -p dist/*.whl '*/METADATA' | grep '^License-Expression: AGPL-3.0-only'
+python -m zipfile -l dist/*.whl | grep -E 'dist-info/licenses/(LICENSE|THIRD_PARTY_NOTICES)'
+tar -tzf dist/*.tar.gz | grep -E '/(LICENSE|THIRD_PARTY_NOTICES)$'
 ```
 
 ### 8. Check the artifacts with twine

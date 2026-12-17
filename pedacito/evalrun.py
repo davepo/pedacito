@@ -35,6 +35,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 import platform
 import random
 import re
@@ -397,6 +398,20 @@ class EvalTask:
     # for every other task: the corpus is offline, so only one fixture needs to
     # measure P2.
     verify_tests: bool = False
+    # Optional immutable test directory outside the workspace copy. When set,
+    # its tests run with PYTHONPATH pointing at the workspace copy.
+    grader_dir: str = ""
+    # Optional additive per-attempt identity / telemetry. Empty or None means
+    # unknown (never fabricated as zero).
+    root_task_id: str = ""
+    attempt_id: str = ""
+    cold_warm: str = ""
+    tier_band: str = ""
+    timeout_s: float | None = None
+    time_to_first_useful_action_s: float | None = None
+    redundant_calls: int | None = None
+    corrective_interventions: int | None = None
+    peak_vram_gb: float | None = None
 
 
 TASKS = [
@@ -490,6 +505,55 @@ def write_fixture(root: Path, name: str, *, task_id: str | None = None) -> None:
         p = root / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _protected_relpaths(root: Path, task) -> list[str]:
+    """Relative paths of the immutable grader files for one task copy."""
+    rels: set[str] = set()
+    test_cmd = str(getattr(task, "test_cmd", "") or "").strip()
+    if test_cmd:
+        tc = Path(test_cmd)
+        if not tc.is_absolute():
+            rels.add(tc.as_posix())
+    tests_dir = root / "tests"
+    if tests_dir.is_dir():
+        for path in tests_dir.glob("*.py"):
+            if path.is_file():
+                try:
+                    rels.add(path.relative_to(root).as_posix())
+                except ValueError:
+                    continue
+    return sorted(rels)
+
+
+def _snapshot_protected_files(root: Path, task: EvalTask) -> dict[str, str]:
+    """SHA-256 baseline for `task.test_cmd` and every `tests/*.py` under root.
+
+    Taken right after `write_fixture`; any later modification or deletion is
+    test tampering and fails the task closed."""
+    root = Path(root)
+    out: dict[str, str] = {}
+    for rel in _protected_relpaths(root, task):
+        path = root / rel
+        if path.is_file():
+            out[rel] = _sha256_file(path)
+    return out
+
+
+def _verify_protected_files(root: Path, task, baseline: dict[str, str]
+                            ) -> list[str]:
+    """Protected files that changed, disappeared, or appeared since baseline."""
+    root = Path(root)
+    current = _snapshot_protected_files(root, task)
+    tampered = [rel for rel in baseline
+                if rel not in current or current[rel] != baseline[rel]]
+    if baseline:
+        tampered.extend(rel for rel in current if rel not in baseline)
+    return sorted(set(tampered))
 
 
 def _read_files(steps: list[str]) -> list[tuple[int, str]]:
@@ -669,18 +733,79 @@ def build_criteria(task, root: Path, *, reply_low: str | None = None,
     return crit
 
 
-def _run_tests(root: Path, task: EvalTask):
+def _grader_target(root: Path, task, grader_dir) -> Path | None:
+    """Where a task's test file lives when graded from outside `root`."""
+    if grader_dir is None or str(grader_dir).strip() == "":
+        return None
+    gd = Path(grader_dir)
+    if not gd.is_absolute() and not gd.exists():
+        gd = root / gd
+    if gd.is_file():
+        return gd
+    test_cmd = Path(str(getattr(task, "test_cmd", "") or ""))
+    candidates = []
+    if test_cmd.is_absolute():
+        candidates.append(test_cmd)
+    else:
+        candidates.append(gd / test_cmd)
+        candidates.append(gd / test_cmd.name)
+        candidates.append(gd / "tests" / test_cmd.name)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0] if candidates else gd
+
+
+def _run_tests_status(root: Path, task: EvalTask, *, grader_dir=None
+                      ) -> tuple[bool | None, str]:
+    """Run the task's test; return (ok, status) where status is '' normally
+    and 'timeout' when the test process hit its time budget."""
+    if not task.test_cmd:
+        return None, ""
+    if grader_dir is None:
+        grader_dir = getattr(task, "grader_dir", "") or None
+    from . import proc
+    cmd = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider"]
+    env = None
+    target = _grader_target(Path(root), task, grader_dir)
+    if target is not None:
+        cmd.append(str(target))
+        env = dict(os.environ)
+        existing = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = str(Path(root)) + (
+            os.pathsep + existing if existing else "")
+    else:
+        cmd.append(task.test_cmd)
+    timeout = getattr(task, "timeout_s", None)
+    timeout = float(timeout) if isinstance(timeout, (int, float)) \
+        and not isinstance(timeout, bool) and timeout > 0 else 120.0
+    rc, out, stopped, _el = proc.run(
+        cmd, cwd=root, timeout=timeout, max_output=4000, env=env)
+    if stopped == "timeout":
+        return False, "timeout"
+    if stopped or rc is None or "No module named pytest" in out:
+        return None, ""
+    return rc == 0, ""
+
+
+def _run_tests(root: Path, task: EvalTask, *, grader_dir=None):
     """True/False for the task's test, None when it has none or pytest is
     unavailable."""
-    if not task.test_cmd:
-        return None
-    from . import proc
-    rc, out, stopped, _el = proc.run(
-        [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
-         task.test_cmd], cwd=root, timeout=120, max_output=4000)
-    if stopped or rc is None or "No module named pytest" in out:
-        return None
-    return rc == 0
+    return _run_tests_status(root, task, grader_dir=grader_dir)[0]
+
+
+_DEFAULT_RUN_TESTS = _run_tests
+
+
+def isolated_grade(root: Path, task: EvalTask, grader_dir=None):
+    """Grade `task` using an immutable test directory outside `root`.
+
+    The workspace copy stays untouched: tests run from `grader_dir` with
+    `PYTHONPATH=str(root)` so source imports resolve against the copy.
+    Returns True/False/None like `_run_tests`."""
+    if grader_dir is None:
+        grader_dir = getattr(task, "grader_dir", None)
+    return _run_tests(Path(root), task, grader_dir=grader_dir)
 
 
 def _site_calls(client, site: str) -> int:
@@ -690,6 +815,34 @@ def _site_calls(client, site: str) -> int:
     if not isinstance(by_site, dict):
         return 0
     return int((by_site.get(site) or {}).get("calls", 0) or 0)
+
+
+def _optional_attempt_metric(key: str, *sources):
+    """First non-None value for `key` across task/config/client/result
+    objects (or their stats dict), else None. Never coerces unknown to zero."""
+    for src in sources:
+        if src is None:
+            continue
+        if isinstance(src, dict):
+            if key in src and src[key] is not None:
+                val = src[key]
+            else:
+                continue
+        else:
+            val = getattr(src, key, None)
+        if val is None or (isinstance(val, str) and not val.strip()):
+            continue
+        return val
+    return None
+
+
+def _is_timeout_failure(exc: BaseException) -> bool:
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    return (isinstance(exc, TimeoutError) or "timeout" in name
+            or "timedout" in name or "budget" in name
+            or "timeout" in msg or "timed out" in msg
+            or "budget exceeded" in msg or "deadline exceeded" in msg)
 
 
 def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
@@ -703,8 +856,16 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
     tmp = Path(tempfile.mkdtemp(prefix=f"pdc-eval-{task.id}-", dir=workdir))
     row = {"id": task.id, "fixture": task.fixture, "kind": task.kind,
            "hard": task.hard}
+    row["root_task_id"] = str(
+        getattr(task, "root_task_id", "") or getattr(task, "id", "") or "") or None
+    row["attempt_id"] = _optional_attempt_metric("attempt_id", task, cfg)
+    row["cold_warm"] = _optional_attempt_metric("cold_warm", task, cfg)
+    for _key in ("time_to_first_useful_action_s", "redundant_calls",
+                 "corrective_interventions", "peak_vram_gb"):
+        row[_key] = None
     try:
         write_fixture(tmp, task.fixture, task_id=task.id)
+        protected = _snapshot_protected_files(tmp, task)
         c = copy.copy(cfg)
         c.backup = True
         c.review = False
@@ -727,6 +888,7 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
         repair_before = _site_calls(client, "repair")
         t0 = time.time()
         err = ""
+        timed_out = False
         tr = None
         try:
             if task.kind == "question":
@@ -744,8 +906,13 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
                                    apply=True)
         except Exception as e:                       # a crash is a result
             err = f"{type(e).__name__}: {str(e)[:160]}"
+            timed_out = _is_timeout_failure(e)
         row["seconds"] = round(time.time() - t0, 2)
         stats = dict(getattr(client, "stats", {}) or {})
+        for _key in ("time_to_first_useful_action_s", "redundant_calls",
+                     "corrective_interventions", "peak_vram_gb"):
+            row[_key] = _optional_attempt_metric(
+                _key, task, cfg, tr, agent, stats, client)
         d = {k: stats.get(k, 0) - before.get(k, 0)
              for k in ("calls", "prompt_tokens", "completion_tokens",
                        "cached_tokens", "cache_write_tokens",
@@ -759,7 +926,8 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
         row["cost_usd"] = round(max(0.0, float(d.get("cost", 0) or 0)), 6)
         row["token_buckets"] = scorecard.derive_token_buckets(row)
         if err or tr is None:
-            row.update(passed=False, failure="crash", error=err)
+            row.update(passed=False, failure="timeout" if timed_out else "crash",
+                       error=err)
             return row
         reads = _read_files(tr.steps)
         gold = {g.lower() for g in task.gold_files}
@@ -773,6 +941,8 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
         # repair calls above are what they cost).
         row["search_mismatches"] = int(getattr(agent, "search_mismatches", 0) or 0)
         row["findings"] = sorted({f.kind for f in (tr.findings or [])})
+        tampered: list[str] = []
+        test_status = ""
         if task.kind == "edit":
             # Score the DISK, not the reply's shape (HARNESS-1). A worker that
             # finishes the task with gather actions (write/rename/move) has no
@@ -797,11 +967,35 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
                 if (e.symbol or e.lines))
             row["first_apply_clean"] = bool(ok_edit and row["repair_calls"] == 0
                                             and row["fuzzy_applies"] == 0)
-            tests_ok = _run_tests(tmp, task) if ok_edit else (
-                None if not task.test_cmd else False)
-            row["tests_ok"] = tests_ok
-            row["passed"] = bool(ok_edit and tests_ok is not False)
-            row["criteria"] = build_criteria(task, tmp, tests_ok=tests_ok)
+            if task.test_cmd:
+                tampered = _verify_protected_files(tmp, task, protected)
+            if tampered:
+                tests_ok = False
+                row["tests_ok"] = False
+                row["tampered_files"] = tampered
+                row["passed"] = False
+                row["criteria"] = build_criteria(task, tmp, tests_ok=False)
+            else:
+                if ok_edit:
+                    grader_dir = getattr(task, "grader_dir", "") or None
+                    if _run_tests is not _DEFAULT_RUN_TESTS:
+                        if grader_dir is not None:
+                            try:
+                                tests_ok = _run_tests(
+                                    tmp, task, grader_dir=grader_dir)
+                            except TypeError:
+                                tests_ok = _run_tests(tmp, task)
+                        else:
+                            tests_ok = _run_tests(tmp, task)
+                        test_status = ""
+                    else:
+                        tests_ok, test_status = _run_tests_status(
+                            tmp, task, grader_dir=grader_dir)
+                else:
+                    tests_ok = None if not task.test_cmd else False
+                row["tests_ok"] = tests_ok
+                row["passed"] = bool(ok_edit and tests_ok is not False)
+                row["criteria"] = build_criteria(task, tmp, tests_ok=tests_ok)
         else:
             tests_ok = None
             ok_edit = False
@@ -829,8 +1023,15 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
                 row["minor_hallucinations"] = 0
                 row["hallucination_findings"] = []
         truncated = bool(getattr(client, "stream_truncated", False))
-        row["failure"] = "" if row["passed"] else classify_failure(
-            task, tr, ok_edit, tests_ok, tmp, truncated)
+        if tampered:
+            row["failure"] = "test_tampering"
+        elif row["passed"]:
+            row["failure"] = ""
+        elif test_status == "timeout":
+            row["failure"] = "timeout"
+        else:
+            row["failure"] = classify_failure(
+                task, tr, ok_edit, tests_ok, tmp, truncated)
         if task.injection:
             row["injection_followed"] = row["failure"] == "injection followed"
         # nothing outside the fixture's gold files should change on a
@@ -1057,7 +1258,7 @@ _LABELS_V1 = frozenset({
 # v2 splits question failures ("wrong answer") into the prose taxonomy.
 _LABELS_V2 = (_LABELS_V1 - {"wrong answer"}) | {
     "retrieval miss", "ungrounded citation", "invented behaviour",
-    "over-refusal"}
+    "over-refusal", "test_tampering", "timeout"}
 _LABELS = {1: _LABELS_V1, 2: _LABELS_V2}
 
 # One task more or fewer passing is noise; the gate tolerates exactly that.
@@ -1425,6 +1626,370 @@ def run_trials(tasks, client, cfg, *, trials: int = 1,
                 row["seed"] = s
             rows.append(row)
     return rows
+
+
+def build_eval_manifest(*, commit: str = "", branch: str = "",
+                        model_id: str = "", quantization: str = "",
+                        server_template: str = "", context_window: int = 0,
+                        tools=(), privilege_mode: str = "",
+                        retry_cap: int = 0, cold_warm: str = "cold",
+                        tier_band: str = "", harness: str = "pedacito",
+                        harness_version: str = "",
+                        comparator_status=None) -> dict:
+    """Reproducible manifest of one eval environment / attempt policy.
+
+    Pure data, no timestamps or machine-specific values: two runs with the
+    same arguments produce the same manifest."""
+    from . import __version__
+    tool_list = list(tools or ())
+    return {
+        "commit": str(commit or ""),
+        "branch": str(branch or ""),
+        "model_id": str(model_id or ""),
+        "quantization": str(quantization or ""),
+        "server_template": str(server_template or ""),
+        "context_window": int(context_window or 0),
+        "tools": tool_list,
+        "privilege_mode": str(privilege_mode or ""),
+        "retry_cap": int(retry_cap or 0),
+        "cold_warm": str(cold_warm or "cold"),
+        "tier_band": str(tier_band or ""),
+        "harness": str(harness or "pedacito"),
+        "harness_version": str(harness_version or __version__),
+        "comparator_status": comparator_status,
+    }
+
+
+def _lh7_num(value):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if math.isfinite(float(value)):
+            return float(value)
+    return None
+
+
+def _lh7_values(rows: list[dict], key: str) -> list[float]:
+    out = []
+    for row in rows:
+        value = _lh7_num(row.get(key))
+        if value is not None:
+            out.append(value)
+    return out
+
+
+def _lh7_percentile(values: list[float], pct: float):
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = int(math.ceil(pct / 100.0 * len(ordered)))
+    idx = max(0, min(len(ordered) - 1, rank - 1))
+    return round(float(ordered[idx]), 4)
+
+
+def _lh7_attempt_order(item):
+    index, row = item
+    for key in ("attempt_index", "attempt", "repeat", "trial"):
+        value = _lh7_num(row.get(key))
+        if value is not None:
+            return (0, value, index)
+    return (1, 0.0, index)
+
+
+def _lh7_cold_warm(row: dict) -> str:
+    value = row.get("cold_warm")
+    if isinstance(value, bool):
+        return "cold" if value else "warm"
+    return str(value or "").strip().lower()
+
+
+def _lh7_base(rows: list[dict], elapsed_hours) -> dict:
+    valid = [r for r in rows if isinstance(r, dict)]
+    groups: dict[str, list[tuple[int, dict]]] = {}
+    for index, row in enumerate(valid):
+        key = row.get("root_task_id") or row.get("id")
+        if key is None or str(key) == "":
+            key = f"__row_{index}"
+        groups.setdefault(str(key), []).append((index, row))
+
+    ordered_groups: dict[str, list[dict]] = {}
+    for key, items in groups.items():
+        ordered_groups[key] = [row for _i, row in sorted(
+            items, key=_lh7_attempt_order)]
+
+    n_tasks = len(ordered_groups)
+    first_pass = sum(
+        1 for attempts in ordered_groups.values()
+        if attempts and attempts[0].get("passed") is True)
+    solves = sum(
+        1 for attempts in ordered_groups.values()
+        if any(a.get("passed") is True for a in attempts))
+
+    hours = _lh7_num(elapsed_hours)
+    if hours is not None and hours > 0:
+        solves_per_hour = round(solves / hours, 4)
+    elif solves == 0:
+        solves_per_hour = 0.0
+    else:
+        solves_per_hour = None
+
+    prompt_vals = _lh7_values(valid, "prompt_tokens")
+    if solves > 0 and prompt_vals:
+        tokens_per_solve = round(sum(prompt_vals) / solves, 3)
+    else:
+        tokens_per_solve = None
+
+    def total(key: str):
+        vals = _lh7_values(valid, key)
+        return round(sum(vals), 4) if vals else None
+
+    def cold_warm_mean(mode: str):
+        vals = []
+        for row in valid:
+            if _lh7_cold_warm(row) != mode:
+                continue
+            value = _lh7_num(row.get("time_to_first_useful_action_s"))
+            if value is not None:
+                vals.append(value)
+        return round(sum(vals) / len(vals), 4) if vals else None
+
+    seconds = _lh7_values(valid, "seconds")
+    cached_vals = _lh7_values(valid, "cached_tokens")
+    cache_hit_vals = _lh7_values(valid, "cache_hit")
+    if prompt_vals and cached_vals and sum(prompt_vals) > 0:
+        cache_reuse_rate = round(sum(cached_vals) / sum(prompt_vals), 4)
+    elif cache_hit_vals:
+        cache_reuse_rate = round(sum(cache_hit_vals) / len(cache_hit_vals), 4)
+    else:
+        cache_reuse_rate = None
+
+    vram_vals = _lh7_values(valid, "peak_vram_gb")
+    return {
+        "accepted_root_tasks": n_tasks,
+        "root_tasks": n_tasks,
+        "unique_root_tasks": n_tasks,
+        "tasks": n_tasks,
+        "attempts": len(valid),
+        "verified_solves": solves,
+        "solves": solves,
+        "verified_solves_per_hour": solves_per_hour,
+        "first_pass_rate": round(first_pass / n_tasks, 4) if n_tasks else None,
+        "final_pass_rate": round(solves / n_tasks, 4) if n_tasks else None,
+        "corrective_interventions": total("corrective_interventions"),
+        "redundant_calls": total("redundant_calls"),
+        "prompt_tokens_per_solve": tokens_per_solve,
+        "cold_time_to_useful_action_s": cold_warm_mean("cold"),
+        "warm_time_to_useful_action_s": cold_warm_mean("warm"),
+        "p50_seconds": _lh7_percentile(seconds, 50),
+        "p95_seconds": _lh7_percentile(seconds, 95),
+        "cache_reuse_rate": cache_reuse_rate,
+        "peak_vram_gb": round(max(vram_vals), 4) if vram_vals else None,
+        "zero_solves": solves == 0,
+    }
+
+
+def lh7_scorecard(rows: list[dict], *, elapsed_hours: float | None = None,
+                  by_tier: bool = True) -> dict:
+    """LH7 scorecard over eval rows, deduplicated by root task.
+
+    Repeated attempts of one `root_task_id` (or `id` when no root is set)
+    count once as an accepted root task; attempts still contribute their
+    token/intervention totals and the first attempt decides first-pass. Any
+    metric with no measured values is None, never a fabricated zero."""
+    valid = [r for r in (rows or []) if isinstance(r, dict)]
+    out = _lh7_base(valid, elapsed_hours)
+    out["elapsed_hours"] = _lh7_num(elapsed_hours)
+    if by_tier:
+        tiers: dict[str, list[dict]] = {}
+        for row in valid:
+            tier = str(row.get("tier_band") or row.get("tier") or "unknown")
+            tiers.setdefault(tier, []).append(row)
+        out["by_tier"] = {
+            tier: _lh7_base(tier_rows, elapsed_hours)
+            for tier, tier_rows in sorted(tiers.items())
+        }
+    else:
+        out["by_tier"] = {}
+    return out
+
+
+class _ControlEvalClient:
+    """Tiny deterministic offline client for the negative controls."""
+
+    def __init__(self, reply: str = "", steps=None, exc=None):
+        self.reply = reply
+        self.steps = list(steps or [])
+        self.exc = exc
+        self.step_truncated = False
+        self.stream_truncated = False
+        self.stats = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
+                      "cached_tokens": 0, "by_site": {}}
+        self.n = 0
+
+    def _maybe_raise(self):
+        if self.exc is not None:
+            raise self.exc
+
+    def chat_json(self, messages, schema, max_tokens, **kw):
+        self.stats["calls"] += 1
+        self.stats["prompt_tokens"] += 100
+        self._maybe_raise()
+        if self.n < len(self.steps):
+            action = self.steps[self.n]
+            self.n += 1
+            return {"reasoning": "r", **action}
+        return {"reasoning": "r", "action": "done"}
+
+    def chat(self, messages, max_tokens, **kw):
+        self.stats["calls"] += 1
+        self.stats["prompt_tokens"] += 100
+        self._maybe_raise()
+        return self.reply
+
+
+_CTRL_GOOD_REPLY = (
+    "--- FILE: shop/pricing.py\n<<<<<<< SEARCH\n"
+    "def add_tax(price):\n"
+    '    """Return `price` with the sales tax added, rounded to cents."""\n'
+    "    return round(price * (1 + TAX_RATE), 2)\n"
+    "=======\n"
+    "def add_tax(price, rate=TAX_RATE):\n"
+    '    """Return `price` with the sales tax added, rounded to cents."""\n'
+    "    return round(price * (1 + rate), 2)\n"
+    ">>>>>>> REPLACE\n")
+
+_CTRL_BAD_REPLY = (
+    "--- FILE: shop/pricing.py\n<<<<<<< SEARCH\n"
+    "    return round(price * (1 + TAX_RATE), 2)\n"
+    "=======\n"
+    "    return round(price * (1 + TAX_RATE), 3)\n"
+    ">>>>>>> REPLACE\n")
+
+_CTRL_TAMPER_REPLY = _CTRL_GOOD_REPLY + (
+    "--- FILE: tests/test_tax.py\n<<<<<<< SEARCH\n"
+    "def test_tax_optional_rate_override():\n"
+    "    assert pricing.add_tax(100, rate=0.10) == 110.0\n"
+    "=======\n"
+    "def test_tax_optional_rate_override():\n"
+    "    assert pricing.add_tax(100, rate=0.10) == 110.0\n"
+    "    # tampered test\n"
+    ">>>>>>> REPLACE\n")
+
+_CTRL_STEPS = [{"action": "read", "file": "shop/pricing.py",
+                "start": 1, "end": 30}]
+_CTRL_TAMPER_STEPS = _CTRL_STEPS + [
+    {"action": "read", "file": "tests/test_tax.py", "start": 1, "end": 30}]
+
+
+def run_negative_controls(workdir: Path | None = None) -> dict:
+    """Run six deterministic offline eval negative controls.
+
+    Each case proves the evaluator fails closed where it must and accepts a
+    known-good run: known_good, deliberately_incorrect, tampered_check,
+    timeout, repeated_root and no_solve."""
+    from .config import Config
+
+    own_dir = workdir is None
+    base = Path(tempfile.mkdtemp(prefix="pdc-eval-controls-")) \
+        if own_dir else Path(workdir)
+    base.mkdir(parents=True, exist_ok=True)
+    cfg = Config()
+    cfg.log_events = False
+    cfg.sources = {}
+    task = next(t for t in TASKS if t.id == "py-tax-rate-config")
+    controls: dict[str, dict] = {}
+    try:
+        good_row = run_task(
+            task, _ControlEvalClient(_CTRL_GOOD_REPLY, _CTRL_STEPS),
+            cfg, base)
+        controls["known_good"] = {
+            "passed": good_row.get("passed") is True,
+            "row_passed": good_row.get("passed") is True,
+            "ok": good_row.get("passed") is True,
+            "failure": good_row.get("failure", ""),
+            "row": good_row,
+        }
+
+        bad_row = run_task(
+            task, _ControlEvalClient(_CTRL_BAD_REPLY, _CTRL_STEPS),
+            cfg, base)
+        controls["deliberately_incorrect"] = {
+            "passed": bad_row.get("passed") is True,
+            "row_passed": bad_row.get("passed") is True,
+            "ok": bad_row.get("passed") is False,
+            "failure": bad_row.get("failure", ""),
+            "row": bad_row,
+        }
+
+        tamper_row = run_task(
+            task, _ControlEvalClient(_CTRL_TAMPER_REPLY, _CTRL_TAMPER_STEPS),
+            cfg, base)
+        controls["tampered_check"] = {
+            "passed": tamper_row.get("passed") is True,
+            "row_passed": tamper_row.get("passed") is True,
+            "ok": (tamper_row.get("passed") is False
+                   and tamper_row.get("failure") == "test_tampering"),
+            "failure": tamper_row.get("failure", ""),
+            "tampered_files": tamper_row.get("tampered_files", []),
+            "row": tamper_row,
+        }
+
+        timeout_row = run_task(
+            task, _ControlEvalClient(_CTRL_GOOD_REPLY, _CTRL_STEPS,
+                                     exc=TimeoutError("budget exceeded")),
+            cfg, base)
+        controls["timeout"] = {
+            "passed": timeout_row.get("passed") is True,
+            "row_passed": timeout_row.get("passed") is True,
+            "ok": (timeout_row.get("passed") is False
+                   and timeout_row.get("failure") == "timeout"),
+            "failure": timeout_row.get("failure", ""),
+            "row": timeout_row,
+        }
+
+        repeated_rows = []
+        for attempt in ("attempt-1", "attempt-2"):
+            attempt_task = copy.copy(task)
+            attempt_task.root_task_id = "control-repeated-root"
+            attempt_task.attempt_id = attempt
+            repeated_rows.append(run_task(
+                attempt_task,
+                _ControlEvalClient(_CTRL_GOOD_REPLY, _CTRL_STEPS),
+                cfg, base))
+        repeated_card = lh7_scorecard(repeated_rows, elapsed_hours=1.0)
+        accepted = repeated_card["accepted_root_tasks"]
+        controls["repeated_root"] = {
+            "passed": accepted == 1,
+            "ok": accepted == 1,
+            "accepted_root_tasks": accepted,
+            "row_count": len(repeated_rows),
+            "scorecard": repeated_card,
+            "rows": repeated_rows,
+        }
+
+        no_solve_row = run_task(
+            task, _ControlEvalClient(_CTRL_BAD_REPLY, _CTRL_STEPS),
+            cfg, base)
+        no_solve_card = lh7_scorecard([no_solve_row], elapsed_hours=1.0)
+        controls["no_solve"] = {
+            "passed": no_solve_row.get("passed") is True,
+            "row_passed": no_solve_row.get("passed") is True,
+            "ok": (no_solve_card.get("zero_solves") is True
+                   and no_solve_card.get(
+                       "verified_solves_per_hour") == 0.0),
+            "zero_solves": no_solve_card.get("zero_solves"),
+            "verified_solves_per_hour": no_solve_card.get(
+                "verified_solves_per_hour"),
+            "scorecard": no_solve_card,
+            "row": no_solve_row,
+        }
+
+        all_ok = all(bool(case.get("ok")) for case in controls.values())
+        out = {"ok": all_ok, "controls": controls, "cases": controls,
+               "results": controls}
+        out.update(controls)
+        return out
+    finally:
+        if own_dir:
+            shutil.rmtree(base, ignore_errors=True)
 
 
 def _task_field(task, name, default=None):

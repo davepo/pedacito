@@ -520,7 +520,9 @@ def answer_structured(agent, task: str, gathered: str,
             src, _dropped = _trim_gathered(
                 src, lambda text: est(head) + est(text) + tail_tok > limit,
                 requirements=getattr(agent, "requirements", None),
-                diagnostics=getattr(agent, "active_diagnostics", None),
+                diagnostics=(agent.valid_active_diagnostics()
+                             if hasattr(agent, "valid_active_diagnostics")
+                             else getattr(agent, "active_diagnostics", None)),
                 index=agent.index)
             user = (f"PROJECT MAP\n\n{repo_map}\n\nSOURCE YOU REQUESTED\n\n{src}"
                     f"\n\nTASK\n{task}")
@@ -823,7 +825,9 @@ def intent_source(agent, gathered: str, *, max_source_tokens: int | None = None)
         gathered or "(nothing was looked up)",
         lambda t: est(t) > limit,
         requirements=getattr(agent, "requirements", None),
-        diagnostics=getattr(agent, "active_diagnostics", None),
+        diagnostics=(agent.valid_active_diagnostics()
+                     if hasattr(agent, "valid_active_diagnostics")
+                     else getattr(agent, "active_diagnostics", None)),
         index=agent.index)
     return src
 
@@ -2144,7 +2148,9 @@ def model_verify(agent, task: str, reply: str, gathered: str):
         gathered or "(nothing was looked up)",
         lambda t: est(t) > limit,
         requirements=getattr(agent, "requirements", None),
-        diagnostics=getattr(agent, "active_diagnostics", None),
+        diagnostics=(agent.valid_active_diagnostics()
+                     if hasattr(agent, "valid_active_diagnostics")
+                     else getattr(agent, "active_diagnostics", None)),
         index=agent.index)
     blocks = agent._failed_block_texts(
         reply, [type("F", (), {"file": e.file})() for e in _svc.parse_edits(reply)])
@@ -2583,7 +2589,9 @@ def answer_rebuild(agent, task: str, gathered: str, stream: bool,
         src, dropped = _trim_gathered(
             src, lambda text: est(head) + est(text) > trim_limit,
             requirements=getattr(agent, "requirements", None),
-            diagnostics=getattr(agent, "active_diagnostics", None),
+            diagnostics=(agent.valid_active_diagnostics()
+                         if hasattr(agent, "valid_active_diagnostics")
+                         else getattr(agent, "active_diagnostics", None)),
             index=agent.index)
         if dropped:
             notices.append(f"{dropped} older source item(s) trimmed")
@@ -3298,7 +3306,10 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
             except Exception:
                 break
             found = diagnostics_mod.new_findings(baseline, current)
-            agent.active_diagnostics = found or {}
+            if hasattr(agent, "bind_active_diagnostics"):
+                agent.bind_active_diagnostics(found or {})
+            else:
+                agent.active_diagnostics = found or {}
             if not found:
                 break
             for rel_f, msgs_f in sorted(found.items()):

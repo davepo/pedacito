@@ -266,7 +266,7 @@ Common flags include `--allow-shell`, `--allow-write`, `--permission-mode`,
 | `pedacito scorecard render FILE` | Print the Markdown summary table of a stratified multi-language `scorecard.json` (offline) |
 | `pedacito redteam [--mode deterministic\|live] [--out FILE] [--json]` | Run the deterministic prompt-injection redteam corpus against Pedacito's own guards (observation framing, injection flagging, path containment, sensitive-write refusal, the policy engine and secret scanning). Fully offline in deterministic mode and scores 1.0 in CI; `--mode live` runs it against a configured model. Exit 0 pass, 1 failure |
 | `pedacito artifacts audit [PROJECT] [--json]` | Scan the `.pedacito/` state directory (sessions, events, checkpoints, backups, scratch, trajectories, cache, prompt_reports, procs) for unredacted secrets and sensitive filenames. Findings carry masked previews only, and symlinks/junctions are never followed outside `.pedacito/`. Exit 0 clean, 1 findings |
-| `pedacito memory`, `skills`, `prune`, `reset`, `trust`, `worktree`, `serve`, `procs`, `lsp`, `mcp`, `diagnose`, `tests`, `webcheck`, `domcheck` | Upkeep and specialist tools. `trust --package NAME_OR_PATH` pins reviewed package content; `mcp list|status|login|logout|restart` manages named MCP servers, `mcp add <recipe> [--project] [--force] [--dry-run]` writes a curated offline recipe (`filesystem`, `github`, `sqlite`, `postgres`, `playwright`, `fetch`) as a `trusted = false` server table, and `mcp serve --root .` exposes Pedacito's read-only tools over stdio. `serve -- COMMAND...` runs a background dev server; `serve --host ADDR --allow-remote` serves the secure remote workspace + mobile PWA |
+| `pedacito memory`, `skills`, `prune`, `reset`, `trust`, `worktree`, `serve`, `procs`, `lsp`, `mcp`, `diagnose`, `tests`, `webcheck`, `domcheck` | Upkeep and specialist tools. `trust --package NAME_OR_PATH` pins reviewed package content; `mcp list|status|login|logout|restart|remove|test|probe` manages named MCP servers (`remove NAME` deletes a table, `test`/`probe NAME` probes tools), `mcp add <recipe> [--project] [--force] [--dry-run]` writes a curated offline recipe (`filesystem`, `github`, `sqlite`, `postgres`, `playwright`, `fetch`) as a `trusted = false` server table, and `mcp serve --root .` exposes Pedacito's read-only tools over stdio. `serve -- COMMAND...` runs a background dev server; `serve --host ADDR --allow-remote` serves the secure remote workspace + mobile PWA |
 
 Benchmarks also run from the GUI through the **Benchmarks** button; the CLI
 command builds the same projects and writes the same reports.
@@ -1405,7 +1405,7 @@ When an interactive task needs to update a host-app config file outside the proj
 
 Slash commands: `/help`, `/keys`, `/status` (`/telemetry`), `/new`, `/auto GOAL`,
 `/auto! GOAL`, `/plan [GOAL]`, `/consolidate` (`/compact`), `/profile [NAME]`,
-`/profiles`, `/model ID`, `/auto-delegate [on|off]` (alias `/auto-route`), `/think [default|off|on|low|medium|high|xhigh]`,
+`/profiles`, `/model ID`, `/models [ID]`, `/auto-delegate [on|off]` (alias `/auto-route`), `/think [default|off|on|low|medium|high|xhigh]`,
 `/effort [default|off|minimal|low|medium|high|max]`, `/creative [on|off|auto]`, `/servers`,
 `/unload [NAME]`, `/apply [on|off]`, `/verify on|off|status`, `/skills`,
 `/skill NAME`, `/skill-doctor`, `/btw QUESTION` (`/btw` reopens, `/btw clear`), `/memory`, `/procs`, `/security`, `/theme` (`/theme high-contrast [on|off]`), `/pin`, `/rules`,

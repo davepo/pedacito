@@ -46,10 +46,16 @@ from .repair import (
     _record_repair_lesson,
     distill_repair_lesson,
 )
+from .gather import (
+    detect_cycle_period,
+    normalize_patch_fingerprint,
+    normalize_test_outcome_fingerprint,
+)
 from .types import (
     _cancel_requested,
     _emit_run_cancelled,
     _fire,
+    _snapshot_stats,
     _transport_outage,
     LoopServices,
     task_context,
@@ -290,6 +296,9 @@ class RunCoordinator:
         _MISSING = object()
         saved_protected = cfg.__dict__.get("protected_paths", _MISSING)
         saved_pinned = cfg.__dict__.get("_pinned_refs", _MISSING)
+        saved_task_sec = cfg.__dict__.get("max_task_seconds", _MISSING)
+        saved_task_tok = cfg.__dict__.get("max_task_completion_tokens", _MISSING)
+        saved_task_calls = cfg.__dict__.get("max_total_model_calls", _MISSING)
 
         if getattr(cfg, "safe_mode", False):
             from .. import config as config_mod
@@ -363,6 +372,18 @@ class RunCoordinator:
                     cfg._pinned_refs = saved_pinned
                 except Exception:
                     pass
+            for _cap_name, _cap_val in (
+                ("max_task_seconds", saved_task_sec),
+                ("max_task_completion_tokens", saved_task_tok),
+                ("max_total_model_calls", saved_task_calls),
+            ):
+                if _cap_val is _MISSING:
+                    cfg.__dict__.pop(_cap_name, None)
+                else:
+                    try:
+                        setattr(cfg, _cap_name, _cap_val)
+                    except Exception:
+                        pass
             for attr in ("_auto_step", "_static_baseline", "_contract_baseline",
                          "_frontend_baseline", "_lang_baseline",
                          "_plan_pending_files"):
@@ -430,6 +451,7 @@ class RunCoordinator:
             pass
 
         remediated: dict[str, int] = {}     # verify title -> repair rounds used
+        remediation_fps: dict[str, list[str]] = {}  # verify title -> failure fps
         # A check whose inserted repair applied NO edits was judged unfixable in
         # code (e.g. the repair would re-break behavior the goal froze). Track
         # each repair's outcome per check: False = no applied edits -> when the
@@ -438,6 +460,106 @@ class RunCoordinator:
         pending_check: list[str] = []     # check whose repair runs next (0 or 1)
         retried: dict[str, int] = {}      # task title -> corrective re-runs used
         retry_note: list[str] = []        # one-shot note for the next attempt
+        adaptive_on = bool(getattr(cfg, "adaptive_execution", False))
+        clarified_tasks: set[str] = set()
+        prev_agent_by_task: dict[str, Any] = {}
+        task_budget_track: dict[str, dict] = {}
+        _orig_task_caps = (
+            hasattr(cfg, "max_task_seconds"),
+            float(getattr(cfg, "max_task_seconds", 0) or 0),
+            hasattr(cfg, "max_task_completion_tokens"),
+            int(getattr(cfg, "max_task_completion_tokens", 0) or 0),
+            hasattr(cfg, "max_total_model_calls"),
+            int(getattr(cfg, "max_total_model_calls", 0) or 0),
+        )
+
+        def _advance_attempt() -> int:
+            ctx = task_context(cfg)
+            nxt_att = max(1, int(getattr(ctx, "attempt_id", 1) or 1) + 1)
+            ctx.attempt_id = nxt_att
+            try:
+                cfg._attempt_id = nxt_att
+            except Exception:
+                pass
+            return nxt_att
+
+        def _can_publish_result(expected_attempt: int, result_obj=None) -> bool:
+            if _svc._cancel_requested(cfg, client):
+                return False
+            ctx = task_context(cfg)
+            cur = int(getattr(ctx, "attempt_id", 1) or 1)
+            tr_att = getattr(result_obj, "_attempt_id", None) if result_obj is not None else None
+            if tr_att is not None and int(tr_att) < cur:
+                return False
+            if cur < int(expected_attempt):
+                return False
+            return True
+
+        def _restore_task_caps() -> None:
+            has_s, orig_s, has_t, orig_t, has_c, orig_c = _orig_task_caps
+            try:
+                if has_s:
+                    cfg.max_task_seconds = orig_s
+                if has_t:
+                    cfg.max_task_completion_tokens = orig_t
+                if has_c:
+                    cfg.max_total_model_calls = orig_c
+            except Exception:
+                pass
+
+        def _record_and_apply_remaining_budget(task_key: str, step_client, tr_obj=None) -> str:
+            if not adaptive_on:
+                return ""
+            has_s, orig_s, has_t, orig_t, has_c, orig_c = _orig_task_caps
+            cid = id(step_client) if step_client is not None else 0
+            state = task_budget_track.get(task_key)
+            if state is None:
+                state = {
+                    "t0": time.monotonic(),
+                    "tok": 0,
+                    "calls": 0,
+                    "snap": {cid: _snapshot_stats(step_client)} if step_client is not None else {},
+                }
+                task_budget_track[task_key] = state
+                return ""
+            snaps = state.setdefault("snap", {})
+            if not isinstance(snaps, dict):
+                snaps = {}
+                state["snap"] = snaps
+            now_snap = _snapshot_stats(step_client)
+            if cid not in snaps and step_client is not None:
+                snaps[cid] = now_snap
+                prev_snap = now_snap
+            else:
+                prev_snap = snaps.get(cid) or {}
+                if step_client is not None:
+                    snaps[cid] = now_snap
+            c_tok = max(0, int(now_snap.get("completion_tokens", 0) or 0)
+                        - int(prev_snap.get("completion_tokens", 0) or 0))
+            c_calls = max(0, int(now_snap.get("calls", 0) or 0)
+                          - int(prev_snap.get("calls", 0) or 0))
+            tr_stats = (getattr(tr_obj, "stats", None) or {}) if tr_obj is not None else {}
+            t_tok = int(tr_stats.get("completion_tokens", 0) or 0)
+            t_calls = int(tr_stats.get("calls", 0) or 0)
+            state["tok"] += max(c_tok, t_tok)
+            state["calls"] += max(c_calls, t_calls)
+            spent_sec = max(0.0, time.monotonic() - float(state["t0"]))
+            if has_s and orig_s > 0:
+                rem_s = orig_s - spent_sec
+                if rem_s <= 0:
+                    return f"{spent_sec:.0f}s >= max_task_seconds={orig_s:.0f}"
+                cfg.max_task_seconds = max(0.001, round(rem_s, 3))
+            if has_t and orig_t > 0:
+                rem_t = orig_t - int(state["tok"])
+                if rem_t <= 0:
+                    return f"{state['tok']} tokens >= max_task_completion_tokens={orig_t}"
+                cfg.max_task_completion_tokens = int(rem_t)
+            if has_c and orig_c > 0:
+                rem_c = orig_c - int(state["calls"])
+                if rem_c <= 0:
+                    return f"{state['calls']} calls >= max_total_model_calls={orig_c}"
+                cfg.max_total_model_calls = int(rem_c)
+            return ""
 
         # Green ratchet (TECHNIQUES.md #20): every attempted step snapshots the
         # project first; a step that fails its check after all repair rounds is
@@ -517,6 +639,9 @@ class RunCoordinator:
                     result.rolled_back = True
                 except Exception:
                     pass
+            ag_prev = prev_agent_by_task.get(task)
+            if ag_prev is not None and hasattr(ag_prev, "invalidate_all"):
+                ag_prev.invalidate_all(reason="rollback")
             events_mod.get(root, cfg).emit(
                 "green_ratchet", step=k, task=task[:200],
                 restored=info["restored"], deleted=info["deleted"],
@@ -572,8 +697,19 @@ class RunCoordinator:
             if (tr.reply or "").startswith("No prose report was produced"):
                 return False        # empty answer phase: no diagnosis to act on
             used = remediated.get(task, 0)
-            if used >= repair_rounds:
+            max_decomp = (
+                min(repair_rounds, max(1, int(getattr(cfg, "max_decomposition_depth", repair_rounds) or repair_rounds)))
+                if adaptive_on else repair_rounds
+            )
+            if used >= max_decomp:
                 return False
+            if adaptive_on:
+                fail_fp = normalize_test_outcome_fingerprint(
+                    f"{miss}\n{tr.reply or ''}", tests_ok=False)
+                fps = remediation_fps.setdefault(task, [])
+                if fps and fps[-1] == fail_fp:
+                    return False
+                fps.append(fail_fp)
             remediated[task] = used + 1
             context_notes.append(
                 f"### FAILED LIVE TEST: {task}\n"
@@ -914,14 +1050,82 @@ class RunCoordinator:
                 # One-shot corrective note, appended last (freshest thing the
                 # worker reads) and popped so it cannot leak into another task.
                 task_for_agent += "\n\n" + retry_note.pop()
+            if adaptive_on and task != _REMEDIATION_TITLE and task not in clarified_tasks:
+                try:
+                    from .. import intent_router as _ir
+                    _prof = _ir.classify_task_profile(task, cfg=cfg)
+                    _dec = _ir.select_execution_strategy(_prof, cfg=cfg)
+                    if _dec.strategy == "clarify":
+                        clarified_tasks.add(task)
+                        _ask_cb = (getattr(cfg, "_ask_user", None)
+                                   or getattr(task_context(cfg), "ask_user", None))
+                        if callable(_ask_cb):
+                            _q = (f"The task '{task[:160]}' is underspecified. "
+                                  "Which file(s) or exact behavior should change?")
+                            _ans = str(_ask_cb(_q) or "").strip()
+                            try:
+                                events_mod.get(root, cfg).emit(
+                                    "clarification_requested",
+                                    task=safety.redact(task)[:120],
+                                    answered=bool(_ans))
+                            except Exception:
+                                pass
+                            if _ans:
+                                task_for_agent += (
+                                    f"\n\nUSER CLARIFICATION:\n{_ans[:500]}")
+                                try:
+                                    task_context(cfg).extra["clarification"] = safety.scrub(_ans[:500])
+                                except Exception:
+                                    pass
+                            else:
+                                task_for_agent += (
+                                    "\n\n[Clarification requested; user gave no "
+                                    "answer -- choose the safest interpretation "
+                                    "and state your assumption.]")
+                        else:
+                            try:
+                                events_mod.get(root, cfg).emit(
+                                    "clarification_requested",
+                                    task=safety.redact(task)[:120],
+                                    answered=False,
+                                    interactive=False)
+                            except Exception:
+                                pass
+                            task_for_agent += (
+                                "\n\n[Ambiguous intent: verify targets "
+                                "carefully and state any assumptions before "
+                                "making broad edits.]")
+                except Exception:
+                    pass
             try:
+                if _svc._cancel_requested(cfg, client):
+                    _svc._emit_run_cancelled(root, cfg, "loop_task", task=(task or "")[:200])
+                    raise CancelledError("Stopped by user; no further work was done.")
                 # Specialist routing at the task boundary (#50): `client` stays
                 # the worker for the next task; this task may run on a
                 # specialist instead. Scored on the clean title, before the
                 # goal/context blocks are layered on.
                 task_client, _ = _svc._specialist_route(root, cfg, client, None, idx,
                                                    task)
+                if task in prev_agent_by_task:
+                    _advance_attempt()
+                if adaptive_on:
+                    _restore_task_caps()
+                    _bud_exhausted = _record_and_apply_remaining_budget(
+                        task, task_client)
+                    if _bud_exhausted:
+                        print(f"  [stopping task retry: {_bud_exhausted}]",
+                              file=sys.stderr)
+                        failed += 1
+                        if stop_on_fail:
+                            break
+                        _svc.mark_failed(plan_path, task, notify=plan_changed)
+                        continue
+                expected_attempt = int(getattr(task_context(cfg), "attempt_id", 1) or 1)
                 agent = Agent(idx, task_client, cfg)
+                if adaptive_on and task in prev_agent_by_task:
+                    if hasattr(agent, "carry_evidence_from"):
+                        agent.carry_evidence_from(prev_agent_by_task[task])
                 # Forced reads are mined from the clean title only: prior reports
                 # mention files descriptively and would bloat the must-read list.
                 agent.task_targets = task
@@ -934,6 +1138,17 @@ class RunCoordinator:
                     tr = _svc.run_task(root, cfg, task_client, agent, idx,
                                   task_for_agent, apply=apply, review=False,
                                   answer_system=answer_system)
+                tr_att = getattr(tr, "_attempt_id", None)
+                if tr_att is not None:
+                    try:
+                        tr_att_i = int(tr_att)
+                        if tr_att_i >= expected_attempt:
+                            expected_attempt = tr_att_i
+                    except (TypeError, ValueError):
+                        pass
+                prev_agent_by_task[task] = agent
+                if adaptive_on:
+                    _record_and_apply_remaining_budget(task, task_client, tr)
             except CancelledError:
                 raise
             except LLMError as e:
@@ -958,6 +1173,13 @@ class RunCoordinator:
                     break
                 _svc.mark_failed(plan_path, task, notify=plan_changed)
                 continue
+            if not _can_publish_result(expected_attempt, tr):
+                if _svc._cancel_requested(cfg, client):
+                    _svc._emit_run_cancelled(root, cfg, "post_task", task=(task or "")[:200])
+                    raise CancelledError("Stopped by user; stale result discarded.")
+                workspace.log_event(root, f"attempt fence rejected stale TaskResult for '{task[:60]}'", "WARN")
+                continue
+            publish_tr = tr
             idx = tr.idx
 
             if _svc._policy_denied(tr):
@@ -1409,7 +1631,14 @@ class RunCoordinator:
                 # better earlier state, and repair stops.
                 prev_score = None if passed else _svc._failure_score(output, use_diag)
                 lesson_seen = "" if passed else str(output)[:6000]
+                repair_test_fps: list[str] = (
+                    [] if passed else [normalize_test_outcome_fingerprint(output, tests_ok=False)]
+                )
+                repair_patch_fps: list[str] = []
                 while not passed:
+                    if _svc._cancel_requested(cfg, client):
+                        _svc._emit_run_cancelled(root, cfg, "repair", task=(task or "")[:200])
+                        raise CancelledError("Stopped by user while repairing; no further work was done.")
                     # BUG-1009: a check that cannot even LAUNCH -- the verify
                     # binary is not on this machine's PATH ("command not found",
                     # rc=127) -- is a config/environment fact, not a product
@@ -1446,6 +1675,9 @@ class RunCoordinator:
                             workspace.log_event(
                                 root, f"verify missing deps: {dists}; installing",
                                 "WARN")
+                            if _svc._cancel_requested(cfg, client):
+                                _svc._emit_run_cancelled(root, cfg, "repair_install", task=(task or "")[:200])
+                                raise CancelledError("Stopped by user before dependency install.")
                             ok, _ = _svc.install_modules(missing, root)
                             workspace.log_event(
                                 root, f"pip install {'ok' if ok else 'FAILED'}: {dists}",
@@ -1482,6 +1714,19 @@ class RunCoordinator:
                             root, "repair stopped: run budget deadline expired",
                             "WARN")
                         break
+                    if _svc._cancel_requested(cfg, client):
+                        _svc._emit_run_cancelled(root, cfg, "repair", task=(task or "")[:200])
+                        raise CancelledError("Stopped by user before repair round.")
+                    if adaptive_on:
+                        _rep_bud = _record_and_apply_remaining_budget(task, client)
+                        if _rep_bud:
+                            print(f"  [stopping repair: {_rep_bud}]", file=sys.stderr)
+                            workspace.log_event(root, f"repair stopped: {_rep_bud}", "WARN")
+                            break
+                    repair_attempt = _advance_attempt()
+                    repair_agent = Agent(idx, client, cfg)
+                    if adaptive_on and hasattr(repair_agent, "carry_evidence_from"):
+                        repair_agent.carry_evidence_from(agent)
                     print(f"  [verification failed; asking the model to fix it "
                           f"({rounds} round(s) left)]", file=sys.stderr)
                     workspace.log_event(root, f"verify failed: {check_label}",
@@ -1493,7 +1738,7 @@ class RunCoordinator:
                         f"head before answering, and only then emit search/replace "
                         f"blocks for the files that need changing.")
                     try:
-                        tr2 = _svc.run_task(root, cfg, client, Agent(idx, client, cfg),
+                        tr2 = _svc.run_task(root, cfg, client, repair_agent,
                                        idx, fix_task, apply=apply, review=False,
                                        answer_system=answer_system, is_repair=True)
                     except CancelledError:
@@ -1502,20 +1747,81 @@ class RunCoordinator:
                         print(f"  repair failed: {e}", file=sys.stderr)
                         workspace.log_event(root, f"repair failed: {e}", "ERROR")
                         break
+                    tr2_att = getattr(tr2, "_attempt_id", None)
+                    if tr2_att is not None:
+                        try:
+                            tr2_att_i = int(tr2_att)
+                            if tr2_att_i >= repair_attempt:
+                                repair_attempt = tr2_att_i
+                        except (TypeError, ValueError):
+                            pass
+                    if not _can_publish_result(repair_attempt, tr2):
+                        if _svc._cancel_requested(cfg, client):
+                            _svc._emit_run_cancelled(root, cfg, "repair_post", task=(task or "")[:200])
+                            raise CancelledError("Stopped by user during repair.")
+                        workspace.log_event(root, f"attempt fence rejected stale repair result for '{task[:60]}'", "WARN")
+                        break
+                    agent = repair_agent
+                    prev_agent_by_task[task] = repair_agent
+                    expected_attempt = repair_attempt
+                    publish_tr = tr2
+                    if adaptive_on:
+                        _record_and_apply_remaining_budget(task, client, tr2)
                     idx = tr2.idx
+                    if _svc._cancel_requested(cfg, client):
+                        _svc._emit_run_cancelled(root, cfg, "repair_verify", task=(task or "")[:200])
+                        raise CancelledError("Stopped by user before repair verify.")
                     passed, output = _gated_check(tr2)
                     if not passed:
                         verify_failures.append(str(output)[:6000])
+                    if adaptive_on and not passed:
+                        cur_test_fp = normalize_test_outcome_fingerprint(output, tests_ok=False)
+                        cur_patch_fp = normalize_patch_fingerprint(getattr(tr2, "results", None))
+                        prev_test_fp = repair_test_fps[-1] if repair_test_fps else ""
+                        prev_patch_fp = repair_patch_fps[-1] if repair_patch_fps else ""
+                        repair_test_fps.append(cur_test_fp)
+                        if cur_patch_fp:
+                            repair_patch_fps.append(cur_patch_fp)
+                        osc_p = detect_cycle_period(repair_patch_fps)
+                        if osc_p:
+                            try:
+                                events_mod.get(root, cfg).emit(
+                                    "patch_oscillation", period=osc_p,
+                                    task=safety.redact(task)[:120])
+                            except Exception:
+                                pass
+                            if tr2.backup_dir and tr2.backup_dir.is_dir():
+                                restored = workspace.restore(root, tr2.backup_dir)
+                                workspace.delete_created(root, tr2.backup_dir)
+                                try:
+                                    idx = index_mod.reindex_files(idx, list(restored), cfg)
+                                except Exception:
+                                    pass
+                                if hasattr(agent, "invalidate_all"):
+                                    agent.invalidate_all(reason="patch_oscillation")
+                            break
+                        if cur_test_fp == prev_test_fp and (not cur_patch_fp or cur_patch_fp == prev_patch_fp):
+                            try:
+                                events_mod.get(root, cfg).emit(
+                                    "transition_stopped",
+                                    reason="unchanged_test_failure",
+                                    task=safety.redact(task)[:120])
+                            except Exception:
+                                pass
+                            break
                     if not passed and prev_score is not None:
                         score = _svc._failure_score(output, use_diag)
                         if score > prev_score and tr2.backup_dir \
                                 and tr2.backup_dir.is_dir():
                             restored = workspace.restore(root, tr2.backup_dir)
+                            workspace.delete_created(root, tr2.backup_dir)
                             try:
                                 idx = index_mod.reindex_files(
                                     idx, list(restored), cfg)
                             except Exception:
                                 pass
+                            if hasattr(agent, "invalidate_all"):
+                                agent.invalidate_all(reason="rollback")
                             print(f"  [repair made the check worse "
                                   f"({prev_score} -> {score} problem(s)); "
                                   f"rolled back {len(restored)} file(s) from "
@@ -1578,8 +1884,14 @@ class RunCoordinator:
             if miss:
                 outcome = procedural_rerun(task, tr, miss)
                 if outcome == "rerun":
+                    if adaptive_on:
+                        undo_step(attempted, task,
+                                  f"reconciling failed attempt before rerun: {miss}", tr)
                     continue
                 if outcome == "retire":
+                    if adaptive_on:
+                        undo_step(attempted, task,
+                                  f"reconciling retired verification attempt: {miss}", tr)
                     failed += 1
                     _svc.mark_failed(
                         plan_path, task, notify=plan_changed)
@@ -1727,6 +2039,13 @@ class RunCoordinator:
                 _svc.mark_failed(plan_path, task, notify=plan_changed)
                 continue
 
+            if not _can_publish_result(expected_attempt, publish_tr):
+                if _svc._cancel_requested(cfg, client):
+                    _svc._emit_run_cancelled(root, cfg, "publish", task=(task or "")[:200])
+                    raise CancelledError("Stopped by user; result not published.")
+                workspace.log_event(root, f"attempt fence skipped stale publication for '{task[:60]}'", "WARN")
+                continue
+
             if gate_unverified:
                 # WP-8104: [?] in the plan -- terminal like [!], but explicitly
                 # NOT done. No green checkpoint either: the ratchet target stays
@@ -1744,6 +2063,8 @@ class RunCoordinator:
             done += 1
             workspace.log_event(root, f"task done ({done})")
             notify(task)
+
+        _restore_task_caps()
 
         if verify and verify_final and not final_state["ran"] and attempted:
             # The run stopped before the last unchecked task (a cap, a time

@@ -11,11 +11,19 @@ from .. import fileio
 from .. import index as index_mod
 from .. import prompts as prompts_mod
 from .. import security as security_mod
-from .. import test_classify, testsel, workspace
+from .. import test_classify, testlinks, testsel, workspace
 from ..edits import Result, _closest_window, locate, parse_edits
 from ..llm import CancelledError, LLMError
 from .context import _fold_spans
 from .gather import _NEED_HINT
+from .phases.repair import (
+    ALLOWED_ACTIONS_BY_CLASS as ALLOWED_ACTIONS_BY_CLASS,
+    BOUNDED_ACTIONS as BOUNDED_ACTIONS,
+    FAILURE_CLASSES as FAILURE_CLASSES,
+    FailureClassification as FailureClassification,
+    bounded_recovery_note,
+    should_attempt_repair,
+)
 from .types import (
     _SEMANTIC_FAILURE_RE,
     FailureDiff,
@@ -682,6 +690,482 @@ def _triage_red_run(root, cfg, idx, changed, out, base_out, desc, diff,
     return _RedRun((), True, category or "unknown",
                    "; ".join(unverified)[:300])
 
+
+# ---------------------------------------------------------------------------
+# WP-9312: 7-Class Failure Taxonomy & Bounded Recovery Classifier
+# ---------------------------------------------------------------------------
+_ENV_RESTORE_RE = re.compile(
+    r"corrupt|partial\s+write|atomic(?:_edits)?|i/o\s+error|disk\s+full|"
+    r"restore\s+required|rollback\s+required|oserror",
+    re.IGNORECASE,
+)
+_ENV_ASK_RE = re.compile(
+    r"command\s+not\s+found|executable\s+not\s+found|Executable\s+doesn['\u2019]t\s+exist|"
+    r"permission|EACCES|EPERM|denied\s+by\s+policy|safe\s+mode|"
+    r"allow_shell|allow_browser|allow_screenshots|disabled|missing\s+tool|"
+    r"not\s+installed|connection|server|timed?\s*out|TimeoutExpired",
+    re.IGNORECASE,
+)
+_ENV_FAULT_RE = re.compile(
+    r"command\s+not\s+found|executable\s+not\s+found|Executable\s+doesn['\u2019]t\s+exist|"
+    r"is\s+not\s+recognized\s+as\s+an\s+internal\s+or\s+external\s+command|"
+    r"winerror\s*2|pytest\s+is\s+not\s+installed|could\s+not\s+run|"
+    r"PermissionError|permission\s+denied|EACCES|EPERM|read-only\s+file\s+system|"
+    r"SandboxRefused|denied\s+by\s+policy|safe\s+mode|"
+    r"allow_browser\s+is\s+off|allow_shell\s+is\s+off|allow_screenshots\s+is\s+off|"
+    r"tool\s+is\s+disabled|ConnectionError|ConnectionRefusedError|"
+    r"could\s+not\s+connect|connection\s+refused|server\s+unavailable|"
+    r"TimeoutExpired|timed\s+out|was\s+stopped\s+\((?:timeout|idle)|"
+    r"no\s+test\s+runner|runner\s+(?:failed|error|missing|unavailable)",
+    re.IGNORECASE,
+)
+_EDIT_ENV_FAULT_RE = re.compile(
+    r"PermissionError|permission\s+denied|EACCES|EPERM|read-only\s+file\s+system|"
+    r"denied\s+by\s+policy|safe\s+mode|SandboxRefused|outside\s+project\s+root|"
+    r"i/o\s+error|disk\s+full|device\s+error",
+    re.IGNORECASE,
+)
+_RUNNER_FAULT_RE = re.compile(
+    r"could\s+not\s+run\s+verification|command\s+not\s+found|"
+    r"executable\s+not\s+found|Executable\s+doesn['\u2019]t\s+exist|"
+    r"pytest:\s*error:|usage:\s*pytest\b|unrecognized\s+arguments|"
+    r"file\s+or\s+directory\s+not\s+found|exited\s+(?:126|127)|"
+    r"runner\s+(?:failed|error|missing|unavailable)|no\s+test\s+runner|"
+    r"PermissionError|ConnectionRefusedError|timed\s+out",
+    re.IGNORECASE,
+)
+_MODEL_LIMIT_RE = re.compile(
+    r"context_overflow|context\s+(?:limit|window)|maximum\s+context\s+length|"
+    r"token\s+limit|max_tokens|stream_truncated|prose_collapse|"
+    r"model_limitation|capability\s+limit|context_budget|budget_hit|"
+    r"max_task_seconds|max_task_completion_tokens|max_total_model_calls|"
+    r"escalation_suggested|too\s+complex\s+for\s+(?:local\s+)?model|"
+    r"tool_calls_only|empty\s+report",
+    re.IGNORECASE,
+)
+_MODEL_ASK_RE = re.compile(
+    r"budget_hit|capability\s+limit|escalation_suggested|max_task_|"
+    r"max_total_model_calls|too\s+complex|cannot\s+fit",
+    re.IGNORECASE,
+)
+_EDIT_FORMAT_RE = re.compile(
+    r"no\s+match|did\s+not\s+match|did\s+not\s+apply|not\s+found\s+in|"
+    r"ambiguous|multiple\s+matches|stale\s+preimage|changed\s+on\s+disk|"
+    r"invalid\s+edit|malformed|schema_rejection|search/replace|no-?op\s+edit|"
+    r"null\s+edit|identical|fabricated|does\s+not\s+exist\s+yet|fuzzy|"
+    r"empty\s+search|cannot\s+parse|parse_edits",
+    re.IGNORECASE,
+)
+_EDIT_NARROW_RE = re.compile(
+    r"ambiguous|multiple\s+matches|partial|narrow|shrink|wipe",
+    re.IGNORECASE,
+)
+_MISSING_EVIDENCE_RE = re.compile(
+    r"\bunread\b|never\s+read|not\s+read|without\s+reading|"
+    r"missing\s+(?:file|symbol|read)?\s*evidence|no\s+read\s+evidence|"
+    r"no\s+live\s+evidence|never\s+observed|did\s+not\s+drive|"
+    r"lacked\s+requirement\s+evidence|ungrounded|self-?certification|"
+    r"self_certified|missing\s+symbol|re-?read\s+before\s+editing",
+    re.IGNORECASE,
+)
+_WRONG_ASSUMPTION_RE = re.compile(
+    r"wrong\s+assumption|false\s+(?:assumption|premise)|patch_oscillation|"
+    r"unchanged_test_failure|oscillat|CROSS-FILE\s+INTERFACE\s+CONTRACT|"
+    r"FRONTEND\s+DOM\s+CONTRACT|queries\s+DOM\s+element|"
+    r"missing\s+(?:script|stylesheet)\s+asset|cannot\s+import\s+name|"
+    r"has\s+no\s+attribute|unexpected\s+keyword\s+argument|"
+    r"(?:takes|accepts)\s+\d+\s+positional\s+arguments?|"
+    r"arity\s+mismatch|signature\s+(?:mismatch|contract)|"
+    r"contradict|needs?\s+reproduction|not\s+reproduced",
+    re.IGNORECASE,
+)
+_REPRODUCE_HINT_RE = re.compile(
+    r"reproduc|flak|changed\s+on\s+rerun|intermittent|cannot\s+confirm",
+    re.IGNORECASE,
+)
+
+_ENV_FINDING_KINDS = frozenset({
+    "environment", "environment_fault", "env", "infra", "timeout",
+    "missing_dependency", "permission", "policy", "tool_error", "runner_error",
+})
+_MODEL_FINDING_KINDS = frozenset({
+    "model_limitation", "context_overflow", "budget_hit",
+    "capability_limit", "token_limit", "prose_collapse", "truncation",
+})
+_EDIT_FORMAT_KINDS = frozenset({
+    "invalid_edit_format", "edit_format", "fuzzy", "schema_rejection",
+    "stale_preimage",
+})
+_EVIDENCE_FINDING_KINDS = frozenset({
+    "missing_evidence", "unread", "stale", "citation", "evidence",
+    "unverified", "self_certification",
+})
+_PREEXISTING_KINDS = frozenset({
+    "pre_existing", "pre_existing_failure", "baseline_failure",
+})
+_ASSUMPTION_KINDS = frozenset({
+    "wrong_assumption", "contract", "frontend", "coverage",
+    "assumption", "oscillation", "rejected",
+})
+_IMPL_KINDS = frozenset({
+    "implementation_failure", "syntax", "static", "lang gate", "lsp",
+    "dom", "tests", "lint", "placeholder", "lost_wiring", "gui_hazard",
+    "empty_tests",
+})
+
+
+def _extract_findings_rows(findings) -> list[tuple[str, str, str]]:
+    rows: list[tuple[str, str, str]] = []
+    if not findings:
+        return rows
+    items = [findings] if isinstance(findings, (str, dict)) or hasattr(findings, "kind") else findings
+    for item in items:
+        if isinstance(item, dict):
+            rows.append((
+                str(item.get("kind") or "").strip().lower(),
+                str(item.get("message") or ""),
+                str(item.get("file") or ""),
+            ))
+        elif hasattr(item, "kind") or hasattr(item, "message"):
+            rows.append((
+                str(getattr(item, "kind", "") or "").strip().lower(),
+                str(getattr(item, "message", "") or ""),
+                str(getattr(item, "file", "") or ""),
+            ))
+        elif item is not None:
+            rows.append(("", str(item), ""))
+    return rows
+
+
+def _extract_edit_error_rows(edit_errors) -> list[tuple[str, str]]:
+    rows: list[tuple[str, str]] = []
+    if not edit_errors:
+        return rows
+    items = [edit_errors] if isinstance(edit_errors, (str, dict)) or hasattr(edit_errors, "ok") else edit_errors
+    for item in items:
+        if hasattr(item, "ok"):
+            if getattr(item, "ok", False):
+                continue
+            rows.append((
+                str(getattr(item, "file", "") or ""),
+                str(getattr(item, "message", "") or ""),
+            ))
+        elif isinstance(item, dict):
+            if item.get("ok") is True:
+                continue
+            rows.append((
+                str(item.get("file") or ""),
+                str(item.get("message") or item.get("error") or ""),
+            ))
+        elif item is not None:
+            text = str(item).strip()
+            if text:
+                rows.append(("", text))
+    return rows
+
+
+def _extract_baseline_failure_ids(baseline_failures) -> tuple[set[str], bool]:
+    if not baseline_failures:
+        return set(), False
+    if isinstance(baseline_failures, str):
+        ids = set(_svc.failure_identities(baseline_failures).keys())
+        return ids, bool(baseline_failures.strip())
+    if isinstance(baseline_failures, dict):
+        return {str(k) for k in baseline_failures.keys() if k}, True
+    out: set[str] = set()
+    has_any = False
+    for item in baseline_failures:
+        if hasattr(item, "test_id"):
+            out.add(str(item.test_id))
+            has_any = True
+        elif item:
+            s = str(item).strip()
+            if s:
+                has_any = True
+                out.add(_normalise_test_id(s) if "::" in s else s)
+    return out, has_any
+
+
+def classify_failure_v2(
+    findings=None,
+    test_output: str = "",
+    baseline_failures=None,
+    env_error="",
+    edit_errors=None,
+    cfg=None,
+) -> FailureClassification:
+    """Classify a failure into the 7 canonical classes and pick a bounded action.
+
+    Returns :class:`FailureClassification` with fields
+    ``{failure_class, bounded_action, reason, preserve_partial, external_edits_safe}``.
+    """
+    del cfg  # reserved for threshold/policy extensions without altering signature
+    finding_rows = _extract_findings_rows(findings)
+    edit_rows = _extract_edit_error_rows(edit_errors)
+    test_text = str(test_output or "")
+    if env_error is None or env_error is False:
+        env_text = ""
+    elif env_error is True:
+        env_text = "environment fault"
+    else:
+        env_text = str(env_error).strip()
+
+    finding_text = "\n".join(msg for _, msg, _ in finding_rows if msg)
+    edit_text = "\n".join(msg for _, msg in edit_rows if msg)
+    combined_non_test = "\n".join(p for p in (env_text, finding_text, edit_text) if p)
+
+    # 1. environment_fault (missing tool / permission / server / infra fault -> fail closed)
+    if env_text:
+        if _ENV_RESTORE_RE.search(env_text) and not _ENV_ASK_RE.search(env_text):
+            return FailureClassification(
+                failure_class="environment_fault",
+                bounded_action="restore",
+                reason=f"environment I/O fault requires clean restore: {env_text[:160]}",
+                preserve_partial=False,
+                external_edits_safe=False,
+            )
+        return FailureClassification(
+            failure_class="environment_fault",
+            bounded_action="ask",
+            reason=f"environment fault blocked execution: {env_text[:160]}",
+            preserve_partial=True,
+            external_edits_safe=True,
+        )
+
+    for kind, msg, _ in finding_rows:
+        if kind in _ENV_FINDING_KINDS or _ENV_FAULT_RE.search(msg):
+            if _ENV_RESTORE_RE.search(msg) and not _ENV_ASK_RE.search(msg):
+                return FailureClassification(
+                    failure_class="environment_fault",
+                    bounded_action="restore",
+                    reason=f"environment fault ({kind or 'infra'}): {msg[:160]}",
+                    preserve_partial=False,
+                    external_edits_safe=False,
+                )
+            return FailureClassification(
+                failure_class="environment_fault",
+                bounded_action="ask",
+                reason=f"environment fault ({kind or 'infra'}): {msg[:160]}",
+                preserve_partial=True,
+                external_edits_safe=True,
+            )
+
+    for _, msg in edit_rows:
+        if _EDIT_ENV_FAULT_RE.search(msg):
+            if _ENV_RESTORE_RE.search(msg) and not _ENV_ASK_RE.search(msg):
+                return FailureClassification(
+                    failure_class="environment_fault",
+                    bounded_action="restore",
+                    reason=f"filesystem/environment fault during edit: {msg[:160]}",
+                    preserve_partial=False,
+                    external_edits_safe=False,
+                )
+            return FailureClassification(
+                failure_class="environment_fault",
+                bounded_action="ask",
+                reason=f"permission/policy fault during edit: {msg[:160]}",
+                preserve_partial=True,
+                external_edits_safe=True,
+            )
+
+    current_ids = _svc.failure_identities(test_text) if test_text.strip() else {}
+    has_nodes = test_classify.has_test_node(current_ids)
+    if test_text.strip():
+        infra_kind = test_classify.classify_output_kind(
+            test_text, has_node_failures=has_nodes
+        )
+        if infra_kind in {"timeout", "missing_dependency", "infra"}:
+            return FailureClassification(
+                failure_class="environment_fault",
+                bounded_action="ask",
+                reason=f"test runner stopped on {infra_kind} before test verdicts",
+                preserve_partial=True,
+                external_edits_safe=True,
+            )
+        if infra_kind == "collection_error" and _RUNNER_FAULT_RE.search(test_text):
+            return FailureClassification(
+                failure_class="environment_fault",
+                bounded_action="ask",
+                reason="test runner failed to collect/launch tests",
+                preserve_partial=True,
+                external_edits_safe=True,
+            )
+        if not has_nodes and _RUNNER_FAULT_RE.search(test_text):
+            return FailureClassification(
+                failure_class="environment_fault",
+                bounded_action="ask",
+                reason="test runner failure detected in output",
+                preserve_partial=True,
+                external_edits_safe=True,
+            )
+
+    # 2. model_limitation (capability / context / budget limit)
+    for kind, msg, _ in finding_rows:
+        if kind in _MODEL_FINDING_KINDS or _MODEL_LIMIT_RE.search(msg):
+            action = "ask" if (kind in {"budget_hit", "capability_limit"} or _MODEL_ASK_RE.search(msg)) else "change_strategy"
+            return FailureClassification(
+                failure_class="model_limitation",
+                bounded_action=action,
+                reason=f"model/context limitation ({kind or 'limit'}): {msg[:160]}",
+                preserve_partial=True,
+                external_edits_safe=True,
+            )
+    if _MODEL_LIMIT_RE.search(edit_text):
+        action = "ask" if _MODEL_ASK_RE.search(edit_text) else "change_strategy"
+        return FailureClassification(
+            failure_class="model_limitation",
+            bounded_action=action,
+            reason=f"model/context limitation during edit: {edit_text[:160]}",
+            preserve_partial=True,
+            external_edits_safe=True,
+        )
+
+    # 3. invalid_edit_format (malformed hunk, failed match, stale preimage -> re_read / narrow)
+    for kind, msg, _ in finding_rows:
+        if kind in _EDIT_FORMAT_KINDS or (
+            kind not in _EVIDENCE_FINDING_KINDS and _EDIT_FORMAT_RE.search(msg)
+        ):
+            action = "narrow" if _EDIT_NARROW_RE.search(msg) else "re_read"
+            return FailureClassification(
+                failure_class="invalid_edit_format",
+                bounded_action=action,
+                reason=f"edit format/anchor mismatch ({kind or 'edit'}): {msg[:160]}",
+                preserve_partial=True,
+                external_edits_safe=True,
+            )
+
+    if edit_rows:
+        # An edit error specifically flagging unread source without a search/preimage
+        # mismatch routes to missing_evidence; everything else in edit_rows is an
+        # invalid_edit_format (never blind retry).
+        all_unread = all(
+            _MISSING_EVIDENCE_RE.search(m) and not _EDIT_FORMAT_RE.search(m)
+            for _, m in edit_rows
+        )
+        if not all_unread:
+            action = "narrow" if _EDIT_NARROW_RE.search(edit_text) else "re_read"
+            return FailureClassification(
+                failure_class="invalid_edit_format",
+                bounded_action=action,
+                reason=f"edit application failed ({edit_rows[0][0] or 'target'}): {edit_text[:160]}",
+                preserve_partial=True,
+                external_edits_safe=True,
+            )
+
+    # 4. missing_evidence (unread file/symbol, unverified claim -> re_read)
+    for kind, msg, _ in finding_rows:
+        if kind in _EVIDENCE_FINDING_KINDS or _MISSING_EVIDENCE_RE.search(msg):
+            return FailureClassification(
+                failure_class="missing_evidence",
+                bounded_action="re_read",
+                reason=f"missing evidence ({kind or 'evidence'}): {msg[:160]}",
+                preserve_partial=True,
+                external_edits_safe=True,
+            )
+    if edit_rows and _MISSING_EVIDENCE_RE.search(edit_text):
+        return FailureClassification(
+            failure_class="missing_evidence",
+            bounded_action="re_read",
+            reason=f"missing file/symbol evidence: {edit_text[:160]}",
+            preserve_partial=True,
+            external_edits_safe=True,
+        )
+
+    # 5. pre_existing_failure (baseline red tests isolated, never misattributed)
+    base_ids, has_baseline = _extract_baseline_failure_ids(baseline_failures)
+    for kind, msg, _ in finding_rows:
+        if kind in _PREEXISTING_KINDS:
+            return FailureClassification(
+                failure_class="pre_existing_failure",
+                bounded_action="preserve",
+                reason=f"pre-existing baseline failure: {msg[:160]}",
+                preserve_partial=True,
+                external_edits_safe=True,
+            )
+    if current_ids and base_ids:
+        new_ids = [k for k in current_ids if k not in base_ids]
+        if not new_ids:
+            return FailureClassification(
+                failure_class="pre_existing_failure",
+                bounded_action="preserve",
+                reason=(
+                    f"all {len(current_ids)} failing test(s) match pre-edit "
+                    "baseline failures"
+                ),
+                preserve_partial=True,
+                external_edits_safe=True,
+            )
+    elif has_baseline and any(
+        "pre-existing" in msg.lower() or "preexisting" in msg.lower() or "predate" in msg.lower()
+        for _, msg, _ in finding_rows
+    ):
+        return FailureClassification(
+            failure_class="pre_existing_failure",
+            bounded_action="reproduce",
+            reason="failures appear pre-existing; reproduce baseline to isolate",
+            preserve_partial=True,
+            external_edits_safe=True,
+        )
+
+    # 6. wrong_assumption (interface/DOM contract, oscillation, or unreproduced hypothesis)
+    for kind, msg, _ in finding_rows:
+        if kind in _ASSUMPTION_KINDS or _WRONG_ASSUMPTION_RE.search(msg):
+            action = "reproduce" if _REPRODUCE_HINT_RE.search(msg) else "change_strategy"
+            return FailureClassification(
+                failure_class="wrong_assumption",
+                bounded_action=action,
+                reason=f"wrong assumption ({kind or 'contract'}): {msg[:160]}",
+                preserve_partial=False,
+                external_edits_safe=True,
+            )
+    if _WRONG_ASSUMPTION_RE.search(test_text):
+        action = "reproduce" if _REPRODUCE_HINT_RE.search(test_text) else "change_strategy"
+        return FailureClassification(
+            failure_class="wrong_assumption",
+            bounded_action=action,
+            reason="contract/interface assumption failed in test output",
+            preserve_partial=False,
+            external_edits_safe=True,
+        )
+
+    # 7. implementation_failure (localized code/gate/test failure -> narrow)
+    for kind, msg, _ in finding_rows:
+        if kind in _IMPL_KINDS:
+            return FailureClassification(
+                failure_class="implementation_failure",
+                bounded_action="narrow",
+                reason=f"implementation failure ({kind}): {msg[:160]}",
+                preserve_partial=True,
+                external_edits_safe=True,
+            )
+    if current_ids or test_text.strip():
+        return FailureClassification(
+            failure_class="implementation_failure",
+            bounded_action="narrow",
+            reason=(
+                f"targeted implementation repair for {len(current_ids)} failing test(s)"
+                if current_ids
+                else "targeted implementation repair for failing check output"
+            ),
+            preserve_partial=True,
+            external_edits_safe=True,
+        )
+    if combined_non_test:
+        return FailureClassification(
+            failure_class="implementation_failure",
+            bounded_action="narrow",
+            reason=f"targeted implementation repair: {combined_non_test[:160]}",
+            preserve_partial=True,
+            external_edits_safe=True,
+        )
+    return FailureClassification(
+        failure_class="implementation_failure",
+        bounded_action="narrow",
+        reason="default bounded targeted repair",
+        preserve_partial=True,
+        external_edits_safe=True,
+    )
+
 _LESSON_FILE_RE = re.compile(
     r"[\w./\\-]+\.(?:py|js|mjs|cjs|jsx|ts|tsx|html|htm|css)\b")
 
@@ -992,6 +1476,84 @@ def _apply_once_hooked(agent, root, cfg, task, fixed, backup_dir):
     return new
 
 
+def _is_target_test_failure(
+    failure: FailureIdentity,
+    *,
+    root: Path,
+    idx,
+    task: str,
+    changed: list[str] | tuple[str, ...],
+    edit_files: list[str] | tuple[str, ...],
+    cfg,
+) -> bool:
+    """True when `failure` belongs to a test targeted or impacted by this task.
+
+    Used by failure_recovery_v2 so a bug-fix task whose target test was already
+    red at baseline is NOT dismissed as an unrelated `pre_existing_failure`.
+    """
+    test_id = str(getattr(failure, "test_id", "") or "")
+    test_file = test_id.split("::", 1)[0] if "::" in test_id else str(getattr(failure, "file", "") or "")
+    norm_test = fileio_norm(test_file).lower() if test_file else ""
+    test_base = Path(norm_test).name if norm_test else ""
+    test_fn = (
+        test_id.split("::")[-1].split("[", 1)[0].strip().lower()
+        if "::" in test_id else ""
+    )
+
+    touched_norms = {
+        fileio_norm(p).lower()
+        for p in (*(changed or ()), *(edit_files or ()))
+        if p
+    }
+    if norm_test and norm_test in touched_norms:
+        return True
+
+    # 1. Task text or explicit test_command names the test file or test node.
+    task_low = str(task or "").lower()
+    cmd_low = str(getattr(cfg, "test_command", "") or "").lower()
+    for haystack in (task_low, cmd_low):
+        if not haystack:
+            continue
+        if norm_test and re.search(r"(?<![\w/.-])" + re.escape(norm_test) + r"(?![\w.-])", haystack):
+            return True
+        if test_base and re.search(r"(?<![\w/.-])" + re.escape(test_base) + r"(?![\w.-])", haystack):
+            return True
+        if test_fn and len(test_fn) > 3 and re.search(r"\b" + re.escape(test_fn) + r"\b", haystack):
+            return True
+
+    # 2. Traceback frames implicate one of the task's changed/target files.
+    for frame_file, _line, _func in getattr(failure, "frames", ()) or ():
+        rel = _project_rel(root, frame_file) or fileio_norm(frame_file)
+        if rel and rel.lower() in touched_norms:
+            return True
+
+    # 3. Stem/family link via testlinks or index.related_files.
+    task_tokens = {
+        fileio_norm(m.group(0)).lower()
+        for m in re.finditer(r"[\w./-]+\.[A-Za-z0-9]{1,8}", str(task or ""))
+    }
+    candidate_sources = touched_norms | task_tokens
+    if norm_test:
+        is_t, t_stem, t_fam = testlinks.classify(norm_test)
+        if is_t and t_stem and t_fam:
+            for src in candidate_sources:
+                s_is_t, s_stem, s_fam = testlinks.classify(src)
+                if not s_is_t and s_stem == t_stem and s_fam == t_fam:
+                    return True
+        related_fn = getattr(idx, "related_files", None)
+        if callable(related_fn):
+            for src in sorted(candidate_sources):
+                try:
+                    for item in related_fn(src, max_results=12) or ():
+                        rel_f = fileio_norm(str(item.get("file") or "")).lower()
+                        if rel_f == norm_test and item.get("relation") in ("test", "importer", "caller"):
+                            return True
+                except Exception:
+                    continue
+
+    return False
+
+
 def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                      baseline, edit_files, collect=None, lsp=()):
     """After edits were written, run the impacted tests (`verify_tests`).
@@ -1086,6 +1648,43 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             msg += "\n" + "\n".join(tail)
         collect.append(verify_mod.Finding("tests", severity, "", msg))
 
+    def _v2_on() -> bool:
+        return bool(getattr(cfg, "failure_recovery_v2", False))
+
+    def _emit_v2_classification(cls: FailureClassification, round_: int = 0) -> None:
+        try:
+            events_mod.get(root, cfg).emit(
+                "failure_classified",
+                failure_class=cls.failure_class,
+                bounded_action=cls.bounded_action,
+                preserve_partial=cls.preserve_partial,
+                external_edits_safe=cls.external_edits_safe,
+                reason=str(cls.reason or "")[:200],
+                round=round_,
+            )
+        except Exception:
+            pass
+
+    def _gate_allows_repair_v2(kind: str, raw_errors, round_: int) -> bool:
+        if not _v2_on():
+            return True
+        if isinstance(raw_errors, list) and raw_errors and hasattr(raw_errors[0], "kind"):
+            f_list = raw_errors
+        else:
+            f_list = [verify_mod.Finding(kind, "error", "", str(e)) for e in (raw_errors or ())]
+        cls = _svc.classify_failure_v2(
+            findings=f_list,
+            cfg=cfg,
+        )
+        _emit_v2_classification(cls, round_)
+        return should_attempt_repair(cls)
+
+    def _note_failed_apply_v2(new_results, round_: int) -> None:
+        if not _v2_on():
+            return
+        cls = _svc.classify_failure_v2(edit_errors=new_results, cfg=cfg)
+        _emit_v2_classification(cls, round_)
+
     def rollback_frontend(errors) -> None:
         """Restore every path touched by this task after an unresolved
         frontend failure, not only the file named in the contract diagnostic.
@@ -1114,6 +1713,50 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         # or snapshot is incomplete.
         rels.extend(spec_mod.contract_error_file(e) for e in errors)
         rels = [fileio_norm(r) for r in rels if fileio_norm(r)]
+        if _v2_on():
+            # Preserve external edits on disk (N0-C3 / WP-9312): never roll
+            # back a file whose current disk contents differ from our recorded
+            # `Result.after` or that had a stale-preimage refusal.
+            after_by_file = {
+                fileio_norm(getattr(r, "file", "")): getattr(r, "after", None)
+                for r in results
+                if getattr(r, "ok", False) and getattr(r, "file", "")
+            }
+            stale_files = {
+                fileio_norm(getattr(r, "file", ""))
+                for r in results
+                if not getattr(r, "ok", True)
+                and "stale preimage" in str(getattr(r, "message", "") or "").lower()
+            }
+            safe_rels: list[str] = []
+            for rel in dict.fromkeys(rels):
+                if rel in stale_files:
+                    continue
+                try:
+                    disk_path = security_mod.resolve_safe_path(root, rel)
+                except Exception:
+                    continue
+                recorded_after = after_by_file.get(rel)
+                if recorded_after is not None:
+                    try:
+                        if disk_path.is_file():
+                            disk_text, _ = fileio.read(disk_path)
+                            if disk_text != recorded_after:
+                                continue
+                    except Exception:
+                        continue
+                elif backup_dir is not None:
+                    backup_file = Path(backup_dir) / rel
+                    if backup_file.is_file():
+                        try:
+                            if not disk_path.is_file():
+                                continue
+                            if disk_path.read_bytes() != backup_file.read_bytes():
+                                continue
+                        except Exception:
+                            continue
+                safe_rels.append(rel)
+            rels = safe_rels
         if not rels:
             return
         # WP-8104: preserve the rejected candidate content OUTSIDE the
@@ -1207,12 +1850,16 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             if round_ >= max_rounds:
                 unresolved('syntax', syntax)
                 break
+            if not _gate_allows_repair_v2('syntax', syntax, round_):
+                unresolved('syntax', syntax)
+                break
             fixed = agent._repair_from_findings(task, reply, syntax, results)
             if not fixed:
                 unresolved('syntax', syntax)   # BUG-311: keep the blocker
                 break
             new = _apply_once_hooked(agent, root, cfg, task, fixed, backup_dir)
             if not any(r.ok for r in new):
+                _note_failed_apply_v2(new, round_)
                 unresolved('syntax', syntax)
                 break
             results = _svc._merge_repair_results(results, new)
@@ -1243,6 +1890,9 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             if round_ >= max_rounds:
                 unresolved('static', static)
                 break
+            if not _gate_allows_repair_v2('static', static, round_):
+                unresolved('static', static)
+                break
             finding = verify_mod.Finding(
                 "static", "error", "",
                 "after your edits the changed files fail the fast static "
@@ -1257,6 +1907,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 break
             new = _apply_once_hooked(agent, root, cfg, task, fixed, backup_dir)
             if not any(r.ok for r in new):
+                _note_failed_apply_v2(new, round_)
                 unresolved('static', static)
                 break
             results = _svc._merge_repair_results(results, new)
@@ -1316,6 +1967,10 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 unresolved('frontend', fe)
                 rollback_frontend(fe)
                 break
+            if not _gate_allows_repair_v2('frontend', fe, round_):
+                unresolved('frontend', fe)
+                rollback_frontend(fe)
+                break
             finding = verify_mod.Finding(
                 "frontend", "error", "",
                 "after your edits the HTML/JS breaks a DOM contract the "
@@ -1332,6 +1987,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 break
             new = _apply_once_hooked(agent, root, cfg, task, fixed, backup_dir)
             if not any(r.ok for r in new):
+                _note_failed_apply_v2(new, round_)
                 unresolved('frontend', fe)
                 rollback_frontend(fe)
                 break
@@ -1366,6 +2022,9 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             if round_ >= max_rounds:
                 unresolved('contract', ce)
                 break
+            if not _gate_allows_repair_v2('contract', ce, round_):
+                unresolved('contract', ce)
+                break
             finding = verify_mod.Finding(
                 "contract", "error", "",
                 "after your edits a call site cannot satisfy the real "
@@ -1380,6 +2039,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 break
             new = _apply_once_hooked(agent, root, cfg, task, fixed, backup_dir)
             if not any(r.ok for r in new):
+                _note_failed_apply_v2(new, round_)
                 unresolved('contract', ce)
                 break
             results = _svc._merge_repair_results(results, new)
@@ -1412,6 +2072,9 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             if round_ >= max_rounds:
                 unresolved('lang gate', le)
                 break
+            if not _gate_allows_repair_v2('lang gate', le, round_):
+                unresolved('lang gate', le)
+                break
             finding = verify_mod.Finding(
                 "lang gate", "error", "",
                 "after your edits the changed TS/JS/Rust/Go files fail the "
@@ -1426,6 +2089,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 break
             new = _apply_once_hooked(agent, root, cfg, task, fixed, backup_dir)
             if not any(r.ok for r in new):
+                _note_failed_apply_v2(new, round_)
                 unresolved('lang gate', le)
                 break
             results = _svc._merge_repair_results(results, new)
@@ -1451,6 +2115,9 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 if round_ >= max_rounds:
                     unresolved('lsp', blockers)
                     break
+                if not _gate_allows_repair_v2('lsp', blockers, round_):
+                    unresolved('lsp', blockers)
+                    break
                 finding = verify_mod.Finding(
                     "lsp", "error", "",
                     "after your edits the language server reports NEW "
@@ -1463,6 +2130,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                     break
                 new = _apply_once_hooked(agent, root, cfg, task, fixed, backup_dir)
                 if not any(r.ok for r in new):
+                    _note_failed_apply_v2(new, round_)
                     unresolved('lsp', blockers)
                     break
                 results = _svc._merge_repair_results(results, new)
@@ -1497,6 +2165,9 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             if round_ >= max_rounds:
                 unresolved('dom', de)
                 break
+            if not _gate_allows_repair_v2('dom', de, round_):
+                unresolved('dom', de)
+                break
             finding = verify_mod.Finding(
                 "dom", "error", "",
                 "after your edits the entry page fails the headless DOM "
@@ -1512,6 +2183,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 break
             new = _apply_once_hooked(agent, root, cfg, task, fixed, backup_dir)
             if not any(r.ok for r in new):
+                _note_failed_apply_v2(new, round_)
                 unresolved('dom', de)
                 break
             results = _svc._merge_repair_results(results, new)
@@ -1617,16 +2289,73 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             pre_existing=0 if no_test_verdict else len(diff.pre_existing))
         if ok:
             break
+        target_still_failing: list[FailureIdentity] = []
+        if _v2_on():
+            target_still_failing = [
+                f for f in current.values()
+                if f.test_id in base_failures
+                and _is_target_test_failure(
+                    f, root=root, idx=idx, task=task,
+                    changed=changed, edit_files=edit_files, cfg=cfg,
+                )
+            ]
+            target_ids = {f.test_id for f in target_still_failing}
+            effective_baseline = (
+                {k: v for k, v in base_failures.items() if k not in target_ids}
+                if target_ids else base_failures
+            )
+            test_cls = _svc.classify_failure_v2(
+                test_output=out,
+                baseline_failures=effective_baseline,
+                cfg=cfg,
+            )
+            _emit_v2_classification(test_cls, round_)
+            if test_cls.failure_class == "environment_fault":
+                if not getattr(cfg, "_tests_infra_kind", ""):
+                    try:
+                        cfg._tests_infra_kind = "infra"
+                    except Exception:
+                        pass
+                workspace.log_event(
+                    root,
+                    f"failure_recovery_v2: environment_fault ({test_cls.bounded_action}): "
+                    f"{test_cls.reason[:160]}",
+                    "WARN",
+                )
+                unresolved_tests("error", diff, score, last_out)
+                break
+            if test_cls.failure_class == "pre_existing_failure":
+                preexisting_only = True
+                workspace.log_event(
+                    root,
+                    f"failure_recovery_v2: pre_existing_failure ({test_cls.bounded_action}): "
+                    f"{test_cls.reason[:160]}",
+                    "INFO",
+                )
+                unresolved_tests("warn", diff, score, last_out)
+                break
+            if not should_attempt_repair(test_cls):
+                if test_cls.failure_class == "model_limitation":
+                    _svc._suggest_escalation(root, cfg, test_cls.reason[:200])
+                unresolved_tests("error", diff, score, last_out)
+                break
         # Only a failing test that a rerun showed to be a real, attributable
         # failure of this change reaches repair (WP-4105D). Flakes, infra and
         # anything unattributable stop here as unverified: the run stays red.
         triage = _svc._triage_red_run(root, cfg, idx, changed, out, base_out, desc,
                                  diff, current, reruns, quarantine, round_)
+        real_failures = list(triage.real)
+        if _v2_on() and target_still_failing and not triage.unverified and not infra_kind:
+            seen_real = {f.test_id for f in real_failures}
+            for tf in target_still_failing:
+                if tf.test_id not in seen_real:
+                    real_failures.append(tf)
+                    seen_real.add(tf.test_id)
         repair_diff = FailureDiff(
-            new=list(triage.real), fixed=list(diff.fixed),
+            new=real_failures, fixed=list(diff.fixed),
             still_failing=list(diff.still_failing),
             pre_existing=list(diff.pre_existing))
-        should_repair = bool(triage.real)
+        should_repair = bool(real_failures)
         last_worse = should_repair
         # Baseline-aware verdict (R2): with no in-run baseline to diff
         # against, the cross-run command history is the only baseline there
@@ -1635,6 +2364,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         # it. An in-run baseline stays authoritative: classify_failures then
         # separates new from pre-existing identities precisely.
         if should_repair and not base_out \
+                and not (_v2_on() and target_still_failing) \
                 and testsel.PRE_EXISTING_LABEL in desc:
             should_repair = False
             print("  [tests: failure pre-dates this run (recorded command "
@@ -1659,7 +2389,11 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             unresolved_tests("error", diff, score, last_out)  # BUG-323
             break
         packet = _svc.traceback_repair_packet(root, repair_diff, current=current)
-        intro = "after your edits these tests fail (they did not before):\n"
+        intro = (
+            "after your edits these tests fail (they did not before):\n"
+            if triage.real
+            else "after your edits these target tests still fail:\n"
+        )
         finding = verify_mod.Finding("tests", "error", "", intro + packet)
         fixed = agent._repair_from_findings(task, reply, [finding], results)
         if not fixed:
@@ -1667,6 +2401,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             break
         new = _apply_once_hooked(agent, root, cfg, task, fixed, backup_dir)
         if not any(r.ok for r in new):
+            _note_failed_apply_v2(new, round_)
             unresolved_tests("error", diff, score, last_out)  # BUG-323
             break
         results = _svc._merge_repair_results(results, new)
@@ -1736,6 +2471,39 @@ def repair_from_findings(agent, task: str, reply: str, errors,
     if agent._task_budget_exceeded("gate repair"):
         return ""
 
+    v2_on = bool(getattr(getattr(agent, "cfg", None), "failure_recovery_v2", False))
+    v2_note = ""
+    if v2_on:
+        cls = _svc.classify_failure_v2(
+            findings=errors,
+            edit_errors=(
+                None
+                if errors
+                else [r for r in (results or ()) if not getattr(r, "ok", True)]
+            ),
+            cfg=agent.cfg,
+        )
+        if hasattr(agent, "_emit"):
+            try:
+                agent._emit(
+                    "failure_classified",
+                    failure_class=cls.failure_class,
+                    bounded_action=cls.bounded_action,
+                    preserve_partial=cls.preserve_partial,
+                    external_edits_safe=cls.external_edits_safe,
+                    reason=str(cls.reason or "")[:160],
+                )
+            except Exception:
+                pass
+        if not should_attempt_repair(cls):
+            print(
+                f"  [repair: fail closed ({cls.failure_class} -> "
+                f"{cls.bounded_action}); {cls.reason}]",
+                file=sys.stderr,
+            )
+            return ""
+        v2_note = bounded_recovery_note(cls)
+
     class _F:
         def __init__(agent, file):
             agent.file = file
@@ -1783,7 +2551,8 @@ def repair_from_findings(agent, task: str, reply: str, errors,
                 "verify. Copy SEARCH text exactly from the SOURCE above. "
                 "Blocks only after a one-line explanation."
                 + (_NEED_HINT if agent._rehydration_rounds_left() else "")
-                + rehyd}]
+                + rehyd
+                + v2_note}]
     # Snapshot P before the repair generation. A usable corrected reply
     # collapses any NEED/rehydration turns _chat_needs appended, leaving
     # one clean accepted reply; an exhausted repair keeps its failure.
@@ -1998,6 +2767,7 @@ _svc.register("_static_enabled", _static_enabled)
 _svc.register("_suggest_escalation", _suggest_escalation)
 _svc.register("_test_run_consent", _test_run_consent)
 _svc.register("_triage_red_run", _triage_red_run)
+_svc.register("classify_failure_v2", classify_failure_v2)
 _svc.register("classify_failures", classify_failures)
 _svc.register("distill_repair_lesson", distill_repair_lesson)
 _svc.register("failure_identities", failure_identities)

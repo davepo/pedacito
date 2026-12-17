@@ -152,16 +152,32 @@ def _coerce(name: str, value, path: Path | None = None):
     int-for-float and list-for-tuple, strict about everything else."""
     where = f"{path}: " if path else ""
     if name in PROFILE_EXTRA_FIELDS:
-        # CFG-04: profile-only bookkeeping (`model_size_bytes`) written by the
-        # scan/import so a non-`*B*` model resolves its size-based tier.
-        try:
-            if isinstance(value, bool):
-                raise ValueError(value)
-            return max(0, int(value))
-        except (TypeError, ValueError):
+        # CFG-04: profile-only bookkeeping fields written by the scan/import
+        # (model_size_bytes, sort_order, labels, recipe). Coerce by declared
+        # type instead of assuming every extra field is an int.
+        expected_type = PROFILE_EXTRA_FIELDS[name]
+        if expected_type is int:
+            try:
+                if isinstance(value, bool):
+                    raise ValueError(value)
+                return max(0, int(value))
+            except (TypeError, ValueError):
+                raise ConfigError(
+                    f"{where}{name} must be a whole number of bytes, "
+                    f"got {value!r}")
+        if expected_type is list:
+            if isinstance(value, (list, tuple)):
+                return [str(x) for x in value]
             raise ConfigError(
-                f"{where}{name} must be a whole number of bytes, "
-                f"got {value!r}")
+                f"{where}{name} must be a list, got {value!r}")
+        if expected_type is str:
+            if isinstance(value, str):
+                return str(value)
+            raise ConfigError(
+                f"{where}{name} must be a string, got {value!r}")
+        raise ConfigError(
+            f"{where}{name} must be a whole number of bytes, "
+            f"got {value!r}")
     target = _FIELDS[name].type
     if isinstance(target, str):  # from __future__ annotations
         target = {"str": str, "float": float, "int": int, "bool": bool}.get(

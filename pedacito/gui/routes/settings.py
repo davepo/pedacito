@@ -762,6 +762,9 @@ def _profile_switch(q, body):
         if "profile" in body:
             STATE.set_profile(name)
         cfg = STATE.global_config()
+        used_prof = name or str(getattr(cfg, "active_profile", "") or "")
+        if used_prof:
+            settings_api.record_profile_used(used_prof)
         return 200, {"ok": True, "profile": cfg.active_profile,
                      "model": cfg.model,
                      "profiles": sorted(cfg.profiles or {}),
@@ -784,7 +787,11 @@ def _profile_switch(q, body):
     # SYNCHRONOUS: swap config/client/index wiring in place. This route must
     # never claim the single job slot -- a profile switch is not a task run,
     # and a background "project" job made the Run button show Stop.
-    return 200, jobs.switch_profile(name)
+    switched = jobs.switch_profile(name)
+    used_prof = name or str((switched or {}).get("profile") or "")
+    if used_prof:
+        settings_api.record_profile_used(used_prof)
+    return 200, switched
 
 @post("/api/index")
 def _index(q, body):
@@ -859,6 +866,14 @@ post("/api/settings/profile")(_settings_write(
         dict(b.get("values") or {}), str(b.get("source", "")),
         expected_revision=_expected_rev(b))))
 
+post("/api/settings/profiles/order")(_settings_write(
+    lambda b: settings_api.save_profile_order(
+        b.get("file", "user"),
+        group=str(b.get("group", "")),
+        sort_mode=(str(b["sort_mode"]) if b.get("sort_mode") is not None else None),
+        order=(list(b["order"]) if "order" in b and b["order"] is not None else None),
+        expected_revision=_expected_rev(b))))
+
 post("/api/settings/raw")(_settings_write(
     lambda b: settings_api.save_raw(
         b.get("file", "user"),
@@ -918,9 +933,11 @@ def _theme(q, body):
     """Persist the GUI colorscheme in the user config. Cosmetic only: no
     project reload, no jobs touched."""
     try:
-        return 200, {"ok": True, **settings_api.save_theme(
+        res = settings_api.save_theme(
             str(body.get("gui_theme", "")),
-            expected_revision=_expected_rev(body))}
+            expected_revision=_expected_rev(body))
+        return 200, {"ok": True, **res,
+                     "revision": res.get("revision", "")}
     except settings_api.RawConfigConflictError as e:
         return _conflict_reply(e)
     except ConfigError as e:
@@ -942,7 +959,9 @@ def _settings_language(q, body):
     project reload, no jobs touched."""
     try:
         res = settings_api.save_language(str((body or {}).get("language", "")))
-        return 200, {"ok": True, **res, "catalogs": i18n.all_catalogs()}
+        return 200, {"ok": True, **res,
+                     "revision": res.get("revision", ""),
+                     "catalogs": i18n.all_catalogs()}
     except ConfigError as e:
         return 400, {"ok": False, "detail": str(e)}
 
@@ -961,9 +980,8 @@ def _themes_payload() -> dict:
     data["high_contrast_tokens"] = None
     if data["high_contrast"]:
         data["high_contrast_tokens"] = {
-            name: themes_mod.to_high_contrast(data["themes"][name])
-            for name in dict.fromkeys(schemes + [data["active_theme"]])
-            if name in data["themes"]}
+            name: themes_mod.to_high_contrast(tokens)
+            for name, tokens in data["themes"].items()}
     return {"ok": True, **data}
 
 @get("/api/themes")
@@ -999,8 +1017,10 @@ def _themes_high_contrast(q, body):
     raw = body.get("on", body.get("enabled"))
     if not isinstance(raw, bool):
         raise ConfigError("on must be true or false")
-    settings_api.save_high_contrast(raw)
-    return 200, _themes_payload()
+    res = settings_api.save_high_contrast(raw)
+    out = _themes_payload()
+    out["revision"] = res.get("revision", "")
+    return 200, out
 
 @post("/api/themes/save")
 def _themes_save(q, body):

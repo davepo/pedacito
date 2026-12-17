@@ -23,6 +23,7 @@ invariant (`messages[0:2]`) is surfaced as `prefix_hash` + `prefix_boundary_idx`
 
 from __future__ import annotations
 
+import ast
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -33,6 +34,7 @@ from . import events as events_mod
 from . import prompt_inspect
 from . import safety, security
 from . import autopsy as autopsy_mod
+from . import context_manager as context_manager_mod
 from . import hybrid_routing
 
 TRACE_SCHEMA_VERSION = 1
@@ -93,6 +95,15 @@ class ExecutionTrace:
     truncated_records: int = 0
     total_lines: int = 0
     incomplete: bool = False
+    root_task_id: str = ""
+    attempt_id: int = 1
+    workspace_revision: dict[str, Any] | str | None = None
+    strategy_reason: str = ""
+    phase_timings: dict[str, float] = field(default_factory=dict)
+    first_useful_action: dict[str, Any] | None = None
+    cache_hit_measured: float | None = None
+    cache_hit_source: str = "unknown"
+    context_inspector: dict[str, Any] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
@@ -166,6 +177,7 @@ _SPAN_KINDS: dict[str, tuple[str, str]] = {
     "permission_request": ("gate", "gate:permission"),
     "llm_error": ("gate", "gate:llm_error"),
     "prompt_report": ("prompt", "prompt:report"),
+    "context_inspector": ("prompt", "prompt:context_inspector"),
     "payload_cut": ("compaction", "compaction:payload_cut"),
     "incremental_partial": ("compaction", "compaction:partial"),
     "budget_stop": ("gate", "gate:budget"),
@@ -358,6 +370,8 @@ def _span_name(kind: str, ev: dict) -> str:
         site = str(ev.get("site") or "")
         return f"llm:{_redact(site)[:40]}" if site else "llm:call"
     if kind == "prompt":
+        if str(ev.get("kind") or "") == "context_inspector":
+            return "prompt:context_inspector"
         return "prompt:report"
     if kind == "compaction":
         return f"compaction:{_redact(str(ev.get('kind') or 'event'))[:40]}"
@@ -406,6 +420,12 @@ def _span_summary(ev: dict, kind: str) -> str:
             return _bounded(ev["category"])
         return _bounded(str(ev.get("gate") or ev.get("kind") or "gate"))
     if kind == "prompt":
+        if str(ev.get("kind") or "") == "context_inspector":
+            inc = ev.get("included")
+            omi = ev.get("omitted")
+            n_inc = len(inc) if isinstance(inc, (list, tuple)) else 0
+            n_omi = len(omi) if isinstance(omi, (list, tuple)) else 0
+            return _bounded(f"context inspector: {n_inc} included, {n_omi} omitted")
         text = f"{_as_int(ev.get('section_count'))} sections"
         if ev.get("router_backend"):
             text += f" \u00b7 router {ev['router_backend']}"
@@ -415,10 +435,26 @@ def _span_summary(ev: dict, kind: str) -> str:
     return ""
 
 
+_HIDDEN_REASONING_KEYS = frozenset({
+    "reasoning", "thinking", "thought", "chain_of_thought", "hidden_reasoning",
+})
+
+
+def _safe_context_inspector(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    if hasattr(raw, "to_dict") or isinstance(raw, dict):
+        return context_manager_mod.build_context_inspector(raw, redact=True)
+    return {}
+
+
 def _span_payload(ev: dict) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, val in ev.items():
-        if key in _EXCLUDED_PAYLOAD:
+        if key in _EXCLUDED_PAYLOAD or str(key).strip().lower() in _HIDDEN_REASONING_KEYS:
+            continue
+        if key == "context_inspector" and (isinstance(val, dict) or hasattr(val, "to_dict")):
+            out["context_inspector"] = _safe_context_inspector(val)
             continue
         safe_key = _redact_key(key)
         if isinstance(val, (list, dict)):
@@ -712,6 +748,106 @@ def _filter_spans(spans, search: str, kind_filter: str) -> list[TraceSpan]:
 # public API
 # ---------------------------------------------------------------------------
 
+def _normalize_workspace_revision(raw: Any) -> dict[str, Any] | str | None:
+    if raw is None or raw == "":
+        return None
+    if hasattr(raw, "to_dict") and callable(raw.to_dict):
+        try:
+            raw = raw.to_dict()
+        except Exception:
+            raw = str(raw)
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        if s.startswith("{") and s.endswith("}"):
+            parsed: Any = None
+            try:
+                parsed = json.loads(s)
+            except ValueError:
+                try:
+                    parsed = ast.literal_eval(s)
+                except (ValueError, SyntaxError):
+                    parsed = None
+            if isinstance(parsed, dict):
+                raw = parsed
+            else:
+                return _redact(s)[:120]
+        else:
+            return _redact(s)[:120]
+    if isinstance(raw, dict):
+        return {
+            "index_generation": _as_int(raw.get("index_generation")),
+            "git_head": _redact(str(raw.get("git_head") or ""))[:64],
+            "mutation_seq": _as_int(raw.get("mutation_seq")),
+        }
+    return _redact(str(raw))[:120]
+
+
+def _phase_timings(events) -> dict[str, float]:
+    ordered = sorted(events, key=lambda e: (_as_float(e.get("t")),
+                                            _as_int(e.get("seq"))))
+    timings: dict[str, float] = {}
+    for i, ev in enumerate(ordered):
+        phase = _redact(str(ev.get("phase") or "")).strip()[:60]
+        if not phase:
+            continue
+        explicit = _explicit_duration_ms(ev)
+        if explicit is not None:
+            dur = max(0.0, explicit)
+        elif i + 1 < len(ordered):
+            dur = max(0.0, (_as_float(ordered[i + 1].get("t"))
+                            - _as_float(ev.get("t"))) * 1000.0)
+        else:
+            dur = 0.0
+        timings[phase] = round(timings.get(phase, 0.0) + dur, 3)
+    return timings
+
+
+def _trace_identity_meta(events) -> tuple[str, int, dict[str, Any] | str | None, str]:
+    root_task_id = ""
+    attempt_id = 1
+    workspace_revision: dict[str, Any] | str | None = None
+    strategy_reason = ""
+    for ev in events:
+        if not root_task_id and ev.get("root_task_id"):
+            root_task_id = _redact(str(ev.get("root_task_id") or "")).strip()[:120]
+        raw_attempt = ev.get("attempt_id")
+        if isinstance(raw_attempt, int) and not isinstance(raw_attempt, bool) and raw_attempt > 0:
+            attempt_id = raw_attempt
+        wr = _normalize_workspace_revision(ev.get("workspace_revision"))
+        if wr is not None:
+            workspace_revision = wr
+        if ev.get("strategy_reason"):
+            strategy_reason = _redact(str(ev.get("strategy_reason") or "")).strip()[:200]
+    return root_task_id, attempt_id, workspace_revision, strategy_reason
+
+
+def _context_inspector_meta(events, raw_events=(), run_key: str = "") -> dict[str, Any]:
+    """Extract and unconditionally redact the latest context inspector payload."""
+    found: dict[str, Any] = {}
+    rk = str(run_key or "")
+    combined = list(events or ()) + [
+        ev for ev in (raw_events or ())
+        if isinstance(ev, dict)
+        and (not rk or str(ev.get("session_id") or rk) == rk)
+    ]
+    for ev in combined:
+        if not isinstance(ev, dict):
+            continue
+        raw = ev.get("context_inspector")
+        if isinstance(raw, dict) and raw:
+            found = _safe_context_inspector(raw)
+        elif str(ev.get("kind") or "") == "context_inspector":
+            candidate = {
+                k: v for k, v in ev.items()
+                if k not in _EXCLUDED_PAYLOAD and str(k).strip().lower() not in _HIDDEN_REASONING_KEYS
+            }
+            if candidate:
+                found = _safe_context_inspector(candidate)
+    return found
+
+
 def build_execution_trace(root: Path, *, session_id: str = "",
                           run_id: str = "last", search: str = "",
                           kind_filter: str = "") -> ExecutionTrace:
@@ -744,6 +880,15 @@ def build_execution_trace(root: Path, *, session_id: str = "",
     category_out = _redact(str(result.category or "unknown"))[:60]
     next_steps_out = tuple(_redact(str(step))[:80]
                            for step in result.next_steps)
+    first_kind = getattr(result, "first_useful_action_kind", None)
+    first_s = getattr(result, "first_useful_action_s", None)
+    first_useful = (
+        {"t_s": first_s, "kind": _redact(str(first_kind))[:40]}
+        if first_kind is not None
+        else None
+    )
+    cache_measured = getattr(result, "cache_hit_measured", None)
+    cache_source = _redact(str(getattr(result, "cache_hit_source", "unknown") or "unknown"))[:20]
 
     if not events:
         return ExecutionTrace(
@@ -762,11 +907,15 @@ def build_execution_trace(root: Path, *, session_id: str = "",
             truncated_records=diag.truncated_records,
             total_lines=diag.total_lines,
             incomplete=diag.incomplete,
+            first_useful_action=first_useful,
+            cache_hit_measured=cache_measured,
+            cache_hit_source=cache_source,
         )
 
     spans = _filter_spans(_build_spans(events, result, run_key, meta, routing),
                           search, kind_filter)
     model, provider = _model_provider(events, report)
+    root_task_id, attempt_id, workspace_revision, strategy_reason = _trace_identity_meta(events)
     return ExecutionTrace(
         version=TRACE_SCHEMA_VERSION,
         session_id=session_id_out,
@@ -787,21 +936,20 @@ def build_execution_trace(root: Path, *, session_id: str = "",
         truncated_records=diag.truncated_records,
         total_lines=diag.total_lines,
         incomplete=diag.incomplete,
+        root_task_id=root_task_id,
+        attempt_id=attempt_id,
+        workspace_revision=workspace_revision,
+        strategy_reason=strategy_reason,
+        phase_timings=_phase_timings(events),
+        first_useful_action=first_useful,
+        cache_hit_measured=cache_measured,
+        cache_hit_source=cache_source,
+        context_inspector=_context_inspector_meta(events, diag, str(run_key or "")),
     )
 
 
 def _run_category(evs: list[dict]) -> str:
-    ranked: list[tuple[int, int, str]] = []
-    for position, ev in enumerate(evs):
-        category = autopsy_mod.typed_category(ev)
-        if not category:
-            continue
-        seq = _as_int(ev.get("seq")) or position
-        ranked.append((-int(autopsy_mod.SEVERITY.get(category, 0)), seq, category))
-    if not ranked:
-        return "unknown"
-    ranked.sort()
-    return ranked[0][2]
+    return autopsy_mod._classify_events(evs, "").category
 
 
 def list_trace_runs(root: Path, *, session_id: str = "",
@@ -954,4 +1102,13 @@ def trace_to_dict(trace: ExecutionTrace) -> dict[str, Any]:
         "incomplete": bool(getattr(trace, "incomplete", False)
                            or getattr(trace, "malformed_records", 0)
                            or getattr(trace, "truncated_records", 0)),
+        "root_task_id": getattr(trace, "root_task_id", "") or "",
+        "attempt_id": int(getattr(trace, "attempt_id", 1) or 1),
+        "workspace_revision": getattr(trace, "workspace_revision", None),
+        "strategy_reason": getattr(trace, "strategy_reason", "") or "",
+        "phase_timings": dict(getattr(trace, "phase_timings", None) or {}),
+        "first_useful_action": getattr(trace, "first_useful_action", None),
+        "cache_hit_measured": getattr(trace, "cache_hit_measured", None),
+        "cache_hit_source": getattr(trace, "cache_hit_source", "unknown") or "unknown",
+        "context_inspector": _safe_context_inspector(getattr(trace, "context_inspector", None)),
     }

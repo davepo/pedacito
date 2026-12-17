@@ -3790,9 +3790,9 @@
     "steps": [
       "Open ⚙ Settings → MCP Servers and press + Add from Recipe…",
       "Pick a recipe; the generated [mcp_servers.<name>] table is a draft you still review",
-      "In the CLI, pdc mcp --list-recipes prints the catalog and pdc mcp add RECIPE writes it (--project for .pedacito.toml, --dry-run to preview)",
+      "In the CLI, pdc mcp --list-recipes prints the catalog and pdc mcp add RECIPE writes it (--project for .pedacito.toml, --dry-run to preview); pdc mcp remove NAME deletes a table",
       "Fill a token through an environment variable or the connector's OAuth login, never inline plaintext",
-      "Use pdc mcp status, login NAME and restart NAME to manage the connector"
+      "Use pdc mcp status, test NAME (or probe NAME), login NAME and restart NAME to manage the connector"
     ],
     "keywords": [
       "mcp recipes",

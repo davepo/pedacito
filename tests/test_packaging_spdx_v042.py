@@ -1,5 +1,6 @@
 """Packaging metadata contracts for the SPDX migration."""
 
+import json
 from pathlib import Path
 import tomllib
 
@@ -15,9 +16,13 @@ def _project_metadata():
 def test_project_uses_spdx_license_and_license_file():
     project = _project_metadata()["project"]
 
-    assert project["license"] == "MIT"
-    assert "LICENSE" in project["license-files"]
-    assert "License :: OSI Approved :: MIT License" not in project["classifiers"]
+    assert project["license"] == "AGPL-3.0-only"
+    assert {"LICENSE", "THIRD_PARTY_NOTICES"} <= set(project["license-files"])
+    assert not any(c.startswith("License ::") for c in project["classifiers"])
+    for manifest in ("extensions/acp-registry/pedacito.json",
+                     "extensions/vscode/package.json", "sdks/js/package.json"):
+        data = json.loads((ROOT / manifest).read_text(encoding="utf-8"))
+        assert data["license"] == project["license"]
 
 
 def test_runtime_assets_are_declared_as_package_data():

@@ -1241,6 +1241,8 @@ pdc config --keys               # lista/prueba/elimina credenciales con nombre e
 ```bash
 pdc mcp add --list-recipes      # lista plantillas sin conexión (filesystem, github, sqlite, postgres, playwright, fetch)
 pdc mcp add filesystem          # agrega [mcp_servers.filesystem] sin editar TOML a mano
+pdc mcp test filesystem         # sondea las herramientas del servidor (alias: pdc mcp probe filesystem)
+pdc mcp remove filesystem       # elimina [mcp_servers.filesystem] de la configuración seleccionada
 pdc index scope                 # inspecciona rutas indexadas frente a ignoradas; `add`/`remove`/`init-defaults`
 ```
 
@@ -1419,7 +1421,7 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito schedule list\|add\|remove\|run-once\|start [--json]` | Tareas cron locales. `add --id NAME --cron '0 3 * * *' --project . -t '...'`; cada ejecución va aislada en worktree, protegida por sandbox D14 y acotada por presupuesto |
 | `pedacito watch [PROJECT] --glob '*.py' -t "..." [--debounce-ms 1500] [--once] [--json]` | Tareas disparadas por archivos con antirrebote: ejecuta la tarea cuando cambia un archivo vigilado (omite `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, archivos sensibles y symlinks) |
 | `pedacito mcp list` | Muestra las herramientas de los servidores MCP con nombre y sus indicadores de confianza |
-| `pedacito mcp add [RECIPE] [--list-recipes] [--project]` | Agrega una plantilla MCP curada sin conexión (`filesystem`, `github`, `sqlite`, `postgres`, `playwright`, `fetch`) |
+| `pedacito mcp add [RECIPE] [--list-recipes] [--project]` | Agrega una plantilla MCP curada sin conexión (`filesystem`, `github`, `sqlite`, `postgres`, `playwright`, `fetch`); `remove`/`test`/`probe NAME` eliminan o sondean un servidor con nombre |
 | `pedacito new DIR -t "..."` | Inicia un proyecto desde cero (o `--spec FILE`); `--no-complex` (alias `--single`) desactiva la escalada automática a Complex |
 | `pedacito auto PROJ -t "..."` | Planifica una meta y luego la implementa tarea por tarea |
 | `pedacito goal [PROJ] -c "..."` | Bucle continuo `/goal`: itera hasta que se cumpla la condición, acotado por iteraciones/costo/minutos |

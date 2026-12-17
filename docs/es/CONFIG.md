@@ -426,6 +426,8 @@ pedacito mcp list        # what the bridge sees for this project, pruned view
 pedacito mcp status      # transporte, confianza, scopes, oauth, muestreo por servidor
 pedacito mcp login docs  # OAuth login para un servidor con tabla oauth
 pedacito mcp restart docs  # descarta la sesión y el listado en caché de un conector
+pedacito mcp test docs   # sondea las herramientas de un servidor con nombre (alias: pedacito mcp probe docs)
+pedacito mcp remove docs # elimina una tabla de servidor con nombre de la configuración seleccionada
 pedacito mcp serve --root .   # expone las herramientas de solo lectura de Pedacito por stdio
 ```
 
@@ -1450,6 +1452,21 @@ confianza, latencia de CPU en milisegundos y motivo del respaldo. Cada informe d
 registra los mismos campos, y el Inspector de trazas de la GUI los muestra para la
 ejecución. En la GUI, **Configuración → Todos los ajustes** tiene el interruptor, el selector de
 modelo y el umbral, e indica si `pedacito[router]` está instalado.
+
+## Ajustes de v0.9.3
+
+La versión 0.9.3 añade cinco interruptores reversibles (todos en `false` por defecto
+para conservar el comportamiento de v0.9.2 salvo que se activen explícitamente). Ninguno
+está sujeto a `pedacito trust`; todas las claves aparecen en `pedacito config --reference`
+y en la GUI de Ajustes.
+
+| Clave | Por defecto | Valores permitidos | Qué hace |
+|---|---|---|---|
+| `adaptive_execution` | `false` | `true`, `false` | Activa la selección determinista de estrategia de ejecución adaptativa según el perfil de tarea (`WP-9310`). `false` mantiene la estrategia fija de v0.9.2. |
+| `retrieval_dep_links` | `false` | `true`, `false` | Activa el enriquecimiento con enlaces de dependencia durante la recuperación del repositorio (`WP-9311`). `false` mantiene el ranking de recuperación de v0.9.2. |
+| `context_budget_v2` | `false` | `true`, `false` | Activa la asignación dinámica v2 del presupuesto de contexto (`WP-9311`). `false` mantiene el presupuesto de contexto de v0.9.2. |
+| `failure_recovery_v2` | `false` | `true`, `false` | Activa el enrutamiento estructurado v2 de recuperación ante fallos (`WP-9312`). `false` mantiene las rutas de reparación y escalado de v0.9.2. |
+| `inference_headroom_v2` | `false` | `true`, `false` | Activa el ajuste v2 de margen de inferencia local (`WP-9313`). `false` mantiene los ajustes de inferencia de v0.9.2. |
 
 ## Referencia de configuración
 

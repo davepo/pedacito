@@ -21,6 +21,9 @@ default behavior and cold-import latency are unchanged.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 from dataclasses import dataclass
 
 from . import kvcache
@@ -475,8 +478,568 @@ def server_flag_advice(*, vram_gb: float = 0.0, model_gb: float = 0.0,
         estimated_vram_gb=round(estimated, 2), available_vram_gb=round(vram, 2))
 
 
+# ------------------------------------------------------ inference telemetry --
+
+_TELEMETRY_FIELDS = (
+    "load_ms", "queue_ms", "prefill_ms", "generation_ms", "swaps",
+    "cache_reuse", "peak_memory_mb", "lan_ms", "energy_wh", "energy_source",
+)
+
+_CANONICAL_KINDS = {
+    "llama.cpp": "llama.cpp",
+    "llamacpp": "llama.cpp",
+    "llama_cpp": "llama.cpp",
+    "llama-cpp": "llama.cpp",
+    "llama-server": "llama.cpp",
+    "llama_server": "llama.cpp",
+    "llama": "llama.cpp",
+    "ollama": "ollama",
+    "lm_studio": "lm_studio",
+    "lmstudio": "lm_studio",
+    "lm-studio": "lm_studio",
+    "lm studio": "lm_studio",
+    "lemonade": "lemonade",
+    "lemond": "lemonade",
+    "mlx_lm": "mlx_lm",
+    "mlx-lm": "mlx_lm",
+    "mlxlm": "mlx_lm",
+    "mlx": "mlx_lm",
+    "vllm": "vllm",
+    "sglang": "sglang",
+    "sgl": "sglang",
+    "openai_compat": "openai_compat",
+    "openai-compat": "openai_compat",
+    "openai_compatible": "openai_compat",
+    "openai-compatible": "openai_compat",
+    "openai": "openai_compat",
+    "custom": "openai_compat",
+    "local": "openai_compat",
+    "": "openai_compat",
+}
+
+# Conservative capability defaults. These describe what a runtime can support;
+# probing never enables an option on its own (see `probe_server_capabilities`).
+_RUNTIME_CAPABILITIES = {
+    "llama.cpp": {"grammar": True, "prompt_lookup": True, "speculative": True},
+    "ollama": {"grammar": True, "prompt_lookup": False, "speculative": False},
+    "lm_studio": {"grammar": True, "prompt_lookup": False, "speculative": False},
+    "lemonade": {"grammar": True, "prompt_lookup": False, "speculative": False},
+    "mlx_lm": {"grammar": False, "prompt_lookup": False, "speculative": True},
+    "vllm": {"grammar": True, "prompt_lookup": False, "speculative": True},
+    "sglang": {"grammar": True, "prompt_lookup": False, "speculative": True},
+    "openai_compat": {
+        "grammar": False, "prompt_lookup": False, "speculative": False,
+    },
+}
+
+_CAPABILITY_KEYS = ("grammar", "prompt_lookup", "speculative")
+
+_CAPABILITY_ALIASES = {
+    "grammar": (
+        "grammar", "grammars", "supports_grammar", "grammar_supported",
+        "json_grammar", "constrained_grammar", "structured_output",
+        "response_format",
+    ),
+    "prompt_lookup": (
+        "prompt_lookup", "prompt_lookup_num_tokens", "supports_prompt_lookup",
+        "prompt_lookup_supported", "lookup_decoding", "ngram_speculative",
+    ),
+    "speculative": (
+        "speculative", "speculative_decoding", "supports_speculative",
+        "speculative_supported", "draft_model", "draft_model_supported",
+    ),
+}
+
+
+def _canonical_server_kind(server_kind: str) -> str:
+    raw = str(server_kind or "").strip().lower()
+    if raw in _CANONICAL_KINDS:
+        return _CANONICAL_KINDS[raw]
+    normalized = raw.replace(" ", "_")
+    return _CANONICAL_KINDS.get(normalized, "openai_compat")
+
+
+def runtime_fingerprint(server_kind: str, *, model: str = "",
+                        template: str = "", version: str = "",
+                        endpoint: str = "") -> dict:
+    """Stable identity fingerprint for a local inference runtime.
+
+    Covers llama.cpp, ollama, LM Studio, Lemonade, MLX-LM, vLLM, SGLang and the
+    generic OpenAI-compatible fallback. The returned dict carries the
+    normalized runtime kind and inputs plus a deterministic SHA-256 digest
+    over all of them; changing model, chat template, runtime version or
+    endpoint changes the digest.
+    """
+    canonical_kind = _canonical_server_kind(server_kind)
+    model_text = str(model or "").strip()
+    template_text = str(template or "")
+    version_text = str(version or "").strip()
+    endpoint_text = str(endpoint or "").strip().rstrip("/")
+    payload = {
+        "server_kind": canonical_kind,
+        "model": model_text,
+        "template": template_text,
+        "version": version_text,
+        "endpoint": endpoint_text,
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                     ensure_ascii=True)
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return {
+        **payload,
+        "kind": canonical_kind,
+        "runtime": canonical_kind,
+        "fingerprint": digest,
+    }
+
+
+def _probe_bool(value) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        if value == 0:
+            return False
+        return True
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("1", "true", "yes", "on", "supported", "available",
+                    "enabled"):
+            return True
+        if text in ("0", "false", "no", "off", "unsupported",
+                    "unavailable", "disabled", "none", "unknown"):
+            return False
+    if isinstance(value, dict):
+        for key in ("supported", "enabled", "available", "ok"):
+            if key in value:
+                parsed = _probe_bool(value.get(key))
+                if parsed is not None:
+                    return parsed
+    return None
+
+
+def _probe_sources(probe_response) -> list[dict]:
+    sources: list[dict] = []
+    if isinstance(probe_response, dict):
+        sources.append(probe_response)
+        for key in ("capabilities", "features", "support", "supported",
+                    "result", "data", "detail"):
+            value = probe_response.get(key)
+            if isinstance(value, dict):
+                sources.append(value)
+    elif hasattr(probe_response, "__dict__"):
+        sources.append(vars(probe_response))
+    return sources
+
+
+def _probe_error_text(probe_response) -> str:
+    if isinstance(probe_response, str):
+        return probe_response.lower()
+    if not isinstance(probe_response, dict):
+        return ""
+    parts: list[str] = []
+    for key in ("error", "detail", "message", "reason", "response_text",
+                "body"):
+        value = probe_response.get(key)
+        if value is not None and not isinstance(value, (dict, list)):
+            parts.append(str(value))
+    status = probe_response.get("status_code")
+    if status in (400, 404, 405, 422, 500, 501):
+        parts.append(str(status))
+    return " ".join(parts).lower()
+
+
+def _probe_explicit(probe_response, capability: str) -> bool | None:
+    aliases = _CAPABILITY_ALIASES[capability]
+    for source in _probe_sources(probe_response):
+        for alias in aliases:
+            if alias in source:
+                parsed = _probe_bool(source.get(alias))
+                if parsed is not None:
+                    return parsed
+        # A capabilities/features list may name supported features directly.
+        for key in ("capabilities", "features"):
+            items = source.get(key)
+            if isinstance(items, (list, tuple)):
+                names = {str(item).strip().lower() for item in items
+                         if isinstance(item, (str, int, float))}
+                if any(alias in names for alias in aliases):
+                    return True
+    return None
+
+
+def probe_server_capabilities(server_kind: str, *, probe_response=None) -> dict:
+    """Report supported ``grammar``, ``prompt_lookup`` and ``speculative``.
+
+    ``probe_response`` may be a captured server response/error or an explicit
+    capability map. Runtime defaults are conservative, explicit probe signals
+    override them, and an error naming a rejected option marks that capability
+    unsupported. Probing only reports support: no option is enabled by default
+    (``enabled`` is always all ``False`` and ``options`` is empty).
+    """
+    canonical_kind = _canonical_server_kind(server_kind)
+    defaults = dict(_RUNTIME_CAPABILITIES.get(
+        canonical_kind, _RUNTIME_CAPABILITIES["openai_compat"]))
+    supported: dict[str, bool] = {}
+    source = "probe_response" if probe_response is not None else "runtime_default"
+    error_text = _probe_error_text(probe_response).lower()
+    negative_words = (
+        "unsupported", "not supported", "not implemented", "unknown",
+        "unrecognized", "unexpected", "invalid", "rejected", "does not support",
+        "not available", "failed", "400", "422",
+    )
+    for capability in _CAPABILITY_KEYS:
+        value = defaults.get(capability, False)
+        explicit = _probe_explicit(probe_response, capability)
+        if explicit is not None:
+            value = explicit
+        elif error_text and any(alias in error_text
+                                for alias in _CAPABILITY_ALIASES[capability]) \
+                and any(word in error_text for word in negative_words):
+            value = False
+        supported[capability] = bool(value)
+    enabled = {capability: False for capability in _CAPABILITY_KEYS}
+    details = {
+        capability: {
+            "supported": supported[capability],
+            "enabled": False,
+            "source": source,
+        }
+        for capability in _CAPABILITY_KEYS
+    }
+    return {
+        "server_kind": canonical_kind,
+        "kind": canonical_kind,
+        "runtime": canonical_kind,
+        **supported,
+        **{f"{name}_supported": supported[name] for name in _CAPABILITY_KEYS},
+        **{f"{name}_enabled": False for name in _CAPABILITY_KEYS},
+        "supported": dict(supported),
+        "enabled": enabled,
+        "capabilities": details,
+        "options": {},
+        "default_enabled": False,
+        "probed": probe_response is not None,
+        "source": source,
+    }
+
+
+@dataclass(frozen=True)
+class InferenceTimings:
+    """Normalized per-call inference timings/telemetry.
+
+    Every unavailable metric is ``None`` (unknown), never coerced to ``0``.
+    ``energy_source`` is one of ``"measured"``, ``"estimated"`` or
+    ``"unknown"`` and is ``"unknown"`` whenever no energy value is available.
+    """
+
+    load_ms: float | None = None
+    queue_ms: float | None = None
+    prefill_ms: float | None = None
+    generation_ms: float | None = None
+    swaps: int | None = None
+    cache_reuse: bool | float | None = None
+    peak_memory_mb: float | None = None
+    lan_ms: float | None = None
+    energy_wh: float | None = None
+    energy_source: str = "unknown"
+
+    def to_dict(self) -> dict:
+        return {
+            "load_ms": self.load_ms,
+            "queue_ms": self.queue_ms,
+            "prefill_ms": self.prefill_ms,
+            "generation_ms": self.generation_ms,
+            "swaps": self.swaps,
+            "cache_reuse": self.cache_reuse,
+            "peak_memory_mb": self.peak_memory_mb,
+            "lan_ms": self.lan_ms,
+            "energy_wh": self.energy_wh,
+            "energy_source": self.energy_source,
+        }
+
+    as_dict = to_dict
+
+    def __getitem__(self, key: str):
+        return self.to_dict()[key]
+
+    def get(self, key: str, default=None):
+        return self.to_dict().get(key, default)
+
+
+def _meta_sources(response_meta) -> list[dict]:
+    sources: list[dict] = []
+    seen: set[int] = set()
+
+    def add(value) -> None:
+        if isinstance(value, dict) and id(value) not in seen:
+            seen.add(id(value))
+            sources.append(value)
+        elif value is not None and hasattr(value, "__dict__") \
+                and not isinstance(value, type):
+            mapping = vars(value)
+            if id(mapping) not in seen:
+                seen.add(id(mapping))
+                sources.append(mapping)
+
+    add(response_meta)
+    if isinstance(response_meta, dict):
+        for key in ("timings", "metrics", "usage", "stats", "telemetry",
+                    "durations", "latency", "response_meta", "meta", "extra",
+                    "memory", "energy"):
+            add(response_meta.get(key))
+        usage = response_meta.get("usage")
+        if isinstance(usage, dict):
+            for key in ("prompt_tokens_details", "input_tokens_details",
+                        "completion_tokens_details"):
+                add(usage.get(key))
+    return sources
+
+
+def _lookup_meta(sources: list[dict], keys: tuple[str, ...]):
+    for source in sources:
+        for key in keys:
+            if key in source and source[key] is not None:
+                return source[key], key
+    return None, None
+
+
+def _finite_number(value) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return max(0.0, number)
+
+
+def _duration_ms(sources: list[dict], ms_keys: tuple[str, ...],
+                 ns_keys: tuple[str, ...] = (),
+                 s_keys: tuple[str, ...] = ()) -> float | None:
+    value, key = _lookup_meta(sources, ms_keys)
+    if key is not None:
+        number = _finite_number(value)
+        return number
+    if ns_keys:
+        value, key = _lookup_meta(sources, ns_keys)
+        if key is not None:
+            number = _finite_number(value)
+            return number / 1_000_000.0 if number is not None else None
+    if s_keys:
+        value, key = _lookup_meta(sources, s_keys)
+        if key is not None:
+            number = _finite_number(value)
+            return number * 1000.0 if number is not None else None
+    return None
+
+
+def _energy_from_meta(sources: list[dict]) -> tuple[float | None, str]:
+    explicit_source = None
+    measured = estimated = generic = None
+    for source in sources:
+        if explicit_source is None and source.get("energy_source") is not None:
+            explicit_source = str(source.get("energy_source") or "").strip().lower()
+        if measured is None:
+            val, _ = _lookup_meta([source], (
+                "energy_measured_wh", "measured_energy_wh", "measured_wh",
+            ))
+            if val is not None:
+                measured = _finite_number(val)
+        if estimated is None:
+            val, _ = _lookup_meta([source], (
+                "energy_estimated_wh", "estimated_energy_wh", "estimated_wh",
+            ))
+            if val is not None:
+                estimated = _finite_number(val)
+        if generic is None:
+            val, _ = _lookup_meta([source], (
+                "energy_wh", "wh", "energy_value_wh",
+            ))
+            if val is not None:
+                generic = _finite_number(val)
+            else:
+                val, _ = _lookup_meta([source], ("energy_kwh",))
+                if val is not None:
+                    number = _finite_number(val)
+                    generic = number * 1000.0 if number is not None else None
+    if measured is not None:
+        energy_wh, inferred = measured, "measured"
+    elif estimated is not None:
+        energy_wh, inferred = estimated, "estimated"
+    elif generic is not None:
+        energy_wh, inferred = generic, "unknown"
+    else:
+        return None, "unknown"
+    if explicit_source in ("measured", "estimated", "unknown"):
+        source_label = explicit_source
+    else:
+        source_label = inferred
+    if energy_wh is None:
+        return None, "unknown"
+    return energy_wh, source_label
+
+
+def extract_inference_telemetry(response_meta, *, lan_ms=None, swaps=None,
+                                peak_memory_mb=None) -> dict:
+    """Extract normalized detailed inference telemetry from response metadata.
+
+    Understands llama.cpp ``timings`` (``prompt_ms`` / ``predicted_ms`` /
+    ``cache_n``), Ollama nanosecond durations (``load_duration`` /
+    ``prompt_eval_duration`` / ``eval_duration``), OpenAI-style usage cache
+    counters, and explicit millisecond fields. Metrics that are not present
+    stay ``None`` (unknown) rather than becoming zero. Optional energy fields
+    carry an explicit ``energy_source`` label: ``"measured"``, ``"estimated"``
+    or ``"unknown"``.
+    """
+    sources = _meta_sources(response_meta)
+
+    load_ms = _duration_ms(
+        sources,
+        ("load_ms", "model_load_ms", "load_duration_ms", "load_time_ms"),
+        ("load_duration_ns", "load_ns", "model_load_ns"),
+        ("load_duration_s", "load_time_s"),
+    )
+    if load_ms is None:
+        value, key = _lookup_meta(sources, ("load_duration", "load_time"))
+        if key is not None:
+            number = _finite_number(value)
+            if number is not None:
+                # Ollama reports durations in nanoseconds.
+                load_ms = number / 1_000_000.0 if key.endswith("duration") \
+                    else number
+
+    queue_ms = _duration_ms(
+        sources,
+        ("queue_ms", "queue_time_ms", "queue_duration_ms", "queue_delay_ms"),
+        ("queue_ns", "queue_duration_ns"),
+        ("queue_time_s", "queue_duration_s"),
+    )
+    if queue_ms is None:
+        value, key = _lookup_meta(sources, ("queue_time", "queue_duration"))
+        if key is not None:
+            number = _finite_number(value)
+            if number is not None:
+                queue_ms = number * 1000.0
+
+    prefill_ms = _duration_ms(
+        sources,
+        ("prefill_ms", "prompt_ms", "prompt_eval_ms", "prefill_time_ms",
+         "prompt_eval_duration_ms", "prefill_duration_ms"),
+        ("prefill_ns", "prompt_eval_duration_ns", "prefill_duration_ns"),
+        ("prefill_time_s", "prefill_duration_s", "prompt_eval_duration_s"),
+    )
+    if prefill_ms is None:
+        value, key = _lookup_meta(
+            sources, ("prompt_eval_duration", "prefill_duration"))
+        if key is not None:
+            number = _finite_number(value)
+            if number is not None:
+                prefill_ms = number / 1_000_000.0
+
+    generation_ms = _duration_ms(
+        sources,
+        ("generation_ms", "predicted_ms", "decode_ms", "eval_ms",
+         "generation_time_ms", "eval_duration_ms", "generation_duration_ms"),
+        ("generation_ns", "eval_duration_ns", "decode_duration_ns",
+         "generation_duration_ns"),
+        ("generation_time_s", "generation_duration_s", "eval_duration_s"),
+    )
+    if generation_ms is None:
+        value, key = _lookup_meta(
+            sources, ("eval_duration", "generation_duration"))
+        if key is not None:
+            number = _finite_number(value)
+            if number is not None:
+                generation_ms = number / 1_000_000.0
+
+    swaps_out: int | None
+    if swaps is not None:
+        number = _finite_number(swaps)
+        swaps_out = int(number) if number is not None else None
+    else:
+        value, key = _lookup_meta(
+            sources, ("swaps", "model_swaps", "swap_count", "model_swap_count"))
+        number = _finite_number(value) if key is not None else None
+        swaps_out = int(number) if number is not None else None
+
+    peak_out: float | None
+    if peak_memory_mb is not None:
+        peak_out = _finite_number(peak_memory_mb)
+    else:
+        value, key = _lookup_meta(
+            sources, ("peak_memory_mb", "peak_mem_mb", "peak_rss_mb",
+                      "memory_peak_mb", "peak_mb", "max_memory_mb"))
+        peak_out = _finite_number(value) if key is not None else None
+        if peak_out is None:
+            value, key = _lookup_meta(sources, ("peak_memory_gb",
+                                                 "peak_mem_gb"))
+            number = _finite_number(value) if key is not None else None
+            peak_out = number * 1024.0 if number is not None else None
+
+    lan_out: float | None
+    if lan_ms is not None:
+        lan_out = _finite_number(lan_ms)
+    else:
+        value, key = _lookup_meta(
+            sources, ("lan_ms", "network_latency_ms", "rtt_ms"))
+        lan_out = _finite_number(value) if key is not None else None
+
+    cache_reuse: bool | float | None = None
+    value, key = _lookup_meta(
+        sources, ("cache_reuse", "cache_reused", "cache_hit"))
+    if key is not None:
+        if isinstance(value, bool):
+            cache_reuse = value
+        elif isinstance(value, str):
+            parsed = _probe_bool(value)
+            cache_reuse = parsed
+        else:
+            number = _finite_number(value)
+            cache_reuse = number if number is not None else None
+    else:
+        cached_value, cached_key = _lookup_meta(
+            sources, ("cache_n", "cached_tokens", "prompt_cache_hit_tokens",
+                      "cache_read_input_tokens", "prefix_cache_tokens",
+                      "cached_prompt_tokens"))
+        if cached_key is not None:
+            cached = _finite_number(cached_value)
+            if cached is not None:
+                if cached <= 0:
+                    cache_reuse = False
+                else:
+                    total_value, total_key = _lookup_meta(
+                        sources, ("prompt_n", "prompt_tokens", "input_tokens",
+                                  "prompt_eval_count"))
+                    total = _finite_number(total_value) \
+                        if total_key is not None else None
+                    cache_reuse = (round(cached / total, 4)
+                                   if total is not None and total > 0
+                                   else True)
+
+    energy_wh, energy_source = _energy_from_meta(sources)
+
+    return InferenceTimings(
+        load_ms=load_ms,
+        queue_ms=queue_ms,
+        prefill_ms=prefill_ms,
+        generation_ms=generation_ms,
+        swaps=swaps_out,
+        cache_reuse=cache_reuse,
+        peak_memory_mb=peak_out,
+        lan_ms=lan_out,
+        energy_wh=energy_wh,
+        energy_source=energy_source,
+    ).to_dict()
+
+
 __all__ = [
-    "SpeculativeFit", "ServerFlagAdvice", "check_speculative_fit",
-    "record_speculative_acceptance", "select_prefix_affinity_server",
-    "advise_server_flags", "server_flag_advice", "total_active_params",
+    "SpeculativeFit", "ServerFlagAdvice", "InferenceTimings",
+    "check_speculative_fit", "record_speculative_acceptance",
+    "select_prefix_affinity_server", "advise_server_flags",
+    "server_flag_advice", "total_active_params", "extract_inference_telemetry",
+    "runtime_fingerprint", "probe_server_capabilities",
 ]

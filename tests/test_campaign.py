@@ -537,13 +537,14 @@ def test_git_parallel_non_conflicting_worktrees(tmp_path):
     approve_plan(plan)
     state = {"active": 0, "max": 0}
     lock = threading.Lock()
+    both_running = threading.Barrier(2, timeout=10)
 
     def executor(wp, ctx):
         with lock:
             state["active"] += 1
             state["max"] = max(state["max"], state["active"])
         try:
-            time.sleep(0.15)
+            both_running.wait()
             ctx.ws.write(wp.target_files[0], f"content {wp.wp_id}\n")
             return {"ok": True, "summary": wp.wp_id}
         finally:

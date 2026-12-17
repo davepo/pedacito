@@ -53,13 +53,23 @@ JOURNAL_FILE = "journal.json"
 BACKUPS_SUBDIR = "backups"
 STAGING_SUBDIR = "staging"
 
-REQUIRED_INDEX_DB_TABLES = ("meta", "files", "chunks", "chunk_calls")
+CORE_INDEX_DB_TABLES = ("meta", "files", "chunks", "chunk_calls")
+REQUIRED_INDEX_DB_TABLES = (
+    "meta",
+    "files",
+    "chunks",
+    "chunk_calls",
+    "symbol_edges",
+)
 REQUIRED_INDEX_DB_INDEXES = (
     "idx_chunks_file",
     "idx_chunks_qualname",
     "idx_chunks_qualname_lower",
     "idx_chunk_calls_name",
     "idx_chunk_calls_chunk_id",
+    "idx_symbol_edges_src",
+    "idx_symbol_edges_dst",
+    "idx_symbol_edges_kind",
 )
 
 REQUIRED_SESSION_DB_TABLES = (
@@ -642,11 +652,12 @@ def _probe_sqlite_index_details(
         ).fetchall()
         tables = {str(r[1]) for r in rows if r[0] in ("table", "view")}
         indexes = {str(r[1]) for r in rows if r[0] == "index"}
+        missing_core = [t for t in CORE_INDEX_DB_TABLES if t not in tables]
         missing_tables = [t for t in REQUIRED_INDEX_DB_TABLES if t not in tables]
         missing_indexes = [i for i in REQUIRED_INDEX_DB_INDEXES if i not in indexes]
-        if missing_tables:
+        if missing_core:
             return False, {
-                "error": f"missing tables: {', '.join(missing_tables)}",
+                "error": f"missing tables: {', '.join(missing_core)}",
                 "tables": sorted(tables),
                 "indexes": sorted(indexes),
             }
@@ -661,7 +672,8 @@ def _probe_sqlite_index_details(
         if not quick_check:
             needs_fts = _fts5_supported() and not has_fts
             needs_upgrade = bool(
-                missing_indexes
+                missing_tables
+                or missing_indexes
                 or schema_ver < index_store.INDEX_DB_SCHEMA_VERSION
                 or user_ver < index_store.INDEX_DB_USER_VERSION
                 or needs_fts
@@ -669,6 +681,7 @@ def _probe_sqlite_index_details(
             return True, {
                 "schema_version": schema_ver,
                 "user_version": user_ver,
+                "missing_tables": missing_tables,
                 "missing_indexes": missing_indexes,
                 "has_fts": has_fts,
                 "needs_fts": needs_fts,
@@ -692,7 +705,8 @@ def _probe_sqlite_index_details(
             not fts_usable or (chunk_count > 0 and fts_count < chunk_count)
         )
         needs_upgrade = bool(
-            missing_indexes
+            missing_tables
+            or missing_indexes
             or schema_ver < index_store.INDEX_DB_SCHEMA_VERSION
             or user_ver < index_store.INDEX_DB_USER_VERSION
             or needs_fts
@@ -702,6 +716,7 @@ def _probe_sqlite_index_details(
             "user_version": user_ver,
             "file_count": file_count,
             "chunk_count": chunk_count,
+            "missing_tables": missing_tables,
             "missing_indexes": missing_indexes,
             "has_fts": fts_usable,
             "fts_count": fts_count,
@@ -1564,6 +1579,14 @@ def validate_sqlite_index(db_path: Path, *, check_fts: bool = True) -> dict[str,
             artifact=str(db_path),
             phase="validate_index",
         )
+    missing_tbls = details.get("missing_tables") or []
+    if missing_tbls:
+        raise MigrationError(
+            f"SQLite index validation failed for {db_path}: "
+            f"missing required table(s): {', '.join(missing_tbls)}",
+            artifact=str(db_path),
+            phase="validate_index",
+        )
     missing_idx = details.get("missing_indexes") or []
     if missing_idx:
         raise MigrationError(
@@ -1612,29 +1635,13 @@ def validate_sqlite_sessions(db_path: Path) -> dict[str, Any]:
 
 
 def _ensure_index_db_extras(db_path: Path, root: Path) -> None:
-    """Apply required indexes (including ``idx_chunk_calls_chunk_id``) and FTS backfill."""
+    """Apply additive tables/indexes (including ``symbol_edges`` and ``idx_chunk_calls_chunk_id``) and FTS backfill."""
     from . import index_store
 
     with index_store.IndexStore(root, db_path=db_path) as store:
         with store._lock:
-            store._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_chunk_calls_chunk_id "
-                "ON chunk_calls(chunk_id)"
-            )
-            store._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file)"
-            )
-            store._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_chunks_qualname ON chunks(qualname)"
-            )
-            store._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_chunks_qualname_lower "
-                "ON chunks(qualname_lower)"
-            )
-            store._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_chunk_calls_name "
-                "ON chunk_calls(call_name)"
-            )
+            store._conn.executescript(index_store._SCHEMA_SQL)
+            store._ensure_meta()
             store._backfill_fts()
             store._conn.commit()
     _checkpoint_and_detach_wal(db_path)

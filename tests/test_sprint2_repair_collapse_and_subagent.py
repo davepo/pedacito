@@ -90,10 +90,12 @@ def test_successful_hunk_repair_pops_failed_turns_back_to_p(tmp_path):
     assert "WAS REJECTED" not in next_prompt
     assert "return round(price * (1 + rate), 3\n" not in next_prompt
     assert "[EDITED pricing.py:add_tax (repaired 1x)]" in next_prompt
-    # Evidence/read-ledger state is untouched by the message-tail collapse.
+    # Evidence state is untouched by the message-tail collapse, while
+    # post-edit `invalidate_files(reason="edit_applied")` evicts _read_spans
+    # for modified files (WP-9310 / WP-9312).
     assert agent.evidence.spans
-    assert agent._read_spans.get("pricing.py")
-    assert agent._read_spans.get("cart.py")
+    assert {s.file for s in agent.evidence.spans} >= {"pricing.py", "cart.py"}
+    assert agent._read_spans == {}
 
 
 def test_collapse_repair_turns_can_be_disabled(tmp_path):

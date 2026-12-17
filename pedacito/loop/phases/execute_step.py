@@ -22,11 +22,12 @@ from ... import diagnostics
 from ... import events as events_mod
 from ... import index as index_mod
 from ... import review as review_mod
+from ... import safety
 from ... import security as security_mod
 from ... import todo as todo_mod
 from ... import fileio, trajectories, workspace
 from ...edits import Result, parse_edits
-from ...llm import CancelledError, LLMError, RunCancelledError
+from ...llm import BudgetExceeded, CancelledError, LLMError, RunCancelledError
 
 from ..planner import (
     _REMEDIATION_TITLE,
@@ -55,6 +56,7 @@ from ..types import (
     _task_title,
     fileio_norm,
     safe_text,
+    task_context,
     LoopServices,
 )
 from ..verify import (
@@ -300,7 +302,13 @@ def _recover_no_edit_reply(root: Path, agent, task: str, gathered: str,
                 and not _EDIT_INTENT_RE.search(task or ""))):
         return None
     asked = _read_requests(reply)
+    cfg = getattr(agent, "cfg", None)
+    client = getattr(agent, "client", None)
     for _round in range(_MAX_RECOVERY_ROUNDS):
+        if _svc._cancel_requested(cfg, client):
+            _svc._emit_run_cancelled(root, cfg, "recover_no_edit_reply",
+                                     task=(task or "")[:200])
+            raise CancelledError("Stopped by user; no further work was done.")
         extra = _honour_reads(root, asked) if asked else ""
         asked = []
         if extra:
@@ -473,8 +481,17 @@ def run_investigation_task(root: Path, cfg, agent, idx, task: str, *,
     when = workspace.stamp()
     workspace.log_event(root, f"investigate: {_svc.safe_text(task, cfg)}")
     todo_mod.clear(root)
+    client = getattr(agent, "client", None)
+    if _svc._cancel_requested(cfg, client):
+        _svc._emit_run_cancelled(root, cfg, "investigate",
+                                 task=(task or "")[:200])
+        raise CancelledError("Stopped by user; no further work was done.")
     print("\n--- looking things up ---", file=sys.stderr)
     gathered = agent.gather(task)
+    if _svc._cancel_requested(cfg, client):
+        _svc._emit_run_cancelled(root, cfg, "investigate_answer",
+                                 task=(task or "")[:200])
+        raise CancelledError("Stopped by user; no further work was done.")
     print("--- reporting ---\n", file=sys.stderr)
     system = answer_system or INVESTIGATE_SYSTEM
     if answer_system is None and _svc._is_verification_task(_svc._task_title(task)):
@@ -491,6 +508,10 @@ def run_investigation_task(root: Path, cfg, agent, idx, task: str, *,
         workspace.log_event(root, "answer collapsed into phrase repetition; "
                             "regenerating once", "WARN")
     if _unusable_report(reply) or collapsed:
+        if _svc._cancel_requested(cfg, client):
+            _svc._emit_run_cancelled(root, cfg, "investigate_retry",
+                                     task=(task or "")[:200])
+            raise CancelledError("Stopped by user; no further work was done.")
         # One retry absorbs transient empty completions and regenerates a
         # phrase-loop collapse before it reaches the context notes every
         # later task reads.
@@ -592,6 +613,16 @@ def _specialist_route(root, cfg, client, agent, idx, task, is_repair=False):
         return client, agent
 
 
+def _stamp_attempt(tr, cfg):
+    """Stamp the active `TaskRunContext.attempt_id` onto the winning `TaskResult`."""
+    if tr is not None:
+        try:
+            tr._attempt_id = int(getattr(task_context(cfg), "attempt_id", 1) or 1)
+        except Exception:
+            pass
+    return tr
+
+
 def _specialist_zero_edit_fallback(root, cfg, client, idx, task, tr, kw):
     """Retry a routed specialist's zero-edit task on the top coding specialist.
 
@@ -611,29 +642,55 @@ def _specialist_zero_edit_fallback(root, cfg, client, idx, task, tr, kw):
     try:
         role = getattr(client, "active_model_role", None)
         if not isinstance(role, dict) or role.get("role") != "specialist":
-            return tr
+            return _stamp_attempt(tr, cfg)
         if not (kw.get("apply") and not kw.get("review")
                 and not kw.get("is_repair")
                 and kw.get("answer_system") is None):
-            return tr
+            return _stamp_attempt(tr, cfg)
         if _svc._policy_denied(tr):
-            return tr
+            return _stamp_attempt(tr, cfg)
+        if getattr(tr, "budget_hit", False):
+            return _stamp_attempt(tr, cfg)
         if any(r.ok for r in tr.results) or tr.changed:
-            return tr
+            return _stamp_attempt(tr, cfg)
         if _svc._is_noop(tr.reply) or task.strip() == _REMEDIATION_TITLE:
             # A coherent "nothing to change" and a repair's sanctioned
             # conflict report are not stalls: the loop's own no-op paths judge
             # their evidence, and overriding a deliberate refusal would be
             # worse than the fallback.
-            return tr
+            return _stamp_attempt(tr, cfg)
+        _has_sec = hasattr(cfg, "max_task_seconds")
+        _has_tok = hasattr(cfg, "max_task_completion_tokens")
+        _has_calls = hasattr(cfg, "max_total_model_calls")
+        _orig_sec = float(getattr(cfg, "max_task_seconds", 0) or 0)
+        _orig_tok = int(getattr(cfg, "max_task_completion_tokens", 0) or 0)
+        _orig_calls = int(getattr(cfg, "max_total_model_calls", 0) or 0)
+        tr_stats = getattr(tr, "stats", None) or {}
+        spent_sec = float(tr_stats.get("seconds", 0) or 0)
+        spent_tok = int(tr_stats.get("completion_tokens", 0) or 0)
+        spent_calls = int(tr_stats.get("calls", 0) or 0)
+        exhausted = ""
+        if _orig_sec > 0 and (_orig_sec - spent_sec) <= 0:
+            exhausted = f"{spent_sec:.0f}s wall clock >= max_task_seconds={_orig_sec:.0f}"
+        elif _orig_tok > 0 and (_orig_tok - spent_tok) <= 0:
+            exhausted = (f"{spent_tok:,} output tokens >= "
+                         f"max_task_completion_tokens={_orig_tok:,}")
+        elif _orig_calls > 0 and (_orig_calls - spent_calls) <= 0:
+            exhausted = f"{spent_calls} model calls >= max_total_model_calls={_orig_calls}"
+        if exhausted:
+            return _stamp_attempt(_mark_budget_exhausted(tr, exhausted), cfg)
         failed = str(role.get("profile") or "")
         fallback = roles_mod.select_coding_fallback(
             cfg, exclude=(failed,) if failed else ())
         if not fallback or fallback == failed:
-            return tr
+            return _stamp_attempt(tr, cfg)
         fb = roles_mod.switch_specialist_client(cfg, client, fallback)
         if fb is client:
-            return tr
+            return _stamp_attempt(tr, cfg)
+        if _svc._cancel_requested(cfg, fb):
+            _svc._emit_run_cancelled(root, cfg, "specialist_fallback",
+                                     task=(task or "")[:200])
+            raise CancelledError("Stopped by user; no further work was done.")
         model = str(getattr(fb.cfg, "model", "") or "")
         print(f"\n[specialist router: profile '{failed}' finished with 0 "
               f"applied edits / 0 files written; retrying the task once on "
@@ -653,15 +710,37 @@ def _specialist_zero_edit_fallback(root, cfg, client, idx, task, tr, kw):
             fb._swap_info = None
             _svc._emit_model_swap(root, cfg, swap)
         import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
-        tr2 = _svc._run_ladder(root, cfg, fb, Agent(idx, fb, cfg), idx, task, **kw)
-        if any(r.ok for r in tr2.results) or tr2.changed:
-            return tr2
-        print(f"  [coding-specialist fallback '{fallback}' produced no "
-              f"applied edits either]", file=sys.stderr)
+        try:
+            if _orig_sec > 0:
+                cfg.max_task_seconds = max(0.001, round(_orig_sec - spent_sec, 3))
+            if _orig_tok > 0:
+                cfg.max_task_completion_tokens = int(_orig_tok - spent_tok)
+            if _orig_calls > 0:
+                cfg.max_total_model_calls = int(_orig_calls - spent_calls)
+            try:
+                ctx = task_context(cfg)
+                ctx.attempt_id = int(getattr(ctx, "attempt_id", 1) or 1) + 1
+                cfg._attempt_id = ctx.attempt_id
+            except Exception:
+                pass
+            tr2 = _svc._run_ladder(root, cfg, fb, Agent(idx, fb, cfg), idx, task, **kw)
+            if any(r.ok for r in tr2.results) or tr2.changed:
+                return _stamp_attempt(tr2, cfg)
+            print(f"  [coding-specialist fallback '{fallback}' produced no "
+                  f"applied edits either]", file=sys.stderr)
+        finally:
+            if _has_sec:
+                cfg.max_task_seconds = _orig_sec
+            if _has_tok:
+                cfg.max_task_completion_tokens = _orig_tok
+            if _has_calls:
+                cfg.max_total_model_calls = _orig_calls
+    except (CancelledError, RunCancelledError, BudgetExceeded, KeyboardInterrupt):
+        raise
     except Exception as e:
         print(f"  [specialist zero-edit fallback skipped: {str(e)[:100]}]",
               file=sys.stderr)
-    return tr
+    return _stamp_attempt(tr, cfg)
 
 _INTERLEAVED_CALL_FLOOR = 120
 
@@ -754,8 +833,10 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
               file=sys.stderr)
         workspace.log_event(
             root, f"task blocked by a pre_task hook: {pre.message}", "ERROR")
-        return TaskResult([], "", False, [], idx, None, [], ok=False,
-                          settled=False, no_change_needed=False)
+        return _stamp_attempt(
+            TaskResult([], "", False, [], idx, None, [], ok=False,
+                       settled=False, no_change_needed=False),
+            cfg)
     try:
         if getattr(agent, "events", None) is None:
             agent.events = events_mod.get(root, cfg)
@@ -887,20 +968,22 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
     res_ok = bool(getattr(res, "ok", False))
     settled = bool(getattr(res, "changed_files", None) or applied)
     no_change_needed = bool(res_ok and not settled)
-    return TaskResult(results, reply, applied, changed, idx, session,
-                      steps_log, backup_dir=backup_dir,
-                      live_ok=bool(live_kinds) if live_kinds else None,
-                      live_kinds=tuple(live_kinds) if live_kinds else None,
-                      stats=stats, tests_ok=res.tests_green,
-                      budget_hit=bool(getattr(res, "stop_reason", "") in (
-                          "max_task_seconds", "max_task_completion_tokens",
-                          "max_total_model_calls")),
-                      budget_reason=str(getattr(res, "stop_reason", "") or ""),
-                      schema_rejections=list(
-                          getattr(agent, "schema_rejections", None) or []),
-                      ok=res_ok, settled=settled,
-                      no_change_needed=no_change_needed,
-                      findings=[])
+    return _stamp_attempt(
+        TaskResult(results, reply, applied, changed, idx, session,
+                   steps_log, backup_dir=backup_dir,
+                   live_ok=bool(live_kinds) if live_kinds else None,
+                   live_kinds=tuple(live_kinds) if live_kinds else None,
+                   stats=stats, tests_ok=res.tests_green,
+                   budget_hit=bool(getattr(res, "stop_reason", "") in (
+                       "max_task_seconds", "max_task_completion_tokens",
+                       "max_total_model_calls")),
+                   budget_reason=str(getattr(res, "stop_reason", "") or ""),
+                   schema_rejections=list(
+                       getattr(agent, "schema_rejections", None) or []),
+                   ok=res_ok, settled=settled,
+                   no_change_needed=no_change_needed,
+                   findings=[]),
+        cfg)
 
 
 def _baseline_index(idx, root: Path):
@@ -1033,8 +1116,50 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
         # The interleaved engine plans and edits in one conversation, so it
         # skips the hybrid handoff entirely.
         from ... import config as config_mod
-        interleaved = (answer_system is None
-                       and config_mod.resolve_execution_mode(cfg) == "interleaved")
+        ctx = task_context(cfg)
+        strategy_dec = None
+        if bool(getattr(cfg, "adaptive_execution", False)):
+            try:
+                from ... import intent_router as _intent_router
+                _profile = _intent_router.classify_task_profile(task, cfg=cfg)
+                strategy_dec = _intent_router.select_execution_strategy(
+                    _profile, cfg=cfg)
+                _reason_clean = safety.scrub(
+                    str(strategy_dec.strategy_reason or ""))[:200]
+                _root_id_clean = safety.scrub(
+                    str(getattr(ctx, "root_task_id", "") or ""))[:120]
+                _task_id_clean = safety.scrub(
+                    str(getattr(ctx, "task_id", "") or ""))[:120]
+                try:
+                    events_mod.get(root, cfg).emit(
+                        "strategy_selected",
+                        strategy=strategy_dec.strategy,
+                        execution_mode=strategy_dec.execution_mode,
+                        strategy_reason=_reason_clean,
+                        root_task_id=_root_id_clean,
+                        task_id=_task_id_clean,
+                        attempt_id=int(getattr(ctx, "attempt_id", 1) or 1),
+                        scope=_profile.scope,
+                        risk=_profile.risk,
+                        mechanical=_profile.mechanical,
+                        ambiguous=_profile.ambiguous,
+                        acceptance_kind=_profile.acceptance_kind,
+                    )
+                except Exception:
+                    pass
+                try:
+                    ctx.extra["strategy_decision"] = strategy_dec.to_dict()
+                    cfg._last_strategy_decision = strategy_dec
+                except Exception:
+                    pass
+            except Exception:
+                strategy_dec = None
+        if strategy_dec is not None:
+            interleaved = (answer_system is None
+                           and strategy_dec.execution_mode == "interleaved")
+        else:
+            interleaved = (answer_system is None
+                           and config_mod.resolve_execution_mode(cfg) == "interleaved")
         hybrid = None
         if ((apply or review) and not is_repair and answer_system is None
                 and not interleaved and _svc.hybrid_active(cfg)):
@@ -1237,6 +1362,24 @@ def _run_ladder(root: Path, cfg, client, agent, idx, task: str, *,
         _svc._restore_task_checks(cfg, saved_checks)
 
 
+def _mark_budget_exhausted(tr, reason: str):
+    """Safely annotate `tr` with `budget_hit=True` and `budget_reason`."""
+    if tr is None:
+        return tr
+    if getattr(tr, "budget_hit", False):
+        return tr
+    try:
+        return replace(tr, budget_hit=True,
+                       budget_reason=str(reason or "task_budget"))
+    except TypeError:
+        try:
+            tr.budget_hit = True
+            tr.budget_reason = str(reason or "task_budget")
+        except Exception:
+            pass
+        return tr
+
+
 def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
                 apply: bool = True, review: bool = False,
                 answer_system: str | None = None,
@@ -1253,120 +1396,258 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
     distinct `escalate` role exists, a fired reason earns ONE same-model
     retry with the edit style flipped (#49) instead of nothing."""
     from ... import roles as roles_mod
-    from ...llm import BudgetExceeded, CancelledError
-    cfg._task_mutations = []      # a fresh gather-mutation ledger per task
-    # Files that exist BEFORE this task's gather: the repair test-lock (#46)
-    # protects exactly these test files, never ones the task itself creates.
-    _files = getattr(idx, "files", None)
-    cfg._task_preexisting = ({fileio.path_key(f) for f in _files}
-                             if _files is not None else None)
-    # A reason queued by the previous task's failure memory (the zero-edit
-    # statistic) carries into this task; reasons recorded DURING this task
-    # (lease strikes, semantic failures) join it, first reason wins.
-    cfg._task_escalation_reason = getattr(cfg, "_pending_escalation_reason", "")
-    cfg._pending_escalation_reason = ""
-    kw = dict(apply=apply, review=review, answer_system=answer_system,
-              is_repair=is_repair)
-    # Proactive two-path escalation (arXiv:2611.16414): a structurally complex
-    # task goes straight to the `escalate` role, skipping the worker attempt.
-    # Off by default (cfg.proactive_escalation), so reactive-only escalation
-    # is byte-for-byte unchanged.
-    if getattr(cfg, "proactive_escalation", False):
-        esc = roles_mod.client_for(cfg, "escalate", client)
-        reason = roles_mod.proactive_escalation_reason(cfg, task, idx)
-        if reason and esc is not client and apply and not review:
-            print(f"\n[proactive escalation: {reason}; running on the "
-                  "`escalate` role's model]", file=sys.stderr)
-            workspace.log_event(root, f"proactive escalation to the escalate "
-                                      f"role: {reason}", "WARN")
-            import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
-            cfg._task_mutations = []
-            try:
-                return _svc._run_task_once(root, cfg, esc, Agent(idx, esc, cfg), idx,
-                                      task, **kw)
-            except (CancelledError, RunCancelledError, KeyboardInterrupt):
-                # A Stop must never silently fall back to a worker run.
-                raise
-            except LLMError as e:
-                # The escalate model is unreachable mid-run: fall back to the
-                # ordinary worker ladder rather than dropping the task.
-                print(f"[proactive escalation failed ({str(e).splitlines()[0][:100]})"
-                      f"; running on the worker]", file=sys.stderr)
-        if reason and esc is not client:
-            # A dry run / review still records the suggestion for telemetry.
-            cfg._task_escalation_reason = reason
+    ctx = task_context(cfg)
     try:
-        tr = _svc._run_task_once(root, cfg, client, agent, idx, task, **kw)
-    except (BudgetExceeded, CancelledError, RunCancelledError, KeyboardInterrupt):
-        raise
-    except LLMError as e:
-        fb = roles_mod.client_for(cfg, "fallback", client)
-        if fb is client:
+        ctx.attempt_id = max(1, int(getattr(ctx, "attempt_id", 1) or 1))
+        cfg._attempt_id = ctx.attempt_id
+    except Exception:
+        pass
+
+    _has_sec = hasattr(cfg, "max_task_seconds")
+    _has_tok = hasattr(cfg, "max_task_completion_tokens")
+    _has_calls = hasattr(cfg, "max_total_model_calls")
+    _orig_sec = float(getattr(cfg, "max_task_seconds", 0) or 0)
+    _orig_tok = int(getattr(cfg, "max_task_completion_tokens", 0) or 0)
+    _orig_calls = int(getattr(cfg, "max_total_model_calls", 0) or 0)
+    _ladder_t0 = time.monotonic()
+    _stats0_by_client: dict[int, dict] = {}
+    _cum_tok = 0
+    _cum_calls = 0
+
+    def _snap(c) -> dict:
+        if c is None:
+            return {}
+        cid = id(c)
+        if cid not in _stats0_by_client:
+            _stats0_by_client[cid] = _snapshot_stats(c)
+        return _stats0_by_client[cid]
+
+    def _prepare_next_attempt(prev_client, next_client, tr=None) -> str:
+        """Carry remaining budgets across a ladder transition and advance attempt_id.
+
+        Returns an exhaustion reason string if the task's budget is already spent;
+        otherwise updates `cfg` with remaining caps, checks cancellation, and
+        monotonically increments `ctx.attempt_id`."""
+        nonlocal _cum_tok, _cum_calls
+        st_now = _snapshot_stats(prev_client)
+        st_0 = _stats0_by_client.get(id(prev_client), {})
+        c_tok = max(0, int(st_now.get("completion_tokens", 0) or 0)
+                    - int(st_0.get("completion_tokens", 0) or 0))
+        c_calls = max(0, int(st_now.get("calls", 0) or 0)
+                      - int(st_0.get("calls", 0) or 0))
+        if prev_client is not None:
+            _stats0_by_client[id(prev_client)] = st_now
+        tr_stats = (getattr(tr, "stats", None) or {}) if tr is not None else {}
+        t_tok = int(tr_stats.get("completion_tokens", 0) or 0)
+        t_calls = int(tr_stats.get("calls", 0) or 0)
+        t_sec = float(tr_stats.get("seconds", 0) or 0)
+        _cum_tok += max(c_tok, t_tok)
+        _cum_calls += max(c_calls, t_calls)
+        spent_sec = max(max(0.0, time.monotonic() - _ladder_t0), t_sec)
+
+        if _orig_sec > 0:
+            rem_sec = _orig_sec - spent_sec
+            if rem_sec <= 0:
+                return f"{spent_sec:.0f}s wall clock >= max_task_seconds={_orig_sec:.0f}"
+            cfg.max_task_seconds = max(0.001, round(rem_sec, 3))
+        if _orig_tok > 0:
+            rem_tok = _orig_tok - _cum_tok
+            if rem_tok <= 0:
+                return (f"{_cum_tok:,} output tokens >= "
+                        f"max_task_completion_tokens={_orig_tok:,}")
+            cfg.max_task_completion_tokens = int(rem_tok)
+        if _orig_calls > 0:
+            rem_calls = _orig_calls - _cum_calls
+            if rem_calls <= 0:
+                return f"{_cum_calls} model calls >= max_total_model_calls={_orig_calls}"
+            cfg.max_total_model_calls = int(rem_calls)
+
+        if _svc._cancel_requested(cfg, next_client):
+            _svc._emit_run_cancelled(root, cfg, "ladder_transition",
+                                     task=(task or "")[:200])
+            raise CancelledError("Stopped by user; no further work was done.")
+
+        _snap(next_client)
+        try:
+            ctx.attempt_id = int(getattr(ctx, "attempt_id", 1) or 1) + 1
+            cfg._attempt_id = ctx.attempt_id
+        except Exception:
+            pass
+        return ""
+
+    _snap(client)
+    try:
+        cfg._task_mutations = []      # a fresh gather-mutation ledger per task
+        # Files that exist BEFORE this task's gather: the repair test-lock (#46)
+        # protects exactly these test files, never ones the task itself creates.
+        _files = getattr(idx, "files", None)
+        cfg._task_preexisting = ({fileio.path_key(f) for f in _files}
+                                 if _files is not None else None)
+        # A reason queued by the previous task's failure memory (the zero-edit
+        # statistic) carries into this task; reasons recorded DURING this task
+        # (lease strikes, semantic failures) join it, first reason wins.
+        cfg._task_escalation_reason = getattr(cfg, "_pending_escalation_reason", "")
+        cfg._pending_escalation_reason = ""
+        kw = dict(apply=apply, review=review, answer_system=answer_system,
+                  is_repair=is_repair)
+        # Proactive two-path escalation (arXiv:2611.16414): a structurally complex
+        # task goes straight to the `escalate` role, skipping the worker attempt.
+        # Off by default (cfg.proactive_escalation), so reactive-only escalation
+        # is byte-for-byte unchanged.
+        if getattr(cfg, "proactive_escalation", False):
+            esc = roles_mod.client_for(cfg, "escalate", client)
+            reason = roles_mod.proactive_escalation_reason(cfg, task, idx)
+            if reason and esc is not client and apply and not review:
+                print(f"\n[proactive escalation: {reason}; running on the "
+                      "`escalate` role's model]", file=sys.stderr)
+                workspace.log_event(root, f"proactive escalation to the escalate "
+                                          f"role: {reason}", "WARN")
+                import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
+                cfg._task_mutations = []
+                _snap(esc)
+                try:
+                    return _stamp_attempt(
+                        _svc._run_task_once(root, cfg, esc, Agent(idx, esc, cfg), idx,
+                                            task, **kw),
+                        cfg)
+                except (CancelledError, RunCancelledError, KeyboardInterrupt):
+                    # A Stop must never silently fall back to a worker run.
+                    raise
+                except LLMError as e:
+                    # The escalate model is unreachable mid-run: fall back to the
+                    # ordinary worker ladder rather than dropping the task.
+                    exhausted = _prepare_next_attempt(esc, client)
+                    if exhausted:
+                        raise BudgetExceeded(f"budget_exhausted: {exhausted}") from e
+                    print(f"[proactive escalation failed ({str(e).splitlines()[0][:100]})"
+                          f"; running on the worker]", file=sys.stderr)
+            if reason and esc is not client:
+                # A dry run / review still records the suggestion for telemetry.
+                cfg._task_escalation_reason = reason
+        try:
+            tr = _svc._run_task_once(root, cfg, client, agent, idx, task, **kw)
+        except (BudgetExceeded, CancelledError, RunCancelledError, KeyboardInterrupt):
             raise
-        print(f"\n[worker failed ({str(e).splitlines()[0][:100]}); falling "
-              f"back to the `fallback` role's model]", file=sys.stderr)
-        workspace.log_event(root, f"fallback to role model after: {e}", "WARN")
-        import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
-        return _svc._run_task_once(root, cfg, fb, Agent(idx, fb, cfg), idx, task,
-                              **kw)
-    if _svc._policy_denied(tr):
-        # Policy refusals are terminal; another model or edit style cannot
-        # legitimately turn a denied operation into an allowed one.
-        return tr
-    if answer_system is not None or review:
-        return tr
-    if not getattr(cfg, "auto_escalate", True):
-        return tr
-    esc = roles_mod.client_for(cfg, "escalate", client)
-    reason = getattr(cfg, "_task_escalation_reason", "")
-    if reason and apply and esc is not client:
-        print(f"\n[escalation suggested ({reason}); one more attempt on the "
-              "`escalate` role's model]", file=sys.stderr)
-        workspace.log_event(root, f"escalating task to the escalate role: "
-                                  f"{reason}", "WARN")
-        import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
-        wrote1 = (tr.applied or bool(getattr(tr, "changed", None))
-                  or any(r.ok for r in tr.results)
-                  or bool(getattr(cfg, "_task_mutations", None)))
-        base_idx = tr.idx
-        if apply and wrote1 and getattr(tr, "tests_ok", None) is not True:
-            base_idx = _svc._rollback_attempt(root, cfg, tr, base_idx)
-        cfg._task_mutations = []
-        tr2 = _svc._run_task_once(root, cfg, esc, Agent(base_idx, esc, cfg),
-                             base_idx, task, **kw)
-        landed2 = any(r.ok for r in tr2.results) or bool(getattr(tr2, "changed", None))
-        if not landed2:
-            _svc._rollback_attempt(root, cfg, tr2)
-            return tr
-        landed1 = getattr(tr, "settled", tr.applied) and (any(r.ok for r in tr.results) or bool(getattr(tr, "changed", None)))
-        # Keep the first attempt only when it landed a GREEN result and the
-        # escalated one came back red; otherwise the stronger model's work
-        # wins (it was asked precisely because the first verdict was broken).
-        if landed1 and getattr(tr, "tests_ok", None) is True \
-                and getattr(tr2, "tests_ok", None) is False:
-            _svc._rollback_attempt(root, cfg, tr2)
-            return tr
-        return tr2
-    if reason and apply and esc is client:
-        # #49: a reason fired but there is no distinct escalate profile.
-        # Instead of dropping the reason, give the task ONE more attempt on
-        # the SAME client and budgets with the edit style flipped: a model
-        # stuck on exact-quote SEARCH blocks often lands SYMBOL splices, and
-        # vice versa. Green runs never reach this branch.
-        landed1 = getattr(tr, "settled", tr.applied) and (any(r.ok for r in tr.results) or bool(getattr(tr, "changed", None)))
-        if getattr(tr, "tests_ok", None) is True:
-            return tr                     # green: nothing to recover
-        if landed1 and getattr(tr, "tests_ok", None) is not False:
-            return tr                     # landed, no red verdict: leave it
-        if not landed1 and _svc._is_noop(tr.reply):
-            return tr                     # a coherent "nothing to change"
-        style = getattr(cfg, "edit_style", None)
-        flipped = "quote" if style == "anchor" else "anchor"
-        print(f"\n[escalation suggested ({reason}); no `escalate` role -- one "
-              f"retry with the {flipped} edit style on the same model]",
-              file=sys.stderr)
-        workspace.log_event(root, f"strategy_shift: edit_style {style} -> "
-                                  f"{flipped}: {reason}", "WARN")
+        except LLMError as e:
+            fb = roles_mod.client_for(cfg, "fallback", client)
+            if fb is client:
+                raise
+            exhausted = _prepare_next_attempt(client, fb)
+            if exhausted:
+                raise BudgetExceeded(f"budget_exhausted: {exhausted}") from e
+            print(f"\n[worker failed ({str(e).splitlines()[0][:100]}); falling "
+                  f"back to the `fallback` role's model]", file=sys.stderr)
+            workspace.log_event(root, f"fallback to role model after: {e}", "WARN")
+            import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
+            return _stamp_attempt(
+                _svc._run_task_once(root, cfg, fb, Agent(idx, fb, cfg), idx, task,
+                                    **kw),
+                cfg)
+        if _svc._policy_denied(tr):
+            # Policy refusals are terminal; another model or edit style cannot
+            # legitimately turn a denied operation into an allowed one.
+            return _stamp_attempt(tr, cfg)
+        if answer_system is not None or review:
+            return _stamp_attempt(tr, cfg)
+        if getattr(tr, "budget_hit", False):
+            return _stamp_attempt(tr, cfg)
+        if not getattr(cfg, "auto_escalate", True):
+            return _stamp_attempt(tr, cfg)
+        esc = roles_mod.client_for(cfg, "escalate", client)
+        reason = getattr(cfg, "_task_escalation_reason", "")
+        if reason and apply and esc is not client:
+            exhausted = _prepare_next_attempt(client, esc, tr)
+            if exhausted:
+                return _stamp_attempt(_mark_budget_exhausted(tr, exhausted), cfg)
+            print(f"\n[escalation suggested ({reason}); one more attempt on the "
+                  "`escalate` role's model]", file=sys.stderr)
+            workspace.log_event(root, f"escalating task to the escalate role: "
+                                      f"{reason}", "WARN")
+            import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
+            wrote1 = (tr.applied or bool(getattr(tr, "changed", None))
+                      or any(r.ok for r in tr.results)
+                      or bool(getattr(cfg, "_task_mutations", None)))
+            base_idx = tr.idx
+            if apply and wrote1 and getattr(tr, "tests_ok", None) is not True:
+                base_idx = _svc._rollback_attempt(root, cfg, tr, base_idx)
+            cfg._task_mutations = []
+            tr2 = _svc._run_task_once(root, cfg, esc, Agent(base_idx, esc, cfg),
+                                 base_idx, task, **kw)
+            landed2 = any(r.ok for r in tr2.results) or bool(getattr(tr2, "changed", None))
+            if not landed2:
+                _svc._rollback_attempt(root, cfg, tr2)
+                return _stamp_attempt(tr, cfg)
+            landed1 = getattr(tr, "settled", tr.applied) and (any(r.ok for r in tr.results) or bool(getattr(tr, "changed", None)))
+            # Keep the first attempt only when it landed a GREEN result and the
+            # escalated one came back red; otherwise the stronger model's work
+            # wins (it was asked precisely because the first verdict was broken).
+            if landed1 and getattr(tr, "tests_ok", None) is True \
+                    and getattr(tr2, "tests_ok", None) is False:
+                _svc._rollback_attempt(root, cfg, tr2)
+                return _stamp_attempt(tr, cfg)
+            return _stamp_attempt(tr2, cfg)
+        if reason and apply and esc is client:
+            # #49: a reason fired but there is no distinct escalate profile.
+            # Instead of dropping the reason, give the task ONE more attempt on
+            # the SAME client and budgets with the edit style flipped: a model
+            # stuck on exact-quote SEARCH blocks often lands SYMBOL splices, and
+            # vice versa. Green runs never reach this branch.
+            landed1 = getattr(tr, "settled", tr.applied) and (any(r.ok for r in tr.results) or bool(getattr(tr, "changed", None)))
+            if getattr(tr, "tests_ok", None) is True:
+                return _stamp_attempt(tr, cfg)                     # green: nothing to recover
+            if landed1 and getattr(tr, "tests_ok", None) is not False:
+                return _stamp_attempt(tr, cfg)                     # landed, no red verdict: leave it
+            if not landed1 and _svc._is_noop(tr.reply):
+                return _stamp_attempt(tr, cfg)                     # a coherent "nothing to change"
+            exhausted = _prepare_next_attempt(client, client, tr)
+            if exhausted:
+                return _stamp_attempt(_mark_budget_exhausted(tr, exhausted), cfg)
+            style = getattr(cfg, "edit_style", None)
+            flipped = "quote" if style == "anchor" else "anchor"
+            print(f"\n[escalation suggested ({reason}); no `escalate` role -- one "
+                  f"retry with the {flipped} edit style on the same model]",
+                  file=sys.stderr)
+            workspace.log_event(root, f"strategy_shift: edit_style {style} -> "
+                                      f"{flipped}: {reason}", "WARN")
+            import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
+            wrote1 = (tr.applied or bool(getattr(tr, "changed", None))
+                      or any(r.ok for r in tr.results)
+                      or bool(getattr(cfg, "_task_mutations", None)))
+            base_idx = tr.idx
+            if apply and wrote1:
+                base_idx = _svc._rollback_attempt(root, cfg, tr, base_idx)
+            cfg._task_mutations = []
+            cfg.edit_style = flipped
+            try:
+                tr2 = _svc._run_task_once(root, cfg, client, Agent(base_idx, client, cfg),
+                                     base_idx, task, **kw)
+            finally:
+                cfg.edit_style = style
+            landed2 = getattr(tr2, "settled", tr2.applied) and (any(r.ok for r in tr2.results) or bool(getattr(tr2, "changed", None)))
+            if not landed2:
+                _svc._rollback_attempt(root, cfg, tr2)
+                return _stamp_attempt(tr, cfg)                     # the retry landed nothing: keep first
+            if getattr(tr, "tests_ok", None) is False \
+                    and getattr(tr2, "tests_ok", None) is False:
+                _svc._rollback_attempt(root, cfg, tr2)
+                return _stamp_attempt(tr, cfg)                     # both proven red: keep the first
+            return _stamp_attempt(tr2, cfg)
+        if esc is client or bool(getattr(tr, "settled", False)
+                                 or (getattr(tr, "applied", False)
+                                     and (any(r.ok for r in tr.results)
+                                          or bool(getattr(tr, "changed", None))))):
+            return _stamp_attempt(tr, cfg)
+        if any(r.ok for r in tr.results) and not apply:
+            return _stamp_attempt(tr, cfg)                      # a dry run that produced a valid diff
+        if _svc._is_noop(tr.reply):
+            return _stamp_attempt(tr, cfg)                      # a coherent "nothing to change"
+        exhausted = _prepare_next_attempt(client, esc, tr)
+        if exhausted:
+            return _stamp_attempt(_mark_budget_exhausted(tr, exhausted), cfg)
+        print("\n[no edit landed; one more attempt on the `escalate` role's "
+              "model]", file=sys.stderr)
+        workspace.log_event(root, "escalating a failed task to the escalate role",
+                            "WARN")
         import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
         wrote1 = (tr.applied or bool(getattr(tr, "changed", None))
                   or any(r.ok for r in tr.results)
@@ -1375,50 +1656,21 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
         if apply and wrote1:
             base_idx = _svc._rollback_attempt(root, cfg, tr, base_idx)
         cfg._task_mutations = []
-        cfg.edit_style = flipped
-        try:
-            tr2 = _svc._run_task_once(root, cfg, client, Agent(base_idx, client, cfg),
-                                 base_idx, task, **kw)
-        finally:
-            cfg.edit_style = style
-        landed2 = getattr(tr2, "settled", tr2.applied) and (any(r.ok for r in tr2.results) or bool(getattr(tr2, "changed", None)))
+        tr2 = _svc._run_task_once(root, cfg, esc, Agent(base_idx, esc, cfg), base_idx,
+                             task, **kw)
+        landed2 = any(r.ok for r in tr2.results) or (
+            not tr2.results and bool(getattr(tr2, "changed", None)))
         if not landed2:
             _svc._rollback_attempt(root, cfg, tr2)
-            return tr                     # the retry landed nothing: keep first
-        if getattr(tr, "tests_ok", None) is False \
-                and getattr(tr2, "tests_ok", None) is False:
-            _svc._rollback_attempt(root, cfg, tr2)
-            return tr                     # both proven red: keep the first
-        return tr2
-    if esc is client or bool(getattr(tr, "settled", False)
-                             or (getattr(tr, "applied", False)
-                                 and (any(r.ok for r in tr.results)
-                                      or bool(getattr(tr, "changed", None))))):
-        return tr
-    if any(r.ok for r in tr.results) and not apply:
-        return tr                      # a dry run that produced a valid diff
-    if _svc._is_noop(tr.reply):
-        return tr                      # a coherent "nothing to change"
-    print("\n[no edit landed; one more attempt on the `escalate` role's "
-          "model]", file=sys.stderr)
-    workspace.log_event(root, "escalating a failed task to the escalate role",
-                        "WARN")
-    import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
-    wrote1 = (tr.applied or bool(getattr(tr, "changed", None))
-              or any(r.ok for r in tr.results)
-              or bool(getattr(cfg, "_task_mutations", None)))
-    base_idx = tr.idx
-    if apply and wrote1:
-        base_idx = _svc._rollback_attempt(root, cfg, tr, base_idx)
-    cfg._task_mutations = []
-    tr2 = _svc._run_task_once(root, cfg, esc, Agent(base_idx, esc, cfg), base_idx,
-                         task, **kw)
-    landed2 = any(r.ok for r in tr2.results) or (
-        not tr2.results and bool(getattr(tr2, "changed", None)))
-    if not landed2:
-        _svc._rollback_attempt(root, cfg, tr2)
-        return tr
-    return tr2
+            return _stamp_attempt(tr, cfg)
+        return _stamp_attempt(tr2, cfg)
+    finally:
+        if _has_sec:
+            cfg.max_task_seconds = _orig_sec
+        if _has_tok:
+            cfg.max_task_completion_tokens = _orig_tok
+        if _has_calls:
+            cfg.max_total_model_calls = _orig_calls
 
 
 def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
@@ -1469,8 +1721,10 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
               file=sys.stderr)
         workspace.log_event(
             root, f"task blocked by a pre_task hook: {pre.message}", "ERROR")
-        return TaskResult([], "", False, [], idx, None, [], ok=False,
-                          settled=False, no_change_needed=False)
+        return _stamp_attempt(
+            TaskResult([], "", False, [], idx, None, [], ok=False,
+                       settled=False, no_change_needed=False),
+            cfg)
     print("\n--- looking things up ---", file=sys.stderr)
     cfg._task_refusals = []       # guard refusals of THIS attempt (BUG-03)
     _prev_review_mode = getattr(cfg, "_review_mode", False)
@@ -1480,15 +1734,121 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
     cfg._dry_run_mode = bool(not apply and not review)
     cfg._review_staged_edits = {} if review else None
     try:
-        return _run_task_once_body(
-            root, cfg, client, agent, idx, task, apply=apply, review=review,
-            answer_system=answer_system, is_repair=is_repair, when=when,
-            wants_write=wants_write, backup_dir=backup_dir,
-            t_started=t_started, usage0=usage0)
+        return _stamp_attempt(
+            _run_task_once_body(
+                root, cfg, client, agent, idx, task, apply=apply, review=review,
+                answer_system=answer_system, is_repair=is_repair, when=when,
+                wants_write=wants_write, backup_dir=backup_dir,
+                t_started=t_started, usage0=usage0),
+            cfg)
     finally:
         cfg._review_mode = _prev_review_mode
         cfg._dry_run_mode = _prev_dry_run_mode
         cfg._review_staged_edits = _prev_review_staged
+
+
+_GATHER_SNAP_FIELDS = (
+    "state", "anchors", "read_spans", "edit_spans", "verified_files",
+    "tested", "check_cmd", "evidence_sha", "blocked_reason",
+    "workspace_revision", "prose_only", "missing_literals", "literal_hits",
+)
+
+
+def _snapshot_requirement(req):
+    return {f: copy.deepcopy(getattr(req, f, None))
+            for f in _GATHER_SNAP_FIELDS}
+
+
+def _restore_requirement(req, snap) -> None:
+    for f, val in snap.items():
+        try:
+            setattr(req, f, val)
+        except Exception:
+            pass
+
+
+def _is_gather_verification_clause(req, verify_mod) -> bool:
+    """A pure test-run/verification clause (no file target): satisfied by a
+    green impacted-test run, not by editing an unrelated file."""
+    text = str(getattr(req, "text", "") or "")
+    if verify_mod._FILE_TOKEN_RE.search(text):
+        return False
+    if verify_mod._is_test_author_clause(text):
+        return False
+    low = text.lower()
+    if not re.search(
+            r"\b(?:test|tests|pytest|unittest|suite|verify|verification|"
+            r"check|checks|checking|green)\b", low):
+        return False
+    if re.search(r"\b(?:pytest|unittest)\b", low):
+        return True
+    return bool(re.search(
+        r"\b(?:run|execute|pass|passes|passing|green|verify|confirm|"
+        r"ensure|check|make\s+sure)\b", low))
+
+
+def _credit_gather_mutation_clauses(root: Path, tracker, gather_mut,
+                                    tests_ok) -> None:
+    """Credit a gather-only task's requirement clauses from disk/test
+    evidence. Only clauses whose named files ALL survived in `gather_mut`
+    (or file-less clauses matching the written body) are credited; a clause
+    targeting a different, unedited file is never auto-accepted."""
+    from ... import verify as verify_mod
+    root_path = Path(root)
+    surviving = [rel for rel in gather_mut if (root_path / rel).exists()]
+    if not surviving:
+        return
+    contents: dict[str, str] = {}
+    for rel in surviving:
+        try:
+            text, _sty = fileio.read(root_path / rel, errors="replace")
+        except OSError:
+            text = ""
+        contents[rel] = text or ""
+
+    def _tokens(text: str) -> list[str]:
+        return [fileio.normalise_rel(m.group(0))
+                for m in verify_mod._FILE_TOKEN_RE.finditer(text or "")]
+
+    def _all_targets_gathered(tokens: list[str]) -> bool:
+        return all(any(verify_mod._same_file(tok, rel) for rel in surviving)
+                   for tok in tokens)
+
+    for rel in surviving:
+        allowed: list = []
+        for req in tracker.items:
+            if not req.is_edit or req.final:
+                continue
+            if _is_gather_verification_clause(req, verify_mod):
+                continue
+            tokens = _tokens(req.text)
+            if tokens:
+                if not _all_targets_gathered(tokens):
+                    continue
+                if not any(verify_mod._same_file(tok, rel) for tok in tokens):
+                    continue
+            allowed.append(req)
+        allowed_ids = {id(r) for r in allowed}
+        snaps = [(req, _snapshot_requirement(req))
+                 for req in tracker.items if id(req) not in allowed_ids]
+        tracker.observe_edit(file=rel, search="",
+                             replace=contents.get(rel, ""), ok=True)
+        for req, snap in snaps:
+            _restore_requirement(req, snap)
+
+    if tests_ok is True:
+        rel_for_edit = surviving[0]
+        for req in list(tracker.items):
+            if not req.is_edit or req.final:
+                continue
+            if not _is_gather_verification_clause(req, verify_mod):
+                continue
+            snaps = [(other, _snapshot_requirement(other))
+                     for other in tracker.items if other is not req]
+            tracker.observe_edit(file=rel_for_edit, search="",
+                                 replace=req.text, ok=True)
+            for other, snap in snaps:
+                _restore_requirement(other, snap)
 
 
 def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
@@ -1890,6 +2250,9 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
     clauses: dict = {}
     clause_texts: dict = {}
     unaccepted: list = []
+    if (apply and not review and gather_mut and tracker is not None
+            and getattr(tracker, "task", "") == task):
+        _credit_gather_mutation_clauses(root, tracker, gather_mut, tests_ok)
     if tracker is not None and getattr(tracker, "task", "") == task:
         clauses = tracker.clause_map()
         clause_texts = tracker.clause_texts()

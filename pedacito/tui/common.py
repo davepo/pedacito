@@ -107,7 +107,7 @@ _TAB_PREFIX = {
 _SLASH_COMMANDS = [
     "/help", "/keys", "/status", "/telemetry", "/cost", "/new", "/auto", "/auto!", "/plan",
     "/plan clear", "/plan execute",
-    "/goal", "/consolidate", "/compact", "/profile", "/profiles", "/model",
+    "/goal", "/consolidate", "/compact", "/profile", "/profiles", "/model", "/models",
     "/auto-delegate", "/auto-route", "/think", "/effort", "/mode", "/exec-mode",
     "/creative", "/servers", "/unload", "/voice",
     "/apply", "/verify", "/skills", "/skill", "/skill-doctor", "/memory",
@@ -366,19 +366,6 @@ def _truncate_visible(text: str, width: int) -> str:
     if "\x1b[" in result and not result.endswith("\x1b[0m"):
         result += "\x1b[0m"
     return result
-
-
-def _ellipsis_visible(text: str, width: int) -> str:
-    """Truncate `text` to `width` cells, appending an ellipsis when cut so a
-    clipped label is never silently severed."""
-    width = max(0, int(width))
-    if _display_width(text) <= width:
-        return text
-    if width <= 0:
-        return ""
-    if width == 1:
-        return "\u2026"
-    return _truncate_visible(text, width - 1) + "\u2026"
 
 
 def _fit(text: str, width: int) -> str:

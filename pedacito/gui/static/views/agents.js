@@ -295,6 +295,7 @@ function procsDialog() {
         start.disabled = false;
         if (!j.ok) { status.textContent = j.detail || 'could not start it'; return; }
         command.value = '';
+        name.value = '';
         status.textContent = j.process.name + ' [' + j.process.status + ']'
           + (j.process.url ? '  ' + j.process.url : '');
         paint(j);
@@ -791,7 +792,15 @@ function agentsDialog() {
       }, () => PDC.toast(PDC.t('gui.agents.action_failed', null, 'Could not reach the daemon for that action.'), true));
     },
   });
-  const headBar = h('div', { class: 'row', style: 'margin-bottom:8px;align-items:center' }, status, cancelAllBtn);
+  const popoutBtn = h('button', {
+    class: 'small ghost', id: 'agentsPopoutBtn',
+    title: PDC.t('gui.popout.agent', null, 'Pop out Agents'),
+    'aria-label': PDC.t('gui.popout.agent', null, 'Pop out Agents'),
+    text: '\u2B08',
+    onclick: () => PDC.popout('agent', PDC.t('gui.agents.title', null, 'Agents')),
+  });
+  const headBar = h('div', { class: 'row', style: 'margin-bottom:8px;align-items:center' },
+    status, cancelAllBtn, popoutBtn);
   const wt = worktreesSection();
   const body = h('div', {}, headBar, list, wt.el);
   let timer = null;

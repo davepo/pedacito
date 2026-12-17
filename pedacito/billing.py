@@ -41,7 +41,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 SCHEMA_VERSION = 1
-RATE_VERSION = "v0.9.2"
+RATE_VERSION = "v0.9.3"
 
 BILLING_METERED_API = "metered_api"
 BILLING_FLAT_RATE_QUOTA = "flat_rate_quota"

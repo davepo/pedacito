@@ -903,9 +903,13 @@ def _cmd_undo(args) -> int:
     if not ok:
         print(f"ERROR: {reason}", file=sys.stderr)
         return 2
-    result = checkpoints_mod.undo_last_run(root,
-                                           force=bool(getattr(args, "force",
-                                                              False)))
+    force = bool(getattr(args, "force", False))
+    selective = bool(getattr(args, "selective", False))
+    if selective:
+        result = checkpoints_mod.undo_last_run(root, force=force,
+                                               selective=True)
+    else:
+        result = checkpoints_mod.undo_last_run(root, force=force)
     if not result.get("ok"):
         if result.get("clobber"):
             print(f"undo refused: {result.get('detail')}", file=sys.stderr)
@@ -944,6 +948,12 @@ def _cmd_undo(args) -> int:
         summary += f", {len(identical)} unchanged"
     summary += ")"
     print(summary, file=sys.stderr)
+    if result.get("preserved_external"):
+        preserved = list(result["preserved_external"])
+        listed = ", ".join(preserved[:5])
+        if len(preserved) > 5:
+            listed += f" (+{len(preserved) - 5} more)"
+        print(f"  preserved external file(s): {listed}", file=sys.stderr)
     if result.get("safety_id"):
         print(f"  dirty working-tree changes captured in safety snapshot: "
               f"{result['safety_id']}", file=sys.stderr)

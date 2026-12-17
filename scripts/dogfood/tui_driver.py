@@ -298,46 +298,54 @@ def _run_daemon(
     exit_info: dict[str, object] = {"returncode": None, "echo_restored": None}
 
     def reader() -> None:
-        while not stop_event.is_set():
-            try:
-                r, _, _ = select.select([master_fd], [], [], 0.1)
-            except (OSError, ValueError):
-                break
-            if r:
+        try:
+            while not stop_event.is_set():
                 try:
-                    data = os.read(master_fd, 8192)
-                except OSError:
+                    r, _, _ = select.select([master_fd], [], [], 0.1)
+                except (OSError, ValueError):
                     break
-                if not data:
-                    break
-                text = data.decode("utf-8", errors="replace")
-                with buf_lock:
-                    vt.feed(text)
-                    raw_chunks.append(text)
-                    total = sum(len(c) for c in raw_chunks)
-                    while total > max_chars and len(raw_chunks) > 1:
-                        dropped = raw_chunks.pop(0)
-                        total -= len(dropped)
-            if proc.poll() is not None:
-                # Drain remaining bytes briefly.
-                end = time.monotonic() + 0.2
-                while time.monotonic() < end:
+                if r:
                     try:
-                        r2, _, _ = select.select([master_fd], [], [], 0.05)
-                        if not r2:
-                            break
                         data = os.read(master_fd, 8192)
-                        if not data:
-                            break
-                        with buf_lock:
-                            chunk_txt = data.decode("utf-8", errors="replace")
-                            vt.feed(chunk_txt)
-                            raw_chunks.append(chunk_txt)
                     except OSError:
                         break
-                exit_info["returncode"] = proc.returncode
-                exit_info["echo_restored"] = _echo_enabled(master_fd)
-                break
+                    if not data:
+                        break
+                    text = data.decode("utf-8", errors="replace")
+                    with buf_lock:
+                        vt.feed(text)
+                        raw_chunks.append(text)
+                        total = sum(len(c) for c in raw_chunks)
+                        while total > max_chars and len(raw_chunks) > 1:
+                            dropped = raw_chunks.pop(0)
+                            total -= len(dropped)
+                if proc.poll() is not None:
+                    # Drain remaining bytes briefly.
+                    end = time.monotonic() + 0.2
+                    while time.monotonic() < end:
+                        try:
+                            r2, _, _ = select.select([master_fd], [], [], 0.05)
+                            if not r2:
+                                break
+                            data = os.read(master_fd, 8192)
+                            if not data:
+                                break
+                            with buf_lock:
+                                chunk_txt = data.decode("utf-8", errors="replace")
+                                vt.feed(chunk_txt)
+                                raw_chunks.append(chunk_txt)
+                        except OSError:
+                            break
+                    break
+        finally:
+            # On Linux a clean child exit surfaces as EIO or b"" from
+            # os.read(master_fd), which exits the loop above; always record
+            # the final status and terminal echo state before returning.
+            deadline = time.monotonic() + 0.5
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            exit_info["returncode"] = proc.returncode
+            exit_info["echo_restored"] = _echo_enabled(master_fd)
 
     t = threading.Thread(target=reader, daemon=True)
     t.start()
@@ -376,13 +384,16 @@ def _run_daemon(
 
                 if act == "status":
                     rc = proc.poll()
+                    echo_restored = (
+                        _echo_enabled(master_fd)
+                        if rc is None or exit_info["echo_restored"] is None
+                        else exit_info["echo_restored"]
+                    )
                     resp.update(
                         pid=proc.pid,
                         alive=rc is None,
                         returncode=rc,
-                        echo_restored=_echo_enabled(master_fd)
-                        if rc is None
-                        else exit_info["echo_restored"],
+                        echo_restored=echo_restored,
                         bytes_captured=len(current_text()),
                     )
                 elif act == "frame":

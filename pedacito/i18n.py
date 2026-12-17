@@ -150,23 +150,52 @@ def set_current_lang(lang: str) -> str:
     return code
 
 
+def _parse_posix_locale(raw: str | None) -> str | None:
+    """Resolve a POSIX locale string (e.g. ``es_ES.UTF-8``, ``pt_BR.UTF-8``,
+    ``C.UTF-8``) to a supported language code, or ``DEFAULT_LANGUAGE`` for C/POSIX,
+    else None."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    base = text.split("@", 1)[0].split(".", 1)[0].strip()
+    if not base:
+        return None
+    if base.upper() in ("C", "POSIX"):
+        return DEFAULT_LANGUAGE
+    return _resolve_lang(base)
+
+
 def detect_lang(cli_lang: str | None = None, cfg=None, env=None) -> str:
     """Which language to show, by precedence:
 
-    ``cli_lang`` > ``PEDACITO_LANG`` > ``PEDACITO_LANGUAGE`` > ``cfg.language``
+    ``cli_lang`` > ``PEDACITO_LANG`` > ``PEDACITO_LANGUAGE`` > explicit
+    ``cfg.language`` > OS locale (``LC_ALL`` > ``LC_MESSAGES`` > ``LANG``)
     > ``"en"``. `env` is an optional mapping used instead of ``os.environ``
     (handy for tests and for the GUI's in-process environment view)."""
-    if cli_lang is not None and str(cli_lang).strip():
-        return normalize_lang(cli_lang)
+    if cli_lang is not None:
+        raw_cli = str(cli_lang).strip()
+        if raw_cli and raw_cli.lower() != "auto":
+            return normalize_lang(raw_cli)
     environ = os.environ if env is None else env
     for var in ("PEDACITO_LANG", "PEDACITO_LANGUAGE"):
         value = environ.get(var)
-        if value:
+        if value and str(value).strip().lower() != "auto":
             return normalize_lang(value)
     if cfg is not None:
-        value = getattr(cfg, "language", "") or ""
-        if str(value).strip():
-            return normalize_lang(value)
+        raw_cfg = str(getattr(cfg, "language", "") or "").strip()
+        sources = getattr(cfg, "sources", None)
+        is_default_src = (
+            isinstance(sources, dict) and sources.get("language") == "default"
+        )
+        if raw_cfg and raw_cfg.lower() != "auto" and not (
+            is_default_src and raw_cfg == DEFAULT_LANGUAGE
+        ):
+            return normalize_lang(raw_cfg)
+    for var in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        raw_loc = environ.get(var)
+        if raw_loc is not None and str(raw_loc).strip():
+            resolved = _parse_posix_locale(raw_loc)
+            return resolved if resolved is not None else DEFAULT_LANGUAGE
     return DEFAULT_LANGUAGE
 
 

@@ -25,7 +25,8 @@ from .. import config as config_mod
 from .. import llm as llm_mod
 from ..llm.diagnostics import _MAX_INLINE_RATE_WAIT
 from ..llm.errors import RateLimitPausedError
-from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _SWAP_ARROW, _as_float, _as_int, _isatty, _safe_glyph, _screen_size, _untrusted_text, enable_vt_mode, screen_reader_requested
+from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _ANSI_RE, _MOUSE_SGR_ON, _SWAP_ARROW, _TOOL_CARD_ID_RE, _as_float, _as_int, _isatty, _safe_glyph, _screen_size, _untrusted_text, enable_vt_mode, screen_reader_requested
+from .diff import apply_semantic_style
 from .commands import CommandsMixin
 from .input import InputMixin, _fuzzy_subsequence_score
 from .render import RenderMixin
@@ -384,7 +385,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                  width: int | None = None, height: int | None = None,
                  color: bool | None = None, sidebar: bool = True,
                  lang: str | None = None,
-                 screen_reader: bool | None = None):
+                 screen_reader: bool | None = None,
+                 truecolor: bool | None = None,
+                 inherit_background: bool | None = None):
         self.root = Path(str(root)).expanduser().resolve()
         self.cfg = cfg if cfg is not None else config_mod.Config()
         # Unified composer (WP-8007): plain text defaults to auto-route; an
@@ -428,6 +431,26 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             color = not self.headless
         self._color_requested = bool(color)
         self.color = self._color_requested and not self.screen_reader
+        if truecolor is not None:
+            self.truecolor = bool(truecolor)
+        else:
+            env_tc = str(os.environ.get("PEDACITO_TRUECOLOR", "")).strip().lower()
+            env_ct = str(os.environ.get("COLORTERM", "")).strip().lower()
+            env_term = str(os.environ.get("TERM", "")).strip().lower()
+            if env_tc in ("0", "false", "no") or env_ct in ("256", "256color", "8bit"):
+                self.truecolor = False
+            elif env_term in ("vt100", "ansi", "screen", "linux"):
+                self.truecolor = False
+            else:
+                self.truecolor = True
+        if inherit_background is not None:
+            self.inherit_background = bool(inherit_background)
+        else:
+            self.inherit_background = (
+                str(os.environ.get("PEDACITO_TUI_INHERIT_BG", "")).strip().lower()
+                in ("1", "true", "yes", "on")
+                or bool(getattr(self.cfg, "tui_inherit_background", False))
+            )
         self.sidebar = bool(sidebar)
         self.sidebar_available = True
 
@@ -477,6 +500,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._last_render_scroll_total = 0
         self._scroll_seen_total = 0
         self._scroll_seen_width = 0
+        self._scroll_anchor = None
+        self._last_rendered_size = None
         self.folds = 0
         self.resume_context = ""
         self._resume_ctx_from_store: bool = False
@@ -595,6 +620,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._headless_sent = 0
         self._headless_activity_sent = 0
         self._headless_telemetry = ""
+        # Deduplicate the model-warning troubleshooting block against the
+        # fatal ERROR that follows it, and screen-reader worker/stderr lines
+        # against their structured transcript rows.
+        self._last_model_warning = ""
+        self._sr_seen_keys: set[str] = set()
         # Slash commands piped on stdin while a task waits on a prompt: run
         # in order once the task finishes (see input._read_headless_answer).
         self._headless_pending: list[str] = []
@@ -711,14 +741,150 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         return bool(self.color) and not os.environ.get("NO_COLOR")
 
     def _style(self, text: str, token: str | None = None, *,
-               fg: str | None = None, bold: bool = False) -> str:
-        """Paint `text` with one token from the active shared palette."""
+               fg: str | None = None, bold: bool = False,
+               underline: bool = False, bg_token: str = "bg") -> str:
+        """Paint `text` using semantic theme roles + ANSI-256 verification."""
         if not self._colors_on():
             return text
-        color = fg or self.theme.get(token or "")
-        if not color:
+        tc = self._truecolor_on()
+        if fg:
+            return themes_mod.style_text(
+                text, fg=fg, bold=bold, truecolor=tc)
+        if not token:
             return text
-        return themes_mod.style_text(text, fg=color, bold=bold)
+        return apply_semantic_style(
+            text, token,
+            theme=self.theme,
+            roles=self._theme_roles(),
+            truecolor=tc,
+            bg=self._surface_bg_hex(bg_token),
+            high_contrast=self._is_high_contrast(),
+            bold=bold,
+            underline=underline,
+        )
+
+    def _sidebar_column(self, col: int) -> bool:
+        m = self._layout_metrics()
+        if m["right_mode"] == "none":
+            return False
+        return int(col) >= m["side_col_start"]
+
+    def handle_mouse_click(self, col: int, row: int) -> str | None:
+        """Map 1-based SGR mouse `(col, row)` coordinates using the unified
+        layout metrics so header, side-pane, scrollbar and tool-card zones
+        always agree (including 100-col sidebar vs `/diff` replacement)."""
+        m = self._layout_metrics()
+        width = m["width"]
+        col = max(1, int(col))
+        row = max(1, int(row))
+
+        if row == 2:
+            raw_h2 = _ANSI_RE.sub("", self.header_lines(width)[1])
+            for pill in ("[EN|es]", "[en|ES]"):
+                idx = raw_h2.find(pill)
+                if idx != -1:
+                    lang_label = i18n.t("tui.header.lang", lang=self.lang)
+                    lbl_idx = raw_h2.find(lang_label + ":")
+                    start_c = (lbl_idx + 1) if lbl_idx != -1 else (idx + 1)
+                    end_c = idx + len(pill) + 1
+                    if start_c <= col <= end_c:
+                        self._toggle_lang()
+                        return "lang_badge"
+            sb_label = i18n.t("tui.header.sidebar", lang=self.lang) + ":"
+            sb_idx = raw_h2.find(sb_label)
+            if sb_idx != -1 and (sb_idx + 1) <= col <= (sb_idx + len(sb_label) + 6):
+                if m["right_mode"] == "diff":
+                    self.diff_pane_open = False
+                else:
+                    self.sidebar = not self.sidebar
+                self._dirty = True
+                return "sidebar_toggle"
+
+        body_top = m["body_top"]
+        body_bottom = m["body_bottom"]
+        if not (body_top <= row <= body_bottom):
+            return None
+
+        if m["right_mode"] != "none" and col >= m["side_col_start"]:
+            if m["right_mode"] == "diff":
+                return "diff_pane"
+            vis_side = self._sidebar_lines(
+                m["side_inner_width"], m["body_height"])
+            s_idx = row - body_top
+            clicked_line = _ANSI_RE.sub("", vis_side[s_idx]).strip() \
+                if 0 <= s_idx < len(vis_side) else ""
+            title_lbl = i18n.t("tui.sidebar.title", lang=self.lang)
+            act_lbl = i18n.t("tui.sidebar.activity", lang=self.lang)
+            mod_lbl = i18n.t("tui.sidebar.modified", lang=self.lang)
+            if clicked_line.startswith(title_lbl):
+                order = ("all", "plan", "activity", "files")
+                cur = str(getattr(self, "sidebar_tab", "all") or "all")
+                nxt = order[(order.index(cur) + 1) % len(order)] \
+                    if cur in order else "all"
+                self.sidebar_tab = nxt
+                self.sidebar_scroll_offset = 0
+                self._dirty = True
+                return f"sidebar_tab:{nxt}"
+            if clicked_line.startswith("PLAN:"):
+                self.sidebar_tab = "plan" if self.sidebar_tab != "plan" else "all"
+                self.sidebar_scroll_offset = 0
+                self._dirty = True
+                return f"sidebar_tab:{self.sidebar_tab}"
+            if clicked_line.startswith(act_lbl):
+                self.sidebar_tab = "activity" if self.sidebar_tab != "activity" else "all"
+                self.sidebar_scroll_offset = 0
+                self._dirty = True
+                return f"sidebar_tab:{self.sidebar_tab}"
+            if clicked_line.startswith(mod_lbl):
+                self.sidebar_tab = "files" if self.sidebar_tab != "files" else "all"
+                self.sidebar_scroll_offset = 0
+                self._dirty = True
+                return f"sidebar_tab:{self.sidebar_tab}"
+            return "sidebar"
+
+        if row == body_top:
+            return "transcript_header"
+        t_row_idx = row - (body_top + 1)
+        t_height = m["transcript_viewport_height"]
+        t_width = m["transcript_width"]
+
+        if m["right_mode"] != "none" and col in (m["left_width"], m["divider_col"]):
+            half = max(1, t_height // 2)
+            if t_row_idx < t_height // 2:
+                self.scroll_transcript(half)
+                return "scrollbar_up"
+            self.scroll_transcript(-half)
+            return "scrollbar_down"
+
+        vis_rows = self._transcript_rows(t_width, t_height)
+        if 0 <= t_row_idx < len(vis_rows):
+            plain = _ANSI_RE.sub("", vis_rows[t_row_idx])
+            match = _TOOL_CARD_ID_RE.match(plain)
+            if match:
+                cid = int(match.group(1))
+                if self.toggle_tool_card(cid):
+                    return f"tool_card:{cid}"
+        return None
+
+    def handle_key(self, key: str, *, col: int | None = None,
+                   row: int | None = None) -> bool:
+        if (str(key) in ("WHEEL_UP", "WHEEL_DOWN")
+                and not getattr(self, "_switcher_open", False)
+                and not getattr(self, "btw_open", False)
+                and not getattr(self, "how_open", False)):
+            m = self._layout_metrics()
+            use_col = self._last_mouse_col if col is None else int(col)
+            if (m["right_mode"] == "diff"
+                    and use_col and use_col >= m["side_col_start"]):
+                delta = -3 if str(key) == "WHEEL_UP" else 3
+                room = max(0, m["body_height"] - 1)
+                total = len(getattr(self, "diff_pane_lines", ()) or ())
+                max_s = max(0, total - room)
+                self.diff_pane_scroll = max(
+                    0, min(max_s, int(self.diff_pane_scroll) + delta))
+                self._dirty = True
+                return True
+        return super().handle_key(key, col=col, row=row)
 
     def _tt(self, key: str, default: str, **kwargs) -> str:
         """`i18n.t(key)` with a clear English fallback: when the catalog has
@@ -776,7 +942,22 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 checkpoint_id: str = "") -> None:
         """Append a transcript row; assistant answers mirror into the durable
         SessionStore session (CORE-05). User turns are mirrored explicitly by
-        the runners (so slash-command echoes never become store turns)."""
+        the runners (so slash-command echoes never become store turns).
+
+        The offline-profile troubleshooting block is first shown as a model
+        warning; the same block must not be repeated again as `ERROR: ...`."""
+        if kind == "error" and self._last_model_warning:
+            raw = str(text or "").strip()
+            marker = "ERROR:"
+            if raw.startswith(marker):
+                body = raw[len(marker):].strip()
+                if body and (body == self._last_model_warning
+                             or body in self._last_model_warning
+                             or self._last_model_warning in body):
+                    self._last_model_warning = ""
+                    return
+        if kind == "user" and getattr(self, "_sr_seen_keys", None):
+            self._sr_seen_keys.clear()
         if kind == "assistant":
             self._mirror_turn(kind, text, checkpoint_id=checkpoint_id)
         super()._append(text, kind)
@@ -2046,13 +2227,20 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # Clear a stale internal Stop flag from a previous interrupted probe
         # before binding this run's token (the external token still controls
         # cancellation if it is already set).
-        flag = getattr(client, "_cancel", None)
-        clear = getattr(flag, "clear", None)
-        if callable(clear):
+        reset = getattr(client, "reset_cancel", None)
+        if callable(reset):
             try:
-                clear()
+                reset()
             except Exception:
                 pass
+        else:
+            flag = getattr(client, "_cancel", None)
+            clear = getattr(flag, "clear", None)
+            if callable(clear):
+                try:
+                    clear()
+                except Exception:
+                    pass
         event = getattr(self, "_cancel_event", None)
         if event is None:
             try:
@@ -2084,13 +2272,20 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                     pass
         except Exception:
             pass
-        flag = getattr(client, "_cancel", None)
-        clear = getattr(flag, "clear", None)
-        if callable(clear):
+        reset = getattr(client, "reset_cancel", None)
+        if callable(reset):
             try:
-                clear()
+                reset()
             except Exception:
                 pass
+        else:
+            flag = getattr(client, "_cancel", None)
+            clear = getattr(flag, "clear", None)
+            if callable(clear):
+                try:
+                    clear()
+                except Exception:
+                    pass
 
     def _ensure_client(self):
         if self.client is None:
@@ -2187,7 +2382,16 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         def _was_cancelled() -> bool:
             if self._worker_cancel_requested():
                 return True
-            for ev in (worker_ev, run_ev, getattr(self, "_cancel_event", None)):
+            sess_ev = None
+            try:
+                from .. import session_ctx
+                sess = session_ctx.current_session()
+                if sess is not None:
+                    sess_ev = getattr(sess, "cancel_event", None)
+            except Exception:
+                sess_ev = None
+            for ev in (worker_ev, run_ev, getattr(self, "_cancel_event", None),
+                       sess_ev):
                 try:
                     if ev is not None and ev.is_set():
                         return True
@@ -2202,17 +2406,28 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 check(warn=False)
             if callable(warmup):
                 warmup()
+            self._last_model_warning = ""
+        except llm_mod.CancelledError as exc:
+            # A cancelled warmup/check is never a model warning for the next
+            # turn; clear the stale client Stop flag only when this run still
+            # owns the token (never clobber a newer run's token).
+            if getattr(self, "_cancel_event", None) is run_ev:
+                self._reset_client_cancel_state()
+            raise llm_mod.CancelledError(
+                str(exc) or "Stopped by user.") from exc
         except llm_mod.LLMError as exc:
             if _was_cancelled():
-                # A Ctrl-C during model warmup/check is a cancellation, not
-                # a model warning for the next turn; clear the stale client
-                # Stop flag only when this run still owns the token (never
-                # clobber a newer run's cancellation token).
                 if getattr(self, "_cancel_event", None) is run_ev:
                     self._reset_client_cancel_state()
                 raise llm_mod.CancelledError(
                     str(exc) or "Stopped by user.") from exc
-            self._append(f"model warning: {exc}", "error")
+            warning = str(exc or "").strip()
+            # A detached/abandoned worker whose run token is no longer the
+            # active one must never write a stale warning onto a newer turn.
+            if getattr(self, "_cancel_event", None) is not run_ev:
+                return
+            self._last_model_warning = warning
+            self._append(f"model warning: {warning}", "error")
         except Exception:
             pass
 
@@ -2230,7 +2445,20 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         cancel_event = threading.Event()
         self._cancel_event = cancel_event
         self._cancel_started_at = 0.0
-        self._worker_cancel_events: dict[int, threading.Event] = {}
+        # Preserve cancel tokens for detached workers that are still running
+        # so their abandoned warmup/check cannot mistake a newer turn's token
+        # for its own; prune only entries whose threads have exited.
+        existing_events = dict(
+            getattr(self, "_worker_cancel_events", None) or {})
+        try:
+            alive_tids = {t.ident for t in threading.enumerate()
+                          if t.is_alive()}
+        except Exception:
+            alive_tids = set()
+        self._worker_cancel_events = {
+            tid: ev for tid, ev in existing_events.items()
+            if tid in alive_tids
+        }
         self._last_step_t = None
         try:
             self.cfg._cancel_event = cancel_event
@@ -2583,7 +2811,20 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self.clear_run_grants()
         self._reset_client_cancel_state()
         self._cancel_started_at = 0.0
-        self._worker_cancel_events: dict[int, threading.Event] = {}
+        # Drop only this finished worker's token; keep entries for detached
+        # workers that are still alive so they remain cancellable/identified.
+        worker = getattr(self, "_task_thread", None)
+        worker_tid = getattr(worker, "ident", None)
+        events = getattr(self, "_worker_cancel_events", None)
+        if not isinstance(events, dict):
+            self._worker_cancel_events = {}
+        elif worker_tid is not None:
+            try:
+                still_alive = bool(worker.is_alive())
+            except Exception:
+                still_alive = False
+            if not still_alive:
+                events.pop(worker_tid, None)
         self._poll_events(force=True)
         self._stop_watcher()
         self._restore_stream_capture()
@@ -2609,8 +2850,17 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 self.cfg.__dict__.pop("_rate_limit_pause_hook", None)
         except Exception:
             pass
+        run_cancel = getattr(self, "_cancel_event", None)
         if on_done is not None and not bool(getattr(self, "_quitting", False)):
             on_done(holder)
+        # Keep the cancellation token (and its set state) observable after a
+        # quit-time teardown, where callers assert the active worker's token
+        # was cancelled. Ordinary turn completion still clears its own token
+        # so a detached abandoned worker cannot mistake it for a newer turn's.
+        if not bool(getattr(self, "_quitting", False) or
+                    getattr(self, "_quit", False)):
+            if getattr(self, "_cancel_event", None) is run_cancel:
+                self._cancel_event = None
 
     def _poll_task(self) -> None:
         """Main-loop tick while a task runs: pump live redraws and, when the

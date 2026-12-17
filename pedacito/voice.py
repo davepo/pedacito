@@ -6,6 +6,7 @@ The optional faster-whisper dependency is imported only inside transcription.
 from __future__ import annotations
 
 import importlib.util
+import os
 import shutil
 import subprocess
 import sys
@@ -87,6 +88,62 @@ def audio_capture_status() -> tuple[bool, str]:
     return False, f"no audio-capture library installed ({transport}); {hint}"
 
 
+def _hf_hub_cache_root() -> Path:
+    """Resolve the single local Hugging Face hub cache root (pure stdlib)."""
+    hub_cache = str(os.environ.get("HF_HUB_CACHE", "") or "").strip()
+    if hub_cache:
+        return Path(hub_cache).expanduser()
+    hf_home = str(os.environ.get("HF_HOME", "") or "").strip()
+    if hf_home:
+        return Path(hf_home).expanduser() / "hub"
+    xdg_cache = str(os.environ.get("XDG_CACHE_HOME", "") or "").strip()
+    if xdg_cache:
+        return Path(xdg_cache).expanduser() / "huggingface" / "hub"
+    return Path.home() / ".cache" / "huggingface" / "hub"
+
+
+def _faster_whisper_model_cached(model: str) -> bool:
+    """True when ``model`` is a local model directory or a cached HF snapshot.
+
+    Pure stdlib and offline: no ML imports and no network calls. A local
+    directory (``voice_model`` pointing at a CTranslate2 model) is accepted as
+    is; a hub model name must resolve to a snapshot containing ``model.bin``.
+    """
+    name = str(model or "").strip()
+    if not name:
+        return False
+    try:
+        if Path(name).expanduser().is_dir():
+            return True
+    except OSError:
+        pass
+    repo_names = {
+        f"models--Systran--faster-whisper-{name}",
+        f"models--mobiuslabsgmbh--faster-whisper-{name}",
+    }
+    if "/" in name:
+        repo_names.add("models--" + name.replace("/", "--"))
+    if name.startswith("faster-whisper-"):
+        suffix = name[len("faster-whisper-"):]
+        repo_names.add(f"models--Systran--faster-whisper-{suffix}")
+    try:
+        hub = _hf_hub_cache_root()
+        for repo_name in repo_names:
+            repo_dir = hub / repo_name
+            if not repo_dir.is_dir():
+                continue
+            if (repo_dir / "model.bin").is_file():
+                return True
+            snapshots = repo_dir / "snapshots"
+            if snapshots.is_dir():
+                for snapshot in snapshots.iterdir():
+                    if (snapshot / "model.bin").is_file():
+                        return True
+    except OSError:
+        return False
+    return False
+
+
 def voice_status(cfg=None) -> VoiceStatus:
     """Check local adapter availability without importing ML packages."""
     selected = str(getattr(cfg, "voice_backend", "auto") or "auto")
@@ -99,6 +156,14 @@ def voice_status(cfg=None) -> VoiceStatus:
     backend = selected
     if selected == "auto":
         backend = "faster-whisper" if has_fw else "whisper-cpp" if cpp else "none"
+    if backend == "faster-whisper" and has_fw \
+            and not _faster_whisper_model_cached(model):
+        return VoiceStatus(
+            False, "faster-whisper", model,
+            f"faster-whisper is installed, but the local model snapshot "
+            f"'{model}' is not cached for offline use.",
+            f"Pre-cache '{model}' once while online or point voice_model at a "
+            f"local CTranslate2 model directory.")
     available = (backend == "faster-whisper" and has_fw) or (
         backend == "whisper-cpp" and bool(cpp))
     detail = (f"Using local {backend} backend." if available else

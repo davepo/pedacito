@@ -84,6 +84,7 @@ Pedacito TUI commands
   /profile show|run|reset   hardware snapshot + last probe + active auto-tune;
                             run forces a probe, reset drops cached measurements
   /model ID                 switch to a model id directly
+  /models                   list the active model and configured profiles
   /auto-delegate [on|off]   specialist auto-delegation on/off
                             (/auto-route is the compatibility alias)
   /hybrid [off | PROVIDER MODEL]
@@ -302,6 +303,7 @@ Comandos de Pedacito TUI
   /profiles                 listar todos los perfiles configurados
   /profile show|run|reset   hardware + última sonda + auto-ajuste activo
   /model ID                 cambiar directamente a un id de modelo
+  /models                   listar el modelo activo y los perfiles configurados
   /auto-delegate [on|off]   activar o desactivar la delegación a especialistas
                             (/auto-route es el alias de compatibilidad)
   /hybrid [off | PROV MOD]  ruteo híbrido: arquitecto planifica, editor edita
@@ -2493,6 +2495,9 @@ class CommandsMixin:
         if cmd == "model":
             self._model(arg)
             return
+        if cmd == "models":
+            self._models_command(arg)
+            return
         if cmd in ("auto-delegate", "autodelegate", "auto-route", "autoroute"):
             self._toggle("auto_route_specialties", arg, "Auto-Delegate",
                          glyph="✦")
@@ -2587,7 +2592,8 @@ class CommandsMixin:
             self.refresh_diff_pane()
             return
         if cmd == "undo":
-            self._undo(force="--force" in arg.split())
+            self._undo(force="--force" in arg.split(),
+                       selective="--selective" in arg.split())
             self.refresh_diff_pane()
             return
         if cmd == "tree":
@@ -2647,6 +2653,12 @@ class CommandsMixin:
             self.tool_cards = []
             self._tool_call_starts.clear()
             self._headless_sent = 0
+            self.activity = []
+            self.modified = []
+            self._headless_activity_sent = 0
+            self._last_model_warning = ""
+            self._sr_seen_keys = set()
+            self.sidebar_scroll_offset = 0
             self.scroll_offset = 0
             self._scroll_seen_total = 0
             self._scroll_seen_width = 0
@@ -3162,6 +3174,35 @@ class CommandsMixin:
                 f"{row.trigger_count} triggers, last {last}{warnings}",
                 "system")
         self._dirty = True
+
+    def _models_command(self, arg: str) -> None:
+        """`/models [ID]`: alias for listing configured/available models, or
+        switching directly to an id just like `/model ID`."""
+        text = str(arg or "").strip()
+        if text:
+            self._model(text)
+            return
+        lines = [f"Active model: {getattr(self.cfg, 'model', '?')}"
+                 f" (profile {self.profile})"]
+        try:
+            rows = profiles_mod.list_profiles(self.cfg)
+        except Exception as exc:
+            rows = []
+            lines.append(f"  ! could not list profiles: {exc}")
+        if rows:
+            lines.append(f"Profiles ({len(rows)}):")
+            for row in rows:
+                mark = "*" if row.get("active") else " "
+                model_id = str(row.get("model") or "-")
+                server = str(row.get("server") or "")
+                suffix = f" @ {server}" if server else ""
+                lines.append(f"  {mark} {row.get('name')} \u2014 {model_id}{suffix}")
+        else:
+            base = str(getattr(self.cfg, "base_url", "") or "")
+            lines.append(f"  - {getattr(self.cfg, 'model', '?')}"
+                         + (f" @ {base}" if base else ""))
+            lines.append("  No named profiles configured; use /model ID to switch.")
+        self._append("\n".join(lines), "system")
 
     def _model(self, arg: str) -> None:
         if not arg:
@@ -5583,8 +5624,12 @@ class CommandsMixin:
                          f"{row.permission}")
         self._append("\n".join(lines), "system")
 
-    def _undo(self, force: bool = False) -> None:
-        result = checkpoints_mod.undo_last_run(self.root, force=force)
+    def _undo(self, force: bool = False, selective: bool = False) -> None:
+        if selective:
+            result = checkpoints_mod.undo_last_run(self.root, force=force,
+                                                   selective=True)
+        else:
+            result = checkpoints_mod.undo_last_run(self.root, force=force)
         if result.get("ok"):
             self._append(f"undo: back to {result['undone_to']} "
                          f"({result['files']} file(s) restored)", "system")
@@ -5592,6 +5637,8 @@ class CommandsMixin:
                 self._append(f"  restored {rel}", "system")
             for rel in result["deleted"]:
                 self._append(f"  deleted  {rel}", "system")
+            for rel in result.get("preserved_external") or ():
+                self._append(f"  preserved external {rel}", "system")
             for rel in result.get("external_restored") or ():
                 self._append(f"  reverted external {rel}", "system")
             if result.get("external_note"):

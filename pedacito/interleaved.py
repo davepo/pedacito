@@ -48,6 +48,7 @@ import contextvars
 import concurrent.futures
 import difflib
 import fnmatch
+import hashlib
 import inspect
 import io
 import json
@@ -1465,7 +1466,7 @@ class _ToolRunner:
     """Executes one tool call against the workspace and the existing tools."""
 
     def __init__(self, agent, ws: VirtualWorkspace, schemas: list[dict],
-                 emit, gates: _Gates):
+                 emit, gates: _Gates, *, attempt_id: int | None = None):
         self.agent = agent
         self.ws = ws
         self.cfg = agent.cfg
@@ -1482,6 +1483,57 @@ class _ToolRunner:
         self.read_files: set[str] = set()
         self._read_files_lock = threading.RLock()
         self._named: set[str] | None = None
+        if attempt_id is None:
+            try:
+                from .loop.types import task_context
+                attempt_id = max(1, int(getattr(task_context(self.cfg), "attempt_id", 1) or 1))
+            except Exception:
+                attempt_id = 1
+        self._attempt_id: int = attempt_id
+
+    def _attempt_fenced(self) -> bool:
+        """True when this attempt was cancelled or superseded by a newer attempt_id."""
+        if _cancelled(None, self.agent):
+            return True
+        ctx = getattr(self.cfg, "_task_context", None)
+        if ctx is not None:
+            try:
+                if int(getattr(ctx, "attempt_id", 1) or 1) != int(self._attempt_id):
+                    return True
+            except (TypeError, ValueError):
+                pass
+        cfg_att = getattr(self.cfg, "_attempt_id", None)
+        if cfg_att is not None:
+            try:
+                if int(cfg_att) != int(self._attempt_id):
+                    return True
+            except (TypeError, ValueError):
+                pass
+        return False
+
+    def _sync_workspace_revision(self) -> None:
+        """Sync canonical WorkspaceRevision(index_generation, git_head, mutation_seq)
+        onto TaskRunContext and Agent."""
+        try:
+            from .loop.agent_core import _fast_git_head
+            from .loop.types import WorkspaceRevision, task_context
+            root = getattr(self.ws, "root", None) or getattr(self.index, "root", None)
+            rev = WorkspaceRevision(
+                index_generation=int(getattr(self.index, "generation", 0) or 0),
+                git_head=_fast_git_head(root),
+                mutation_seq=int(getattr(self.ws, "revision", 0) or 0),
+            )
+            ctx = task_context(self.cfg)
+            ctx.workspace_revision = rev
+            if hasattr(self.agent, "_workspace_revision"):
+                self.agent._workspace_revision = rev
+            if hasattr(self.agent, "_mutation_seq"):
+                self.agent._mutation_seq = max(
+                    int(getattr(self.agent, "_mutation_seq", 0) or 0),
+                    int(getattr(self.ws, "revision", 0) or 0),
+                )
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ routing
     def run(self, call: ToolCall) -> ToolOutcome:
@@ -1493,6 +1545,12 @@ class _ToolRunner:
         if call.error:
             return ToolOutcome(f"ERROR: `{name}` {call.error}. Send the "
                                "arguments as one JSON object.", ok=False)
+        if name in ("edit_file", "write_file", "delete_file", "move", "generate_image") \
+                or (name == "run" and self.ws.apply):
+            if self._attempt_fenced():
+                return ToolOutcome(
+                    f"ERROR: `{name}` refused -- stale or cancelled attempt fence.",
+                    ok=False)
         handler = getattr(self, "_t_" + name, None)
         if handler is None:
             return ToolOutcome(f"ERROR: `{name}` is not available.", ok=False)
@@ -2032,6 +2090,9 @@ class _ToolRunner:
                     rolled_back=True, file=rel, gate_errors=msgs)
         self._reindex(rel, deleted=res.deleted)
         self.last_edit_revision = self.ws.revision
+        self._sync_workspace_revision()
+        if self.ws.apply and hasattr(self.agent, "invalidate_files"):
+            self.agent.invalidate_files(rel, reason="interleaved_edit")
         added = sum(1 for ln in res.diff.splitlines()
                     if ln.startswith("+") and not ln.startswith("+++"))
         removed = sum(1 for ln in res.diff.splitlines()
@@ -2178,6 +2239,20 @@ class _ToolRunner:
         if not command:
             return ToolOutcome("ERROR: run needs a `command`.", ok=False)
         obs = self._exec(tools_mod.tool_run, self.cfg, command)
+        if self.ws.apply and not obs.startswith("ERROR:"):
+            lock = getattr(self.ws, "_lock", None)
+            if lock is not None:
+                with lock:
+                    self.ws.revision += 1
+            else:
+                self.ws.revision += 1
+            self.last_test_revision = -1
+            self.tests_green = None
+            self._sync_workspace_revision()
+            if hasattr(self.agent, "validate_read_spans"):
+                self.agent.validate_read_spans()
+            if hasattr(self.agent, "valid_active_diagnostics"):
+                self.agent.valid_active_diagnostics()
         return self._record_test(obs, command=command)
 
     def _record_test(self, obs: str, command: str = "") -> ToolOutcome:
@@ -2354,9 +2429,8 @@ class _ToolRunner:
 # =========================================================================
 def _cancelled(cancel_event, agent=None) -> bool:
     sources = [cancel_event]
-    if agent is not None:
-        sources += [getattr(agent.cfg, "_cancel_event", None),
-                    getattr(agent.client, "cancel_event", None)]
+    cfg = getattr(agent, "cfg", None) if agent is not None else None
+    client = getattr(agent, "client", None) if agent is not None else None
     for source in sources:
         if source is None:
             continue
@@ -2368,6 +2442,12 @@ def _cancelled(cancel_event, agent=None) -> bool:
                 return True
         except Exception:
             continue
+    try:
+        from .loop.types import _cancel_requested
+        if _cancel_requested(cfg, client):
+            return True
+    except Exception:
+        pass
     return False
 
 
@@ -2387,6 +2467,106 @@ def _signature(call: ToolCall, revision: int) -> str:
     except (TypeError, ValueError):
         body = repr(call.arguments)
     return f"{call.name}|{body}|{revision}"
+
+
+def _action_fingerprint(call: ToolCall, revision: int) -> str:
+    """Normalized action fingerprint across path/parameter aliases."""
+    args = call.arguments if isinstance(call.arguments, dict) else {}
+    norm: dict[str, object] = {}
+    file_val = str(args.get("file") or args.get("path") or args.get("filename") or "").strip()
+    if file_val:
+        norm["file"] = fileio.path_key(file_val)
+    to_val = str(args.get("to") or args.get("target") or "").strip()
+    if to_val:
+        norm["to"] = fileio.path_key(to_val) if call.name == "move" else " ".join(to_val.split())
+    s_val = args.get("start_line") if args.get("start_line") is not None else args.get("start")
+    e_val = args.get("end_line") if args.get("end_line") is not None else args.get("end")
+    if s_val not in (None, "", 0):
+        norm["start"] = _as_int(s_val, 0)
+    if e_val not in (None, "", 0):
+        norm["end"] = _as_int(e_val, 0)
+    for k in ("pattern", "query", "command", "cmd", "symbol", "filter", "operation", "subcommand"):
+        v = args.get(k)
+        if v not in (None, "", 0):
+            norm[k] = " ".join(str(v).split())
+    for k in ("search", "replace", "content", "old", "new", "old_string", "new_string"):
+        v = args.get(k)
+        if isinstance(v, str) and v != "":
+            norm[k] = hashlib.sha256(v.replace("\r\n", "\n").encode("utf-8", "replace")).hexdigest()[:16]
+    if not norm:
+        return _signature(call, revision)
+    body = json.dumps(norm, sort_keys=True, default=str)
+    return f"{call.name}|{body}|{revision}"
+
+
+def _patch_fingerprint(call: ToolCall) -> str:
+    """Normalized fingerprint of a mutating tool call."""
+    args = call.arguments if isinstance(call.arguments, dict) else {}
+    file_val = fileio.path_key(str(args.get("file") or args.get("path") or args.get("filename") or ""))
+    to_val = fileio.path_key(str(args.get("to") or args.get("target") or ""))
+    payload = {
+        "name": call.name,
+        "file": file_val,
+        "to": to_val,
+        "search": str(args.get("search") or args.get("old") or args.get("old_string") or "").replace("\r\n", "\n"),
+        "replace": str(args.get("replace") or args.get("new") or args.get("new_string") or "").replace("\r\n", "\n"),
+        "content": str(args.get("content") or "").replace("\r\n", "\n"),
+        "symbol": str(args.get("symbol") or "").strip(),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8", "replace")).hexdigest()[:24]
+
+
+def _workspace_state_fingerprint(ws: VirtualWorkspace) -> str:
+    """Content-addressed fingerprint of all touched workspace files."""
+    changed_fn = getattr(ws, "changed_files", None)
+    if not callable(changed_fn):
+        return ""
+    rows: list[str] = []
+    for rel in sorted(changed_fn()):
+        try:
+            if ws.is_deleted(rel):
+                h = "<DELETED>"
+            else:
+                txt = ws.read(rel)
+                h = hashlib.sha256(txt.encode("utf-8", "replace")).hexdigest()[:16]
+        except Exception:
+            h = "<ERR>"
+        rows.append(f"{fileio.path_key(rel)}:{h}")
+    return hashlib.sha256("\n".join(rows).encode("utf-8")).hexdigest()[:24]
+
+
+def _file_state_hash(ws: VirtualWorkspace, rel: str) -> str:
+    if not rel:
+        return ""
+    try:
+        if ws.is_deleted(rel):
+            return "<DELETED>"
+        txt = ws.read(rel)
+        return hashlib.sha256(txt.encode("utf-8", "replace")).hexdigest()[:16]
+    except Exception:
+        return "<ABSENT>"
+
+
+def _detect_cycle(seq: list[str]) -> int:
+    if len(seq) >= 4 and seq[-4:-2] == seq[-2:] and seq[-1] != seq[-2]:
+        return 2
+    if len(seq) >= 6 and seq[-6:-3] == seq[-3:] and len(set(seq[-3:])) >= 2:
+        return 3
+    return 0
+
+
+def _malformed_json_tool_call_error(text: str) -> str:
+    """Detect a malformed JSON tool-call attempt that failed raw_decode."""
+    body = str(text or "").strip()
+    if "{" not in body:
+        return ""
+    if not re.search(r'"(?:tool|name|action|arguments|tool_calls|function)"\s*:', body):
+        return ""
+    try:
+        json.loads(body)
+        return ""
+    except ValueError as exc:
+        return f"malformed JSON tool call ({exc})"
 
 
 def _assistant_message(turn: ModelTurn, calls: list[ToolCall], mode: str) -> dict:
@@ -2421,7 +2601,13 @@ class _Loop:
         self.valid = frozenset(tool_names(self.schemas)) | {"move"}
         self.io = _ModelIO(agent.client, self.cfg)
         self.gates = _Gates(ws, self.cfg)
-        self.runner = _ToolRunner(agent, ws, self.schemas, self.emit, self.gates)
+        try:
+            from .loop.types import task_context
+            self._attempt_id: int = max(1, int(getattr(task_context(self.cfg), "attempt_id", 1) or 1))
+        except Exception:
+            self._attempt_id = 1
+        self.runner = _ToolRunner(agent, ws, self.schemas, self.emit, self.gates,
+                                  attempt_id=self._attempt_id)
         self.messages: list[dict] = []
         self.records: list[dict] = []      # structured history (for re-render)
         self.transcript: list[dict] = []
@@ -2431,6 +2617,13 @@ class _Loop:
         self.no_progress = 0
         self.finish_refused = False
         self._prose_turns: list[tuple[str, str]] = []
+        self._prose_fp_counts: dict[str, int] = {}
+        self._prose_loop_recoveries = 0
+        self._ws_state_history: list[str] = [_workspace_state_fingerprint(ws)]
+        self._file_state_history: dict[str, list[str]] = {}
+        self._patch_fp_history: list[str] = []
+        self._patch_oscillation_recoveries = 0
+        self._patch_oscillation_detected = False
         self.pre_stop_intercepts = 0       # bounded (max 2) pre-stop gate
         self.text_nudges = 0
         self.envelope_nudges = 0           # consecutive BUG-010 nudges (max 1)
@@ -2635,6 +2828,8 @@ class _Loop:
         cfg = self.cfg
         if _cancelled(self.cancel_event, self.agent):
             return STOP_CANCELLED
+        if self.runner._attempt_fenced():
+            return STOP_CANCELLED
         max_calls = int(getattr(cfg, "max_total_model_calls", 0) or 0)
         if max_calls and self.model_calls >= max_calls:
             return STOP_CALLS
@@ -2705,6 +2900,37 @@ class _Loop:
             cfg._task_text = self.task
         except Exception:
             pass
+        # N0-C3: turn-boundary git_head + Index.stale() check when Index is reused
+        idx_obj = getattr(self.agent, "index", None)
+        if idx_obj is not None:
+            try:
+                from .loop.agent_core import _fast_git_head
+                cur_head = _fast_git_head(getattr(self.ws, "root", None))
+                prev_rev = getattr(self.agent, "_workspace_revision", None)
+                if prev_rev is not None and getattr(prev_rev, "git_head", "") != cur_head:
+                    if hasattr(self.agent, "invalidate_all"):
+                        self.agent.invalidate_all(reason="git_head_changed")
+                stale_fn = getattr(idx_obj, "stale", None)
+                if callable(stale_fn):
+                    sc, sm = stale_fn()
+                    sa = list(getattr(idx_obj, "added_files", None) or ())
+                    if sc or sm or sa:
+                        if hasattr(self.agent, "invalidate_files"):
+                            self.agent.invalidate_files(*(list(sc) + list(sm)),
+                                                        reason="index_stale")
+                        from . import index as _idx_mod
+                        if isinstance(idx_obj, _idx_mod.Index):
+                            for _rel in sm:
+                                idx_obj.forget(_rel)
+                            to_reindex = list(dict.fromkeys(list(sc) + sa))
+                            if to_reindex:
+                                _fresh = _idx_mod.reindex_files(
+                                    idx_obj, to_reindex, cfg,
+                                    save=bool(self.ws.apply))
+                                idx_obj.__dict__.update(_fresh.__dict__)
+            except Exception:
+                pass
+        self.runner._sync_workspace_revision()
         self._user0 = build_first_user(self.agent, self.task)
         self._start_messages()
         ctx = int(getattr(cfg, "context_tokens", 0) or 0)
@@ -2894,6 +3120,14 @@ class _Loop:
         tool_prose = bool(_TOOL_PROSE_RE.search(raw))
         edit_without_change = bool(
             self._is_edit_task() and not self.ws.changed_files())
+        adaptive_on = bool(getattr(self.cfg, "adaptive_execution", False))
+        if adaptive_on and not repeated:
+            fp = hashlib.sha256(norm.encode("utf-8", "replace")).hexdigest()[:16]
+            counts = getattr(self, "_prose_fp_counts", None)
+            if isinstance(counts, dict):
+                counts[fp] = counts.get(fp, 0) + 1
+                if counts[fp] >= 2:
+                    repeated = True
         if repeated and (tool_prose or edit_without_change):
             msg = (
                 "the model repeated the same prose tool-description across "
@@ -3037,6 +3271,28 @@ class _Loop:
             self.result.error = msg
             self.result.summary = "ERROR: " + msg
             return STOP_ERROR
+        if bool(getattr(self.cfg, "adaptive_execution", False)):
+            bad_json_err = _malformed_json_tool_call_error(text)
+            if bad_json_err:
+                names = ", ".join(sorted(self.valid))
+                msg = (
+                    f"Your reply contained a {bad_json_err}. Emit ONE valid "
+                    "JSON tool call object, e.g. "
+                    '{"tool": "read", "arguments": {"file": "a.py"}}.\n'
+                    f"Valid tool names: {names}."
+                )
+                self.emit("schema_error", protocol="malformed_json_tool_call",
+                          message=msg)
+                if self.envelope_nudges < 1 and self._total_schema_nudges < 4:
+                    self.envelope_nudges += 1
+                    self._total_schema_nudges += 1
+                    self._append({"turn": turn, "calls": [], "results": [],
+                                  "content": text, "nudge": msg})
+                    self.no_progress += 1
+                    return self._progress_stop()
+                self.result.error = msg
+                self.result.summary = "ERROR: " + msg
+                return STOP_ERROR
         if bool(self.valid & {"edit_file", "write_file"}) \
                 and _code_shaped_prose(text):
             msg = ("the reply contained code or an edit block but no tool "
@@ -3266,10 +3522,57 @@ class _Loop:
         def merge_outcome(index: int, call: ToolCall,
                           outcome: ToolOutcome) -> None:
             nonlocal progressed, finished, stop
-            sig = _signature(call, self.ws.revision)
+            adaptive_on = bool(getattr(self.cfg, "adaptive_execution", False))
+            sig = (_action_fingerprint(call, self.ws.revision)
+                   if adaptive_on else _signature(call, self.ws.revision))
             novel = sig not in self.seen
             self.seen.add(sig)
-            if outcome.staged or (outcome.ok and novel):
+            oscillating = False
+            if outcome.staged or (outcome.ok and call.name in (
+                    "edit_file", "write_file", "delete_file", "move")):
+                ws_fp = _workspace_state_fingerprint(self.ws)
+                patch_fp = _patch_fingerprint(call)
+                ws_hist = getattr(self, "_ws_state_history", None)
+                if isinstance(ws_hist, list):
+                    ws_hist.append(ws_fp)
+                    if len(ws_hist) > 16:
+                        del ws_hist[:-16]
+                patch_hist = getattr(self, "_patch_fp_history", None)
+                if isinstance(patch_hist, list):
+                    patch_hist.append(patch_fp)
+                    if len(patch_hist) > 16:
+                        del patch_hist[:-16]
+                file_key = fileio.path_key(outcome.file) if outcome.file else ""
+                f_hist: list[str] = []
+                if file_key and isinstance(getattr(self, "_file_state_history", None), dict):
+                    f_hist = self._file_state_history.setdefault(file_key, [])
+                    f_hist.append(_file_state_hash(self.ws, outcome.file))
+                    if len(f_hist) > 16:
+                        del f_hist[:-16]
+                period = (
+                    (_detect_cycle(ws_hist) if isinstance(ws_hist, list) else 0)
+                    or (_detect_cycle(patch_hist) if isinstance(patch_hist, list) else 0)
+                    or (_detect_cycle(f_hist) if f_hist else 0)
+                )
+                if period:
+                    oscillating = True
+                    self.emit("patch_oscillation", file=outcome.file,
+                              period=period,
+                              count=int(getattr(self, "_patch_oscillation_recoveries", 0)) + 1)
+                    if adaptive_on:
+                        if self._patch_oscillation_recoveries < 1:
+                            self._patch_oscillation_recoveries += 1
+                            outcome.text = (
+                                outcome.text
+                                + f"\n[STUCK: alternating/oscillating patch cycle (period-{period}) detected"
+                                + (f" on {outcome.file}" if outcome.file else "")
+                                + ". Do NOT revert/re-apply the same edits; inspect the error or call `finish`.]"
+                            )
+                        else:
+                            self._patch_oscillation_detected = True
+                            stop = "patch_oscillation"
+                            res.error = "stopped: alternating patch oscillation detected"
+            if not oscillating and (outcome.staged or (outcome.ok and novel)):
                 progressed = True
             results[index] = outcome.text
             self.emit("tool_result", name=call.name, id=call.id, ok=outcome.ok,
@@ -3313,32 +3616,46 @@ class _Loop:
             batch = end - index >= 2
             if batch:
                 batch_calls = calls[index:end]
-                for call in batch_calls:
-                    emit_call(call)
+                submitted: list[tuple[int, ToolCall, concurrent.futures.Future]] = []
                 with concurrent.futures.ThreadPoolExecutor(
                         max_workers=min(len(batch_calls), workers),
                         thread_name_prefix="pedacito-read") as executor:
-                    futures = []
-                    for call in batch_calls:
+                    for offset, call in enumerate(batch_calls):
+                        if stop or _cancelled(self.cancel_event, self.agent):
+                            stop = STOP_CANCELLED
+                            cancelled_or_skipped(index + offset)
+                            continue
+                        emit_call(call)
                         ctx = contextvars.copy_context()
-                        futures.append(executor.submit(
-                            ctx.run, self.runner.run, call))
-                    outcomes = []
-                    for call, future in zip(batch_calls, futures):
+                        submitted.append((
+                            offset,
+                            call,
+                            executor.submit(ctx.run, self.runner.run, call),
+                        ))
+                    outcomes: list[tuple[int, ToolCall, ToolOutcome]] = []
+                    for offset, call, future in submitted:
                         try:
-                            outcomes.append(future.result())
+                            outcomes.append((offset, call, future.result()))
                         except Exception as exc:
-                            outcomes.append(ToolOutcome(
+                            outcomes.append((offset, call, ToolOutcome(
                                 f"ERROR: `{call.name}` failed unexpectedly "
                                 f"({type(exc).__name__}: {str(exc)[:200]}).",
-                                ok=False))
-                # Shared transcript, seen-set and events are touched only here,
-                # on the main thread and in original model-call order.
-                for offset, (call, outcome) in enumerate(
-                        zip(batch_calls, outcomes)):
-                    merge_outcome(index + offset, call, outcome)
+                                ok=False)))
+                # Check cancellation before merging outcomes / continuing to
+                # subsequent mutating tool calls (N0-C2).
                 if not stop and _cancelled(self.cancel_event, self.agent):
                     stop = STOP_CANCELLED
+                # Shared transcript, seen-set and events are touched only here,
+                # on the main thread and in original model-call order.
+                for offset, call, outcome in outcomes:
+                    if finished or stop:
+                        cancelled_or_skipped(index + offset)
+                        continue
+                    if _cancelled(self.cancel_event, self.agent):
+                        stop = STOP_CANCELLED
+                        cancelled_or_skipped(index + offset)
+                        continue
+                    merge_outcome(index + offset, call, outcome)
                 index = end
                 continue
 
@@ -3432,6 +3749,11 @@ class _Loop:
             res.file_diffs = ws.to_file_diffs()
         except Exception:
             res.file_diffs = []
+        if stop in (STOP_FINISH, STOP_TEXT) and self.runner._attempt_fenced():
+            stop = STOP_CANCELLED if _cancelled(self.cancel_event, self.agent) else STOP_ERROR
+            res.stop_reason = stop
+            if not res.error:
+                res.error = "cancelled" if stop == STOP_CANCELLED else "stopped: stale attempt fenced"
         if stop in (STOP_FINISH, STOP_TEXT):
             res.gate_errors = self.gates.outstanding()
             res.ok = not res.gate_errors

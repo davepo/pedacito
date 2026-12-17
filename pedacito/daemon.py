@@ -628,6 +628,76 @@ class WorkspaceSession:
             self.prompt_queue.clear()
             return removed
 
+    def reorder_prompt_queue(self, item_id: str, direction: Any = None, *,
+                             index: int | None = None,
+                             to_index: int | None = None,
+                             delta: int | None = None,
+                             move: Any = None) -> bool:
+        """Move one queued prompt up/down or to an explicit 0-based index.
+
+        Mutates only the persisted queue order; never pops/executes an item.
+        Returns True when the order changed.
+        """
+        with self._queue_lock:
+            n = len(self.prompt_queue)
+            if n < 2 and index is None and to_index is None \
+                    and not isinstance(direction, int):
+                return False
+            if isinstance(item_id, int) and not isinstance(item_id, bool) \
+                    and isinstance(direction, int) \
+                    and not isinstance(direction, bool):
+                from_i, target = item_id, direction
+                if not (0 <= from_i < n):
+                    return False
+            else:
+                from_i = None
+                for i, item in enumerate(self.prompt_queue):
+                    if item.item_id == str(item_id):
+                        from_i = i
+                        break
+                if from_i is None:
+                    return False
+                target = None
+                if direction is None and move is not None:
+                    direction = move
+                if to_index is not None:
+                    target = to_index
+                elif index is not None:
+                    target = index
+                elif delta is not None:
+                    try:
+                        target = from_i + int(delta)
+                    except (TypeError, ValueError):
+                        return False
+                elif isinstance(direction, int) \
+                        and not isinstance(direction, bool):
+                    target = direction
+                else:
+                    word = str(direction or "").strip().lower()
+                    if word in ("up", "move_up", "higher", "-1"):
+                        target = from_i - 1
+                    elif word in ("down", "move_down", "lower", "+1"):
+                        target = from_i + 1
+                    elif word in ("top", "first"):
+                        target = 0
+                    elif word in ("bottom", "last"):
+                        target = n - 1
+                    elif word == "":
+                        return False
+                    else:
+                        try:
+                            target = int(word)
+                        except ValueError:
+                            return False
+            if not isinstance(target, int) or isinstance(target, bool):
+                return False
+            target = max(0, min(n - 1, target))
+            if target == from_i:
+                return False
+            item = self.prompt_queue.pop(from_i)
+            self.prompt_queue.insert(target, item)
+            return True
+
     def list_prompt_queue(self) -> list[dict]:
         """A snapshot of the queue as JSON-safe dicts (raw text, in memory)."""
         with self._queue_lock:
@@ -762,6 +832,39 @@ class DaemonServer:
         for ws in sessions:
             if ws.state != "closed":
                 ws.state = "draining"
+        # SH1-F4: signal cancellation on every session BEFORE denying pending
+        # permissions, so a worker woken from `waiting_permission` observes the
+        # cancel token and stops immediately instead of issuing extra steps.
+        for ws in sessions:
+            ctx = getattr(ws, "ctx", None)
+            if ctx is None:
+                continue
+            cancel_fn = getattr(ctx, "cancel", None)
+            try:
+                if callable(cancel_fn):
+                    cancel_fn("daemon shutdown")
+                else:
+                    event = getattr(ctx, "cancel_event", None)
+                    setter = getattr(event, "set", None)
+                    if callable(setter):
+                        setter()
+            except (OSError, RuntimeError, ValueError) as exc:
+                logger.debug("Could not cancel session context: %s", exc)
+                try:
+                    event = getattr(ctx, "cancel_event", None)
+                    setter = getattr(event, "set", None)
+                    if callable(setter):
+                        setter()
+                except Exception:
+                    pass
+            client = getattr(ctx, "client", None)
+            if client is not None:
+                client_cancel = getattr(client, "cancel", None)
+                if callable(client_cancel):
+                    try:
+                        client_cancel()
+                    except Exception as exc:
+                        logger.debug("Could not cancel session client: %s", exc)
         # WP-5104: unblock any worker parked on a permission prompt (local or
         # relay) immediately, so shutdown never hangs on Windows or POSIX while
         # a headless session waits for a remote approve/deny that will never
@@ -1000,11 +1103,13 @@ class DaemonServer:
                     except OSError:
                         continue
                 targets.append(ws)
-            running = [ws for ws in targets if ws.state in _ACTIVE_STATES]
+            running = [ws for ws in targets
+                       if ws.state in (*_ACTIVE_STATES, "draining")]
             if not running:
                 return True, ""
             for ws in running:
-                ws.state = "draining"
+                if ws.state in _ACTIVE_STATES:
+                    ws.state = "draining"
             deadline = time.monotonic() + max(0.0, float(timeout_s or 0.0))
             while True:
                 still = [ws for ws in running
@@ -1015,7 +1120,8 @@ class DaemonServer:
                     verb = f" for {root}" if root is not None else ""
                     return (False,
                             f"cannot maintain now: {len(still)} active "
-                            f"session(s){verb}")
+                            f"session(s){verb} still draining "
+                            f"(state: draining)")
                 time.sleep(0.02)
             for ws in running:
                 self.close_session(ws.session_id, reason="quiesced")
@@ -1332,7 +1438,11 @@ class DaemonServer:
             except (TypeError, ValueError):
                 timeout_s = 10.0
             ok, reason = self.quiesce(root, timeout_s=timeout_s)
-            return 200, {"ok": bool(ok), "reason": reason}
+            return 200, {
+                "ok": bool(ok),
+                "reason": reason,
+                "state": "ready" if ok else "draining",
+            }
         if path == "/v1/shutdown" and method == "POST":
             self._request_stop()
             return 202, {"ok": True, "stopping": True}
@@ -1627,6 +1737,29 @@ class DaemonServer:
             ws.last_activity = time.time()
             self._emit_queue_updated(ws)
             return 200, {"ok": True, "removed": removed,
+                         "queue": ws.list_prompt_queue()}
+        if action in ("reorder", "move"):
+            item_id = str(body.get("item_id") or body.get("itemId") or "")
+            if not item_id:
+                return 400, {"error": "item_id is required"}
+            if not any(i.item_id == item_id for i in ws.prompt_queue):
+                return 404, {"error": f"queued prompt not found: {item_id}"}
+            direction = body.get("direction")
+            to_index = body.get("to_index")
+            index = body.get("index")
+            try:
+                if to_index is not None:
+                    to_index = int(to_index)
+                if index is not None:
+                    index = int(index)
+            except (TypeError, ValueError):
+                return 400, {"error": "index must be an integer"}
+            changed = ws.reorder_prompt_queue(
+                item_id, direction, index=index, to_index=to_index)
+            ws.last_activity = time.time()
+            self._emit_queue_updated(ws)
+            return 200, {"ok": True, "reordered": bool(changed),
+                         "item_id": item_id,
                          "queue": ws.list_prompt_queue()}
         return 400, {"error": f"unknown action: {action}"}
 

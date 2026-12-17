@@ -1282,11 +1282,21 @@ def profile_catalog(cfg, calibration: dict | None = None) -> list[dict]:
                 and effective_modality not in ("text", "audio", "embedding")
                 and meta_mod != "text")
         )
+        raw_so = body.get("sort_order")
+        sort_order = (
+            raw_so
+            if isinstance(raw_so, int) and not isinstance(raw_so, bool) and raw_so >= 0
+            else None
+        )
+        from . import settings_api as _sapi
         entry = {
             "name": name,
             "model": model_id,
             "base_url": base_url,
+            "provider": provider,
+            "provider_key": _sapi.profile_provider_key(body, base_url),
             "tier": tier,
+            "sort_order": sort_order,
             "specialties": [str(t) for t in specialties],
             "is_hosted": bool(is_hosted),
             "is_image_model": is_img,
@@ -1497,6 +1507,7 @@ class State:
         self._lazy_index_lock = threading.Lock()
         self.profile_request = ""
         self.index_gen = 0
+        self._monorepo_cache: tuple[str, str, dict[str, Any]] | None = None
         # auto-detected `.pedacito/index.db` metadata (see `set_root`):
         # {"indexed": bool, "files": n, "chunks": n, "time": mtime}
         self.index_meta: dict = detect_index_meta(self.root)
@@ -1968,12 +1979,13 @@ class State:
 
         Mirrors `user_theme()`: reads `STATE.cfg` when loaded, otherwise
         caches USER_CONFIG by (mtime, size) without hardware probes so a
-        polling /api/state never re-reads disk.
+        polling /api/state never re-reads disk. Falls back to OS locale
+        (`LC_ALL` / `LC_MESSAGES` / `LANG`) via `i18n.detect_lang` when unset.
         """
         with self.lock:
             cfg = self.cfg
         if cfg is not None:
-            return i18n.normalize_lang(getattr(cfg, "language", "") or "en")
+            return i18n.detect_lang(None, cfg)
         try:
             st = USER_CONFIG.stat()
             stamp = (st.st_mtime_ns, st.st_size)
@@ -1984,10 +1996,10 @@ class State:
             cached_cfg = self._user_cfg if cached_hit else None
         if cached_hit:
             if cached_cfg is not None:
-                return i18n.normalize_lang(
-                    getattr(cached_cfg, "language", "") or "en")
+                return i18n.detect_lang(None, cached_cfg)
             raw = self._raw_user_prefs(stamp).get("language", "")
-            return i18n.normalize_lang(raw) if raw else i18n.detect_lang()
+            return (i18n.detect_lang(None, SimpleNamespace(language=raw))
+                    if raw else i18n.detect_lang())
         try:
             cfg = config_mod.load(root=None, require_hardware=False,
                                   warn_budgets=False,
@@ -1998,9 +2010,10 @@ class State:
             self._user_cfg = cfg
             self._user_cfg_stamp = stamp
         if cfg is not None:
-            return i18n.normalize_lang(getattr(cfg, "language", "") or "en")
+            return i18n.detect_lang(None, cfg)
         raw = self._raw_user_prefs(stamp).get("language", "")
-        return i18n.normalize_lang(raw) if raw else i18n.detect_lang()
+        return (i18n.detect_lang(None, SimpleNamespace(language=raw))
+                if raw else i18n.detect_lang())
 
     def set_profile(self, name: str | None) -> None:
         """Remember the profile picked in the topbar for a project-less GUI.
@@ -3211,7 +3224,7 @@ class State:
         self.cancel_waiters(reason or "Stopped by user")
         self._persist_session_status("stopped")
         self.add_message("system",
-                         reason or "Stopped by user (session reset).",
+                         reason or "Stopped by user.",
                          kind="cancelled")
         self.bus.publish("job", job=job.id, state="end", kind=job.kind,
                          error=reason or "Stopped by user",
@@ -3366,6 +3379,78 @@ class State:
         if n:
             self._publish_queue()
         return n
+
+    def reorder_prompt_queue(self, item_id, direction=None, *,
+                             index=None, to_index=None, delta=None,
+                             move=None) -> bool:
+        """Move one queued prompt up/down or to an explicit 0-based index.
+
+        Reordering only mutates the persisted queue list (and publishes the
+        redacted `queue_updated` view); it never pops or executes an item.
+        Returns True when the order changed.
+        """
+        with self.lock:
+            n = len(self.prompt_queue)
+            if n < 2 and index is None and to_index is None \
+                    and not isinstance(direction, int):
+                return False
+            # Support an index-pair form reorder(from_index, to_index).
+            if isinstance(item_id, int) and not isinstance(item_id, bool) \
+                    and isinstance(direction, int) \
+                    and not isinstance(direction, bool):
+                from_i, target = item_id, direction
+                if not (0 <= from_i < n):
+                    return False
+            else:
+                from_i = None
+                for i, item in enumerate(self.prompt_queue):
+                    if item.get("id") == item_id \
+                            or item.get("item_id") == item_id:
+                        from_i = i
+                        break
+                if from_i is None:
+                    return False
+                target = None
+                if direction is None and move is not None:
+                    direction = move
+                if to_index is not None:
+                    target = to_index
+                elif index is not None:
+                    target = index
+                elif delta is not None:
+                    try:
+                        target = from_i + int(delta)
+                    except (TypeError, ValueError):
+                        return False
+                elif isinstance(direction, int) \
+                        and not isinstance(direction, bool):
+                    target = direction
+                else:
+                    word = str(direction or "").strip().lower()
+                    if word in ("up", "move_up", "higher", "-1"):
+                        target = from_i - 1
+                    elif word in ("down", "move_down", "lower", "+1"):
+                        target = from_i + 1
+                    elif word in ("top", "first"):
+                        target = 0
+                    elif word in ("bottom", "last"):
+                        target = n - 1
+                    elif word == "":
+                        return False
+                    else:
+                        try:
+                            target = int(word)
+                        except ValueError:
+                            return False
+            if not isinstance(target, int) or isinstance(target, bool):
+                return False
+            target = max(0, min(n - 1, target))
+            if target == from_i:
+                return False
+            item = self.prompt_queue.pop(from_i)
+            self.prompt_queue.insert(target, item)
+        self._publish_queue()
+        return True
 
     def list_prompt_queue(self) -> list[dict]:
         """The queue's redacted, JSON-safe view (oldest first)."""
@@ -5032,6 +5117,21 @@ class State:
                 dir_mtime = 0
         return f"{gen}:{n}:{dir_mtime}"
 
+    def monorepo_info(self, root: Path | None = None, sig: str = "") -> dict[str, Any]:
+        """Cached static monorepo package discovery for `root` keyed by `sig`."""
+        empty = {"tools": [], "packages": [], "workspaces": []}
+        if root is None:
+            return empty
+        root_key = str(root)
+        with self.lock:
+            cached = self._monorepo_cache
+        if cached is not None and cached[0] == root_key and cached[1] == sig:
+            return dict(cached[2])
+        info = workspace.discover_monorepo_packages(root)
+        with self.lock:
+            self._monorepo_cache = (root_key, sig, info)
+        return dict(info)
+
     def usage_snapshot(self) -> dict:
         """Fast in-memory usage snapshot for SSE `usage` events (no disk I/O)."""
         with self.lock:
@@ -5087,6 +5187,8 @@ class State:
         # Runner detection walks test files, so it runs here, outside the
         # state lock; lite polls never block on cold rglob walks.
         detected_cmd = self.detected_test_command(background_cold=lite)
+        files_sig = self.files_signature()
+        monorepo_info = self.monorepo_info(root, files_sig)
 
         # Build calibration + enriched profile_catalog together inside the
         # builder so shared `_status_extras` cache entries are never mutated
@@ -5161,6 +5263,14 @@ class State:
         )
         details = [dict(d) for d in cal_bundle["details"]]
         cal_hash = cal_bundle["cal_hash"]
+        from . import settings_api as _sapi
+        profile_prefs = _sapi.read_profile_prefs()
+        profile_org = _sapi.organize_profiles(details, profile_prefs)
+        details = (
+            profile_org["groups"]["local"]
+            + profile_org["groups"]["hosted"]
+            + profile_org["groups"]["image"]
+        )
 
         recent = (list(_cached_status_extra(("recent",) + extras_key,
                                             load_recent))
@@ -5305,6 +5415,12 @@ class State:
                 # for the no-project topbar and profile lists. The plain
                 # `profiles` names stay for older clients.
                 "profile_details": details,
+                "profile_groups": profile_org["group_names"],
+                "profile_prefs": {
+                    "sort": profile_org["sort"],
+                    "orders": profile_org["orders"],
+                    "recently_used": profile_org["recently_used"],
+                },
                 "profile_tiers": {p["name"]: p["tier"] for p in details},
                 "workspace_label": ("Workspace: Scratchpad (no project open)"
                                     if no_project else f"Workspace: {self.root}"),
@@ -5337,7 +5453,9 @@ class State:
                 "index_chunks": (len(idx.chunks) if idx is not None
                                  else meta["chunks"]),
                 "index_time": meta["time"],
-                "files_sig": self.files_signature(),
+                "files_sig": files_sig,
+                "monorepo": monorepo_info,
+                "monorepo_packages": list(monorepo_info.get("packages") or []),
                 "job": job_payload,
                 # W089: canonical last-run outcome persisted after `job_payload`
                 # empties -- the top bar, activity pane, tab badge and hidden-tab

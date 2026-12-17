@@ -22,9 +22,9 @@ import { md } from './views/markdown.js';
 import { CommandPalette, closePalette, openPalette } from './views/palette.js';
 import { WorkspaceFilesView, openFileViewer } from './views/file_viewer.js';
 import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from './views/runner_drawer.js';
-import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, openThemeManagerModal, showThemeConflictDialog } from './views/themes.js';
-import { Term, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, paintImageGenProfiles, promptDialog, renameThread, restoreDialog, securityPreflight, setTitleAttention, stopGuiServer, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
-import { LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, toggleComposer, useForceStopReady } from './views/workspace.js';
+import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, openThemeManagerModal, restoreThemeSnapshot, showThemeConflictDialog, snapshotThemeState, toHighContrast } from './views/themes.js';
+import { Term, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, openSkillsDialog, organizeProfiles, paintImageGenProfiles, promptDialog, renameThread, restoreDialog, securityPreflight, setTitleAttention, stopGuiServer, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
+import { LAYOUT_MINS, LiveStreamDrawer, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer, useForceStopReady } from './views/workspace.js';
 
 // ------------------------------------------------------------------ helpers ---
 const $ = (id) => document.getElementById(id);
@@ -148,7 +148,7 @@ PDC.setLang = (lang, persist) => {
     try { PDC.rerenderSettings(); } catch (e) {}
   }
   if (persist !== false) {
-    PDC.api('/api/settings/language', { language: code }).then((j) => {
+    return PDC.api('/api/settings/language', { language: code }).then((j) => {
       if (j && j.catalogs) {
         PDC.i18n = j.catalogs;
         emit();
@@ -157,9 +157,17 @@ PDC.setLang = (lang, persist) => {
         }
       }
       if (j && !j.ok) PDC.toast(j.detail || PDC.t('errors.unknown', null, 'Something went wrong.'), true);
-      else lsSet('pedacito_settings_sync', String(Date.now()));
-    }, () => {});
+      else {
+        lsSet('pedacito_settings_sync', String(Date.now()));
+        if (j && j.ok && typeof j.revision === 'string' && j.revision) {
+          themeLoadedRevision = j.revision;
+          if (typeof PDC.syncSettingsRevision === 'function') PDC.syncSettingsRevision('user', j.revision);
+        }
+      }
+      return j;
+    }, () => null);
   }
+  return Promise.resolve(null);
 };
 function loadI18n() {
   return PDC.api('/api/i18n').then((j) => {
@@ -296,6 +304,11 @@ PDC.modal = (title, body, buttons, opts) => {
   }
   const id = ++modalSeq;
   const prevFocus = document.activeElement;
+  let fallbackFocus = opts.returnFocus || null;
+  if (!fallbackFocus && prevFocus && prevFocus.closest) {
+    const mw = prevFocus.closest('.menuwrap');
+    if (mw) fallbackFocus = mw.querySelector('.menubtn button, .menubtn [tabindex], button');
+  }
   const overlay = h('div', { class: 'overlay', 'data-modal-id': String(id) });
   let closed = false;
   const close = () => {
@@ -308,10 +321,14 @@ PDC.modal = (title, body, buttons, opts) => {
     _syncModalChrome();
     const nextTop = modalStack.length ? modalStack[modalStack.length - 1] : null;
     if (nextTop && nextTop.box && nextTop.box.isConnected) {
-      const f = _modalFocusables(nextTop.box)[0] || nextTop.box;
+      const f = (prevFocus && prevFocus.isConnected && nextTop.box.contains(prevFocus))
+        ? prevFocus
+        : (_modalFocusables(nextTop.box)[0] || nextTop.box);
       try { f.focus({ preventScroll: true }); } catch (e) {}
     } else if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
       try { prevFocus.focus({ preventScroll: true }); } catch (e) {}
+    } else if (fallbackFocus && fallbackFocus.isConnected && typeof fallbackFocus.focus === 'function') {
+      try { fallbackFocus.focus({ preventScroll: true }); } catch (e) {}
     }
     if (opts.onClose) opts.onClose();
   };
@@ -1197,12 +1214,16 @@ function applyStatus(s) {
   if (typeof s.gui_theme === 'string' && s.gui_theme && s.gui_theme !== lastServerTheme) {
     const local = lsGet('pedacito_theme', 'slate') || 'slate';
     const follow = lastServerTheme === null ? local === 'slate' : true;
+    const serverChanged = lastServerTheme !== null;
     if (follow) applyTheme(s.gui_theme, false);
     lastServerTheme = s.gui_theme;
+    if (serverChanged) { themeLoadedRevision = ''; fetchThemeRevision(); }
     if (s.gui_high_contrast === true) loadActiveTheme();
   }
   if (s.gui_high_contrast !== lastServerHighContrast) {
+    const hcChanged = lastServerHighContrast !== null;
     lastServerHighContrast = s.gui_high_contrast;
+    if (hcChanged) { themeLoadedRevision = ''; fetchThemeRevision(); }
     loadActiveTheme();
   }
   if (s.needs_setup && !ssGet('pedacito_setup_shown', '')) {
@@ -1295,7 +1316,10 @@ function newGuiSession() {
 
 function scrollSessionTabs(dir) {
   const track = $('sessionTabs');
-  if (track) track.scrollBy({ left: dir * 180, behavior: 'smooth' });
+  if (!track) return;
+  const reduce = typeof window !== 'undefined' && window.matchMedia
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  track.scrollBy({ left: dir * 180, behavior: reduce ? 'auto' : 'smooth' });
 }
 
 function SessionTabBar() {
@@ -1306,8 +1330,9 @@ function SessionTabBar() {
     attention_state: S.status.attention_state || 'idle',
   }];
   return html`
-    <div id="sessionArea">
-      <div class="session-bar" id="sessionBar" role="tablist">
+    <nav id="sessionArea" aria-label=${PDC.t('gui.a11y.sessions_nav', null, 'Sessions navigation')}>
+      <div class="session-bar" id="sessionBar" role="tablist"
+           onKeyDown=${(e) => handleTablistKeyDown(e)}>
         <button class="sess-scroll" id="sessScrollL" title="scroll tabs left"
                 aria-label="scroll tabs left" onClick=${() => scrollSessionTabs(-1)}>\u2039</button>
         <div class="session-tabs" id="sessionTabs">
@@ -1324,7 +1349,7 @@ function SessionTabBar() {
                 onClick=${toggleSessionsSidebar}>${open ? '\u25BE' : '\u25B8'} ${PDC.t('gui.session.sidebar', null, 'Sessions')}</button>
       </div>
       ${open ? html`<${SessionsSidebar} />` : null}
-    </div>`;
+    </nav>`;
 }
 
 async function switchProfile(name) {
@@ -1759,9 +1784,9 @@ const CSS_SCHEME_META = {
   slate: { label: 'Slate \u00b7 GitHub Dark', bg: '#0d1117', accent: '#58a6ff' },
   light: { label: 'Light \u00b7 GitHub Light', bg: '#f6f8fa', accent: '#0969da' },
   daylight: { label: 'Daylight \u00b7 warm paper', bg: '#fcfaf2', accent: '#b54900' },
-  nord: { label: 'Nord \u00b7 modern dark', bg: '#181825', accent: '#89b4fa' },
-  midnight: { label: 'Midnight \u00b7 high contrast', bg: '#05070a', accent: '#38bdf8' },
-  jazz_solo: { label: 'Jazz Cup \u00b7 1991 light', bg: '#f4f1ea', accent: '#009688' },
+  nord: { label: 'Nord \u00b7 Polar Night', bg: '#242933', accent: '#88c0d0' },
+  midnight: { label: 'Midnight \u00b7 obsidian dark', bg: '#05070a', accent: '#38bdf8' },
+  jazz_solo: { label: 'Jazz Cup \u00b7 1991 light', bg: '#f4f1ea', accent: '#00695c' },
   memphis_arcade: { label: 'Memphis Arcade \u00b7 dark', bg: '#121324', accent: '#00e5ff' },
   trapper_keeper: { label: 'Trapper Keeper \u00b7 light', bg: '#eef2f9', accent: '#2541b2' },
   windbreaker: { label: 'Windbreaker \u00b7 1992 dark', bg: '#191326', accent: '#00d2b8' },
@@ -1774,6 +1799,7 @@ let lastServerTheme = null;
 let lastServerHighContrast = null;
 let themeLoadedRevision = '';
 let themeRevisionRequest = null;
+let themeBaseCache = {};
 function fetchThemeRevision() {
   if (themeRevisionRequest) return themeRevisionRequest;
   // Read-only revision probe; the query keeps it separate from the Settings
@@ -1787,42 +1813,77 @@ function fetchThemeRevision() {
 function applyTheme(t, userPick) {
   if (!t) return Promise.resolve(false);
   const prevTheme = document.documentElement.dataset.themeName || lastServerTheme || '';
+  const prevSnap = userPick ? snapshotThemeState() : null;
+  const prevLs = userPick ? {
+    theme: lsGet('pedacito_theme', null),
+    tokens: lsGet('pedacito_theme_tokens', null),
+    css: lsGet('pedacito_theme_css', null),
+    name: lsGet('pedacito_theme_name', null),
+  } : null;
+  const restorePrior = () => {
+    if (prevSnap) restoreThemeSnapshot(prevSnap);
+    if (prevLs) {
+      if (prevLs.theme !== null) lsSet('pedacito_theme', prevLs.theme); else lsRemove('pedacito_theme');
+      if (prevLs.tokens !== null) lsSet('pedacito_theme_tokens', prevLs.tokens); else lsRemove('pedacito_theme_tokens');
+      if (prevLs.css !== null) lsSet('pedacito_theme_css', prevLs.css); else lsRemove('pedacito_theme_css');
+      if (prevLs.name !== null) lsSet('pedacito_theme_name', prevLs.name); else lsRemove('pedacito_theme_name');
+    }
+  };
   clearThemeTokens();
   if (t === 'slate') document.documentElement.removeAttribute('data-theme');
   else document.documentElement.setAttribute('data-theme', t);
   document.documentElement.dataset.themeName = t;
-  lsSet('pedacito_theme', t);
   const btn = $('themeBtn');
   if (btn) btn.title = 'theme: ' + t + ' \u2014 open the Theme Manager';
-  if (!userPick) return Promise.resolve(true);
+  const hcOn = document.documentElement.getAttribute('data-high-contrast') === 'true';
+  const cachedBase = themeBaseCache[t];
+  if (hcOn && cachedBase) {
+    applyThemeTokens(toHighContrast(cachedBase), t, { highContrast: true, persist: !userPick });
+  }
+  if (!userPick) {
+    lsSet('pedacito_theme', t);
+    return Promise.resolve(true);
+  }
   const payload = { gui_theme: t };
   if (themeLoadedRevision) payload.expected_revision = themeLoadedRevision;
   return PDC.api('/api/settings/theme', payload).then((j) => {
     if (j && j.ok) {
+      lsSet('pedacito_theme', t);
       lastServerTheme = t;
       if (!j.persisted) PDC.toast('Theme kept in this browser: create a user config to store it in config.toml.');
-      fetchThemeRevision();
+      if (typeof j.revision === 'string' && j.revision) {
+        themeLoadedRevision = j.revision;
+        if (typeof PDC.syncSettingsRevision === 'function') PDC.syncSettingsRevision('user', j.revision);
+      } else {
+        themeLoadedRevision = '';
+        fetchThemeRevision();
+      }
       return true;
     }
     if (j && j._status === 409) {
+      restorePrior();
       showThemeConflictDialog(j, payload.expected_revision || '', () => {
-        fetchThemeRevision();
+        themeLoadedRevision = '';
+      fetchThemeRevision();
         loadActiveTheme();
         refreshState({ full: true });
       });
       loadActiveTheme().then((p) => { if ((!p || !p.ok) && prevTheme) applyTheme(prevTheme, false); });
       return false;
     }
-    PDC.toast('Theme kept in this browser (config not written): ' + ((j && j.detail) || 'server error'), true);
+    restorePrior();
+    PDC.toast('Theme save failed (prior theme restored): ' + ((j && j.detail) || 'server error'), true);
     return false;
   }).catch(() => {
-    PDC.toast('Theme kept in this browser (server unreachable).', true);
+    restorePrior();
+    PDC.toast('Theme save failed (server unreachable; prior theme restored).', true);
     return false;
   });
 }
 
 function applyThemePayload(payload, explicitEngine) {
   if (!payload || !payload.themes) return;
+  themeBaseCache = { ...themeBaseCache, ...payload.themes };
   paintThemePayload(payload, explicitEngine);
   applyHighContrast(payload);
 }
@@ -1836,7 +1897,7 @@ function applyHighContrast(payload) {
   root.setAttribute('data-high-contrast', 'true');
   const painted = root.dataset.themeName || '';
   const tokens = (payload.high_contrast_tokens || {})[painted];
-  if (tokens) applyThemeTokens(tokens, painted);
+  if (tokens) applyThemeTokens(tokens, painted, { highContrast: true });
 }
 
 function paintThemePayload(payload, explicitEngine) {
@@ -1887,6 +1948,13 @@ function setHighContrast(on) {
     if (j && j.ok) {
       applyThemePayload(j);
       lsSet('pedacito_settings_sync', String(Date.now()));
+      if (typeof j.revision === 'string' && j.revision) {
+        themeLoadedRevision = j.revision;
+        if (typeof PDC.syncSettingsRevision === 'function') PDC.syncSettingsRevision('user', j.revision);
+      } else {
+        themeLoadedRevision = '';
+        fetchThemeRevision();
+      }
       if (PDC.refreshState) PDC.refreshState();
     }
     return j;
@@ -1960,13 +2028,24 @@ function showThemeManager(initial) {
   function selectCssScheme(name) {
     const saved = applyTheme(name, true);
     saved.then((ok) => {
-      if (!ok) return;
+      if (!ok) {
+        ui.say('Could not switch theme; restored prior theme.', 'err');
+        return;
+      }
       st.mode = 'css';
       st.cssActive = name;
+      st.selected = name;
+      if (st.themes && st.themes[name]) st.draft = { ...st.themes[name] };
+      ui.nameInp.value = '';
+      ui.syncInputs(st.draft);
+      ui.delBtn.disabled = true;
       renderGrid();
       ui.say('Active: ' + ((CSS_SCHEME_META[name] || {}).label || name), 'ok');
       if (document.documentElement.getAttribute('data-high-contrast') === 'true') {
-        loadActiveTheme();
+        const hcSync = loadActiveTheme();
+        if (hcSync && hcSync.then) hcSync.then(() => ui.updateCommitted());
+      } else {
+        ui.updateCommitted();
       }
     });
   }
@@ -1982,15 +2061,18 @@ function showThemeManager(initial) {
       st.selected = st.active;
       st.draft = { ...(st.themes[st.selected] || {}) };
       ui.nameInp.value = st.builtin.has(st.selected) ? '' : st.selected;
-      ui.syncInputs(st.draft);
       applyThemePayload(j, true);
       if (isCssScheme(st.active)) {
         lastServerTheme = j.gui_theme || st.active;
         st.mode = 'css';
         st.cssActive = st.active;
+        themeLoadedRevision = '';
+      fetchThemeRevision();
       } else {
         st.mode = 'engine';
       }
+      ui.updateCommitted();
+      ui.syncInputs(st.draft);
       renderGrid();
       ui.delBtn.disabled = st.builtin.has(st.selected);
       ui.say('Active: ' + st.selected + (st.project ? ' (project override)' : ''), 'ok');
@@ -2361,87 +2443,7 @@ function _needRoot() {
 }
 
 function memoryDialog() { return openMemoryDialog(); }
-
-function skillsDialog() {
-  const body = h('div', {});
-  const list = h('div', {});
-  const detail = h('div', {});
-  const editor = h('div', {});
-  const note = h('div', { class: 'muted small-text' });
-  const pinBox = h('div', {});
-  const filter = h('input', {
-    type: 'text', class: 'grow', spellcheck: false,
-    placeholder: 'filter by name or description\u2026', oninput: () => { if (browser) browser.paintList(); },
-  });
-  const task = h('input', {
-    type: 'text', class: 'grow', spellcheck: false,
-    placeholder: 'type a task to preview which skills match (Enter)',
-    onkeydown: (e) => { if (e.key === 'Enter') { if (browser) browser.previewMatches(); } },
-  });
-  const newBtn = h('button', { class: 'primary', text: '+ New Custom Skill', onclick: () => openEditor(null) });
-
-  let browser = null;
-  const nameInp = h('input', { type: 'text', class: 'grow', spellcheck: false, placeholder: 'slug, e.g. alpine-dark-mode' });
-  const descInp = h('input', { type: 'text', class: 'grow', placeholder: 'one line: when to use this skill (also the draft prompt)' });
-  const trigInp = h('input', { type: 'text', class: 'grow', spellcheck: false, placeholder: 'comma-separated keywords, e.g. alpine, dark mode, toggle' });
-  const bodyInp = h('textarea', { rows: 7, spellcheck: false, style: 'width:100%', placeholder: 'the numbered checklist the model follows (prompt text, never executed)' });
-  const draftBtn = h('button', { text: '\u2726 Auto-Draft from Description', onclick: () => {
-    const prompt = (descInp.value || '').trim();
-    if (!prompt) { PDC.toast('Describe what the skill should teach first.', true); return; }
-    draftBtn.disabled = true; draftBtn.textContent = '\u2726 Drafting\u2026';
-    PDC.api('/api/skills/draft', { prompt: prompt }).then((j) => {
-      draftBtn.disabled = false; draftBtn.textContent = '\u2726 Auto-Draft from Description';
-      if (!j.ok) { PDC.toast(j.detail || 'draft failed', true); return; }
-      const d = j.draft || {};
-      if (!nameInp.value.trim()) nameInp.value = d.name || '';
-      descInp.value = d.description || descInp.value;
-      trigInp.value = (d.triggers || []).join(', ');
-      bodyInp.value = d.body || '';
-      PDC.toast('Draft ready \u2014 review it, then save.');
-    }, () => { draftBtn.disabled = false; draftBtn.textContent = '\u2726 Auto-Draft from Description'; PDC.toast('The GUI server did not answer.', true); });
-  } });
-  function save(scope) {
-    const payload = { name: nameInp.value.trim(), description: descInp.value.trim(), triggers: trigInp.value, body: bodyInp.value, scope: scope };
-    if (!payload.name) { PDC.toast('Give the skill a slug name.', true); return; }
-    PDC.api('/api/skills', payload).then((j) => {
-      if (!j.ok) { PDC.toast(j.detail || 'could not save', true); return; }
-      PDC.toast('Saved \u201c' + payload.name + '\u201d to the ' + scope + ' library.');
-      if (browser) browser.setRows(j.skills || []); PDC.clear(editor);
-    });
-  }
-  function openEditor(r) {
-    PDC.clear(editor);
-    nameInp.value = r ? r.name : ''; descInp.value = r ? r.description : '';
-    trigInp.value = r ? (r.triggers || []).join(', ') : ''; bodyInp.value = r ? r.body : '';
-    editor.appendChild(h('div', { class: 'note-box', style: 'margin-top:10px' },
-      h('b', { text: r ? 'Edit skill: ' + r.name : 'New custom skill' }),
-      h('div', { class: 'form', style: 'margin-top:6px' },
-        h('label', { text: 'Name (slug)' }), nameInp,
-        h('label', { text: 'Description' }), descInp,
-        h('label', { text: 'Triggers' }), trigInp,
-        h('label', { text: 'Checklist body' }), bodyInp),
-      h('div', { class: 'row', style: 'margin-top:8px' },
-        draftBtn, h('span', { class: 'grow' }),
-        h('button', { text: 'Cancel', onclick: () => PDC.clear(editor) }),
-        h('button', { class: 'primary', text: 'Save to Project', title: S.status.root ? '' : 'No project open: saves into the scratchpad project', onclick: () => save('project') }),
-        h('button', { class: 'primary', text: 'Save to Global', onclick: () => save('user') }))));
-    nameInp.focus();
-  }
-
-  browser = createSkillsBrowser({
-    list, detail, pinBox, note, filter, task,
-    openEditor: (r) => openEditor(r),
-  });
-  body.appendChild(h('div', { class: 'row', style: 'margin-bottom:8px' }, filter, newBtn));
-  body.appendChild(h('div', { class: 'row', style: 'margin-bottom:8px' }, task, h('button', { text: 'Preview matches', onclick: () => browser.previewMatches() })));
-  body.appendChild(note); body.appendChild(pinBox); body.appendChild(list); body.appendChild(detail); body.appendChild(editor);
-  browser.paintPins();
-  PDC.modal('Skills library & creator', body, [{ label: 'Close' }], { wide: true });
-  PDC.api('/api/skills').then((j) => {
-    if (!j.ok) { note.textContent = j.detail || 'Could not load the skills library.'; return; }
-    browser.setRows(j.skills || []); browser.paintPins();
-  }, () => { note.textContent = 'The GUI server did not answer.'; });
-}
+function skillsDialog() { return openSkillsDialog(); }
 PDC.skillsDialog = skillsDialog;
 PDC.consolidateSession = consolidateSession;
 
@@ -2526,11 +2528,15 @@ PDC.openDebugReport = debugReportDialog;
 function pruneDialog() { return openPruneDialog(); }
 function resetDialog() { return openResetDialog(); }
 
+PDC.handleTablistKeyDown = handleTablistKeyDown;
+PDC.organizeProfiles = organizeProfiles;
+
 // =============================================================== components ===
 function ProfileSelect(props) {
   const s = S.status;
   const peek = props.peek;
-  const profiles = peek ? peek.profiles : (s.profiles || []);
+  const org = PDC.organizeProfiles(s, peek ? peek.profiles : null);
+  const profiles = org.ordered;
   const defName = peek ? peek.default : s.default_profile;
   const active = S.ui.pendingProfile !== null ? S.ui.pendingProfile
     : (s.profile && s.profile !== defName ? s.profile : '');
@@ -2538,7 +2544,7 @@ function ProfileSelect(props) {
   const optionFor = (p) => {
     const model = (s.profile_models || {})[p] || '';
     const isImg = !!((s.calibration || {})[p] || {}).is_image_model;
-    const label = p + (model ? ' \u00B7 ' + model : '') + (isImg ? ' \u00B7 \uD83C\uDFA8 image' : '');
+    const label = p + (model && model !== p ? ' \u00B7 ' + model : '') + (isImg ? ' \u00B7 \uD83C\uDFA8 image' : '');
     const state = availability[p] || 'unknown';
     if (state === 'unavailable') return {
       label: label + ' \u00B7 unavailable', disabled: true,
@@ -2549,6 +2555,14 @@ function ProfileSelect(props) {
       title: 'the model server is not reachable \u2014 you can still select it and start the server anytime' };
     return { label: label, disabled: false, title: '' };
   };
+  const renderGroup = (label, list) => (!list.length ? null : html`
+    <optgroup label=${label}>
+      ${list.map((p) => {
+        const o = optionFor(p);
+        return html`<option key=${p} value=${p} disabled=${o.disabled}
+                            title=${o.title}>${o.label}</option>`;
+      })}
+    </optgroup>`);
   const ref = useRef(null);
   useEffect(() => {
     const el = ref.current;
@@ -2560,15 +2574,13 @@ function ProfileSelect(props) {
     }
   }, [active, profiles.join(','), S.activeSessionId]);
   return html`
-    <select id="profile" ref=${ref} title="active model profile -- switch it any time"
+    <select id="profile" ref=${ref} title=${active || defName || PDC.t('gui.profile', null, 'Profile')}
             disabled=${!!props.busy && !!s.root}
             onchange=${(e) => props.onChange(e.target.value)}>
       <option value="">(default${defName ? ': ' + defName : ''})</option>
-      ${profiles.map((p) => {
-        const o = optionFor(p);
-        return html`<option key=${p} value=${p} disabled=${o.disabled}
-                            title=${o.title}>${o.label}</option>`;
-      })}
+      ${renderGroup(PDC.t('settings.profiles.group.local', null, 'Local'), org.groups.local)}
+      ${renderGroup(PDC.t('settings.profiles.group.hosted', null, 'Hosted'), org.groups.hosted)}
+      ${renderGroup(PDC.t('settings.profiles.group.image', null, 'Image Generators'), org.groups.image)}
     </select>`;
 }
 
@@ -2792,16 +2804,23 @@ function TopBar() {
           <i class="dot busy"></i>
           <b>Queued: waiting for GPU lease held by ${lw.holder_session_id || lw.holder_model || 'another session'}</b>
         </span>` : null}
-        ${sessionProfiles.length ? html`
+        ${sessionProfiles.length ? (() => {
+          const org = PDC.organizeProfiles(s);
+          const tabGrp = (lbl, list) => (!list.length ? null : html`
+            <optgroup label=${lbl}>${list.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}</optgroup>`);
+          return html`
           <label class="chip sess-profile" id="sessProfileChip"
                  title=${PDC.t('gui.session.profile_title', null, 'Per-session profile override: this tab runs its own profile without changing your saved config or other tabs.')}>
             <span class="muted small-text">Tab</span>
             <select value=${s.profile || ''} disabled=${!!j}
                     onchange=${(e) => switchSessionProfile(e.target.value)}>
               <option value="">(default)</option>
-              ${sessionProfiles.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}
+              ${tabGrp(PDC.t('settings.profiles.group.local', null, 'Local'), org.groups.local)}
+              ${tabGrp(PDC.t('settings.profiles.group.hosted', null, 'Hosted'), org.groups.hosted)}
+              ${tabGrp(PDC.t('settings.profiles.group.image', null, 'Image Generators'), org.groups.image)}
             </select>
-          </label>` : null}
+          </label>`;
+        })() : null}
         <span class="chip" id="modelChip"
               title=${(s.model_status || PDC.t('gui.model_check_title', null, 'click to check the model server')) + (s.base_url ? '\n' + s.base_url : '') + (s.context_tokens ? '\nwindow ' + PDC.fmtInt(s.context_tokens) + ' tokens (' + s.context_origin + ')' : '') + (s.auto_tune ? '\nauto-tune: timeout ' + Number(s.timeout || 0).toFixed(0) + 's, max_concurrency ' + (s.max_concurrency || 0) + '\ncontext: ' + ((s.tuning_sources || {}).context_tokens || s.context_origin || 'default') : '')}
               onClick=${() => { if (s.root && !j) checkModel(); }}>
@@ -2907,9 +2926,12 @@ function WorkspacePane() {
   return html`
     <section class=${'panel' + (S.ui.wsCollapsed ? ' collapsed' : '')} id="wsPanel">
       <div class="panel-head">
-        <div id="wsTabs" role="tablist">
+        <div id="wsTabs" role="tablist"
+             aria-label=${PDC.t('gui.a11y.workspace_tabs', null, 'Workspace tabs')}
+             onKeyDown=${(e) => handleTablistKeyDown(e)}>
           ${tabs.map(([k, lbl]) => html`
             <button key=${k} role="tab" aria-selected=${tab === k ? 'true' : 'false'}
+                    tabIndex=${tab === k ? 0 : -1}
                     class=${tab === k ? 'on' : ''}
                     onClick=${() => setWsTab(k)}>${lbl}</button>`)}
         </div>
@@ -2975,84 +2997,6 @@ function WorkspacePane() {
 
 // --------------------------------------------------------------------- app ---
 
-
-function UpdateBanner() {
-  const info = S.status.update;
-  const run = S.status.update_run || {};
-  const manual = S.ui.updateManual || '';
-  const dismissed = S.ui.updateDismissed;
-  const showBanner = !!(info && info.update_available
-    && (!dismissed || isNewerVersion(info.latest, dismissed)));
-  const showRun = !S.ui.updateRunHidden
-    && !!(run.running || run.ok === true || run.ok === false || manual);
-  if (!showBanner && !showRun) return null;
-  const startUpgrade = () => {
-    S.ui.updateManual = '';
-    S.ui.updateRunHidden = false;
-    PDC.api('/api/update/run', {}).then((j) => {
-      if (j.ok) { S.ui.updateDrawerOpen = true; refreshState(); }
-      else {
-        S.ui.updateManual = j.detail || 'Upgrade unavailable.';
-        S.ui.updateDrawerOpen = true; emit();
-      }
-    }, () => PDC.toast('Could not start the upgrade.', true));
-  };
-  const restart = () => {
-    PDC.api('/api/update/restart', {}).then((j) => {
-      if (!j.ok) PDC.toast(j.detail || 'Could not restart.', true);
-    });
-  };
-  const stopUpgrade = () => {
-    PDC.api('/api/update/cancel', {}).then((j) => {
-      if (!j.ok) PDC.toast(j.detail || 'Could not stop the upgrade.', true);
-      refreshState();
-    }, () => PDC.toast('Could not stop the upgrade.', true));
-  };
-  const runLabel = run.running ? PDC.t('gui.update.upgrading', null, 'Upgrading\u2026')
-    : run.ok === true ? PDC.t('gui.update.finished', null, 'Upgrade finished')
-    : run.ok === false ? PDC.t('gui.update.failed', null, 'Upgrade failed') : PDC.t('gui.update.upgrade', null, 'Upgrade');
-  const runNote = run.running ? (run.command || []).join(' ')
-    : run.ok === true ? PDC.t('gui.update.restart_note', null, 'Restart Pedacito to run the new version.')
-    : run.ok === false ? (run.detail || PDC.t('gui.update.see_output', null, 'See the output below.'))
-    : manual;
-  return html`
-    <div id="updateNotice" role="status" aria-live="polite">
-      ${showBanner ? html`
-        <div class="update-head">
-          <span>\u2B06 ${PDC.t('gui.update.available', { version: info.latest }, 'Pedacito v' + info.latest + ' is available')}</span>
-          <span class="grow">${PDC.t('gui.update.current', { version: info.current }, '(you have ' + info.current + ')')}</span>
-          <button class="small primary" disabled=${!!run.running}
-                  title=${PDC.t('gui.update.run_title', null, 'run the detected upgrade command')}
-                  onClick=${startUpgrade}>${PDC.t('gui.update.btn', null, 'Update')}</button>
-          <button class="ghost small" title=${PDC.t('gui.update.dismiss_title', null, 'hide this notice until a newer release')}
-                  onClick=${() => { S.ui.updateDismissed = info.latest; writeUpdateDismissed(info.latest); emit(); }}>${PDC.t('gui.dismiss', null, 'Dismiss')}</button>
-        </div>` : null}
-      ${showRun ? html`
-        <div class="update-run">
-          <div class="update-head">
-            <span>${runLabel}</span>
-            <span class="grow">${runNote}</span>
-            ${run.ok === true && !run.running ? html`
-              <button class="small primary" onClick=${restart}>${PDC.t('gui.update.restart', null, 'Restart Pedacito')}</button>` : null}
-            ${run.running ? html`
-              <button class="small danger" disabled=${!!run.cancelling}
-                      title=${PDC.t('gui.update.stop_title', null, 'stop the upgrade process and its children')}
-                      onClick=${stopUpgrade}>${run.cancelling ? PDC.t('gui.stopping', null, 'Stopping\u2026') : PDC.t('gui.stop', null, 'Stop')}</button>` : null}
-            <button class="ghost small"
-                    onClick=${() => { S.ui.updateDrawerOpen = !S.ui.updateDrawerOpen; emit(); }}>
-              ${S.ui.updateDrawerOpen ? PDC.t('gui.update.hide_output', null, 'Hide output') : PDC.t('gui.update.show_output', null, 'Show output')}</button>
-            ${!run.running ? html`
-              <button class="ghost small" title=${PDC.t('gui.update.close_title', null, 'hide this upgrade panel')}
-                      onClick=${() => { S.ui.updateRunHidden = true; S.ui.updateManual = ''; emit(); }}>${PDC.t('common.close', null, 'Close')}</button>` : null}
-          </div>
-          ${run.ok === false && info && info.instructions ? html`
-            <p class="update-manual">${info.instructions}</p>` : null}
-          ${S.ui.updateDrawerOpen ? html`
-            <pre class="update-out">${run.output || manual || PDC.t('gui.update.no_output', null, '(no output yet)')}</pre>` : null}
-        </div>` : null}
-    </div>`;
-}
-
 let traceViewLoad = null;
 function loadTraceView() {
   if (!traceViewLoad) {
@@ -3106,6 +3050,7 @@ function TracePopout() {
 
 function App() {
   const [, force] = useState(0);
+  const [isNarrow, setIsNarrow] = useState(() => (typeof window !== 'undefined' ? window.innerWidth <= LAYOUT_MINS.narrowBreakpoint : false));
   const appRef = useRef(null);
   const rightRef = useRef(null);
   useEffect(() => {
@@ -3116,8 +3061,33 @@ function App() {
   const s = S.status;
   const dm = diffMode();
   const popout = S.ui.popout;
+  useEffect(() => {
+    if (dm === 'none' && S.ui.view === 'diff' && !popout) {
+      S.ui.view = 'chat';
+      if (typeof document !== 'undefined' && document.body) document.body.dataset.view = 'chat';
+    }
+    syncResponsiveLayout(appRef.current, rightRef.current, dm);
+  }, [dm, S.ui.view, S.ui.wsCollapsed, popout]);
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onResize = () => {
+      const narrowNow = window.innerWidth <= LAYOUT_MINS.narrowBreakpoint;
+      setIsNarrow((prev) => (prev === narrowNow ? prev : narrowNow));
+      syncResponsiveLayout(appRef.current, rightRef.current, diffMode());
+    };
+    window.addEventListener('resize', onResize);
+    const vv = window.visualViewport;
+    if (vv) vv.addEventListener('resize', onResize);
+    onResize();
+    return () => {
+      window.removeEventListener('resize', onResize);
+      if (vv) vv.removeEventListener('resize', onResize);
+    };
+  }, []);
   return html`
     <div id="shell">
+      ${!popout ? html`<a class="skip-link" href="#mainContent"
+        onClick=${(e) => { const mc = $('mainContent'); if (mc) { e.preventDefault(); mc.focus(); } }}>${PDC.t('gui.a11y.skip_to_main', null, 'Skip to main content')}</a>` : null}
       ${popout ? html`<div id="popout" data-popout=${popout}>${popout === 'diff' ? html`<${ReviewPane} />`
         : popout === 'trace' ? html`<${TracePopout} />` : html`<${PopoutAgents} />`}</div>` : null}
       <${TopBar} />
@@ -3129,7 +3099,9 @@ function App() {
              style="padding:6px 14px;text-align:center;font-weight:600;background:var(--warning,#b45309);color:var(--primary-foreground,#fff);">
           ${PDC.t('gui.conn_lost', null, 'Disconnected \u2014 reconnecting\u2026')}
         </div>` : null}
-      <main id="app" ref=${appRef} data-diff=${dm}>
+      ${!popout ? html`<${ShellAlerts} dm=${dm} isNarrow=${isNarrow} />` : null}
+      <main id="mainContent" tabindex="-1">
+      <div id="app" ref=${appRef} data-diff=${dm}>
         <section class="panel" id="chatPanel">
           <div class="panel-head">
             <h2>${PDC.t('gui.panel.chat', null, 'Chat')}</h2>
@@ -3186,21 +3158,30 @@ function App() {
           <${ReviewPane} />
         </section>
         <div class="splitter" title="drag to resize" onMousedown=${dragRight(appRef)}></div>
-        <aside class="panelcol" id="rightPane" ref=${rightRef}>
+        <aside class="panelcol" id="rightPane" ref=${rightRef}
+               aria-label=${PDC.t('gui.a11y.workspace_aside', null, 'Activity, plan and workspace')}>
           <${ActivityPane} />
           <${PlanPane} />
           <div class="splitter h" id="split2" title="drag to resize" onMousedown=${dragTerm(rightRef)}></div>
           <${WorkspacePane} />
         </aside>
+      </div>
       </main>
       <${TelemetryBar} />
-      <nav id="mobileTabs" role="tablist">
+      <nav id="mobileTabs" role="tablist"
+           onKeyDown=${(e) => handleTablistKeyDown(e)}>
         <button role="tab" aria-selected=${S.ui.view === 'chat' ? 'true' : 'false'}
+                tabIndex=${S.ui.view === 'chat' ? 0 : -1}
                 data-view="chat" class=${S.ui.view === 'chat' ? 'on' : ''} onClick=${() => setView('chat')}>${PDC.t('gui.panel.chat', null, 'Chat')}</button>
         <button role="tab" aria-selected=${S.ui.view === 'diff' ? 'true' : 'false'}
+                tabIndex=${S.ui.view === 'diff' ? 0 : -1}
                 data-view="diff" class=${S.ui.view === 'diff' ? 'on' : ''}
-                disabled=${dm === 'none'} onClick=${() => { S.ui.diffOpen = true; setView('diff'); }}>${PDC.t('gui.panel.changes', null, 'Changes')}</button>
+                disabled=${dm === 'none'} onClick=${() => { S.ui.diffOpen = true; setView('diff'); }}>
+          ${PDC.t('gui.panel.changes', null, 'Changes')}
+          ${s.review && s.review.pending ? html`<span class="tab-badge" aria-hidden="true"> \u25CF</span>` : null}
+        </button>
         <button role="tab" aria-selected=${S.ui.view === 'right' ? 'true' : 'false'}
+                tabIndex=${S.ui.view === 'right' ? 0 : -1}
                 data-view="right" class=${S.ui.view === 'right' ? 'on' : ''} onClick=${() => setView('right')}>${PDC.t('gui.panel.activity', null, 'Activity')}</button>
       </nav>
       <${CommandPalette} />
@@ -3296,11 +3277,17 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
     window.visualViewport.addEventListener('resize', syncVvh);
     window.visualViewport.addEventListener('scroll', syncVvh);
   }
-  loadI18n();
-  loadActiveTheme();
-  fetchThemeRevision();
-  loadSnapshot();
-  setInterval(() => { if (!document.hidden) refreshState(); }, 2500);
+  // Pre-pairing 401 noise: on a remote `/?pair=...` landing page (or a
+  // cookie-rehydrated remote reload) wait for pairing/auth before firing the
+  // first state/theme/snapshot polls. Local loopback boots immediately.
+  Promise.resolve(initRemote()).then((ready) => {
+    if (ready === false) return;
+    loadI18n();
+    loadActiveTheme();
+    fetchThemeRevision();
+    loadSnapshot();
+    setInterval(() => { if (!document.hidden) refreshState(); }, 2500);
+  });
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey
         && (e.key === 'k' || e.key === 'K')) {
@@ -3354,8 +3341,7 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
     else if (e.key === 'pedacito_settings_sync') { loadI18n(); loadActiveTheme(); refreshState(); }
   });
 
-  initRemote();
 }
 
 
-export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, resolveTerminalStatus, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft };
+export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, resolveTerminalStatus, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft, writeUpdateDismissed };

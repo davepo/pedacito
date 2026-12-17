@@ -454,6 +454,10 @@ function TraceView() {
         <button class="small" aria-label=${tt('refresh', 'Reload the trace')}
                 title=${tt('refresh', 'Reload the trace')} disabled=${t.loading}
                 onClick=${traceRefresh}>\u27F3</button>
+        <button class="small ghost" id="tracePopoutBtn" type="button"
+                aria-label=${PDC.t('gui.popout.trace', null, 'Pop out Execution Trace')}
+                title=${PDC.t('gui.popout.trace', null, 'Pop out Execution Trace')}
+                onClick=${() => PDC.popout('trace', tt('title', 'Execution Trace'))}>\u2B08</button>
         <span class="grow"></span>
         <button class="small" id="traceDebug" disabled=${!debugReady || !S.status.root}
                 title=${tt('debug_title', 'a redacted, shareable report you copy or save yourself; nothing is sent')}

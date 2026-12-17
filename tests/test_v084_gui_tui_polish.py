@@ -24,7 +24,7 @@ from pedacito import events  # noqa: E402
 from pedacito.config import Config  # noqa: E402
 from pedacito.gui import core, jobs, server  # noqa: E402
 from pedacito.tui import TuiSession  # noqa: E402
-from test_gui import gui  # noqa: F401,E402  (the shared server fixture)
+from test_gui import fake_port, gui  # noqa: F401,E402  (shared server fixtures)
 
 STATIC = Path(__file__).resolve().parents[1] / "pedacito" / "gui" / "static"
 LOCALES = Path(__file__).resolve().parents[1] / "pedacito" / "locales"
@@ -412,10 +412,16 @@ def test_trace_latest_populates_top_level_fields_from_nested_trace(
     assert data["started_at"] == 1234.5
 
 
-def test_post_api_chat_accepts_text_field(gui):
+def test_post_api_chat_accepts_text_field(gui, fake_port):
+    status, _ = gui.post("/api/settings/setup", {
+        "base_url": f"http://127.0.0.1:{fake_port}/v1",
+        "model": "fake-model", "vram_gb": "8",
+    })
+    assert status == 200
     status, data = gui.post("/api/chat", {"text": "hello via text"})
     assert status == 202
     assert data.get("ok") is True
+    assert gui.wait_idle(30)
 
 
 def test_status_formats_model_card_score_on_ten_point_scale(tmp_path):

@@ -1241,6 +1241,8 @@ pdc config --keys               # list/test/delete OS keyring named credentials
 ```bash
 pdc mcp add --list-recipes      # list offline templates (filesystem, github, sqlite, postgres, playwright, fetch)
 pdc mcp add filesystem          # add [mcp_servers.filesystem] without hand-editing TOML
+pdc mcp test filesystem         # probe the server's tools (alias: pdc mcp probe filesystem)
+pdc mcp remove filesystem       # remove [mcp_servers.filesystem] from the selected config
 pdc index scope                 # inspect indexed vs ignored paths; `add`/`remove`/`init-defaults`
 ```
 
@@ -1421,7 +1423,7 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito schedule list\|add\|remove\|run-once\|start [--json]` | Local cron tasks. `add --id NAME --cron '0 3 * * *' --project . -t '...'`; every run is worktree-isolated, D14 sandbox-gated and budget-capped |
 | `pedacito watch [PROJECT] --glob '*.py' -t "..." [--debounce-ms 1500] [--once] [--json]` | Debounced file-triggered tasks: run the task when a watched file changes (skips `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, sensitive files and symlinks) |
 | `pedacito mcp list` | Show the tools of the named MCP servers and their trust flags |
-| `pedacito mcp add [RECIPE] [--list-recipes] [--project]` | Add a curated offline MCP server template (`filesystem`, `github`, `sqlite`, `postgres`, `playwright`, `fetch`) |
+| `pedacito mcp add [RECIPE] [--list-recipes] [--project]` | Add a curated offline MCP server template (`filesystem`, `github`, `sqlite`, `postgres`, `playwright`, `fetch`); `remove`/`test`/`probe NAME` delete or probe a named server |
 | `pedacito new DIR -t "..."` | Start a project from scratch (or `--spec FILE`); `--no-complex` (alias `--single`) turns off the automatic Complex escalation |
 | `pedacito auto PROJ -t "..."` | Plan a goal, then implement it task by task |
 | `pedacito goal [PROJ] -c "..."` | Continuous `/goal` loop: iterate until the condition holds, bounded by iterations/cost/minutes |

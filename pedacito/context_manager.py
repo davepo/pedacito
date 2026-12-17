@@ -10,9 +10,50 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import threading
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
+
+
+def serialized_prefix_bytes(
+    messages: list[dict] | tuple[dict, ...] | None,
+    tools: Any = None,
+) -> bytes:
+    """Canonical serialized UTF-8 bytes of the immutable prompt prefix.
+
+    Covers ``messages[0:2]`` (and ``tools`` when provided). When ``tools`` is
+    ``None``, returns the exact canonical JSON byte sequence hashed by
+    :func:`prefix_hash` so existing KV-cache and compaction callers stay
+    byte-identical. Volatile IDs, workspace revisions, timestamps, and
+    diagnostics must never be interpolated into ``messages[0:2]`` or tool
+    schemas mid-run.
+    """
+    prefix_msgs = list(messages or ())[:2]
+    payload: Any = (
+        prefix_msgs
+        if tools is None
+        else {
+            "messages": prefix_msgs,
+            "tools": list(tools) if isinstance(tools, (list, tuple)) else tools,
+        }
+    )
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        default=str,
+    ).encode("utf-8")
+
+
+def prefix_sha256(
+    messages: list[dict] | tuple[dict, ...] | None,
+    tools: Any = None,
+) -> str:
+    """SHA-256 hex digest of :func:`serialized_prefix_bytes`."""
+    return hashlib.sha256(serialized_prefix_bytes(messages, tools=tools)).hexdigest()
 
 
 def prefix_hash(messages: list[dict]) -> str:
@@ -23,11 +64,7 @@ def prefix_hash(messages: list[dict]) -> str:
     including non-ASCII prompts. Every other ``prefix_hash`` in the codebase
     delegates here.
     """
-    payload = json.dumps(
-        list(messages or [])[:2], sort_keys=True, separators=(",", ":"),
-        ensure_ascii=False, default=str,
-    ).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
+    return prefix_sha256(messages, tools=None)
 
 
 @dataclass(frozen=True)
@@ -55,10 +92,149 @@ class ContextManager:
         self._cache_input_tokens = 0
         self._cache_hit_tokens = 0
         self._cache_write_tokens = 0
+        self._diagnostic_store = DiagnosticRefStore()
+        self._last_allocation: ContextAllocation | None = None
 
     def prefix_hash(self, messages: list[dict]) -> str:
         """SHA-256 of canonical JSON for the immutable ``messages[0:2]``."""
         return prefix_hash(messages)
+
+    def serialized_prefix_bytes(
+        self,
+        messages: list[dict] | tuple[dict, ...] | None,
+        tools: Any = None,
+    ) -> bytes:
+        """Canonical UTF-8 bytes for ``messages[0:2]`` (+ optional ``tools``)."""
+        return serialized_prefix_bytes(messages, tools=tools)
+
+    def prefix_sha256(
+        self,
+        messages: list[dict] | tuple[dict, ...] | None,
+        tools: Any = None,
+    ) -> str:
+        """SHA-256 hex digest of :meth:`serialized_prefix_bytes`."""
+        return prefix_sha256(messages, tools=tools)
+
+    def budget_v2_enabled(self) -> bool:
+        """Whether ``cfg.context_budget_v2`` is enabled (default False)."""
+        return bool(getattr(self.cfg, "context_budget_v2", False))
+
+    def record_diagnostic(
+        self,
+        text: str,
+        *,
+        path: str = "",
+        line_start: int = 0,
+        line_end: int = 0,
+        content_sha: str = "",
+        workspace_revision: Any = None,
+    ) -> dict[str, Any]:
+        """Compress and record a diagnostic reference into the v2 store."""
+        if not self.budget_v2_enabled():
+            return {}
+        return self._diagnostic_store.add(
+            text,
+            path=path,
+            line_start=line_start,
+            line_end=line_end,
+            content_sha=content_sha,
+            workspace_revision=workspace_revision,
+        )
+
+    def invalidate_diagnostics(
+        self,
+        *,
+        path: str = "",
+        content_sha: str | None = None,
+        workspace_revision: Any = None,
+        reason: str = "",
+    ) -> int:
+        """Invalidate matching diagnostic refs in the v2 store."""
+        if not self.budget_v2_enabled():
+            return 0
+        return self._diagnostic_store.invalidate(
+            path=path,
+            content_sha=content_sha,
+            workspace_revision=workspace_revision,
+            reason=reason,
+        )
+
+    def rehydrate_diagnostics(
+        self,
+        *,
+        root: str | Path | None = None,
+        content_shas: dict[str, str] | None = None,
+        current_workspace_revision: Any = None,
+        resolver: Callable[[dict[str, Any]], str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Rehydrate non-stale diagnostic refs from disk or resolver."""
+        if not self.budget_v2_enabled():
+            return []
+        return rehydrate_diagnostic_refs(
+            self._diagnostic_store,
+            root=root,
+            content_shas=content_shas,
+            current_workspace_revision=current_workspace_revision,
+            resolver=resolver,
+        )
+
+    def allocate_budget(
+        self,
+        messages: list[dict],
+        *,
+        tools: Any = None,
+        pins: list[dict] | None = None,
+        candidates: list[dict] | None = None,
+    ) -> ContextAllocation | None:
+        """Allocate bucketed v2 context budget when ``context_budget_v2`` is on."""
+        if not self.budget_v2_enabled():
+            return None
+        window = max(2048, int(getattr(self.cfg, "context_tokens", 0) or 8192))
+        stable_tok = self._tokens(list(messages or ())[:1])
+        task_tok = self._tokens(list(messages or ())[1:2])
+        tool_tok = 0
+        if tools is not None:
+            try:
+                tool_tok = max(0, int(math.ceil(
+                    len(json.dumps(tools, sort_keys=True, default=str)) / 3.6
+                )))
+            except Exception:
+                tool_tok = 0
+        gen_reserve = max(
+            256,
+            int(getattr(self.cfg, "max_tokens_answer", 0)
+                or getattr(self.cfg, "reserve_tokens", 0)
+                or 1024),
+        )
+        if candidates is None:
+            derived: list[dict[str, Any]] = []
+            for idx, msg in enumerate(list(messages or ())[2:]):
+                if not isinstance(msg, dict):
+                    continue
+                content = str(msg.get("content") or "")
+                is_check = bool(re.search(
+                    r"\b(?:FAILED|ERROR|Traceback|AssertionError|diagnostic|lint|syntax)\b",
+                    content,
+                ))
+                derived.append({
+                    "source": f"turn:{idx + 2}:{msg.get('role') or 'user'}",
+                    "bucket": "checks" if is_check else "source",
+                    "tokens": max(1, self._tokens([msg])),
+                    "priority": idx,
+                    "reason": "recent check output" if is_check else "conversation history",
+                })
+            candidates = derived
+        alloc = allocate_context_budget(
+            window,
+            stable_prefix_tokens=stable_tok,
+            tool_tokens=tool_tok,
+            task_tokens=task_tok,
+            generation_reserve=gen_reserve,
+            pins=pins,
+            candidates=candidates,
+        )
+        self._last_allocation = alloc
+        return alloc
 
     @staticmethod
     def _tokens(messages: list[dict]) -> int:
@@ -251,11 +427,22 @@ class ContextManager:
         before_count = len(messages)
         before_tokens = self._tokens(messages)
         prefix_before = self.prefix_hash(messages)
+        v2_active = self.budget_v2_enabled()
+        v2_alloc: ContextAllocation | None = None
+        if v2_active:
+            v2_alloc = self.allocate_budget(messages)
+            if strategy != "none":
+                self._sync_v2_diagnostics(messages, anchors=anchors)
         compacted = False
+        effective_max_chars = max_chars
+        if v2_active and v2_alloc is not None and v2_alloc.feasible:
+            dyn_budget = v2_alloc.source + v2_alloc.checks
+            if dyn_budget > 0 and max_chars == 1400:
+                effective_max_chars = max(600, min(max_chars, int(dyn_budget * 3.6)))
         if strategy == "eocc":
             compacted = self._compact_eocc(messages, anchors=anchors,
                                            summary_client=summary_client,
-                                           max_chars=max_chars)
+                                           max_chars=effective_max_chars)
         elif strategy == "sac":
             compacted = self._compact_sac(messages, sac_state=sac_state)
         elif strategy != "none":
@@ -263,7 +450,7 @@ class ContextManager:
                 keep_pairs = (2 if strategy in ("idle_compact", "consolidate")
                               else fold_mod.tail_pairs_for(self.cfg))
             compacted = fold_mod.fold_middle(
-                messages, max(1, int(keep_pairs)), max(120, int(max_chars)),
+                messages, max(1, int(keep_pairs)), max(120, int(effective_max_chars)),
                 hypotheses=hypotheses,
             )
         if compacted and summary_client is not None and len(messages) > 3 \
@@ -301,6 +488,17 @@ class ContextManager:
             i for i, message in enumerate(provider_messages)
             if "cache_control" in message
         )
+        if v2_active and v2_alloc is not None:
+            root_dir = getattr(self.cfg, "_root", None)
+            if root_dir and getattr(self.cfg, "log_events", True):
+                try:
+                    from . import events
+                    events.get(root_dir, self.cfg).emit(
+                        "context_inspector",
+                        context_inspector=build_context_inspector(v2_alloc, redact=True),
+                    )
+                except Exception:
+                    pass
         return CompactionResult(
             compacted=compacted,
             strategy=(("fold_middle" if strategy == "auto" else strategy)
@@ -314,6 +512,95 @@ class ContextManager:
             prefix_hash_after=prefix_after,
             prefix_preserved=prefix_before == prefix_after,
             cache_breakpoints=breakpoints,
+        )
+
+    def _sync_v2_diagnostics(
+        self,
+        messages: list[dict],
+        *,
+        anchors: dict | None = None,
+    ) -> list[dict[str, Any]]:
+        """Compress history diagnostics, invalidate stale refs, and rehydrate valid ones."""
+        anchors = anchors if isinstance(anchors, dict) else {}
+        ws_rev = anchors.get("workspace_revision")
+        content_shas = anchors.get("content_shas")
+        if not isinstance(content_shas, dict):
+            content_shas = None
+        root_dir = anchors.get("root") or getattr(self.cfg, "_root", None) or None
+
+        existing_shas = {
+            r.get("diagnostic_sha") for r in self._diagnostic_store.refs
+        }
+        for msg in list(messages or ())[2:]:
+            if not isinstance(msg, dict):
+                continue
+            content = str(msg.get("content") or "")
+            if not content or not re.search(
+                r"\b(?:FAILED|ERROR|Traceback|AssertionError|diagnostic)\b", content
+            ):
+                continue
+            ref = compress_diagnostic_ref(content, workspace_revision=ws_rev)
+            if ref["diagnostic_sha"] not in existing_shas:
+                self._diagnostic_store.add(content, workspace_revision=ws_rev)
+                existing_shas.add(ref["diagnostic_sha"])
+
+        for failure in anchors.get("recent_failures") or ():
+            if isinstance(failure, dict):
+                if failure.get("valid") is False:
+                    invalidate_diagnostic_ref(failure, reason="anchor_invalidated")
+                    continue
+                if not is_diagnostic_ref_valid(
+                    failure,
+                    current_workspace_revision=ws_rev,
+                ):
+                    continue
+                text = str(failure.get("summary") or failure.get("text") or "")
+                path = str(failure.get("path") or "")
+                line_start = int(failure.get("line_start") or 0)
+                line_end = int(failure.get("line_end") or 0)
+                csha = str(failure.get("content_sha") or "")
+            else:
+                text = str(failure or "")
+                path = ""
+                line_start = 0
+                line_end = 0
+                csha = ""
+            if not text:
+                continue
+            probe = compress_diagnostic_ref(
+                text,
+                path=path,
+                line_start=line_start,
+                line_end=line_end,
+                content_sha=csha,
+                workspace_revision=ws_rev,
+            )
+            if probe["diagnostic_sha"] not in existing_shas:
+                self._diagnostic_store.add(
+                    text,
+                    path=path,
+                    line_start=line_start,
+                    line_end=line_end,
+                    content_sha=csha,
+                    workspace_revision=ws_rev,
+                )
+                existing_shas.add(probe["diagnostic_sha"])
+
+        if content_shas is not None:
+            for rel, sha in content_shas.items():
+                self._diagnostic_store.invalidate(
+                    path=rel,
+                    content_sha=sha,
+                    workspace_revision=ws_rev,
+                )
+        elif ws_rev is not None:
+            self._diagnostic_store.invalidate(workspace_revision=ws_rev)
+
+        return rehydrate_diagnostic_refs(
+            self._diagnostic_store,
+            root=root_dir,
+            content_shas=content_shas,
+            current_workspace_revision=ws_rev,
         )
 
     def _compact_eocc(self, messages: list[dict], *, anchors: dict | None,
@@ -635,3 +922,842 @@ class SingleActionCompactor:
             {"role": "assistant", "content": fold_mod._FOLDED_ACTION},
             self.semantic_state_message(),
         ]
+
+
+# ---------------------------------------------------------------------------
+# WP-9311 11B: 8K / 16K context budget allocator & redacted inspector
+# ---------------------------------------------------------------------------
+
+_CHECKS_BUCKETS = frozenset({
+    "check", "checks", "diagnostic", "diagnostics", "test", "tests",
+    "verify", "lint", "typecheck",
+})
+_HIDDEN_REASONING_BLOCK_RE = re.compile(
+    r"<\s*(?:think|reasoning|thought)\b[^>]*>.*?(?:<\s*/\s*(?:think|reasoning|thought)\s*>|\Z)",
+    re.IGNORECASE | re.DOTALL,
+)
+_WS_COLLAPSE_RE = re.compile(r"\s+")
+_MAX_INSPECTOR_ITEMS = 200
+_MAX_INSPECTOR_STR = 240
+_MAX_INSPECTOR_SOURCE = 200
+
+
+def _scrub_inspector_text(value: Any, cap: int = _MAX_INSPECTOR_STR) -> str:
+    """Unconditionally strip hidden reasoning and scrub secrets (N0-C4)."""
+    from . import safety
+    raw = str(value or "")
+    no_think = _HIDDEN_REASONING_BLOCK_RE.sub("", raw)
+    cleaned = safety.strip_control(no_think)
+    cleaned = _WS_COLLAPSE_RE.sub(" ", cleaned).strip()
+    scrubbed = safety.scrub(cleaned, redact_acknowledged=True)
+    scrubbed = _WS_COLLAPSE_RE.sub(" ", str(scrubbed or "")).strip()
+    return scrubbed[:cap]
+
+
+def _normalize_bucket(raw: Any) -> str:
+    kind = str(raw or "").strip().lower()
+    if kind in _CHECKS_BUCKETS:
+        return "checks"
+    return "source"
+
+
+def _item_source(item: dict[str, Any]) -> str:
+    for key in ("source", "path", "name", "id", "target"):
+        val = item.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return "unknown"
+
+
+def _item_tokens(item: dict[str, Any]) -> int:
+    for key in ("tokens", "token_count"):
+        if key in item and item[key] is not None:
+            try:
+                return max(0, int(item[key]))
+            except (TypeError, ValueError):
+                pass
+    for key in ("text", "content"):
+        if item.get(key):
+            return max(1, int(math.ceil(len(str(item[key])) / 3.6)))
+    return 0
+
+
+def _item_priority(item: dict[str, Any]) -> float:
+    for key in ("priority", "score"):
+        if key in item and item[key] is not None:
+            try:
+                return float(item[key])
+            except (TypeError, ValueError):
+                pass
+    return 0.0
+
+
+@dataclass(frozen=True)
+class ContextAllocation:
+    """Bucketed context budget allocation for 8K / 16K+ windows."""
+
+    context_window: int
+    stable_prefix: int
+    tools: int
+    task: int
+    source: int
+    checks: int
+    generation_headroom: int
+    source_used: int = 0
+    checks_used: int = 0
+    total_allocated: int = 0
+    remaining_tokens: int = 0
+    feasible: bool = True
+    infeasible_reason: str = ""
+    infeasible_pins: tuple[dict[str, Any], ...] = ()
+    included: tuple[dict[str, Any], ...] = ()
+    omitted: tuple[dict[str, Any], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "context_window": int(self.context_window),
+            "stable_prefix": int(self.stable_prefix),
+            "tools": int(self.tools),
+            "task": int(self.task),
+            "source": int(self.source),
+            "checks": int(self.checks),
+            "generation_headroom": int(self.generation_headroom),
+            "source_used": int(self.source_used),
+            "checks_used": int(self.checks_used),
+            "total_allocated": int(self.total_allocated),
+            "remaining_tokens": int(self.remaining_tokens),
+            "feasible": bool(self.feasible),
+            "infeasible_reason": str(self.infeasible_reason or ""),
+            "infeasible_pins": [dict(p) for p in self.infeasible_pins],
+            "included": [dict(i) for i in self.included],
+            "omitted": [dict(o) for o in self.omitted],
+        }
+
+
+def allocate_context_budget(
+    context_window: int,
+    *,
+    stable_prefix_tokens: int,
+    tool_tokens: int,
+    task_tokens: int,
+    generation_reserve: int,
+    pins: list[dict] | None = None,
+    candidates: list[dict] | None = None,
+) -> ContextAllocation:
+    """Allocate separate token budgets across prefix, tools, task, source,
+    checks, and generation headroom (usable at 8K and 16K windows).
+
+    Explicit ``pins`` are preserved first; if any pin cannot fit in the
+    remaining window, ``feasible`` becomes ``False`` and ``infeasible_pins``
+    records the exact reason rather than silently dropping the pin.
+    """
+    window = max(0, int(context_window))
+    stable_prefix = max(0, int(stable_prefix_tokens))
+    tools = max(0, int(tool_tokens))
+    task = max(0, int(task_tokens))
+    generation_headroom = max(0, int(generation_reserve))
+
+    fixed_total = stable_prefix + tools + task + generation_headroom
+    available_dynamic = max(0, window - fixed_total)
+    remaining = available_dynamic
+
+    feasible = fixed_total <= window
+    infeasible_reasons: list[str] = []
+    if not feasible:
+        infeasible_reasons.append(
+            f"fixed allocations ({fixed_total}) exceed context_window ({window})"
+        )
+
+    pin_entries: list[dict[str, Any]] = []
+    for raw in pins or ():
+        if isinstance(raw, dict):
+            pin_entries.append(raw)
+
+    unpinned_entries: list[tuple[int, dict[str, Any]]] = []
+    for idx, raw in enumerate(candidates or ()):
+        if not isinstance(raw, dict):
+            continue
+        if raw.get("pinned"):
+            pin_entries.append(raw)
+        else:
+            unpinned_entries.append((idx, raw))
+
+    included: list[dict[str, Any]] = []
+    omitted: list[dict[str, Any]] = []
+    infeasible_pins: list[dict[str, Any]] = []
+    source_used = 0
+    checks_used = 0
+
+    # 1. Explicit pins are honored first and never silently dropped.
+    for raw in pin_entries:
+        src = _item_source(raw)
+        tok = _item_tokens(raw)
+        bucket = _normalize_bucket(
+            raw.get("bucket") or raw.get("kind") or raw.get("category")
+        )
+        raw_reason = str(raw.get("reason") or "explicit pin")
+        if feasible and tok <= remaining:
+            remaining -= tok
+            if bucket == "checks":
+                checks_used += tok
+            else:
+                source_used += tok
+            included.append({
+                "source": src,
+                "reason": raw_reason,
+                "tokens": tok,
+                "pinned": True,
+                "bucket": bucket,
+            })
+        else:
+            feasible = False
+            if fixed_total > window:
+                why = (
+                    f"fixed allocations ({fixed_total}) exceed context_window "
+                    f"({window}); 0 tokens remaining for pin '{src}' ({tok} tokens)"
+                )
+            else:
+                why = (
+                    f"pin '{src}' requires {tok} tokens, only {remaining} "
+                    f"tokens remain in {window}-token window"
+                )
+            infeasible_reasons.append(why)
+            pin_err = {
+                "source": src,
+                "tokens": tok,
+                "bucket": bucket,
+                "reason": why,
+            }
+            infeasible_pins.append(pin_err)
+            omitted.append({
+                "source": src,
+                "reason": f"infeasible_pin: {why}",
+                "tokens": tok,
+                "pinned": True,
+                "bucket": bucket,
+            })
+
+    # 2. Partition dynamic budget between source (75%) and checks (25%),
+    # respecting tokens already claimed by explicit pins.
+    if available_dynamic > 0:
+        default_checks = available_dynamic // 4
+        checks_target = max(
+            checks_used,
+            min(available_dynamic - source_used, default_checks),
+        )
+        source_target = max(source_used, available_dynamic - checks_target)
+    else:
+        checks_target = 0
+        source_target = 0
+
+    source_headroom = max(0, source_target - source_used)
+    checks_headroom = max(0, checks_target - checks_used)
+
+    # Sort candidates by descending priority (preserving input order on ties).
+    ordered_candidates = sorted(
+        unpinned_entries,
+        key=lambda pair: (-_item_priority(pair[1]), pair[0]),
+    )
+
+    # Pass 1: admit each candidate into its bucket's dedicated allocation.
+    deferred: list[dict[str, Any]] = []
+    for _idx, raw in ordered_candidates:
+        src = _item_source(raw)
+        tok = _item_tokens(raw)
+        bucket = _normalize_bucket(
+            raw.get("bucket") or raw.get("kind") or raw.get("category")
+        )
+        raw_reason = str(raw.get("reason") or f"{bucket} candidate")
+        item_norm = {
+            "source": src,
+            "reason": raw_reason,
+            "tokens": tok,
+            "pinned": False,
+            "bucket": bucket,
+        }
+        if bucket == "checks":
+            if tok <= checks_headroom and tok <= remaining:
+                checks_headroom -= tok
+                remaining -= tok
+                checks_used += tok
+                included.append(item_norm)
+            else:
+                deferred.append(item_norm)
+        else:
+            if tok <= source_headroom and tok <= remaining:
+                source_headroom -= tok
+                remaining -= tok
+                source_used += tok
+                included.append(item_norm)
+            else:
+                deferred.append(item_norm)
+
+    # Pass 2: reclaim unused dynamic slack across buckets without ever
+    # violating fixed allocations, pins, or generation headroom.
+    for item_norm in deferred:
+        tok = item_norm["tokens"]
+        bucket = item_norm["bucket"]
+        if tok <= remaining and available_dynamic > 0 and fixed_total <= window:
+            remaining -= tok
+            if bucket == "checks":
+                checks_used += tok
+            else:
+                source_used += tok
+            included.append(item_norm)
+        else:
+            omitted.append({
+                "source": item_norm["source"],
+                "reason": (
+                    f"exceeds remaining {bucket} budget "
+                    f"(needs {tok}, {remaining} remaining)"
+                ),
+                "tokens": tok,
+                "pinned": False,
+                "bucket": bucket,
+            })
+
+    # Reconcile final compartment allocations so source >= source_used,
+    # checks >= checks_used, and all 6 buckets sum to context_window when
+    # fixed_total <= window.
+    if fixed_total > window:
+        source_alloc = 0
+        checks_alloc = 0
+    elif checks_used > checks_target:
+        checks_alloc = checks_used
+        source_alloc = max(source_used, available_dynamic - checks_alloc)
+    elif source_used > source_target:
+        source_alloc = source_used
+        checks_alloc = max(checks_used, available_dynamic - source_alloc)
+    else:
+        source_alloc = source_target
+        checks_alloc = checks_target
+
+    total_allocated = fixed_total + source_used + checks_used
+    remaining_tokens = max(0, window - total_allocated)
+
+    return ContextAllocation(
+        context_window=window,
+        stable_prefix=stable_prefix,
+        tools=tools,
+        task=task,
+        source=source_alloc,
+        checks=checks_alloc,
+        generation_headroom=generation_headroom,
+        source_used=source_used,
+        checks_used=checks_used,
+        total_allocated=total_allocated,
+        remaining_tokens=remaining_tokens,
+        feasible=feasible,
+        infeasible_reason="; ".join(infeasible_reasons),
+        infeasible_pins=tuple(infeasible_pins),
+        included=tuple(included),
+        omitted=tuple(omitted),
+    )
+
+
+def build_context_inspector(
+    allocation: ContextAllocation | dict[str, Any] | None,
+    *,
+    redact: bool = True,
+) -> dict[str, Any]:
+    """Build a redacted Context Inspector payload (N0-C4).
+
+    Lists ``included`` (``source``, ``reason``, ``tokens``, ``pinned``) and
+    ``omitted`` (``source``, ``reason``, ``tokens``). Every string is
+    unconditionally scrubbed via ``safety.scrub`` / ``security.redact_secrets_in_text``
+    regardless of ``redact``, and hidden reasoning / raw text is never emitted.
+    """
+    _ = redact  # Redaction is unconditional per N0-C4.
+    if allocation is None:
+        return {}
+    data = (
+        allocation.to_dict()
+        if isinstance(allocation, ContextAllocation)
+        else (dict(allocation) if isinstance(allocation, dict) else {})
+    )
+    if not data:
+        return {}
+
+    raw_included = list(data.get("included") or ())[:_MAX_INSPECTOR_ITEMS]
+    raw_omitted = list(data.get("omitted") or ())[:_MAX_INSPECTOR_ITEMS]
+    raw_infeasible = list(data.get("infeasible_pins") or ())[:_MAX_INSPECTOR_ITEMS]
+
+    included_out: list[dict[str, Any]] = []
+    for item in raw_included:
+        if not isinstance(item, dict):
+            continue
+        included_out.append({
+            "source": _scrub_inspector_text(
+                _item_source(item), _MAX_INSPECTOR_SOURCE
+            ) or "unknown",
+            "reason": _scrub_inspector_text(
+                item.get("reason") or "included", _MAX_INSPECTOR_STR
+            ),
+            "tokens": _item_tokens(item),
+            "pinned": bool(item.get("pinned", False)),
+        })
+
+    omitted_out: list[dict[str, Any]] = []
+    for item in raw_omitted:
+        if not isinstance(item, dict):
+            continue
+        omitted_out.append({
+            "source": _scrub_inspector_text(
+                _item_source(item), _MAX_INSPECTOR_SOURCE
+            ) or "unknown",
+            "reason": _scrub_inspector_text(
+                item.get("reason") or "omitted", _MAX_INSPECTOR_STR
+            ),
+            "tokens": _item_tokens(item),
+        })
+
+    infeasible_out: list[dict[str, Any]] = []
+    for item in raw_infeasible:
+        if not isinstance(item, dict):
+            continue
+        infeasible_out.append({
+            "source": _scrub_inspector_text(
+                _item_source(item), _MAX_INSPECTOR_SOURCE
+            ) or "unknown",
+            "tokens": _item_tokens(item),
+            "reason": _scrub_inspector_text(
+                item.get("reason") or "infeasible_pin", _MAX_INSPECTOR_STR
+            ),
+        })
+
+    buckets_raw = data.get("buckets") if isinstance(data.get("buckets"), dict) else data
+    buckets = {
+        "stable_prefix": max(0, int(buckets_raw.get("stable_prefix") or 0)),
+        "tools": max(0, int(buckets_raw.get("tools") or 0)),
+        "task": max(0, int(buckets_raw.get("task") or 0)),
+        "source": max(0, int(buckets_raw.get("source") or 0)),
+        "checks": max(0, int(buckets_raw.get("checks") or 0)),
+        "generation_headroom": max(
+            0, int(buckets_raw.get("generation_headroom") or 0)
+        ),
+    }
+
+    return {
+        "context_window": max(0, int(data.get("context_window") or 0)),
+        "buckets": buckets,
+        "source_used": max(0, int(data.get("source_used") or 0)),
+        "checks_used": max(0, int(data.get("checks_used") or 0)),
+        "total_allocated": max(0, int(data.get("total_allocated") or 0)),
+        "remaining_tokens": max(0, int(data.get("remaining_tokens") or 0)),
+        "feasible": bool(data.get("feasible", True)),
+        "infeasible_reason": _scrub_inspector_text(
+            data.get("infeasible_reason") or "", _MAX_INSPECTOR_STR
+        ),
+        "infeasible_pins": infeasible_out,
+        "included": included_out,
+        "omitted": omitted_out,
+        "redacted": True,
+    }
+
+
+# ---------------------------------------------------------------------------
+# WP-9311 11B: Diagnostic compression, invalidation & rehydration
+# ---------------------------------------------------------------------------
+
+def _normalize_workspace_rev(raw: Any) -> dict[str, Any] | str | int | None:
+    if raw is None or raw == "":
+        return None
+    if hasattr(raw, "to_dict") and callable(raw.to_dict):
+        try:
+            raw = raw.to_dict()
+        except Exception:
+            raw = str(raw)
+    if isinstance(raw, dict):
+        return {
+            "index_generation": int(raw.get("index_generation") or 0),
+            "git_head": str(raw.get("git_head") or "")[:64],
+            "mutation_seq": int(raw.get("mutation_seq") or 0),
+        }
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return str(raw).strip()[:120]
+
+
+def _norm_diag_path(path: str) -> str:
+    norm = str(path or "").strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def compress_diagnostic_ref(
+    text: str,
+    *,
+    path: str = "",
+    line_start: int = 0,
+    line_end: int = 0,
+    content_sha: str = "",
+    workspace_revision: Any = None,
+) -> dict[str, Any]:
+    """Compress raw diagnostic text into a range + SHA-256 reference dict.
+
+    Never stores the full raw diagnostic dump; keeps the file path, normalized
+    1-based line range, ``content_sha``, ``diagnostic_sha`` (SHA-256 of the
+    raw diagnostic text), ``workspace_revision``, byte/line counts, and a
+    bounded scrubbed one-line summary.
+    """
+    raw_text = str(text or "")
+    diag_sha = hashlib.sha256(raw_text.encode("utf-8", "replace")).hexdigest()
+    start = max(0, int(line_start or 0))
+    end = max(0, int(line_end or 0))
+    if start > 0 and end == 0:
+        end = start
+    elif end > 0 and start > end:
+        start, end = end, start
+
+    first_line = ""
+    for line in raw_text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            first_line = stripped
+            break
+    summary = _scrub_inspector_text(first_line, 160)
+
+    return {
+        "kind": "diagnostic_ref",
+        "path": _norm_diag_path(path),
+        "line_start": start,
+        "line_end": end,
+        "content_sha": str(content_sha or "").strip(),
+        "diagnostic_sha": diag_sha,
+        "workspace_revision": _normalize_workspace_rev(workspace_revision),
+        "summary": summary,
+        "raw_bytes": len(raw_text.encode("utf-8", "replace")),
+        "line_count": len(raw_text.splitlines()) if raw_text else 0,
+        "valid": True,
+        "invalidated_reason": "",
+    }
+
+
+def invalidate_diagnostic_ref(
+    ref: dict[str, Any],
+    *,
+    reason: str = "mutated",
+) -> dict[str, Any]:
+    """Return a copy of ``ref`` marked invalid with a scrubbed reason."""
+    out = dict(ref or {})
+    out["valid"] = False
+    out["invalidated_reason"] = _scrub_inspector_text(reason or "mutated", 120)
+    return out
+
+
+def is_diagnostic_ref_valid(
+    ref: dict[str, Any] | None,
+    *,
+    current_content_sha: str | None = None,
+    current_workspace_revision: Any = None,
+) -> bool:
+    """Return ``True`` only when ``ref`` is still valid against current state."""
+    if not isinstance(ref, dict) or ref.get("valid") is False:
+        return False
+    expected_sha = str(ref.get("content_sha") or "").strip()
+    if current_content_sha is not None and expected_sha:
+        if str(current_content_sha).strip() != expected_sha:
+            return False
+    expected_rev = _normalize_workspace_rev(ref.get("workspace_revision"))
+    if current_workspace_revision is not None and expected_rev is not None:
+        if _normalize_workspace_rev(current_workspace_revision) != expected_rev:
+            return False
+    return True
+
+
+def _read_span_for_ref(
+    root: Path,
+    ref: dict[str, Any],
+) -> tuple[bool, str, str, str]:
+    """Safely read file and span text for a diagnostic ref under ``root``."""
+    from . import security
+    rel = str(ref.get("path") or "").strip()
+    if not rel:
+        return False, "", "", ""
+    try:
+        safe = security.resolve_safe_path(root, rel)
+    except (security.SecurityError, OSError, ValueError):
+        return False, "", "", ""
+    if not safe.is_file():
+        return False, "", "", ""
+    try:
+        file_text = safe.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False, "", "", ""
+    file_sha = hashlib.sha256(file_text.encode("utf-8", "replace")).hexdigest()
+    start = max(0, int(ref.get("line_start") or 0))
+    end = max(0, int(ref.get("line_end") or 0))
+    lines = file_text.splitlines()
+    if start > 0 and end >= start:
+        span_lines = lines[start - 1 : end]
+        span_text = "\n".join(span_lines)
+    else:
+        span_text = file_text
+    span_sha = hashlib.sha256(span_text.encode("utf-8", "replace")).hexdigest()
+    return True, file_sha, span_sha, span_text
+
+
+def rehydrate_diagnostic_refs(
+    refs: list[dict[str, Any]] | tuple[dict[str, Any], ...] | "DiagnosticRefStore",
+    *,
+    root: str | Path | None = None,
+    content_shas: dict[str, str] | None = None,
+    current_workspace_revision: Any = None,
+    resolver: Callable[[dict[str, Any]], str] | None = None,
+) -> list[dict[str, Any]]:
+    """Verify compressed diagnostic refs and rehydrate only non-stale entries.
+
+    Invalidates entries whose ``content_sha`` or ``workspace_revision``
+    mutated, and supports rehydration from disk (``root``) or a caller-supplied
+    ``resolver`` after compaction, process restart, or model profile switch.
+    """
+    if isinstance(refs, DiagnosticRefStore):
+        return refs.rehydrate(
+            root=root,
+            content_shas=content_shas,
+            current_workspace_revision=current_workspace_revision,
+            resolver=resolver,
+        )
+
+    root_path = Path(root).expanduser() if root is not None else None
+    norm_shas = {
+        _norm_diag_path(k): str(v or "").strip()
+        for k, v in (content_shas or {}).items()
+    }
+    rehydrated: list[dict[str, Any]] = []
+
+    for raw_ref in refs or ():
+        if not isinstance(raw_ref, dict) or raw_ref.get("valid") is False:
+            continue
+        ref_path = _norm_diag_path(str(raw_ref.get("path") or ""))
+        expected_sha = str(raw_ref.get("content_sha") or "").strip()
+
+        if not is_diagnostic_ref_valid(
+            raw_ref,
+            current_workspace_revision=current_workspace_revision,
+        ):
+            continue
+
+        span_text = ""
+        if ref_path and ref_path in norm_shas:
+            if not is_diagnostic_ref_valid(
+                raw_ref,
+                current_content_sha=norm_shas[ref_path],
+                current_workspace_revision=current_workspace_revision,
+            ):
+                continue
+        elif root_path is not None and ref_path:
+            ok, file_sha, span_sha, span_text = _read_span_for_ref(root_path, raw_ref)
+            if not ok:
+                continue
+            if expected_sha and expected_sha not in (file_sha, span_sha):
+                continue
+
+        entry = dict(raw_ref)
+        entry["rehydrated"] = True
+        if resolver is not None:
+            resolved = resolver(dict(raw_ref))
+            if resolved is None:
+                continue
+            entry["rehydrated_text"] = str(resolved)
+        elif span_text:
+            entry["rehydrated_text"] = span_text
+        rehydrated.append(entry)
+
+    return rehydrated
+
+
+class DiagnosticRefStore:
+    """Serializable store of compressed diagnostic references across compaction,
+    process restart, and model profile switches."""
+
+    def __init__(self, refs: list[dict[str, Any]] | None = None) -> None:
+        self._refs: list[dict[str, Any]] = [
+            dict(r) for r in (refs or ()) if isinstance(r, dict)
+        ]
+
+    @property
+    def refs(self) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._refs]
+
+    def add(
+        self,
+        text: str,
+        *,
+        path: str = "",
+        line_start: int = 0,
+        line_end: int = 0,
+        content_sha: str = "",
+        workspace_revision: Any = None,
+    ) -> dict[str, Any]:
+        ref = compress_diagnostic_ref(
+            text,
+            path=path,
+            line_start=line_start,
+            line_end=line_end,
+            content_sha=content_sha,
+            workspace_revision=workspace_revision,
+        )
+        self._refs.append(ref)
+        return dict(ref)
+
+    def invalidate(
+        self,
+        *,
+        path: str = "",
+        content_sha: str | None = None,
+        workspace_revision: Any = None,
+        reason: str = "",
+    ) -> int:
+        target_path = _norm_diag_path(path) if path else ""
+        count = 0
+        updated: list[dict[str, Any]] = []
+        for ref in self._refs:
+            if ref.get("valid") is False:
+                updated.append(ref)
+                continue
+            ref_path = _norm_diag_path(str(ref.get("path") or ""))
+            if target_path and ref_path != target_path:
+                updated.append(ref)
+                continue
+            # Explicit path mutation invalidation when neither sha nor rev passed.
+            if target_path and content_sha is None and workspace_revision is None:
+                updated.append(
+                    invalidate_diagnostic_ref(
+                        ref, reason=reason or "path_mutated"
+                    )
+                )
+                count += 1
+                continue
+            if not is_diagnostic_ref_valid(
+                ref,
+                current_content_sha=content_sha,
+                current_workspace_revision=workspace_revision,
+            ):
+                why = reason
+                if not why:
+                    if (
+                        content_sha is not None
+                        and ref.get("content_sha")
+                        and str(content_sha).strip() != str(ref.get("content_sha")).strip()
+                    ):
+                        why = "content_sha_mutated"
+                    else:
+                        why = "workspace_revision_mutated"
+                updated.append(invalidate_diagnostic_ref(ref, reason=why))
+                count += 1
+            else:
+                updated.append(ref)
+        self._refs = updated
+        return count
+
+    def valid_refs(
+        self,
+        *,
+        content_shas: dict[str, str] | None = None,
+        current_workspace_revision: Any = None,
+    ) -> list[dict[str, Any]]:
+        norm_shas = {
+            _norm_diag_path(k): str(v or "").strip()
+            for k, v in (content_shas or {}).items()
+        }
+        out: list[dict[str, Any]] = []
+        for ref in self._refs:
+            ref_path = _norm_diag_path(str(ref.get("path") or ""))
+            curr_sha = norm_shas.get(ref_path)
+            if is_diagnostic_ref_valid(
+                ref,
+                current_content_sha=curr_sha,
+                current_workspace_revision=current_workspace_revision,
+            ):
+                out.append(dict(ref))
+        return out
+
+    def rehydrate(
+        self,
+        *,
+        root: str | Path | None = None,
+        content_shas: dict[str, str] | None = None,
+        current_workspace_revision: Any = None,
+        resolver: Callable[[dict[str, Any]], str] | None = None,
+    ) -> list[dict[str, Any]]:
+        root_path = Path(root).expanduser() if root is not None else None
+        norm_shas = {
+            _norm_diag_path(k): str(v or "").strip()
+            for k, v in (content_shas or {}).items()
+        }
+        rehydrated: list[dict[str, Any]] = []
+        updated: list[dict[str, Any]] = []
+
+        for ref in self._refs:
+            if ref.get("valid") is False:
+                updated.append(ref)
+                continue
+            ref_path = _norm_diag_path(str(ref.get("path") or ""))
+            expected_sha = str(ref.get("content_sha") or "").strip()
+
+            if not is_diagnostic_ref_valid(
+                ref,
+                current_workspace_revision=current_workspace_revision,
+            ):
+                updated.append(
+                    invalidate_diagnostic_ref(ref, reason="workspace_revision_mutated")
+                )
+                continue
+
+            span_text = ""
+            if ref_path and ref_path in norm_shas:
+                if not is_diagnostic_ref_valid(
+                    ref,
+                    current_content_sha=norm_shas[ref_path],
+                    current_workspace_revision=current_workspace_revision,
+                ):
+                    updated.append(
+                        invalidate_diagnostic_ref(ref, reason="content_sha_mutated")
+                    )
+                    continue
+            elif root_path is not None and ref_path:
+                ok, file_sha, span_sha, span_text = _read_span_for_ref(root_path, ref)
+                if not ok:
+                    updated.append(
+                        invalidate_diagnostic_ref(ref, reason="source_unavailable")
+                    )
+                    continue
+                if expected_sha and expected_sha not in (file_sha, span_sha):
+                    updated.append(
+                        invalidate_diagnostic_ref(ref, reason="content_sha_mutated")
+                    )
+                    continue
+
+            updated.append(ref)
+            entry = dict(ref)
+            entry["rehydrated"] = True
+            if resolver is not None:
+                resolved = resolver(dict(ref))
+                if resolved is None:
+                    continue
+                entry["rehydrated_text"] = str(resolved)
+            elif span_text:
+                entry["rehydrated_text"] = span_text
+            rehydrated.append(entry)
+
+        self._refs = updated
+        return rehydrated
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"version": 1, "refs": [dict(r) for r in self._refs]}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "DiagnosticRefStore":
+        if not isinstance(data, dict):
+            return cls()
+        return cls(list(data.get("refs") or ()))
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), sort_keys=True, ensure_ascii=False)
+
+    @classmethod
+    def from_json(cls, raw: str) -> "DiagnosticRefStore":
+        data = json.loads(raw) if raw else {}
+        return cls.from_dict(data if isinstance(data, dict) else {})

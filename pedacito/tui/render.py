@@ -11,16 +11,153 @@ from .. import modelcard
 from .. import personas as personas_mod
 from .. import roles as roles_mod
 from .. import servers as servers_mod
-from .common import MAX_PROMPT_ROWS, _HIDE_CURSOR, _HOME, _PLAN_RE, _SHOW_CURSOR, _SYNC_OFF, _SYNC_ON, _active_label, _as_float, _as_int, _compact_tokens, _display_width, _ellipsis_visible, _fit, _headless_rows, _meter, _truncate_visible, _untrusted_text, _wrap_ansi_text, sr_encode, sr_rows, sr_tag
-from .diff import style_unified_diff_line
+from .. import themes as themes_mod
+from .common import MAX_PROMPT_ROWS, _CLEAR, _HIDE_CURSOR, _HOME, _PLAN_RE, _SHOW_CURSOR, _SYNC_OFF, _SYNC_ON, _active_label, _as_float, _as_int, _char_width, _compact_tokens, _display_width, _headless_rows, _meter, _untrusted_text, _wrap_ansi_text, sr_encode, sr_plain, sr_rows, sr_tag
+from .diff import apply_semantic_style, resolve_semantic_style, style_unified_diff_line
 
 # Scripted (--headless) rows wrap at --width when one is given, else at this
 # fixed width, so a piped run prints the same lines wherever it runs.
 _HEADLESS_WIDTH = 120
 _RENDER_LOCK_INIT = threading.Lock()
 _EMPTY_GIT_STATE = {"branch": "", "dirty": [], "untracked": [], "conflicts": []}
+_ANSI_SGR_RE = re.compile(r"\x1b\[([0-9;]*)m")
+_ANSI_TOKEN_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def _split_clusters(text: str) -> list[tuple[str, int, int, int]]:
+    """Split plain `text` into grapheme-safe `(cluster, cell_w, start, end)`."""
+    s = str(text or "")
+    clusters: list[tuple[str, int, int, int]] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        cw = _char_width(ch)
+        if cw == 0 and clusters:
+            p_str, p_w, p_start, _p_end = clusters[-1]
+            clusters[-1] = (p_str + ch, p_w, p_start, i + 1)
+        else:
+            clusters.append((ch, cw, i, i + 1))
+        i += 1
+    return clusters
+
+
+def _clip_cell(text: str, width: int) -> str:
+    """Clip `text` to at most `width` terminal cells without splitting ANSI
+    escapes, wide/CJK characters, or detaching combining marks."""
+    width = max(0, int(width))
+    s = str(text or "")
+    if width == 0:
+        return ""
+    out: list[str] = []
+    used = 0
+    i = 0
+    n = len(s)
+    dropped_any = False
+    while i < n:
+        match = _ANSI_TOKEN_RE.match(s, i)
+        if match:
+            out.append(match.group(0))
+            i = match.end()
+            continue
+        ch = s[i]
+        cw = _char_width(ch)
+        if cw == 0:
+            # Attach combining marks to the preceding kept character.
+            if not dropped_any:
+                out.append(ch)
+            i += 1
+            continue
+        if used + cw > width:
+            dropped_any = True
+            break
+        out.append(ch)
+        used += cw
+        i += 1
+    result = "".join(out)
+    if "\x1b[" in result and not result.endswith("\x1b[0m"):
+        result += "\x1b[0m"
+    return result
+
+
+def _ellipsis_cell(text: str, width: int) -> str:
+    """Cell-aware truncation with trailing ellipsis when clipped."""
+    width = max(0, int(width))
+    s = str(text or "")
+    if _display_width(s) <= width:
+        return s
+    if width <= 0:
+        return ""
+    if width == 1:
+        return "\u2026"
+    return _clip_cell(s, width - 1) + "\u2026"
+
+
+def _fit_cell(text: str, width: int) -> str:
+    """Truncate (cell/combining-mark/ANSI aware) and pad to `width` cells."""
+    width = max(0, int(width))
+    cut = _clip_cell(str(text or ""), width)
+    pad = width - _display_width(cut)
+    return cut + (" " * max(0, pad))
+
+
+def _slice_cell_window(text: str, cursor_pos: int,
+                       avail_cells: int) -> tuple[str, int, int]:
+    """Slice plain `text` around `cursor_pos` to fit `avail_cells` columns.
+
+    Preserves combining marks attached to their base character and never
+    splits wide/CJK glyphs. Returns `(shown, view_start_char, cursor_cells)`.
+    """
+    avail = max(1, int(avail_cells))
+    s = str(text or "")
+    cursor = max(0, min(int(cursor_pos), len(s)))
+    clusters = _split_clusters(s)
+    if not clusters:
+        return "", 0, 0
+    total_w = sum(c[1] for c in clusters)
+    # Find cluster boundary index for cursor_pos.
+    cursor_ci = len(clusters)
+    for idx, (_cstr, _cw, start_c, end_c) in enumerate(clusters):
+        if cursor <= start_c:
+            cursor_ci = idx
+            break
+        if start_c < cursor < end_c:
+            cursor_ci = idx + 1
+            break
+    if total_w <= avail:
+        return s, 0, sum(c[1] for c in clusters[:cursor_ci])
+
+    end_ci = min(len(clusters), cursor_ci + (1 if cursor_ci < len(clusters) else 0))
+    if end_ci == 0:
+        end_ci = 1
+    used = 0
+    start_ci = end_ci
+    while start_ci > 0:
+        w = clusters[start_ci - 1][1]
+        if used + w > avail and start_ci < end_ci:
+            break
+        if used + w > avail:
+            # Even a single 2-cell glyph exceeds 1-col terminal; keep empty.
+            return "", clusters[start_ci - 1][2], 0
+        used += w
+        start_ci -= 1
+    while end_ci < len(clusters):
+        w = clusters[end_ci][1]
+        if used + w > avail:
+            break
+        used += w
+        end_ci += 1
+    # If cursor is right at end_ci and we have trailing room, keep it visible;
+    # if cursor_ci > end_ci (e.g. narrow 1-cell window on 2-cell glyph), clamp.
+    shown = "".join(c[0] for c in clusters[start_ci:end_ci])
+    view_start = clusters[start_ci][2] if start_ci < len(clusters) else len(s)
+    c_cells = sum(c[1] for c in clusters[start_ci:min(cursor_ci, end_ci)])
+    return shown, view_start, c_cells
 
 _HINT_PRIORITY_TOKENS = (
+    ("esc/ctrl+c", 110), ("esc/strg+c", 110), ("échap/ctrl+c", 110),
+    ("y/s/a/n", 110), ("cancel", 108), ("cancelar", 108),
+    ("annuler", 108), ("abbrechen", 108), ("中断", 108), ("取消", 108),
     ("/quit", 100), ("/exit", 100), ("/salir", 100),
     ("/help", 95), ("/ayuda", 95),
     ("f3", 90), ("[en|es]", 90), ("[en|es]", 90),
@@ -70,11 +207,11 @@ def _fence_closes(raw: str, char: str, length: int) -> bool:
 
 def _responsive_hint_bar(hint: str, width: int) -> str:
     """Fit the localized key-hint bar by dropping low-priority hints first so
-    F3 / S+Tab / /help / /quit are never silently clipped."""
+    cancel/decision cues and F3 / S+Tab / /help / /quit are never clipped."""
     width = max(1, int(width))
     parts = [p.strip() for p in str(hint or "").split(" | ") if p.strip()]
     if not parts:
-        return _ellipsis_visible(str(hint or ""), width)
+        return _ellipsis_cell(str(hint or ""), width)
     selected = list(parts)
     sep = " | "
 
@@ -90,7 +227,7 @@ def _responsive_hint_bar(hint: str, width: int) -> str:
         if len(selected) == 1:
             break
         selected.pop(drop_i)
-    return _ellipsis_visible(joined(selected), width)
+    return _ellipsis_cell(joined(selected), width)
 
 
 class RenderMixin:
@@ -122,6 +259,120 @@ class RenderMixin:
         if val == key:
             return default.format(**kw) if kw else default
         return val
+
+    def _truecolor_on(self) -> bool:
+        val = getattr(self, "truecolor", None)
+        if val is not None:
+            return bool(val)
+        return True
+
+    def _is_high_contrast(self) -> bool:
+        return bool(
+            getattr(self, "theme_name", "") in (
+                "high_contrast_dark", "high_contrast_light")
+        )
+
+    def _theme_roles(self) -> dict[str, str]:
+        theme = getattr(self, "theme", None)
+        if not isinstance(theme, dict):
+            theme = dict(themes_mod.BUILTIN_THEMES[themes_mod.DEFAULT_THEME])
+        try:
+            return themes_mod.derive_theme_roles(
+                theme, high_contrast=self._is_high_contrast())
+        except Exception:
+            return themes_mod.derive_theme_roles(
+                themes_mod.BUILTIN_THEMES[themes_mod.DEFAULT_THEME])
+
+    def _surface_bg_hex(self, token: str = "bg") -> str:
+        theme = getattr(self, "theme", None) or themes_mod.BUILTIN_THEMES[
+            themes_mod.DEFAULT_THEME]
+        return str(theme.get(token) or theme.get("bg") or "#0d1117")
+
+    def _paint_theme_bg(self) -> bool:
+        """True in full-screen interactive color mode unless inherited bg."""
+        colors_on = getattr(self, "_colors_on", None)
+        if callable(colors_on) and not colors_on():
+            return False
+        if getattr(self, "screen_reader", False):
+            return False
+        if not getattr(self, "interactive", False):
+            return False
+        return not bool(getattr(self, "inherit_background", False))
+
+    def _paint_surface(self, text: str, width: int, *,
+                       bg_token: str = "bg",
+                       fg_token: str = "text") -> str:
+        """Pad `text` to `width` cells and paint matching theme bg/fg through
+        row padding and any nested SGR resets (`\\x1b[0m`)."""
+        fitted = _fit_cell(text, width)
+        if not self._paint_theme_bg():
+            return fitted
+        tc = self._truecolor_on()
+        bg_hex = self._surface_bg_hex(bg_token)
+        spec = resolve_semantic_style(
+            fg_token, theme=getattr(self, "theme", None),
+            roles=self._theme_roles(), bg=bg_hex,
+            truecolor=tc, high_contrast=self._is_high_contrast())
+        if tc:
+            bg_sgr = themes_mod.ansi_bg(bg_hex, truecolor=True)
+            fg_sgr = themes_mod.ansi_fg(spec["fg"], truecolor=True)
+        else:
+            bg_idx = themes_mod.nearest_ansi256(bg_hex)
+            bg_sgr = f"\x1b[48;5;{bg_idx}m"
+            fg_sgr = f"\x1b[38;5;{spec['ansi256_idx']}m"
+        base_sgr = bg_sgr + fg_sgr
+
+        # Re-apply base_sgr after any nested reset that is not at the very end.
+        out: list[str] = [base_sgr]
+        pos = 0
+        n = len(fitted)
+        ended_with_reset = False
+        for m in _ANSI_SGR_RE.finditer(fitted):
+            out.append(fitted[pos:m.start()])
+            params = m.group(1)
+            seq = m.group(0)
+            is_end = m.end() == n
+            if params in ("", "0"):
+                if is_end:
+                    out.append("\x1b[0m")
+                    ended_with_reset = True
+                else:
+                    out.append("\x1b[0m" + base_sgr)
+            else:
+                parts = params.split(";")
+                if parts[0] == "0" and len(parts) > 1:
+                    out.append("\x1b[0m" + base_sgr + "\x1b[" + ";".join(parts[1:]) + "m")
+                else:
+                    out.append(seq)
+            pos = m.end()
+        if pos < n:
+            out.append(fitted[pos:])
+        if not ended_with_reset:
+            out.append("\x1b[0m")
+        return "".join(out)
+
+    def _diff_style_kwargs(self, *, bg_token: str = "bg") -> dict:
+        return {
+            "color": bool(self._colors_on()),
+            "theme": getattr(self, "theme", None),
+            "roles": self._theme_roles(),
+            "truecolor": self._truecolor_on(),
+            "bg": self._surface_bg_hex(bg_token),
+            "high_contrast": self._is_high_contrast(),
+        }
+
+    def _style_semantic(self, text: str, role: str, *, bold: bool = False,
+                        underline: bool = False, bg_token: str = "bg") -> str:
+        if not self._colors_on():
+            return str(text)
+        return apply_semantic_style(
+            str(text), role,
+            theme=getattr(self, "theme", None),
+            roles=self._theme_roles(),
+            truecolor=self._truecolor_on(),
+            bg=self._surface_bg_hex(bg_token),
+            high_contrast=self._is_high_contrast(),
+            bold=bold, underline=underline)
 
     # --- telemetry ---------------------------------------------------------
     def telemetry(self) -> dict:
@@ -251,9 +502,23 @@ class RenderMixin:
             pct = self.telemetry()["context_utilization_pct"]
         return _meter(pct, width)[0]
 
-    def telemetry_lines(self, width: int | None = None) -> list[str]:
-        """The two footer rows, before line fitting."""
-        width = width or self._size()[0]
+    def _footer_row_count(self, height: int | None = None) -> int:
+        h = height if height is not None else self._size()[1]
+        if int(h) < 15:
+            return 1
+        if (getattr(self, "interactive", False)
+                and not getattr(self, "screen_reader", False)
+                and int(h) >= 20):
+            return 3
+        return 2
+
+    def telemetry_lines(self, width: int | None = None,
+                        height: int | None = None) -> list[str]:
+        """The footer rows, scaled by viewport width and height."""
+        def_w, def_h = self._size()
+        width = width or def_w
+        height = height or def_h
+        footer_rows = self._footer_row_count(height)
         t = self.telemetry()
         pct = t["context_utilization_pct"]
         bar, _color, state = _meter(pct, 16)
@@ -289,6 +554,12 @@ class RenderMixin:
         folds_label = label(self._tt("tui.footer.folds", "Folds:"))
         active_label_t = label(self._tt("tui.footer.active", "Active:"))
 
+        if footer_rows == 1:
+            line1 = (f"{ctx_label} {pct:.1f}%{state_note} | "
+                     f"{turn_label} +{prompt:,}/+{completion:,} | "
+                     f"{active_text}")
+            return [line1]
+
         if width >= 120:
             line1 = (
                 f"{ctx_label} {painted} {prompt:,} / {context:,} "
@@ -314,10 +585,7 @@ class RenderMixin:
                      f"{_compact_tokens(t['session_completion_tokens'])} | "
                      f"{kv_short} {cache:.0f}% | {active_text}")
         lines = [line1, line2]
-        # ARCH-27: a third footer row for the interactive TUI only — live
-        # cross-platform hardware VRAM/RAM plus TTFT / prefill / decode speed
-        # and cache-write tokens. Scripted output keeps the exact 2-row footer.
-        if getattr(self, "interactive", False) and not getattr(self, "screen_reader", False):
+        if footer_rows >= 3:
             lines.append(self._hardware_perf_line(t, width))
         return lines
 
@@ -513,10 +781,10 @@ class RenderMixin:
                 cur_w = _display_width(item["text"])
                 target = max(int(item.get("min_width", 0)),
                              cur_w - max(1, excess))
-                new_text = _ellipsis_visible(item["text"], target)
+                new_text = _ellipsis_cell(item["text"], target)
                 if _display_width(new_text) >= cur_w:
                     target = max(1, cur_w - 1)
-                    new_text = _ellipsis_visible(item["text"], target)
+                    new_text = _ellipsis_cell(item["text"], target)
                 item["text"] = new_text
                 continue
             droppable = [item for item in segs if not item.get("fixed")]
@@ -527,10 +795,11 @@ class RenderMixin:
             segs.remove(victim)
 
         line = sep.join(item["text"] for item in segs)
-        return _ellipsis_visible(line, width)
+        return _ellipsis_cell(line, width)
 
     def header_lines(self, width: int | None = None) -> list[str]:
         width = width or self._size()[0]
+        layout = self._layout_metrics(width=width)
         profile = self.profile
         model = str(getattr(self.cfg, "model", "") or "?")
         badge = self._calibration_badge()
@@ -545,7 +814,9 @@ class RenderMixin:
                                        False) else "ON (local only)")
         else:
             routing = "OFF"
-        sidebar = "on" if (self.sidebar and width >= 100) else "off"
+        right_mode = layout["right_mode"]
+        sidebar = ("diff" if right_mode == "diff"
+                   else "on" if right_mode == "sidebar" else "off")
         project = self.root.name or str(self.root)
         brand = self._style(" pdc tui", "accent", bold=True)
         profile_text = self._style(profile, "accent")
@@ -580,40 +851,77 @@ class RenderMixin:
             mode_label,
             "warning" if permission_mode == "plan" else "muted",
             bold=permission_mode == "plan")
-        line1 = self._compose_header_line([
+        modal_ready = getattr(self, "_modal_ready", None)
+        has_approval = bool(
+            getattr(self, "_perm_waiting", False)
+            or getattr(self, "_prompt_banner", "")
+            or (modal_ready is not None and modal_ready.is_set())
+        )
+        is_running = bool(getattr(self, "_task_running", False))
+        line1_segs = [
             {"id": "brand", "text": brand, "priority": 100, "fixed": True},
+        ]
+        if has_approval:
+            app_lbl = self._tt("tui.header.approval", "[APPROVAL]")
+            line1_segs.append({
+                "id": "state",
+                "text": self._style(app_lbl, "danger", bold=True),
+                "priority": 98,
+                "fixed": True,
+            })
+        elif is_running:
+            run_lbl = self._tt("tui.header.running", "[RUNNING]")
+            line1_segs.append({
+                "id": "state",
+                "text": self._style(run_lbl, "warning", bold=True),
+                "priority": 95,
+                "fixed": True,
+            })
+        line1_segs.extend([
             {"id": "project", "text": project_text, "priority": 35,
              "flex": True, "min_width": 4},
             {"id": "profile", "text": profile_seg, "priority": 55,
              "flex": True,
-             "min_width": max(10, _display_width(line1_profile + ":") + 3)},
-            {"id": "model", "text": model_seg, "priority": 65,
+             "min_width": _display_width(line1_profile + ": ") + 11},
+            {"id": "model", "text": model_seg, "priority": 75,
              "flex": True,
              "min_width": max(12, _display_width(line1_model + ":") + 4)},
             {"id": "badge", "text": badge_text, "priority": 40},
             {"id": "mode", "text": mode_seg, "priority": 100, "fixed": True},
-        ], width)
+        ])
+        line1 = self._compose_header_line(line1_segs, width)
 
         line2_parts = [
             {"id": "auto", "text": (f"{self._style(line2_auto_route + ':', 'muted')} "
                                     f"{self._style(routing, 'success' if routing.startswith('ON') else 'muted')}"),
-             "priority": 60},
+             "priority": 55},
             {"id": "scout", "text": (f"{self._style(line2_scout + ':', 'muted')} "
                                      f"{self._style(scout, 'text')}"),
-             "priority": 30},
+             "priority": 25},
             {"id": "git", "text": (f"{self._style('git:', 'muted')} "
                                    f"{self._style(branch + ('*' if dirty else ''), 'warning' if dirty else 'text')}"),
              "priority": 80},
             {"id": "sidebar", "text": (f"{self._style(line2_sidebar + ':', 'muted')} "
                                        f"{self._style(sidebar, 'text')}"),
-             "priority": 75},
+             "priority": 78},
             {"id": "chat", "text": (f"{self._style('chat:', 'muted')} "
                                     f"{self._style('[' + str(getattr(self, 'chat_mode', 'auto-route')) + ']', 'accent')}"),
-             "priority": 58},
+             "priority": 84},
             {"id": "lang", "text": (f"{self._style(lang_label + ':', 'muted')} "
                                     f"{self._style(lang_pill, 'accent')}"),
              "priority": 70},
         ]
+        cur_task = str(getattr(self, "_current_task_text", "") or "").strip()
+        if cur_task:
+            task_lbl = self._tt("tui.header.task", "task")
+            line2_parts.append({
+                "id": "task",
+                "text": (f"{self._style(task_lbl + ':', 'muted')} "
+                         f"{self._style(cur_task, 'text')}"),
+                "priority": 89 if (is_running or width < 100) else 65,
+                "flex": True,
+                "min_width": max(10, _display_width(task_lbl + ":") + 5),
+            })
         if self.pending_images:
             img_label = i18n.t("tui.header.images",
                                lang=self.lang,
@@ -764,44 +1072,87 @@ class RenderMixin:
                 visible = [pill]
         return visible
 
-    # --- geometry ----------------------------------------------------------
+    # --- geometry (unified single calculation) -----------------------------
+    def _layout_metrics(self, width: int | None = None,
+                        height: int | None = None,
+                        *, sidebar: bool | None = None) -> dict:
+        """Single source of truth for side-pane painting, header state,
+        mouse hit-testing, scrolling and cursor positioning."""
+        def_w, def_h = self._size()
+        w = max(40, int(width if width else def_w))
+        h = max(12, int(height if height else def_h))
+        show_diff = bool(getattr(self, "diff_pane_open", False)) and w >= 100
+        want_sidebar = (bool(getattr(self, "sidebar", True))
+                        if sidebar is None else bool(sidebar))
+        show_sidebar = want_sidebar and w >= 100 and not show_diff
+        right_mode = ("diff" if show_diff
+                      else "sidebar" if show_sidebar else "none")
+        if right_mode == "diff":
+            side_width = max(48, w // 2)
+        elif right_mode == "sidebar":
+            side_width = min(46, max(32, w // 3))
+        else:
+            side_width = 0
+        left_width = (w - side_width - 1) if right_mode != "none" else w
+        header_rows = 2
+        footer_rows = self._footer_row_count(h)
+        hint_rows = 1
+        max_prompt_rows = max(
+            1, min(MAX_PROMPT_ROWS,
+                   h - header_rows - footer_rows - hint_rows - 2))
+        prompt_rows = self._prompt_row_count(h, max_rows=max_prompt_rows)
+        body_height = max(
+            2, h - header_rows - footer_rows - hint_rows - prompt_rows)
+        body_top = header_rows + 1
+        body_bottom = body_top + body_height - 1
+        return {
+            "width": w,
+            "height": h,
+            "show_diff": show_diff,
+            "show_sidebar": show_sidebar,
+            "right_mode": right_mode,
+            "side_width": side_width,
+            "left_width": left_width,
+            "transcript_width": max(1, left_width - 1),
+            "side_inner_width": max(10, side_width - 1) if side_width else 0,
+            "header_rows": header_rows,
+            "footer_rows": footer_rows,
+            "hint_rows": hint_rows,
+            "max_prompt_rows": max_prompt_rows,
+            "prompt_rows": prompt_rows,
+            "body_height": body_height,
+            "body_top": body_top,
+            "body_bottom": body_bottom,
+            "transcript_viewport_height": max(1, body_height - 1),
+            "prompt_top": max(1, h - prompt_rows + 1),
+            "divider_col": (left_width + 1) if right_mode != "none" else 0,
+            "side_col_start": (left_width + 2) if right_mode != "none" else 0,
+        }
+
     def _show_sidebar(self, width: int | None = None) -> bool:
-        width = width if width is not None else self._size()[0]
-        return bool(self.sidebar and width >= 100)
+        return bool(self._layout_metrics(width=width)["show_sidebar"])
 
     def _transcript_width(self, width: int | None = None,
                           *, sidebar: bool | None = None) -> int:
-        width = width if width is not None else self._size()[0]
-        show_diff = bool(getattr(self, "diff_pane_open", False)) and width >= 100
-        show_sidebar = (getattr(self, "sidebar", True)
-                        if sidebar is None else bool(sidebar))
-        show_sidebar = show_sidebar and width >= 100 and not show_diff
-        if show_sidebar or show_diff:
-            side_width = (max(48, width // 2) if show_diff
-                          else min(46, max(32, width // 3)))
-            left_width = width - side_width - 1
-            return max(1, left_width - 1)
-        return max(1, width - 1)
+        return int(self._layout_metrics(
+            width=width, sidebar=sidebar)["transcript_width"])
 
-    def _prompt_row_count(self, height: int | None = None) -> int:
+    def _prompt_row_count(self, height: int | None = None,
+                          *, max_rows: int | None = None) -> int:
         if "\n" not in self.input_buf:
             return 1
-        h = height if height is not None else self._size()[1]
-        max_rows = max(1, min(MAX_PROMPT_ROWS, int(h) - 7))
-        return min(max_rows, self.input_buf.count("\n") + 1)
+        if max_rows is None:
+            h = max(12, int(height if height is not None else self._size()[1]))
+            footer_rows = self._footer_row_count(h)
+            max_rows = max(1, min(MAX_PROMPT_ROWS, h - 2 - footer_rows - 3))
+        return min(max(1, int(max_rows)), self.input_buf.count("\n") + 1)
 
     def _body_height(self, height: int | None = None) -> int:
-        height = height if height is not None else self._size()[1]
-        header = 2
-        # Matches `telemetry_lines`: the interactive TUI has a 3rd footer row
-        # (hardware + perf), scripted/screen-reader output keeps 2.
-        footer = 3 if (self.interactive
-                       and not getattr(self, "screen_reader", False)) else 2
-        prompt_rows = self._prompt_row_count(height)
-        return max(2, height - header - footer - 1 - prompt_rows)
+        return int(self._layout_metrics(height=height)["body_height"])
 
     def _transcript_viewport_height(self, height: int | None = None) -> int:
-        return max(1, self._body_height(height) - 1)
+        return int(self._layout_metrics(
+            height=height)["transcript_viewport_height"])
 
     # --- tool cards --------------------------------------------------------
     def _format_tool_card_summary(self, card: dict) -> str:
@@ -909,7 +1260,7 @@ class RenderMixin:
             in_fence = False
             fence_char = ""
             fence_len = 0
-            colors_on = self._colors_on()
+            diff_kw = self._diff_style_kwargs(bg_token="bg")
             w_lim = max(1, width)
             for raw in body.splitlines() or [""]:
                 if not fence_char:
@@ -927,7 +1278,7 @@ class RenderMixin:
                 if in_fence:
                     # A fenced diff line can still be styled normally below.
                     pass
-                styled = style_unified_diff_line("  " + raw, color=colors_on)
+                styled = style_unified_diff_line("  " + raw, **diff_kw)
                 chunks.extend(_wrap_ansi_text(
                     styled, w_lim, subsequent_indent="    "))
             return chunks
@@ -996,14 +1347,14 @@ class RenderMixin:
                     continue
                 if in_diff_fence:
                     styled = style_unified_diff_line(
-                        gutter + raw, color=self._colors_on())
+                        gutter + raw, **self._diff_style_kwargs(bg_token="bg"))
                     chunks.extend(_wrap_ansi_text(
                         styled, max(1, width),
                         subsequent_indent=gutter + "  "))
                     continue
             if in_diff_fence:
                 styled = style_unified_diff_line(
-                    gutter + raw, color=self._colors_on())
+                    gutter + raw, **self._diff_style_kwargs(bg_token="bg"))
                 chunks.extend(_wrap_ansi_text(
                     styled, max(1, width),
                     subsequent_indent=gutter + "  "))
@@ -1022,7 +1373,7 @@ class RenderMixin:
             )
             if is_inline_diff:
                 styled = style_unified_diff_line(
-                    gutter + raw, color=self._colors_on())
+                    gutter + raw, **self._diff_style_kwargs(bg_token="bg"))
                 chunks.extend(_wrap_ansi_text(
                     styled, max(1, width),
                     subsequent_indent=gutter + "  "))
@@ -1058,24 +1409,36 @@ class RenderMixin:
 
     def _markdown_inline(self, text: str) -> str:
         """Minimal clean-ANSI Markdown styling (TUI-06/F-07): bold, inline
-        code, ATX headings and fenced-code headers. No styling when color is
-        off, so headless/screen-reader output stays byte-clean."""
+        code, ATX headings and fenced-code headers via semantic theme roles.
+        No styling when color is off, so headless/screen-reader output stays
+        byte-clean."""
         if not self._colors_on():
             return text
         # Fenced code delimiter: ```lang, ~~~, or 4+ backtick/tilde fences.
         m = re.match(r"^(\s*(?:`{3,}|~{3,}))(.*)$", text)
         if m:
-            return ("\x1b[36m" + m.group(1) + m.group(2) + "\x1b[0m")
+            return self._style_semantic(
+                m.group(1) + m.group(2), "cyan", bg_token="bg")
         # ATX heading (#, ##, ### ...)
         hm = re.match(r"^(\s{0,3})(#{1,6}\s+)(.*)$", text)
         if hm:
-            return (hm.group(1) + "\x1b[1m" + hm.group(2) + hm.group(3)
-                    + "\x1b[0m")
-        out = re.sub(r"\*\*([^*\n]+)\*\*", "\x1b[1m\\1\x1b[0m", text)
-        out = re.sub(r"`([^`\n]+)`", "\x1b[36m\\1\x1b[0m", out)
+            return hm.group(1) + self._style_semantic(
+                hm.group(2) + hm.group(3), "text", bold=True, bg_token="bg")
+        out = re.sub(
+            r"\*\*([^*\n]+)\*\*",
+            lambda mm: self._style_semantic(
+                mm.group(1), "text", bold=True, bg_token="bg"),
+            text)
+        out = re.sub(
+            r"`([^`\n]+)`",
+            lambda mm: self._style_semantic(
+                mm.group(1), "cyan", bg_token="bg"),
+            out)
         return out
 
-    def _all_transcript_rows(self, width: int | None = None) -> list[str]:
+    def _all_transcript_rows_indexed(
+        self, width: int | None = None
+    ) -> tuple[list[str], list[tuple[int, int]]]:
         width = width if width is not None else self._transcript_width()
         transcript = list(getattr(self, "transcript", ()) or ())
         if not transcript:
@@ -1087,8 +1450,9 @@ class RenderMixin:
         else:
             source = transcript
         rows: list[str] = []
+        owners: list[tuple[int, int]] = []
         prev_kind: str | None = None
-        for kind, text in source:
+        for entry_idx, (kind, text) in enumerate(source):
             block = self._wrap_transcript_line(kind, text, width)
             if not block:
                 continue
@@ -1098,10 +1462,14 @@ class RenderMixin:
             )
             if need_sep and rows and rows[-1].strip():
                 rows.append("")
-            rows.extend(block)
+                owners.append((entry_idx, 0))
+            for sub_idx, b_row in enumerate(block):
+                rows.append(b_row)
+                owners.append((entry_idx, sub_idx))
             prev_kind = kind
         # TUI-03: live streaming — delta_content renders into the active
         # assistant entry and delta_reasoning into a collapsible block.
+        live_idx = len(source)
         if (getattr(self, "_live_active", False)
                 and (getattr(self, "_live_content", "")
                      or getattr(self, "_live_reasoning", ""))):
@@ -1109,69 +1477,114 @@ class RenderMixin:
             content = getattr(self, "_live_content", "")
             if rows and rows[-1].strip():
                 rows.append("")
+                owners.append((live_idx, 0))
+            sub_cursor = 0
             if reasoning:
                 if getattr(self, "_live_reasoning_expanded", False):
-                    rows.extend(self._wrap_transcript_line(
-                        "reasoning", reasoning, width))
+                    r_block = self._wrap_transcript_line(
+                        "reasoning", reasoning, width)
                 else:
-                    rows.append(self._style(
+                    r_block = [self._style(
                         f"  [thinking\u2026 {len(reasoning):,} chars \u2014 "
-                        "Ctrl+O to expand]", "muted"))
+                        "Ctrl+O to expand]", "muted")]
+                for r_row in r_block:
+                    rows.append(r_row)
+                    owners.append((live_idx, sub_cursor))
+                    sub_cursor += 1
             if content:
-                rows.extend(self._wrap_transcript_line(
-                    "assistant", content, width))
+                for c_row in self._wrap_transcript_line(
+                        "assistant", content, width):
+                    rows.append(c_row)
+                    owners.append((live_idx, sub_cursor))
+                    sub_cursor += 1
+        return rows, owners
+
+    def _all_transcript_rows(self, width: int | None = None) -> list[str]:
+        rows, _owners = self._all_transcript_rows_indexed(width)
         return rows
 
     def max_scroll(self) -> int:
         """Largest useful transcript scroll_offset for the current size."""
-        width, height = self._size()
-        total = len(self._all_transcript_rows(self._transcript_width(width)))
-        return max(0, total - self._transcript_viewport_height(height))
+        m = self._layout_metrics()
+        total = len(self._all_transcript_rows(m["transcript_width"]))
+        return max(0, total - m["transcript_viewport_height"])
 
     def sidebar_max_scroll(self) -> int:
-        width, height = self._size()
-        if not self._show_sidebar(width):
+        m = self._layout_metrics()
+        if not m["show_sidebar"]:
             return 0
-        side_width = min(46, max(32, width // 3))
-        total = len(self._all_sidebar_rows(max(20, side_width - 1)))
-        return max(0, total - self._body_height(height))
+        total = len(self._all_sidebar_rows(max(20, m["side_inner_width"])))
+        return max(0, total - m["body_height"])
 
     def _sync_scroll_baseline(self) -> int:
         """Record the current wrapped-line total before changing the offset."""
-        width = self._transcript_width()
-        total = len(self._all_transcript_rows(width))
+        m = self._layout_metrics()
+        width = m["transcript_width"]
+        rows, owners = self._all_transcript_rows_indexed(width)
+        total = len(rows)
         self._scroll_seen_width = width
         self._scroll_seen_total = total
+        if int(self.scroll_offset) > 0 and owners:
+            vh = m["transcript_viewport_height"]
+            end = max(0, total - int(self.scroll_offset))
+            top_idx = max(0, min(len(owners) - 1, end - vh))
+            self._scroll_anchor = owners[top_idx]
+        else:
+            self._scroll_anchor = None
         return total
 
     def _clamp_scroll(self, width: int | None = None,
                       height: int | None = None,
                       sidebar: bool | None = None) -> None:
-        width = width if width is not None else self._size()[0]
-        height = height if height is not None else self._size()[1]
-        t_width = self._transcript_width(width, sidebar=sidebar)
+        m = self._layout_metrics(width=width, height=height, sidebar=sidebar)
+        t_width = m["transcript_width"]
+        t_vh = m["transcript_viewport_height"]
         write_lock = getattr(self, "_write_lock", None)
         if write_lock is not None:
             write_lock.acquire()
         try:
-            total = len(self._all_transcript_rows(t_width))
-            # Direct transcript appends (or event listeners from another thread)
-            # are not required to call _append. If the wrapped total grew while
-            # the user was scrolled back, preserve the text under their eyes.
-            if self._scroll_seen_width == t_width:
+            rows, owners = self._all_transcript_rows_indexed(t_width)
+            total = len(rows)
+            anchor = getattr(self, "_scroll_anchor", None)
+            if (self.scroll_offset > 0 and self._scroll_seen_width
+                    and self._scroll_seen_width != t_width
+                    and anchor is not None and owners):
+                anchor_entry, anchor_sub = anchor
+                matching = [
+                    idx for idx, (e_idx, _s_idx) in enumerate(owners)
+                    if e_idx == anchor_entry
+                ]
+                if matching:
+                    sub_pos = min(max(0, int(anchor_sub)), len(matching) - 1)
+                    new_top = matching[sub_pos]
+                else:
+                    later = [
+                        idx for idx, (e_idx, _s_idx) in enumerate(owners)
+                        if e_idx >= anchor_entry
+                    ]
+                    new_top = later[0] if later else max(0, total - t_vh)
+                new_end = min(total, new_top + t_vh)
+                self.scroll_offset = max(0, total - new_end)
+            elif self._scroll_seen_width == t_width:
                 if self.scroll_offset > 0 and total > self._scroll_seen_total:
                     self.scroll_offset += total - self._scroll_seen_total
             self._scroll_seen_width = t_width
             self._scroll_seen_total = total
-            limit = max(0, total - self._transcript_viewport_height(height))
+            limit = max(0, total - t_vh)
             self.scroll_offset = max(0, min(int(self.scroll_offset), limit))
+            if self.scroll_offset > 0 and owners:
+                end = max(0, total - self.scroll_offset)
+                top_idx = max(0, min(len(owners) - 1, end - t_vh))
+                self._scroll_anchor = owners[top_idx]
+            else:
+                self._scroll_anchor = None
         finally:
             if write_lock is not None:
                 write_lock.release()
-        if self._show_sidebar(width):
-            side_width = min(46, max(32, width // 3))
-            side_total = len(self._all_sidebar_rows(max(20, side_width - 1)))
-            side_limit = max(0, side_total - self._body_height(height))
+        if m["show_sidebar"]:
+            side_total = len(self._all_sidebar_rows(
+                max(20, m["side_inner_width"])))
+            side_limit = max(0, side_total - m["body_height"])
             self.sidebar_scroll_offset = max(
                 0, min(int(self.sidebar_scroll_offset), side_limit))
         else:
@@ -1230,37 +1643,47 @@ class RenderMixin:
             return f"{self._stream_status} {prefix}"
         return prefix
 
-    def _prompt_visible(self, width: int) -> tuple[str, int]:
-        """Prompt line plus the cursor's 0-based column inside it.
+    def _capped_prompt_prefix(self, raw_prefix: str, width: int) -> str:
+        """Keep at least 12 input cells visible even with a long decision banner."""
+        w = max(1, int(width))
+        if _display_width(raw_prefix) <= max(1, w - 12):
+            return raw_prefix
+        cap = max(6, w - 12)
+        trimmed = _ellipsis_cell(raw_prefix.rstrip(), cap)
+        return trimmed + (" " if _display_width(trimmed) + 1 < w else "")
 
-        When the typed line is wider than the terminal, the visible window
-        follows the cursor so editing never runs off-screen.
+    def _prompt_visible(self, width: int) -> tuple[str, int]:
+        """Prompt line plus the cursor's 0-based terminal-cell column inside it.
+
+        Uses grapheme-cluster / display-cell slicing so wide/CJK glyphs and
+        combining marks never split or drift the cursor on resize.
         """
+        width = max(1, int(width))
         prefix = self._prompt_prefix()
         if self._prompt_banner:
-            prefix = f"{self._prompt_banner} "
-        avail = max(1, int(width) - len(prefix))
-        buf = self.input_buf
+            prefix = self._capped_prompt_prefix(f"{self._prompt_banner} ", width)
+        elif _display_width(prefix) > max(1, width - 8):
+            prefix = self._capped_prompt_prefix(prefix, width)
+        prefix_w = _display_width(prefix)
+        avail = max(1, width - prefix_w)
+        buf = self.input_buf.replace("\t", " ")
         cursor = max(0, min(int(self.cursor_pos), len(buf)))
-        if len(buf) <= avail:
-            start = 0
-            shown = buf
-        else:
-            start = max(0, cursor - avail + 1)
-            start = min(start, max(0, len(buf) - avail))
-            shown = buf[start:start + avail]
+        shown, start, cursor_cells = _slice_cell_window(buf, cursor, avail)
         self._prompt_view_start = start
         line = prefix + shown
-        col = min(max(0, len(prefix) + (cursor - start)), max(0, width - 1))
+        col = min(max(0, prefix_w + cursor_cells), max(0, width - 1))
         if self._colors_on():
             if self._prompt_banner:
                 token = ("danger" if "denied" in prefix.lower()
                          or "security" in prefix.lower() else "warning")
-                display_prefix = self._style(prefix, token, bold=True)
+                display_prefix = self._style(
+                    prefix, token, bold=True, bg_token="surface_alt")
             elif self._stream_status:
-                display_prefix = self._style(prefix, "muted")
+                display_prefix = self._style(
+                    prefix, "muted", bg_token="surface_alt")
             else:
-                display_prefix = self._style(prefix, "accent", bold=True)
+                display_prefix = self._style(
+                    prefix, "accent", bold=True, bg_token="surface_alt")
             line = display_prefix + shown
         return line, col
 
@@ -1271,8 +1694,7 @@ class RenderMixin:
 
         Returns `(rendered_rows, cursor_row_idx, cursor_col)` where
         `cursor_row_idx` is 0-based within `rendered_rows` and `cursor_col` is
-        0-based within that rendered row. Single-line drafts delegate directly
-        to `_prompt_visible()` to preserve exact prefix and cursor arithmetic.
+        0-based terminal-cell column within that rendered row.
         """
         if "\n" not in self.input_buf:
             self._prompt_line_offset = 0
@@ -1308,24 +1730,22 @@ class RenderMixin:
             if idx == 0:
                 raw_prefix = (f"[L{cur_line + 1}/{total_lines}] {base_prefix}"
                               if scrolled else base_prefix)
+                if _display_width(raw_prefix) > max(1, width - 8):
+                    raw_prefix = self._capped_prompt_prefix(raw_prefix, width)
             else:
                 raw_prefix = cont_prefix
-            avail = max(1, width - len(raw_prefix))
+            prefix_w = _display_width(raw_prefix)
+            avail = max(1, width - prefix_w)
             safe_line = text_line.replace("\t", " ")
             if idx == cursor_row_idx:
-                if len(safe_line) <= avail:
-                    start = 0
-                    shown = safe_line
-                else:
-                    start = max(0, cur_col - avail + 1)
-                    start = min(start, max(0, len(safe_line) - avail))
-                    shown = safe_line[start:start + avail]
+                shown, start, cursor_cells = _slice_cell_window(
+                    safe_line, cur_col, avail)
                 self._prompt_view_start = start
                 cursor_col = min(
-                    max(0, len(raw_prefix) + (cur_col - start)),
+                    max(0, prefix_w + cursor_cells),
                     max(0, width - 1))
             else:
-                shown = safe_line[:avail]
+                shown = _clip_cell(safe_line, avail)
 
             if self._colors_on():
                 if idx == 0:
@@ -1335,14 +1755,16 @@ class RenderMixin:
                             or "security" in raw_prefix.lower()
                             else "warning")
                         display_prefix = self._style(
-                            raw_prefix, token, bold=True)
+                            raw_prefix, token, bold=True, bg_token="surface_alt")
                     elif self._stream_status:
-                        display_prefix = self._style(raw_prefix, "muted")
+                        display_prefix = self._style(
+                            raw_prefix, "muted", bg_token="surface_alt")
                     else:
                         display_prefix = self._style(
-                            raw_prefix, "accent", bold=True)
+                            raw_prefix, "accent", bold=True, bg_token="surface_alt")
                 else:
-                    display_prefix = self._style(raw_prefix, "muted")
+                    display_prefix = self._style(
+                        raw_prefix, "muted", bg_token="surface_alt")
                 rendered_rows.append(display_prefix + shown)
             else:
                 rendered_rows.append(raw_prefix + shown)
@@ -1351,63 +1773,74 @@ class RenderMixin:
 
     def _cursor_screen_position(self, width: int,
                                 height: int) -> tuple[int, int]:
-        max_rows = max(1, min(MAX_PROMPT_ROWS, int(height) - 7))
-        rows, cursor_row_idx, col = self._prompt_lines(width, max_rows=max_rows)
-        # The prompt block occupies the final `len(rows)` rows of the frame;
-        # terminal coordinates are 1-based.
-        prompt_top = max(1, int(height) - len(rows) + 1)
-        screen_row = max(1, min(int(height), prompt_top + cursor_row_idx))
-        screen_col = max(1, min(int(width), col + 1))
+        m = self._layout_metrics(width=width, height=height)
+        rows, cursor_row_idx, col = self._prompt_lines(
+            m["width"], max_rows=m["max_prompt_rows"])
+        prompt_top = max(1, m["height"] - len(rows) + 1)
+        screen_row = max(1, min(m["height"], prompt_top + cursor_row_idx))
+        screen_col = max(1, min(m["width"], col + 1))
         return screen_row, screen_col
+
+    def _effective_hint_bar(self, width: int) -> str:
+        base = personas_mod.persona_label(
+            self.cfg, "hint_bar", "", lang=self.lang)
+        if not base:
+            base = i18n.t("tui.hint_bar", lang=self.lang)
+        modal_ready = getattr(self, "_modal_ready", None)
+        has_decision = bool(
+            getattr(self, "_perm_waiting", False)
+            or getattr(self, "_prompt_banner", "")
+            or (modal_ready is not None and modal_ready.is_set())
+        )
+        if has_decision:
+            dec_hint = self._tt(
+                "tui.hint.decision",
+                "y/s/a/n or Enter: decide | Esc/Ctrl+C: deny")
+            banner = str(getattr(self, "_prompt_banner", "") or "").strip()
+            if banner and _display_width(banner) > max(1, width - 12):
+                base = f"{banner} | {dec_hint} | {base}"
+            else:
+                base = f"{dec_hint} | {base}"
+        elif getattr(self, "_task_running", False):
+            cancel_hint = self._tt("tui.hint.cancel", "Esc/Ctrl+C: cancel")
+            base = f"{cancel_hint} | {base}"
+        return _responsive_hint_bar(base, width)
 
     # --- frame -------------------------------------------------------------
     def render_frame(self, width: int | None = None,
                      height: int | None = None,
                      sidebar: bool | None = None) -> str:
         """Render one complete frame. The result has exactly `height` lines."""
-        width, height = (int(width) if width else self.width,
-                         int(height) if height else self.height)
-        if not width or not height:
-            default_w, default_h = self._size()
-            width, height = width or default_w, height or default_h
-        width, height = max(40, width), max(12, height)
+        m = self._layout_metrics(width=width, height=height, sidebar=sidebar)
+        width, height = m["width"], m["height"]
         self._clamp_scroll(width, height, sidebar=sidebar)
-        show_sidebar = self.sidebar if sidebar is None else bool(sidebar)
-        show_sidebar = show_sidebar and width >= 100
-        show_diff = bool(self.diff_pane_open) and width >= 100
-        show_sidebar = show_sidebar and not show_diff
+        show_sidebar = m["show_sidebar"]
+        show_diff = m["show_diff"]
 
         header = [self._compose_header_line(
             [{"text": ln, "priority": 100, "fixed": True}], width)
             for ln in self.header_lines(width)]
-        footer = [_ellipsis_visible(row, width)
-                  for row in self.telemetry_lines(width)]
-        hint = personas_mod.persona_label(
-            self.cfg, "hint_bar", "", lang=self.lang)
-        if not hint:
-            hint = i18n.t("tui.hint_bar", lang=self.lang)
-        hint = _responsive_hint_bar(hint, width)
+        footer = [_ellipsis_cell(row, width)
+                  for row in self.telemetry_lines(width, height)]
+        hint = self._effective_hint_bar(width)
         transcript_heading = i18n.t("tui.transcript", lang=self.lang)
         if self.diff_pane_open and not show_diff:
             transcript_heading += "  [/diff pane needs width >= 100]"
-        max_prompt_rows = max(
-            1, min(MAX_PROMPT_ROWS, height - len(header) - len(footer) - 3))
         prompt_rows, _cursor_row, _cursor_col = self._prompt_lines(
-            width, max_rows=max_prompt_rows)
-        body_height = max(
-            2, height - len(header) - len(footer) - 1 - len(prompt_rows))
+            width, max_rows=m["max_prompt_rows"])
+        body_height = m["body_height"]
 
         if show_sidebar or show_diff:
-            side_width = (max(48, width // 2) if show_diff
-                          else min(46, max(32, width // 3)))
-            left_width = width - side_width - 1
+            side_width = m["side_width"]
+            left_width = m["left_width"]
             left = [transcript_heading] + self._transcript_rows(
-                left_width - 1, body_height - 1)
-            right = (self._diff_pane_rows(side_width - 1, body_height)
+                m["transcript_width"], body_height - 1)
+            right = (self._diff_pane_rows(m["side_inner_width"], body_height)
                      if show_diff
-                     else self._sidebar_lines(side_width - 1, body_height))
+                     else self._sidebar_lines(m["side_inner_width"], body_height))
             avail_t = max(1, body_height - 1)
-            popup = self._overlay_popup_lines(left_width - 1, max_rows=avail_t)
+            popup = self._overlay_popup_lines(
+                m["transcript_width"], max_rows=avail_t)
             if popup:
                 while len(left) < avail_t + 1:
                     left.append("")
@@ -1419,31 +1852,42 @@ class RenderMixin:
             for row in range(body_height):
                 lt = left[row] if row < len(left) else ""
                 rt = right[row] if row < len(right) else ""
-                body.append(_fit(lt, left_width) + "\u2502"
-                            + _fit(rt, side_width))
+                body.append(
+                    self._paint_surface(lt, left_width, bg_token="bg")
+                    + "\u2502"
+                    + self._paint_surface(rt, side_width, bg_token="surface"))
         else:
             body = [transcript_heading] + self._transcript_rows(
-                width - 1, body_height - 1)
-            body = [_fit(row, width) for row in body[:body_height]]
+                m["transcript_width"], body_height - 1)
+            body = [self._paint_surface(row, width, bg_token="bg")
+                    for row in body[:body_height]]
             while len(body) < body_height:
-                body.append(_fit("", width))
+                body.append(self._paint_surface("", width, bg_token="bg"))
             avail_t = max(1, body_height - 1)
-            popup = self._overlay_popup_lines(width - 1, max_rows=avail_t)
+            popup = self._overlay_popup_lines(
+                m["transcript_width"], max_rows=avail_t)
             if popup:
                 for p_i, p_line in enumerate(popup):
                     row_slot = max(1, body_height - len(popup) + p_i)
                     if row_slot < len(body):
-                        body[row_slot] = _fit(p_line, width)
+                        body[row_slot] = self._paint_surface(
+                            p_line, width, bg_token="bg")
 
-        lines = [_fit(row, width) for row in header]
+        lines = [self._paint_surface(row, width, bg_token="surface")
+                 for row in header]
         lines.extend(body)
-        lines.extend(_fit(row, width) for row in footer)
-        lines.append(_fit(hint, width))
+        lines.extend(
+            self._paint_surface(row, width, bg_token="surface")
+            for row in footer)
+        lines.append(self._paint_surface(hint, width, bg_token="surface_alt"))
         for prompt_row in prompt_rows:
-            lines.append(_fit(prompt_row, width))
+            lines.append(
+                self._paint_surface(prompt_row, width, bg_token="surface_alt"))
 
         if len(lines) < height:
-            lines.extend(_fit("", width) for _ in range(height - len(lines)))
+            lines.extend(
+                self._paint_surface("", width, bg_token="bg")
+                for _ in range(height - len(lines)))
         return "\n".join(lines[:height])
 
     def render(self, width: int | None = None,
@@ -1493,21 +1937,31 @@ class RenderMixin:
                 self._emit_telemetry_delta(scripted_width)
                 return
             frame = self.render_frame(width, height)
+            did_resize = bool(getattr(self, "_resized", False))
+            last_sz = getattr(self, "_last_rendered_size", None)
+            if last_sz is not None and last_sz != (width, height):
+                did_resize = True
+            self._resized = False
+            self._last_rendered_size = (width, height)
+            prefix_seq = _CLEAR if (self.interactive and did_resize) else _HOME
+            reset_seq = "\x1b[0m" if self._colors_on() else ""
             write_lock = getattr(self, "_write_lock", None)
             if write_lock is not None:
                 with write_lock:
                     if self.interactive:
                         row, col = self._cursor_screen_position(width, height)
-                        self._write(_SYNC_ON + _HOME + frame + "\x1b[J"
-                                    + _HIDE_CURSOR + f"\x1b[{row};{col}H"
+                        self._write(_SYNC_ON + prefix_seq + frame + reset_seq
+                                    + "\x1b[J" + _HIDE_CURSOR
+                                    + f"\x1b[{row};{col}H"
                                     + _SHOW_CURSOR + _SYNC_OFF)
                     else:
                         self._write(frame + "\n")
             else:
                 if self.interactive:
                     row, col = self._cursor_screen_position(width, height)
-                    self._write(_SYNC_ON + _HOME + frame + "\x1b[J"
-                                + _HIDE_CURSOR + f"\x1b[{row};{col}H"
+                    self._write(_SYNC_ON + prefix_seq + frame + reset_seq
+                                + "\x1b[J" + _HIDE_CURSOR
+                                + f"\x1b[{row};{col}H"
                                 + _SHOW_CURSOR + _SYNC_OFF)
                 else:
                     self._write(frame + "\n")
@@ -1526,6 +1980,67 @@ class RenderMixin:
         self._write("\n".join(sr_encode(row, self._output_encoding())
                               for row in rows) + "\n")
 
+    def _sr_row_keys(self, kind: str, text: str) -> tuple[set[str], bool]:
+        """Canonical identity keys for a screen-reader row, so worker stderr
+        lines don't repeat structured `task:` / `ok applied` rows."""
+        body = sr_plain(text).strip()
+        is_stderr = body.startswith("[stderr] ")
+        if body.startswith(("[stderr] ", "[stdout] ")):
+            body = body.split("] ", 1)[1].strip()
+        keys: set[str] = set()
+        m = re.match(r"^=+\s*task(?:\s+\([^)]*\)|\s+\d+)?\s*:\s*(.*?)\s*=+$",
+                     body)
+        if m:
+            keys.add("task:" + " ".join(m.group(1).split()).lower())
+        elif body.startswith("task:"):
+            title = " ".join(body[len("task:"):].split()).lower()
+            if title:
+                keys.add("task:" + title)
+        m = re.match(r"^\[\s*(ok|FAIL)\s*\]\s*(.+?):\s*(.*)$", body)
+        if m:
+            status = "ok" if m.group(1) == "ok" else "failed"
+            keys.add(f"applied:{status}:{m.group(2).strip().lower()}:"
+                     f"{m.group(3).strip()}")
+        m = re.match(r"^ok applied\s+(.+?):\s*(.*)$", body)
+        if m:
+            keys.add(f"applied:ok:{m.group(1).strip().lower()}:"
+                     f"{m.group(2).strip()}")
+        m = re.match(r"^failed(?: failed)?\s+(.+?):\s*(.*)$", body)
+        if m:
+            keys.add(f"applied:failed:{m.group(1).strip().lower()}:"
+                     f"{m.group(2).strip()}")
+        return keys, is_stderr
+
+    def _screen_reader_rows(self, entries, width: int) -> list[str]:
+        seen = getattr(self, "_sr_seen_keys", None)
+        if seen is None:
+            seen = set()
+            self._sr_seen_keys = seen
+        result: list[dict] = []
+        local: dict[str, int] = {}
+        for kind, text in entries:
+            for row in self._linear_rows(kind, text, width):
+                keys, is_stderr = self._sr_row_keys(kind, text)
+                if keys:
+                    dup_i = next((local[k] for k in keys if k in local), None)
+                    if dup_i is not None:
+                        prev = result[dup_i]
+                        if prev["is_stderr"] and not is_stderr:
+                            result[dup_i] = {"row": row, "keys": keys,
+                                             "is_stderr": is_stderr}
+                            for k in keys:
+                                local[k] = dup_i
+                        continue
+                    if any(k in seen for k in keys):
+                        continue
+                result.append({"row": row, "keys": keys,
+                               "is_stderr": is_stderr})
+                for k in keys:
+                    local[k] = len(result) - 1
+        for item in result:
+            seen.update(item["keys"])
+        return [item["row"] for item in result]
+
     def _emit_new_rows(self, width: int) -> None:
         """Write the transcript and activity rows appended since the last call
         as plain text. Headless scripts and screen-reader mode both use it."""
@@ -1535,14 +2050,21 @@ class RenderMixin:
             self._headless_sent = len(self.transcript)
             self._headless_activity_sent = len(self.activity)
             chunks: list[str] = []
-            if new_rows:
-                chunks.append("\n".join(
-                    row for kind, text in new_rows
-                    for row in self._linear_rows(kind, text, width)))
-            if new_activity:
-                chunks.append("\n".join(
-                    row for item in new_activity
-                    for row in self._linear_rows("activity", item, width)))
+            if self.screen_reader:
+                entries = [(kind, text) for kind, text in new_rows]
+                entries += [("activity", item) for item in new_activity]
+                rows = self._screen_reader_rows(entries, width)
+                if rows:
+                    chunks.append("\n".join(rows))
+            else:
+                if new_rows:
+                    chunks.append("\n".join(
+                        row for kind, text in new_rows
+                        for row in self._linear_rows(kind, text, width)))
+                if new_activity:
+                    chunks.append("\n".join(
+                        row for item in new_activity
+                        for row in self._linear_rows("activity", item, width)))
             if chunks:
                 self._write("\n" + "\n".join(chunks) + "\n")
 
@@ -1633,7 +2155,7 @@ class RenderMixin:
         win = 8 if max_rows is None else max(1, min(8, int(max_rows) - 1))
         if not total:
             head = f"  Commands  {q}_   Enter/Tab insert \u00b7 Esc close"
-            return [self._style(_truncate_visible(head, cap), "accent", bold=True)]
+            return [self._style(_clip_cell(head, cap), "accent", bold=True)]
         idx = max(0, min(int(getattr(self, "slash_popup_index", 0) or 0),
                          total - 1))
         scroll_top = int(getattr(self, "_slash_popup_scroll", 0) or 0)
@@ -1646,12 +2168,12 @@ class RenderMixin:
         visible = items[scroll_top:scroll_top + win]
         pos_tag = f" ({idx + 1}/{total})" if total > win else ""
         head = f"  Commands  {q}_{pos_tag}   Enter/Tab insert \u00b7 Esc close"
-        lines = [self._style(_truncate_visible(head, cap), "accent", bold=True)]
+        lines = [self._style(_clip_cell(head, cap), "accent", bold=True)]
         for offset, cmd in enumerate(visible):
             real_idx = scroll_top + offset
             selected = real_idx == idx
             marker = "\u25b8 " if selected else "  "
-            cut = _truncate_visible(f"  {marker}{cmd}", cap)
+            cut = _clip_cell(f"  {marker}{cmd}", cap)
             lines.append(self._style(cut, "accent" if selected else "muted",
                                      bold=selected))
         return lines
@@ -1659,7 +2181,7 @@ class RenderMixin:
     # --- /btw overlay and live /diff pane -----------------------------------
     def _overlay_markdown_line(self, raw: str) -> str:
         """Inline Markdown for the ephemeral overlays: strip heading markers,
-        bold/code delimiters even with colour off, and style when colour is on."""
+        bold/code delimiters even with colour off, and style semantically."""
         text = str(raw or "")
         heading = False
         m = re.match(r"^(\s{0,3})#{1,6}\s+(.*)$", text)
@@ -1668,15 +2190,22 @@ class RenderMixin:
             heading = True
         text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1 (\2)", text)
         if self._colors_on():
-            text = re.sub(r"\*\*([^*\n]+)\*\*", "\x1b[1m\\1\x1b[0m", text)
-            text = re.sub(r"`([^`\n]+)`", "\x1b[36m\\1\x1b[0m", text)
+            text = re.sub(
+                r"\*\*([^*\n]+)\*\*",
+                lambda mm: self._style_semantic(
+                    mm.group(1), "text", bold=True, bg_token="bg"),
+                text)
+            text = re.sub(
+                r"`([^`\n]+)`",
+                lambda mm: self._style_semantic(
+                    mm.group(1), "cyan", bg_token="bg"),
+                text)
             if heading:
-                text = "\x1b[1m" + text + "\x1b[0m"
+                text = self._style_semantic(
+                    text, "text", bold=True, bg_token="bg")
         else:
             text = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", text)
             text = re.sub(r"`([^`\n]+)`", r"\1", text)
-            if heading:
-                text = text
         return text
 
     def _side_popup_lines(self, width: int, max_rows: int | None,
@@ -1684,11 +2213,11 @@ class RenderMixin:
                           scroll_attr: str) -> list[str]:
         cap = max(10, width - 1)
         limit_rows = 12 if max_rows is None else max(3, int(max_rows))
-        lines = [self._style(_ellipsis_visible(head, cap),
+        lines = [self._style(_ellipsis_cell(head, cap),
                              "accent", bold=True)]
         q_text = _untrusted_text(question)
         q_line = f"  Q: {q_text}"
-        lines.append(self._style(_ellipsis_visible(q_line, cap), "muted"))
+        lines.append(self._style(_ellipsis_cell(q_line, cap), "muted"))
         ans_text = _untrusted_text(answer)
         answer_rows: list[str] = []
         if ans_text:
@@ -1729,7 +2258,7 @@ class RenderMixin:
         else:
             foot = (f"  \u2191 {scroll} more line(s) above"
                     " \u00b7 PgUp scroll")
-        lines.append(self._style(_ellipsis_visible(foot, cap), "muted"))
+        lines.append(self._style(_ellipsis_cell(foot, cap), "muted"))
         return lines[:limit_rows]
 
     def _btw_popup_lines(self, width: int,
@@ -1755,14 +2284,15 @@ class RenderMixin:
         """The live /diff pane for the right split column."""
         body = list(getattr(self, "diff_pane_lines", ()) or ())
         room = max(0, int(height) - 1)
-        top = max(0, min(int(self.diff_pane_scroll), len(body) - room))
+        top = max(0, min(int(self.diff_pane_scroll), max(0, len(body) - room)))
         self.diff_pane_scroll = top
-        title = (f" /diff live  {len(body)} line(s)  /diff off closes")
-        rows = [self._style(_truncate_visible(title, max(10, width)),
-                            "accent", bold=True)]
+        title = f" /diff live  {len(body)} line(s)  /diff off closes"
+        rows = [self._style(_clip_cell(title, max(10, width)),
+                            "accent", bold=True, bg_token="surface")]
+        diff_kw = self._diff_style_kwargs(bg_token="surface")
         for line in body[top:top + room]:
             rows.append(style_unified_diff_line(
-                _untrusted_text(line), color=self._colors_on()))
+                _untrusted_text(line), **diff_kw))
         return rows
 
     def _attention_badge(self, state: str) -> str:
@@ -1782,10 +2312,10 @@ class RenderMixin:
         pos_tag = f" ({idx + 1}/{total})" if total > win else ""
         head = (f"  Switch session  /{self._switcher_query}_{pos_tag}   "
                 "Enter open \u00b7 Esc close")
-        lines = [self._style(_truncate_visible(head, max(10, width - 1)),
+        lines = [self._style(_clip_cell(head, max(10, width - 1)),
                              "accent", bold=True)]
         if not all_items:
-            lines.append(self._style(_truncate_visible(
+            lines.append(self._style(_clip_cell(
                 "    no matching sessions", max(10, width - 1)), "muted"))
             return lines
         scroll_top = int(getattr(self, "_switcher_scroll", 0) or 0)
@@ -1809,7 +2339,7 @@ class RenderMixin:
                 raw += f" {badge}"
             if row.get("preview"):
                 raw += f"  {row['preview']}"
-            cut = _truncate_visible(raw, max(10, width - 1))
+            cut = _clip_cell(raw, max(10, width - 1))
             lines.append(self._style(cut, "accent" if selected else "muted",
                                      bold=selected))
         return lines
@@ -1827,7 +2357,7 @@ class RenderMixin:
                 kind, f"[{kind}]")
             val = str(item.get("value") or "")
             raw_row = f"  {marker}{badge:<6} @{val}"
-            cut = _truncate_visible(raw_row, max(10, width - 1))
+            cut = _clip_cell(raw_row, max(10, width - 1))
             if selected:
                 lines.append(self._style(cut, "accent", bold=True))
             else:

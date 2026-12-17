@@ -64,7 +64,7 @@ MAX_VIEW_BYTES = 600_000
 MAX_PREVIEW_ASSET_BYTES = 25 * 1024 * 1024
 MAX_LARGE_PREVIEW_ASSET_BYTES = 256 * 1024 * 1024
 PREVIEW_STREAM_CHUNK_BYTES = 256 * 1024
-MAX_SCAN_FILES = 4000          # workspace scan cap for the Files tab
+MAX_SCAN_FILES = 25000         # workspace scan cap for the Files tab (10k+ ready)
 MAX_BACKUPS = 20
 
 # Approved preview build asset extensions (e.g. WebAssembly modules & game/web
@@ -312,7 +312,14 @@ def project_files() -> dict:
         root, idx, args = STATE.root, STATE.idx, STATE.args
         indexed = sorted(idx.files) if idx is not None else []
         sig = STATE.files_signature()
-    out = {"sig": sig, "indexed": indexed, "files": indexed, "truncated": False}
+    out = {
+        "sig": sig,
+        "indexed": indexed,
+        "files": indexed,
+        "truncated": False,
+        "monorepo": {"tools": [], "packages": [], "workspaces": []},
+        "monorepo_packages": [],
+    }
     if root is None or not root.is_dir():
         return out
     cache_key = str(root)
@@ -344,6 +351,9 @@ def project_files() -> dict:
                 stop = True
                 break
     out["files"] = sorted(found)
+    monorepo = workspace.discover_monorepo_packages(root)
+    out["monorepo"] = monorepo
+    out["monorepo_packages"] = list(monorepo.get("packages") or [])
     _PROJECT_FILES_CACHE[cache_key] = (sig, out)
     return dict(out)
 

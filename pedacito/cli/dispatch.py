@@ -2463,8 +2463,10 @@ def _main(argv=None) -> int:
                     print(msg, file=sys.stderr)
                     elog.emit("exit", code=1)
                     return _finish(1, ok=False, error=msg)
+                landed = bool(getattr(tr, "applied", False)
+                              or getattr(tr, "settled", False))
                 if (getattr(args, "apply", False)
-                        and not getattr(tr, "applied", False)
+                        and not landed
                         and not loop._is_noop(getattr(tr, "reply", "") or "")):
                     results = getattr(tr, "results", []) or []
                     if results:

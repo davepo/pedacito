@@ -425,6 +425,8 @@ pedacito mcp list        # what the bridge sees for this project, pruned view
 pedacito mcp status      # transport, trust, scopes, oauth, sampling per server
 pedacito mcp login docs  # OAuth login for a server with an oauth table
 pedacito mcp restart docs  # drop a connector's cached session + tool listing
+pedacito mcp test docs   # probe one named server's tools (alias: pedacito mcp probe docs)
+pedacito mcp remove docs # remove a named server table from the selected config
 pedacito mcp serve --root .   # expose Pedacito's read-only tools over stdio
 ```
 
@@ -1460,6 +1462,20 @@ milliseconds and the fallback reason. Each prompt report records the same fields
 the GUI Execution Trace shows them for the run. In the GUI, **Settings → All settings**
 has the switch, the model picker and the threshold, and reports whether
 `pedacito[router]` is installed.
+
+## v0.9.3 settings
+
+Version 0.9.3 adds five reversible kill-switches (all `false` by default so v0.9.2
+behavior is preserved unless opted in). None is trust-gated; every key appears in
+`pedacito config --reference` and the Settings GUI.
+
+| Key | Default | Allowed values | What it does |
+|---|---|---|---|
+| `adaptive_execution` | `false` | `true`, `false` | Enable deterministic task-profile adaptive execution strategy selection (`WP-9310`). `false` keeps the v0.9.2 fixed strategy. |
+| `retrieval_dep_links` | `false` | `true`, `false` | Enable dependency-link enrichment during repository retrieval (`WP-9311`). `false` keeps the v0.9.2 retrieval ranking. |
+| `context_budget_v2` | `false` | `true`, `false` | Enable v2 dynamic context budget allocation (`WP-9311`). `false` keeps the v0.9.2 context budgeting. |
+| `failure_recovery_v2` | `false` | `true`, `false` | Enable v2 structured failure recovery routing (`WP-9312`). `false` keeps the v0.9.2 repair and escalation paths. |
+| `inference_headroom_v2` | `false` | `true`, `false` | Enable v2 local inference headroom tuning (`WP-9313`). `false` keeps the v0.9.2 inference settings. |
 
 ## Configuration reference
 

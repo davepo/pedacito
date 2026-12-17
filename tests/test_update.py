@@ -662,8 +662,9 @@ def test_gui_update_dismissal_is_persisted_across_reloads():
     """R2.3: the dismissed version survives a reload; only a strictly newer
     latest release re-shows the banner (same pattern as the other app.js
     localStorage guards)."""
-    js = (Path(__file__).resolve().parents[1] / "pedacito" / "gui"
-          / "static" / "app.js").read_text(encoding="utf-8")
+    static = Path(__file__).resolve().parents[1] / "pedacito" / "gui" / "static"
+    js = ((static / "app.js").read_text(encoding="utf-8")
+          + "\n" + (static / "views" / "workspace.js").read_text(encoding="utf-8"))
     assert "pedacito_update_dismissed" in js
     assert "lsGet(UPDATE_DISMISSED_KEY, null)" in js
     assert "lsSet(UPDATE_DISMISSED_KEY, version)" in js
@@ -984,7 +985,8 @@ def test_gui_settings_wires_manual_update_check():
     assert "/api/update/check" in js and "Check for updates" in js
     assert "24 h cache" in js and "fresh check" in js
     assert "check_for_updates = false" in js
-    app = (static / "app.js").read_text(encoding="utf-8")
+    app = ((static / "app.js").read_text(encoding="utf-8")
+           + "\n" + (static / "views" / "workspace.js").read_text(encoding="utf-8"))
     assert "/api/update/cancel" in app and "Stop" in app
 
 

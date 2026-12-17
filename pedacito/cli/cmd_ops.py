@@ -909,7 +909,7 @@ def _cmd_daemon(args) -> int:
                 "POST", "/v1/shutdown", {}, state_dir=state_dir, timeout=3.0)
             acknowledged = code in (200, 202) and bool(
                 body.get("stopping") or body.get("ok"))
-            deadline = time.time() + 3.0
+            deadline = time.time() + 6.0
             while time.time() < deadline:
                 if daemon_mod.read_daemon_info(state_dir) is None:
                     break

@@ -86,12 +86,7 @@ def _wait_inline_bg(pg, value):
         arg=value, timeout=15000)
 
 
-_NORD = {
-    "bg": "#181825", "surface": "#181825", "surface_alt": "#313244",
-    "text": "#cdd6f4", "muted": "#a6adc8", "accent": "#89b4fa",
-    "border": "#45475a", "success": "#a6e3a1", "warning": "#fab387",
-    "danger": "#f38ba8",
-}
+_NORD = dict(themes.BUILTIN_THEMES["nord"])
 _TOKYO = {
     "bg": "#1a1b26", "surface": "#16161e", "surface_alt": "#24283b",
     "text": "#c0caf5", "muted": "#565f89", "accent": "#7aa2f7",

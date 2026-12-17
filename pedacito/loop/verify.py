@@ -1047,7 +1047,10 @@ def _post_edit_lint_incremental(root, cfg, agent, task, results, reply,
         except Exception:
             break
         found = diagnostics.new_findings(baseline, current)
-        agent.active_diagnostics = found or {}
+        if hasattr(agent, "bind_active_diagnostics"):
+            agent.bind_active_diagnostics(found or {})
+        else:
+            agent.active_diagnostics = found or {}
         if not found:
             break
         n = sum(len(v) for v in found.values())

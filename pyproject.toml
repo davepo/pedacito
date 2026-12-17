@@ -1,11 +1,11 @@
 [project]
 name = "pedacito"
-version = "0.9.2"
+version = "0.9.3"
 description = "Local-first AI coding harness and multi-model specialist orchestrator"
 readme = "README.md"
 requires-python = ">=3.11"   # tomllib
-license = "MIT"
-license-files = ["LICENSE"]
+license = "AGPL-3.0-only"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES"]
 keywords = [
     "ai",
     "coding-agent",
@@ -133,7 +133,7 @@ ignore = [
 ]
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]  # PEP 639 SPDX expressions and license-files
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
@@ -169,7 +169,7 @@ include-package-data = false
 [tool.setuptools.data-files]
 "share/pedacito" = ["README.md", "QUICKSTART.md", "MODEL_GUIDE.md",
                     "TECHNIQUES.md", "CHANGELOG.md", "RELEASE.md",
-                    "LICENSE", "README.es.md", "QUICKSTART.es.md",
+                    "LICENSE", "THIRD_PARTY_NOTICES", "README.es.md", "QUICKSTART.es.md",
                     "MODEL_GUIDE.es.md", "TECHNIQUES.es.md"]
 "share/pedacito/docs" = ["docs/*.md"]
 "share/pedacito/docs/es" = ["docs/es/*.md"]

@@ -186,8 +186,10 @@ def _print_codemod_result(result, recipe: str, *, applied: bool,
     """Print one codemod result as a bounded human report."""
     if not result.ok:
         return _codemod_fail(result.error or i18n.t("cli.codemod.unknown"))
+    warnings = list(dict.fromkeys(str(w) for w in (result.warnings or ())))
     if not result.changed:
-        detail = "; ".join(result.warnings) or i18n.t("cli.codemod.no_change")
+        detail = "; ".join(w for w in warnings if w) \
+            or i18n.t("cli.codemod.no_change")
         print(i18n.t("cli.codemod.noop", recipe=recipe, detail=detail))
         return 0
     header = ("cli.codemod.apply.header" if applied
@@ -195,9 +197,8 @@ def _print_codemod_result(result, recipe: str, *, applied: bool,
     print(i18n.t(header, recipe=recipe, project=str(root)))
     print(i18n.t("cli.codemod.changed", count=len(result.changed),
                  files=", ".join(result.changed)))
-    if result.warnings:
-        print(i18n.t("cli.codemod.warnings",
-                     warnings="; ".join(result.warnings)))
+    if warnings:
+        print(i18n.t("cli.codemod.warnings", warnings="; ".join(warnings)))
     for rel in result.changed:
         diff = result.diffs.get(rel, "")
         if diff:

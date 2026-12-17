@@ -107,6 +107,7 @@ function SessionTabItem({ row, active, onSwitch, onClose }) {
   return html`
     <div class=${'sess-tab' + (active ? ' on' : '')}>
       <button class="sess-tab-main" role="tab" aria-selected=${active ? 'true' : 'false'}
+              tabIndex=${active ? 0 : -1}
               title=${(row.root || row.title) + ' \u2014 ' + st.label}
               onClick=${() => onSwitch(row.session_id)}>
         <span class=${'sess-status ' + st.cls} title=${st.label} aria-label=${st.label}>${st.glyph}</span>

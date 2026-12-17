@@ -4,10 +4,12 @@ import { html, useEffect, useRef, useState } from '../vendor.js';
 import {
   $, MODES, OPTS, PDC, RT, S, applyStatus, emit, eventsUrl, fireWebNotification,
   inputEl, job, loadPlan, loadPromptReport, loadReview, openPreviewTab, opt,
-  refreshState, send, setTitleAttention, switchGuiSession, writeDraft,
+  refreshState, send, setTitleAttention, switchGuiSession, writeDraft, writeUpdateDismissed,
 } from '../app.js';
+import { isNewerVersion, stopGuiServer } from './dialogs.js';
+import { syncPermissionModal } from './permission.js';
 import { loadRunnerTargets } from './runner_drawer.js';
-import { loadCheckpoints } from './review.js';
+import { decide, loadCheckpoints } from './review.js';
 
 const MAX_LIVE_DISPLAY = 32768;
 const FORCE_STOP_DELAY_S = 2;
@@ -131,14 +133,19 @@ function LiveStreamDrawer() {
                 onClick=${() => stop(forceStopReady)}>${stopLabel}</button>
       </div>
       ${open ? html`
-        <div class="live-tabs">
+        <div class="live-tabs" role="tablist" onKeyDown=${(e) => handleTablistKeyDown(e)}>
           <button class=${'live-tab' + (tab === 'reasoning' ? ' on' : '')}
+                  role="tab" aria-selected=${tab === 'reasoning' ? 'true' : 'false'}
+                  tabIndex=${tab === 'reasoning' ? 0 : -1}
                   onClick=${() => setTab('reasoning')}>Reasoning ${'<think>'}</button>
           <button class=${'live-tab' + (tab === 'content' ? ' on' : '')}
+                  role="tab" aria-selected=${tab === 'content' ? 'true' : 'false'}
+                  tabIndex=${tab === 'content' ? 0 : -1}
                   onClick=${() => setTab('content')}>Live Output</button>
           <span class="muted small-text grow">${stopped ? label : (stickRef.current ? 'auto-scrolling' : 'paused')}</span>
         </div>
         <pre class=${'live-pane ' + (tab === 'reasoning' ? 'reason-text' : 'output-text')}
+             aria-live="off"
              ref=${paneRef}
              onScroll=${(e) => {
                const el = e.currentTarget;
@@ -829,11 +836,178 @@ function runAutoAnyway() {
   send(true);
 }
 
-// ---- workspace panel loaders & tabs -----------------------------------------
+// ---- workspace panel loaders & virtualization helpers ----------------------
+function computeVirtualWindow(opts) {
+  const o = opts || {};
+  const totalCount = Math.max(0, Math.floor(Number(o.totalCount) || 0));
+  const rowHeight = Math.max(1, Number(o.rowHeight) || 24);
+  const viewportHeight = Math.max(rowHeight, Number(o.viewportHeight) || 360);
+  const overscan = Math.max(0, Math.floor(o.overscan == null ? 12 : Number(o.overscan)));
+  const totalHeight = totalCount * rowHeight;
+  const maxScroll = Math.max(0, totalHeight - viewportHeight);
+  const scrollTop = Math.max(0, Math.min(maxScroll, Number(o.scrollTop) || 0));
+  const visibleCount = Math.max(1, Math.ceil(viewportHeight / rowHeight));
+  const firstVisible = Math.floor(scrollTop / rowHeight);
+  const start = totalCount ? Math.max(0, Math.min(totalCount - 1, firstVisible - overscan)) : 0;
+  const end = totalCount ? Math.min(totalCount, firstVisible + visibleCount + overscan) : 0;
+  return {
+    start,
+    end,
+    topPad: start * rowHeight,
+    bottomPad: Math.max(0, (totalCount - end) * rowHeight),
+    totalHeight,
+    visibleCount,
+    scrollTop,
+    rowHeight,
+  };
+}
+
+function captureScrollAnchor(rows, scrollTop, rowHeight, getId) {
+  if (!Array.isArray(rows) || !rows.length) {
+    return { id: '', offset: 0, index: 0 };
+  }
+  const rh = Math.max(1, Number(rowHeight) || 24);
+  const st = Math.max(0, Number(scrollTop) || 0);
+  const idx = Math.max(0, Math.min(rows.length - 1, Math.floor(st / rh)));
+  const idFn = typeof getId === 'function' ? getId : (r) => (r && r.id) || '';
+  return {
+    id: idFn(rows[idx]) || '',
+    offset: Math.max(0, st - idx * rh),
+    index: idx,
+  };
+}
+
+function resolveAnchoredScrollTop(rows, anchor, prevScrollTop, rowHeight, viewportHeight, getId, fallbackId) {
+  if (!Array.isArray(rows) || !rows.length) return 0;
+  const rh = Math.max(1, Number(rowHeight) || 24);
+  const vh = Math.max(rh, Number(viewportHeight) || 360);
+  const maxScroll = Math.max(0, rows.length * rh - vh);
+  const idFn = typeof getId === 'function' ? getId : (r) => (r && r.id) || '';
+  if (anchor && anchor.id) {
+    const idx = rows.findIndex((r) => idFn(r) === anchor.id);
+    if (idx >= 0) {
+      const off = Math.max(0, Number(anchor.offset) || 0);
+      return Math.max(0, Math.min(maxScroll, idx * rh + off));
+    }
+  }
+  if (fallbackId) {
+    const fbIdx = rows.findIndex((r) => idFn(r) === fallbackId);
+    if (fbIdx >= 0) {
+      const prev = Math.max(0, Math.min(maxScroll, Number(prevScrollTop) || 0));
+      const rowTop = fbIdx * rh;
+      if (rowTop >= prev && rowTop + rh <= prev + vh) return prev;
+      return Math.max(0, Math.min(maxScroll, rowTop));
+    }
+  }
+  return Math.max(0, Math.min(maxScroll, Number(prevScrollTop) || 0));
+}
+
+function ensureIndexVisible(index, scrollTop, viewportHeight, rowHeight) {
+  const rh = Math.max(1, Number(rowHeight) || 24);
+  const vh = Math.max(rh, Number(viewportHeight) || 360);
+  const idx = Math.max(0, Math.floor(Number(index) || 0));
+  const st = Math.max(0, Number(scrollTop) || 0);
+  const rowTop = idx * rh;
+  const rowBottom = rowTop + rh;
+  if (rowTop < st) return rowTop;
+  if (rowBottom > st + vh) return Math.max(0, rowBottom - vh);
+  return st;
+}
+
+function remapTreePath(path, oldPath, newPath) {
+  const p = String(path || '');
+  const o = String(oldPath || '').replace(/^\/+|\/+$/g, '');
+  const n = String(newPath || '').replace(/^\/+|\/+$/g, '');
+  if (!p || !o || !n) return p;
+  if (p === o) return n;
+  if (p.startsWith(o + '/')) return n + p.slice(o.length);
+  return p;
+}
+
+function _remapTreeNodeId(nodeId, oldPath, newPath) {
+  const id = String(nodeId || '');
+  if (id.startsWith('f:')) return 'f:' + remapTreePath(id.slice(2), oldPath, newPath);
+  if (id.startsWith('d:')) return 'd:' + remapTreePath(id.slice(2), oldPath, newPath);
+  return id;
+}
+
+function reconcileTreeRename(state, oldPath, newPath) {
+  const st = state || {};
+  const o = String(oldPath || '').replace(/^\/+|\/+$/g, '');
+  const n = String(newPath || '').replace(/^\/+|\/+$/g, '');
+  const nextExpanded = new Set();
+  const prevExpanded = st.expandedDirs instanceof Set ? st.expandedDirs : new Set();
+  prevExpanded.forEach((dir) => nextExpanded.add(remapTreePath(dir, o, n)));
+  if (n && n.indexOf('/') >= 0) {
+    const parts = n.split('/');
+    for (let i = 1; i < parts.length; i += 1) {
+      nextExpanded.add(parts.slice(0, i).join('/'));
+    }
+  }
+  const prevAnchor = st.scrollAnchor && typeof st.scrollAnchor === 'object' ? st.scrollAnchor : null;
+  const nextAnchor = prevAnchor
+    ? { ...prevAnchor, id: _remapTreeNodeId(prevAnchor.id, o, n) }
+    : null;
+  const nextFiles = Array.isArray(st.files)
+    ? st.files.map((rel) => remapTreePath(rel, o, n))
+    : st.files;
+  return {
+    ...st,
+    files: nextFiles,
+    selectedId: _remapTreeNodeId(st.selectedId || '', o, n),
+    scrollAnchor: nextAnchor,
+    expandedDirs: nextExpanded,
+  };
+}
+
+function stepLinearSelection(rows, currentId, key, getId) {
+  if (!Array.isArray(rows) || !rows.length) return null;
+  const idFn = typeof getId === 'function' ? getId : (r) => (r && r.id) || '';
+  const curIdx = currentId ? rows.findIndex((r) => idFn(r) === currentId) : -1;
+  let nextIdx = curIdx >= 0 ? curIdx : 0;
+  if (key === 'Home') nextIdx = 0;
+  else if (key === 'End') nextIdx = rows.length - 1;
+  else if (key === 'ArrowDown') nextIdx = curIdx < 0 ? 0 : Math.min(rows.length - 1, curIdx + 1);
+  else if (key === 'ArrowUp') nextIdx = curIdx < 0 ? rows.length - 1 : Math.max(0, curIdx - 1);
+  else return null;
+  return { index: nextIdx, id: idFn(rows[nextIdx]) || '' };
+}
+
+function renameWorkspaceFile(oldRel, newRel) {
+  if (!S || !S.ws) return;
+  const o = String(oldRel || '').replace(/^\/+|\/+$/g, '');
+  const n = String(newRel || '').replace(/^\/+|\/+$/g, '');
+  if (!o || !n || o === n) return;
+  const next = reconcileTreeRename(S.ws, o, n);
+  S.ws.files = next.files || [];
+  if (Array.isArray(S.ws.indexed)) {
+    S.ws.indexed = S.ws.indexed.map((rel) => remapTreePath(rel, o, n));
+    S.ws.indexedSet = new Set(S.ws.indexed);
+  }
+  S.ws.selectedId = next.selectedId;
+  S.ws.scrollAnchor = next.scrollAnchor;
+  S.ws.expandedDirs = next.expandedDirs;
+  emit();
+}
+
 function loadFiles(force) {
   const epoch = RT.sessionEpoch;
   const sid = S.activeSessionId;
-  if (!S.status.root) { S.ws.files = []; S.ws.indexed = []; return Promise.resolve(); }
+  const curRoot = (S.status && S.status.root) || '';
+  if (S.ws._lastRoot !== curRoot) {
+    S.ws._lastRoot = curRoot;
+    S.ws.selectedId = '';
+    S.ws.expandedDirs = new Set();
+    S.ws.scrollTop = 0;
+    S.ws.scrollAnchor = null;
+  }
+  if (!curRoot) {
+    S.ws.files = [];
+    S.ws.indexed = [];
+    S.ws.monorepo = { tools: [], packages: [], workspaces: [] };
+    S.ws.packages = [];
+    return Promise.resolve();
+  }
   if (!force && S.ws.sig === (S.status.files_sig || '')) { emit(); return Promise.resolve(); }
   S.ws.loading = true; emit();
   return PDC.api(force ? '/api/files?refresh=1' : '/api/files').then((j) => {
@@ -845,6 +1019,8 @@ function loadFiles(force) {
     S.ws.indexedSet = new Set(S.ws.indexed);
     S.ws.sig = j.sig || '';
     S.ws.truncated = !!j.truncated;
+    S.ws.monorepo = j.monorepo || { tools: [], packages: [], workspaces: [] };
+    S.ws.packages = j.monorepo_packages || (S.ws.monorepo && S.ws.monorepo.packages) || [];
     emit();
     if (force) {
       // Explicit Files Refresh (?refresh=1) must also revalidate the preview
@@ -1070,6 +1246,17 @@ function WorkspaceBackupsTab() {
 }
 
 // ---- layout splitters & composer resizer ------------------------------------
+const LAYOUT_MINS = { chat: 300, diff: 360, right: 240, maxRight: 620, splitter: 6, narrowBreakpoint: 980 };
+const preferredLayout = { left: 460, right: 340, term: 220 };
+try {
+  const savedLayout = JSON.parse(localStorage.getItem('pedacito_layout') || '{}');
+  if (savedLayout && typeof savedLayout === 'object') {
+    if (Number(savedLayout.left) > 0) preferredLayout.left = Math.max(LAYOUT_MINS.chat, Math.round(Number(savedLayout.left)));
+    if (Number(savedLayout.right) > 0) preferredLayout.right = Math.max(LAYOUT_MINS.right, Math.min(LAYOUT_MINS.maxRight, Math.round(Number(savedLayout.right))));
+    if (Number(savedLayout.term) > 0) preferredLayout.term = Math.max(60, Math.round(Number(savedLayout.term)));
+  }
+} catch (e) {}
+
 function setVar(name, px) { document.documentElement.style.setProperty(name, px + 'px'); }
 function startDrag(e, onMove) {
   e.preventDefault();
@@ -1085,49 +1272,146 @@ function startDrag(e, onMove) {
   document.addEventListener('mouseup', up);
 }
 function saveLayout() {
-  const cs = getComputedStyle(document.documentElement);
   try {
     localStorage.setItem('pedacito_layout', JSON.stringify({
-      left: parseInt(cs.getPropertyValue('--left')) || 460,
-      right: parseInt(cs.getPropertyValue('--right')) || 340,
-      term: parseInt(cs.getPropertyValue('--term-h')) || 220,
+      left: Math.round(preferredLayout.left) || 460,
+      right: Math.round(preferredLayout.right) || 340,
+      term: Math.round(preferredLayout.term) || 220,
     }));
   } catch (e) {}
 }
+function getPreferredLayout() { return { ...preferredLayout }; }
+
+function computeEffectiveLayout(appWidth, diffExpanded, rightHeight) {
+  const vw = typeof window !== 'undefined' ? (Number(window.innerWidth) || appWidth) : appWidth;
+  if (vw <= LAYOUT_MINS.narrowBreakpoint || appWidth <= LAYOUT_MINS.narrowBreakpoint) {
+    return { narrow: true, left: preferredLayout.left, right: preferredLayout.right, term: preferredLayout.term };
+  }
+  const avail = Math.max(0, Number(appWidth) || 0);
+  let left = Math.max(LAYOUT_MINS.chat, preferredLayout.left);
+  let right = Math.max(LAYOUT_MINS.right, Math.min(LAYOUT_MINS.maxRight, preferredLayout.right));
+  if (diffExpanded) {
+    const budget = Math.max(0, avail - LAYOUT_MINS.splitter * 2);
+    const minTotal = LAYOUT_MINS.chat + LAYOUT_MINS.diff + LAYOUT_MINS.right;
+    if (budget <= minTotal) {
+      left = LAYOUT_MINS.chat;
+      right = LAYOUT_MINS.right;
+    } else {
+      const maxSum = budget - LAYOUT_MINS.diff;
+      if (left + right > maxSum) {
+        const excess = (left + right) - maxSum;
+        const leftEx = Math.max(0, left - LAYOUT_MINS.chat);
+        const rightEx = Math.max(0, right - LAYOUT_MINS.right);
+        const reducible = leftEx + rightEx;
+        if (reducible > 0) {
+          left = Math.round(left - excess * (leftEx / reducible));
+          left = Math.max(LAYOUT_MINS.chat, Math.min(left, maxSum - LAYOUT_MINS.right));
+          right = Math.max(LAYOUT_MINS.right, Math.min(LAYOUT_MINS.maxRight, maxSum - left));
+          if (left + right > maxSum) left = Math.max(LAYOUT_MINS.chat, maxSum - right);
+        }
+      }
+    }
+  } else {
+    const budget = Math.max(0, avail - LAYOUT_MINS.splitter);
+    const maxRight = Math.max(LAYOUT_MINS.right, Math.min(LAYOUT_MINS.maxRight, budget - LAYOUT_MINS.chat));
+    right = Math.max(LAYOUT_MINS.right, Math.min(maxRight, right));
+  }
+  let term = Math.max(60, preferredLayout.term);
+  if (Number(rightHeight) > 0) {
+    const maxTerm = Math.max(60, Math.round(Number(rightHeight) - 140));
+    term = Math.max(60, Math.min(term, maxTerm));
+  }
+  return { narrow: false, left, right, term };
+}
+
+function syncResponsiveLayout(appEl, rightEl, dm) {
+  if (typeof document === 'undefined' || !appEl) return;
+  const r = appEl.getBoundingClientRect();
+  const cs = typeof getComputedStyle === 'function' ? getComputedStyle(appEl) : null;
+  const padX = cs ? ((parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0)) : 0;
+  const appW = Math.max(0, (r.width || window.innerWidth || 0) - padX);
+  const rh = rightEl ? rightEl.getBoundingClientRect().height : 0;
+  const expanded = (dm != null ? dm : appEl.getAttribute('data-diff')) === 'expanded';
+  const eff = computeEffectiveLayout(appW, expanded, rh);
+  if (!eff.narrow) {
+    setVar('--left', eff.left);
+    setVar('--right', eff.right);
+    setVar('--term-h', eff.term);
+  }
+  setVar('--composer-h', clampComposerH(preferredComposerH));
+}
+
 function dragChat(appRef) {
   return (e) => startDrag(e, (ev) => {
-    const r = appRef.current.getBoundingClientRect();
-    setVar('--left', Math.max(300, Math.min(ev.clientX - r.left, r.width - 340)));
+    const el = appRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    const padL = parseFloat(cs.paddingLeft) || 0;
+    const padR = parseFloat(cs.paddingRight) || 0;
+    const avail = Math.max(0, r.width - padL - padR);
+    const curRight = Math.max(LAYOUT_MINS.right, parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--right')) || preferredLayout.right);
+    const maxLeft = Math.max(LAYOUT_MINS.chat, avail - (LAYOUT_MINS.splitter * 2) - curRight - LAYOUT_MINS.diff);
+    const nextLeft = Math.round(Math.max(LAYOUT_MINS.chat, Math.min(ev.clientX - r.left - padL, maxLeft)));
+    preferredLayout.left = nextLeft;
+    setVar('--left', nextLeft);
   });
 }
 function dragRight(appRef) {
   return (e) => startDrag(e, (ev) => {
-    const r = appRef.current.getBoundingClientRect();
-    setVar('--right', Math.max(240, Math.min(r.right - ev.clientX, 620)));
+    const el = appRef.current;
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    const padL = parseFloat(cs.paddingLeft) || 0;
+    const padR = parseFloat(cs.paddingRight) || 0;
+    const avail = Math.max(0, r.width - padL - padR);
+    const expanded = el.getAttribute('data-diff') === 'expanded';
+    const curLeft = Math.max(LAYOUT_MINS.chat, parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--left')) || preferredLayout.left);
+    const maxRight = expanded
+      ? Math.max(LAYOUT_MINS.right, Math.min(LAYOUT_MINS.maxRight, avail - (LAYOUT_MINS.splitter * 2) - curLeft - LAYOUT_MINS.diff))
+      : Math.max(LAYOUT_MINS.right, Math.min(LAYOUT_MINS.maxRight, avail - LAYOUT_MINS.splitter - LAYOUT_MINS.chat));
+    const nextRight = Math.round(Math.max(LAYOUT_MINS.right, Math.min(r.right - padR - ev.clientX, maxRight)));
+    preferredLayout.right = nextRight;
+    setVar('--right', nextRight);
   });
 }
 function dragTerm(paneRef) {
   return (e) => startDrag(e, (ev) => {
+    if (!paneRef.current) return;
     const r = paneRef.current.getBoundingClientRect();
-    setVar('--term-h', Math.max(60, Math.min(r.bottom - ev.clientY, r.height - 120)));
+    const maxTerm = Math.max(60, r.height - 140);
+    const nextTerm = Math.round(Math.max(60, Math.min(r.bottom - ev.clientY, maxTerm)));
+    preferredLayout.term = nextTerm;
+    setVar('--term-h', nextTerm);
   });
 }
 
 let composerH = 110;
+let preferredComposerH = 110;
 try {
   const stored = parseInt(localStorage.getItem('pedacito_composer_height') || '', 10);
-  if (stored) composerH = stored;
+  if (stored) {
+    composerH = stored;
+    preferredComposerH = Math.max(64, stored);
+  }
 } catch (e) {}
 function clampComposerH(px) {
-  return Math.max(64, Math.min(Math.round(px), Math.round(window.innerHeight * 0.65)));
+  const vvH = (typeof window !== 'undefined' && window.visualViewport && Number(window.visualViewport.height)) || 0;
+  const winH = (typeof window !== 'undefined' && Number(window.innerHeight)) || 800;
+  const vh = Math.max(200, vvH > 0 ? Math.min(vvH, winH || vvH) : winH);
+  const minH = vh <= 500 ? 40 : 64;
+  const maxH = vh <= 500 ? Math.max(40, Math.round(vh * 0.25)) : Math.max(64, Math.round(vh * 0.45));
+  return Math.max(minH, Math.min(Math.round(px), maxH));
 }
 function setComposerH(px, save) {
   composerH = clampComposerH(px);
+  if (save) preferredComposerH = Math.max(64, Math.round(px));
   setVar('--composer-h', composerH);
   const el = $('input');
   if (el) el.style.height = '';
   if (save) {
-    try { localStorage.setItem('pedacito_composer_height', String(composerH)); } catch (e) {}
+    try { localStorage.setItem('pedacito_composer_height', String(preferredComposerH)); } catch (e) {}
   }
 }
 function composerHeightNow() {
@@ -1178,6 +1462,33 @@ function placeDropdown(wrap, menu) {
   menu.style.setProperty('--menu-top', Math.round(top) + 'px');
 }
 
+function handleTablistKeyDown(e, opts) {
+  if (!e || e.ctrlKey || e.metaKey || e.altKey) return;
+  const key = e.key;
+  if (key !== 'ArrowLeft' && key !== 'ArrowRight' && key !== 'Home' && key !== 'End') return;
+  const list = e.currentTarget;
+  if (!list || !list.querySelectorAll) return;
+  const tabs = Array.from(list.querySelectorAll('[role="tab"]:not(:disabled)'))
+    .filter((el) => !el.hidden && !el.closest('[hidden]'));
+  if (!tabs.length) return;
+  const cur = (e.target && e.target.closest) ? e.target.closest('[role="tab"]') : null;
+  let idx = cur ? tabs.indexOf(cur) : tabs.findIndex((el) => el.getAttribute('aria-selected') === 'true');
+  if (idx < 0) idx = 0;
+  let nextIdx = idx;
+  if (key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+  else if (key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+  else if (key === 'Home') nextIdx = 0;
+  else if (key === 'End') nextIdx = tabs.length - 1;
+  const next = tabs[nextIdx];
+  if (!next) return;
+  e.preventDefault();
+  e.stopPropagation();
+  tabs.forEach((t) => { t.tabIndex = (t === next ? 0 : -1); });
+  try { next.focus({ preventScroll: true }); } catch (err) { try { next.focus(); } catch (e2) {} }
+  if (opts && typeof opts.onSelect === 'function') opts.onSelect(next, nextIdx);
+  else next.click();
+}
+
 function Menu(props) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef(null);
@@ -1185,7 +1496,14 @@ function Menu(props) {
   useEffect(() => {
     if (!open) return;
     const closeOn = (e) => { if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false); };
-    const onKey = (e) => { if (e.key === 'Escape') setOpen(false); };
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setOpen(false);
+        const btn = wrapRef.current && wrapRef.current.querySelector('.menubtn button, .menubtn [tabindex], button');
+        if (btn && typeof btn.focus === 'function') { try { btn.focus({ preventScroll: true }); } catch (err) {} }
+      }
+    };
     const t = setTimeout(() => document.addEventListener('mousedown', closeOn), 0);
     document.addEventListener('keydown', onKey);
     return () => { clearTimeout(t); document.removeEventListener('mousedown', closeOn); document.removeEventListener('keydown', onKey); };
@@ -1200,7 +1518,7 @@ function Menu(props) {
     </span>`;
 }
 function MenuItem(props) {
-  return html`<button class="menuitem" disabled=${!!props.disabled} title=${props.title || ''}
+  return html`<button class="menuitem" role="menuitem" disabled=${!!props.disabled} title=${props.title || ''}
                        onClick=${() => { if (!props.disabled) props.action(); }}>${props.label}</button>`;
 }
 
@@ -1228,17 +1546,205 @@ function sessionPickItems(query) {
     String(x.label) + ' ' + String(x.detail)).toLowerCase().indexOf(want) >= 0).slice(0, 8));
 }
 
+const RESTART_POLL_INTERVAL_MS = 250;
+const RESTART_POLL_TIMEOUT_MS = 15000;
+function pollServerAfterRestart() {
+  const started = Date.now();
+  const poll = () => {
+    PDC.api('/api/state').then((j) => {
+      if (j && j._status === 200) {
+        window.location.reload();
+        return;
+      }
+      retry();
+    }, retry);
+  };
+  const retry = () => {
+    if (Date.now() - started >= RESTART_POLL_TIMEOUT_MS) {
+      S.ui.restarting = false;
+      emit();
+      PDC.toast(PDC.t('gui.update.restart_timeout', null,
+        'Pedacito did not reconnect in time. Reload the page to try again.'), true);
+      return;
+    }
+    setTimeout(poll, RESTART_POLL_INTERVAL_MS);
+  };
+  setTimeout(poll, RESTART_POLL_INTERVAL_MS);
+}
+
+function UpdateBanner() {
+  const info = S.status.update;
+  const run = S.status.update_run || {};
+  const manual = S.ui.updateManual || '';
+  const dismissed = S.ui.updateDismissed;
+  const restarting = !!S.ui.restarting;
+  const showBanner = !!(info && info.update_available
+    && (!dismissed || isNewerVersion(info.latest, dismissed)));
+  const showRun = !S.ui.updateRunHidden
+    && !!(run.running || run.ok === true || run.ok === false || manual);
+  if (!showBanner && !showRun) return null;
+  const startUpgrade = () => {
+    S.ui.updateManual = '';
+    S.ui.updateRunHidden = false;
+    PDC.api('/api/update/run', {}).then((j) => {
+      if (j.ok) { S.ui.updateDrawerOpen = true; refreshState(); }
+      else {
+        S.ui.updateManual = j.detail || 'Upgrade unavailable.';
+        S.ui.updateDrawerOpen = true; emit();
+      }
+    }, () => PDC.toast('Could not start the upgrade.', true));
+  };
+  const beginRestarting = () => {
+    S.ui.restarting = true;
+    emit();
+    PDC.toast(PDC.t('gui.update.restarting', null, 'Restarting Pedacito…'));
+    pollServerAfterRestart();
+  };
+  const restart = () => {
+    if (S.ui.restarting) return;
+    S.ui.restarting = true;
+    emit();
+    PDC.api('/api/update/restart', {}).then((j) => {
+      if (!j || !j.ok) {
+        S.ui.restarting = false;
+        emit();
+        PDC.toast((j && j.detail) || 'Could not restart.', true);
+        return;
+      }
+      beginRestarting();
+    }).catch(() => {
+      // POSIX re-exec closes the HTTP socket before the new process listens;
+      // treat that expected disconnect as a restart in progress.
+      beginRestarting();
+    });
+  };
+  const stopUpgrade = () => {
+    PDC.api('/api/update/cancel', {}).then((j) => {
+      if (!j.ok) PDC.toast(j.detail || 'Could not stop the upgrade.', true);
+      refreshState();
+    }, () => PDC.toast('Could not stop the upgrade.', true));
+  };
+  const runLabel = run.running ? PDC.t('gui.update.upgrading', null, 'Upgrading\u2026')
+    : run.ok === true ? PDC.t('gui.update.finished', null, 'Upgrade finished')
+    : run.ok === false ? PDC.t('gui.update.failed', null, 'Upgrade failed') : PDC.t('gui.update.upgrade', null, 'Upgrade');
+  const runNote = restarting ? PDC.t('gui.update.restarting', null, 'Restarting Pedacito…')
+    : run.running ? (run.command || []).join(' ')
+    : run.ok === true ? PDC.t('gui.update.restart_note', null, 'Restart Pedacito to run the new version.')
+    : run.ok === false ? (run.detail || PDC.t('gui.update.see_output', null, 'See the output below.'))
+    : manual;
+  return html`
+    <div id="updateNotice" role="status" aria-live="polite">
+      ${showBanner ? html`
+        <div class="update-head">
+          <span>\u2B06 ${PDC.t('gui.update.available', { version: info.latest }, 'Pedacito v' + info.latest + ' is available')}</span>
+          <span class="grow">${PDC.t('gui.update.current', { version: info.current }, '(you have ' + info.current + ')')}</span>
+          <button class="small primary" disabled=${!!run.running || restarting}
+                  title=${PDC.t('gui.update.run_title', null, 'run the detected upgrade command')}
+                  onClick=${startUpgrade}>${PDC.t('gui.update.btn', null, 'Update')}</button>
+          <button class="ghost small" title=${PDC.t('gui.update.dismiss_title', null, 'hide this notice until a newer release')}
+                  onClick=${() => { S.ui.updateDismissed = info.latest; writeUpdateDismissed(info.latest); emit(); }}>${PDC.t('gui.dismiss', null, 'Dismiss')}</button>
+        </div>` : null}
+      ${showRun ? html`
+        <div class="update-run">
+          <div class="update-head">
+            <span>${runLabel}</span>
+            <span class="grow">${runNote}</span>
+            ${run.ok === true && !run.running ? html`
+              <button class="small primary" disabled=${restarting} onClick=${restart}>${restarting ? PDC.t('gui.update.restarting', null, 'Restarting Pedacito…') : PDC.t('gui.update.restart', null, 'Restart Pedacito')}</button>` : null}
+            ${run.running ? html`
+              <button class="small danger" disabled=${!!run.cancelling}
+                      title=${PDC.t('gui.update.stop_title', null, 'stop the upgrade process and its children')}
+                      onClick=${stopUpgrade}>${run.cancelling ? PDC.t('gui.stopping', null, 'Stopping\u2026') : PDC.t('gui.stop', null, 'Stop')}</button>` : null}
+            <button class="ghost small"
+                    onClick=${() => { S.ui.updateDrawerOpen = !S.ui.updateDrawerOpen; emit(); }}>
+              ${S.ui.updateDrawerOpen ? PDC.t('gui.update.hide_output', null, 'Hide output') : PDC.t('gui.update.show_output', null, 'Show output')}</button>
+            ${!run.running ? html`
+              <button class="ghost small" title=${PDC.t('gui.update.close_title', null, 'hide this upgrade panel')}
+                      onClick=${() => { S.ui.updateRunHidden = true; S.ui.updateManual = ''; emit(); }}>${PDC.t('common.close', null, 'Close')}</button>` : null}
+          </div>
+          ${run.ok === false && info && info.instructions ? html`
+            <p class="update-manual">${info.instructions}</p>` : null}
+          ${S.ui.updateDrawerOpen ? html`
+            <pre class="update-out">${run.output || manual || PDC.t('gui.update.no_output', null, '(no output yet)')}</pre>` : null}
+        </div>` : null}
+    </div>`;
+}
+
+function ShellAlerts({ dm, isNarrow }) {
+  const s = S.status || {};
+  const alerts = [];
+  const pp = s.pending_permission;
+  if (pp) {
+    const label = pp.action_summary || pp.detail || pp.category || '';
+    alerts.push(html`
+      <div class="shell-alert shell-alert-warn" id="permAlertBanner" role="status">
+        <b>${PDC.t('gui.alerts.pending_permission', null, 'Permission approval pending')}</b>
+        ${label ? html`<span class="grow shell-alert-msg">${label}</span>` : html`<span class="grow"></span>`}
+        <button type="button" class="small primary"
+                onClick=${() => syncPermissionModal(s)}>${PDC.t('gui.alerts.review_permission', null, 'Review')}</button>
+      </div>`);
+  }
+  if (s.review && s.review.pending && isNarrow && S.ui.view === 'right') {
+    const fileCnt = (s.review.files || []).filter((f) => !f.source).length;
+    alerts.push(html`
+      <div class="shell-alert shell-alert-warn" id="reviewAlertBanner" role="region"
+           aria-label=${PDC.t('gui.diff.review_staged', null, 'Review staged')}>
+        <b>${PDC.t('gui.diff.review_staged', null, 'Review staged')}</b>
+        <span class="grow shell-alert-msg">${fileCnt ? fileCnt + ' ' + PDC.t('gui.files_unit', null, 'file(s)') : ''}</span>
+        <button type="button" class="small primary" disabled=${!!S.ui.reviewBusy}
+                onClick=${() => decide('apply')}>${S.ui.reviewBusy ? PDC.t('gui.diff.applying', null, 'Applying\u2026') : PDC.t('gui.diff.accept', null, 'Apply')}</button>
+        <button type="button" class="small danger" disabled=${!!S.ui.reviewBusy}
+                onClick=${() => decide('reject')}>${PDC.t('gui.diff.reject', null, 'Reject')}</button>
+        <button type="button" class="small ghost"
+                onClick=${() => { S.ui.diffOpen = true; setView('diff'); emit(); }}>${PDC.t('gui.diff.open_review', null, 'Open review')}</button>
+      </div>`);
+  }
+  const rawErr = (!s.job && s.error) ? String(s.error)
+    : (!s.job && s.last_job_error) ? String(s.last_job_error)
+    : (!s.job && s.last_turn_failure && s.last_turn_failure.error) ? String(s.last_turn_failure.error) : '';
+  const errLine = rawErr ? rawErr.split('\n')[0].trim() : '';
+  if (errLine && S.ui.dismissedError !== errLine) {
+    alerts.push(html`
+      <div class="shell-alert shell-alert-err" id="errorAlertBanner" role="alert">
+        <span class="grow shell-alert-msg">${errLine}</span>
+        <button type="button" class="ghost small"
+                onClick=${() => { S.ui.dismissedError = errLine; emit(); }}>${PDC.t('gui.alerts.dismiss_error', null, 'Dismiss')}</button>
+      </div>`);
+  }
+  const costWarn = String(s.cost_warning || s.budget_warning || '');
+  const budgetStopped = !s.job && (s.terminal_status === 'budget' || s.terminal_status === 'budget_exceeded');
+  const tele = s.telemetry || {};
+  const ctxPct = Number(tele.context_utilization_pct || 0);
+  const highCtx = ctxPct >= 85;
+  if (costWarn || budgetStopped || highCtx) {
+    const costMsg = costWarn
+      || (budgetStopped ? (errLine || PDC.t('gui.alerts.cost_warning', null, 'Budget / cost warning')) : '')
+      || (highCtx ? PDC.t('gui.alerts.context_high', { pct: Math.round(ctxPct) }, 'Context usage at ' + Math.round(ctxPct) + '%') : '');
+    alerts.push(html`
+      <div class="shell-alert shell-alert-warn" id="costAlertBanner" role="status">
+        <b>${PDC.t('gui.alerts.cost_warning', null, 'Budget / cost warning')}</b>
+        <span class="grow shell-alert-msg">${costMsg}</span>
+      </div>`);
+  }
+  if (!alerts.length) return null;
+  return html`<div id="shellAlerts" class="shell-alerts">${alerts}</div>`;
+}
+
 export {
-  LiveStreamDrawer, Menu, MenuItem, WorkspaceBackupsTab, WorkspacePreviewTab,
-  WorkspacePromptTab, addMsg, askHow, buildIndex, collapseDone, composerHeightNow,
-  connect, dragChat, dragComposer, dragRight, dragTerm, fmtTime, helpClose,
+  LAYOUT_MINS, LiveStreamDrawer, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab,
+  WorkspacePromptTab, addMsg, askHow, buildIndex, captureScrollAnchor,
+  collapseDone, composerHeightNow, computeEffectiveLayout, computeVirtualWindow, connect, dragChat,
+  dragComposer, dragRight, dragTerm, ensureIndexVisible, fmtTime,
+  getPreferredLayout, handleTablistKeyDown, helpClose,
   helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles,
   loadPreview, loadSnapshot, markPlanGenerating, newThread, openProject, peek,
   placeDropdown, planIsComplete, previewSrc, reconcileMessages,
-  refreshLiveAgents, restoreBackup, runAsTaskFromConfirm, runAutoAnyway,
-  scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute,
-  setComposerH, setPostEditVerify, setPreviewPage, setPromptDraft,
-  setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop,
-  stopButtonLabel, stopButtonTitle, swapTranscript, switchSessionProfile, switchToTaskMode,
-  toggleComposer, useForceStopReady,
+  reconcileTreeRename, refreshLiveAgents, remapTreePath, renameWorkspaceFile,
+  resolveAnchoredScrollTop, restoreBackup, runAsTaskFromConfirm, runAutoAnyway,
+  scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents,
+  setAutoRoute, setComposerH, setPostEditVerify, setPreviewPage,
+  setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject,
+  startRun, stepLinearSelection, stop, stopButtonLabel, stopButtonTitle,
+  swapTranscript, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer,
+  useForceStopReady,
 };

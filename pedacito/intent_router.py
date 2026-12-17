@@ -24,6 +24,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any, Iterable
 
 UNIFIED_MODES = ("auto-route", "ask", "task", "auto", "plan")
 RESOLVED_ROUTES = ("ask", "task", "auto", "plan")
@@ -1217,10 +1218,441 @@ def _resolve_intent(
     )
 
 
+# ---------------------------------------------------------------------------
+# WP-9310: Task profile classification & adaptive execution strategy
+# ---------------------------------------------------------------------------
+
+TASK_SCOPES = ("single_file", "multi_file", "repo_wide")
+TASK_RISKS = ("low", "medium", "high")
+ACCEPTANCE_KINDS = ("tests", "grounding", "edit_only", "clarify")
+EXECUTION_STRATEGIES = ("deterministic_first", "two_phase", "interleaved", "clarify")
+
+_MECHANICAL_RE = re.compile(
+    r"(?<!\w)(?:rename|renombrar?|simple\s+replace|symbol\s+replace|"
+    r"find\s+and\s+replace|format|formatea(?:r)?|reformat|lint|"
+    r"ruff|black|isort|prettier|eslint|gofmt|rustfmt|cargo\s+fmt|"
+    r"sort\s+imports?|remove\s+unused\s+imports?|unused\s+imports?|"
+    r"fix\s+(?:typos?|whitespace|formatting|lint(?:ing)?)|"
+    r"add\s+(?:a\s+)?(?:docstring|type\s+hints?)|"
+    r"annotate|clean\s+up\s+imports?)(?![\w-])",
+    re.IGNORECASE,
+)
+
+_NON_MECHANICAL_RE = re.compile(
+    r"(?<!\w)(?:architect(?:ure)?|redesign|rework|overhaul|migrate|"
+    r"migration|authentication|authorization|security|vulnerability|"
+    r"concurrency|race\s+condition|deadlock|algorithm|implement\s+(?:a\s+)?new|"
+    r"new\s+feature|from\s+scratch|debug|investigate|root\s+cause)(?![\w-])",
+    re.IGNORECASE,
+)
+
+_REPO_WIDE_RE = re.compile(
+    r"(?<!\w)(?:(?:whole|entire)\s+(?:project|codebase|repo|repository)|"
+    r"repo[-\s]?wide|codebase[-\s]?wide|project[-\s]?wide|"
+    r"across\s+(?:the\s+)?(?:whole\s+|entire\s+)?(?:codebase|project|repo|repository)|"
+    r"across\s+all\s+(?:files|modules)|(?:all|every)\s+(?:python\s+|source\s+)?files|"
+    r"from\s+scratch|multi[-\s]?stage|multi[-\s]?phase|"
+    r"todo\s+el\s+(?:proyecto|c[oó]digo|repositorio)|"
+    r"todos\s+los\s+archivos)(?![\w-])",
+    re.IGNORECASE,
+)
+
+_MULTI_FILE_RE = re.compile(
+    r"(?<!\w)(?:multi[-\s]?file|across\s+(?:several|multiple|many|both)\s+"
+    r"(?:files|modules)|(?:several|multiple|many|both)\s+(?:files|modules)|"
+    r"all\s+callers|callers\s+and\s+tests|"
+    r"(?:varios|m[uú]ltiples|ambos)\s+(?:archivos|ficheros|m[oó]dulos))(?![\w-])",
+    re.IGNORECASE,
+)
+
+_HIGH_RISK_RE = re.compile(
+    r"(?<!\w)(?:security|auth(?:entication|orization)?|permissions?|"
+    r"sandbox|credentials?|secrets?|tokens?|passwords?|crypto|encrypt(?:ion)?|"
+    r"sql|migration|schema|drop\s+table|rm\s+-rf|concurrency|thread(?:ing)?|"
+    r"deadlock|race\s+condition|payment|billing|deploy(?:ment)?|"
+    r"production)(?![\w-])",
+    re.IGNORECASE,
+)
+
+_TEST_ACCEPTANCE_RE = re.compile(
+    r"(?<!\w)(?:tests?|pytest|unittest|vitest|jest|cargo\s+test|go\s+test|"
+    r"npm\s+test|make\s+test|coverage|regression|verify|verif(?:y|ication)|"
+    r"spec|bug|broken|failing|failure|error|exception|traceback|"
+    r"pruebas?)(?![\w-])",
+    re.IGNORECASE,
+)
+
+_CONCRETE_SYMBOL_RE = re.compile(
+    r"(?:`[^`\n]{2,80}`|"
+    r"@[A-Za-z0-9_./-]+|"
+    r"\b[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*\b|"
+    r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b|"
+    r"\b[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]+)+\b|"
+    r"\b(?:function|class|method|symbol|def|module|endpoint|route)\s+[A-Za-z_]\w*\b)",
+)
+
+_VAGUE_PROMPT_RE = re.compile(
+    r"^\s*(?:help|fix(?:\s+it|\s+this|\s+that|\s+the\s+(?:bug|issue|problem|code))?|"
+    r"update(?:\s+it|\s+this|\s+that|\s+something)?|"
+    r"improve(?:\s+it|\s+this|\s+that|\s+the\s+code)?|"
+    r"clean(?:\s+it|\s+this|\s+that)?\s+up|"
+    r"refactor(?:\s+it|\s+this|\s+that)?|"
+    r"make\s+(?:it|this)\s+(?:work|better|faster)|"
+    r"check(?:\s+it|\s+this)?|broken|why\??|what'?s\s+wrong\??|"
+    r"arregla(?:lo|r)?|mejora(?:lo|r)?|ayuda)\s*[.!?]*\s*$",
+    re.IGNORECASE,
+)
+
+_DOC_STYLE_EXTS = frozenset({".md", ".txt", ".rst", ".css", ".json", ".toml", ".yaml", ".yml"})
+
+
+@dataclass(frozen=True)
+class TaskProfile:
+    """Deterministic task & acceptance profile (WP-9310)."""
+
+    scope: str
+    risk: str
+    mechanical: bool
+    ambiguous: bool
+    acceptance_kind: str
+    target_paths: tuple[str, ...] = ()
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scope": self.scope,
+            "risk": self.risk,
+            "mechanical": self.mechanical,
+            "ambiguous": self.ambiguous,
+            "acceptance_kind": self.acceptance_kind,
+            "target_paths": list(self.target_paths),
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class StrategyDecision:
+    """Resolved execution strategy and telemetry reason (WP-9310)."""
+
+    strategy: str
+    execution_mode: str
+    reason: str
+    strategy_reason: str
+    model: str = ""
+    allow_hosted: bool = False
+    local_only: bool = False
+    budget_constrained: bool = False
+    explicit_override: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "strategy": self.strategy,
+            "execution_mode": self.execution_mode,
+            "reason": self.reason,
+            "strategy_reason": self.strategy_reason,
+            "model": self.model,
+            "allow_hosted": self.allow_hosted,
+            "local_only": self.local_only,
+            "budget_constrained": self.budget_constrained,
+            "explicit_override": self.explicit_override,
+        }
+
+
+def _collect_target_paths(prompt: str, paths: Iterable[str] | None) -> tuple[str, ...]:
+    seen_lower: set[str] = set()
+    ordered: list[str] = []
+
+    def _add(raw: str) -> None:
+        item = str(raw or "").strip().strip("`'\"").lstrip("@")
+        if not item:
+            return
+        norm = item.replace("\\", "/").lstrip("./")
+        key = norm.lower()
+        if key and key not in seen_lower:
+            seen_lower.add(key)
+            ordered.append(norm)
+
+    for p in (paths or ()):
+        _add(p)
+    for p in _mentions_files(prompt):
+        _add(p)
+    for m in _CONCRETE_FILE_RE.finditer(prompt.lower()):
+        _add(m.group(0))
+    return tuple(ordered)
+
+
+def classify_task_profile(
+    prompt: str,
+    paths: Iterable[str] | None = None,
+    cfg=None,
+) -> TaskProfile:
+    """Classify task scope, risk, mechanical nature, ambiguity, and acceptance bar.
+
+    Purely deterministic, zero LLM calls, offline-only.
+    """
+    text = " ".join(str(prompt or "").split())
+    low = text.lower()
+    guard_low = " ".join(_sanitize_for_guards(str(prompt or "")).split()).lower()
+    targets = _collect_target_paths(text, paths)
+
+    if not text:
+        return TaskProfile(
+            scope="single_file",
+            risk="low",
+            mechanical=False,
+            ambiguous=True,
+            acceptance_kind="clarify",
+            target_paths=targets,
+            reason="empty prompt",
+        )
+
+    is_ro_question = _question_only(guard_low) or (
+        bool(_NEGATED_RE.search(_guard_window(guard_low)))
+        and not _scoped_create_intent(low)
+        and not _dominant_imperative(guard_low)
+    )
+    has_edit = _has_edit_directive(guard_low)
+    has_run = _has_run_directive(guard_low)
+    has_mutation = (has_edit or has_run) and not is_ro_question
+
+    has_symbol = bool(_CONCRETE_SYMBOL_RE.search(text))
+    has_tool_or_test = bool(_TEST_ACCEPTANCE_RE.search(low) and (
+        "pytest" in low or "unittest" in low or "vitest" in low or "jest" in low
+        or "cargo test" in low or "go test" in low or "npm test" in low
+        or "make test" in low or bool(_RUN_TEST_CMD_RE.search(low))
+    ))
+    has_mech_marker = bool(_MECHANICAL_RE.search(low))
+    has_repo_phrase = bool(_REPO_WIDE_RE.search(low))
+    has_arch_domain = bool(_ARCHITECTURE_RE.search(guard_low))
+
+    has_concrete_target = bool(
+        targets
+        or has_symbol
+        or has_tool_or_test
+        or (has_arch_domain and not _VAGUE_PROMPT_RE.match(low))
+        or (has_mech_marker and (has_repo_phrase or "import" in low or "typo" in low or "lint" in low or "format" in low))
+    )
+    if _VAGUE_PROMPT_RE.match(low) and not targets and not has_symbol:
+        ambiguous = True
+    elif not has_concrete_target and not (
+        is_ro_question and len(text.split()) >= 4
+    ):
+        ambiguous = True
+    else:
+        ambiguous = False
+
+    mechanical = bool(
+        has_mech_marker
+        and not _NON_MECHANICAL_RE.search(low)
+        and not is_ro_question
+        and not ambiguous
+    )
+
+    if (
+        has_repo_phrase
+        or _complex_scaffold(text)
+        or len(targets) >= 4
+        or (len(set(_ARCHITECTURE_RE.findall(guard_low))) >= 2
+            and bool(_MULTI_STEP_RE.search(guard_low)))
+    ):
+        scope = "repo_wide"
+    elif len(targets) >= 2 or bool(_MULTI_FILE_RE.search(low)):
+        scope = "multi_file"
+    else:
+        scope = "single_file"
+
+    docs_only_targets = bool(targets) and all(
+        "." in t and ("." + t.rsplit(".", 1)[-1].lower()) in _DOC_STYLE_EXTS
+        for t in targets
+    )
+    high_risk_hit = bool(_HIGH_RISK_RE.search(low))
+    if high_risk_hit or (scope == "repo_wide" and not mechanical):
+        risk = "high"
+    elif (
+        not has_mutation
+        or (mechanical and scope in ("single_file", "multi_file"))
+        or (scope == "single_file" and docs_only_targets and not _TEST_ACCEPTANCE_RE.search(low))
+    ):
+        risk = "low"
+    else:
+        risk = "medium"
+
+    if ambiguous:
+        acceptance_kind = "clarify"
+    elif not has_mutation or _PLAN_RE.search(low):
+        acceptance_kind = "grounding"
+    elif (
+        bool(_TEST_ACCEPTANCE_RE.search(low))
+        or bool(getattr(cfg, "verify_tests", False))
+        or (not mechanical and risk in ("medium", "high"))
+    ):
+        acceptance_kind = "tests"
+    else:
+        acceptance_kind = "edit_only"
+
+    reason = (
+        f"scope={scope},risk={risk},mechanical={mechanical},"
+        f"ambiguous={ambiguous},acceptance={acceptance_kind}"
+    )
+    return TaskProfile(
+        scope=scope,
+        risk=risk,
+        mechanical=mechanical,
+        ambiguous=ambiguous,
+        acceptance_kind=acceptance_kind,
+        target_paths=targets,
+        reason=reason,
+    )
+
+
+def select_execution_strategy(
+    profile: TaskProfile,
+    *,
+    cfg=None,
+    explicit_mode: str | None = None,
+    explicit_model: str | None = None,
+) -> StrategyDecision:
+    """Select an execution strategy for `profile` respecting pins, local-only, and budgets.
+
+    When ``cfg.adaptive_execution`` is False (the v0.9.2 default), returns the
+    fixed v0.9.2 strategy with ``reason="adaptive_disabled"``.
+    """
+    from . import config as config_mod
+
+    if cfg is None:
+        cfg = config_mod.Config()
+
+    local_only = bool(getattr(cfg, "local_only", False))
+    allow_hosted = bool(getattr(cfg, "auto_route_allow_hosted", False)) and not local_only
+    safe_mode = bool(getattr(cfg, "safe_mode", False))
+    chosen_model = str(
+        explicit_model if explicit_model is not None else (getattr(cfg, "model", "") or "")
+    ).strip()
+
+    exp_mode = str(explicit_mode or "").strip().lower()
+    cfg_mode = str(getattr(cfg, "execution_mode", "auto") or "auto").strip().lower()
+    pinned_exec_mode = (
+        exp_mode if exp_mode in ("two_phase", "interleaved")
+        else (cfg_mode if cfg_mode in ("two_phase", "interleaved") else "")
+    )
+    explicit_override = bool(pinned_exec_mode or (explicit_model is not None and str(explicit_model).strip()))
+
+    if pinned_exec_mode:
+        legacy_mode = pinned_exec_mode
+    else:
+        try:
+            legacy_mode = config_mod.resolve_execution_mode(cfg)
+        except Exception:
+            legacy_mode = "two_phase"
+
+    try:
+        cfg_is_hosted = bool(config_mod.is_hosted(cfg))
+    except Exception:
+        cfg_is_hosted = False
+
+    if local_only and not pinned_exec_mode and cfg_is_hosted:
+        legacy_mode = "two_phase"
+
+    if not bool(getattr(cfg, "adaptive_execution", False)):
+        return StrategyDecision(
+            strategy=legacy_mode,
+            execution_mode=legacy_mode,
+            reason="adaptive_disabled",
+            strategy_reason="adaptive_disabled",
+            model=chosen_model,
+            allow_hosted=allow_hosted,
+            local_only=local_only,
+            budget_constrained=False,
+            explicit_override=explicit_override,
+        )
+
+    max_sec = float(getattr(cfg, "max_task_seconds", 0) or 0)
+    max_tok = int(getattr(cfg, "max_task_completion_tokens", 0) or 0)
+    max_calls = int(getattr(cfg, "max_total_model_calls", 0) or 0)
+    max_total_tok = int(getattr(cfg, "max_total_tokens", 0) or 0)
+    max_cost = float(getattr(cfg, "max_cost", 0) or 0)
+    budget_constrained = (
+        (0 < max_sec <= 120)
+        or (0 < max_tok <= 4000)
+        or (0 < max_calls <= 6)
+        or (0 < max_total_tok <= 8000)
+        or (0 < max_cost <= 0.05)
+    )
+
+    if pinned_exec_mode:
+        strategy = pinned_exec_mode
+        execution_mode = pinned_exec_mode
+        reason = f"explicit_mode:{pinned_exec_mode}"
+        strategy_reason = f"explicit execution_mode={pinned_exec_mode} preserved"
+    elif profile.ambiguous or profile.acceptance_kind == "clarify":
+        strategy = "clarify"
+        execution_mode = legacy_mode
+        reason = "ambiguous_target"
+        strategy_reason = "underspecified target; clarify before editing"
+    elif profile.mechanical and profile.risk == "low" and not safe_mode:
+        strategy = "deterministic_first"
+        execution_mode = "two_phase"
+        reason = "mechanical_low_risk"
+        strategy_reason = f"mechanical {profile.scope} low-risk task -> deterministic_first"
+    elif safe_mode:
+        strategy = "two_phase"
+        execution_mode = "two_phase"
+        reason = "safe_mode_guard"
+        strategy_reason = "safe_mode active -> two_phase"
+    elif budget_constrained:
+        strategy = "two_phase"
+        execution_mode = "two_phase"
+        reason = "hard_budget_constraint"
+        strategy_reason = "tight hard budget -> bounded two_phase"
+    elif local_only and not allow_hosted and cfg_is_hosted:
+        strategy = "two_phase"
+        execution_mode = "two_phase"
+        reason = "local_only_boundary"
+        strategy_reason = "local_only boundary enforced -> two_phase"
+    elif legacy_mode == "interleaved" and (
+        profile.scope in ("multi_file", "repo_wide")
+        or profile.risk in ("medium", "high")
+        or profile.acceptance_kind == "tests"
+    ):
+        strategy = "interleaved"
+        execution_mode = "interleaved"
+        reason = f"{profile.scope}_{profile.risk}_interleaved"
+        strategy_reason = (
+            f"{profile.scope} {profile.risk}-risk ({profile.acceptance_kind}) -> interleaved"
+        )
+    else:
+        strategy = "two_phase"
+        execution_mode = "two_phase"
+        reason = f"{profile.scope}_{profile.risk}_two_phase"
+        strategy_reason = (
+            f"{profile.scope} {profile.risk}-risk ({profile.acceptance_kind}) -> two_phase"
+        )
+
+    return StrategyDecision(
+        strategy=strategy,
+        execution_mode=execution_mode,
+        reason=reason,
+        strategy_reason=strategy_reason[:200],
+        model=chosen_model,
+        allow_hosted=allow_hosted,
+        local_only=local_only,
+        budget_constrained=budget_constrained,
+        explicit_override=explicit_override,
+    )
+
+
 __all__ = [
+    "ACCEPTANCE_KINDS",
+    "EXECUTION_STRATEGIES",
     "IntentRouteDecision",
     "RESOLVED_ROUTES",
+    "StrategyDecision",
+    "TASK_RISKS",
+    "TASK_SCOPES",
+    "TaskProfile",
     "UNIFIED_MODES",
+    "classify_task_profile",
     "normalize_mode",
     "route_intent",
+    "select_execution_strategy",
 ]
