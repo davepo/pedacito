@@ -1380,13 +1380,17 @@ class RootTaskRecord:
     ) -> bool:
         """Add a spend increment once; a repeated receipt id/event is ignored."""
         if receipt is not None or receipt_id:
-            key = str(receipt_id or _rt_item_key(receipt))
+            if receipt is None:
+                key = _rt_item_key({"receipt_id": receipt_id})
+            else:
+                key = str(receipt_id or _rt_item_key(receipt))
             existing = {_rt_item_key(r) for r in self.receipts}
             if key in existing or (receipt is not None and
                                    _rt_item_key(receipt) in existing):
                 return False
             payload = copy.deepcopy(receipt) if isinstance(
-                receipt, dict) else {"receipt_id": key}
+                receipt, dict) else {
+                    "receipt_id": receipt_id if receipt is None else key}
             if receipt_id and "receipt_id" not in payload and "id" not in payload:
                 payload["receipt_id"] = receipt_id
             payload.setdefault("cost_usd", float(cost_usd or 0.0))
