@@ -174,7 +174,7 @@ def resolve_safe_path(root, target) -> Path:
     collapse back inside the root -- because a model-supplied path should
     never need the parent directory to say where a project file is."""
     try:
-        resolved_root = Path(str(root)).expanduser().resolve()
+        resolved_root = fileio.resolve_path(Path(str(root)).expanduser())
     except OSError as exc:
         raise SecurityError(f"project root could not be resolved: {root} ({exc})")
     if not resolved_root.is_dir():
@@ -188,7 +188,7 @@ def resolve_safe_path(root, target) -> Path:
     if not cand.is_absolute():
         cand = resolved_root / cand
     try:
-        resolved = cand.resolve()
+        resolved = fileio.resolve_path(cand)
     except OSError as exc:
         raise SecurityError(f"path could not be resolved: {target} ({exc})")
     if not resolved.is_relative_to(resolved_root):
