@@ -393,6 +393,11 @@ class SubagentSpec:
     profile: str = ""               # verifier: prefer a distinct model family
     depends_on: tuple[str, ...] = ()       # child_ids this worker must wait for
     child_id: str = ""              # explicit stable id (defaults to 1-based index)
+    # Per-worker execution bounds (0 = inherit scheduler/cfg; 0 everywhere = off)
+    max_steps: int = 0
+    max_tokens: int = 0
+    max_seconds: float = 0.0
+    timeout_s: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -418,6 +423,20 @@ class SubagentOutcome:
     started_at: float = 0.0
     finished_at: float = 0.0
     load_latency_s: float = 0.0
+    tokens_used: int = 0
+    steps_used: int = 0
+    # WP03: worker self-report and parent verification evidence stay distinct.
+    worker_report: Any = None       # bounded snapshot of what the worker claimed
+    verification: Any = None        # independent parent VerificationReceipt
+    parent_verified: bool = False
+
+    @property
+    def self_report(self) -> Any:
+        return self.worker_report
+
+    @property
+    def verification_evidence(self) -> Any:
+        return self.verification
 
 
 def _is_verified_outcome(outcome: Any) -> bool:
@@ -1032,6 +1051,25 @@ def _step_completed(outcome: SubagentOutcome) -> bool:
     return bool(getattr(patch, "ok", False)) or action == "review"
 
 
+def _worker_report_snapshot(outcome: Any) -> dict[str, Any]:
+    """A bounded record of what the WORKER self-reported.
+
+    Deliberately separate from :attr:`SubagentOutcome.verification`, which is
+    filled only by the parent/commit-authority's own checks."""
+    if outcome is None:
+        return {"source": "worker", "ok": False, "status": "",
+                "digest_preview": "", "error": "", "claimed_verified": False}
+    return {
+        "source": "worker",
+        "ok": bool(getattr(outcome, "ok", False)),
+        "status": str(getattr(outcome, "status", "") or ""),
+        "digest_preview": str(getattr(outcome, "digest", "") or "")[:400],
+        "error": str(getattr(outcome, "error", "") or "")[:300],
+        "claimed_verified": bool(getattr(outcome, "verified", False)),
+        "files_claimed": list(getattr(outcome, "files_touched", ()) or ()),
+    }
+
+
 @dataclass
 class SchedulerRunResult:
     """The ordered results of one dependency-first scheduler pass."""
@@ -1091,6 +1129,79 @@ def _checkpoint_path(root: Path | None, run_id: str,
     return Path(root) / ".pedacito" / "subagent_runs" / f"{run_id}.json"
 
 
+class SchedulerCommitAuthority:
+    """Cancellation-aware commit authority for staged fan-in (WP03).
+
+    The real scheduler stages every general worker's isolated diff and hands the
+    batch here at the wave boundary. The authority validates the combined
+    candidate in a temporary copy before any parent mutation, and fences the
+    commit when the run is cancelled. One lock serializes commits; late/stale
+    worker submissions are filtered by the scheduler before they reach it."""
+
+    def __init__(
+        self,
+        root: Any,
+        *,
+        cfg: Any = None,
+        test_command: str = "",
+        checker: Callable[[Path, tuple[str, ...]], Any] | None = None,
+        review: bool = False,
+        cancelled: Callable[[], bool] | None = None,
+        timeout_s: float = 120.0,
+    ) -> None:
+        self.root = Path(root).expanduser().resolve() if root is not None else None
+        self.cfg = cfg
+        self.test_command = str(test_command or "")
+        self.checker = checker
+        self.review = bool(review)
+        self.cancelled = cancelled
+        self.timeout_s = float(timeout_s or 120.0)
+        self._lock = threading.Lock()
+        self._fenced = threading.Event()
+        self.commits = 0
+        self.last_result: Any = None
+
+    def fence(self, reason: str = "") -> None:
+        del reason
+        self._fenced.set()
+
+    @property
+    def fenced(self) -> bool:
+        if self._fenced.is_set():
+            return True
+        if self.cancelled is not None:
+            try:
+                return bool(self.cancelled())
+            except Exception:
+                return True
+        return False
+
+    def commit(self, submissions: Any, *,
+               extra_cancelled: Callable[[], bool] | None = None) -> Any:
+        from . import subagent_patchback as sp
+
+        def _fenced() -> bool:
+            if self.fenced:
+                return True
+            if extra_cancelled is not None:
+                try:
+                    return bool(extra_cancelled())
+                except Exception:
+                    return True
+            return False
+
+        with self._lock:
+            if self.root is None:
+                raise RuntimeError("commit authority has no parent root")
+            result = sp.commit_combined_candidate(
+                self.root, submissions, cfg=self.cfg, review=self.review,
+                test_command=self.test_command, checker=self.checker,
+                timeout_s=self.timeout_s, cancelled=_fenced)
+            self.commits += 1
+            self.last_result = result
+            return result
+
+
 class SubagentScheduler:
     """Dependency-first, model-grouped, single-GPU-aware subagent scheduler.
 
@@ -1122,6 +1233,23 @@ class SubagentScheduler:
         hardware_schedule: Any = None,
         clock: Callable[[], float] | None = None,
         foreground_budget_ms: float | None = None,
+        # WP03: combined-candidate validation, bounds and commit authority.
+        test_command: str = "",
+        acceptance_command: str = "",
+        candidate_test_command: str = "",
+        checker: Callable[[Path, tuple[str, ...]], Any] | None = None,
+        candidate_checker: Callable[[Path, tuple[str, ...]], Any] | None = None,
+        validator: Callable[[Path, tuple[str, ...]], Any] | None = None,
+        index: Any = None,
+        max_worker_steps: int | None = None,
+        max_worker_tokens: int | None = None,
+        worker_timeout_s: float | None = None,
+        max_worker_seconds: float | None = None,
+        max_steps: int | None = None,
+        max_tokens: int | None = None,
+        max_seconds: float | None = None,
+        worker_max_steps: int | None = None,
+        worker_max_tokens: int | None = None,
     ) -> None:
         self.parent_ctx = parent_ctx
         self.specs = _assign_child_ids(list(specs or []))
@@ -1233,6 +1361,410 @@ class SubagentScheduler:
                 self.hardware_schedule = None
         self.capacity = getattr(self.hardware_schedule, "capacity", None)
         self.run_result: SchedulerRunResult | None = None
+        # ---- WP03 staged fan-in / commit authority / worker bounds ----
+        self.index = index
+        self.test_command = str(test_command or acceptance_command
+                                or candidate_test_command or "")
+        cfg_checker = None
+        if cfg is not None:
+            for attr in ("subagent_candidate_checker",
+                         "subagent_acceptance_checker",
+                         "candidate_validator", "combined_checker"):
+                value = getattr(cfg, attr, None)
+                if callable(value):
+                    cfg_checker = value
+                    break
+        self.candidate_checker = (candidate_checker or checker or validator
+                                  or cfg_checker)
+        self._max_worker_steps = next(
+            (v for v in (max_worker_steps, max_steps, worker_max_steps)
+             if v is not None), None)
+        self._max_worker_tokens = next(
+            (v for v in (max_worker_tokens, max_tokens, worker_max_tokens)
+             if v is not None), None)
+        self._worker_timeout_s = next(
+            (v for v in (worker_timeout_s, max_worker_seconds, max_seconds)
+             if v is not None), None)
+        self._pending_general: dict[str, dict[str, Any]] = {}
+        self._pending_lock = threading.Lock()
+        root = getattr(parent_ctx, "root", None)
+        self.commit_authority = SchedulerCommitAuthority(
+            root, cfg=cfg, test_command=self._candidate_test_command(),
+            checker=self.candidate_checker,
+            review=bool(getattr(cfg, "review", False)) if cfg is not None else False,
+            cancelled=self._commit_cancelled,
+            timeout_s=self._candidate_timeout_s(),
+        )
+        self.recovery_report: dict[str, Any] = {}
+
+    def _commit_cancelled(self) -> bool:
+        """Global-run fence consulted by the commit authority."""
+        try:
+            if self._global_cancel is not None and self._global_cancel.is_set():
+                return True
+        except Exception:
+            pass
+        try:
+            parent_cancel = getattr(self.parent_ctx, "cancel_event", None)
+            if parent_cancel is not None and parent_cancel.is_set():
+                return True
+        except Exception:
+            pass
+        cfg = getattr(self.parent_ctx, "cfg", None)
+        try:
+            cfg_cancel = getattr(cfg, "_cancel_event", None) if cfg is not None else None
+            if cfg_cancel is not None and cfg_cancel.is_set():
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _candidate_test_command(self) -> str:
+        if self.test_command:
+            return self.test_command
+        cfg = getattr(self.parent_ctx, "cfg", None)
+        if cfg is None:
+            return ""
+        for attr in ("subagent_test_command", "candidate_test_command",
+                     "acceptance_command", "subagent_acceptance_command",
+                     "fixture_test_command"):
+            value = str(getattr(cfg, attr, "") or "").strip()
+            if value:
+                return value
+        explicit = str(getattr(cfg, "test_command", "") or "").strip()
+        if explicit:
+            return explicit
+        root = getattr(self.parent_ctx, "root", None)
+        if root is not None and bool(getattr(cfg, "verify_tests", False)):
+            try:
+                from . import testsel
+                return str(testsel.detect_test_command(root, cfg)
+                           or "").strip()
+            except Exception:
+                return ""
+        # A small fixture's own acceptance tests are part of combined-candidate
+        # validation (fixture-specific acceptance failures). A large
+        # repository's full suite is only run when verify_tests/test_command
+        # opts in.
+        if root is not None:
+            try:
+                from . import testsel
+                if not testsel.has_test_files_on_disk(root):
+                    return ""
+                py_tests = []
+                for p in Path(root).rglob("*.py"):
+                    if any(part in (".git", ".pedacito", "__pycache__",
+                                    "node_modules", ".venv", "venv")
+                           for part in p.relative_to(root).parts):
+                        continue
+                    if p.name.startswith("test_") or p.name.endswith("_test.py"):
+                        py_tests.append(p)
+                        if len(py_tests) > 25:
+                            break
+                if py_tests and len(py_tests) <= 25:
+                    return str(testsel.detect_test_command(root, cfg)
+                               or "").strip()
+            except Exception:
+                return ""
+        return ""
+
+    def _candidate_timeout_s(self) -> float:
+        cfg = getattr(self.parent_ctx, "cfg", None)
+        for source in (cfg,):
+            if source is None:
+                continue
+            for attr in ("max_task_seconds",):
+                try:
+                    val = float(getattr(source, attr, 0) or 0)
+                    if val > 0:
+                        return val
+                except (TypeError, ValueError):
+                    pass
+        return 120.0
+
+    def _worker_limits(self, spec: SubagentSpec) -> tuple[int, int, float]:
+        """Effective (max_steps, max_tokens, max_seconds) bounds for a worker."""
+        cfg = getattr(self.parent_ctx, "cfg", None)
+
+        def _first_int(*values: Any) -> int:
+            for value in values:
+                try:
+                    n = int(value or 0)
+                except (TypeError, ValueError):
+                    n = 0
+                if n > 0:
+                    return n
+            return 0
+
+        def _first_float(*values: Any) -> float:
+            for value in values:
+                try:
+                    f = float(value or 0)
+                except (TypeError, ValueError):
+                    f = 0.0
+                if f > 0:
+                    return f
+            return 0.0
+
+        def _min_int(*values: Any) -> int:
+            positive = [_first_int(v) for v in values]
+            positive = [v for v in positive if v > 0]
+            return min(positive) if positive else 0
+
+        def _min_float(*values: Any) -> float:
+            positive = [_first_float(v) for v in values]
+            positive = [v for v in positive if v > 0]
+            return min(positive) if positive else 0.0
+
+        cfg_steps = _min_int(
+            getattr(cfg, "subagent_worker_max_steps", 0) if cfg is not None else 0,
+            getattr(cfg, "subagent_max_progress_steps", 0) if cfg is not None else 0,
+            getattr(cfg, "subagent_max_steps", 0) if cfg is not None else 0,
+            getattr(cfg, "max_no_progress_steps", 0) if cfg is not None else 0,
+        )
+        steps = _first_int(spec.max_steps, self._max_worker_steps, cfg_steps)
+        guard = self.budget_guard
+        guard_tokens = 0
+        if guard is not None:
+            try:
+                guard_tokens = int(getattr(guard, "max_tokens", 0) or 0)
+            except (TypeError, ValueError):
+                guard_tokens = 0
+        cfg_tokens = _min_int(
+            getattr(cfg, "subagent_max_tokens", 0) if cfg is not None else 0,
+            getattr(cfg, "subagent_worker_max_tokens", 0) if cfg is not None else 0,
+            getattr(cfg, "max_subagent_tokens", 0) if cfg is not None else 0,
+        )
+        tokens = _first_int(spec.max_tokens, self._max_worker_tokens,
+                            cfg_tokens)
+        if guard_tokens > 0:
+            tokens = min(tokens, guard_tokens) if tokens > 0 else guard_tokens
+        cfg_seconds = _min_float(
+            getattr(cfg, "subagent_worker_timeout_s", 0) if cfg is not None else 0,
+            getattr(cfg, "subagent_max_seconds", 0) if cfg is not None else 0,
+            getattr(cfg, "max_task_seconds", 0) if cfg is not None else 0,
+        )
+        seconds = _first_float(
+            spec.max_seconds, spec.timeout_s, self._worker_timeout_s,
+            cfg_seconds)
+        # Never run past a bound whole-run/deadline budget either.
+        try:
+            budget = session_ctx.current_run_budget(cfg)
+            if budget is not None and budget.deadline_monotonic is not None:
+                remaining = max(0.0, float(budget.remaining_seconds() or 0.0))
+                seconds = min(seconds, remaining) if seconds > 0 else remaining
+        except Exception:
+            pass
+        return steps, tokens, seconds
+
+    def _worker_progress(self, child: session_ctx.SessionContext,
+                         outcome: Any = None) -> tuple[int, int]:
+        """Best-effort (steps_used, tokens_used) from child + outcome."""
+        steps = 0
+        tokens = 0
+        for source in (child, outcome):
+            if source is None:
+                continue
+            for attr in ("steps_used", "step_count", "progress_steps"):
+                try:
+                    steps = max(steps, int(getattr(source, attr, 0) or 0))
+                except (TypeError, ValueError):
+                    pass
+            log = getattr(source, "steps_log", None)
+            try:
+                if isinstance(log, (list, tuple)):
+                    steps = max(steps, len(log))
+            except Exception:
+                pass
+            for attr in ("tokens_used", "total_tokens"):
+                try:
+                    tokens = max(tokens, int(getattr(source, attr, 0) or 0))
+                except (TypeError, ValueError):
+                    pass
+        ledger = getattr(child, "budget_ledger", None)
+        if ledger is not None and hasattr(ledger, "snapshot"):
+            try:
+                snap = ledger.snapshot()
+                steps = max(steps, int(snap.get("spent_steps", 0) or 0))
+                tokens = max(tokens, int(snap.get("spent_tokens", 0) or 0))
+            except Exception:
+                pass
+        usage = getattr(getattr(child, "client", None), "usage", None)
+        if usage is not None:
+            try:
+                tokens = max(tokens, int(getattr(usage, "prompt_tokens", 0) or 0)
+                             + int(getattr(usage, "completion_tokens", 0) or 0))
+            except (TypeError, ValueError):
+                pass
+        return steps, tokens
+
+    def _run_bounded_runner(
+        self, spec: SubagentSpec, child: session_ctx.SessionContext,
+        evidence: Any, attempt: int,
+    ) -> tuple[Any, str, str, int, int]:
+        """Run the worker with progress/token/elapsed bounds.
+
+        Returns ``(raw_outcome, error_kind, error_detail, steps, tokens)`` where
+        ``error_kind`` is ``""`` on normal completion or one of
+        ``cancelled|timeout|token_limit|step_limit|deadline``. The runner is
+        executed on a daemon thread so a hung worker can be fenced without
+        blocking the scheduler forever."""
+        max_steps, max_tokens, max_seconds = self._worker_limits(spec)
+        cid = spec.child_id
+        done = threading.Event()
+        box: dict[str, Any] = {}
+
+        def _target() -> None:
+            try:
+                box["raw"] = self._call_runner(self.runner, child, spec,
+                                               evidence)
+            except BaseException as exc:       # a worker never kills scheduler
+                box["exc"] = exc
+            finally:
+                done.set()
+
+        with session_ctx.use_session(child):
+            session_ctx.spawn_thread_with_context(
+                _target, name=f"pedacito-subagent-{cid}")
+        start = time.monotonic()
+        deadline = start + max_seconds if max_seconds > 0 else None
+        error_kind = ""
+        error_detail = ""
+        while not done.wait(0.02):
+            if self._cancelled(cid):
+                child.cancel_event.set()
+                error_kind = "cancelled"
+                error_detail = "cancelled"
+                break
+            if self._stale_attempt(cid, attempt):
+                child.cancel_event.set()
+                error_kind = "cancelled"
+                error_detail = "stale attempt superseded"
+                break
+            steps_now, tokens_now = self._worker_progress(child)
+            if max_steps > 0 and steps_now > max_steps:
+                child.cancel_event.set()
+                error_kind = "step_limit"
+                error_detail = (
+                    f"worker exceeded progress bound "
+                    f"({steps_now} steps > {max_steps})")
+                break
+            if max_tokens > 0 and tokens_now > max_tokens:
+                child.cancel_event.set()
+                error_kind = "token_limit"
+                error_detail = (
+                    f"worker exceeded token bound "
+                    f"({tokens_now} tokens > {max_tokens})")
+                break
+            if deadline is not None and time.monotonic() >= deadline:
+                child.cancel_event.set()
+                error_kind = "timeout"
+                error_detail = (
+                    f"worker exceeded elapsed time bound "
+                    f"({max_seconds:.3f}s)")
+                break
+            try:
+                budget = session_ctx.current_run_budget(
+                    getattr(self.parent_ctx, "cfg", None))
+                if (budget is not None
+                        and budget.deadline_monotonic is not None
+                        and time.monotonic() >= float(budget.deadline_monotonic)):
+                    child.cancel_event.set()
+                    error_kind = "deadline"
+                    error_detail = "worker cancelled at run deadline"
+                    break
+            except Exception:
+                pass
+        if done.is_set() and not error_kind:
+            raw = box.get("raw")
+            exc = box.get("exc")
+            steps_used, tokens_used = self._worker_progress(child, raw)
+            if self._cancelled(cid):
+                return (None, "cancelled", "cancelled", steps_used, tokens_used)
+            if self._stale_attempt(cid, attempt):
+                return (None, "cancelled", "stale attempt superseded",
+                        steps_used, tokens_used)
+            if max_steps > 0 and steps_used > max_steps:
+                return (None, "step_limit",
+                        f"worker exceeded progress bound "
+                        f"({steps_used} steps > {max_steps})",
+                        steps_used, tokens_used)
+            if max_tokens > 0 and tokens_used > max_tokens:
+                return (None, "token_limit",
+                        f"worker exceeded token bound "
+                        f"({tokens_used} tokens > {max_tokens})",
+                        steps_used, tokens_used)
+            if exc is not None:
+                return (exc, "", "", steps_used, tokens_used)
+            return (raw, "", "", steps_used, tokens_used)
+        steps_used, tokens_used = self._worker_progress(child)
+        return (None, error_kind or "cancelled",
+                error_detail or "cancelled", steps_used, tokens_used)
+
+    def _stale_attempt(self, child_id: str, attempt: int) -> bool:
+        with self._lock:
+            current = self._attempts.get(child_id, 0)
+        return bool(attempt and current and attempt < current)
+
+    def _recover_abandoned_resources(self) -> dict[str, Any]:
+        """Safely reclaim abandoned owned worktrees + leases on startup.
+
+        Only Pedacito-owned, provably inactive worktrees are removed; live
+        sessions/processes and unrelated directories are preserved. Orphaned
+        worker session leases are released from the scheduler's lease manager
+        (and any existing default manager) without touching active sessions."""
+        root = getattr(self.parent_ctx, "root", None)
+        report: dict[str, Any] = {"worktrees": None, "leases": None}
+        if root is None:
+            return report
+        orphaned_sessions: list[str] = []
+        try:
+            from . import worktree as worktree_mod
+            parent_sid = str(getattr(self.parent_ctx, "session_id", "") or "")
+            active = {parent_sid} if parent_sid else set()
+            wt_report = worktree_mod.recover_abandoned_worktrees(
+                root, active_session_ids=active)
+            report["worktrees"] = {
+                "removed": list(wt_report.removed),
+                "skipped_active": list(wt_report.skipped_active),
+                "skipped_dirty": list(wt_report.skipped_dirty),
+                "skipped_unsafe": list(wt_report.skipped_unsafe),
+                "orphaned_sessions": list(wt_report.orphaned_sessions),
+                "removed_branches": list(wt_report.removed_branches),
+            }
+            orphaned_sessions = list(wt_report.orphaned_sessions)
+        except Exception:
+            pass
+        try:
+            from . import leases as leases_mod
+            managers: list[Any] = []
+            if self.mgr is not None:
+                managers.append(self.mgr)
+            elif getattr(self.parent_ctx, "model_lease", None) is not None:
+                try:
+                    managers.append(self._mgr())
+                except Exception:
+                    pass
+            existing_default = getattr(leases_mod, "_default_manager", None)
+            if existing_default is not None and all(
+                    existing_default is not m for m in managers):
+                managers.append(existing_default)
+            parent_sid = str(getattr(self.parent_ctx, "session_id", "") or "")
+            active_sids = {parent_sid} if parent_sid else set()
+            lease_reports = []
+            for mgr in managers:
+                try:
+                    lease_reports.append(leases_mod.reclaim_abandoned_leases(
+                        mgr, abandoned_session_ids=orphaned_sessions,
+                        active_session_ids=active_sids))
+                except Exception as exc:
+                    lease_reports.append({
+                        "errors": [f"{type(exc).__name__}: {exc}"]})
+            report["leases"] = lease_reports
+        except Exception:
+            pass
+        self.recovery_report = report
+        return report
 
     # ------------------------------------------------------------- helpers
     def _mgr(self) -> Any:
@@ -1712,6 +2244,20 @@ class SubagentScheduler:
                 return True
         except Exception:
             pass
+        try:
+            parent_cancel = getattr(self.parent_ctx, "cancel_event", None)
+            if parent_cancel is not None and parent_cancel.is_set():
+                return True
+        except Exception:
+            pass
+        try:
+            cfg = getattr(self.parent_ctx, "cfg", None)
+            cfg_cancel = getattr(cfg, "_cancel_event", None) \
+                if cfg is not None else None
+            if cfg_cancel is not None and cfg_cancel.is_set():
+                return True
+        except Exception:
+            pass
         if child_id is not None:
             return bool(self._cancel_events.get(child_id, threading.Event()).is_set())
         return False
@@ -1751,6 +2297,10 @@ class SubagentScheduler:
             pass
         for ev in self._cancel_events.values():
             ev.set()
+        try:
+            self.commit_authority.fence("cancel_all")
+        except Exception:
+            pass
         self.record_cancellation("cancel_all")
 
     # ---------------------------------------------------------------- budget
@@ -1866,8 +2416,9 @@ class SubagentScheduler:
     def _record(self, child_id: str, outcome: SubagentOutcome) -> None:
         """Record a child outcome, rejecting a stale attempt (W084)."""
         attempt = int(getattr(outcome, "attempt_id", 0) or 0)
-        verified = bool(getattr(outcome, "verified", False)
-                        or _is_verified_outcome(outcome))
+        # Verification is derived from the accepted outcome (never a worker's
+        # self-reported ``verified=True`` on a failed/conflicted result).
+        verified = _is_verified_outcome(outcome)
         if verified != bool(getattr(outcome, "verified", False)):
             outcome = replace(outcome, verified=verified)
         with self._lock:
@@ -1914,6 +2465,18 @@ class SubagentScheduler:
         if not self.emit_events:
             return
         target = self._targets[spec.child_id]
+        verification = outcome.verification
+        receipt_id = str(getattr(verification, "receipt_id", "") or "")
+        verification_ok = bool(getattr(verification, "ok", False)) \
+            if verification is not None and not isinstance(verification, dict) \
+            else bool(verification.get("ok", False)) \
+            if isinstance(verification, dict) else False
+        if isinstance(verification, dict):
+            receipt_id = str(verification.get("receipt_id") or "")
+        worker_report = outcome.worker_report
+        claimed_ok = bool(getattr(outcome, "ok", False))
+        if isinstance(worker_report, dict):
+            claimed_ok = bool(worker_report.get("ok", claimed_ok))
         _emit_event(self.parent_ctx, "subagent_finished",
                     run_id=self.run_id,
                     parent_session_id=self.parent_ctx.session_id,
@@ -1928,6 +2491,10 @@ class SubagentScheduler:
                     cross_family=outcome.cross_family,
                     independent_verification=bool(
                         outcome.cross_family and spec.role == "verifier"),
+                    worker_reported_ok=claimed_ok,
+                    parent_verified=bool(outcome.parent_verified),
+                    verification_ok=verification_ok,
+                    verification_receipt_id=receipt_id,
                     error=outcome.error,
                     digest_preview=(outcome.digest or "")[:200])
 
@@ -1968,6 +2535,8 @@ class SubagentScheduler:
                 "path": getattr(conflict, "rel", ""),
                 "detail": getattr(conflict, "detail", ""),
             })
+        branch = staging if isinstance(staging, str) else str(
+            getattr(staging, "branch", "") or "")
         _emit_event(self.parent_ctx, "subagent_patchback",
                     run_id=self.run_id,
                     parent_session_id=self.parent_ctx.session_id,
@@ -1976,7 +2545,7 @@ class SubagentScheduler:
                     action=str(getattr(result, "action", "") or ""),
                     ok=bool(getattr(result, "ok", False)),
                     files_touched=list(files or ()),
-                    worktree_branch=str(getattr(staging, "branch", "") or ""),
+                    worktree_branch=branch,
                     proposal_path=str(getattr(result, "proposal_path", "") or ""),
                     conflicts=conflicts,
                     detail=str(getattr(result, "detail", "") or "")[:300])
@@ -2049,10 +2618,12 @@ class SubagentScheduler:
         if action == "review":
             return replace(outcome, files_touched=files,
                            patch_result=patch_result, status="review")
+        if action == "no-op":
+            return outcome
         # conflict / declined: the child ran, but integration failed; the step
         # must not unblock dependents (W081/W082) and must report ok=False so a
         # downstream caller can never misread it as a successful "done".
-        return replace(outcome, ok=False, files_touched=files,
+        return replace(outcome, ok=False, verified=False, files_touched=files,
                        patch_result=patch_result, status="failed",
                        error=getattr(patch_result, "detail", "")
                        or "patch-back refused integration")
@@ -2062,10 +2633,12 @@ class SubagentScheduler:
                        client_override: Any = None) -> SubagentOutcome:
         cid = spec.child_id
         t0 = self._clock()
-        if self._cancelled(cid):
+        if self._cancelled(cid) or self._commit_cancelled():
             outcome = self._cancelled_outcome(spec)
-            self._record(cid, replace(outcome, started_at=t0,
-                                      finished_at=self._clock()))
+            outcome = replace(outcome, started_at=t0, finished_at=self._clock(),
+                              worker_report=_worker_report_snapshot(outcome))
+            self._record(cid, outcome)
+            self._emit_finished(spec, outcome)
             return outcome
         with self._lock:
             self._attempts[cid] = self._attempts.get(cid, 1)
@@ -2088,6 +2661,8 @@ class SubagentScheduler:
                 child_id=cid, attempt_id=attempt, status="failed",
                 error=f"budget refused: {exc}"[:300],
                 started_at=t0, finished_at=self._clock())
+            outcome = replace(outcome,
+                              worker_report=_worker_report_snapshot(outcome))
             self._record(cid, outcome)
             self._emit_finished(spec, outcome)
             return outcome
@@ -2096,9 +2671,15 @@ class SubagentScheduler:
         files_touched: tuple[str, ...] = ()
         cost_usd = 0.0
         general_mutex_held = False
+        pending = False
+        pending_outcome: SubagentOutcome | None = None
+        steps_used = 0
+        tokens_used = 0
         try:
-            if self._cancelled(cid):
+            if self._cancelled(cid) or self._commit_cancelled():
                 outcome = self._cancelled_outcome(spec)
+                outcome = replace(outcome,
+                                  worker_report=_worker_report_snapshot(outcome))
             else:
                 staging = self._prepare_general_staging(spec, child)
                 if spec.role == "general" and staging is None \
@@ -2106,25 +2687,103 @@ class SubagentScheduler:
                     self._general_mutex.acquire()
                     general_mutex_held = True
                 try:
-                    with session_ctx.use_session(child):
-                        raw = self._call_runner(self.runner, child, spec,
-                                                self._evidence_for(spec))
+                    raw, err_kind, err_detail, steps_used, tokens_used = (
+                        self._run_bounded_runner(
+                            spec, child, self._evidence_for(spec), attempt))
                 finally:
                     if general_mutex_held:
                         self._general_mutex.release()
                         general_mutex_held = False
-                outcome = self._normalize_outcome(spec, child, raw, attempt)
+                if err_kind:
+                    if err_kind == "cancelled":
+                        outcome = self._cancelled_outcome(spec)
+                        if err_detail and err_detail != "cancelled":
+                            outcome = replace(outcome, error=err_detail)
+                    else:
+                        outcome = SubagentOutcome(
+                            spec.role, getattr(child, "session_id", ""),
+                            False, "", [], child_id=cid, attempt_id=attempt,
+                            status="failed", error=err_detail)
+                        try:
+                            self.record_cancellation(f"worker_{err_kind}")
+                        except Exception:
+                            pass
+                    outcome = replace(
+                        outcome, steps_used=steps_used,
+                        tokens_used=tokens_used,
+                        worker_report=_worker_report_snapshot(outcome))
+                elif isinstance(raw, BaseException):
+                    raise raw
+                else:
+                    outcome = self._normalize_outcome(spec, child, raw, attempt)
+                    outcome = replace(
+                        outcome, steps_used=steps_used,
+                        tokens_used=tokens_used,
+                        worker_report=_worker_report_snapshot(outcome))
+                # Cancellation fence BEFORE extracting/staging a patch-back.
+                # A bound violation sets the child's stop event to interrupt
+                # the runner; it is a failed bound, not an external cancel.
+                bound_failed = bool(
+                    err_kind and err_kind != "cancelled")
+                if not bound_failed and (
+                        self._cancelled(cid)
+                        or self._stale_attempt(cid, attempt)
+                        or self._commit_cancelled()):
+                    if self._cancelled(cid) or self._stale_attempt(cid, attempt):
+                        cancelled = self._cancelled_outcome(spec)
+                    else:
+                        cancelled = replace(
+                            self._cancelled_outcome(spec),
+                            error="cancelled before patch-back")
+                    outcome = replace(
+                        cancelled, steps_used=steps_used,
+                        tokens_used=tokens_used,
+                        worker_report=_worker_report_snapshot(outcome))
                 if staging is not None and getattr(outcome, "ok", False):
-                    patch_result, files_touched = self._patch_back(spec, child,
-                                                                   staging)
-                    outcome = self._apply_patch_outcome(
-                        spec, outcome, patch_result, files_touched)
-            cost_usd = float(getattr(outcome, "cost_usd", 0.0) or 0.0)
+                    from . import subagent_patchback as sp
+                    try:
+                        diff = sp.extract_child_diff(
+                            staging.path, staging.base_content)
+                    except Exception as exc:
+                        diff = None
+                        outcome = replace(
+                            outcome, ok=False, status="failed",
+                            error=f"{type(exc).__name__}: {exc}"[:300])
+                    if diff:
+                        cost_usd = float(
+                            getattr(outcome, "cost_usd", 0.0) or 0.0)
+                        provisional = replace(
+                            outcome, child_id=cid, attempt_id=attempt,
+                            cost_usd=cost_usd,
+                            started_at=getattr(outcome, "started_at", 0.0)
+                            or t0,
+                            finished_at=self._clock())
+                        with self._pending_lock:
+                            self._pending_general[cid] = {
+                                "spec": spec,
+                                "child": child,
+                                "outcome": provisional,
+                                "diff": diff,
+                                "attempt": attempt,
+                                "branch": str(
+                                    getattr(child, "worktree_branch", "")
+                                    or ""),
+                                "policy": getattr(child, "policy", None),
+                                "started_at": t0,
+                            }
+                        pending = True
+                        pending_outcome = provisional
+            if not pending:
+                cost_usd = float(getattr(outcome, "cost_usd", 0.0) or 0.0)
         except Exception as exc:
             outcome = SubagentOutcome(
                 spec.role, getattr(child, "session_id", ""), False, "", [],
                 child_id=cid, attempt_id=attempt, status="failed",
-                error=f"{type(exc).__name__}: {exc}"[:300])
+                error=f"{type(exc).__name__}: {exc}"[:300],
+                steps_used=steps_used, tokens_used=tokens_used)
+            outcome = replace(outcome,
+                              worker_report=_worker_report_snapshot(outcome))
+            cost_usd = float(getattr(outcome, "cost_usd", 0.0) or 0.0)
         finally:
             self._settle(reservation, cost_usd)
             if staging is not None:
@@ -2148,15 +2807,151 @@ class SubagentScheduler:
                         sp.cleanup_staging(staging)
                     except Exception:
                         pass
+        if pending:
+            return pending_outcome if pending_outcome is not None else outcome
         finished = self._clock()
         outcome = replace(outcome, child_id=cid, attempt_id=attempt,
-                          cost_usd=cost_usd, files_touched=tuple(files_touched),
+                          cost_usd=cost_usd,
+                          files_touched=tuple(files_touched),
                           patch_result=patch_result,
                           started_at=getattr(outcome, "started_at", 0.0) or t0,
                           finished_at=finished)
+        if outcome.worker_report is None:
+            outcome = replace(outcome,
+                              worker_report=_worker_report_snapshot(outcome))
         self._record(cid, outcome)
         self._emit_finished(spec, outcome)
         return outcome
+
+    def _commit_pending_general(self) -> None:
+        """Staged fan-in: validate + commit all general workers of a wave."""
+        with self._pending_lock:
+            if not self._pending_general:
+                return
+            entries = list(self._pending_general.values())
+            self._pending_general.clear()
+        order = {s.child_id: i for i, s in enumerate(self.specs)}
+        entries.sort(key=lambda e: order.get(e["spec"].child_id, 0))
+        from . import subagent_patchback as sp
+
+        submissions = []
+        active: list[dict[str, Any]] = []
+        for entry in entries:
+            spec: SubagentSpec = entry["spec"]
+            cid = spec.child_id
+            attempt = int(entry.get("attempt", 1) or 1)
+            base_outcome: SubagentOutcome = entry["outcome"]
+            if self._cancelled(cid) or self._stale_attempt(cid, attempt) \
+                    or self._commit_cancelled():
+                cancelled = self._cancelled_outcome(spec)
+                outcome = replace(
+                    cancelled, cost_usd=base_outcome.cost_usd,
+                    files_touched=(), patch_result=None,
+                    started_at=base_outcome.started_at,
+                    finished_at=self._clock(),
+                    steps_used=base_outcome.steps_used,
+                    tokens_used=base_outcome.tokens_used,
+                    worker_report=base_outcome.worker_report
+                    or _worker_report_snapshot(base_outcome),
+                    verification=None, parent_verified=False)
+                self._record(cid, outcome)
+                self._emit_finished(spec, outcome)
+                continue
+            submissions.append(sp.CombinedSubmission(
+                child_id=cid,
+                diff=entry["diff"],
+                evidence_scope=tuple(spec.evidence_scope or ()),
+                policy=entry.get("policy"),
+                worktree_branch=str(entry.get("branch", "") or ""),
+                attempt_id=attempt,
+            ))
+            active.append(entry)
+
+        if not submissions:
+            return
+        attempts = {entry["spec"].child_id: int(entry.get("attempt", 1) or 1)
+                    for entry in active}
+
+        def _batch_cancelled() -> bool:
+            if self._commit_cancelled():
+                return True
+            for cid, attempt in attempts.items():
+                if self._cancelled(cid) or self._stale_attempt(cid, attempt):
+                    return True
+            return False
+
+        try:
+            result = self.commit_authority.commit(
+                submissions, extra_cancelled=_batch_cancelled)
+            commit_error = ""
+        except Exception as exc:
+            result = None
+            commit_error = f"{type(exc).__name__}: {exc}"[:300]
+
+        for entry in active:
+            spec: SubagentSpec = entry["spec"]
+            cid = spec.child_id
+            base_outcome: SubagentOutcome = entry["outcome"]
+            branch = str(entry.get("branch", "") or "")
+            patch_result = None
+            if result is not None:
+                patch_result = (getattr(result, "per_child", {}) or {}).get(cid)
+            if patch_result is None:
+                patch_result = sp.PatchBackResult(
+                    False, "conflict", (), (),
+                    detail=commit_error or "fan-in commit produced no result")
+            action = str(getattr(patch_result, "action", "") or "")
+            files = tuple(getattr(patch_result, "applied", ()) or ())
+            verification = getattr(result, "verification", None) \
+                if result is not None else None
+            if action == "declined":
+                outcome = replace(
+                    self._cancelled_outcome(spec),
+                    cost_usd=base_outcome.cost_usd,
+                    files_touched=(), patch_result=None,
+                    started_at=base_outcome.started_at,
+                    finished_at=self._clock(),
+                    steps_used=base_outcome.steps_used,
+                    tokens_used=base_outcome.tokens_used,
+                    worker_report=base_outcome.worker_report
+                    or _worker_report_snapshot(base_outcome),
+                    verification=verification, parent_verified=False)
+                self._record(cid, outcome)
+                self._emit_finished(spec, outcome)
+                continue
+            outcome = self._apply_patch_outcome(
+                spec, base_outcome, patch_result, files)
+            parent_ok = bool(
+                action in ("applied", "review")
+                and getattr(verification, "ok", False))
+            outcome = replace(
+                outcome, verification=verification,
+                parent_verified=parent_ok,
+                worker_report=base_outcome.worker_report
+                or _worker_report_snapshot(base_outcome))
+            # Cancellation may have raced the just-finished commit: never emit
+            # a contradictory happy "done" event after a cancel arrived.
+            if (self._cancelled(cid) or self._stale_attempt(
+                    cid, int(entry.get("attempt", 1) or 1))) \
+                    and action in ("applied", "review"):
+                outcome = replace(
+                    outcome, ok=False, status="cancelled",
+                    error=str(getattr(outcome, "error", "") or "cancelled"))
+            self._emit_patchback(spec, patch_result, files, branch)
+            if action == "conflict":
+                for conflict in getattr(patch_result, "conflicts", ()) or ():
+                    self._emit_conflict(
+                        spec, conflict, branch,
+                        getattr(patch_result, "proposal_path", ""))
+            finished = self._clock()
+            outcome = replace(
+                outcome, child_id=cid,
+                attempt_id=int(entry.get("attempt", 1) or 1),
+                cost_usd=base_outcome.cost_usd,
+                files_touched=tuple(files), patch_result=patch_result,
+                started_at=base_outcome.started_at, finished_at=finished)
+            self._record(cid, outcome)
+            self._emit_finished(spec, outcome)
 
     def _normalize_outcome(self, spec: SubagentSpec,
                            child: session_ctx.SessionContext, raw: Any,
@@ -2914,6 +3709,9 @@ class SubagentScheduler:
                     pass
             if executor is not None:
                 executor.shutdown(wait=True)
+        # Staged fan-in: all general workers in this wave are validated and
+        # committed together before dependents advance or the wave returns.
+        self._commit_pending_general()
 
     # -------------------------------------------------------------- run
     def run(self) -> SchedulerRunResult:
@@ -2923,6 +3721,9 @@ class SubagentScheduler:
         try:
             self._run_started_at = self._clock()
             self._run_finished_at = None
+            # Reclaim abandoned owned worktrees + orphaned worker leases from
+            # a previous crashed run without touching active/unrelated ones.
+            self._recover_abandoned_resources()
             self._sample_headroom()
             self._load_checkpoint()
             if self._paused:
