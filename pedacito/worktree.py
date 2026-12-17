@@ -378,8 +378,16 @@ def _next_seq() -> int:
 
 
 def _untracked_files(root: Path) -> list[str]:
+    """Untracked files ``carry_over`` copies into a new worktree.
+
+    Pedacito's own bookkeeping never counts as user work (same rule as
+    :func:`dirty_files` / :func:`capture_dirty_baseline`): a previous
+    session's ``.pedacito/worktrees/`` checkout must never be carried into a
+    new staging area -- in the parallel fan-in that is another worker's
+    isolated area, not the user's tree."""
     out = _git(root, ["ls-files", "--others", "--exclude-standard"])
-    return [ln for ln in out.splitlines() if ln.strip()]
+    return [ln for ln in out.splitlines()
+            if ln.strip() and not _is_state_path(ln.strip())]
 
 
 # ---------------------------------------------------------------------------
@@ -731,7 +739,10 @@ def create_session_worktree(
             _apply_patch(dest, carried_diff)
             for rel in carried_untracked:
                 src = repo / rel
-                if not src.exists():
+                if not src.is_file():
+                    # A collapsed nested-repo boundary (git lists it as one
+                    # directory entry): never carryable as a single file, and
+                    # never Pedacito bookkeeping -- skip it, never crash.
                     continue
                 dst = dest / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
