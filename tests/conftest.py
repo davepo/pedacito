@@ -104,11 +104,15 @@ def _isolate_environment(tmp_path_factory, monkeypatch):
         localappdata = iso / "localappdata"
         (localappdata / "pedacito").mkdir(parents=True)
         monkeypatch.setenv("LOCALAPPDATA", str(localappdata))
-    # Clear thread-local auto-classifier taint between tests so xdist workers
-    # never leak injection taint into subsequent unrelated tests.
+    # Clear thread-local auto-classifier taint and process-wide default lease
+    # manager between tests so xdist workers never leak injection taint, held
+    # in-memory leases, or a stale CrossProcessDeviceLease lock dir into
+    # subsequent unrelated tests.
     from pedacito import auto_classifier
+    from pedacito import leases as leases_mod
     from pedacito import security as security_mod
     auto_classifier.clear_session_taint()
+    leases_mod.reset_default_lease_manager()
     # The permission broker is a process-wide global installed by the TUI, the
     # GUI and RPC. Snapshot and restore it so one test's (possibly unclosed)
     # session can never make later tests in the same xdist worker see a live
@@ -120,3 +124,4 @@ def _isolate_environment(tmp_path_factory, monkeypatch):
     finally:
         security_mod.install_permission_hook(previous_permission_hook)
         auto_classifier.clear_session_taint()
+        leases_mod.reset_default_lease_manager()

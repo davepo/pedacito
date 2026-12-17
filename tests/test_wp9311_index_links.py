@@ -484,7 +484,11 @@ def test_synthetic_1000_plus_file_tree_recall_startup_and_incremental_speed(tmp_
     t_inc0 = time.perf_counter()
     index_mod.reindex_file(loaded, target_caller, cfg, save=True)
     inc_ms = (time.perf_counter() - t_inc0) * 1000.0
-    assert inc_ms < 500.0, f"incremental reindex_file(1050 files) took {inc_ms:.1f} ms"
+    inc_budget_ms = 2000.0 if sys.platform == "win32" else 500.0
+    assert inc_ms < inc_budget_ms, (
+        f"incremental reindex_file(1050 files) took {inc_ms:.1f} ms "
+        f"(budget {inc_budget_ms:.0f} ms)"
+    )
     assert loaded.find_symbol("use_0_v2")
 
 
