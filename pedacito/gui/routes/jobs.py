@@ -95,8 +95,7 @@ def _state(q, body=None):
 def _voice_status(q, body=None):
     """Inspect local dictation availability without importing an optional model."""
     from ..voice import voice_status
-    with STATE.lock:
-        cfg = STATE.cfg
+    cfg = STATE.global_config()
     return 200, {"ok": True, **dataclasses.asdict(voice_status(cfg))}
 
 @post("/api/voice/transcribe")
@@ -139,8 +138,7 @@ def _voice_transcribe(q, body):
                 wav.setsampwidth(2)
                 wav.setframerate(sample_rate)
                 wav.writeframes(pcm)
-        with STATE.lock:
-            cfg = STATE.cfg
+        cfg = STATE.global_config()
         from ..voice import transcribe_wav
         result = transcribe_wav(
             path, cfg, language=str(body.get("language") or "") or None)
@@ -627,7 +625,6 @@ def _restart_process(argv: list[str], ready=None, outcome=None, *,
         if ready is not None:
             ready.set()
         return result
-    time.sleep(0.5)          # let the HTTP answer reach the page first
     if os.name == "nt":
         problem = _restart_preflight(argv)
         if problem:
@@ -707,10 +704,23 @@ def _update_restart(q, body=None):
                          "detail": outcome.get("detail")
                                    or "Could not restart Pedacito."}
         return 200, {"ok": True, "detail": "Restarting Pedacito…"}
-    # POSIX: execv replaces this process only on success. Attempt it in the
-    # request path WITHOUT tearing down the old listener first, so an OSError
-    # (bad interpreter, restricted exec, simulated failure) is reported as an
-    # honest HTTP 500 with the old GUI still serving on the same port.
+    # The HTTP dispatcher serializes the response *after* this route returns.
+    # Echoing the nonce proves the browser received the complete 200 before
+    # we exec. Keep the original one-shot API for older clients; both it and
+    # the confirmation can still report a real exec failure as HTTP 500.
+    if body and (body.get("prepare") or "confirm" in body):
+        import secrets
+        with STATE.lock:
+            run = STATE.update_run
+            if not run.get("ok") or run.get("running"):
+                return 409, {"ok": False, "detail": "Upgrade no longer ready."}
+            if body.get("prepare"):
+                nonce = secrets.token_hex(16)
+                run["restart_nonce"] = nonce
+                return 200, {"ok": True, "confirm": nonce}
+            if not run.get("restart_nonce") or body["confirm"] != run["restart_nonce"]:
+                return 409, {"ok": False, "detail": "Stale restart confirmation."}
+            del run["restart_nonce"]
     outcome = _restart_process(argv, close_before_exec=False)
     if isinstance(outcome, dict) and outcome.get("ok") is False:
         return 500, {"ok": False,
