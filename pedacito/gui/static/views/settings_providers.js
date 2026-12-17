@@ -74,6 +74,26 @@ const WHZ = {
 };
 
 // ----- first-run wizard ------------------------------------------------------
+function modelError(value, offered = []) {
+  const id = value.trim();
+  if (!id || /^(model-id|model id|\?|https?:\/\/.*)$/i.test(id) || /[\x00-\x1f\x7f]/.test(id)) {
+    return 'Enter the model ID as reported by the server.';
+  }
+  if (offered.length && !offered.includes(id)) {
+    return 'This model ID was not reported by this server. Replace the entire ID or test the server again.';
+  }
+  return '';
+}
+
+function modelField(input, ...extras) {
+  input.addEventListener('focus', () => input.select());
+  const replace = h('button', {
+    type: 'button', class: 'small', text: 'Replace model',
+    onclick: () => { input.focus(); input.select(); },
+  });
+  return h('div', { class: 'row' }, input, ...extras, replace);
+}
+
 function wizardLocal(ctx) {
   const url = h('input', { type: 'text', value: 'http://localhost:1234/v1', class: 'grow' });
   const model = h('input', { type: 'text', value: '', class: 'grow', list: 'modelOptions', placeholder: 'model id as the server reports it' });
@@ -98,16 +118,34 @@ function wizardLocal(ctx) {
   const found = h('div', { class: 'row', style: 'margin-top:6px' });
   const status = h('div', { class: 'muted small-text', style: 'margin-top:6px' });
   let saving = false;
+  let probeId = 0, offered = [], prefill = '';
+  function setModels(models) {
+    offered = models;
+    PDC.clear(list);
+    models.forEach((m) => list.appendChild(h('option', { value: m })));
+    if (!model.value || model.value === prefill) {
+      prefill = models[0] || '';
+      model.value = prefill;
+    }
+    status.className = 'muted small-text';
+    status.textContent = models.length
+      ? 'Server reports ' + models.length + ' model(s): ' + models.slice(0, 6).join(', ')
+        + '. Check the model ID or replace it before saving.'
+      : '';
+  }
+  url.addEventListener('input', () => { probeId++; setModels([]); });
   function probe() {
+    const id = ++probeId;
+    setModels([]);
     status.className = 'muted small-text';
     status.textContent = 'Testing\u2026';
     PDC.api('/api/settings/models', { base_url: url.value, api_key: '' }).then((j) => {
-      PDC.clear(list);
+      if (id !== probeId) return;
       if (!j || !j.ok) { status.textContent = '\u2717 ' + ((j && j.error) || 'probe failed'); return; }
-      (j.models || []).forEach((m) => { list.appendChild(h('option', { value: m })); });
-      if (j.models && j.models.length && !model.value) model.value = j.models[0];
-      status.textContent = '\u2713 reachable \u2014 ' + (j.models || []).length + ' model(s): ' + (j.models || []).slice(0, 6).join(', ');
+      setModels(j.models || []);
+      if (!offered.length) status.textContent = 'Reachable, but no models were reported.';
     }).catch(() => {
+      if (id !== probeId) return;
       status.className = 'note-box err';
       status.textContent = '\u2717 Could not reach the GUI server.';
     });
@@ -126,11 +164,9 @@ function wizardLocal(ctx) {
           class: 'small',
           text: s.label + ' (' + s.models.length + ')',
           onclick: () => {
+            probeId++;
             url.value = s.base_url;
-            PDC.clear(list);
-            s.models.forEach((m) => { list.appendChild(h('option', { value: m })); });
-            if (s.models.length) model.value = s.models[0];
-            status.textContent = '';
+            setModels(s.models);
           },
         }));
       });
@@ -149,11 +185,11 @@ function wizardLocal(ctx) {
       const m = String(model.value || '').trim();
       const rawVram = String(vram.value || '').trim();
       const vramNum = Number(rawVram);
-      if (!u || !m) {
+      const error = modelError(m, offered);
+      if (!/^https?:\/\/[^/\s]+/i.test(u) || error) {
         status.className = 'note-box err';
-        status.textContent = PDC.lang === 'es'
-          ? 'Indica la URL del servidor y el nombre del modelo.'
-          : 'Enter the server URL and the model name.';
+        status.textContent = error || 'Enter an HTTP or HTTPS server URL.';
+        (error ? model : url).focus();
         return;
       }
       if (!rawVram || !Number.isInteger(vramNum) || vramNum < 1) {
@@ -176,7 +212,7 @@ function wizardLocal(ctx) {
   return h('div', { class: 'form' },
     h('label', { text: 'Server URL' }), h('div', { class: 'row' }, url, h('button', { text: 'Test', onclick: probe }), h('button', { text: 'Find servers', onclick: discover })),
     h('label', { text: '' }), found,
-    h('label', { text: 'Model' }), h('div', { class: 'row' }, model, list),
+    h('label', { text: 'Model' }), modelField(model, list),
     h('label', { text: 'vram_gb' }), vram,
     status,
     h('div', { class: 'row', style: 'margin-top:12px' }, createBtn));
@@ -191,6 +227,7 @@ function whzPreset() {
 function whzApply() {
   const p = whzPreset();
   WHZ.key = '';
+  WHZ.model = '';
   WHZ.base = p ? p.base_url : '';
   WHZ.env = p ? p.api_key_env : '';
   WHZ.err = ''; WHZ.tested = false; WHZ.ok = false;
@@ -228,10 +265,9 @@ function whzCreate(ctx) {
   if (WHZ.busy) return;
   const baseUrl = String(WHZ.base || '').trim();
   const model = String(WHZ.model || '').trim();
-  if (!baseUrl || !model) {
-    WHZ.err = PDC.lang === 'es'
-      ? 'Indica la URL base del proveedor y el id del modelo.'
-      : 'Give the provider base URL and the model name.';
+  const error = modelError(model);
+  if (!baseUrl || error) {
+    WHZ.err = error || 'Enter the provider base URL.';
     ctx.render();
     return;
   }
@@ -309,7 +345,7 @@ function wizardHosted(ctx) {
   return h('div', { class: 'form' },
     h('label', { text: 'Provider' }), psel,
     h('label', { text: 'Base URL' }), bIn,
-    h('label', { text: 'Model' }), mIn,
+    h('label', { text: 'Model' }), modelField(mIn),
     h('label', { text: 'API key' }), kIn,
     h('label', { text: 'or env var' }), eIn,
     status,
@@ -593,9 +629,14 @@ function profileCalibrating(name) {
     title.indexOf('probing image ' + name + ' (') === 0;
 }
 
+function currentCalibration(cal) {
+  return cal?.calibrated === true && !cal.calibrated_stale && !cal.image_invalidated
+    && (!cal.is_image_model || cal.image_ok === true);
+}
+
 function calLine(cal) {
   if (cal.is_image_model) {
-    if (cal.calibrated && (cal.image_ok || cal.card_score > 0)) {
+    if (currentCalibration(cal)) {
       const lat = cal.image_latency_s ? ' (' + Number(cal.image_latency_s).toFixed(1) + 's)' : '';
       return t('gui.cal.image_verified', { latency: lat }, '\uD83C\uDFA8 Image \u00B7 \u2713 Verified' + lat);
     }
@@ -613,7 +654,7 @@ function calLine(cal) {
 
 function calTitle(cal) {
   if (cal.is_image_model) {
-    return cal.calibrated
+    return currentCalibration(cal)
       ? t('gui.cal.image_verified_tip', { at: cal.calibrated_at || '' },
           'Image generation model \u2014 verified ' + (cal.calibrated_at || '') + '.')
       : t('gui.cal.image_tip', null,
@@ -621,6 +662,7 @@ function calTitle(cal) {
   }
   if (cal.is_hosted) return 'Calibration disabled for hosted models';
   if (!cal.calibrated) return 'Run Calibrate to measure this model and tune its defaults';
+  if (!currentCalibration(cal)) return 'Stale calibration — re-calibrate this model.';
   const bits = ['score ' + Number(cal.card_score || 0).toFixed(2),
                 'measured ' + cal.calibrated_at + ' (' + cal.calibrated_age_days + 'd ago)'];
   const ch = cal.card_choices || {};
@@ -638,8 +680,8 @@ function calChips(cal) {
   if (cal.is_image_model) { chips.push(h('span', { class: 'chip', text: '\uD83C\uDFA8 Image' })); return chips; }
   if (!cal.calibrated) { chips.push(h('span', { class: 'chip muted', text: 'Uncalibrated' })); return chips; }
   chips.push(h('span', {
-    class: 'chip ' + (cal.calibrated_stale ? 'warn' : 'ok'),
-    text: cal.calibrated_stale ? 'Stale' : 'Fresh',
+    class: 'chip ' + (currentCalibration(cal) ? 'ok' : 'warn'),
+    text: currentCalibration(cal) ? 'Fresh' : 'Stale',
   }));
   if (cal.tok_per_s) chips.push(h('span', { class: 'chip', text: Number(cal.tok_per_s).toFixed(1) + ' tok/s' }));
   if (cal.edit_format) chips.push(h('span', { class: 'chip', text: Math.round(Number(cal.edit_format) * 100) + '% edit-clean' }));
@@ -834,12 +876,12 @@ function calibrateAllModal(labels) {
     local.forEach((n) => {
       const meta = cal[n] || {};
       const body = ((d.project || {}).profiles || {})[n] || ((d.user || {}).profiles || {})[n] || {};
-      const checkbox = h('input', { type: 'checkbox', checked: !meta.calibrated || !!meta.calibrated_stale, 'aria-label': n });
+      const checkbox = h('input', { type: 'checkbox', checked: !currentCalibration(meta), 'aria-label': n });
       checkboxes[n] = checkbox;
       const state = h('span', {
         class: 'calall-state muted',
         text: meta.calibrated
-          ? (meta.calibrated_stale ? t('settings.calall.stale', null, 'stale card') : t('settings.calall.fresh', null, 'fresh card'))
+          ? (!currentCalibration(meta) ? t('settings.calall.stale', null, 'stale card') : t('settings.calall.fresh', null, 'fresh card'))
           : t('settings.calall.not_calibrated', null, 'not calibrated'),
       });
       const row = h('label', { class: 'calall-row' },
@@ -859,7 +901,7 @@ function calibrateAllModal(labels) {
     modeSel.value = 'quick';
     const progress = h('div', { class: 'calall-progress muted small-text' });
     const selectAll = h('button', { class: 'small', text: t('settings.calall.select_all', null, 'Select all'), onclick: () => { local.forEach((n) => { checkboxes[n].checked = true; }); updateCount(); } });
-    const selectNeeded = h('button', { class: 'small', text: t('settings.calall.select_needed', null, 'Uncalibrated / stale'), onclick: () => { local.forEach((n) => { const meta = cal[n] || {}; checkboxes[n].checked = !meta.calibrated || !!meta.calibrated_stale; }); updateCount(); } });
+    const selectNeeded = h('button', { class: 'small', text: t('settings.calall.select_needed', null, 'Uncalibrated / stale'), onclick: () => { local.forEach((n) => { checkboxes[n].checked = !currentCalibration(cal[n]); }); updateCount(); } });
     const clearSelection = h('button', { class: 'small', text: t('settings.calall.clear', null, 'Clear'), onclick: () => { local.forEach((n) => { checkboxes[n].checked = false; }); updateCount(); } });
     const body = h('div', {},
       h('p', { style: 'margin:0 0 8px', text: t('settings.calall.description', null, 'Choose local profiles to calibrate. Models load one at a time; progress streams to the Output tab.') }),
@@ -903,7 +945,7 @@ function calibrateAllModal(labels) {
         const selected = selectedNow();
         selected.forEach((n) => {
           const meta = cmap[n] || {};
-          if (meta.calibrated && meta.calibrated_at && meta.calibrated_at !== before[n]) {
+          if (currentCalibration(meta) && meta.calibrated_at && meta.calibrated_at !== before[n]) {
             setState(n, t('settings.calall.calibrated', null, '\u2713 calibrated'), 'ok');
             done++;
           }
@@ -917,8 +959,8 @@ function calibrateAllModal(labels) {
         }
         selected.forEach((n) => {
           const meta = cmap[n] || {};
-          if (meta.calibrated && meta.calibrated_at && meta.calibrated_at !== before[n]) return;
-          setState(n, before[n] && !meta.calibrated_stale
+          if (currentCalibration(meta) && meta.calibrated_at && meta.calibrated_at !== before[n]) return;
+          setState(n, before[n] && currentCalibration(meta)
             ? t('settings.calall.skipped', null, 'skipped (fresh card)')
             : (meta.calibrated ? t('settings.calall.stale', null, 'stale card') : t('settings.calall.not_calibrated', null, 'not calibrated')), 'muted');
         });
@@ -1552,6 +1594,7 @@ function routerCard(d, save) {
 
 export {
   CLOUD, HC, SCAN,
+  currentCalibration, modelError, modelField,
   autotuneTab, buildHcRender, calChips, calLine, calTitle, calibrateAllModal,
   calibrateModal, checkUpdateNow, checkedAtText, credentialsTab, depsSection,
   doImport, doScan, fmtCtx, fmtPrice, fmtPricePair, fmtSize, groupRows,
