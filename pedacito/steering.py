@@ -885,8 +885,10 @@ class ControlPlane:
 
     def _store_draft_locked(self, cmd: ControlCommand) -> ControlResult:
         if cmd.kind not in CONTROL_COMMAND_KINDS:
+            # G1/F7: the argument order is (cmd, status); a draft of an
+            # unknown kind is rejected, not crashed on.
             return self._result_locked(
-                "rejected", cmd, detail=f"unknown command kind {cmd.kind!r}")
+                cmd, "rejected", detail=f"unknown command kind {cmd.kind!r}")
         if not cmd.command_id:
             cmd.command_id = self._mint_id()
         cmd.draft = True
@@ -1069,6 +1071,11 @@ class ControlPlane:
 
     def take_hunk_revisions(self) -> list[dict[str, Any]]:
         with self._lock:
+            # G1/F8: like every other drain, a fenced/cancelled plane delivers
+            # nothing -- queued hunk revisions never start after a cancel.
+            if self._fenced or self._cancelled:
+                self._hunk_outbox.clear()
+                return []
             out = list(self._hunk_outbox)
             self._hunk_outbox.clear()
             return out
@@ -1139,6 +1146,17 @@ class ControlPlane:
                 self._seq = max(self._seq, int(res.seq))
             except (TypeError, ValueError):
                 pass
+            # G1/F3: re-seeding an *applied* cancel/pause/resume restores the
+            # plane's runtime state, so a restart neither unfences a cancelled
+            # run nor silently drops a settled pause/resume.
+            if res.status == "applied":
+                if cmd.kind == "cancel":
+                    self._cancelled = True
+                    self._fenced = True
+                elif cmd.kind == "pause":
+                    self._paused = True
+                elif cmd.kind == "resume":
+                    self._paused = False
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -1195,14 +1213,10 @@ class ControlPlane:
                     self._mark_superseded_locked(pid, cmd.command_id)
                     self._pending.remove(pid)
             return
-        if cmd.kind == "resume":
-            # a resume replaces a pending pause
-            for pid in list(self._pending):
-                pcmd = self._commands.get(pid)
-                if pcmd is not None and pcmd.kind == "pause":
-                    self._mark_superseded_locked(pid, cmd.command_id)
-                    self._pending.remove(pid)
-            return
+        # G1/F5: `resume` deliberately has no branch here. Superseding a
+        # pending pause happens only after the resume passes validation (in
+        # `_apply_locked`), so a rejected resume never destroys a
+        # pending_boundary pause.
 
     def _mark_superseded_locked(self, old_id: str, by_id: str) -> None:
         old = self._commands.get(old_id)
@@ -1379,6 +1393,25 @@ class ControlPlane:
                         cmd, "rejected",
                         detail="unauthorized route: authority could not be "
                                "revalidated")
+            # G1/F5: a retry revalidates the run deadline and budget, exactly
+            # like a resume -- an expired run must not spawn a new attempt.
+            if self._deadline is not None:
+                try:
+                    if self._clock() > float(self._deadline):
+                        return self._result_locked(
+                            cmd, "rejected", detail="retry deadline passed")
+                except (TypeError, ValueError):
+                    pass
+            if self._budget_ok is not None:
+                try:
+                    if not self._budget_ok():
+                        return self._result_locked(
+                            cmd, "rejected",
+                            detail="budget exhausted; retry refused")
+                except Exception:  # noqa: BLE001
+                    return self._result_locked(
+                        cmd, "rejected",
+                        detail="budget could not be revalidated")
             if cmd.attempt_id < self.attempt_id:
                 return self._result_locked(
                     cmd, "rejected",
@@ -1624,6 +1657,13 @@ class ControlPlane:
             reason = self._resume_block_reason_locked(cmd)
             if reason:
                 return self._result_locked(cmd, "rejected", detail=reason)
+            # G1/F5: the resume is accepted -- only now may it supersede a
+            # pending pause. A rejected resume above leaves it intact.
+            for pid in list(self._pending):
+                pcmd = self._commands.get(pid)
+                if pcmd is not None and pcmd.kind == "pause":
+                    self._mark_superseded_locked(pid, cmd.command_id)
+                    self._pending.remove(pid)
             self._paused = False
             if self._on_apply is not None:
                 try:
@@ -1691,9 +1731,20 @@ class ControlPlane:
                                or cmd.payload.get("text") or "").strip()
                     if note:
                         self._steer_outbox.append(note)
-                    self._results[cid] = self._result_locked(
+                    res = self._result_locked(
                         cmd, "applied", applied_at=self._clock(),
                         detail="delivered at a safe step")
+                    self._seq += 1
+                    res.seq = self._seq
+                    self._results[cid] = res
+                    # G1/F6: persist the pending -> applied transition so the
+                    # durable log never keeps a stale pending_boundary for a
+                    # command that has already taken effect.
+                    if self._persist is not None:
+                        try:
+                            self._persist(cmd, res)
+                        except Exception:  # noqa: BLE001 - best-effort
+                            pass
                     if self._on_apply is not None:
                         try:
                             self._on_apply(cmd)
@@ -1703,9 +1754,19 @@ class ControlPlane:
             elif cmd.kind == "pause":
                 if not self._in_flight:
                     self._paused = True
-                    self._results[cid] = self._result_locked(
+                    res = self._result_locked(
                         cmd, "applied", applied_at=self._clock(),
                         detail="paused when the atomic operation settled")
+                    self._seq += 1
+                    res.seq = self._seq
+                    self._results[cid] = res
+                    # G1/F6: persist the pending -> applied transition (see
+                    # the steer branch above).
+                    if self._persist is not None:
+                        try:
+                            self._persist(cmd, res)
+                        except Exception:  # noqa: BLE001 - best-effort
+                            pass
                     if self._on_apply is not None:
                         try:
                             self._on_apply(cmd)

@@ -1057,8 +1057,19 @@ def _control(q, body):
             revision=body.get("revision"),
             payload=payload,
             draft=bool(body.get("draft")))
-        result = plane.save_draft(cmd) if cmd.draft else plane.submit(cmd)
-        if result.ok:
+        # G1/F2: side effects fire only on a fresh, non-duplicate application.
+        # A draft is stored but never executed, and a command_id the plane
+        # already knows is a duplicate ack -- its side effect landed on the
+        # first submit and must never fire twice.
+        known = bool(cmd.command_id) \
+            and plane.result(cmd.command_id) is not None
+        if cmd.draft:
+            result = plane.save_draft(cmd)
+            fresh = False
+        else:
+            result = plane.submit(cmd)
+            fresh = not known
+        if fresh and result.ok:
             if kind == "steer":
                 note = str(payload.get("note") or payload.get("text")
                            or "").strip()

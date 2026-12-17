@@ -284,19 +284,40 @@ def test_newer_steer_supersedes_pending_steer():
     assert plane.take_steering() == ["new"]
 
 
-def test_resume_supersedes_pending_pause():
+def test_rejected_resume_does_not_destroy_pending_pause():
+    """G1/F5: a resume that is rejected must leave a pending pause intact."""
     plane = _plane()
     plane.begin_atomic()
     plane.submit(_cmd("pause", "p1"))             # pending (atomic in flight)
     assert plane.result("p1").status == "pending_boundary"
-    # the operator changes their mind: a resume cancels the pending pause
+    # the plane is not paused yet, so a resume has nothing to resume and is
+    # rejected ...
     res = plane.submit(_cmd("resume", "r1"))
-    assert plane.result("p1").status == "superseded"
-    assert plane.result("p1").superseded_by == "r1"
-    # nothing was ever paused, so the resume has nothing to do
     assert res.status == "rejected"
+    # ... and the rejection must NOT destroy the pending_boundary pause
+    assert plane.result("p1").status == "pending_boundary"
     plane.end_atomic()
-    assert plane.paused is False                  # the pause was superseded
+    assert plane.paused is True                   # the pause still lands
+    assert plane.result("p1").status == "applied"
+
+
+def test_accepted_resume_supersedes_pending_pause():
+    """G1/F5: only an accepted resume replaces a pending pause."""
+    plane = _plane()
+    plane.submit(_cmd("pause", "p1"))             # applied: paused
+    assert plane.paused is True
+    plane.begin_atomic()
+    pending = plane.submit(_cmd("pause", "p2"))   # pending (atomic in flight)
+    assert pending.status == "pending_boundary"
+    res = plane.submit(_cmd("resume", "r1"))      # valid: accepted
+    assert res.status == "applied"
+    assert plane.paused is False
+    # the accepted resume supersedes the pending pause ...
+    assert plane.result("p2").status == "superseded"
+    assert plane.result("p2").superseded_by == "r1"
+    plane.end_atomic()
+    # ... so the settled boundary does not re-pause the run
+    assert plane.paused is False
 
 
 def test_drafts_are_preserved_separately():
@@ -771,3 +792,237 @@ def test_gui_control_snapshot(gui):
     assert status == 200
     cmds = body["control"]["commands"]
     assert any(c["command_id"] == "g-snap" for c in cmds)
+
+
+# --------------------------------------------------------------------------- #
+# 7. Gate G1 regression (F2, F3, F5, F6, F7, F8)
+# --------------------------------------------------------------------------- #
+
+# -- F2: side effects only on a fresh, non-duplicate application -------------
+
+def test_g1f2_daemon_draft_never_triggers_side_effects(daemon_server,
+                                                       tmp_path):
+    srv, info = daemon_server
+    root = tmp_path / "g1f2-draft"
+    root.mkdir()
+    sid = _make_session(info, srv, root)
+    ws = srv.get_session(sid)
+    code, body = _request(info, "POST", f"/v1/sessions/{sid}/control",
+                          {"kind": "queue_next", "command_id": "d-q1",
+                           "draft": True,
+                           "payload": {"text": "queued later"}},
+                          token=info["token"])
+    assert code == 200
+    assert body["status"] == "accepted"
+    # a draft is stored, never executed: nothing was queued ...
+    assert ws.list_prompt_queue() == []
+    assert [d["command_id"] for d in ws.control.list_drafts()] == ["d-q1"]
+    # ... and a draft steer never reaches the steering inbox either
+    code, body = _request(info, "POST", f"/v1/sessions/{sid}/control",
+                          {"kind": "steer", "command_id": "d-s1",
+                           "draft": True, "payload": {"note": "n"}},
+                          token=info["token"])
+    assert code == 200
+    assert ws.steering_inbox.qsize() == 0
+
+
+def test_g1f2_daemon_duplicate_does_not_repeat_side_effects(daemon_server,
+                                                             tmp_path):
+    srv, info = daemon_server
+    root = tmp_path / "g1f2-dup"
+    root.mkdir()
+    sid = _make_session(info, srv, root)
+    ws = srv.get_session(sid)
+    body = {"kind": "queue_next", "command_id": "q-dup",
+            "payload": {"text": "once"}}
+    code1, r1 = _request(info, "POST", f"/v1/sessions/{sid}/control",
+                         body, token=info["token"])
+    code2, r2 = _request(info, "POST", f"/v1/sessions/{sid}/control",
+                         body, token=info["token"])
+    assert code1 == 200 and code2 == 200
+    assert r1["status"] == r2["status"] == "applied"
+    # the duplicate ack did not queue the prompt a second time
+    queue = ws.list_prompt_queue()
+    assert sum(1 for item in queue if item["text"] == "once") == 1
+
+
+def test_g1f2_gui_draft_never_triggers_side_effects(gui):
+    status, body = gui.post("/api/control", {
+        "kind": "queue_next", "command_id": "g-draft-q", "draft": True,
+        "payload": {"text": "queued later"}})
+    assert status == 200
+    assert body["status"] == "accepted"
+    from pedacito.gui import core
+    st = core.REGISTRY.get(core.STATE.session_id)
+    # a draft is stored, never executed
+    assert st.list_prompt_queue() == []
+    assert [d["command_id"] for d in st.ensure_control().list_drafts()] \
+        == ["g-draft-q"]
+
+
+def test_g1f2_gui_duplicate_does_not_repeat_side_effects(gui):
+    body = {"kind": "queue_next", "command_id": "g-dup-q",
+            "payload": {"text": "once"}}
+    status1, r1 = gui.post("/api/control", body)
+    status2, r2 = gui.post("/api/control", body)
+    assert status1 == 200 and status2 == 200
+    assert r1["status"] == r2["status"]
+    from pedacito.gui import core
+    st = core.REGISTRY.get(core.STATE.session_id)
+    queue = st.list_prompt_queue()
+    assert sum(1 for item in queue if item["text"] == "once") == 1
+
+
+# -- F3: seed_history restores state; journal plane inherits versions --------
+
+def test_g1f3_seed_history_restores_applied_state():
+    plane = _plane()
+    # an applied pause restores the paused state ...
+    plane.seed_history(_cmd("pause", "p1"),
+                       ControlResult("applied", "p1", kind="pause"))
+    assert plane.paused is True
+    # ... and an applied resume clears it
+    plane.seed_history(_cmd("resume", "r1"),
+                       ControlResult("applied", "r1", kind="resume"))
+    assert plane.paused is False
+    # an applied cancel fences the plane for good
+    plane.seed_history(_cmd("cancel", "c1"),
+                       ControlResult("applied", "c1", kind="cancel"))
+    assert plane.cancelled is True
+    assert plane.fenced is True
+    # a late command is refused, not applied
+    late = plane.submit(_cmd("steer", "s-late", payload={"note": "n"}))
+    assert late.status == "rejected"
+
+
+def test_g1f3_seed_history_ignores_unapplied_state_entries():
+    plane = _plane()
+    plane.seed_history(_cmd("pause", "p1"),
+                       ControlResult("pending_boundary", "p1", kind="pause"))
+    assert plane.paused is False
+    plane.seed_history(_cmd("cancel", "c1"),
+                       ControlResult("rejected", "c1", kind="cancel"))
+    assert plane.cancelled is False
+    assert plane.fenced is False
+
+
+def test_g1f3_journal_plane_inherits_plan_and_criteria_versions(tmp_path):
+    journal = cjournal.CampaignJournal(tmp_path, "camp-ver")
+    journal.update_criteria(["must pass tests"], note="v1")
+    journal.update_criteria(["must pass tests", "retries"], note="v2")
+    journal.record_plan_version({"campaign_id": "camp-ver", "goal": "g"},
+                                note="initial")
+    journal.record_plan_version({"campaign_id": "camp-ver", "goal": "g2"},
+                                note="revise")
+    assert journal.plan_version == 2
+    assert journal.criteria_version == 2
+    plane = cjournal.control_plane_for_journal(journal)
+    snap = plane.snapshot()
+    assert snap["plan_version"] == 2
+    assert snap["criteria_version"] == 2
+    # approvals registered on the plane carry the journal's versions
+    item = plane.request_approval({"id": "ap1", "action": "apply"})
+    assert item["plan_version"] == 2
+    assert item["criteria_version"] == 2
+
+
+def test_g1f3_journal_restart_restores_cancel_fence(tmp_path):
+    journal = cjournal.CampaignJournal(tmp_path, "camp-fence")
+    journal.root_task.attempt_id = 1
+    journal.root_task.workspace_revision = 1
+    plane = cjournal.control_plane_for_journal(journal)
+    res = plane.submit(_cmd("cancel", "c1", attempt_id=1, revision=1))
+    assert res.status == "applied"
+    journal.save()
+
+    # a fresh process reloads the journal: the applied cancel is re-seeded and
+    # the plane comes back fenced ...
+    reloaded = cjournal.load_campaign_journal(tmp_path, "camp-fence")
+    plane2 = cjournal.control_plane_for_journal(reloaded)
+    assert plane2.cancelled is True
+    assert plane2.fenced is True
+    # ... late work is refused ...
+    late = plane2.submit(_cmd("queue_next", "q1", attempt_id=1, revision=1,
+                              payload={"text": "late"}))
+    assert late.status == "rejected"
+    # ... while the duplicate ack still returns the stored result
+    again = plane2.submit(_cmd("cancel", "c1", attempt_id=1, revision=1))
+    assert again.status == "applied"
+
+
+# -- F5: retry enforces budget and deadline ----------------------------------
+
+def test_g1f5_retry_enforces_budget_and_deadline():
+    plane = _plane(budget_ok=lambda: False)
+    res = plane.retry("r1", model="m1", strategy="direct")
+    assert res.status == "rejected"
+    assert "budget" in res.detail
+    assert plane.attempts == []
+    assert plane.attempt_id == 1
+
+    plane2 = _plane(deadline=1.0, clock=lambda: 100.0)  # deadline long past
+    res2 = plane2.retry("r2", model="m1", strategy="direct")
+    assert res2.status == "rejected"
+    assert "deadline" in res2.detail
+    assert plane2.attempts == []
+    assert plane2.attempt_id == 1
+
+
+# -- F6: the flush transition is persisted ------------------------------------
+
+def test_g1f6_flush_persists_applied_transitions():
+    persisted: list[tuple[str, str]] = []
+    plane = _plane(persist=lambda cmd, res: persisted.append(
+        (cmd.command_id, res.status)))
+    plane.begin_atomic()
+    plane.submit(_cmd("steer", "s1", payload={"note": "n"}))
+    plane.submit(_cmd("pause", "p1"))
+    before = dict(persisted)
+    assert before["s1"] == "pending_boundary"
+    assert before["p1"] == "pending_boundary"
+    plane.end_atomic()
+    # the pending -> applied transitions reach the durable log too
+    last = dict(persisted)
+    assert last["s1"] == "applied"
+    assert last["p1"] == "applied"
+    # the transitions really took effect
+    assert plane.take_steering() == ["n"]
+    assert plane.paused is True
+
+
+# -- F7: an unknown-kind draft is rejected, not crashed on ---------------------
+
+def test_g1f7_draft_unknown_kind_is_rejected_not_crash():
+    plane = _plane()
+    res = plane.save_draft(_cmd("teleport", "d1"))
+    assert res.status == "rejected"
+    assert "unknown command kind" in res.detail
+    assert plane.list_drafts() == []
+    # the same holds through submit(draft=True)
+    res2 = plane.submit(_cmd("teleport", "d2", draft=True))
+    assert res2.status == "rejected"
+    assert "unknown command kind" in res2.detail
+    assert plane.list_drafts() == []
+
+
+# -- F8: hunk revisions are fenced like every other drain ---------------------
+
+def test_g1f8_take_hunk_revisions_delivers_when_not_fenced():
+    plane = _plane()
+    res = plane.revise_hunk("h1", revised="x=2", file="a.py")
+    assert res.status == "applied"
+    out = plane.take_hunk_revisions()
+    assert len(out) == 1
+    assert out[0]["hunk_id"] == "h1"
+    assert plane.take_hunk_revisions() == []
+
+
+def test_g1f8_take_hunk_revisions_fenced_after_cancel():
+    plane = _plane()
+    plane.revise_hunk("h1", revised="x=2", file="a.py")
+    cancel = plane.submit(_cmd("cancel", "c1"))
+    assert cancel.status == "applied"
+    # a fenced/cancelled plane delivers no hunk revisions ...
+    assert plane.take_hunk_revisions() == []
+    # ... while the append-only history stays intact
+    assert len(plane.hunk_revisions("h1")) == 1

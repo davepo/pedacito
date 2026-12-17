@@ -2257,6 +2257,13 @@ def control_plane_for_journal(journal: CampaignJournal, **plane_kwargs: Any):
     from . import steering
 
     root = journal.root_task
+    # G1/F3: the plane inherits the journal's current plan/criteria versions
+    # so seeded approvals and version gates stay consistent with the journal
+    # identity after a restart; explicit plane_kwargs still win.
+    plane_kwargs.setdefault(
+        "plan_version", int(getattr(journal, "plan_version", 0) or 1))
+    plane_kwargs.setdefault(
+        "criteria_version", int(getattr(journal, "criteria_version", 0) or 1))
     plane = steering.ControlPlane(
         root_task_id=str(getattr(root, "root_task_id", "")
                          or journal.campaign_id),
