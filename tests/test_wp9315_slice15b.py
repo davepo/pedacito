@@ -465,8 +465,8 @@ def test_rejected_output_never_touches_the_parent(tmp_path):
 def test_verify_parent_patch_checks_integrity_syntax_and_checker(tmp_path):
     root = tmp_path / "proj"
     root.mkdir()
-    (root / "good.py").write_text("x = 1\n", encoding="utf-8")
-    (root / "bad.py").write_text("def (:\n", encoding="utf-8")
+    (root / "good.py").write_text("x = 1\n", encoding="utf-8", newline="\n")
+    (root / "bad.py").write_text("def (:\n", encoding="utf-8", newline="\n")
     receipt = sp.verify_parent_patch(
         root, ["good.py", "bad.py", "deleted.py"],
         expected_hashes={"good.py": _sha(b"x = 1\n"),

@@ -694,10 +694,10 @@ class LiveChatClient:
         req = urllib.request.Request(
             url, data=json.dumps(body).encode("utf-8"), headers=headers,
             method="POST")
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
-        latency = max(0.0, time.monotonic() - t0)
+        latency = max(0.0, time.perf_counter() - t0)
         choices = payload.get("choices") or []
         content = ""
         if choices and isinstance(choices[0], Mapping):
@@ -736,7 +736,7 @@ def run_live_baseline(task: FrozenTask, rep: int, client: LiveChatClient) -> Run
     corrections = 0
     content = ""
     tokens_in = tokens_out = 0
-    t0 = time.monotonic()
+    t0 = time.perf_counter()
     error = ""
     try:
         for _attempt in range(1 + MAX_LIVE_RETRIES):
@@ -749,7 +749,7 @@ def run_live_baseline(task: FrozenTask, rep: int, client: LiveChatClient) -> Run
             corrections += 1
     except Exception as exc:  # a failed call is a visible failure, not a crash
         error = f"{type(exc).__name__}: {exc}"[:300]
-    wall_s = max(0.0, time.monotonic() - t0)
+    wall_s = max(0.0, time.perf_counter() - t0)
     verified = bool(content) and task.expected_marker in content
     lost = (not verified) or tokens_out > task.max_tokens \
         or wall_s > task.deadline_s
@@ -826,7 +826,7 @@ def run_live_delegation(task: FrozenTask, mode: str, rep: int, cfg: Any,
             str(getattr(child_cfg, "base_url", "") or cfg.base_url),
             str(getattr(child_cfg, "model", "") or cfg.model)),
         mgr=mgr, max_workers=max(1, lanes))
-    t0 = time.monotonic()
+    t0 = time.perf_counter()
     try:
         result = sched.run()
     finally:
@@ -834,7 +834,7 @@ def run_live_delegation(task: FrozenTask, mode: str, rep: int, cfg: Any,
             lease.release()
         except Exception:
             pass
-    wall_s = max(0.0, time.monotonic() - t0)
+    wall_s = max(0.0, time.perf_counter() - t0)
 
     outcomes = list(result.outcomes)
     verified = bool(outcomes) and all(o.ok for o in outcomes)
