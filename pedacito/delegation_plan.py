@@ -27,8 +27,9 @@ import math
 import os
 import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Mapping, Sequence
+from urllib.parse import urlparse
 
 from . import policy as policy_mod
 from . import servers as servers_mod
@@ -156,6 +157,9 @@ class ProfileResolution:
     price_output_per_mtok: float | None = None
     price_cached_per_mtok: float | None = None
     price_cache_write_per_mtok: float | None = None
+    cpu_only: bool = False
+    device: str = ""
+    gpu_device: str = ""
 
     def pricing_dict(self) -> dict[str, float | None]:
         """Return pricing mapping compatible with :meth:`RunBudget.reserve_call`."""
@@ -198,6 +202,9 @@ class ProfileResolution:
             "thinking_supported": self.thinking_supported,
             "has_credentials": self.has_credentials,
             "has_known_pricing": self.has_known_pricing,
+            "cpu_only": self.cpu_only,
+            "device": self.device,
+            "gpu_device": self.gpu_device,
         }
 
 
@@ -301,6 +308,7 @@ class DelegationRunPlan:
     verification_command: str = ""
     preserve_user_edits: bool = True
     issues: tuple[ValidationIssue, ...] = ()
+    hardware_schedule: Any = None
 
     @property
     def valid(self) -> bool:
@@ -345,6 +353,11 @@ class DelegationRunPlan:
             "hosted_profiles": list(self.hosted_profiles),
             "local_profiles": list(self.local_profiles),
             "issues": [i.to_dict() for i in self.issues],
+            "hardware_schedule": (
+                self.hardware_schedule.to_dict()
+                if hasattr(self.hardware_schedule, "to_dict")
+                else (self.hardware_schedule or None)
+            ),
         }
 
 
@@ -631,6 +644,95 @@ def _profile_aliases_lower(body: Mapping[str, Any]) -> set[str]:
     return out
 
 
+def _profile_body_cpu_only_local(body: Mapping[str, Any] | None) -> bool | None:
+    """Explicit profile cpu_only/device flag, or None when omitted."""
+    if not isinstance(body, Mapping):
+        return None
+    for key in ("cpu_only", "cpu-only", "force_cpu", "no_gpu"):
+        if key in body:
+            val = body.get(key)
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, str):
+                t = val.strip().lower()
+                if t in ("1", "true", "yes", "on"):
+                    return True
+                if t in ("0", "false", "no", "off"):
+                    return False
+    for key in ("device", "execution_device", "backend", "runtime_device"):
+        if key in body and body.get(key) is not None:
+            val = str(body.get(key) or "").strip().lower().replace("_", "-")
+            return val in ("cpu", "cpu-only", "cpuonly", "host", "none")
+    return None
+
+
+def _cfg_cpu_only_local(cfg: Any) -> bool:
+    if cfg is None:
+        return False
+    for key in ("cpu_only", "cpu-only", "force_cpu", "no_gpu"):
+        val = getattr(cfg, key, None)
+        if isinstance(val, bool) and val:
+            return True
+        if isinstance(val, str) and val.strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    for key in ("device", "execution_device", "backend", "runtime_device",
+                "gpu_device"):
+        val = getattr(cfg, key, None)
+        if val is not None and str(val or "").strip():
+            if str(val).strip().lower().replace("_", "-") in (
+                    "cpu", "cpu-only", "cpuonly", "host", "none"):
+                return True
+    return False
+
+
+def _profile_cpu_only_resolution(cfg: Any, body: Mapping[str, Any] | None,
+                                 is_hosted: bool = False) -> bool:
+    explicit = _profile_body_cpu_only_local(body)
+    if explicit is not None:
+        return bool(explicit) and not is_hosted
+    return bool(_cfg_cpu_only_local(cfg)) and not is_hosted
+
+
+def _profile_device_resolution(cfg: Any, body: Mapping[str, Any] | None,
+                               base_url: str, is_hosted: bool) -> tuple[str, str]:
+    """Return ``(device, gpu_device)`` from explicit profile/config fields."""
+    if is_hosted:
+        return "", ""
+    body = body if isinstance(body, Mapping) else {}
+    raw_device = body.get("device")
+    if raw_device is None:
+        raw_device = body.get("gpu_device")
+    if raw_device is None:
+        raw_device = body.get("execution_device")
+    device = str(raw_device or "").strip()
+    gpu_device = str(body.get("gpu_device") or "").strip()
+    if not gpu_device and device and device.strip().lower() not in (
+            "cpu", "cpu-only", "cpuonly"):
+        gpu_device = device
+    if not gpu_device and cfg is not None:
+        mapping = getattr(cfg, "gpu_devices", None)
+        if isinstance(mapping, Mapping) and base_url:
+            try:
+                from . import leases as leases_mod
+                canonical = leases_mod.canonical_device_url(base_url)
+                for key, value in mapping.items():
+                    if leases_mod.canonical_device_url(str(key)) == canonical \
+                            and value:
+                        gpu_device = str(value).strip()
+                        break
+            except Exception:
+                pass
+        if not gpu_device:
+            top = str(getattr(cfg, "gpu_device", "") or "").strip()
+            if top and top.lower() not in ("cpu", "cpu-only", "cpuonly"):
+                gpu_device = top
+    if not device and gpu_device:
+        device = gpu_device
+    if device.lower() in ("cpu", "cpu-only", "cpuonly", "host", "none"):
+        gpu_device = ""
+    return device, gpu_device
+
+
 def resolve_profile_ref(
     cfg: Any,
     ref: str,
@@ -679,6 +781,15 @@ def resolve_profile_ref(
                 ),
                 price_input_per_mtok=_valid_price(getattr(cfg, "price_input_per_mtok", None)),
                 price_output_per_mtok=_valid_price(getattr(cfg, "price_output_per_mtok", None)),
+                cpu_only=_profile_cpu_only_resolution(
+                    cfg, {"base_url": base_url, "provider": provider},
+                    is_hosted=hosted),
+                device=_profile_device_resolution(
+                    cfg, {"base_url": base_url, "provider": provider},
+                    base_url, hosted)[0],
+                gpu_device=_profile_device_resolution(
+                    cfg, {"base_url": base_url, "provider": provider},
+                    base_url, hosted)[1],
             )
             return res, issues
 
@@ -845,6 +956,12 @@ def resolve_profile_ref(
         arch_fam = subagent_mod.model_family(model_id)
 
     pin, pout, pcached, pcw = _extract_profile_prices(cfg, body, is_hosted=is_hosted)
+    cpu_only_res = _profile_cpu_only_resolution(cfg, body, is_hosted=is_hosted)
+    device_res, gpu_device_res = _profile_device_resolution(
+        cfg, body, base_url, is_hosted)
+    if cpu_only_res:
+        device_res = "cpu"
+        gpu_device_res = ""
 
     resolution = ProfileResolution(
         requested_ref=ref,
@@ -861,6 +978,9 @@ def resolve_profile_ref(
         price_output_per_mtok=pout,
         price_cached_per_mtok=pcached,
         price_cache_write_per_mtok=pcw,
+        cpu_only=cpu_only_res,
+        device=device_res,
+        gpu_device=gpu_device_res,
     )
     return resolution, issues
 
@@ -881,6 +1001,7 @@ class ParsedDelegationPrompt:
     unattended: bool
     run_checks: bool
     verification_command: str
+    cpu_only: bool = False
 
 
 _ORCHESTRATE_RE = re.compile(
@@ -924,6 +1045,10 @@ _CHECKS_RE = re.compile(
 )
 _READ_ONLY_DELEGATE_RE = re.compile(
     r"\b(?:research|explore|investigate|inspect|investigar|explorar)\b",
+    re.I,
+)
+_CPU_ONLY_RE = re.compile(
+    r"\b(?:cpu[- ]only|only\s+(?:on\s+)?cpu|solo\s+cpu|sin\s+gpu|no\s+gpu)\b",
     re.I,
 )
 
@@ -1001,6 +1126,7 @@ def parse_delegation_prompt(prompt: str) -> ParsedDelegationPrompt:
     preserve_edits = True if _PRESERVE_EDITS_RE.search(text) else True
     unattended = bool(_UNATTENDED_RE.search(text))
     run_checks = bool(_CHECKS_RE.search(text))
+    cpu_only = bool(_CPU_ONLY_RE.search(text))
 
     return ParsedDelegationPrompt(
         execution_mode=execution_mode,
@@ -1010,6 +1136,7 @@ def parse_delegation_prompt(prompt: str) -> ParsedDelegationPrompt:
         unattended=unattended,
         run_checks=run_checks,
         verification_command="python -m pytest" if run_checks else "",
+        cpu_only=cpu_only,
     )
 
 
@@ -1174,6 +1301,1373 @@ class DelegationBudgetGuard:
 
 
 # --------------------------------------------------------------------------- #
+# Hardware-Aware Scheduling (WP-9315 / Slice 15A)
+# --------------------------------------------------------------------------- #
+
+@dataclass(frozen=True)
+class HardwareCapacity:
+    """Measured/declared hardware capacity relevant to delegation dispatch."""
+
+    cpu_only: bool = False
+    cpu_concurrency: int = 1
+    independent_gpus: tuple[str, ...] = ()
+    lan_endpoints: tuple[str, ...] = ()
+    gpu_devices: tuple[tuple[str, str], ...] = ()
+    resident_models: tuple[tuple[str, str], ...] = ()
+    vram_total_gb: float = 0.0
+    vram_free_gb: float = 0.0
+    vram_headroom_gb: float = 0.0
+    kv_headroom_tokens: int = 0
+    kv_headroom_mb: float = 0.0
+    can_parallel: bool = False
+    parallel_kind: str = ""
+    parallel_reason: str = ""
+    max_lanes: int = 1
+    explicit_selection: bool = True
+
+    @property
+    def resident_model_ids(self) -> tuple[str, ...]:
+        seen: list[str] = []
+        for _url, model in self.resident_models:
+            if model and model not in seen:
+                seen.append(model)
+        return tuple(seen)
+
+    @property
+    def gpu_device_map(self) -> dict[str, str]:
+        return {url: dev for url, dev in self.gpu_devices if url}
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cpu_only": self.cpu_only,
+            "cpu_concurrency": self.cpu_concurrency,
+            "independent_gpus": list(self.independent_gpus),
+            "lan_endpoints": list(self.lan_endpoints),
+            "gpu_devices": [
+                {"server_url": url, "device": dev}
+                for url, dev in self.gpu_devices
+            ],
+            "resident_models": [
+                {"server_url": url, "model_id": model}
+                for url, model in self.resident_models
+            ],
+            "resident_model_ids": list(self.resident_model_ids),
+            "vram_total_gb": self.vram_total_gb,
+            "vram_free_gb": self.vram_free_gb,
+            "vram_headroom_gb": self.vram_headroom_gb,
+            "kv_headroom_tokens": self.kv_headroom_tokens,
+            "kv_headroom_mb": self.kv_headroom_mb,
+            "can_parallel": self.can_parallel,
+            "parallel_kind": self.parallel_kind,
+            "parallel_reason": self.parallel_reason,
+            "max_lanes": self.max_lanes,
+            "explicit_selection": self.explicit_selection,
+        }
+
+    def __getitem__(self, key: str) -> Any:
+        return getattr(self, key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return getattr(self, key, default)
+
+
+@dataclass(frozen=True)
+class ScheduleOption:
+    """One priced dispatch option (sequential reuse, resident pair, parallel)."""
+
+    mode: str
+    allowed: bool = True
+    parallel: bool = False
+    lanes: tuple[tuple[str, ...], ...] = ()
+    worker_ids: tuple[str, ...] = ()
+    estimated_seconds: float = 0.0
+    task_time_s: float = 0.0
+    load_latency_s: float = 0.0
+    swap_latency_s: float = 0.0
+    queue_s: float = 0.0
+    load_count: int = 0
+    swap_count: int = 0
+    reused: int = 0
+    verified_tasks_per_hour: float = 0.0
+    reason: str = ""
+    reason_code: str = ""
+
+    @property
+    def estimated_wall_s(self) -> float:
+        return self.estimated_seconds
+
+    @property
+    def loads(self) -> int:
+        return self.load_count
+
+    @property
+    def swaps(self) -> int:
+        return self.swap_count
+
+    @property
+    def feasible(self) -> bool:
+        return self.allowed
+
+    @property
+    def independent_capacity_required(self) -> bool:
+        return self.mode in ("parallel_independent", "parallel_lan",
+                             "parallel_cpu", "parallel_dispatch")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "allowed": self.allowed,
+            "feasible": self.allowed,
+            "parallel": self.parallel,
+            "lanes": [list(lane) for lane in self.lanes],
+            "worker_ids": list(self.worker_ids),
+            "estimated_seconds": round(self.estimated_seconds, 6),
+            "estimated_wall_s": round(self.estimated_seconds, 6),
+            "task_time_s": self.task_time_s,
+            "load_latency_s": self.load_latency_s,
+            "swap_latency_s": self.swap_latency_s,
+            "queue_s": self.queue_s,
+            "load_count": self.load_count,
+            "loads": self.load_count,
+            "swap_count": self.swap_count,
+            "swaps": self.swap_count,
+            "reused": self.reused,
+            "verified_tasks_per_hour": self.verified_tasks_per_hour,
+            "reason": self.reason,
+            "reason_code": self.reason_code,
+        }
+
+    def __getitem__(self, key: str) -> Any:
+        return getattr(self, key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return getattr(self, key, default)
+
+
+@dataclass(frozen=True)
+class HardwareScheduleDecision:
+    """The selected hardware-aware dispatch decision plus all priced options."""
+
+    chosen: ScheduleOption
+    options: tuple[ScheduleOption, ...] = ()
+    capacity: HardwareCapacity = HardwareCapacity()
+    reason: str = ""
+    explicit_selection_preserved: bool = True
+    cpu_only: bool = False
+
+    @property
+    def mode(self) -> str:
+        return self.chosen.mode
+
+    @property
+    def parallel(self) -> bool:
+        return bool(self.chosen.parallel)
+
+    @property
+    def lanes(self) -> tuple[tuple[str, ...], ...]:
+        return self.chosen.lanes
+
+    @property
+    def estimated_seconds(self) -> float:
+        return self.chosen.estimated_seconds
+
+    @property
+    def options_by_mode(self) -> dict[str, ScheduleOption]:
+        return {opt.mode: opt for opt in self.options}
+
+    def option(self, mode: str) -> ScheduleOption | None:
+        return self.options_by_mode.get(mode)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.chosen.mode,
+            "parallel": bool(self.chosen.parallel),
+            "lanes": [list(lane) for lane in self.chosen.lanes],
+            "estimated_seconds": round(self.chosen.estimated_seconds, 6),
+            "verified_tasks_per_hour": self.chosen.verified_tasks_per_hour,
+            "chosen": self.chosen.to_dict(),
+            "options": [opt.to_dict() for opt in self.options],
+            "capacity": self.capacity.to_dict(),
+            "reason": self.reason,
+            "explicit_selection_preserved": self.explicit_selection_preserved,
+            "cpu_only": self.cpu_only,
+        }
+
+    def __getitem__(self, key: str) -> Any:
+        if key in ("mode", "parallel", "lanes", "estimated_seconds"):
+            return getattr(self, key)
+        if key in self.__dataclass_fields__:
+            return getattr(self, key)
+        return self.chosen[key]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        try:
+            return self[key]
+        except (AttributeError, KeyError):
+            return default
+
+
+def _canonical_url_for(value: str) -> str:
+    url = str(value or "").strip()
+    if not url:
+        return ""
+    try:
+        from . import leases as leases_mod
+        return leases_mod.canonical_device_url(url)
+    except Exception:
+        return url.rstrip("/")
+
+
+def _url_host(value: str) -> str:
+    try:
+        return (urlparse(str(value or "").strip()).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _url_is_lan(value: str) -> bool:
+    try:
+        from . import leases as leases_mod
+        return bool(leases_mod.is_lan_url(value))
+    except Exception:
+        return False
+
+
+def _resolve_worker_profile(cfg: Any, ref: str) -> ProfileResolution | None:
+    ref = str(ref or "").strip()
+    if not ref:
+        return None
+    profiles = getattr(cfg, "profiles", None) if cfg is not None else None
+    if isinstance(profiles, Mapping) and ref in profiles and isinstance(
+            profiles.get(ref), Mapping):
+        res, _issues = resolve_profile_ref(cfg, ref)
+        if res is not None:
+            return res
+    if cfg is not None and (isinstance(profiles, Mapping) and profiles):
+        try:
+            res, issues = resolve_profile_ref(cfg, ref)
+            if res is not None and not any(i.blocking for i in issues):
+                return res
+        except Exception:
+            pass
+    model_id = ref
+    base_url = str(getattr(cfg, "base_url", "") or "") if cfg is not None else ""
+    provider = str(getattr(cfg, "provider", "") or "") if cfg is not None else ""
+    hosted = False
+    if base_url:
+        try:
+            hosted = profile_endpoint_is_hosted(
+                cfg, ref, {"base_url": base_url, "provider": provider,
+                           "model": model_id})
+        except Exception:
+            hosted = False
+    return ProfileResolution(
+        requested_ref=ref, profile_name=ref, model_id=model_id,
+        base_url=base_url, provider=provider, is_hosted=hosted,
+        arch_family=subagent_mod.model_family(model_id),
+        cpu_only=_cfg_cpu_only_local(cfg) and not hosted,
+    )
+
+
+def _worker_info(cfg: Any, worker: Any) -> dict[str, Any]:
+    """Normalize a DelegationWorkerSpec / SubagentSpec / mapping to target data."""
+    is_map = isinstance(worker, Mapping)
+    def getv(*names: str, default: Any = None) -> Any:
+        if is_map:
+            for name in names:
+                if name in worker and worker.get(name) is not None:
+                    return worker.get(name)
+            return default
+        for name in names:
+            if hasattr(worker, name):
+                val = getattr(worker, name)
+                if val is not None:
+                    return val
+        return default
+
+    worker_id = str(getv("worker_id", "child_id", "id", default="") or "")
+    role = str(getv("role", default="") or "")
+    profile_obj = getv("profile_resolution", default=None)
+    if profile_obj is None and not is_map:
+        profile_obj = getattr(worker, "profile", None)
+    elif profile_obj is None and is_map:
+        profile_obj = worker.get("profile")
+    if not isinstance(profile_obj, ProfileResolution):
+        profile_ref = ""
+        if isinstance(profile_obj, str):
+            profile_ref = profile_obj
+        elif isinstance(profile_obj, Mapping):
+            profile_ref = str(profile_obj.get("profile_name")
+                              or profile_obj.get("name") or "")
+        elif profile_obj is not None:
+            profile_ref = str(getattr(profile_obj, "profile_name", "")
+                              or getattr(profile_obj, "model_id", "") or "")
+        if not profile_ref:
+            profile_ref = str(getv("profile_ref", "profile", "profile_name",
+                                   default="") or "")
+            if isinstance(getv("profile", default=""), Mapping):
+                profile_ref = str(getv("profile").get("profile_name")
+                                  or getv("profile").get("name") or "")
+        profile_obj = _resolve_worker_profile(cfg, profile_ref) if profile_ref else None
+    res: ProfileResolution | None = (
+        profile_obj if isinstance(profile_obj, ProfileResolution) else None)
+    model_id = str(getv("model_id", "model", default="") or "")
+    base_url = str(getv("base_url", "server_url", default="") or "")
+    is_hosted_val = getv("is_hosted", default=None)
+    if res is not None:
+        model_id = model_id or res.model_id
+        base_url = base_url or res.base_url
+    if not model_id and cfg is not None:
+        model_id = str(getattr(cfg, "model", "") or "")
+    if not base_url and cfg is not None:
+        base_url = str(getattr(cfg, "base_url", "") or "")
+    if is_hosted_val is None:
+        is_hosted = bool(res.is_hosted) if res is not None else False
+        if not is_hosted and base_url:
+            try:
+                is_hosted = profile_endpoint_is_hosted(
+                    cfg, res.profile_name if res is not None else model_id,
+                    {"base_url": base_url,
+                     "provider": getattr(cfg, "provider", "") if cfg is not None else "",
+                     "model": model_id})
+            except Exception:
+                is_hosted = False
+    else:
+        is_hosted = bool(is_hosted_val)
+    cpu_val = getv("cpu_only", default=None)
+    if cpu_val is None:
+        cpu_val = bool(res.cpu_only) if res is not None else False
+    cpu_only = bool(cpu_val) and not is_hosted
+    device = str(getv("device", default="") or "")
+    gpu_device = str(getv("gpu_device", default="") or "")
+    if res is not None:
+        device = device or res.device
+        gpu_device = gpu_device or res.gpu_device
+    if device.strip().lower() in ("cpu", "cpu-only", "cpuonly"):
+        cpu_only = True
+    if cpu_only:
+        device = "cpu"
+        gpu_device = ""
+    profile_name = ""
+    if res is not None:
+        profile_name = res.profile_name
+    elif isinstance(profile_obj, str):
+        profile_name = profile_obj
+    return {
+        "worker_id": worker_id,
+        "role": role,
+        "profile": profile_name,
+        "model_id": model_id,
+        "base_url": base_url,
+        "is_hosted": is_hosted,
+        "cpu_only": cpu_only,
+        "device": device,
+        "gpu_device": gpu_device,
+        "explicit": True,
+    }
+
+
+def _worker_key(info: Mapping[str, Any]) -> tuple[str, str]:
+    return (_canonical_url_for(str(info.get("base_url") or "")),
+            str(info.get("model_id") or ""))
+
+
+def _normalize_resident_entries(entries: Any) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    if entries is None:
+        return out
+    if isinstance(entries, Mapping):
+        iterable: list[Any] = []
+        for key, value in entries.items():
+            if isinstance(value, (list, tuple, set)):
+                for item in value:
+                    iterable.append({"server_url": key, "model_id": str(item)})
+            elif isinstance(value, Mapping):
+                iterable.append(value)
+        entries = iterable
+    for item in (entries or ()):  # type: ignore[assignment]
+        url = model = ""
+        if isinstance(item, Mapping):
+            url = str(item.get("server_url") or item.get("base_url")
+                      or item.get("url") or "")
+            model = str(item.get("model_id") or item.get("model") or "")
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            url, model = str(item[0]), str(item[1])
+        else:
+            key = getattr(item, "key", None)
+            if key is not None:
+                url = str(getattr(key, "server_url", "") or "")
+                model = str(getattr(key, "model_id", "") or "")
+            else:
+                model = str(getattr(item, "model_id", "") or str(item))
+        if not model:
+            continue
+        pair = (_canonical_url_for(url), model)
+        if pair not in out:
+            out.append(pair)
+    return out
+
+
+def _manager_residents(manager: Any, telemetry: Mapping[str, Any] | None = None) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
+    if telemetry is None and manager is not None:
+        fn = getattr(manager, "telemetry", None)
+        if callable(fn):
+            try:
+                telemetry = fn()
+            except Exception:
+                telemetry = None
+    if isinstance(telemetry, Mapping):
+        residency = telemetry.get("residency")
+        if isinstance(residency, Mapping):
+            raw = residency.get("resident") or residency.get("resident_models")
+            entries.extend(_normalize_resident_entries(raw))
+        if not entries:
+            entries.extend(_normalize_resident_entries(
+                telemetry.get("resident_models")))
+    if manager is not None:
+        try:
+            snap_fn = getattr(manager, "snapshot", None)
+            snap = snap_fn() if callable(snap_fn) else None
+            if isinstance(snap, Mapping):
+                raw_leases = [
+                    {"server_url": rec.get("server_url"),
+                     "model_id": rec.get("model_id")}
+                    for rec in (snap.get("active_leases") or [])
+                    if isinstance(rec, Mapping)
+                ]
+                entries.extend(_normalize_resident_entries(raw_leases))
+                if snap.get("resident_models"):
+                    entries.extend(_normalize_resident_entries(
+                        [{"model_id": m} for m in snap.get("resident_models") or []]))
+        except Exception:
+            pass
+    seen: list[tuple[str, str]] = []
+    for pair in entries:
+        if pair not in seen:
+            seen.append(pair)
+    return seen
+
+
+def _profile_extra_value(cfg: Any, info: Mapping[str, Any], *keys: str) -> Any:
+    profiles = getattr(cfg, "profiles", None) if cfg is not None else None
+    if isinstance(profiles, Mapping):
+        name = str(info.get("profile") or "")
+        body = profiles.get(name)
+        if isinstance(body, Mapping):
+            for key in keys:
+                if key in body and body.get(key) is not None:
+                    return body.get(key)
+        model = str(info.get("model_id") or "")
+        for pname, pbody in profiles.items():
+            if not isinstance(pbody, Mapping):
+                continue
+            if str(pbody.get("model") or pname) == model:
+                for key in keys:
+                    if key in pbody and pbody.get(key) is not None:
+                        return pbody.get(key)
+    return None
+
+
+def _endpoint_concurrency(cfg: Any, info: Mapping[str, Any]) -> int:
+    raw = _profile_extra_value(cfg, info, "max_concurrency")
+    if raw is None and cfg is not None:
+        raw = getattr(cfg, "max_concurrency", 0)
+    try:
+        val = int(raw or 0)
+    except (TypeError, ValueError):
+        val = 0
+    return max(1, val) if val > 0 else 1
+
+
+def detect_hardware_capacity(
+    cfg: Any = None,
+    *,
+    workers: Sequence[Any] = (),
+    parent: Any = None,
+    manager: Any = None,
+    server_states: Sequence[Mapping[str, Any]] | None = None,
+    hardware_snapshot: Mapping[str, Any] | None = None,
+    resident_models: Any = None,
+    telemetry: Mapping[str, Any] | None = None,
+) -> HardwareCapacity:
+    """Measure/derive hardware capacity without assuming unverified topology.
+
+    Parallel inference is permitted only for verified independent GPUs
+    (explicit distinct ``gpu_device``/``gpu_devices``), independent LAN
+    capacity (distinct LAN servers or an explicit LAN stream limit), or an
+    explicit CPU concurrency limit. Same-host loopback servers with unknown
+    placement stay a single serialized GPU pool.
+    """
+    infos = [_worker_info(cfg, w) for w in (workers or ())]
+    parent_info = _worker_info(cfg, parent) if parent is not None else None
+    if manager is None:
+        mgr_single = True
+    else:
+        mgr_single = bool(getattr(manager, "single_gpu_pool", True))
+    del mgr_single
+
+    all_infos = list(infos)
+    if parent_info is not None and parent_info.get("model_id"):
+        all_infos.append(parent_info)
+
+    endpoint_devices: dict[str, str] = {}
+    # cfg.gpu_devices mapping
+    if cfg is not None:
+        mapping = getattr(cfg, "gpu_devices", None)
+        if isinstance(mapping, Mapping):
+            for key, value in mapping.items():
+                if value:
+                    endpoint_devices[_canonical_url_for(str(key))] = str(value)
+        top_dev = str(getattr(cfg, "gpu_device", "") or "").strip()
+        if top_dev and top_dev.lower() not in ("cpu", "cpu-only", "cpuonly"):
+            # top-level assignment only informs endpoints when nothing more
+            # specific exists; all endpoints sharing it remain one device.
+            endpoint_devices.setdefault("*", top_dev)
+
+    for info in all_infos:
+        if info.get("is_hosted"):
+            continue
+        canon = _canonical_url_for(str(info.get("base_url") or ""))
+        dev = str(info.get("gpu_device") or "").strip()
+        if dev and dev.lower() not in ("cpu", "cpu-only", "cpuonly"):
+            endpoint_devices[canon] = dev
+    # profiles may name endpoints not currently in workers (parent/resident)
+    if cfg is not None:
+        profiles = getattr(cfg, "profiles", None)
+        if isinstance(profiles, Mapping):
+            for name, body in profiles.items():
+                if not isinstance(body, Mapping):
+                    continue
+                url = str(body.get("base_url")
+                          or getattr(cfg, "base_url", "") or "")
+                canon = _canonical_url_for(url)
+                dev = body.get("gpu_device")
+                if dev is None and body.get("device") is not None:
+                    raw_dev = str(body.get("device") or "").strip()
+                    if raw_dev.lower() not in ("cpu", "cpu-only", "cpuonly"):
+                        dev = raw_dev
+                if dev and canon:
+                    endpoint_devices[canon] = str(dev).strip()
+
+    def _device_for(url: str) -> str:
+        canon = _canonical_url_for(url)
+        if canon in endpoint_devices:
+            return endpoint_devices[canon]
+        if "*" in endpoint_devices:
+            # Only apply a top-level device when there is no conflicting
+            # endpoint-specific assignment anywhere.
+            specific = {d for k, d in endpoint_devices.items() if k != "*"}
+            if not specific:
+                return endpoint_devices["*"]
+        return ""
+
+    gpu_pairs: list[tuple[str, str]] = []
+    for canonical, dev in sorted(endpoint_devices.items()):
+        if canonical == "*":
+            continue
+        gpu_pairs.append((canonical, dev))
+    used_devices: list[str] = []
+    used_lan_urls: list[str] = []
+    local_infos = [i for i in infos if not i.get("is_hosted")]
+    cpu_workers = [i for i in local_infos if i.get("cpu_only")]
+    gpu_workers = [i for i in local_infos if not i.get("cpu_only")]
+    for info in local_infos:
+        url = str(info.get("base_url") or "")
+        if info.get("cpu_only"):
+            continue
+        dev = _device_for(url)
+        if dev and dev not in used_devices:
+            used_devices.append(dev)
+        if _url_is_lan(url):
+            canon = _canonical_url_for(url)
+            if canon not in used_lan_urls:
+                used_lan_urls.append(canon)
+    # Parent endpoint counts toward physical capacity even when no worker is
+    # assigned there.
+    if parent_info is not None and not parent_info.get("is_hosted") \
+            and not parent_info.get("cpu_only"):
+        url = str(parent_info.get("base_url") or "")
+        dev = _device_for(url)
+        if dev and dev not in used_devices:
+            used_devices.append(dev)
+        if _url_is_lan(url):
+            canon = _canonical_url_for(url)
+            if canon not in used_lan_urls:
+                used_lan_urls.append(canon)
+
+    cfg_cpu_only = _cfg_cpu_only_local(cfg)
+    all_local_cpu_only = bool(local_infos) and not gpu_workers and bool(cpu_workers)
+    cpu_only = bool(cfg_cpu_only or all_local_cpu_only)
+
+    # Explicit CPU concurrency limit (respects profile-level overrides).
+    cpu_limit_raw: Any = None
+    for source in list(reversed([i for i in local_infos if i.get("cpu_only")])) + [None]:
+        if source is None:
+            break
+        val = _profile_extra_value(cfg, source, "cpu_max_concurrency",
+                                   "cpu_concurrency", "cpu_workers",
+                                   "max_concurrency")
+        if val is not None:
+            cpu_limit_raw = val
+            break
+    if cpu_limit_raw is None and cfg is not None:
+        for attr in ("cpu_max_concurrency", "cpu_concurrency", "cpu_workers",
+                     "max_concurrency"):
+            val = getattr(cfg, attr, None)
+            if val is not None:
+                try:
+                    if int(val or 0) > 0:
+                        cpu_limit_raw = val
+                        break
+                except (TypeError, ValueError):
+                    continue
+    try:
+        cpu_concurrency = max(1, int(cpu_limit_raw or 1))
+    except (TypeError, ValueError):
+        cpu_concurrency = 1
+
+    # Residents: explicit > manager telemetry/snapshot > server states > cfg.
+    residents: list[tuple[str, str]] = []
+    residents.extend(_normalize_resident_entries(resident_models))
+    residents.extend(_manager_residents(manager, telemetry))
+    for state in (server_states or ()):
+        if not isinstance(state, Mapping):
+            continue
+        url = str(state.get("base_url") or state.get("url") or "")
+        for model in (state.get("loaded_models")
+                      or state.get("resident_models")
+                      or state.get("loaded_model") or ()):
+            if isinstance(model, Mapping):
+                model = model.get("id") or model.get("model") or ""
+            if model:
+                residents.append((_canonical_url_for(url), str(model)))
+    if cfg is not None:
+        loaded = getattr(cfg, "loaded_models", None)
+        if isinstance(loaded, Mapping):
+            for url, models in loaded.items():
+                if isinstance(models, str):
+                    models = [models]
+                for model in (models or ()):
+                    if model:
+                        residents.append((_canonical_url_for(str(url)), str(model)))
+        elif isinstance(loaded, (list, tuple, set)):
+            base = str(getattr(cfg, "base_url", "") or "")
+            for model in loaded:
+                if model:
+                    if isinstance(model, Mapping):
+                        url = str(model.get("base_url") or base)
+                        mid = str(model.get("model_id") or model.get("model") or "")
+                        if mid:
+                            residents.append((_canonical_url_for(url), mid))
+                    else:
+                        residents.append((_canonical_url_for(base), str(model)))
+    # Parent model is resident while the parent holds its lease/client.
+    if parent_info is not None and not parent_info.get("is_hosted") \
+            and parent_info.get("model_id"):
+        residents.append((_canonical_url_for(str(parent_info.get("base_url") or "")),
+                          str(parent_info.get("model_id") or "")))
+    dedup_res: list[tuple[str, str]] = []
+    for pair in residents:
+        if pair not in dedup_res:
+            dedup_res.append(pair)
+    residents = dedup_res
+
+    # Headroom measurement (VRAM / KV cache).
+    headroom: dict[str, Any] = {}
+    if isinstance(telemetry, Mapping) and isinstance(telemetry.get("headroom"), Mapping):
+        headroom.update(dict(telemetry["headroom"]))
+    measured = {}
+    try:
+        from . import leases as leases_mod
+        measured = leases_mod.measure_hardware_headroom(
+            cfg, snapshot=dict(hardware_snapshot) if hardware_snapshot else None)
+    except Exception:
+        measured = {}
+    if measured:
+        for key in ("vram_total_gb", "vram_free_gb", "vram_headroom_gb",
+                    "kv_headroom_tokens", "kv_headroom_mb"):
+            if measured.get(key) not in (None, 0, 0.0) or key not in headroom:
+                headroom[key] = measured.get(key, headroom.get(key, 0))
+
+    # Parallel eligibility: independent GPU or LAN capacity (or explicit CPU).
+    can_parallel = False
+    parallel_kind = ""
+    parallel_reason = ""
+    max_lanes = 1
+    if cpu_only:
+        if cpu_concurrency > 1:
+            can_parallel = True
+            parallel_kind = "cpu"
+            max_lanes = cpu_concurrency
+            parallel_reason = (
+                f"explicit CPU-only concurrency limit {cpu_concurrency}")
+        else:
+            parallel_reason = (
+                "CPU-only execution respects its single-stream/CPU limit")
+    else:
+        lan_hosts = {_url_host(u) for u in used_lan_urls if _url_host(u)}
+        # LAN stream capacity on a single LAN endpoint with explicit
+        # max_concurrency > 1 still counts as LAN capacity.
+        lan_stream_cap = 1
+        for info in local_infos:
+            if info.get("cpu_only") or info.get("is_hosted"):
+                continue
+            url = str(info.get("base_url") or "")
+            if _url_is_lan(url):
+                lan_stream_cap = max(lan_stream_cap,
+                                     _endpoint_concurrency(cfg, info))
+        if len(used_devices) >= 2:
+            can_parallel = True
+            parallel_kind = "independent_gpu"
+            max_lanes = len(used_devices)
+            parallel_reason = (
+                "independent GPUs configured: " + ", ".join(sorted(used_devices)))
+        elif len(lan_hosts) >= 2:
+            can_parallel = True
+            parallel_kind = "lan"
+            max_lanes = max(len(lan_hosts), lan_stream_cap)
+            parallel_reason = (
+                "independent LAN endpoints: " + ", ".join(sorted(lan_hosts)))
+        elif len(lan_hosts) == 1 and lan_stream_cap > 1:
+            can_parallel = True
+            parallel_kind = "lan"
+            max_lanes = lan_stream_cap
+            parallel_reason = (
+                f"LAN endpoint stream capacity {lan_stream_cap}")
+        elif bool(getattr(cfg, "hardware_parallel_lan", False) if cfg else False):
+            can_parallel = True
+            parallel_kind = "lan"
+            max_lanes = max(2, int(getattr(cfg, "max_concurrency", 2) or 2))
+            parallel_reason = "explicit LAN parallel capacity"
+        else:
+            parallel_reason = (
+                "single GPU / unknown topology: real parallel inference "
+                "requires independent GPU or LAN capacity")
+
+    return HardwareCapacity(
+        cpu_only=cpu_only,
+        cpu_concurrency=cpu_concurrency,
+        independent_gpus=tuple(sorted(set(used_devices))),
+        lan_endpoints=tuple(used_lan_urls),
+        gpu_devices=tuple(gpu_pairs),
+        resident_models=tuple(residents),
+        vram_total_gb=float(headroom.get("vram_total_gb", 0.0) or 0.0),
+        vram_free_gb=float(headroom.get("vram_free_gb", 0.0) or 0.0),
+        vram_headroom_gb=float(headroom.get("vram_headroom_gb", 0.0) or 0.0),
+        kv_headroom_tokens=int(headroom.get("kv_headroom_tokens", 0) or 0),
+        kv_headroom_mb=float(headroom.get("kv_headroom_mb", 0.0) or 0.0),
+        can_parallel=can_parallel,
+        parallel_kind=parallel_kind,
+        parallel_reason=parallel_reason,
+        max_lanes=max(1, int(max_lanes)),
+        explicit_selection=True,
+    )
+
+
+def _cfg_number(cfg: Any, names: tuple[str, ...], default: float) -> float:
+    if cfg is not None:
+        for name in names:
+            raw = getattr(cfg, name, None)
+            if raw is None or isinstance(raw, bool):
+                continue
+            try:
+                val = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val) and val >= 0.0:
+                return val
+    return float(default)
+
+
+def _pricing_params(
+    cfg: Any,
+    telemetry: Mapping[str, Any] | None,
+    *,
+    load_latency_s: float | None = None,
+    swap_latency_s: float | None = None,
+    queue_s: float | None = None,
+    task_time_s: float | None = None,
+    verified_rate: float = 1.0,
+) -> dict[str, float]:
+    def _telemetry_avg(key: str, group: str = "avg_s") -> float | None:
+        if not isinstance(telemetry, Mapping):
+            return None
+        block = telemetry.get(key)
+        if not isinstance(block, Mapping):
+            return None
+        try:
+            count = int(block.get("count", 0) or 0)
+        except (TypeError, ValueError):
+            count = 0
+        if count <= 0:
+            return None
+        try:
+            val = float(block.get(group) or 0.0)
+        except (TypeError, ValueError):
+            return None
+        return val if math.isfinite(val) and val >= 0.0 else None
+
+    t_load = _telemetry_avg("load_latency")
+    t_swap = _telemetry_avg("swap_latency")
+    t_queue = None
+    if isinstance(telemetry, Mapping):
+        q = telemetry.get("queue")
+        if isinstance(q, Mapping):
+            w = q.get("wait")
+            if isinstance(w, Mapping):
+                try:
+                    if int(w.get("count", 0) or 0) > 0:
+                        t_queue = float(w.get("avg_s") or 0.0)
+                except (TypeError, ValueError):
+                    t_queue = None
+    load_v = (
+        float(load_latency_s) if load_latency_s is not None else
+        (t_load if t_load is not None else _cfg_number(
+            cfg, ("hardware_load_latency_s", "hw_load_latency_s",
+                  "estimated_load_latency_s", "load_latency_s",
+                  "_hw_load_latency_s"), 5.0))
+    )
+    swap_v = (
+        float(swap_latency_s) if swap_latency_s is not None else
+        (t_swap if t_swap is not None else _cfg_number(
+            cfg, ("hardware_swap_latency_s", "hw_swap_latency_s",
+                  "estimated_swap_latency_s", "swap_latency_s",
+                  "_hw_swap_latency_s"), 2.0))
+    )
+    queue_v = (
+        float(queue_s) if queue_s is not None else
+        (t_queue if t_queue is not None else _cfg_number(
+            cfg, ("hardware_queue_s", "hw_queue_s", "queue_s"), 0.0))
+    )
+    task_v = (
+        float(task_time_s) if task_time_s is not None else
+        _cfg_number(cfg, ("hardware_task_time_s", "hw_task_time_s",
+                          "estimated_task_time_s", "task_time_s",
+                          "_hw_task_time_s"), 30.0)
+    )
+    try:
+        rate = float(verified_rate)
+    except (TypeError, ValueError):
+        rate = 1.0
+    if not math.isfinite(rate) or rate < 0.0:
+        rate = 1.0
+    return {
+        "load_latency_s": max(0.0, load_v),
+        "swap_latency_s": max(0.0, swap_v),
+        "queue_s": max(0.0, queue_v),
+        "task_time_s": max(0.0, task_v),
+        "verified_rate": rate,
+    }
+
+
+def _verified_rate_for(tasks: int, seconds: float, rate: float) -> float:
+    if tasks <= 0 or seconds <= 0.0:
+        return 0.0
+    return round((tasks / seconds) * 3600.0 * rate, 3)
+
+
+def _resident_set(resident_models: Any, capacity: HardwareCapacity | None,
+                  parent_info: Mapping[str, Any] | None) -> set[tuple[str, str]]:
+    entries = _normalize_resident_entries(resident_models)
+    if capacity is not None:
+        entries.extend(list(capacity.resident_models))
+    if parent_info is not None and not parent_info.get("is_hosted") \
+            and parent_info.get("model_id"):
+        entries.append(_worker_key(parent_info))
+    return set(entries)
+
+
+def _lane_price(
+    lane_infos: list[dict[str, Any]],
+    *,
+    resident: set[tuple[str, str]],
+    params: Mapping[str, float],
+    initial_active: tuple[str, str] | None = None,
+) -> dict[str, Any]:
+    groups: list[tuple[tuple[str, str], list[dict[str, Any]]]] = []
+    for info in lane_infos:
+        key = _worker_key(info)
+        for existing_key, items in groups:
+            if existing_key == key:
+                items.append(info)
+                break
+        else:
+            groups.append((key, [info]))
+    current_active = initial_active
+    loads = swaps = reused = 0
+    for key, items in groups:
+        if key in resident:
+            reused += len(items)
+            current_active = key
+            continue
+        loads += 1
+        if current_active is not None and current_active != key:
+            swaps += 1
+        current_active = key
+    secs = (
+        len(lane_infos) * params["task_time_s"]
+        + loads * params["load_latency_s"]
+        + swaps * params["swap_latency_s"]
+        + len(lane_infos) * params["queue_s"]
+    )
+    return {
+        "seconds": max(0.0, secs),
+        "loads": loads,
+        "swaps": swaps,
+        "reused": reused,
+        "groups": [key for key, _ in groups],
+    }
+
+
+def price_sequential_reuse(
+    workers: Sequence[Any],
+    *,
+    cfg: Any = None,
+    capacity: HardwareCapacity | None = None,
+    parent: Any = None,
+    resident_models: Any = None,
+    telemetry: Mapping[str, Any] | None = None,
+    load_latency_s: float | None = None,
+    swap_latency_s: float | None = None,
+    queue_s: float | None = None,
+    task_time_s: float | None = None,
+    verified_rate: float = 1.0,
+) -> ScheduleOption:
+    """Price running all workers sequentially, reusing resident weights."""
+    infos = [_worker_info(cfg, w) for w in (workers or ())]
+    parent_info = _worker_info(cfg, parent) if parent is not None else None
+    params = _pricing_params(
+        cfg, telemetry, load_latency_s=load_latency_s,
+        swap_latency_s=swap_latency_s, queue_s=queue_s,
+        task_time_s=task_time_s, verified_rate=verified_rate)
+    resident = _resident_set(resident_models, capacity, parent_info)
+    # Order groups: resident/parent models first (0-swap reuse), then arrival.
+    ordered: list[dict[str, Any]] = []
+    seen_order: list[tuple[str, str]] = []
+    by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for info in infos:
+        key = _worker_key(info)
+        if key not in by_key:
+            by_key[key] = []
+            seen_order.append(key)
+        by_key[key].append(info)
+    for key in sorted(seen_order, key=lambda k: 0 if k in resident else 1):
+        ordered.extend(by_key[key])
+    initial_active = None
+    if parent_info is not None and not parent_info.get("is_hosted"):
+        initial_active = _worker_key(parent_info)
+    priced = _lane_price(
+        ordered, resident=resident, params=params,
+        initial_active=initial_active)
+    lane_ids = tuple(str(i.get("worker_id") or "") for i in ordered)
+    mode = "sequential_reuse"
+    reason = (
+        f"sequential reuse: {priced['loads']} load(s), "
+        f"{priced['swaps']} swap(s), {priced['reused']} resident reuse(s)")
+    return ScheduleOption(
+        mode=mode,
+        allowed=True,
+        parallel=False,
+        lanes=(lane_ids,) if lane_ids else (),
+        worker_ids=tuple(str(i.get("worker_id") or "") for i in infos),
+        estimated_seconds=round(priced["seconds"], 6),
+        task_time_s=params["task_time_s"],
+        load_latency_s=params["load_latency_s"],
+        swap_latency_s=params["swap_latency_s"],
+        queue_s=params["queue_s"],
+        load_count=priced["loads"],
+        swap_count=priced["swaps"],
+        reused=priced["reused"],
+        verified_tasks_per_hour=_verified_rate_for(
+            len(infos), priced["seconds"], params["verified_rate"]),
+        reason=reason,
+        reason_code="sequential_reuse",
+    )
+
+
+def price_resident_pair(
+    workers: Sequence[Any],
+    *,
+    cfg: Any = None,
+    capacity: HardwareCapacity | None = None,
+    parent: Any = None,
+    resident_models: Any = None,
+    telemetry: Mapping[str, Any] | None = None,
+    load_latency_s: float | None = None,
+    swap_latency_s: float | None = None,
+    queue_s: float | None = None,
+    task_time_s: float | None = None,
+    verified_rate: float = 1.0,
+) -> ScheduleOption:
+    """Price concurrent dispatch of two models that are already resident."""
+    infos = [_worker_info(cfg, w) for w in (workers or ())]
+    parent_info = _worker_info(cfg, parent) if parent is not None else None
+    params = _pricing_params(
+        cfg, telemetry, load_latency_s=load_latency_s,
+        swap_latency_s=swap_latency_s, queue_s=queue_s,
+        task_time_s=task_time_s, verified_rate=verified_rate)
+    cap = capacity or detect_hardware_capacity(
+        cfg, workers=workers, parent=parent, manager=None, telemetry=telemetry)
+    resident = _resident_set(resident_models, cap, parent_info)
+    by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    order: list[tuple[str, str]] = []
+    for info in infos:
+        key = _worker_key(info)
+        if key not in by_key:
+            by_key[key] = []
+            order.append(key)
+        by_key[key].append(info)
+    resident_keys = [k for k in order if k in resident]
+    if not cap.can_parallel or len(resident_keys) < 2:
+        reason_code = (
+            "no_independent_capacity" if not cap.can_parallel
+            else "fewer_than_two_resident_models")
+        reason = (
+            cap.parallel_reason if not cap.can_parallel
+            else "fewer than two distinct resident models to pair")
+        return ScheduleOption(
+            mode="resident_pair", allowed=False, parallel=True,
+            worker_ids=tuple(str(i.get("worker_id") or "") for i in infos),
+            estimated_seconds=0.0,
+            task_time_s=params["task_time_s"],
+            load_latency_s=params["load_latency_s"],
+            swap_latency_s=params["swap_latency_s"],
+            queue_s=params["queue_s"],
+            verified_tasks_per_hour=0.0,
+            reason=reason, reason_code=reason_code,
+        )
+    max_lanes = max(1, int(cap.max_lanes or 1))
+    lane_groups: list[list[dict[str, Any]]] = []
+    resident_lane_count = 0
+    for key in order:
+        items = by_key[key]
+        if key in resident and len(lane_groups) < max_lanes:
+            lane_groups.append(list(items))
+            resident_lane_count += 1
+        elif lane_groups:
+            # Non-resident or extra resident models queue behind the shortest
+            # existing lane (priced with its load/swap cost).
+            target = min(range(len(lane_groups)), key=lambda i: len(lane_groups[i]))
+            lane_groups[target].extend(items)
+        else:
+            lane_groups.append(list(items))
+    if resident_lane_count < 2 or len(lane_groups) < 2:
+        return ScheduleOption(
+            mode="resident_pair", allowed=False, parallel=True,
+            worker_ids=tuple(str(i.get("worker_id") or "") for i in infos),
+            estimated_seconds=0.0,
+            task_time_s=params["task_time_s"],
+            load_latency_s=params["load_latency_s"],
+            swap_latency_s=params["swap_latency_s"],
+            queue_s=params["queue_s"],
+            verified_tasks_per_hour=0.0,
+            reason="resident models cannot be placed on two lanes",
+            reason_code="resident_pair_no_lane",
+        )
+    lane_prices = [
+        _lane_price(lane, resident=resident, params=params)
+        for lane in lane_groups
+    ]
+    lanes = tuple(tuple(str(i.get("worker_id") or "") for i in lane)
+                  for lane in lane_groups)
+    wall = max((p["seconds"] for p in lane_prices), default=0.0)
+    loads = sum(p["loads"] for p in lane_prices)
+    swaps = sum(p["swaps"] for p in lane_prices)
+    reused = sum(p["reused"] for p in lane_prices)
+    reason = (
+        f"resident pair: {resident_lane_count} resident model lane(s), "
+        f"no swap for resident work, wall {wall:.2f}s")
+    return ScheduleOption(
+        mode="resident_pair",
+        allowed=True,
+        parallel=True,
+        lanes=lanes,
+        worker_ids=tuple(str(i.get("worker_id") or "") for i in infos),
+        estimated_seconds=round(wall, 6),
+        task_time_s=params["task_time_s"],
+        load_latency_s=params["load_latency_s"],
+        swap_latency_s=params["swap_latency_s"],
+        queue_s=params["queue_s"],
+        load_count=loads,
+        swap_count=swaps,
+        reused=reused,
+        verified_tasks_per_hour=_verified_rate_for(
+            len(infos), wall, params["verified_rate"]),
+        reason=reason,
+        reason_code="resident_pair",
+    )
+
+
+def price_parallel_dispatch(
+    workers: Sequence[Any],
+    *,
+    cfg: Any = None,
+    capacity: HardwareCapacity | None = None,
+    parent: Any = None,
+    resident_models: Any = None,
+    telemetry: Mapping[str, Any] | None = None,
+    load_latency_s: float | None = None,
+    swap_latency_s: float | None = None,
+    queue_s: float | None = None,
+    task_time_s: float | None = None,
+    verified_rate: float = 1.0,
+) -> ScheduleOption:
+    """Price parallel dispatch and refuse it without independent capacity."""
+    infos = [_worker_info(cfg, w) for w in (workers or ())]
+    parent_info = _worker_info(cfg, parent) if parent is not None else None
+    params = _pricing_params(
+        cfg, telemetry, load_latency_s=load_latency_s,
+        swap_latency_s=swap_latency_s, queue_s=queue_s,
+        task_time_s=task_time_s, verified_rate=verified_rate)
+    cap = capacity or detect_hardware_capacity(
+        cfg, workers=workers, parent=parent, manager=None, telemetry=telemetry)
+    resident = _resident_set(resident_models, cap, parent_info)
+    worker_ids = tuple(str(i.get("worker_id") or "") for i in infos)
+
+    def _disallowed(code: str, reason: str) -> ScheduleOption:
+        return ScheduleOption(
+            mode="parallel_dispatch", allowed=False, parallel=True,
+            worker_ids=worker_ids, estimated_seconds=0.0,
+            task_time_s=params["task_time_s"],
+            load_latency_s=params["load_latency_s"],
+            swap_latency_s=params["swap_latency_s"],
+            queue_s=params["queue_s"],
+            verified_tasks_per_hour=0.0,
+            reason=reason, reason_code=code,
+        )
+
+    local_infos = [i for i in infos if not i.get("is_hosted")]
+    if local_infos and not cap.can_parallel:
+        return _disallowed("no_independent_capacity", cap.parallel_reason)
+    if not infos:
+        return _disallowed("no_workers", "no workers to dispatch")
+
+    # Build per-resource lanes with explicit capacity limits.
+    resources: list[str] = []
+    capacity_by_resource: dict[str, int] = {}
+    workers_by_resource: dict[str, list[dict[str, Any]]] = {}
+    for info in infos:
+        key = _worker_key(info)
+        del key
+        if info.get("is_hosted"):
+            res = f"hosted:{_canonical_url_for(str(info.get('base_url') or ''))}"
+            cap_n = max(1, int(getattr(cfg, "subagent_max_parallel", 3) or 3)
+                        if cfg is not None else 3)
+        elif info.get("cpu_only"):
+            res = "cpu"
+            cap_n = max(1, int(cap.cpu_concurrency or 1))
+        else:
+            url = str(info.get("base_url") or "")
+            dev = str(info.get("gpu_device") or _device_for_url(url, cap))
+            if dev:
+                res = f"gpu:{dev}"
+                cap_n = 1
+            elif _url_is_lan(url):
+                host = _url_host(url) or _canonical_url_for(url)
+                res = f"lan:{host}"
+                cap_n = _endpoint_concurrency(cfg, info)
+                if cap.parallel_kind == "lan":
+                    cap_n = max(cap_n, 1 if len(cap.lan_endpoints) > 1 else cap.max_lanes)
+            else:
+                res = f"local:{_canonical_url_for(url)}"
+                cap_n = 1
+        if res not in workers_by_resource:
+            workers_by_resource[res] = []
+            resources.append(res)
+            capacity_by_resource[res] = cap_n
+        workers_by_resource[res].append(info)
+
+    # A single resource with concurrency 1 means there is no real parallel
+    # lane pair -> refuse parallel inference (must fall back to serial reuse).
+    total_lane_slots = sum(
+        min(len(workers_by_resource[r]), max(1, capacity_by_resource[r]))
+        for r in resources)
+    if total_lane_slots < 2:
+        return _disallowed(
+            "no_independent_capacity",
+            "parallel dispatch needs at least two independent GPU/LAN/CPU lanes: "
+            + cap.parallel_reason)
+
+    lane_groups: list[list[dict[str, Any]]] = []
+    for res in resources:
+        items = workers_by_resource[res]
+        slots = min(max(1, capacity_by_resource[res]), len(items))
+        if slots <= 1:
+            lane_groups.append(items)
+            continue
+        # Spread across explicit slots (e.g. CPU limit / LAN streams).
+        per_slot: list[list[dict[str, Any]]] = [[] for _ in range(slots)]
+        for idx, info in enumerate(items):
+            per_slot[idx % slots].append(info)
+        lane_groups.extend([slot for slot in per_slot if slot])
+    if len(lane_groups) < 2:
+        return _disallowed(
+            "no_independent_capacity",
+            "only one dispatch lane available; parallel inference refused")
+    lane_prices = []
+    for lane in lane_groups:
+        initial_active = None
+        if parent_info is not None and not parent_info.get("is_hosted"):
+            # Different lane/resource means parent weights on this server only
+            # matter when the keys match; matching keys are already resident.
+            initial_active = _worker_key(parent_info)
+        lane_prices.append(_lane_price(
+            lane, resident=resident, params=params,
+            initial_active=initial_active))
+    lanes = tuple(tuple(str(i.get("worker_id") or "") for i in lane)
+                  for lane in lane_groups)
+    wall = max((p["seconds"] for p in lane_prices), default=0.0)
+    loads = sum(p["loads"] for p in lane_prices)
+    swaps = sum(p["swaps"] for p in lane_prices)
+    reused = sum(p["reused"] for p in lane_prices)
+    if cap.parallel_kind == "independent_gpu":
+        mode = "parallel_independent"
+        reason = f"parallel independent GPUs: {cap.parallel_reason}"
+    elif cap.parallel_kind == "lan":
+        mode = "parallel_lan"
+        reason = f"parallel LAN capacity: {cap.parallel_reason}"
+    elif cap.parallel_kind == "cpu":
+        mode = "parallel_cpu"
+        reason = f"parallel CPU capacity: {cap.parallel_reason}"
+    else:
+        mode = "parallel_dispatch"
+        reason = "parallel dispatch on independent resources"
+    return ScheduleOption(
+        mode=mode,
+        allowed=True,
+        parallel=True,
+        lanes=lanes,
+        worker_ids=worker_ids,
+        estimated_seconds=round(wall, 6),
+        task_time_s=params["task_time_s"],
+        load_latency_s=params["load_latency_s"],
+        swap_latency_s=params["swap_latency_s"],
+        queue_s=params["queue_s"],
+        load_count=loads,
+        swap_count=swaps,
+        reused=reused,
+        verified_tasks_per_hour=_verified_rate_for(
+            len(infos), wall, params["verified_rate"]),
+        reason=reason,
+        reason_code=mode,
+    )
+
+
+def _device_for_url(url: str, capacity: HardwareCapacity) -> str:
+    canonical = _canonical_url_for(url)
+    for u, dev in capacity.gpu_devices:
+        if _canonical_url_for(u) == canonical and dev:
+            return dev
+    return ""
+
+
+def plan_hardware_schedule(
+    cfg: Any = None,
+    workers: Sequence[Any] | None = None,
+    *,
+    parent: Any = None,
+    manager: Any = None,
+    capacity: HardwareCapacity | None = None,
+    resident_models: Any = None,
+    server_states: Sequence[Mapping[str, Any]] | None = None,
+    hardware_snapshot: Mapping[str, Any] | None = None,
+    telemetry: Mapping[str, Any] | None = None,
+    load_latency_s: float | None = None,
+    swap_latency_s: float | None = None,
+    queue_s: float | None = None,
+    task_time_s: float | None = None,
+    verified_rate: float = 1.0,
+) -> HardwareScheduleDecision:
+    """Price sequential reuse and resident pairs before parallel dispatch.
+
+    Parallel dispatch is considered only when independent GPU or LAN (or an
+    explicit CPU concurrency) capacity is verified. Explicit worker/profile
+    selection is always preserved; the planner never substitutes models.
+    """
+    # Flexible call forms: (plan,), (workers,) or (cfg, workers).
+    if workers is None and hasattr(cfg, "workers") and not isinstance(
+            cfg, (str, bytes, Mapping, list, tuple)):
+        plan_obj = cfg
+        workers = list(getattr(plan_obj, "workers", ()) or ())
+        if parent is None:
+            parent = getattr(plan_obj, "parent", None)
+        cfg = getattr(plan_obj, "cfg", None) if hasattr(plan_obj, "cfg") else None
+    elif workers is None and isinstance(cfg, (list, tuple)):
+        workers = list(cfg)
+        cfg = None
+    workers = list(workers or ())
+    if telemetry is None and manager is not None:
+        fn = getattr(manager, "telemetry", None)
+        if callable(fn):
+            try:
+                telemetry = fn()
+            except Exception:
+                telemetry = None
+    if capacity is None:
+        capacity = detect_hardware_capacity(
+            cfg, workers=workers, parent=parent, manager=manager,
+            server_states=server_states, hardware_snapshot=hardware_snapshot,
+            resident_models=resident_models, telemetry=telemetry,
+        )
+    common = dict(
+        cfg=cfg, capacity=capacity, parent=parent,
+        resident_models=resident_models, telemetry=telemetry,
+        load_latency_s=load_latency_s, swap_latency_s=swap_latency_s,
+        queue_s=queue_s, task_time_s=task_time_s,
+        verified_rate=verified_rate,
+    )
+    seq = price_sequential_reuse(workers, **common)
+    pair = price_resident_pair(workers, **common)
+    par = price_parallel_dispatch(workers, **common)
+    options = (seq, pair, par)
+    rank = {
+        "sequential_reuse": 0,
+        "resident_pair": 1,
+        "parallel_independent": 2,
+        "parallel_lan": 2,
+        "parallel_cpu": 2,
+        "parallel_dispatch": 2,
+    }
+    feasible = [opt for opt in options if opt.allowed]
+    if not feasible:
+        feasible = [seq]
+    chosen = min(
+        feasible,
+        key=lambda opt: (round(float(opt.estimated_seconds), 9),
+                         rank.get(opt.mode, 3), opt.load_count, opt.swap_count),
+    )
+    if chosen.mode == "sequential_reuse":
+        reason = (
+            "sequential reuse priced <= resident pair / parallel dispatch "
+            f"({seq.reason})")
+    elif chosen.mode == "resident_pair":
+        reason = (
+            "resident pair already loaded and independent -> parallel without "
+            f"swap/load ({chosen.reason})")
+    else:
+        reason = (
+            f"parallel dispatch priced faster than sequential reuse with "
+            f"verified independent capacity ({chosen.reason})")
+    return HardwareScheduleDecision(
+        chosen=chosen,
+        options=options,
+        capacity=capacity,
+        reason=reason,
+        explicit_selection_preserved=True,
+        cpu_only=bool(capacity.cpu_only),
+    )
+
+
+# Convenience aliases with explicit names used by callers/tests.
+plan_hardware_aware_schedule = plan_hardware_schedule
+price_hardware_schedule = plan_hardware_schedule
+build_hardware_schedule = plan_hardware_schedule
+choose_dispatch_plan = plan_hardware_schedule
+hardware_capacity = detect_hardware_capacity
+
+
+# --------------------------------------------------------------------------- #
 # DelegationRunPlan Builder
 # --------------------------------------------------------------------------- #
 
@@ -1190,6 +2684,9 @@ def build_delegation_plan(
     max_cost_usd: float | None = None,
     max_tokens: int = 0,
     env: Mapping[str, str] | None = None,
+    cpu_only: bool | None = None,
+    hardware_snapshot: Mapping[str, Any] | None = None,
+    hardware_telemetry: Mapping[str, Any] | None = None,
 ) -> DelegationRunPlan:
     """Parse, resolve, and validate a complete immutable :class:`DelegationRunPlan`.
 
@@ -1209,6 +2706,11 @@ def build_delegation_plan(
     )
 
     issues: list[ValidationIssue] = []
+    eff_cpu_only = (
+        bool(cpu_only) if cpu_only is not None
+        else bool(getattr(parsed, "cpu_only", False)
+                  or _cfg_cpu_only_local(cfg))
+    )
 
     # Reject nested delegation at depth >= 1
     if int(getattr(cfg, "_depth", 0) or 0) >= 1:
@@ -1258,6 +2760,10 @@ def build_delegation_plan(
                 f"'{parent_res.profile_name}'."
             ),
         ))
+    if parent_res is not None and eff_cpu_only and not parent_res.is_hosted \
+            and not parent_res.cpu_only:
+        parent_res = replace(parent_res, cpu_only=True, device="cpu",
+                             gpu_device="")
 
     # Build worker specs
     raw_workers = list(workers) if workers is not None else list(parsed.worker_requests)
@@ -1285,6 +2791,8 @@ def build_delegation_plan(
         issues.extend(w_issues)
         if w_res is None:
             continue
+        if eff_cpu_only and not w_res.is_hosted and not w_res.cpu_only:
+            w_res = replace(w_res, cpu_only=True, device="cpu", gpu_device="")
 
         # A2: Strict auto_route_allow_hosted / local_only enforcement
         if w_res.is_hosted and not allow_hosted:
@@ -1438,6 +2946,17 @@ def build_delegation_plan(
         missing_authorities=tuple(missing_auth),
     )
 
+    hardware_schedule = None
+    if resolved_workers:
+        try:
+            hardware_schedule = plan_hardware_schedule(
+                cfg, workers=resolved_workers, parent=parent_res,
+                hardware_snapshot=hardware_snapshot,
+                telemetry=hardware_telemetry,
+            )
+        except Exception:
+            hardware_schedule = None
+
     return DelegationRunPlan(
         plan_id=f"dplan_{uuid.uuid4().hex[:12]}",
         prompt=prompt,
@@ -1449,6 +2968,7 @@ def build_delegation_plan(
         verification_command=verification_command or parsed.verification_command,
         preserve_user_edits=parsed.preserve_user_edits,
         issues=tuple(issues),
+        hardware_schedule=hardware_schedule,
     )
 
 
