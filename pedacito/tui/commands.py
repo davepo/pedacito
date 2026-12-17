@@ -2761,6 +2761,7 @@ class CommandsMixin:
             f"  {tr('cache'):<8}: "
             + tr("cache_value", pct=f"{t['cache_hit_pct']:.1f}"),
             f"  {tr('folds'):<8}: {t['folds']}",
+            self._hardware_perf_line(t, 120),
             f"  {tr('active'):<8}: {_active_label(t['active_model_role'])}",
             f"  {tr('routing'):<8}: "
             + tr("routing_value", route=route_val, think=think_val),

@@ -120,12 +120,11 @@ function LiveStreamDrawer() {
     <div class=${'live-drawer' + (open ? ' open' : '') + (stopped ? ' stopped' : '')}
          id="liveStreamDrawer">
       <div class="live-head">
-        <button class="live-toggle" title=${open ? 'collapse live stream' : 'expand live stream'}
+        <button class="live-toggle" aria-expanded=${open} title=${open ? 'collapse live stream' : 'expand live stream'}
                 onClick=${() => setOpen(!open)}>${open ? '\u25BE' : '\u25B8'}</button>
         <span class=${'live-phase ' + (stopped ? 'stopped' : (phase || (isNonLlm ? 'non-llm' : 'waiting')))}>
           <i class="live-dot"></i>${label}</span>
         ${showStats ? html`<span class="live-stat"><b>${PDC.fmtInt(tokens)}</b> tok</span>` : null}
-        ${showStats ? html`<span class="live-stat"><b>${speed.toFixed(1)}</b> tok/s</span>` : null}
         <span class="grow"></span>
         <button id="liveStopBtn" class=${'ghost small live-stop' + (forceStopReady ? ' danger' : '')}
                 title=${stopTitle || null}
@@ -1509,10 +1508,25 @@ function Menu(props) {
     return () => { clearTimeout(t); document.removeEventListener('mousedown', closeOn); document.removeEventListener('keydown', onKey); };
   }, [open]);
   useEffect(() => {
+    const trigger = wrapRef.current?.querySelector('.menubtn button');
+    if (trigger) trigger.setAttribute('aria-expanded', String(open));
     if (open) placeDropdown(wrapRef.current, dropRef.current);
   }, [open, props.children]);
+  const navigate = (e) => {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    e.preventDefault();
+    if (!open) setOpen(true);
+    requestAnimationFrame(() => {
+      const buttons = [...(dropRef.current?.querySelectorAll('button:enabled') || [])];
+      const i = buttons.indexOf(document.activeElement);
+      const last = buttons.length - 1;
+      const next = e.key === 'Home' ? 0 : e.key === 'End' ? last
+        : e.key === 'ArrowUp' ? (i <= 0 ? last : i - 1) : (i + 1) % buttons.length;
+      buttons[next]?.focus();
+    });
+  };
   return html`
-    <span class="menuwrap" ref=${wrapRef}>
+    <span class="menuwrap" ref=${wrapRef} onKeyDown=${navigate}>
       <span class="menubtn" onClick=${() => setOpen(!open)}>${props.button}</span>
       ${open ? html`<div class="dropdown" role="menu" ref=${dropRef} onClick=${() => setOpen(false)}>${props.children}</div>` : null}
     </span>`;

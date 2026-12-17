@@ -5443,6 +5443,7 @@ class State:
                 "suggested_new_project": ("" if not no_project else str(
                     Path.home() / "pedacito-projects" / "my-project")),
                 "default_profile": cfg.default_profile if cfg else "",
+                "profile_request": self.profile_request,
                 # scout/architect split: the gather-phase scout
                 # profile as the topbar badge should show it -- "" when unset,
                 # when it names no real profile, or when it equals the active

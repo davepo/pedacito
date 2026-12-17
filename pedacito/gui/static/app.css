@@ -978,3 +978,54 @@ button, select, input:not([type="checkbox"]):not([type="radio"]),
 .sess-scroll, .live-toggle, .fileitem .fedit, .ws-at, .tr-toggle, .pmove-btn {
   min-width: 24px;
 }
+
+/* Compact workspace: disclosure bodies scroll independently of their actions. */
+#rightPane { overflow-y: auto; }
+#rightPane .panel-head { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; padding: 4px 7px; }
+#rightPane .panel-head button { white-space: nowrap; flex: none; }
+#rightPane [data-expanded="false"] { flex: none; min-height: 0; }
+#rightPane [data-expanded="true"] { min-height: 136px; }
+#rightPane .pane-summary { flex: none; padding: 4px 8px; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
+#rightPane #wsPanel:not(.collapsed) { flex: 1 1 var(--term-h); min-height: 150px; }
+#topRight .dropdown button { display: block; text-align: left; width: 100%;
+  height: auto; min-height: 30px; white-space: normal; overflow-wrap: anywhere; }
+#securityNotice > * { flex: none; overflow-wrap: anywhere; }
+#securityNotice .security-row > * { max-width: 100%; overflow-wrap: anywhere; }
+.modal:has(.perm) .modal-foot { flex: none; flex-wrap: wrap; gap: 4px; padding: 6px; }
+.modal:has(.perm) .modal-foot button { min-height: 30px; white-space: normal; }
+.perm { overflow-wrap: anywhere; }
+#telemetryBar .tele-row { width: 100%; background: transparent; border: 0; border-radius: 0;
+  font-size: 12px; min-height: 30px; padding: 4px 8px; gap: 8px; }
+#telemetryBar .tele-row:hover { background: var(--surface-alt); }
+#telemetryBar .tele-profile, #telemetryBar .tele-state { overflow: hidden;
+  text-overflow: ellipsis; text-align: left; }
+#telemetryBar .tele-profile { flex: 1 1 0; min-width: 0; }
+#telemetryBar .tele-state { max-width: 24%; }
+#teleDrawer[hidden] { display: none; }
+#teleDrawer .tele-grid { margin-top: 6px; }
+#composerBtns { flex-wrap: nowrap; }
+#composerBtns > button { flex: none; max-width: 33%; text-overflow: ellipsis;
+  white-space: nowrap; overflow: hidden; }
+.composer-tools { display: flex; align-items: center; gap: inherit; flex: 1; min-width: 0;
+  overflow-x: auto; scrollbar-width: thin; }
+.composer-tools > * { flex: none; white-space: nowrap; }
+@media (max-width: 540px) {
+  .tele-label, .tele-bar { display: none; }
+  #telemetryBar .tele-row { gap: 5px; padding-inline: 5px; }
+}
+@media (max-height: 760px), (max-width: 980px) {
+  #shell #securityNotice { max-height: min(12vh, 76px); padding: 4px 8px; }
+  #shell #chatPanel > #composer { max-height: 85%; }
+  #shell #input { max-height: 11vh; min-height: 40px; }
+  #modeHint { max-height: 34px; overflow: auto; overflow-wrap: anywhere; }
+}
+@media (max-height: 540px) {
+  #shell #securityNotice { max-height: 36px; }
+  #modeHint:not(:has(button)) { display: none; }
+  #shell #chatPanel > #composer { max-height: 100%; padding: 4px; gap: 3px; }
+  #chatPanel > .panel-head { flex-wrap: nowrap; overflow-x: auto; padding: 2px 6px; }
+  #chatPanel > .panel-head > * { white-space: nowrap; }
+  #chatPanel #composerBtns { position: static; }
+  #shell #chatPanel #input { height: 38px; min-height: 36px; }
+}

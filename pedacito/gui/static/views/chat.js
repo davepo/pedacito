@@ -3015,6 +3015,7 @@ function Composer() {
                   }
                 }} />
       <div id="composerBtns">
+        <div class="composer-tools">
         <button id="btwBtn" class="small btw-btn" aria-expanded=${S.btw.open ? 'true' : 'false'}
                 title="Ask a side question that never touches this chat (/btw QUESTION)"
                 onClick=${btwToggle}>/btw${S.btw.unread ? html`<span class="btw-dot" role="img" aria-label="new /btw answer"></span>` : null}</button>
@@ -3067,6 +3068,7 @@ function Composer() {
           <b>${PDC.t('gui.post_edit_verify', null, 'Post-edit verify')}</b>
         </label>
         <span class="grow muted small-text" id="sendHint">${steerable ? PDC.t('gui.composer.steer_hint', null, 'delivered at the next lookup step') : ''}</span>
+        </div>
         ${steerable ? html`<button class="small" disabled=${S.ui.steeringBusy}
               onClick=${() => send()}>Steer now</button>` : null}
         ${j ? html`<button id="queueBtn" class="ghost"

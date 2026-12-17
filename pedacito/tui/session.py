@@ -1365,7 +1365,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 self._live_active = True
             label = "thinking..." if phase == "reasoning" else "generating..."
             self._stream_phase = phase
-            self._stream_status = f"[{label} {tokens} tok | {speed:.1f} tok/s]"
+            self._stream_status = (f"[{label} {tokens} tok]" if self.interactive else
+                                   f"[{label} {tokens} tok | {speed:.1f} tok/s]")
             self._dirty = True
             return
         if kind == "llm_start":

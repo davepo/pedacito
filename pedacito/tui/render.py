@@ -504,12 +504,8 @@ class RenderMixin:
 
     def _footer_row_count(self, height: int | None = None) -> int:
         h = height if height is not None else self._size()[1]
-        if int(h) < 15:
+        if int(h) < 15 or getattr(self, "interactive", False):
             return 1
-        if (getattr(self, "interactive", False)
-                and not getattr(self, "screen_reader", False)
-                and int(h) >= 20):
-            return 3
         return 2
 
     def telemetry_lines(self, width: int | None = None,
@@ -534,7 +530,7 @@ class RenderMixin:
         folds = t["folds"]
         active = _active_label(t["active_model_role"])
         cost = t["cost"]
-        if cost:
+        if cost and not getattr(self, "interactive", False):
             active += f" (${cost:.4f})"
         state_note = (self._style(" !HIGH", "danger", bold=True)
                       if state == "high" else
@@ -553,6 +549,23 @@ class RenderMixin:
         kv_short = label(self._tt("tui.footer.kv_short", "KV:"))
         folds_label = label(self._tt("tui.footer.folds", "Folds:"))
         active_label_t = label(self._tt("tui.footer.active", "Active:"))
+
+        if getattr(self, "interactive", False):
+            self._hardware_snapshot()  # Keep /status warm without blocking paint.
+            status = ("APPROVAL" if self._perm_waiting else
+                      "RUNNING" if self._task_running else "IDLE")
+            left = self._tt("gui.tele.left", "left")
+            remaining = f"{100 - pct:.1f}% {left}" if context else "—"
+            fixed = f"{ctx_label} {remaining}{state_note} | ${cost:.4f} | {status} | "
+            if width - _display_width(fixed) < 17:
+                fixed = f"{remaining}{state_note} ${cost:.4f} {status} "
+            more = "  /status"
+            room = width - _display_width(fixed + more)
+            identity = self.profile
+            if active and _display_width(f"{identity} · {active}") <= room:
+                identity += f" · {active}"
+            profile = _ellipsis_cell(identity, max(1, room))
+            return [fixed + self._style(profile, "accent") + more]
 
         if footer_rows == 1:
             line1 = (f"{ctx_label} {pct:.1f}%{state_note} | "
@@ -584,10 +597,7 @@ class RenderMixin:
                      f"{_compact_tokens(t['session_prompt_tokens'])}/"
                      f"{_compact_tokens(t['session_completion_tokens'])} | "
                      f"{kv_short} {cache:.0f}% | {active_text}")
-        lines = [line1, line2]
-        if footer_rows >= 3:
-            lines.append(self._hardware_perf_line(t, width))
-        return lines
+        return [line1, line2]
 
     def _hardware_snapshot(self) -> dict:
         """Return cached VRAM/RAM from `servers.get_hardware_memory`, refreshing
@@ -1023,8 +1033,7 @@ class RenderMixin:
                             match.group(2).strip()))
         return out
 
-    def _all_sidebar_rows(self, width: int) -> list[str]:
-        width = max(20, width)
+    def _sidebar_sections(self) -> tuple[list[str], list[str]]:
         tab = str(getattr(self, "sidebar_tab", "all") or "all").lower()
         title = i18n.t("tui.sidebar.title", lang=self.lang)
         rows: list[str] = [title]
@@ -1032,6 +1041,18 @@ class RenderMixin:
         show_plan = tab in ("all", "plan")
         show_activity = tab in ("all", "activity")
         show_files = tab in ("all", "files", "modified")
+        if tab == "all":
+            if self._perm_waiting:
+                rows.append("[APPROVAL]")
+            if self.activity:
+                rows.append(f"› {self.activity[-1]}")
+            next_step = next((text for box, text in items if box == " "), None)
+            if next_step:
+                rows.append(f"{self._tt('gui.plan.next', 'Next')}: {next_step}")
+            show_plan = bool(items)
+            show_activity = bool(self.activity)
+            show_files = bool(self.modified)
+        summary, rows = rows, []
         if show_plan:
             rows.append(f"PLAN: {self._plan_path().name}")
             if items:
@@ -1040,7 +1061,7 @@ class RenderMixin:
             else:
                 rows.append(i18n.t("tui.sidebar.no_plan", lang=self.lang))
         if show_activity:
-            if len(rows) > 1:
+            if rows:
                 rows.append("")
             rows.append(i18n.t("tui.sidebar.activity", lang=self.lang))
             activity = list(getattr(self, "activity", ()) or ())
@@ -1050,7 +1071,7 @@ class RenderMixin:
             else:
                 rows.append(i18n.t("tui.sidebar.waiting", lang=self.lang))
         if show_files:
-            if len(rows) > 1:
+            if rows:
                 rows.append("")
             rows.append(i18n.t("tui.sidebar.modified", lang=self.lang))
             modified = list(getattr(self, "modified", ()) or ())
@@ -1059,26 +1080,25 @@ class RenderMixin:
                     rows.append(f"~ {rel}")
             else:
                 rows.append(i18n.t("tui.sidebar.none_yet", lang=self.lang))
-        return rows
+        return summary, rows
+
+    def _sidebar_row_count(self) -> int:
+        summary, rows = self._sidebar_sections()
+        return len(summary) + len(rows)
 
     def _sidebar_lines(self, width: int, height: int) -> list[str]:
-        rows = self._all_sidebar_rows(width)
-        viewport = max(1, height)
-        total = len(rows)
-        limit = max(0, total - viewport)
-        self.sidebar_scroll_offset = max(
-            0, min(int(self.sidebar_scroll_offset), limit))
-        offset = int(self.sidebar_scroll_offset)
-        end = max(0, total - offset)
-        start = max(0, end - viewport)
-        visible = rows[start:end]
-        if offset > 0:
-            pill = f"[ \u2191 sidebar {offset} lines \u2014 Alt+PgDn ]"
-            if visible:
-                visible[-1] = pill
-            else:
-                visible = [pill]
-        return visible
+        summary, rows = self._sidebar_sections()
+        # Reserve at least one row for scrollable history, even on short PTYs.
+        pinned = min(len(summary), max(0, height - 1))
+        rows = summary[pinned:] + rows
+        viewport = max(1, height - pinned)
+        limit = max(0, len(rows) - viewport)
+        self.sidebar_scroll_offset = max(0, min(int(self.sidebar_scroll_offset), limit))
+        end = len(rows) - self.sidebar_scroll_offset
+        heading = summary[:pinned]
+        if self.sidebar_scroll_offset and heading:
+            heading[0] = f"[ ↑ sidebar {self.sidebar_scroll_offset} lines — Alt+PgDn ]"
+        return heading + rows[max(0, end - viewport):end]
 
     # --- geometry (unified single calculation) -----------------------------
     def _layout_metrics(self, width: int | None = None,
@@ -1521,7 +1541,7 @@ class RenderMixin:
         m = self._layout_metrics()
         if not m["show_sidebar"]:
             return 0
-        total = len(self._all_sidebar_rows(max(20, m["side_inner_width"])))
+        total = self._sidebar_row_count()
         return max(0, total - m["body_height"])
 
     def _sync_scroll_baseline(self) -> int:
@@ -1590,8 +1610,7 @@ class RenderMixin:
             if write_lock is not None:
                 write_lock.release()
         if m["show_sidebar"]:
-            side_total = len(self._all_sidebar_rows(
-                max(20, m["side_inner_width"])))
+            side_total = self._sidebar_row_count()
             side_limit = max(0, side_total - m["body_height"])
             self.sidebar_scroll_offset = max(
                 0, min(int(self.sidebar_scroll_offset), side_limit))
