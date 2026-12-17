@@ -802,21 +802,55 @@ def _is_current_day(path: Path, today: str) -> bool:
         return True
 
 
-def prune(root, keep: int, current: Path | None = None) -> int:
+def active_path(root) -> Path | None:
+    """The event file currently owned by this process for `root`, if opened.
+
+    Used by `workspace.prune` so a maintenance pass never deletes the live
+    event stream (including one started before midnight and named with an
+    older date)."""
+    if root is None:
+        return None
+    key = str(Path(root).resolve())
+    with _registry_lock:
+        log = _registry.get(key)
+    path = getattr(log, "path", None) if log is not None else None
+    return Path(path) if path is not None else None
+
+
+def prune(root, keep: int | None, current: Path | None = None,
+          *, dry_run: bool = False) -> int:
     """Delete all but the newest `keep` event files; returns how many.
 
-    The current file and every file from today are exempt: a long session
-    can open a new EventLog (a resumed/parallel job) and must never rotate
-    away its own still-growing audit trail.
+    A zero/omitted retention count keeps every event file. The current file
+    and every file from today are exempt: a long session can open a new
+    EventLog (a resumed/parallel job) and must never rotate away its own
+    still-growing audit trail. ``dry_run`` reports what would be removed
+    without unlinking anything.
     """
     d = Path(root) / ".pedacito" / EVENT_DIR
-    if keep <= 0 or not d.is_dir():
+    if keep is None:
+        return 0
+    try:
+        keep_n = int(keep)
+    except (TypeError, ValueError):
+        return 0
+    if keep_n <= 0 or not d.is_dir():
         return 0
     today = datetime.now().strftime("%Y%m%d")
+    try:
+        current_resolved = Path(current).resolve() if current is not None else None
+    except OSError:
+        current_resolved = None
     protected_count = 1 if current is not None else 0
     files = []
     for p in d.glob("*.jsonl"):
-        if p == current:
+        same_current = p == current
+        if not same_current and current_resolved is not None:
+            try:
+                same_current = p.resolve() == current_resolved
+            except OSError:
+                same_current = False
+        if same_current:
             continue
         if _is_current_day(p, today):
             protected_count += 1
@@ -824,7 +858,10 @@ def prune(root, keep: int, current: Path | None = None) -> int:
         files.append(p)
     files.sort(key=lambda p: p.name, reverse=True)
     removed = 0
-    for p in files[max(0, keep - protected_count):]:
+    for p in files[max(0, keep_n - protected_count):]:
+        if dry_run:
+            removed += 1
+            continue
         try:
             p.unlink()
             removed += 1

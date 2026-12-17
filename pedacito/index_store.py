@@ -715,6 +715,35 @@ class IndexStore(SQLiteStore):
             if row is not None and edges:
                 self._insert_edges(src_file, list(edges))
 
+    @staticmethod
+    def _lex_text_for(c: Chunk) -> str:
+        """The persisted lexical sidecar plus literal CJK runs.
+
+        ``chunker.lex_sidecar`` is ASCII-word oriented; CJK text has no
+        whitespace boundaries, so preserve each contiguous CJK run here (from
+        the source when still in memory and from the chunk's metadata) so a
+        literal substring query can find it after reload from SQLite."""
+        from .search import cjk_runs
+
+        parts = list(c.lex or [])
+        seen = set(parts)
+        extra_chars = 0
+        sources = (
+            getattr(c, "source", "") or "",
+            c.qualname, c.signature, c.summary, c.docline, c.file,
+            " ".join(c.members or ()), " ".join(c.calls or ()),
+        )
+        for value in sources:
+            for run in cjk_runs(value):
+                if run in seen:
+                    continue
+                if len(parts) >= 256 or extra_chars + len(run) > 4096:
+                    break
+                seen.add(run)
+                parts.append(run)
+                extra_chars += len(run)
+        return " ".join(parts)
+
     def _insert_chunks(self, rel: str, chunks: list[Chunk]) -> None:
         """Insert a file's chunks and their ``chunk_calls`` rows.
 
@@ -736,7 +765,7 @@ class IndexStore(SQLiteStore):
                  c.scope_end, self._redact(c.signature),
                  _dumps(c.decorators), self._redact(c.docline),
                  _dumps(c.calls), _dumps(c.imports), _dumps(c.members),
-                 " ".join(c.lex or []), c.parent, c.part_of, c.part,
+                 self._lex_text_for(c), c.parent, c.part_of, c.part,
                  c.sha, self._redact(c.summary)))
             chunk_id = cur.lastrowid
             for name in c.calls:
@@ -877,8 +906,13 @@ class IndexStore(SQLiteStore):
         if not q:
             return []
         limit = max(1, int(limit or 20))
+        from .search import has_cjk
         with self._lock:
-            if self._fts5_enabled:
+            # unicode61 treats an unbroken CJK run as one token, so a literal
+            # substring query ("世界" inside "你好世界") cannot MATCH it.
+            # Use the parameterized literal scan for CJK queries in both the
+            # FTS and fallback paths.
+            if self._fts5_enabled and not has_cjk(q):
                 return self._search_fts5(q, limit, kinds, files)
             return self._search_like(q, limit, kinds, files)
 
@@ -926,8 +960,9 @@ class IndexStore(SQLiteStore):
 
     def _search_like(self, q: str, limit: int, kinds: set[str] | None,
                      files: set[str] | None) -> list[tuple[float, Chunk]]:
-        from .search import query_terms
-        terms = query_terms(q)
+        from .search import has_cjk, literal_terms, query_terms
+        cjk = has_cjk(q)
+        terms = literal_terms(q) if cjk else query_terms(q)
         if not terms:
             return []
         clause, params = self._filters(kinds, files)
@@ -941,7 +976,8 @@ class IndexStore(SQLiteStore):
                 " OR c.file LIKE ? ESCAPE '\\' OR c.summary LIKE ? ESCAPE '\\'"
                 " OR c.docline LIKE ? ESCAPE '\\' OR c.lex_text LIKE ? ESCAPE '\\')")
             like_params.extend([pat] * 6)
-        sql = (f"SELECT c.* FROM chunks c WHERE {' OR '.join(conds)}{clause}"
+        joiner = " AND " if cjk else " OR "
+        sql = (f"SELECT c.* FROM chunks c WHERE {joiner.join(conds)}{clause}"
                " ORDER BY c.file, c.start_line, c.id")
         rows = self._conn.execute(sql, [*like_params, *params]).fetchall()
         scored: list[tuple[float, Chunk]] = []
@@ -961,12 +997,12 @@ class IndexStore(SQLiteStore):
             (3.0, c.qualname), (1.5, c.signature), (1.0, c.file),
             (1.0, c.summary + " " + c.docline),
             (0.6, " ".join(c.calls) + " " + " ".join(c.members)),
-            (0.3, " ".join(c.lex or [])),
+            (0.3, " ".join(c.lex or []) + " " + (getattr(c, "source", "") or "")),
         )
         total = 0.0
         for weight, text in fields:
             low = text.lower()
-            total += weight * sum(1 for t in terms if t in low)
+            total += weight * sum(1 for t in terms if t.lower() in low)
         return total
 
     def file_scores_fts(self, query: str, *, limit: int = 50) -> dict[str, float]:
