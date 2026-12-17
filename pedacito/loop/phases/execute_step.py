@@ -387,6 +387,7 @@ def _review(root: Path, results, task: str, cfg, backup_dir, stamp: str,
             root, f"review: {task[:180]}", mode="task",
             enabled=bool(getattr(cfg, "checkpoints", True)),
             prefix="review checkpoint",
+            root_task_id=str(task_context(cfg).root_task_id or ""),
             on_error=lambda message: workspace.log_event(
                 root, f"review checkpoint skipped: {message}", "WARN"))
         # A reviewer may sign off on only some files (the GUI can), dropping

@@ -1439,6 +1439,9 @@ def create_checkpoint(root, label: str, mode: str = "task",
     root.mkdir(parents=True, exist_ok=True)
     _install_effect_capture_hooks()
     active_at_start = _peek_active_effect_run(root)
+    eff_root_task_id = (
+        str(root_task_id or "").strip()
+        or str((active_at_start or {}).get("root_task_id") or "").strip())
     if mode not in MODES:
         raise CheckpointError(
             f"Unknown checkpoint mode {mode!r}; choose from {', '.join(MODES)}.")
@@ -1605,7 +1608,7 @@ def create_checkpoint(root, label: str, mode: str = "task",
                 # Root-task attribution (WP-9314 / Slice 14C): lets a
                 # multi-run undo collect every checkpoint belonging to one
                 # durable root task without guessing from labels.
-                "root_task_id": str(root_task_id or ""),
+                "root_task_id": eff_root_task_id,
                 # WP-9316 (Slice 16B): optional conversation-branch link so a
                 # checkpoint can be forked back into a session branch.
                 "session_id": str(session_id or ""),
@@ -1621,7 +1624,7 @@ def create_checkpoint(root, label: str, mode: str = "task",
                         root, cp_id, capture_ctx, accepted_effects,
                         task_id=task_id,
                         run_id=run_id,
-                        root_task_id=root_task_id,
+                        root_task_id=eff_root_task_id,
                         wal_id=wal_id,
                         acceptance_id=acceptance_id,
                         acceptance_type=acceptance_type,
@@ -1661,7 +1664,7 @@ def create_checkpoint(root, label: str, mode: str = "task",
                 if mode not in ("restore", "cancelled"):
                     _ensure_active_effect_run(
                         root, entry, task_id=task_id,
-                        root_task_id=root_task_id,
+                        root_task_id=eff_root_task_id,
                         run_id=run_id, wal_id=wal_id)
         except BaseException:
             # R6-NEW-04 / W059: a failed checkpoint must never leave an
