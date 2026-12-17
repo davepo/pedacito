@@ -121,6 +121,8 @@ __all__ = [
     "permission_broker_active",
     "permission_handler",
     "post_origin_allowed",
+    "protected_host_target",
+    "protected_host_write_refusal",
     "redact_messages",
     "redact_secrets_in_text",
     "request_permission",
@@ -1104,6 +1106,25 @@ class SessionPermissionBroker:
                               if isinstance(p, int) and not isinstance(p, bool)
                               and 1 <= int(p) <= 65535)
 
+        # Protected-host policy is decided BEFORE any cached grant is
+        # consulted or any interactive prompt is emitted. A protected target
+        # (e.g. ~/.bashrc or a shell startup profile) is refused outright for
+        # every approval tier, including one-time approval.
+        if category == CAT_EXTERNAL_WRITE:
+            refusal = protected_host_write_refusal(
+                target_path, key, verb="write")
+            if refusal:
+                self._emit(
+                    "permission_decision",
+                    session_id=self.session_id,
+                    request_id="",
+                    category=category,
+                    key=key,
+                    decision="deny",
+                    reason="protected_host_path",
+                )
+                return False, refusal
+
         self.revalidate_policy(root=project_root or None)
 
         # `approval_policy == "never"` (or a headless broker) refuses BEFORE any
@@ -1690,6 +1711,14 @@ def request_permission(category: str, action_summary: str, detail: str = "",
             "always_allow_block_reason": str(always_allow_block_reason or ""),
             "service_ports": _ports,
             "service_cli": str(service_cli or "")}
+    # Central protected-target decision: refuse protected host paths outright
+    # before dispatching to a session broker or the legacy interactive hook,
+    # so no approval tier (once/session/always) can ever prompt for them.
+    if cat == CAT_EXTERNAL_WRITE:
+        refusal = protected_host_write_refusal(
+            info.get("target_path"), info.get("key"), verb="write")
+        if refusal:
+            return False, refusal
     sess = session_ctx.current_session()
     if sess is not None and sess.permission_broker is not None:
         try:
@@ -2071,6 +2100,54 @@ def is_host_denylisted(path) -> tuple[bool, str]:
                 if prefix in dirs:
                     return True, "credential / keychain / critical system directory"
     return False, ""
+
+
+def protected_host_target(path) -> tuple[bool, str]:
+    """Centralized protected-target decision for host writes.
+
+    Returns ``(blocked, reason)`` for a target the model may never write
+    (shell startup profiles like ``~/.bashrc``, credential/keychain stores,
+    critical system paths, and overly broad roots). This is the single
+    decision used before prompting, granting, or persisting any write
+    authorization, so a protected host target is refused outright rather than
+    being eligible for a one-time, session, or Always-Allow approval.
+    """
+    raw = str(path or "").strip().strip("`\"'")
+    if not raw:
+        return False, ""
+    blocked, reason = is_host_denylisted(raw)
+    if blocked:
+        return True, reason
+    # `is_host_denylisted` covers the usual broad roots; keep the broad-root
+    # decision inside the same centralized helper for defense in depth.
+    try:
+        if is_overly_broad_root(Path(raw).expanduser()):
+            return True, "overly broad target"
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return False, ""
+
+
+def protected_host_write_refusal(
+    target, *extra_targets, verb: str = "write",
+) -> str:
+    """Canonical outright refusal for a protected host write target, or ``""``.
+
+    Checks every supplied spelling (for example a resolved target plus the raw
+    user/model spelling, or a request's ``target_path`` plus its grant key).
+    The decision is made BEFORE any interactive prompt, cached grant, or new
+    grant is considered: protected host paths can never be approved.
+    """
+    for candidate in (target, *extra_targets):
+        blocked, reason = protected_host_target(candidate)
+        if blocked:
+            return (
+                f"ERROR: refusing {verb} to a protected system path "
+                f"({reason or 'protected host path'}). Protected host paths "
+                "are refused outright and can never be approved, granted, or "
+                "Always-Allowed."
+            )
+    return ""
 
 
 def is_external_always_allow_blocked(path) -> tuple[bool, str]:

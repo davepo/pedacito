@@ -427,11 +427,11 @@ def _external_write(index, cfg, file: str, content: str,
     Thin string wrapper over `_external_write_run` (returns the observation
     text). The strict flow (WP-8501): resolve via `resolve_external_write_path`
     (realpath + junction checks on target AND parent), refuse hard-blocked
-    host-denylisted paths outright in non-interactive/unattended/tainted
-    contexts, scan the proposed content with the union secret scrubber, compute
-    a scrubbed before/after diff, authorize (approved root / session grant /
-    diff-gated broker approval), then capture a preimage backup and write
-    atomically. External files are never added to the index.
+    protected host paths outright BEFORE any prompt or grant, scan the proposed
+    content with the union secret scrubber, compute a scrubbed before/after
+    diff, authorize (approved root / session grant / diff-gated broker
+    approval), then capture a preimage backup and write atomically. External
+    files are never added to the index.
     """
     return _external_write_run(index, cfg, file, content, append=append,
                                verb=verb, dry_run=dry_run)["message"]
@@ -493,11 +493,22 @@ def _external_write_run(index, cfg, file: str, content: str,
         _note_refusal(cfg, raw)
         return _result(False, f"ERROR: {exc}")
 
+    # Central protected-host policy: decided BEFORE reading the preimage,
+    # dry-run preview, interactive prompt, cached grant or Always-Allow. A
+    # protected target (e.g. ~/.bashrc, shell startup profile, credential or
+    # critical system path) is refused outright for every approval tier.
+    protected_refusal = security.protected_host_write_refusal(
+        resolved, raw, verb=verb)
+    if protected_refusal:
+        _note_refusal(cfg, raw)
+        return _result(False, protected_refusal)
+
     if resolved.is_dir():
         return _result(False, f"ERROR: {raw} is a directory, not a file.")
 
-    # Host denylist + always-allow block.
-    host_denied, host_reason = security.is_host_denylisted(resolved)
+    # Host denylist + always-allow block (defense in depth for the request
+    # payload; protected targets already returned above).
+    host_denied = security.protected_host_target(resolved)[0]
     always_blocked, always_reason = security.is_external_always_allow_blocked(
         resolved)
 
@@ -554,6 +565,7 @@ def _external_write_run(index, cfg, file: str, content: str,
     # 7. Authorization (R-401). `allowed_write_roots` (and a persisted
     # Always-Allow root) never silently pre-approves a `CAT_EXTERNAL_WRITE` in
     # an unattended run, and never bypasses a live interactive broker:
+    #   * protected host target: already refused outright above.
     #   * unattended (`/goal`, Campaign, headless/daemon/subagent, or
     #     `approval_policy == "never"`): REFUSE, even when `matched` is set.
     #   * interactive broker active (GUI/TUI/RPC/ACP): emit the diff-gated
@@ -605,12 +617,6 @@ def _external_write_run(index, cfg, file: str, content: str,
                        original, text, scrubbed_diff)
 
     _note_refusal(cfg, raw)
-    if host_denied:
-        return _result(False, (f"ERROR: refusing external {verb} to a "
-                               f"protected system path ({host_reason}). "
-                               f"{verb} outside the project root needs "
-                               "interactive approval, and this path can "
-                               "never be Always-Allowed."))
     if tainted:
         return _result(False, ("ERROR: external write blocked: " +
                                taint_reason + " (headless: a quarantined "
@@ -741,6 +747,11 @@ def tool_write(index, cfg, file: str, content: str,
         path.relative_to(root)
     except ValueError:
         return f"ERROR: refusing to write outside the project root: {file}"
+    protected_refusal = security.protected_host_write_refusal(
+        path, rel, verb=verb)
+    if protected_refusal:
+        _note_refusal(cfg, rel)
+        return protected_refusal
     if path.is_dir():
         return f"ERROR: {rel} is a directory, not a file."
     policy_err = _pkg_call("_policy_denied", cfg, "write", rel, root=index.root)
@@ -884,6 +895,12 @@ def tool_move(index, cfg, file: str, to: str) -> str:
         dst.relative_to(root)
     except ValueError:
         return f"ERROR: refusing to move outside the project root: {file} -> {to}"
+    for label, target in ((src_rel, src), (dst_rel, dst)):
+        protected_refusal = security.protected_host_write_refusal(
+            target, label, verb="move")
+        if protected_refusal:
+            _note_refusal(cfg, label)
+            return protected_refusal
     if not src.is_file():
         return f"ERROR: {src_rel} is not an existing file."
     policy_err = _pkg_call("_policy_denied", cfg, "write", src_rel, root=index.root) \
@@ -994,6 +1011,11 @@ def tool_delete(index, cfg, file: str) -> str:
         path.relative_to(root)
     except ValueError:
         return f"ERROR: refusing to delete outside the project root: {file}"
+    protected_refusal = security.protected_host_write_refusal(
+        path, rel, verb="delete")
+    if protected_refusal:
+        _note_refusal(cfg, rel)
+        return protected_refusal
     if not path.is_file():
         return f"ERROR: {rel} is not an existing file."
     policy_err = _pkg_call("_policy_denied", cfg, "delete", rel, root=index.root)
