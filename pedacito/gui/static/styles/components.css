@@ -554,8 +554,9 @@ body.modal-open #shell { opacity: .55; pointer-events: none; user-select: none; 
   }
   #chatPanel #composer textarea,
   #chatPanel #input { height: 40px; max-height: 14vh; min-height: 36px; }
-  /* Let the controls scroll with the prompt instead of covering it. */
-  #chatPanel #composerBtns { position: static; row-gap: 3px; column-gap: 5px; padding-top: 2px; }
+  #chatPanel #composerBtns { row-gap: 3px; column-gap: 5px; padding-top: 2px; }
+  /* A tall findings banner leaves too little room for a sticky button row. */
+  #shell:has(#securityNotice .security-list) #composerBtns { position: static; }
   #chatPanel #composerBtns button { padding: 2px 7px; font-size: 11.5px; min-height: 0; }
   #sendHint { display: none; }
   #modeHint { font-size: 10.5px; }

@@ -218,7 +218,7 @@ textarea { resize: none; background: var(--surface); }
 #tbRow2 .chip { flex: none; max-width: 100%; }
 .tb-label { flex: none; font-size: 10.5px; font-weight: 700; letter-spacing: .5px;
   text-transform: uppercase; color: var(--muted); }
-#profile { max-width: min(48ch, 100%); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#profile { width: 48ch; max-width: 100%; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #theme { font-size: 12px; width: auto; min-width: 155px; padding-right: 24px; }
 #settingsBtn { border-color: var(--btn-border, var(--control-border, var(--border))); }
 .lang-switch { display: inline-flex; align-items: center;

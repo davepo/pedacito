@@ -21,7 +21,8 @@ def test_project_uses_spdx_license_and_license_file():
     assert not any(c.startswith("License ::") for c in project["classifiers"])
     for manifest in ("extensions/acp-registry/pedacito.json",
                      "extensions/vscode/package.json", "sdks/js/package.json"):
-        assert json.loads((ROOT / manifest).read_text())["license"] == project["license"]
+        data = json.loads((ROOT / manifest).read_text(encoding="utf-8"))
+        assert data["license"] == project["license"]
 
 
 def test_runtime_assets_are_declared_as_package_data():
