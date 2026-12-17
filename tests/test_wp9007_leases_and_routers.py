@@ -364,7 +364,7 @@ def test_evict_other_local_servers_skips_leased_and_pinned_together(monkeypatch)
              "loaded_models": ["keep-leased", "keep-pinned", "drop"],
              "pinned_models": ["keep-pinned"], "active": False}
     monkeypatch.setattr(servers, "list_server_states",
-                        lambda cfg, timeout=servers.PROBE_TIMEOUT:
+                        lambda cfg, timeout=servers.PROBE_TIMEOUT, **kw:
                         [target, mixed])
     monkeypatch.setattr(servers, "get_hardware_memory",
                         lambda *a, **k: {"ram": {"used_gb": 1.0, "total_gb": 2.0},

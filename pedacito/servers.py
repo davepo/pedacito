@@ -2079,7 +2079,7 @@ def unload_server_model(server, model: str = "", config=None, *,
 def unload_all_local_servers(config, only_loaded: bool = True) -> list[dict]:
     """Unload every resident model on every configured local server."""
     results = []
-    for state in list_server_states(config):
+    for state in list_server_states(config, include_inactive=True):
         if not state.get("online"):
             continue
         if only_loaded and not state.get("loaded_models"):
@@ -2454,7 +2454,7 @@ def evict_other_local_servers(target_provider, config,
         return {"ok": True, "evicted": [], "skipped": [], "waited_s": 0.0,
                 "target": str(target_provider or ""), "disabled": True,
                 "memory": get_hardware_memory()}
-    states = list_server_states(config)
+    states = list_server_states(config, include_inactive=True)
     target = str(target_provider or "")
     if not target:
         active = [s for s in states if s.get("active")]
