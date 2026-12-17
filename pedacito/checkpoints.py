@@ -31,8 +31,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -96,6 +97,562 @@ MAX_TEXT_BYTES = 8_000_000         # sanity cap for very large text files
 MAX_LABEL = 200
 
 MODES = ("task", "auto", "new", "manual", "restore", "cancelled")
+
+
+# --- accepted workspace effects (WP00) ---------------------------------------
+#
+# Ownership of a workspace change is recorded at the moment Pedacito accepts
+# it, not inferred later from two whole-tree checkpoints.  Every accepted file
+# operation produces a durable record in the recovery store containing the
+# task/run identity, path, operation, exact pre/post image digests (the bytes
+# live content-addressed in the recovery store) and the acceptance identity
+# (checkpoint/review/operation id).  Selective undo uses these records as the
+# ONLY proof of ownership; a file absent from them is never overwritten.
+
+_EFFECT_CAPTURE_LOCK = threading.RLock()
+_ACTIVE_EFFECT_RUNS: dict[str, dict] = {}
+_EFFECT_CAPTURE_INSTALLED = False
+_EFFECT_CAPTURE_GUARD = threading.local()
+
+
+def _effect_capture_suppressed() -> bool:
+    return int(getattr(_EFFECT_CAPTURE_GUARD, "depth", 0) or 0) > 0
+
+
+@contextmanager
+def _suppress_effect_capture():
+    depth = int(getattr(_EFFECT_CAPTURE_GUARD, "depth", 0) or 0)
+    _EFFECT_CAPTURE_GUARD.depth = depth + 1
+    try:
+        yield
+    finally:
+        _EFFECT_CAPTURE_GUARD.depth = depth
+
+
+def _capture_read_bytes(path: Path) -> bytes | None:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _capture_lookup(path) -> tuple[str, dict | None, str]:
+    try:
+        p = Path(path).resolve()
+    except OSError:
+        return "", None, ""
+    with _EFFECT_CAPTURE_LOCK:
+        roots = sorted(_ACTIVE_EFFECT_RUNS.items(),
+                       key=lambda kv: len(kv[0]), reverse=True)
+    for root_key, ctx in roots:
+        root_p = Path(root_key)
+        try:
+            rel = p.relative_to(root_p).as_posix()
+        except ValueError:
+            continue
+        parts = rel.split("/")
+        if not rel or any(part in ("", ".", "..") for part in parts):
+            continue
+        if _excluded_dir(parts[0]):
+            continue
+        try:
+            if security.is_sensitive_path(rel):
+                continue
+        except Exception:
+            continue
+        return root_key, ctx, rel
+    return "", None, ""
+
+
+def _capture_baseline_contains(ctx: dict | None, rel: str) -> bool:
+    """True when `rel` existed in the active run's baseline checkpoint."""
+    if not ctx:
+        return False
+    with _EFFECT_CAPTURE_LOCK:
+        cached = ctx.get("baseline_paths")
+        if cached is not None:
+            return rel in cached
+    try:
+        snap = _checkpoint_snapshot_map(
+            Path(str(ctx.get("root") or "")),
+            str(ctx.get("checkpoint_id") or ""))
+        paths = set(snap.keys())
+    except Exception:
+        paths = set()
+    with _EFFECT_CAPTURE_LOCK:
+        if ctx.get("baseline_paths") is None:
+            ctx["baseline_paths"] = paths
+        return rel in (ctx.get("baseline_paths") or set())
+
+
+def _capture_record(ctx: dict | None, rel: str, before: bytes | None,
+                    after: bytes | None) -> None:
+    if ctx is None or not rel:
+        return
+    if before == after:
+        return
+    with _EFFECT_CAPTURE_LOCK:
+        entries = ctx.setdefault("entries", {}).setdefault(rel, [])
+        seq = int(ctx.get("next_seq") or 1)
+        ctx["next_seq"] = seq + 1
+        entries.append({"seq": seq, "before": before, "after": after,
+                        "recorded_at": time.time()})
+
+
+def _install_effect_capture_hooks() -> None:
+    """Install process-local write/delete capture for active Pedacito runs.
+
+    The wrappers are inert unless a run context was opened for the resolved
+    project root, and ignore state directories (``.pedacito``/``.git`` and
+    other excluded trees).  External edits from another process (or a direct
+    ``Path.write_text`` from outside Pedacito's write helpers) never enter the
+    captured stream, which is exactly the ownership distinction legacy
+    whole-tree checkpoint diffs could not make.
+    """
+    global _EFFECT_CAPTURE_INSTALLED
+    with _EFFECT_CAPTURE_LOCK:
+        if not getattr(fileio.write_bytes, "_pedacito_effect_capture", False):
+            orig_write_bytes = fileio.write_bytes
+
+            def _wrapped_write_bytes(path, data, *args, **kwargs):
+                if _effect_capture_suppressed():
+                    return orig_write_bytes(path, data, *args, **kwargs)
+                _root, ctx, rel = _capture_lookup(path)
+                if ctx is None:
+                    return orig_write_bytes(path, data, *args, **kwargs)
+                before = _capture_read_bytes(Path(path))
+                result = orig_write_bytes(path, data, *args, **kwargs)
+                try:
+                    after = bytes(data) if data is not None else b""
+                except Exception:
+                    after = _capture_read_bytes(Path(path))
+                _capture_record(ctx, rel, before, after)
+                return result
+
+            _wrapped_write_bytes._pedacito_effect_capture = True
+            fileio.write_bytes = _wrapped_write_bytes
+        if not getattr(Path.unlink, "_pedacito_effect_capture", False):
+            orig_unlink = Path.unlink
+
+            def _wrapped_unlink(self, *args, **kwargs):
+                if _effect_capture_suppressed():
+                    return orig_unlink(self, *args, **kwargs)
+                _root, ctx, rel = _capture_lookup(self)
+                if ctx is None:
+                    return orig_unlink(self, *args, **kwargs)
+                with _EFFECT_CAPTURE_LOCK:
+                    prior_capture = bool(
+                        (ctx.get("entries") or {}).get(rel))
+                # A delete is accepted-owned only when the file existed at
+                # the run baseline or Pedacito created it during this run.
+                # Deleting an external file that appeared after the baseline
+                # is not promoted into a Pedacito-owned deletion (which
+                # would make undo resurrect someone else's file).
+                if not prior_capture and not _capture_baseline_contains(
+                        ctx, rel):
+                    return orig_unlink(self, *args, **kwargs)
+                before = _capture_read_bytes(Path(self))
+                result = orig_unlink(self, *args, **kwargs)
+                _capture_record(ctx, rel, before, None)
+                return result
+
+            _wrapped_unlink._pedacito_effect_capture = True
+            Path.unlink = _wrapped_unlink
+        _EFFECT_CAPTURE_INSTALLED = True
+
+def _ensure_active_effect_run(root, entry: dict, *, task_id: str = "",
+                              root_task_id: str = "", run_id: str = "",
+                              wal_id: str = "") -> dict | None:
+    """Open or refresh the in-memory capture context for a pre-run baseline.
+
+    The context is keyed by the resolved project root and tied to the active
+    checkpoint id so later accepted writes can be attributed to the run that
+    produced them.  Persistence happens when the post-run checkpoint accepts
+    those effects (or immediately through :func:`record_accepted_effect`).
+    """
+    _install_effect_capture_hooks()
+    if not isinstance(entry, dict) or not entry.get("id"):
+        return None
+    key = str(Path(root).resolve())
+    cp_id = str(entry.get("id") or "")
+    with _EFFECT_CAPTURE_LOCK:
+        ctx = _ACTIVE_EFFECT_RUNS.get(key)
+        if ctx is None or str(ctx.get("checkpoint_id") or "") != cp_id:
+            rid = (str(run_id or "").strip()
+                   or str(wal_id or "").strip()
+                   or str(root_task_id or "").strip()
+                   or cp_id)
+            ctx = {
+                "root": key,
+                "checkpoint_id": cp_id,
+                "run_id": rid,
+                "task_id": str(task_id or ""),
+                "root_task_id": str(root_task_id or entry.get("root_task_id")
+                                    or ""),
+                "wal_id": str(wal_id or entry.get("wal_id") or ""),
+                "label": str(entry.get("label") or ""),
+                "entries": {},
+                "next_seq": 1,
+                "started_at": time.time(),
+            }
+            _ACTIVE_EFFECT_RUNS[key] = ctx
+        else:
+            if task_id:
+                ctx["task_id"] = str(task_id)
+            if root_task_id:
+                ctx["root_task_id"] = str(root_task_id)
+            if run_id:
+                ctx["run_id"] = str(run_id)
+            if wal_id:
+                ctx["wal_id"] = str(wal_id)
+        return ctx
+
+
+def _peek_active_effect_run(root) -> dict | None:
+    try:
+        key = str(Path(root).resolve())
+    except OSError:
+        return None
+    with _EFFECT_CAPTURE_LOCK:
+        return _ACTIVE_EFFECT_RUNS.get(key)
+
+
+def _clear_active_effect_run(root, expected_id: str = "") -> None:
+    key = str(Path(root).resolve())
+    with _EFFECT_CAPTURE_LOCK:
+        ctx = _ACTIVE_EFFECT_RUNS.get(key)
+        if ctx is None:
+            return
+        if expected_id and str(ctx.get("checkpoint_id") or "") != str(expected_id):
+            return
+        _ACTIVE_EFFECT_RUNS.pop(key, None)
+
+
+def _collapse_captured_effects(ctx: dict | None) -> list[dict]:
+    if not ctx:
+        return []
+    out: list[dict] = []
+    with _EFFECT_CAPTURE_LOCK:
+        items = sorted((ctx.get("entries") or {}).items())
+    for rel, events in items:
+        if not events:
+            continue
+        events = sorted(events, key=lambda e: int(e.get("seq") or 0))
+        first_before = events[0].get("before")
+        last_after = events[-1].get("after")
+        if first_before == last_after:
+            continue
+        chain_mismatch = False
+        for prev, cur in zip(events, events[1:]):
+            if prev.get("after") != cur.get("before"):
+                chain_mismatch = True
+                break
+        out.append({
+            "path": rel,
+            "before": first_before,
+            "after": last_after,
+            "capture_count": len(events),
+            "chain_mismatch": chain_mismatch,
+        })
+    return out
+
+
+def _finalize_accepted_effects_for_checkpoint(
+    root: Path,
+    cp_id: str,
+    active_ctx: dict | None,
+    explicit_effects,
+    *,
+    task_id: str = "",
+    run_id: str = "",
+    root_task_id: str = "",
+    wal_id: str = "",
+    acceptance_id: str = "",
+    acceptance_type: str = "",
+    label: str = "",
+    metadata: dict | None = None,
+) -> list[dict]:
+    store = _recovery_store(root)
+    ctx = active_ctx or {}
+    tid = (str(task_id or "").strip()
+           or str(ctx.get("task_id") or "").strip()
+           or str(label or "").strip())
+    rid = (str(run_id or "").strip()
+           or str(ctx.get("run_id") or "").strip()
+           or str(wal_id or "").strip()
+           or str(ctx.get("wal_id") or "").strip()
+           or cp_id)
+    rtid = (str(root_task_id or "").strip()
+            or str(ctx.get("root_task_id") or "").strip())
+    wid = (str(wal_id or "").strip()
+           or str(ctx.get("wal_id") or "").strip())
+    acc_id = str(acceptance_id or "").strip() or cp_id
+    acc_type = (str(acceptance_type or "").strip()
+                or ("review" if str(label or "").lower().startswith("review")
+                    else "checkpoint"))
+    records: list[dict] = []
+    seq = 0
+    for item in _collapse_captured_effects(active_ctx):
+        seq += 1
+        rel = item["path"]
+        rec_meta = {
+            "source": "captured_write",
+            "capture_count": item.get("capture_count", 1),
+            "label": str(label or ""),
+        }
+        if wid:
+            rec_meta["wal_id"] = wid
+        if item.get("chain_mismatch"):
+            rec_meta["chain_mismatch"] = True
+        if metadata:
+            rec_meta.update(dict(metadata))
+        records.append(store.record_accepted_effect(
+            rel,
+            before=item.get("before"),
+            after=item.get("after"),
+            task_id=tid,
+            run_id=rid,
+            root_task_id=rtid,
+            acceptance_id=acc_id,
+            acceptance_type=acc_type,
+            checkpoint_id=cp_id,
+            effect_id=f"accepted:{cp_id}:{rel}",
+            sequence=seq,
+            metadata=rec_meta,
+            workspace_root=root,
+        ))
+    if explicit_effects is not None:
+        if isinstance(explicit_effects, dict):
+            explicit_effects = [explicit_effects]
+        for i, item in enumerate(list(explicit_effects or [])):
+            if not isinstance(item, dict):
+                continue
+            rel = (item.get("path") or item.get("rel")
+                   or item.get("file") or "")
+            if not str(rel or "").strip():
+                continue
+            seq += 1
+            kwargs: dict = {
+                "operation": item.get("operation", item.get("op", "")),
+                "task_id": str(item.get("task_id", tid) or tid),
+                "run_id": str(item.get("run_id", rid) or rid),
+                "root_task_id": str(item.get("root_task_id", rtid) or rtid),
+                "acceptance_id": str(item.get("acceptance_id", acc_id)
+                                     or acc_id),
+                "acceptance_type": str(item.get("acceptance_type", acc_type)
+                                       or acc_type),
+                "checkpoint_id": str(item.get("checkpoint_id", cp_id) or cp_id),
+                "sequence": item.get("sequence", seq),
+                "hunk": item.get("hunk"),
+                "metadata": dict(item.get("metadata") or {}),
+                "workspace_root": root,
+            }
+            if item.get("effect_id"):
+                kwargs["effect_id"] = str(item["effect_id"])
+            else:
+                kwargs["effect_id"] = f"accepted:{cp_id}:{rel}:{i}"
+            for key in ("before_exists", "before_sha", "after_exists",
+                        "after_sha"):
+                if key in item:
+                    kwargs[key] = item[key]
+            if "pre_sha" in item and "before_sha" not in kwargs:
+                kwargs["before_sha"] = item["pre_sha"]
+            if "post_sha" in item and "after_sha" not in kwargs:
+                kwargs["after_sha"] = item["post_sha"]
+            if "pre_exists" in item and "before_exists" not in kwargs:
+                kwargs["before_exists"] = item["pre_exists"]
+            if "post_exists" in item and "after_exists" not in kwargs:
+                kwargs["after_exists"] = item["post_exists"]
+            for bkey in ("before_bytes", "before", "before_text",
+                         "pre_image", "before_image", "preimage"):
+                if bkey in item:
+                    val = item[bkey]
+                    if bkey == "before_text" and not isinstance(val, dict):
+                        val = str(val).encode("utf-8")
+                    kwargs["before"] = val
+                    break
+            for akey in ("after_bytes", "after", "after_text",
+                         "post_image", "after_image", "postimage"):
+                if akey in item:
+                    val = item[akey]
+                    if akey == "after_text" and not isinstance(val, dict):
+                        val = str(val).encode("utf-8")
+                    kwargs["after"] = val
+                    break
+            if metadata:
+                merged = dict(metadata)
+                merged.update(kwargs.get("metadata") or {})
+                kwargs["metadata"] = merged
+            records.append(store.record_accepted_effect(rel, **kwargs))
+    # Link any explicitly pre-recorded effect whose acceptance identity names
+    # this checkpoint (callers may record before creating the checkpoint).
+    known_ids = {str(r.get("effect_id") or "") for r in records}
+    try:
+        for rec in store.list_accepted_effects(
+                acceptance_id=acc_id, strict=True):
+            if str(rec.get("effect_id") or "") in known_ids:
+                continue
+            if str(rec.get("checkpoint_id") or "") in ("", cp_id):
+                if not rec.get("checkpoint_id"):
+                    # Attach checkpoint identity to a pre-recorded effect.
+                    data_before = None
+                    data_after = None
+                    if not rec.get("before_exists"):
+                        data_before = None
+                    else:
+                        bsha = (rec.get("before") or {}).get("sha256") \
+                            if isinstance(rec.get("before"), dict) else None
+                        data_before = store.get(bsha) if bsha else None
+                    if not rec.get("after_exists"):
+                        data_after = None
+                    else:
+                        asha = (rec.get("after") or {}).get("sha256") \
+                            if isinstance(rec.get("after"), dict) else None
+                        data_after = store.get(asha) if asha else None
+                    rec = store.record_accepted_effect(
+                        rec.get("path") or "",
+                        before=data_before, after=data_after,
+                        operation=rec.get("operation") or "",
+                        task_id=rec.get("task_id") or tid,
+                        run_id=rec.get("run_id") or rid,
+                        root_task_id=rec.get("root_task_id") or rtid,
+                        acceptance_id=acc_id,
+                        acceptance_type=rec.get("acceptance_type") or acc_type,
+                        checkpoint_id=cp_id,
+                        effect_id=rec.get("effect_id") or "",
+                        sequence=rec.get("sequence") or seq + len(records) + 1,
+                        hunk=rec.get("hunk"),
+                        metadata=rec.get("metadata") or {},
+                        workspace_root=root,
+                    )
+                records.append(rec)
+                known_ids.add(str(rec.get("effect_id") or ""))
+    except (OSError, ValueError):
+        pass
+    # Also link pre-recorded effects that carry the explicit run id and have
+    # not yet been bound to a checkpoint.
+    try:
+        run_candidates = []
+        for cand in (str(run_id or "").strip(),
+                     str(ctx.get("run_id") or "").strip()):
+            if cand and cand not in run_candidates:
+                run_candidates.append(cand)
+        for rid_cand in run_candidates:
+            for rec in store.list_accepted_effects(
+                    run_id=rid_cand, strict=True):
+                eid = str(rec.get("effect_id") or "")
+                if not eid or eid in known_ids:
+                    continue
+                if str(rec.get("checkpoint_id") or "") not in ("", cp_id):
+                    continue
+                b_sha = ((rec.get("before") or {}).get("sha256")
+                         if isinstance(rec.get("before"), dict) else None)
+                a_sha = ((rec.get("after") or {}).get("sha256")
+                         if isinstance(rec.get("after"), dict) else None)
+                rec = store.record_accepted_effect(
+                    rec.get("path") or "",
+                    before=(store.get(b_sha)
+                            if rec.get("before_exists") and b_sha else None),
+                    after=(store.get(a_sha)
+                           if rec.get("after_exists") and a_sha else None),
+                    operation=rec.get("operation") or "",
+                    task_id=rec.get("task_id") or tid,
+                    run_id=rec.get("run_id") or rid,
+                    root_task_id=rec.get("root_task_id") or rtid,
+                    acceptance_id=acc_id,
+                    acceptance_type=rec.get("acceptance_type") or acc_type,
+                    checkpoint_id=cp_id,
+                    effect_id=eid,
+                    sequence=rec.get("sequence") or seq + len(records) + 1,
+                    hunk=rec.get("hunk"),
+                    metadata=rec.get("metadata") or {},
+                    workspace_root=root,
+                )
+                records.append(rec)
+                known_ids.add(eid)
+    except (OSError, ValueError):
+        pass
+    return records
+
+
+def record_accepted_effect(root, path=None, *, rel=None, file=None, **kwargs):
+    """Public entry point for recording one authoritative accepted effect.
+
+    Accepts either raw bytes (``before``/``after`` or ``before_bytes``/
+    ``after_bytes``), text (``before_text``/``after_text``), or verified blob
+    references (``before_exists``/``before_sha``/``after_exists``/
+    ``after_sha``).  The record is persisted atomically under
+    ``.pedacito/recovery/accepted_effects`` and carries task/run/acceptance
+    identity plus exact pre/post images.
+    """
+    root_p = Path(root).resolve()
+    target = path if path is not None else rel
+    if target is None:
+        target = file
+    if target is None:
+        target = kwargs.pop("path", None) or kwargs.pop("rel", None)
+    if target is None:
+        raise ValueError("record_accepted_effect requires a path")
+    if "before_text" in kwargs and "before" not in kwargs \
+            and "before_bytes" not in kwargs and "before_sha" not in kwargs:
+        kwargs["before"] = str(kwargs.pop("before_text")).encode("utf-8")
+    if "after_text" in kwargs and "after" not in kwargs \
+            and "after_bytes" not in kwargs and "after_sha" not in kwargs:
+        kwargs["after"] = str(kwargs.pop("after_text")).encode("utf-8")
+    alias_map = {
+        "pre_image": "before", "before_image": "before",
+        "preimage": "before", "post_image": "after",
+        "after_image": "after", "postimage": "after",
+        "pre_sha": "before_sha", "before_bytes_sha": "before_sha",
+        "post_sha": "after_sha",
+        "pre_exists": "before_exists", "post_exists": "after_exists",
+    }
+    for src, dst in alias_map.items():
+        if src in kwargs:
+            val = kwargs.pop(src)
+            kwargs.setdefault(dst, val)
+    if "rel" in kwargs:
+        kwargs.pop("rel", None)
+    if "file" in kwargs:
+        kwargs.pop("file", None)
+    kwargs.setdefault("workspace_root", root_p)
+    return _recovery_store(root_p).record_accepted_effect(str(target), **kwargs)
+
+
+def record_accepted_effects(root, effects, **defaults):
+    """Record several accepted effects in order, applying shared defaults."""
+    root_p = Path(root).resolve()
+    out: list[dict] = []
+    for item in list(effects or []):
+        if not isinstance(item, dict):
+            continue
+        data = dict(defaults)
+        data.update(item)
+        path = (data.pop("path", None) or data.pop("rel", None)
+                or data.pop("file", None))
+        if not path:
+            continue
+        out.append(record_accepted_effect(root_p, path, **data))
+    return out
+
+
+def list_accepted_effects(root, **kwargs) -> list[dict]:
+    """List durable accepted-effect records for `root`."""
+    return _recovery_store(Path(root).resolve()).list_accepted_effects(
+        strict=bool(kwargs.pop("strict", True)), **kwargs)
+
+
+def get_accepted_effect(root, effect_id: str) -> dict | None:
+    """Return one durable accepted-effect record by id, or None."""
+    return _recovery_store(Path(root).resolve()).get_accepted_effect(
+        effect_id)
+
+
+# Useful aliases for callers that name the operation explicitly.
+record_workspace_effect = record_accepted_effect
+record_effect_owned_change = record_accepted_effect
 
 
 @contextmanager
@@ -814,12 +1371,14 @@ def _git_head(root: Path) -> str:
     recorded with each checkpoint so ``undo`` can notice a commit made after
     the run instead of silently restoring over it (DF-005).
     """
+    env = dict(os.environ)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
     try:
         proc = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "HEAD"],
             shell=False, capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=2,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, env=env,
         )
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -844,7 +1403,12 @@ def create_checkpoint(root, label: str, mode: str = "task",
                       metadata: dict | None = None,
                       session_id: str = "",
                       branch_name: str = "",
-                      turn_id: str = "") -> dict:
+                      turn_id: str = "",
+                      accepted_effects=None,
+                      task_id: str = "",
+                      run_id: str = "",
+                      acceptance_id: str = "",
+                      acceptance_type: str = "") -> dict:
     """Snapshot the tracked workspace and append one checkpoint.
 
     `parent_id` defaults to the active head, which makes the normal case a
@@ -873,6 +1437,8 @@ def create_checkpoint(root, label: str, mode: str = "task",
     """
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=True)
+    _install_effect_capture_hooks()
+    active_at_start = _peek_active_effect_run(root)
     if mode not in MODES:
         raise CheckpointError(
             f"Unknown checkpoint mode {mode!r}; choose from {', '.join(MODES)}.")
@@ -1046,6 +1612,38 @@ def create_checkpoint(root, label: str, mode: str = "task",
                 "branch_name": str(branch_name or ""),
                 "turn_id": str(turn_id or ""),
             }
+            accepted_records: list[dict] = []
+            if mode != "restore":
+                capture_ctx = (active_at_start
+                               if active_at_start is not None else None)
+                if capture_ctx is not None or accepted_effects is not None:
+                    accepted_records = _finalize_accepted_effects_for_checkpoint(
+                        root, cp_id, capture_ctx, accepted_effects,
+                        task_id=task_id,
+                        run_id=run_id,
+                        root_task_id=root_task_id,
+                        wal_id=wal_id,
+                        acceptance_id=acceptance_id,
+                        acceptance_type=acceptance_type,
+                        label=label,
+                        metadata=metadata,
+                    )
+            if accepted_records or accepted_effects is not None:
+                entry["effect_owned"] = True
+                entry["accepted_effects"] = [
+                    str(r.get("effect_id") or "")
+                    for r in accepted_records
+                    if str(r.get("effect_id") or "")]
+                entry["accepted_effect_count"] = len(accepted_records)
+                entry["acceptance_id"] = str(acceptance_id or "").strip() or cp_id
+            eff_task = (str(task_id or "").strip()
+                        or str((active_at_start or {}).get("task_id") or "").strip())
+            eff_run = (str(run_id or "").strip()
+                       or str((active_at_start or {}).get("run_id") or "").strip())
+            if eff_task:
+                entry["task_id"] = eff_task
+            if eff_run:
+                entry["run_id"] = eff_run
             if metadata:
                 entry["metadata"] = dict(metadata)
             if branch_created:
@@ -1054,6 +1652,17 @@ def create_checkpoint(root, label: str, mode: str = "task",
             data["head_id"] = cp_id
             data["next_seq"] = seq + 1
             _save_index(root, data)
+            if mode != "restore":
+                if active_at_start is not None:
+                    _clear_active_effect_run(
+                        root,
+                        expected_id=str(active_at_start.get("checkpoint_id")
+                                        or ""))
+                if mode not in ("restore", "cancelled"):
+                    _ensure_active_effect_run(
+                        root, entry, task_id=task_id,
+                        root_task_id=root_task_id,
+                        run_id=run_id, wal_id=wal_id)
         except BaseException:
             # R6-NEW-04 / W059: a failed checkpoint must never leave an
             # unindexed manifest (or snapshot tree) behind, regardless of
@@ -1094,7 +1703,11 @@ def ensure_baseline(root, label: str = "baseline",
     """
     global _LAST_CHECKPOINT_ERROR
     try:
-        return _baseline_checkpoint_strict(root, label, mode, root_task_id)
+        entry = _baseline_checkpoint_strict(root, label, mode, root_task_id)
+        if isinstance(entry, dict) and entry.get("id"):
+            _ensure_active_effect_run(
+                root, entry, root_task_id=root_task_id)
+        return entry
     except (OSError, CheckpointError) as exc:
         _LAST_CHECKPOINT_ERROR = exc
         return None
@@ -1200,8 +1813,13 @@ def ensure_pre_run_checkpoint(root, label: str = "pre-run",
     """
     global _LAST_CHECKPOINT_ERROR
     try:
-        return _ensure_pre_run_checkpoint_strict(
+        entry = _ensure_pre_run_checkpoint_strict(
             root, label, mode, wal_id, root_task_id=root_task_id)
+        if isinstance(entry, dict) and entry.get("id"):
+            _ensure_active_effect_run(
+                root, entry, wal_id=wal_id,
+                root_task_id=root_task_id)
+        return entry
     except (OSError, CheckpointError) as exc:
         _LAST_CHECKPOINT_ERROR = exc
         return None
@@ -1279,7 +1897,11 @@ def record_checkpoint(root, label: str, *, mode: str = "task",
                       wal_id: str = "", enabled: bool = True,
                       require_complete: bool = False,
                       prefix: str = "checkpoint",
-                      on_error=None, root_task_id: str = "") -> dict | None:
+                      on_error=None, root_task_id: str = "",
+                      accepted_effects=None, task_id: str = "",
+                      run_id: str = "",
+                      acceptance_id: str = "",
+                      acceptance_type: str = "") -> dict | None:
     """Best-effort post-run checkpoint through one shared error boundary.
 
     Unlike a pre-run checkpoint, a post-run failure does not block a run whose
@@ -1292,7 +1914,11 @@ def record_checkpoint(root, label: str, *, mode: str = "task",
     try:
         entry = create_checkpoint(root, label, mode=mode, wal_id=wal_id,
                                   require_complete=require_complete,
-                                  root_task_id=root_task_id)
+                                  root_task_id=root_task_id,
+                                  accepted_effects=accepted_effects,
+                                  task_id=task_id, run_id=run_id,
+                                  acceptance_id=acceptance_id,
+                                  acceptance_type=acceptance_type)
         if not isinstance(entry, dict) or not entry.get("id"):
             raise CheckpointError(
                 "checkpoint creation returned no checkpoint id")
@@ -1865,8 +2491,8 @@ def _delete_tracked(root: Path, rel: str) -> bool:
     return True
 
 
-def restore_checkpoint(root, checkpoint_id: str, files=None,
-                       dry_run: bool = False) -> dict:
+def _restore_checkpoint_impl(root, checkpoint_id: str, files=None,
+                             dry_run: bool = False) -> dict:
     """Restore selected files, or the whole workspace, from a checkpoint.
 
     Any dirty changes are captured as a ``restore`` checkpoint first, so the
@@ -1882,7 +2508,8 @@ def restore_checkpoint(root, checkpoint_id: str, files=None,
     # cannot interleave a snapshot write with this restore's read-modify-write
     # of the index.  It is re-entrant, so the nested
     # `create_checkpoint`/`_set_head` acquisitions are safe.
-    with _ckpt_index_lock(root):
+    lock_ctx = nullcontext() if dry_run else _ckpt_index_lock(root)
+    with lock_ctx:
         data, entry = _checkpoint_entry(root, checkpoint_id)
         cp_id = str(entry["id"])
         snap = _checkpoint_snapshot_map(root, cp_id)
@@ -2012,6 +2639,19 @@ def restore_checkpoint(root, checkpoint_id: str, files=None,
         }
 
 
+def restore_checkpoint(root, checkpoint_id: str, files=None,
+                       dry_run: bool = False) -> dict:
+    """Checkpoint restore with effect-capture suppressed.
+
+    A restore (checkout/undo) is itself a reversal, never a new Pedacito
+    accepted edit, so its writes/deletes must not enter the active run's
+    accepted-effect capture stream.
+    """
+    with _suppress_effect_capture():
+        return _restore_checkpoint_impl(
+            root, checkpoint_id, files=files, dry_run=dry_run)
+
+
 def _undo_clobber_warning(root, head_entry: dict) -> str:
     """A non-empty warning when reverting to the pre-run state would overwrite
     workspace changes the last checkpoint's own delta does not cover -- a
@@ -2100,20 +2740,21 @@ def _external_only_undo(ext: dict, note: str = "") -> dict:
 
 
 def _selective_undo_files(root, head_entry: dict, target_id: str) -> list[str]:
-    """The paths the head checkpoint's own run changed.
+    """The paths the head checkpoint's legacy ``files_changed`` recorded.
 
-    Prefers the recorded ``files_changed`` list. Legacy checkpoints without
-    it fall back to diffing the target and head snapshots."""
-    own = sorted(set(head_entry.get("files_changed") or []))
-    if own:
-        return own
-    head_id = str(head_entry.get("id") or "")
-    try:
-        target_map = _checkpoint_snapshot_map(root, target_id)
-        head_map = _checkpoint_snapshot_map(root, head_id)
-    except CheckpointError:
+    WP00: this is the conservative legacy fallback only. It never infers
+    ownership from a whole-tree snapshot difference when the checkpoint has
+    no recorded ownership list -- an unproven legacy checkpoint cannot justify
+    an automatic selective overwrite. New checkpoints use accepted-effect
+    records instead (``entry["effect_owned"]`` / ``accepted_effects``).
+    """
+    if not isinstance(head_entry, dict):
         return []
-    return sorted(set(_changed_paths(target_map, head_map)))
+    recorded = head_entry.get("files_changed")
+    if not isinstance(recorded, list):
+        return []
+    return sorted({str(p).replace("\\", "/") for p in recorded
+                   if str(p or "").strip()})
 
 
 def _checkpoint_root_task_id(entry: dict) -> str:
@@ -2279,19 +2920,594 @@ def _root_task_runs(root: Path, data: dict, root_task_id: str) -> dict:
     files: set[str] = set()
     for run in runs:
         own = run.get("files_changed")
-        if isinstance(own, list) and own:
+        if isinstance(own, list):
             files.update(str(p) for p in own if str(p or "").strip())
-            continue
-        rid_ = str(run.get("id") or "")
-        par_ = str(run.get("parent_id") or "")
-        try:
-            run_map = _checkpoint_snapshot_map(root, rid_)
-            par_map = _checkpoint_snapshot_map(root, par_) if par_ else {}
-            files.update(_changed_paths(par_map, run_map))
-        except (CheckpointError, OSError, ValueError):
-            pass
+        # WP00 legacy policy: a run without a recorded files_changed list
+        # provides no ownership proof, so its whole-tree snapshot difference
+        # is never promoted into Pedacito-owned paths.
     return {"runs": runs, "entries": chain, "target_id": target_id,
             "latest_id": latest_id, "files": sorted(files)}
+
+
+
+# --- effect-owned reversal planner (WP00) ------------------------------------
+
+def _effect_image_state(rec: dict, side: str) -> tuple[bool, str | None]:
+    """Extract (exists, sha256) for one side of an accepted-effect record."""
+    img = rec.get(f"{side}_image")
+    if not isinstance(img, dict):
+        img = rec.get(side) if isinstance(rec.get(side), dict) else {}
+    exists = img.get("exists") if "exists" in img else None
+    sha = img.get("sha256") if isinstance(img, dict) else None
+    if sha is None and isinstance(img, dict):
+        sha = img.get("sha")
+    if sha is None:
+        sha = rec.get(f"{side}_sha")
+    if sha is None:
+        sha = rec.get("pre_sha" if side == "before" else "post_sha")
+    if exists is None:
+        exists = rec.get(f"{side}_exists")
+    if exists is None:
+        exists = bool(sha)
+    if exists and not sha:
+        return True, None
+    return bool(exists), (str(sha) if sha else None)
+
+
+def _checkpoint_effect_records(root: Path, entry: dict, store=None
+                               ) -> tuple[list[dict], bool, str]:
+    """Accepted-effect records attached to one checkpoint and whether the
+    checkpoint claims authoritative effect ownership."""
+    store = store or _recovery_store(root)
+    cid = str((entry or {}).get("id") or "")
+    marker = (entry or {}).get("accepted_effects")
+    marker_ids = [str(x) for x in marker if str(x or "")] \
+        if isinstance(marker, list) else []
+    claimed = bool((entry or {}).get("effect_owned")) or bool(marker_ids)
+    by_id: dict[str, dict] = {}
+    try:
+        for rec in store.list_accepted_effects(checkpoint_id=cid, strict=True):
+            eid = str(rec.get("effect_id") or "")
+            if eid:
+                by_id[eid] = rec
+        acc_ids = []
+        for cand in (cid, str((entry or {}).get("acceptance_id") or "").strip()):
+            if cand and cand not in acc_ids:
+                acc_ids.append(cand)
+        for acc_id in acc_ids:
+            for rec in store.list_accepted_effects(
+                    acceptance_id=acc_id, strict=True):
+                if str(rec.get("checkpoint_id") or "") in ("", cid):
+                    eid = str(rec.get("effect_id") or "")
+                    if eid:
+                        by_id.setdefault(eid, rec)
+    except (OSError, ValueError) as exc:
+        return [], True, f"accepted effect ledger is unreadable/corrupt: {exc}"
+    if marker_ids:
+        for eid in marker_ids:
+            if eid in by_id:
+                continue
+            rec = store.get_accepted_effect(eid)
+            if rec is None:
+                return [], True, (
+                    f"accepted effect record {eid!r} is missing for "
+                    f"checkpoint {cid!r}")
+            by_id[eid] = rec
+    if by_id:
+        claimed = True
+    return list(by_id.values()), claimed, ""
+
+
+def _collapse_effect_records_to_entries(
+    root: Path, store, run_records: list[tuple[dict, list[dict]]]
+) -> tuple[list[dict], list[dict], str, str]:
+    """Turn accepted-effect records from one or more runs into ordered
+    per-path reversal entries, checking blob integrity and run-to-run chain
+    continuity without mutating anything."""
+    by_path: dict[str, list[tuple[int, dict]]] = {}
+    for run_idx, (_run, recs) in enumerate(run_records):
+        for rec in recs:
+            path_raw = str(rec.get("path") or "").strip()
+            try:
+                rel = _safe_relative(root, path_raw)
+            except CheckpointError as exc:
+                return [], [], "ambiguous_effect", (
+                    f"accepted effect has an unsafe path {path_raw!r}: {exc}")
+            by_path.setdefault(rel, []).append((run_idx, rec))
+    entries: list[dict] = []
+    conflicts: list[dict] = []
+    for rel, items in sorted(by_path.items()):
+        items.sort(key=lambda pair: (
+            pair[0],
+            int(pair[1].get("sequence") or 0),
+            float(pair[1].get("created_at") or 0.0),
+            str(pair[1].get("effect_id") or "")))
+        chain: list[dict] = []
+        chain_conflict = False
+        for run_idx, rec in items:
+            status = str(rec.get("status") or "accepted")
+            if status != "accepted":
+                return [], [], "ambiguous_effect", (
+                    f"accepted effect {rec.get('effect_id')!r} for {rel!r} "
+                    f"has non-accepted status {status!r}")
+            rec_meta = rec.get("metadata")
+            if isinstance(rec_meta, dict) and rec_meta.get("chain_mismatch"):
+                conflicts.append({
+                    "path": rel,
+                    "code": "overlap_conflict",
+                    "expected": str((rec.get("before") or {}).get("sha256")
+                                    or rec.get("before_sha") or ""),
+                    "actual": str((rec.get("after") or {}).get("sha256")
+                                  or rec.get("after_sha") or ""),
+                    "detail": ("outside edit between accepted writes "
+                               "overlaps reversal"),
+                })
+                chain_conflict = True
+                break
+            ok, reason = store.verify_accepted_effect(rec)
+            if not ok:
+                return [], [], "stale_checkpoint", (
+                    f"accepted effect for {rel!r} is stale or damaged: {reason}")
+            b_exists, b_sha = _effect_image_state(rec, "before")
+            a_exists, a_sha = _effect_image_state(rec, "after")
+            if b_exists and not b_sha:
+                return [], [], "stale_checkpoint", (
+                    f"accepted effect for {rel!r} has no pre-image digest")
+            if a_exists and not a_sha:
+                return [], [], "stale_checkpoint", (
+                    f"accepted effect for {rel!r} has no post-image digest")
+            if chain:
+                prev = chain[-1]
+                if (prev["after_exists"], prev["after_sha"] or "") != (
+                        b_exists, b_sha or ""):
+                    conflicts.append({
+                        "path": rel,
+                        "code": "overlap_conflict",
+                        "expected": prev["after_sha"] or "",
+                        "actual": b_sha or "",
+                        "detail": (
+                            "outside edit between accepted effects overlaps "
+                            "reversal"),
+                    })
+                    chain_conflict = True
+                    break
+            chain.append({
+                "run_idx": run_idx,
+                "record": rec,
+                "before_exists": b_exists,
+                "before_sha": b_sha,
+                "after_exists": a_exists,
+                "after_sha": a_sha,
+            })
+        if chain_conflict or not chain:
+            continue
+        first = chain[0]
+        last = chain[-1]
+        if (first["before_exists"], first["before_sha"] or "") == (
+                last["after_exists"], last["after_sha"] or ""):
+            continue
+        entries.append({
+            "path": rel,
+            "source": "effect",
+            "effect_ids": [str(c["record"].get("effect_id") or "")
+                           for c in chain],
+            "operation": first["record"].get("operation") or "",
+            "target_exists": first["before_exists"],
+            "target_sha": first["before_sha"] or "",
+            "expected_exists": last["after_exists"],
+            "expected_sha": last["after_sha"] or "",
+            "target_data": None,
+            "target_blob": (first["before_sha"]
+                            if first["before_exists"] else None),
+        })
+    return entries, conflicts, "", ""
+
+
+def _snapshot_state_bytes(snap_map: dict[str, Path], rel: str
+                          ) -> tuple[bool, str, bytes | None, str]:
+    src = snap_map.get(rel)
+    if src is None:
+        return False, "", None, ""
+    try:
+        data = src.read_bytes()
+    except OSError as exc:
+        return False, "", None, f"snapshot file {rel!r} is unreadable: {exc}"
+    return True, hashlib.sha256(data).hexdigest(), data, ""
+
+
+def _legacy_reversal_entries(
+    root: Path,
+    target_map: dict[str, Path],
+    latest_map: dict[str, Path],
+    own_paths: list[str],
+) -> tuple[list[dict], str, str]:
+    entries: list[dict] = []
+    for rel in sorted(set(str(p) for p in own_paths if str(p or "").strip())):
+        try:
+            safe = _safe_relative(root, rel)
+        except CheckpointError as exc:
+            return [], "stale_checkpoint", str(exc)
+        t_exists, t_sha, t_data, t_err = _snapshot_state_bytes(target_map, safe)
+        if t_err:
+            return [], "stale_checkpoint", t_err
+        e_exists, e_sha, _e_data, e_err = _snapshot_state_bytes(
+            latest_map, safe)
+        if e_err:
+            return [], "stale_checkpoint", e_err
+        if (t_exists, t_sha) == (e_exists, e_sha):
+            # Still keep the path in would_change accounting, but a no-op
+            # entry needs no write and cannot conflict.
+            entries.append({
+                "path": safe, "source": "legacy_snapshot",
+                "effect_ids": [], "operation": "",
+                "target_exists": t_exists, "target_sha": t_sha,
+                "expected_exists": e_exists, "expected_sha": e_sha,
+                "target_data": t_data, "target_blob": None,
+                "noop": True,
+            })
+            continue
+        entries.append({
+            "path": safe,
+            "source": "legacy_snapshot",
+            "effect_ids": [],
+            "operation": ("create" if not t_exists
+                          else "delete" if not e_exists else "modify"),
+            "target_exists": t_exists,
+            "target_sha": t_sha,
+            "expected_exists": e_exists,
+            "expected_sha": e_sha,
+            "target_data": t_data,
+            "target_blob": None,
+        })
+    return entries, "", ""
+
+
+def _live_state(path: Path) -> tuple[bool, str | None]:
+    if path.is_symlink():
+        return True, None
+    try:
+        if path.is_file():
+            return True, _file_sha256(path)
+    except OSError:
+        return True, None
+    try:
+        if path.exists():
+            return True, None
+    except OSError:
+        return True, None
+    return False, None
+
+
+def _collect_external_paths(
+    root: Path,
+    owned_paths: list[str],
+    latest_map: dict[str, Path],
+    target_map: dict[str, Path] | None = None,
+) -> list[str]:
+    owned = set(owned_paths)
+    external: set[str] = set()
+    try:
+        live = dict(iter_workspace_files(root))
+        for rel in _changed_paths(latest_map, live):
+            if rel not in owned and not rel.startswith(".pedacito/"):
+                external.add(rel)
+    except (OSError, CheckpointError, ValueError):
+        pass
+    try:
+        for rel in _git_dirty_paths(root):
+            if (rel not in owned and not rel.startswith(".pedacito/")
+                    and rel != ".git"):
+                external.add(rel)
+    except Exception:
+        pass
+    if target_map is not None:
+        try:
+            for rel in _changed_paths(target_map, latest_map):
+                if rel not in owned and not rel.startswith(".pedacito/"):
+                    external.add(rel)
+        except (OSError, CheckpointError, ValueError):
+            pass
+    return sorted(external)
+
+
+def _plan_reversal(
+    root: Path,
+    entries: list[dict],
+    *,
+    owned_paths: list[str],
+    latest_map: dict[str, Path],
+    target_map: dict[str, Path] | None,
+    force: bool = False,
+) -> dict:
+    """Non-mutating planner shared by last-run selective and root-task undo.
+
+    Validates every owned entry (live preimage/postimage, accepted-effect blob
+    integrity, git index overlap) and produces the exact operations to apply.
+    It never writes, creates a safety checkpoint, moves a head, reconciles an
+    effect receipt or deletes/cleans anything.
+    """
+    store = _recovery_store(root)
+    planned: list[dict] = []
+    conflicts: list[dict] = []
+    already_applied: list[str] = []
+    for raw in entries:
+        entry = dict(raw)
+        rel = str(entry.get("path") or "")
+        if entry.get("noop"):
+            planned.append(entry)
+            continue
+        dest = root / rel
+        live_exists, live_sha = _live_state(dest)
+        target_exists = bool(entry.get("target_exists"))
+        target_sha = str(entry.get("target_sha") or "")
+        expected_exists = bool(entry.get("expected_exists"))
+        expected_sha = str(entry.get("expected_sha") or "")
+        entry["live_exists"] = live_exists
+        entry["live_sha"] = live_sha or ""
+        at_target = ((target_exists and live_exists
+                      and live_sha == target_sha)
+                     or (not target_exists and not live_exists))
+        entry["at_target"] = at_target
+        if at_target:
+            entry["needs_change"] = False
+            if rel not in already_applied:
+                already_applied.append(rel)
+            planned.append(entry)
+            continue
+        matches_post = ((expected_exists and live_exists
+                         and live_sha == expected_sha)
+                        or (not expected_exists and not live_exists))
+        if not matches_post and not force:
+            conflicts.append({
+                "path": rel,
+                "code": "overlap_conflict",
+                "expected": expected_sha if expected_exists else "",
+                "actual": (live_sha or "") if live_exists else "",
+                "detail": "working-tree change overlaps reversal",
+            })
+            continue
+        if not force:
+            try:
+                is_repo, staged, index_sha, _err = (
+                    store._git_staged_index_state(root, rel))
+            except Exception:
+                is_repo, staged, index_sha = False, False, None
+            if is_repo and staged:
+                want_index = target_sha if target_exists else None
+                if index_sha != want_index:
+                    conflicts.append({
+                        "path": rel,
+                        "code": "staged_overlap",
+                        "expected": target_sha if target_exists else "",
+                        "actual": index_sha or "",
+                        "detail": "staged git change overlaps reversal",
+                    })
+                    continue
+        entry["needs_change"] = True
+        planned.append(entry)
+    external = _collect_external_paths(
+        root, owned_paths, latest_map, target_map)
+    return {
+        "ok": not conflicts,
+        "entries": planned,
+        "conflicts": conflicts,
+        "already_applied": sorted(set(already_applied)),
+        "external": external,
+        "owned_paths": sorted(set(owned_paths)),
+    }
+
+
+def _plan_refusal(
+    plan: dict,
+    *,
+    code: str,
+    detail: str,
+    hint: str,
+    extra: dict | None = None,
+) -> dict:
+    out = {
+        "ok": False,
+        "code": code,
+        "clobber": True,
+        "conflict": True,
+        "recoverable": True,
+        "conflicts": list(plan.get("conflicts") or []),
+        "conflict_paths": [c.get("path") for c in
+                           (plan.get("conflicts") or [])
+                           if c.get("path")],
+        "detail": detail,
+        "hint": hint,
+        "preserved_external": list(plan.get("external") or []),
+    }
+    out.update(extra or {})
+    return out
+
+
+def _apply_reversal_plan(
+    root: Path,
+    plan: dict,
+    *,
+    operation_id: str,
+    root_task_id: str = "",
+    target_id: str,
+    latest_id: str,
+    head_entry: dict,
+    force: bool = False,
+    effect_intent: dict | None = None,
+) -> dict:
+    """Apply an already-validated reversal plan.
+
+    The planner itself never calls this; only a real (non-dry-run) undo does.
+    """
+    store = _recovery_store(root)
+    manifest: dict[str, str | None] = {}
+    expected_hashes: dict[str, str] = {}
+    entries = list(plan.get("entries") or [])
+    with _suppress_effect_capture():
+        for entry in entries:
+            rel = str(entry.get("path") or "")
+            if entry.get("noop"):
+                continue
+            target_exists = bool(entry.get("target_exists"))
+            if target_exists:
+                if entry.get("source") == "legacy_snapshot":
+                    data = entry.get("target_data")
+                    if data is None:
+                        raise CheckpointError(
+                            f"no pre-image bytes for {rel!r}")
+                    digest = store.put(data)
+                    entry["target_sha"] = digest
+                    entry["target_blob"] = digest
+                else:
+                    digest = str(entry.get("target_sha") or "")
+                    if not store.verify(digest):
+                        raise CheckpointError(
+                            f"accepted pre-image blob for {rel!r} is missing")
+                manifest[rel] = digest
+            else:
+                manifest[rel] = None
+            expected_hashes[rel] = (
+                str(entry.get("expected_sha") or "")
+                if entry.get("expected_exists") else "")
+        live_changed = any(entry.get("needs_change") for entry in entries)
+        safety = None
+        if live_changed:
+            safety = create_checkpoint(
+                root,
+                (f"Before undoing root task {root_task_id}"
+                 if root_task_id else
+                 f"Before restoring {head_entry.get('label') or target_id}"),
+                mode="restore",
+                parent_id=str(_load_index(root).get("head_id") or "") or None,
+                require_complete=True,
+                metadata={"undo_target_id": target_id,
+                          "undo_operation_id": operation_id,
+                          **({"undo_root_task_id": root_task_id}
+                             if root_task_id else {})})
+        try:
+            rb = store.selective_rollback(
+                root, manifest,
+                targets=list(manifest.keys()),
+                expected_hashes=(None if force else expected_hashes),
+                operation_id=operation_id,
+                root_task_id=root_task_id,
+                check_git_index=not force,
+                effect_intent=effect_intent,
+            )
+        except recovery_store.RecoveryConflictError as exc:
+            payload = exc.to_dict()
+            payload.update({
+                "clobber": True, "conflict": True,
+                "conflict_paths": list(exc.paths),
+                "conflicts": [{
+                    "path": exc.path, "code": exc.code,
+                    "expected": exc.expected, "actual": exc.actual,
+                    "detail": str(exc)}],
+                **({"root_task_id": root_task_id} if root_task_id else {}),
+                "undone_to": target_id, "from": latest_id,
+            })
+            return payload
+        except recovery_store.EffectAmbiguousError as exc:
+            payload = exc.to_dict()
+            payload.update({
+                "clobber": False,
+                **({"root_task_id": root_task_id} if root_task_id else {}),
+                "undone_to": target_id, "from": latest_id,
+            })
+            return payload
+        except (ValueError, CheckpointError) as exc:
+            return {
+                "ok": False, "code": "selective_rollback_failed",
+                "recoverable": True, "clobber": False,
+                **({"root_task_id": root_task_id} if root_task_id else {}),
+                "undone_to": target_id, "from": latest_id,
+                "detail": str(exc),
+                "hint": ("No further files were modified; resolve the "
+                         "reported conflict and retry the undo."),
+            }
+        _set_head(root, target_id)
+        result = dict(rb)
+        result.update({
+            "ok": True,
+            "dry_run": False,
+            "selective": True,
+            "undone_to": target_id,
+            "from": latest_id,
+            "from_label": str(head_entry.get("label") or ""),
+            "preserved_external": list(plan.get("external") or []),
+            "conflicts": [],
+            "safety": safety,
+            "safety_id": str(safety.get("id")) if safety else "",
+        })
+        if root_task_id:
+            result["root_task_id"] = root_task_id
+        result.setdefault("conflicts", [])
+        result.setdefault("files", len(result.get("restored") or []))
+        return result
+
+
+def _preview_from_plan(
+    plan: dict,
+    *,
+    mode: str,
+    target_id: str,
+    latest_id: str,
+    head_entry: dict,
+    root_task_id: str = "",
+    run_ids: list[str] | None = None,
+    own_paths: list[str] | None = None,
+) -> dict:
+    entries = [e for e in plan.get("entries") or [] if not e.get("noop")]
+    would_restore = sorted(
+        str(e.get("path")) for e in entries
+        if e.get("needs_change") and e.get("target_exists"))
+    would_delete = sorted(
+        str(e.get("path")) for e in entries
+        if e.get("needs_change") and not e.get("target_exists"))
+    would_change = sorted(
+        str(e.get("path")) for e in entries)
+    if own_paths is not None:
+        would_change = sorted(set(str(p) for p in own_paths))
+    out = {
+        "ok": True,
+        "dry_run": True,
+        "selective": True,
+        "undone_to": target_id,
+        "from": latest_id,
+        "from_label": str(head_entry.get("label") or ""),
+        "would_restore": would_restore,
+        "would_delete": would_delete,
+        "would_change": would_change,
+        "restored": would_restore,
+        "deleted": would_delete,
+        "identical": list(plan.get("already_applied") or []),
+        "preserved_external": list(plan.get("external") or []),
+        "already_applied": list(plan.get("already_applied") or []),
+        "files": len(would_restore),
+    }
+    if root_task_id:
+        out["root_task_id"] = root_task_id
+        out["runs"] = list(run_ids or [])
+    if mode == "root_task":
+        out["selective"] = True
+    return out
+
+
+def _plan_error_result(code: str, detail: str, *, root_task_id: str = "",
+                       extra: dict | None = None) -> dict:
+    out = {
+        "ok": False,
+        "code": code,
+        "clobber": code not in ("ambiguous_effect",),
+        "recoverable": True,
+        "detail": detail,
+        "hint": ("No files were modified; reconcile the stale/ambiguous "
+                 "reversal state and retry."),
+    }
+    if root_task_id:
+        out["root_task_id"] = root_task_id
+    out.update(extra or {})
+    return out
 
 
 def undo_root_task(root, root_task_id: str, *, force: bool = False,
@@ -2299,21 +3515,22 @@ def undo_root_task(root, root_task_id: str, *, force: bool = False,
                    operation_id: str = "") -> dict:
     """Undo every completed run belonging to one durable root task.
 
-    Uses the existing checkpoint snapshots as the target pre-first-run state
-    and the :class:`RecoveryStore` selective rollback machinery to revert only
-    the files the root task's runs changed. Outside edits (including staged
-    and unstaged git changes) are preserved byte-for-byte; an overlapping
-    target edit or staged index change refuses the whole reversal with a
-    recoverable explanation and modifies nothing. Each write/delete is wrapped
-    in durable effect receipts so a crash/retry never replays an acknowledged
-    write and reconciles an ambiguous one first.
+    WP00: one non-mutating reversal planner resolves ownership from durable
+    accepted-effect records (falling back conservatively to the legacy
+    recorded ``files_changed`` lists only when no accepted-effect records
+    exist).  Outside edits and Git index contents are preserved byte-for-byte;
+    overlapping, staged, stale or ambiguous reversals refuse before any
+    side effect.  ``dry_run=True`` traverses the exact same planner and never
+    applies files, restores external backups, creates a safety checkpoint,
+    advances a head/journal or cleans anything up.
     """
     root = Path(root).resolve()
     rid = str(root_task_id or "").strip()
     if not rid:
         return {"ok": False, "detail": "A root task id is required.",
                 "code": "missing_root_task_id"}
-    with _ckpt_index_lock(root):
+    lock_ctx = nullcontext() if dry_run else _ckpt_index_lock(root)
+    with lock_ctx:
         data = _load_index(root)
         found = _root_task_runs(root, data, rid)
         runs = found["runs"]
@@ -2327,7 +3544,6 @@ def undo_root_task(root, root_task_id: str, *, force: bool = False,
             }
         target_id = str(found["target_id"] or "")
         latest_id = str(found["latest_id"] or "")
-        own = list(found["files"])
         run_ids = [str(r.get("id") or "") for r in runs]
         head_entry = dict(runs[-1])
         # Verify recorded git HEAD has not moved after the task (DF-005).
@@ -2372,17 +3588,35 @@ def undo_root_task(root, root_task_id: str, *, force: bool = False,
                              "checkout` to inspect another snapshot."),
                     "recoverable": True,
                 }
-        if not own:
+        store = _recovery_store(root)
+        per_run: list[tuple[dict, list[dict]]] = []
+        any_claimed = False
+        for run in runs:
+            recs, claimed, err = _checkpoint_effect_records(root, run, store)
+            if err:
+                return _plan_error_result(
+                    "ambiguous_effect", err, root_task_id=rid,
+                    extra={"runs": run_ids, "undone_to": target_id,
+                           "from": latest_id, "clobber": False})
+            if claimed:
+                any_claimed = True
+            per_run.append((run, recs))
+        try:
+            latest_map = _checkpoint_snapshot_map(root, latest_id)
+            target_map = _checkpoint_snapshot_map(root, target_id)
+        except (CheckpointError, OSError, ValueError) as exc:
             return {
-                "ok": False,
-                "code": "no_changes",
-                "root_task_id": rid,
-                "runs": run_ids,
-                "detail": "The root task's runs recorded no file changes.",
+                "ok": False, "code": "stale_checkpoint",
+                "stale_checkpoint": latest_id or target_id,
+                "root_task_id": rid, "runs": run_ids,
+                "detail": f"checkpoint snapshot is unreadable: {exc}",
+                "hint": "Nothing was modified; repair the checkpoint store.",
+                "recoverable": True,
             }
-        def _conflict_result(conflicts: list[dict]) -> dict:
-            paths = [c["path"] for c in conflicts]
-            kinds = sorted({c["code"] for c in conflicts})
+
+        def _conflict_result(conflicts: list[dict], external: list[str]) -> dict:
+            paths = [str(c.get("path") or "") for c in conflicts]
+            kinds = sorted({str(c.get("code") or "") for c in conflicts})
             code = "staged_overlap" if kinds == ["staged_overlap"] \
                 else "overlap_conflict"
             listed = ", ".join(paths[:5])
@@ -2408,239 +3642,133 @@ def undo_root_task(root, root_task_id: str, *, force: bool = False,
                 "detail": detail,
                 "hint": hint,
                 "recoverable": True,
-                "preserved_external": [
-                    p for p in _git_dirty_paths(root)
-                    if not p.startswith(".pedacito/") and p not in set(own)],
+                "preserved_external": external,
             }
 
-        # Detect outside edits made between runs: the later run's pre-snapshot
-        # captures them, and the final post-snapshot may contain the same
-        # bytes, so latest_map alone cannot prove the task owns those bytes.
-        # Compare each run's post-snapshot with the subsequent run's
-        # pre-snapshot for every task-owned path and fail closed on drift.
-        if not force and len(runs) > 1:
-            drift_conflicts: list[dict] = []
-            drift_paths: set[str] = set()
-            snapshot_hashes: dict[str, dict[str, str]] = {}
-
-            def _hashes_for(checkpoint_id: str) -> dict[str, str]:
-                if checkpoint_id not in snapshot_hashes:
-                    snapshot_hashes[checkpoint_id] = _snapshot_full_hashes(
-                        root, checkpoint_id)
-                return snapshot_hashes[checkpoint_id]
-
-            for prev_run, next_run in zip(runs, runs[1:]):
-                post_id = str(prev_run.get("id") or "")
-                pre_id = str(next_run.get("parent_id") or "")
-                if not post_id or not pre_id:
-                    continue
-                post_hashes = _hashes_for(post_id)
-                pre_hashes = _hashes_for(pre_id)
-                for rel in own:
-                    if rel in drift_paths:
-                        continue
-                    post_hash = post_hashes.get(rel, "")
-                    pre_hash = pre_hashes.get(rel, "")
-                    if post_hash == pre_hash:
-                        continue
-                    drift_paths.add(rel)
-                    drift_conflicts.append({
-                        "path": rel,
-                        "code": "overlap_conflict",
-                        "expected": post_hash,
-                        "actual": pre_hash,
-                        "detail": (
-                            f"working-tree change between runs overlaps "
-                            f"reversal ({post_id} -> {pre_id})"),
-                    })
-            if drift_conflicts:
-                return _conflict_result(drift_conflicts)
-        latest_map = _checkpoint_snapshot_map(root, latest_id)
-        target_map = _checkpoint_snapshot_map(root, target_id)
-        expected_hashes: dict[str, str] = {}
-        for rel in own:
-            if rel in latest_map:
-                expected_hashes[rel] = _file_sha256(latest_map[rel])
-            else:
-                expected_hashes[rel] = ""
-        store = _recovery_store(root)
-        target_manifest: dict[str, str | None] = {}
-        target_hashes: dict[str, str | None] = {}
-        for rel in own:
-            src = target_map.get(rel)
-            if src is None:
-                target_manifest[rel] = None
-                target_hashes[rel] = None
-                continue
-            try:
-                blob = src.read_bytes()
-            except OSError as exc:
+        auth_conflicts: list[dict] = []
+        entries: list[dict] = []
+        if any_claimed:
+            entries, auth_conflicts, err_code, err_detail = \
+                _collapse_effect_records_to_entries(root, store, per_run)
+            if err_code:
+                return _plan_error_result(
+                    err_code, err_detail, root_task_id=rid,
+                    extra={"runs": run_ids, "undone_to": target_id,
+                           "from": latest_id})
+            own = sorted({
+                rel for _run, recs in per_run for rec in recs
+                for rel in [str(rec.get("path") or "")]
+                if rel
+            })
+        else:
+            own = list(found["files"])
+            if not own:
                 return {
                     "ok": False,
-                    "code": "stale_checkpoint",
-                    "stale_checkpoint": target_id,
+                    "code": "no_changes",
                     "root_task_id": rid,
-                    "detail": (f"snapshot file {rel!r} is unreadable: {exc}"),
-                    "hint": "Nothing was modified; repair the checkpoint store.",
-                    "recoverable": True,
+                    "runs": run_ids,
+                    "detail": "The root task's runs recorded no file changes.",
                 }
-            digest = store.put(blob)
-            target_manifest[rel] = digest
-            target_hashes[rel] = digest
+            # Legacy inter-run drift check (recorded snapshot proof).
+            if not force and len(runs) > 1:
+                drift_conflicts: list[dict] = []
+                drift_paths: set[str] = set()
+                snapshot_hashes: dict[str, dict[str, str]] = {}
 
-        # Preflight overlap detection: outside edits on a target path refuse
-        # the whole reversal, including staged git index changes. Files not in
-        # `own` are never touched.
-        conflicts: list[dict] = []
-        live_changed = False
-        for rel in own:
-            dest = root / rel
-            if dest.is_symlink():
-                live_exists, live_sha = True, None
-            elif dest.is_file():
-                try:
-                    live_exists = True
-                    live_sha = _file_sha256(dest)
-                except OSError:
-                    live_exists, live_sha = True, None
-            elif dest.exists():
-                live_exists, live_sha = True, None
-            else:
-                live_exists, live_sha = False, None
-            tsha = target_hashes.get(rel)
-            at_target = ((tsha is not None and live_exists and live_sha == tsha)
-                         or (tsha is None and not live_exists))
-            if at_target:
-                continue
-            live_changed = True
-            exp = expected_hashes.get(rel, "")
-            live_cmp = live_sha if live_exists and live_sha is not None else ""
-            if not force and live_cmp != exp:
-                conflicts.append({
-                    "path": rel,
-                    "code": "overlap_conflict",
-                    "expected": exp,
-                    "actual": live_cmp,
-                    "detail": ("working-tree change overlaps reversal"),
-                })
-                continue
-            if not force:
-                try:
-                    is_repo, staged, index_sha, _err = \
-                        store._git_staged_index_state(root, rel)
-                except Exception:
-                    is_repo, staged, index_sha = False, False, None
-                if is_repo and staged:
-                    target_cmp = tsha if tsha is not None else None
-                    if index_sha != target_cmp:
-                        conflicts.append({
+                def _hashes_for(checkpoint_id: str) -> dict[str, str]:
+                    if checkpoint_id not in snapshot_hashes:
+                        snapshot_hashes[checkpoint_id] = _snapshot_full_hashes(
+                            root, checkpoint_id)
+                    return snapshot_hashes[checkpoint_id]
+
+                for prev_run, next_run in zip(runs, runs[1:]):
+                    post_id = str(prev_run.get("id") or "")
+                    pre_id = str(next_run.get("parent_id") or "")
+                    if not post_id or not pre_id:
+                        continue
+                    post_hashes = _hashes_for(post_id)
+                    pre_hashes = _hashes_for(pre_id)
+                    for rel in own:
+                        if rel in drift_paths:
+                            continue
+                        post_hash = post_hashes.get(rel, "")
+                        pre_hash = pre_hashes.get(rel, "")
+                        if post_hash == pre_hash:
+                            continue
+                        drift_paths.add(rel)
+                        drift_conflicts.append({
                             "path": rel,
-                            "code": "staged_overlap",
-                            "expected": target_cmp or "",
-                            "actual": index_sha or "",
-                            "detail": ("staged git change overlaps reversal"),
+                            "code": "overlap_conflict",
+                            "expected": post_hash,
+                            "actual": pre_hash,
+                            "detail": (
+                                f"working-tree change between runs overlaps "
+                                f"reversal ({post_id} -> {pre_id})"),
                         })
-        if conflicts:
-            return _conflict_result(conflicts)
-        own_set = set(own)
-        external = sorted({
-            p for p in _changed_paths(
-                latest_map, dict(iter_workspace_files(root)))
-            if p not in own_set and not p.startswith(".pedacito/")
-        } | {
-            p for p in _git_dirty_paths(root)
-            if p not in own_set and not p.startswith(".pedacito/")
-        })
-        if dry_run:
+                if drift_conflicts:
+                    external = _collect_external_paths(
+                        root, own, latest_map, target_map)
+                    return _conflict_result(drift_conflicts, external)
+            entries, err_code, err_detail = _legacy_reversal_entries(
+                root, target_map, latest_map, own)
+            if err_code:
+                return _plan_error_result(
+                    err_code, err_detail, root_task_id=rid,
+                    extra={"runs": run_ids, "undone_to": target_id,
+                           "from": latest_id})
+
+        if auth_conflicts:
+            external = _collect_external_paths(
+                root, own, latest_map, target_map)
+            return _conflict_result(auth_conflicts, external)
+        if not entries:
             return {
-                "ok": True,
-                "dry_run": True,
-                "selective": True,
+                "ok": False,
+                "code": "no_changes",
                 "root_task_id": rid,
                 "runs": run_ids,
                 "undone_to": target_id,
                 "from": latest_id,
-                "from_label": str(head_entry.get("label") or ""),
-                "would_restore": sorted(
-                    rel for rel in own
-                    if target_hashes.get(rel) is not None
-                    and expected_hashes.get(rel) != target_hashes.get(rel)),
-                "would_delete": sorted(
-                    rel for rel in own
-                    if target_hashes.get(rel) is None
-                    and expected_hashes.get(rel) not in (None, "")),
-                "would_change": sorted(own),
-                "preserved_external": external,
+                "detail": "The root task's runs recorded no effective "
+                          "accepted changes.",
             }
+
+        plan = _plan_reversal(
+            root, entries, owned_paths=own,
+            latest_map=latest_map, target_map=target_map, force=force)
+        if not plan["ok"]:
+            return _conflict_result(
+                plan.get("conflicts") or [],
+                plan.get("external") or [])
+        if dry_run:
+            preview = _preview_from_plan(
+                plan, mode="root_task", target_id=target_id,
+                latest_id=latest_id, head_entry=head_entry,
+                root_task_id=rid, run_ids=run_ids, own_paths=own)
+            return preview
+
         op_id = str(operation_id or "").strip() or (
             f"root-task-undo:{rid}:{target_id}:{latest_id}")
-        safety = None
-        if live_changed:
-            safety = create_checkpoint(
-                root, f"Before undoing root task {rid}",
-                mode="restore", parent_id=str(data.get("head_id") or "") or None,
-                require_complete=True,
-                metadata={"undo_root_task_id": rid,
-                          "undo_operation_id": op_id})
-        try:
-            rb = store.selective_rollback(
-                root, target_manifest, targets=own,
-                expected_hashes=(None if force else expected_hashes),
-                operation_id=op_id, root_task_id=rid,
-                check_git_index=not force,
-                effect_intent={
-                    "root_task_id": rid,
-                    "checkpoint_id": target_id,
-                    "latest_checkpoint_id": latest_id,
-                    "operation_id": op_id,
-                },
-            )
-        except recovery_store.RecoveryConflictError as exc:
-            payload = exc.to_dict()
-            payload.update({
-                "clobber": True, "conflict": True,
-                "conflict_paths": list(exc.paths),
-                "conflicts": [{
-                    "path": exc.path, "code": exc.code,
-                    "expected": exc.expected, "actual": exc.actual,
-                    "detail": str(exc)}],
-                "root_task_id": rid, "runs": run_ids,
-                "undone_to": target_id, "from": latest_id,
-            })
-            return payload
-        except recovery_store.EffectAmbiguousError as exc:
-            payload = exc.to_dict()
-            payload.update({
-                "clobber": False, "root_task_id": rid,
-                "runs": run_ids, "undone_to": target_id, "from": latest_id,
-            })
-            return payload
-        except ValueError as exc:
-            return {
-                "ok": False, "code": "selective_rollback_failed",
-                "recoverable": True, "clobber": False,
-                "root_task_id": rid, "runs": run_ids,
-                "undone_to": target_id, "from": latest_id,
-                "detail": str(exc),
-                "hint": ("No further files were modified; resolve the "
-                         "reported conflict and retry the undo."),
-            }
-        _set_head(root, target_id)
-        result = dict(rb)
-        result.update({
-            "ok": True,
-            "dry_run": False,
-            "selective": True,
-            "root_task_id": rid,
-            "runs": run_ids,
-            "undone_to": target_id,
-            "from": latest_id,
-            "from_label": str(head_entry.get("label") or ""),
-            "preserved_external": external,
-            "conflicts": [],
-            "safety": safety,
-            "safety_id": str(safety.get("id")) if safety else "",
-        })
+        result = _apply_reversal_plan(
+            root, plan, operation_id=op_id, root_task_id=rid,
+            target_id=target_id, latest_id=latest_id,
+            head_entry=head_entry, force=force,
+            effect_intent={
+                "root_task_id": rid,
+                "checkpoint_id": target_id,
+                "latest_checkpoint_id": latest_id,
+                "operation_id": op_id,
+            },
+        )
+        if not result.get("ok"):
+            result.setdefault("root_task_id", rid)
+            result.setdefault("runs", run_ids)
+            result.setdefault("undone_to", target_id)
+            result.setdefault("from", latest_id)
+            return result
+        result["runs"] = run_ids
+        result.setdefault("conflicts", [])
         ext = _undo_pending_external_backup(root)
         result["external_restored"] = ext.get("external_restored", [])
         if ext.get("detail") and not ext.get("ok"):
@@ -2658,15 +3786,13 @@ def undo_last_run(root, force: bool = False, selective: bool = False,
     ``clobber`` detail) when reverting would overwrite workspace changes the
     run did not make, unless ``force`` is set.
 
-    The head checkpoint's recorded ``git_head`` is checked first: a commit made
-    after the run moves ``HEAD`` and undo is refused unless ``force`` is set,
-    so the in-tree files a commit describes cannot be silently rolled back
-    over that newer history (DF-005).
-
-    A pending external backup (an approved write outside the repo, WP-8501) is
-    always reverted in the same step -- even when a moved git HEAD or clobber
-    blocks the workspace undo, because reverting an external file never
-    clobbers git history or in-repo work (WP-8521 BUG-019).
+    WP00: selective last-run undo uses the same non-mutating reversal planner
+    as root-task undo and trusts only durable accepted-effect records (legacy
+    checkpoints fall back conservatively to their recorded ``files_changed``
+    list, never to an inferred whole-tree snapshot diff).  ``dry_run=True``
+    runs that planner and returns a preview without writing/deleting files,
+    restoring external backups, creating a safety checkpoint, moving a head
+    or changing any journal/index/cleanup state.
     """
     if str(root_task_id or "").strip():
         return undo_root_task(root, str(root_task_id).strip(),
@@ -2676,9 +3802,10 @@ def undo_last_run(root, force: bool = False, selective: bool = False,
     if not data["checkpoints"]:
         # WP-8501: even a workspace with no checkpoints may still have an
         # approved external file edit to revert (a broken host-app config).
-        ext = _undo_pending_external_backup(root)
-        if ext.get("ok"):
-            return _external_only_undo(ext)
+        if not dry_run:
+            ext = _undo_pending_external_backup(root)
+            if ext.get("ok"):
+                return _external_only_undo(ext)
         return {"ok": False, "detail": "No checkpoints have been recorded yet."}
     head = _find_entry(data, data.get("head_id") or "")
     if head is None:
@@ -2694,10 +3821,11 @@ def undo_last_run(root, force: bool = False, selective: bool = False,
         # BUG-019: revert a pending external backup even when a moved git HEAD
         # blocks the workspace undo -- the external file sits outside the repo,
         # so restoring its preimage never clobbers git history.
-        ext = _undo_pending_external_backup(root)
-        if ext.get("ok"):
-            return _external_only_undo(
-                ext, note=f"workspace undo skipped: {git_warning}")
+        if not dry_run:
+            ext = _undo_pending_external_backup(root)
+            if ext.get("ok"):
+                return _external_only_undo(
+                    ext, note=f"workspace undo skipped: {git_warning}")
         return {
             "ok": False,
             "detail": git_warning,
@@ -2713,44 +3841,154 @@ def undo_last_run(root, force: bool = False, selective: bool = False,
                       else str(head_entry.get("id")))
         else:
             target = str(head_entry.get("parent_id") or head_entry.get("id"))
-        own = _selective_undo_files(root, head_entry, target)
-        if not own:
-            ext = _undo_pending_external_backup(root)
-            if ext.get("ok"):
-                return _external_only_undo(ext)
-            return {"ok": False,
-                    "detail": "No run-modified files recorded to selectively "
-                              "undo."}
         head_id = str(head_entry.get("id") or "")
-        head_map = _checkpoint_snapshot_map(root, head_id)
-        live = dict(iter_workspace_files(root))
-        changed = _changed_paths(head_map, live)
-        own_set = set(own)
-        own_drift = sorted(rel for rel in changed if rel in own_set)
-        external = sorted(rel for rel in changed if rel not in own_set)
-        if own_drift and not force:
-            listed = ", ".join(own_drift[:5])
-            more = (f" (+{len(own_drift) - 5} more)"
-                    if len(own_drift) > 5 else "")
-            detail = (f"the working tree changed since that run in file(s) it "
-                      f"also edited ({listed}{more}) -- undo would overwrite "
-                      "your manual edits.")
-            ext = _undo_pending_external_backup(root)
-            if ext.get("ok"):
-                return _external_only_undo(
-                    ext, note=f"workspace undo skipped: {detail}")
+        if not target:
+            target = head_id
+        for cid in [c for c in dict.fromkeys((target, head_id)) if c]:
+            ok_snap, reason = _verify_checkpoint_for_undo(root, cid)
+            if not ok_snap:
+                return {
+                    "ok": False,
+                    "code": "stale_checkpoint",
+                    "stale_checkpoint": cid,
+                    "detail": (f"checkpoint {cid!r} is stale or damaged: "
+                               f"{reason}"),
+                    "hint": ("The checkpoint snapshot must be intact before "
+                             "undo. Nothing was modified; repair the "
+                             "checkpoint store."),
+                    "recoverable": True,
+                    "clobber": True,
+                }
+        try:
+            head_map = _checkpoint_snapshot_map(root, head_id)
+            target_map = _checkpoint_snapshot_map(root, target)
+        except (CheckpointError, OSError, ValueError) as exc:
             return {
                 "ok": False,
-                "detail": detail,
+                "code": "stale_checkpoint",
+                "stale_checkpoint": head_id or target,
+                "detail": f"checkpoint snapshot is unreadable: {exc}",
+                "hint": "Nothing was modified; repair the checkpoint store.",
+                "recoverable": True,
                 "clobber": True,
-                "own_drift": own_drift,
-                "hint": "pass --force to revert anyway, or `pedacito checkout` "
-                        "to restore a chosen checkpoint.",
             }
-        result = restore_checkpoint(root, target, files=own)
+        store = _recovery_store(root)
+        recs, claimed, err = _checkpoint_effect_records(
+            root, head_entry, store)
+        if err:
+            return _plan_error_result(
+                "ambiguous_effect", err,
+                extra={"undone_to": target, "from": head_id,
+                       "from_label": str(head_entry.get("label") or "")})
+        auth_conflicts: list[dict] = []
+        entries: list[dict] = []
+        if claimed:
+            entries, auth_conflicts, err_code, err_detail = \
+                _collapse_effect_records_to_entries(
+                    root, store, [(head_entry, recs)])
+            if err_code:
+                return _plan_error_result(
+                    err_code, err_detail,
+                    extra={"undone_to": target, "from": head_id,
+                           "from_label": str(head_entry.get("label") or "")})
+            own = sorted({
+                str(r.get("path") or "") for r in recs
+                if str(r.get("path") or "").strip()})
+            if not entries and not auth_conflicts:
+                return {
+                    "ok": False,
+                    "code": "no_changes",
+                    "detail": ("No accepted run-modified files recorded to "
+                               "selectively undo."),
+                }
+        else:
+            recorded = head_entry.get("files_changed")
+            if not isinstance(recorded, list):
+                return {
+                    "ok": False,
+                    "code": "unproven_ownership",
+                    "clobber": True,
+                    "recoverable": True,
+                    "detail": ("This legacy checkpoint has no recorded "
+                               "ownership proof (files_changed/accepted "
+                               "effects), so selective undo cannot justify "
+                               "overwriting any file."),
+                    "hint": ("Use a full checkpoint restore (`pedacito "
+                             "checkout`) to inspect or restore a specific "
+                             "state, or reconcile the files manually. "
+                             "Nothing was modified."),
+                }
+            own = _selective_undo_files(root, head_entry, target)
+            if not own:
+                if not dry_run:
+                    ext = _undo_pending_external_backup(root)
+                    if ext.get("ok"):
+                        return _external_only_undo(ext)
+                return {"ok": False,
+                        "detail": "No run-modified files recorded to "
+                                  "selectively undo."}
+            entries, err_code, err_detail = _legacy_reversal_entries(
+                root, target_map, head_map, own)
+            if err_code:
+                return _plan_error_result(
+                    err_code, err_detail,
+                    extra={"undone_to": target, "from": head_id,
+                           "from_label": str(head_entry.get("label") or "")})
+
+        if auth_conflicts:
+            external = _collect_external_paths(
+                root, own, head_map, target_map)
+            plan = {
+                "ok": False, "entries": [], "conflicts": auth_conflicts,
+                "already_applied": [], "external": external,
+                "owned_paths": own,
+            }
+        else:
+            plan = _plan_reversal(
+                root, entries, owned_paths=own,
+                latest_map=head_map, target_map=target_map, force=force)
+        if not plan["ok"]:
+            conflicts = list(plan.get("conflicts") or [])
+            paths = [str(c.get("path") or "") for c in conflicts]
+            kinds = sorted({str(c.get("code") or "") for c in conflicts})
+            code = "staged_overlap" if kinds == ["staged_overlap"] \
+                else "overlap_conflict"
+            listed = ", ".join(paths[:5])
+            more = f" (+{len(paths) - 5} more)" if len(paths) > 5 else ""
+            detail = (
+                f"the working tree changed since that run in file(s) it "
+                f"also edited or overlaps the reversal ({listed}{more}) -- "
+                "undo would overwrite your manual edits.")
+            return {
+                "ok": False,
+                "code": code,
+                "clobber": True,
+                "conflict": True,
+                "conflicts": conflicts,
+                "conflict_paths": paths,
+                "detail": detail,
+                "hint": ("pass --force to revert anyway, re-run with "
+                         "--selective to keep external edits, or `pedacito "
+                         "checkout` to restore a chosen checkpoint."),
+                "recoverable": True,
+                "own_drift": [p for p in paths if p in set(own)],
+                "preserved_external": list(plan.get("external") or []),
+                "undone_to": target,
+                "from": head_id,
+            }
+        if dry_run:
+            return _preview_from_plan(
+                plan, mode="selective", target_id=target,
+                latest_id=head_id, head_entry=head_entry, own_paths=own)
+        op_id = (f"last-run-undo:{head_id}:{target}:"
+                 f"{str(head_entry.get('wal_id') or '')}")
+        result = _apply_reversal_plan(
+            root, plan, operation_id=op_id, root_task_id="",
+            target_id=target, latest_id=head_id,
+            head_entry=head_entry, force=force)
+        if not result.get("ok"):
+            return result
         result["selective"] = True
-        result["preserved_external"] = external
-        result["undone_to"] = target
         result["from"] = head_id
         result["from_label"] = str(head_entry.get("label") or "")
         ext = _undo_pending_external_backup(root)
@@ -2771,10 +4009,11 @@ def undo_last_run(root, force: bool = False, selective: bool = False,
         if warning and not force:
             # BUG-019: same as the git-HEAD case -- the external file is outside
             # the repo, so reverting it never clobbers in-repo workspace changes.
-            ext = _undo_pending_external_backup(root)
-            if ext.get("ok"):
-                return _external_only_undo(
-                    ext, note=f"workspace undo skipped: {warning}")
+            if not dry_run:
+                ext = _undo_pending_external_backup(root)
+                if ext.get("ok"):
+                    return _external_only_undo(
+                        ext, note=f"workspace undo skipped: {warning}")
             return {
                 "ok": False,
                 "detail": warning,
@@ -2784,10 +4023,15 @@ def undo_last_run(root, force: bool = False, selective: bool = False,
                         "checkout` to restore a chosen checkpoint.",
             }
         target = str(head_entry.get("parent_id") or head_entry.get("id"))
-    result = restore_checkpoint(root, target)
+    result = restore_checkpoint(root, target, dry_run=dry_run)
     result["undone_to"] = target
     result["from"] = str(head_entry.get("id") or "")
     result["from_label"] = str(head_entry.get("label") or "")
+    if dry_run:
+        result["dry_run"] = True
+        result["preserved_external"] = list(
+            result.get("preserved_external") or [])
+        return result
     # WP-8501: revert the most recent approved external file edit in the same
     # step, so a broken host-app config is fixed by the one `/undo`.
     ext = _undo_pending_external_backup(root)

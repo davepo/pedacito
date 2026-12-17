@@ -32,6 +32,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 _SHA256_RE_LEN = 64
+_UNSET = object()
 
 # Upper bound on the process-local FileLock registry. A long-lived process that
 # touches many distinct lock files must not grow `_states` without bound; idle
@@ -1358,6 +1359,356 @@ class RecoveryStore:
         """Convenience bridge to the checkpoint multi-run root-task undo."""
         from . import checkpoints
         return checkpoints.undo_root_task(root, root_task_id, **kwargs)
+
+    # -- accepted workspace effects (WP00) --------------------------------
+    @property
+    def accepted_effects_dir(self) -> Path:
+        """Durable directory of accepted workspace-effect records.
+
+        Each record binds one accepted file operation (create/modify/delete)
+        to a task/run/checkpoint acceptance identity, the exact pre/post
+        image digests, and content-addressed blobs in this store.  Reversal
+        plans use these records as the sole ownership authority: a file that
+        is not named by an accepted-effect record is never overwritten by a
+        selective undo.
+        """
+        return self.root / "accepted_effects"
+
+    def _accepted_effect_path(self, effect_id: str) -> Path:
+        key = str(effect_id or "").strip()
+        if not key:
+            raise ValueError("effect_id is required")
+        return self.accepted_effects_dir / (
+            sha256_bytes(key.encode("utf-8")) + ".json")
+
+    def _read_accepted_effect_path(self, path: Path) -> dict | None:
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return None
+        try:
+            rec = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError("accepted effect record is corrupt") from exc
+        return rec if isinstance(rec, dict) else None
+
+    def _write_accepted_effect_locked(self, rec: dict) -> None:
+        path = self._accepted_effect_path(str(rec.get("effect_id") or ""))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = (json.dumps(rec, sort_keys=True, ensure_ascii=False,
+                              indent=1, default=str) + "\n").encode("utf-8")
+        fd, tmp = tempfile.mkstemp(
+            prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+            _fsync_dir(path.parent)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _effect_norm_path(self, rel, workspace_root=None) -> str:
+        root = workspace_root
+        if root is None and self.root.name == "recovery" \
+                and self.root.parent.name == ".pedacito":
+            root = self.root.parent.parent
+        if root is not None:
+            try:
+                return self._norm_target_rel(Path(root).resolve(), rel)
+            except ValueError:
+                raise
+        raw = str(rel or "").replace("\\", "/").strip()
+        while raw.startswith("./"):
+            raw = raw[2:]
+        parts = [p for p in raw.split("/") if p not in ("", ".")]
+        if (not raw or raw.startswith("/") or (len(raw) >= 2 and raw[1] == ":")
+                or not parts or ".." in parts):
+            raise ValueError(f"unsafe accepted effect path: {rel!r}")
+        return "/".join(parts)
+
+    def _effect_image(self, data, *, exists=None, sha=None,
+                      workspace_root=None, path="") -> dict:
+        if isinstance(data, dict):
+            if data.get("exists") is False:
+                return {"exists": False, "sha256": None, "size": 0,
+                        "blob": None}
+            for key in ("bytes", "data", "content", "text", "value"):
+                if key in data and data.get(key) is not None:
+                    return self._effect_image(
+                        data.get(key), exists=True, sha=None,
+                        workspace_root=workspace_root, path=path)
+            d_sha = (data.get("sha256") or data.get("sha")
+                     or data.get("blob"))
+            if d_sha:
+                return self._effect_image(
+                    _UNSET, exists=True, sha=d_sha,
+                    workspace_root=workspace_root, path=path)
+            if data.get("exists") is True:
+                return {"exists": True, "sha256": None, "size": 0,
+                        "blob": None}
+            return {"exists": False, "sha256": None, "size": 0, "blob": None}
+        if data is _UNSET:
+            if exists is False:
+                return {"exists": False, "sha256": None, "size": 0,
+                        "blob": None}
+            if sha:
+                digest = str(sha)
+                if not is_sha256(digest):
+                    raise ValueError(f"invalid accepted effect digest {sha!r}")
+                try:
+                    size = self.object_path(digest).stat().st_size
+                except OSError:
+                    size = 0
+                return {"exists": True, "sha256": digest, "size": size,
+                        "blob": digest}
+            if exists is None and sha is None:
+                return {"exists": False, "sha256": None, "size": 0,
+                        "blob": None}
+            return {"exists": bool(exists), "sha256": None, "size": 0,
+                    "blob": None}
+        if data is None:
+            return {"exists": False, "sha256": None, "size": 0, "blob": None}
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        elif isinstance(data, (bytearray, memoryview)):
+            data = bytes(data)
+        if not isinstance(data, (bytes,)):
+            raise TypeError("effect image must be bytes, str or None")
+        digest = self.put(data)
+        return {"exists": True, "sha256": digest, "size": len(data),
+                "blob": digest}
+
+    def record_accepted_effect(
+        self,
+        path: str,
+        *,
+        before=_UNSET,
+        after=_UNSET,
+        before_bytes=_UNSET,
+        after_bytes=_UNSET,
+        before_exists=None,
+        before_sha=None,
+        after_exists=None,
+        after_sha=None,
+        operation: str = "",
+        task_id: str = "",
+        run_id: str = "",
+        root_task_id: str = "",
+        acceptance_id: str = "",
+        acceptance_type: str = "checkpoint",
+        checkpoint_id: str = "",
+        effect_id: str = "",
+        sequence: int = 0,
+        hunk=None,
+        metadata: dict | None = None,
+        workspace_root=None,
+        status: str = "accepted",
+    ) -> dict:
+        """Durably record one accepted workspace effect and return it.
+
+        The record carries task/run identity (``task_id``, ``run_id``,
+        ``root_task_id``), acceptance identity (``acceptance_id``,
+        ``acceptance_type``, ``checkpoint_id``), the normalised ``path`` and
+        ``operation``, and exact pre/post images.  Image bytes live in the
+        content-addressed blob store and the record stores their SHA-256,
+        size, existence and blob key, so playback can verify exact bytes.
+        """
+        rel = self._effect_norm_path(path, workspace_root=workspace_root)
+        b_data = before_bytes if before_bytes is not _UNSET else before
+        a_data = after_bytes if after_bytes is not _UNSET else after
+        if (b_data is _UNSET and a_data is _UNSET
+                and isinstance(hunk, dict)):
+            for key in ("before", "before_bytes", "before_text",
+                        "before_content", "preimage", "pre_image", "pre",
+                        "old_text", "old", "original"):
+                if key in hunk:
+                    b_data = hunk.get(key)
+                    break
+            for key in ("after", "after_bytes", "after_text",
+                        "after_content", "postimage", "post_image", "post",
+                        "new_text", "new", "revised"):
+                if key in hunk:
+                    a_data = hunk.get(key)
+                    break
+            if b_data is _UNSET and hunk.get("before_exists") is False:
+                b_data = None
+            if a_data is _UNSET and hunk.get("after_exists") is False:
+                a_data = None
+            if b_data is _UNSET and hunk.get("before_sha"):
+                before_sha = hunk.get("before_sha")
+            if a_data is _UNSET and hunk.get("after_sha"):
+                after_sha = hunk.get("after_sha")
+        before_img = self._effect_image(
+            b_data, exists=before_exists, sha=before_sha,
+            workspace_root=workspace_root, path=rel)
+        after_img = self._effect_image(
+            a_data, exists=after_exists, sha=after_sha,
+            workspace_root=workspace_root, path=rel)
+        op = str(operation or "").strip().lower().replace("-", "_")
+        if not op:
+            if before_img.get("exists") and after_img.get("exists"):
+                op = "modify"
+            elif after_img.get("exists"):
+                op = "create"
+            elif before_img.get("exists"):
+                op = "delete"
+            else:
+                op = "noop"
+        eid = str(effect_id or "").strip()
+        now = time.time()
+        if not eid:
+            seed = (f"{acceptance_id or checkpoint_id or run_id}:{run_id}:"
+                    f"{rel}:{sequence}:{time.time_ns()}:{os.getpid()}")
+            eid = "ae_" + sha256_bytes(seed.encode("utf-8"))[:24]
+        rec = {
+            "schema_version": 1,
+            "effect_id": eid,
+            "kind": "accepted_effect",
+            "status": str(status or "accepted"),
+            "path": rel,
+            "operation": op,
+            "op": op,
+            "task_id": str(task_id or ""),
+            "run_id": str(run_id or ""),
+            "root_task_id": str(root_task_id or ""),
+            "acceptance_id": str(acceptance_id or checkpoint_id or ""),
+            "acceptance_type": str(acceptance_type or "checkpoint"),
+            "checkpoint_id": str(checkpoint_id or ""),
+            "sequence": int(sequence or 0),
+            "before": before_img,
+            "after": after_img,
+            "before_exists": bool(before_img.get("exists")),
+            "before_sha": before_img.get("sha256"),
+            "after_exists": bool(after_img.get("exists")),
+            "after_sha": after_img.get("sha256"),
+            "pre_sha": before_img.get("sha256"),
+            "post_sha": after_img.get("sha256"),
+            "pre_image": dict(before_img),
+            "post_image": dict(after_img),
+            "hunk": copy.deepcopy(hunk) if hunk is not None else None,
+            "metadata": copy.deepcopy(dict(metadata or {})),
+            "created_at": now,
+            "updated_at": now,
+        }
+        with self.lock:
+            existing = self._read_accepted_effect_path(
+                self._accepted_effect_path(eid))
+            if isinstance(existing, dict):
+                rec["created_at"] = existing.get("created_at", now)
+            self._write_accepted_effect_locked(rec)
+        return copy.deepcopy(rec)
+
+    def get_accepted_effect(self, effect_id: str) -> dict | None:
+        eid = str(effect_id or "").strip()
+        if not eid:
+            return None
+        try:
+            rec = self._read_accepted_effect_path(
+                self._accepted_effect_path(eid))
+        except ValueError:
+            rec = None
+        return copy.deepcopy(rec) if isinstance(rec, dict) else None
+
+    def list_accepted_effects(
+        self,
+        *,
+        task_id: str = "",
+        run_id: str = "",
+        root_task_id: str = "",
+        acceptance_id: str = "",
+        checkpoint_id: str = "",
+        path: str = "",
+        status: str = "",
+        strict: bool = False,
+    ) -> list[dict]:
+        out: list[dict] = []
+        if not self.accepted_effects_dir.is_dir():
+            return out
+        want_path = ""
+        if path:
+            try:
+                want_path = self._effect_norm_path(path)
+            except ValueError:
+                want_path = str(path).replace("\\", "/")
+        for p in sorted(self.accepted_effects_dir.glob("*.json")):
+            try:
+                rec = self._read_accepted_effect_path(p)
+            except ValueError:
+                if strict:
+                    raise
+                continue
+            if not isinstance(rec, dict):
+                continue
+            if task_id and str(rec.get("task_id") or "") != str(task_id):
+                continue
+            if run_id and str(rec.get("run_id") or "") != str(run_id):
+                continue
+            if root_task_id and str(rec.get("root_task_id") or "") != str(root_task_id):
+                continue
+            if checkpoint_id and str(rec.get("checkpoint_id") or "") != str(checkpoint_id):
+                continue
+            if acceptance_id and str(rec.get("acceptance_id") or "") != str(acceptance_id):
+                continue
+            if path and str(rec.get("path") or "") != want_path:
+                continue
+            if status and str(rec.get("status") or "") != str(status):
+                continue
+            out.append(copy.deepcopy(rec))
+        out.sort(key=lambda r: (int(r.get("sequence") or 0),
+                                float(r.get("created_at") or 0.0),
+                                str(r.get("effect_id") or "")))
+        return out
+
+    def accepted_effects(self, **kwargs) -> list[dict]:
+        return self.list_accepted_effects(**kwargs)
+
+    load_accepted_effect = get_accepted_effect
+    accepted_effect_record = get_accepted_effect
+    accepted_effect_records = accepted_effects
+
+    def accepted_effects_for_checkpoint(self, checkpoint_id: str,
+                                        **kwargs) -> list[dict]:
+        return self.list_accepted_effects(
+            checkpoint_id=str(checkpoint_id or ""), **kwargs)
+
+    def accepted_effects_for_run(self, run_id: str,
+                                 **kwargs) -> list[dict]:
+        return self.list_accepted_effects(
+            run_id=str(run_id or ""), **kwargs)
+
+    def accepted_effects_for_task(self, task_id: str,
+                                  **kwargs) -> list[dict]:
+        return self.list_accepted_effects(
+            task_id=str(task_id or ""), **kwargs)
+
+    def verify_accepted_effect(self, rec: dict) -> tuple[bool, str]:
+        """Verify both image blobs of one accepted-effect record."""
+        if not isinstance(rec, dict):
+            return False, "accepted effect record is not an object"
+        for side in ("before", "after"):
+            img = rec.get(side)
+            exists = rec.get(f"{side}_exists")
+            sha = rec.get(f"{side}_sha")
+            if isinstance(img, dict):
+                if "exists" in img:
+                    exists = img.get("exists")
+                if img.get("sha256") is not None:
+                    sha = img.get("sha256")
+            if exists:
+                if not is_sha256(sha):
+                    return False, f"accepted effect has no valid {side} digest"
+                if not self.verify(sha):
+                    return False, (f"accepted effect {side} image is missing "
+                                   "or failed its integrity check")
+        return True, ""
 
     def verify_manifest(
         self,
