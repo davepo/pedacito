@@ -6,6 +6,7 @@ import { html, useCallback, useEffect, useMemo, useRef, useState } from '../vend
 import { $, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, btwClose, btwToggle, buildIndex, callSettings, captureComposerOrigin, clearScopedDraft, composerHeightNow, consumeCancelledAttachNotice, copyText, currentScope, dismissUpdateReminder, dragComposer, emit, h, handleSideCommand, helpToggle, imageGenDialog, isComposerOriginMatch, isNewerVersion, isReminderDismissed, job, jobActive, lsSet, md, opt, refreshState, registerPendingAttach, retrySteer, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setView, stop, stopButtonLabel, stopButtonTitle, switchToTaskMode, toggleComposer, unregisterPendingAttach, useForceStopReady, writeDraft } from '../app.js';
 import { AGENT_ACTIVE, CHILD_ACTIVE, agentsDialog, childStatusLabel, inspectChildDialog } from './agents.js';
 import { securityPreflight } from './dialogs.js';
+import { composerControl, RunControls } from './controls.js';
 import { decide, reloadReview } from './review.js';
 import { openProject, refreshLiveAgents, startNewProject, startRun } from './workspace.js';
 
@@ -1752,11 +1753,11 @@ async function queuePrompt() {
       payload.options.allow_truncate = true;
     }
     const rawText = payload.text;
-    const j = await queueEndpoint('enqueue', payload);
+    const j = await (composerControl('queue_next', payload) || queueEndpoint('enqueue', payload));
     if (!j || !j.ok) { PDC.toast((j && j.detail) || 'Could not queue the prompt.', true); return; }
     if (j.item && j.item.id) RT.rawQueueTexts.set(j.item.id, rawText);
-    clearScopedDraft(capturedScope);
     if (RT.sessionEpoch === capturedEpoch && RT.composerRev === capturedRev) {
+      clearScopedDraft(capturedScope);
       S.drafts[S.mode] = '';
       if (inputEl) inputEl.value = '';
       S.attachments = [];
@@ -1852,6 +1853,7 @@ function PromptQueueDrawer() {
              onDragOver=${(e) => { e.preventDefault(); }}
              onDrop=${(e) => { e.preventDefault(); const src = queueDragItemId; queueDragItemId = null; if (src && q.id && src !== q.id) { queueEndpoint('reorder', { item_id: src, index: i }).then((j) => { if (j && !j.ok) PDC.toast(j.detail || 'Could not reorder the queue.', true); refreshState(); }); } }}>
           <span class="queue-mode">${q.mode || 'task'}</span>
+          ${q.held ? html`<span class="tag warn">Stopped · edit to requeue</span>` : null}
           ${((q.options && q.options.plan_only) || q.plan_only) ? html`<span class="tag warn queue-plan-only" title=${PDC.t('gui.queue.plan_only_title', null, 'plan only \u2014 writes the checklist, changes no files')}>${PDC.t('gui.queue.plan_only', null, 'plan only')}</span>` : null}
           <span class="queue-text" title=${q.text}>${q.text}</span>
           ${(q.attachments && q.attachments.length) ? html`<span class="muted small-text">\uD83D\uDCCE ${q.attachments.length}</span>` : null}
@@ -2544,12 +2546,29 @@ function installKeyboardInsetHandlers() {
 function Composer() {
   const s = S.status, j = job(), m = MODES[S.mode] || MODES['auto-route'];
   const taRef = useRef(null);
+  const editor = useRef(null);
   const dragDepthRef = useRef(0);
   const composingRef = useRef(false);
   const histRef = useRef({ index: -1, savedDraft: '' });
   const [menuOpen, setMenuOpen] = useState(false);
   const forceStopReady = useForceStopReady(j);
   useEffect(() => installKeyboardInsetHandlers(), []);
+  // A reconnect or profile refresh can remount a toolbar. Restore the same
+  // editor only, never overwrite a newer draft or steal focus from a dialog.
+  useEffect(() => {
+    const el = taRef.current, saved = editor.current;
+    if (!el || !saved || saved.epoch !== RT.sessionEpoch || saved.mode !== S.mode ||
+        saved.text !== (S.drafts[S.mode] || '') || composingRef.current) return;
+    if (el.value !== saved.text) el.value = saved.text;
+    if (document.activeElement === document.body && saved.focused) el.focus({ preventScroll: true });
+    if (document.activeElement === el) el.setSelectionRange(saved.start, saved.end, saved.direction);
+  }, [s.profile, S.connLost]);
+  const rememberEditor = (e) => {
+    const el = e.target;
+    editor.current = { epoch: RT.sessionEpoch, mode: S.mode, text: el.value,
+      start: el.selectionStart, end: el.selectionEnd, direction: el.selectionDirection,
+      focused: document.activeElement === el };
+  };
   useEffect(() => {
     loadSlashCommands(true);
   }, [s.root]);
@@ -2731,6 +2750,7 @@ function Composer() {
            if (e.dataTransfer && e.dataTransfer.files.length) attachFiles(e.dataTransfer.files);
          }}>
       <${PromptQueueDrawer} />
+      <${RunControls} key=${S.activeSessionId} turn=${j && j.id} />
       ${S.btw.open ? html`<${BtwOverlay} />` : null}
       <div class="composer-resizer"
            title="Drag to resize composer (double-click to toggle expand/compact)"
@@ -2881,12 +2901,14 @@ function Composer() {
           <button class="pin-clear" title="unpin everything" onClick=${clearPinned}>clear</button>
         </div>` : null}
       <textarea id="input" rows="3" spellcheck="true" ref=${taRef}
+                onselect=${rememberEditor} onkeyup=${rememberEditor} onfocus=${rememberEditor}
                 placeholder=${j ? (steerable ? PDC.t('gui.composer.steer_ph', null, 'Type a note to steer the model (Enter)\u2026') : PDC.t('gui.composer.queue_ph', null, 'Type a follow-up to queue (Enter)\u2026')) : PDC.t('gui.mode.' + S.mode + '.ph', null, m.ph)}
                 disabled=${!!(j && j.cancelled && !forceStopReady)}
                 onpaste=${handlePromptPaste}
                 oncompositionstart=${() => { composingRef.current = true; }}
                 oncompositionend=${() => { composingRef.current = false; }}
                 oninput=${(e) => {
+                  rememberEditor(e);
                   histRef.current.index = -1;
                   S.drafts[S.mode] = e.target.value;
                   if (S.ui && S.ui.delegationPreflight) S.ui.delegationPreflight = null;
@@ -2897,6 +2919,7 @@ function Composer() {
                   const rb = $('refineBtn');
                   if (rb) rb.disabled = S.ui.refining || !e.target.value.trim(); }}
                 onclick=${(e) => {
+                  rememberEditor(e);
                   requestContextSuggest(e.target.value, e.target.selectionStart);
                   requestSlashSuggest(e.target.value, e.target.selectionStart);
                 }}
@@ -3044,10 +3067,12 @@ function Composer() {
           <b>${PDC.t('gui.post_edit_verify', null, 'Post-edit verify')}</b>
         </label>
         <span class="grow muted small-text" id="sendHint">${steerable ? PDC.t('gui.composer.steer_hint', null, 'delivered at the next lookup step') : ''}</span>
+        ${steerable ? html`<button class="small" disabled=${S.ui.steeringBusy}
+              onClick=${() => send()}>Steer now</button>` : null}
         ${j ? html`<button id="queueBtn" class="ghost"
               title=${PDC.t('gui.queue.queue_title', null, 'queue this follow-up prompt to run after the current job finishes')}
               disabled=${!!(j && j.cancelled && !forceStopReady)}
-              onClick=${queuePrompt}>${PDC.t('gui.queue.queue', null, 'Queue')}</button>` : null}
+              onClick=${queuePrompt}>Queue next</button>` : null}
         ${(() => {
           const preflightBusy = !j && !!S.ui.preflightBusy;
           const sendSem = j ? stopButtonLabel(j, forceStopReady)

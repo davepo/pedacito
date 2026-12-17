@@ -805,11 +805,23 @@ def apply_edits_atomic(root: Path, edits: list[Edit], *, backup: bool = True,
     # entire recover -> validate -> prepare -> commit -> finish sequence so two
     # concurrent threads or processes can never roll back each other's in-flight
     # transaction mid-commit.
+    from ..steering import ControlInbox
+    inbox = getattr(cfg, "_steer", None)
+    if isinstance(inbox, ControlInbox):
+        inbox.checkpoint()
     with journal_mod._atomic_lock(root_resolved):
-        return _apply_edits_atomic_locked(
+        results = _apply_edits_atomic_locked(
             root, root_resolved, edits, backup=backup, backup_dir=backup_dir,
             cfg=cfg, allowlist=allowlist, expected_sha256=expected_sha256,
             allow_whole_file=allow_whole_file, journal_mod=journal_mod)
+    # Park outside the WAL lock; preserve committed results on Stop.
+    if isinstance(inbox, ControlInbox):
+        from ..llm import CancelledError
+        try:
+            inbox.checkpoint()
+        except CancelledError:
+            pass
+    return results
 
 
 def _apply_edits_atomic_locked(

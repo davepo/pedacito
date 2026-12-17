@@ -7,6 +7,7 @@
 // open dropdowns survive live updates. Model-written text always becomes
 // vnodes / text, never innerHTML.
 import { html, render, useState, useEffect, useRef, useMemo, useCallback } from './vendor.js';
+import { composerControl } from './views/controls.js';
 
 import { ALLOWED_IMAGE_MIMES, AssistantMsg, Composer, FoldMsg, Hello, MAX_COMPOSE_TEXT_CHARS, MAX_GUI_BODY_BYTES, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_ATTACH_BYTES, MessageList, MessageView, OptField, QuestionCard, ReviewCard, SystemMsg, UserMsg, askScratchpadProjectChoice, askTruncatedInputDecision, attachFiles, clearContextSuggest, composeTextPreview, confirmAiSummaries, contextMention, ctxSuggestTimer, estimateJsonBytes, handlePromptPaste, hasRedactedPlaceholder, inputEl, insertPinned, looksLikeScratchpadEdit, makeImageThumb, openRulesDialog, profileSupportsVision, refinePrompt, removePinned, requestContextSuggest, restoreRedactedQueueText, stick, toggleCreative, undoRefine, wireAttachmentItem } from './views/chat.js';
 import { ActivityPane, CalibrationBadge, InterleavedFeed, LlmHeartbeat, PlanPane, TelemetryBar, actParts, applyPlanPayload, calChoicesTip, ilvBrief, loadPlan, loadPromptReport, planEdit, savePlan, tuneTip } from './views/plan.js';
@@ -1475,15 +1476,15 @@ function deliverSteer(text) {
   const capturedRev = RT.composerRev;
   S.ui.steeringBusy = true;
   emit();
-  return PDC.api('/api/steer', { text: text }).then((r) => {
+  return (composerControl('steer', { text }) || PDC.api('/api/steer', { text: text })).then((r) => {
     if (r && r.ok) {
-      clearScopedDraft(capturedScope);
       if (RT.sessionEpoch === capturedEpoch && RT.composerRev === capturedRev) {
+        clearScopedDraft(capturedScope);
         S.drafts[S.mode] = '';
         if (inputEl) inputEl.value = '';
       }
       S.ui.steerFailure = null;
-      PDC.toast(PDC.t('gui.composer.steer_delivered', null, 'Steering note delivered.'));
+      PDC.toast(r.detail || PDC.t('gui.composer.steer_delivered', null, 'Steering note delivered.'));
       return true;
     }
     const detail = (r && r.detail) || PDC.t('gui.composer.steer_failed', null, 'Steering note was not delivered.');

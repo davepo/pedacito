@@ -893,9 +893,14 @@ def spawn(kind: str, title: str, fn, *, echo=None,
     target_state = (_target_state or
                     (STATE._resolve() if hasattr(STATE, "_resolve") else STATE))
     cancel_parked_rate_limit(str(getattr(target_state, "session_id", "")))
-    job = target_state.begin_job(kind, title)
-    if job is None:
-        return None
+    with target_state.lock:
+        job = target_state.begin_job(kind, title)
+        if job is None:
+            return None
+        if target_state.control is not None and target_state.control.fenced:
+            target_state.control = None
+        job.control = target_state.ensure_control()
+        job.control.start_turn()
     try:
         job._state = target_state
         job._rate_limit_wake = threading.Event()
@@ -955,7 +960,11 @@ def spawn(kind: str, title: str, fn, *, echo=None,
         events_mod.begin_run()
         try:
             try:
+                if job.control.paused:
+                    job.control.worker_boundary(job.cancel_event, finishing=True)
+                    job.control.begin_atomic()
                 fn(job)
+                job.control.worker_boundary(job.cancel_event, finishing=True)
             except KeyboardInterrupt:
                 job.terminal_status = "cancelled"
                 if _owns_state(target_state, job) and job.kind not in ("check", "check_model"):
@@ -1049,6 +1058,7 @@ def spawn(kind: str, title: str, fn, *, echo=None,
         except KeyboardInterrupt:
             pass            # a Stop that arrived after the job body finished
         finally:
+            job.control.end_atomic()
             job.telemetry = _uninterruptible(events_mod.end_run)
             # One canonical terminal outcome (W089): a nonzero Auto exit was
             # already stored on `job.terminal_status` by run_auto; here the
@@ -1226,6 +1236,9 @@ def _drain_queue(target_state, job: Job) -> None:
     if not _owns_state(target_state, job):
         return
     if job.terminal_status != "success":
+        return
+    plane = getattr(job, "control", None)
+    if plane and (plane.fenced or plane.paused):
         return
     nxt = target_state.pop_next_prompt()
     if nxt is not None:
@@ -1611,6 +1624,9 @@ def stop_job(force: bool = False) -> bool:
     with STATE.lock:
         job = STATE.job
         rl = getattr(STATE, "rate_limit", None)
+        if (job and job.active) or (STATE.control and STATE.control.fenced):
+            for prompt in STATE.prompt_queue:
+                prompt["held"] = True
         if isinstance(rl, dict):
             rate_provider = str(rl.get("provider") or "")
         clear_rate = rl is not None
@@ -1624,6 +1640,8 @@ def stop_job(force: bool = False) -> bool:
                         pass
             job = None
         else:
+            if not STATE.ensure_control().fenced:
+                STATE.control.submit({"kind": "cancel"})
             if job.cancelled:
                 cancelled_at = float(getattr(job, "cancelled_at", 0.0) or 0.0)
                 if not force and (not cancelled_at or (now - cancelled_at) < _MANUAL_FORCE_CANCEL_S):
@@ -2346,9 +2364,11 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
     if interactive:
         cfg._interactive = True
         cfg._ask_user = STATE.ask_user
-        if cfg.allow_steering:
-            steering.drain(STATE.steer_queue)
-            cfg._steer = STATE.steer_queue
+    if hasattr(job, "control"):
+        cfg._steer = steering.ControlInbox(
+            job.control, STATE.steer_queue, job.cancel_event)
+    elif interactive and cfg.allow_steering:
+        cfg._steer = STATE.steer_queue
     try:
         if lock:
             try:
@@ -4442,6 +4462,7 @@ def run_task(job: Job, opts: dict) -> None:
             tr = loop.run_task(root, cfg, client, p.agent, idx, task,
                                apply=apply, review=reviewing,
                                images=images or None)
+            job.checkpoint_id = str(getattr(tr, "checkpoint_id", "") or "")
             # Check Stop right after the commit window (R1 cooperative Stop):
             # an atomic batch already in flight finishes safely (never
             # interrupted mid-transaction), but the outcome must be reported

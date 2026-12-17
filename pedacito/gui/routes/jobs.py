@@ -853,6 +853,8 @@ def _run_impl(q, body):
     # gets the same 202, while a busy/refused request is not pinned in time.
     if idem_key and result[0] == 202:
         _idempotency_store(sid, idem_key, result)
+    if result[0] == 202:
+        STATE.retry_request = (jobs.queue_context_fingerprint(STATE), dict(body))
     return result
 
 @post("/api/ask")
@@ -1027,75 +1029,45 @@ def _steer(q, body):
 
 @post("/api/control")
 def _control(q, body):
-    """WP-9316: submit one idempotent control command through the session's
-    control plane and answer with its stable outcome.
-
-    The plane serialises the command against the session's root/attempt/
-    revision and deduplicates by ``command_id``; side effects then run through
-    the existing GUI primitives (``STATE.steer``, ``STATE.enqueue_prompt``,
-    ``jobs.stop_job``) so a steer lands at the next safe step, a queued next
-    prompt never touches the in-flight turn, and a cancel fences the run.
-    """
-    from .. import steering
+    from pedacito import control_ui
     sid, err = gui_core.resolve_post_session(body)
     if err is not None:
         return err
     body = body or {}
-    kind = str(body.get("kind") or "").strip().lower()
-    if kind not in steering.CONTROL_COMMAND_KINDS:
-        return 400, {"ok": False, "detail": "kind is required",
-                     "allowed": list(steering.CONTROL_COMMAND_KINDS)}
-    with gui_core.use_session_scope(sid):
-        plane = STATE.ensure_control()
-        payload = body.get("payload") if isinstance(
-            body.get("payload"), dict) else {}
-        cmd = steering.ControlCommand(
-            kind=kind,
-            command_id=str(body.get("command_id") or ""),
-            root_task_id=str(body.get("root_task_id") or sid),
-            attempt_id=body.get("attempt_id", 1),
-            revision=body.get("revision"),
-            payload=payload,
-            draft=bool(body.get("draft")))
-        # G1/F2: side effects fire only on a fresh, non-duplicate application.
-        # A draft is stored but never executed, and a command_id the plane
-        # already knows is a duplicate ack -- its side effect landed on the
-        # first submit and must never fire twice.
-        known = bool(cmd.command_id) \
-            and plane.result(cmd.command_id) is not None
-        if cmd.draft:
-            result = plane.save_draft(cmd)
-            fresh = False
-        else:
-            result = plane.submit(cmd)
-            fresh = not known
-        if fresh and result.ok:
-            if kind == "steer":
-                note = str(payload.get("note") or payload.get("text")
-                           or "").strip()
-                job = STATE.job
-                cfg = STATE.cfg
-                if (note and job is not None and job.active
-                        and cfg is not None and getattr(cfg, "allow_steering",
-                                                         True)):
-                    STATE.steer(note)
-            elif kind == "queue_next":
-                text = str(payload.get("text") or payload.get("prompt")
-                           or "").strip()
-                if text:
-                    try:
-                        STATE.enqueue_prompt(
-                            text, mode=str(payload.get("mode") or "task"),
-                            pinned=payload.get("pinned"))
-                    except (ValueError, gui_core.QueueFullError):
-                        pass  # queue full: the plane result still stands
-            elif kind == "cancel":
-                jobs.stop_job(force=bool(body.get("force")))
-        status = 200 if result.ok else 409
-        return status, {"ok": bool(result.ok), "session_id": sid,
-                        "status": result.status,
-                        "command_id": result.command_id,
-                        "detail": result.detail, "result": result.to_dict()}
+
+    def enqueue(payload):
+        code, reply = _sessions_routes._sessions_queue_post(
+            sid, {**payload, "action": "enqueue"})
+        if code != 200:
+            raise ValueError(reply["detail"])
+        return reply["item"]
+
+    def retry(strategy):
+        if not STATE.retry_request:
+            return "No task to retry"
+        context, request = STATE.retry_request
+        if context != jobs.queue_context_fingerprint(STATE):
+            return "Project, thread or profile changed; submit a new task"
+        request = dict(request)
+        request.pop("idempotency_key", None)
+        if strategy:
+            text = request.get("text") or request.get("prompt") or ""
+            request["text"] = f"{text}\nRetry strategy: {strategy}"
+        code, reply = _run_impl(q, request)
+        return "" if code == 202 else reply.get("detail") or "Retry unavailable"
+
+    def branch(data):
+        store_id, _ = jobs._active_session_store_ref()
+        if not store_id:
+            return "This conversation has no saved turns to branch from"
+        code, reply = _sessions_routes._sessions_fork(store_id, data)
+        return "" if code == 200 else reply["detail"]
+
+    with gui_core.use_session_scope(sid), STATE.lock:
+        return control_ui.submit(
+            STATE.ensure_control(), sid, body, cfg=STATE.cfg or STATE.global_config(),
+            enqueue=enqueue, branch=branch,
+            cancel=lambda: jobs.stop_job(force=bool(body.get("force"))), retry=retry)
 
 @post("/api/control/snapshot")
 def _control_snapshot(q, body=None):
@@ -1103,9 +1075,21 @@ def _control_snapshot(q, body=None):
     sid, err = gui_core.resolve_post_session(body)
     if err is not None:
         return err
-    with gui_core.use_session_scope(sid):
-        return 200, {"ok": True, "session_id": sid,
-                     "control": STATE.ensure_control().snapshot()}
+    from pedacito import control_ui
+    with gui_core.use_session_scope(sid), STATE.lock:
+        job = STATE.job
+        _, branch = jobs._active_session_store_ref()
+        review = STATE.review
+        state = control_ui.snapshot(
+            STATE.ensure_control(), cfg=STATE.cfg or STATE.global_config(), branch=branch,
+            progress={"phase": job.stream_phase or job.terminal_status or job.kind,
+                      "steps": len(job.tool_timeline)} if job else {},
+            tokens=getattr(job, "live_tokens", 0), queued=len(STATE.prompt_queue),
+            checkpoint=getattr(job, "checkpoint_id", ""),
+            blockers=[getattr(job, "stop_reason", ""), getattr(STATE, "error", "")],
+            approvals=[STATE.pending_permission,
+                       f"Review {review.id}" if review and not review.outcome else None])
+        return 200, {"ok": True, "session_id": sid, "control": state}
 
 @post("/api/answer")
 def _answer(q, body):

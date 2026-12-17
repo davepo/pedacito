@@ -123,6 +123,8 @@ def drain(q) -> list[str]:
     out: list[str] = []
     if q is None:
         return out
+    if isinstance(q, ControlInbox):
+        return q.plane.worker_boundary(q.cancel) + drain(q.inbox)
     while True:
         try:
             out.append(q.get_nowait())
@@ -699,6 +701,13 @@ class ControlPlane:
                  allowed_routes: Any = None,
                  route_validator: Callable[..., Any] | None = None):
         self._lock = threading.RLock()
+        self._changed = threading.Condition(self._lock)
+        self._version = uuid.uuid4().hex
+        self._branch = ""
+        self._checkpoint = ""
+        self._criteria = []
+        self._criteria_diff = {}
+        self._comparison = {}
         self.root_task_id = str(root_task_id or "")
         try:
             self.attempt_id = max(1, int(attempt_id or 1))
@@ -780,6 +789,31 @@ class ControlPlane:
                     pass
 
     # -- boundary signals ----------------------------------------------------
+    def start_turn(self) -> None:
+        """A new worker invalidates commands composed against the last turn."""
+        with self._lock:
+            self._version = uuid.uuid4().hex
+            self.begin_atomic()
+
+    def worker_boundary(self, cancel, *, finishing=False) -> list[str]:
+        """Park the *same* worker between operations, never replay its work."""
+        with self._changed:
+            self.end_atomic()
+            while self._paused and not self.fenced and not cancel.is_set():
+                self._changed.wait(timeout=0.25)
+            if self.fenced or cancel.is_set():
+                from .llm import CancelledError
+                raise CancelledError("Stopped at control boundary")
+            self._flush_locked()
+            if finishing:
+                return []
+            notes = self.take_steering()
+            for h in self.take_hunk_revisions():
+                notes.append(f"Revise only hunk {h['hunk_id']} in {h['file']} "
+                             f"(revision {h['revision']}):\n{h['revised']}")
+            self.begin_atomic()
+            return notes
+
     def begin_atomic(self) -> None:
         """Mark an atomic operation / turn as in flight (no safe step now)."""
         with self._lock:
@@ -821,7 +855,8 @@ class ControlPlane:
             return self._in_flight
 
     # -- submission ----------------------------------------------------------
-    def submit(self, command: ControlCommand | dict[str, Any]) -> ControlResult:
+    def submit(self, command: ControlCommand | dict[str, Any], *,
+               expected_version=None, admit=None) -> ControlResult:
         """Submit one executable command; returns its stable outcome.
 
         A command marked ``draft`` is routed to the draft store and never
@@ -832,9 +867,10 @@ class ControlPlane:
         with self._lock:
             if cmd.draft:
                 return self._store_draft_locked(cmd)
-            return self._submit_executable_locked(cmd)
+            return self._submit_executable_locked(cmd, expected_version, admit)
 
-    def _submit_executable_locked(self, cmd: ControlCommand) -> ControlResult:
+    def _submit_executable_locked(self, cmd: ControlCommand,
+                                  expected_version=None, admit=None) -> ControlResult:
         # 1. unknown kind is refused.
         if cmd.kind not in CONTROL_EXTENDED_KINDS:
             res = self._result_locked(
@@ -867,10 +903,25 @@ class ControlPlane:
                 cmd, "superseded",
                 detail="a newer attempt/revision has already superseded this "
                        "command"))
+        if cmd.kind != "cancel" and expected_version is not None and (
+                expected_version != self._version
+                or cmd.attempt_id != self.attempt_id
+                or cmd.root_task_id != self.root_task_id
+                or _revision_key(cmd.revision) != _revision_key(self.revision)):
+            return self._remember_locked(cmd, self._result_locked(
+                cmd, "superseded", detail="Session changed; refresh before retrying"))
+        if admit is not None and cmd.kind not in ("branch", "retry"):
+            reason = admit(cmd)
+            if reason:
+                return self._remember_locked(cmd, self._result_locked(
+                    cmd, "rejected", detail=reason))
         # 6. supersede older pending commands for the same target.
         self._supersede_pending_locked(cmd)
         # 7. apply.
-        res = self._apply_locked(cmd)
+        res = self._apply_locked(cmd, admit)
+        if res.ok:
+            self._version = uuid.uuid4().hex
+            self._changed.notify_all()
         return self._remember_locked(cmd, res)
 
     # -- drafts (preserved separately from executable requests) -------------
@@ -1162,6 +1213,11 @@ class ControlPlane:
         with self._lock:
             return {
                 "root_task_id": self.root_task_id,
+                "version": self._version,
+                "active_branch": self._branch,
+                "checkpoint_id": self._checkpoint,
+                "criteria_diff": self._criteria_diff,
+                "comparison": self._comparison,
                 "attempt_id": int(self.attempt_id),
                 "revision": self.revision,
                 "paused": self._paused,
@@ -1349,7 +1405,7 @@ class ControlPlane:
                     return "stale approval: revision moved on"
         return ""
 
-    def _apply_locked(self, cmd: ControlCommand) -> ControlResult:
+    def _apply_locked(self, cmd: ControlCommand, admit=None) -> ControlResult:
         if cmd.kind == "approve":
             reason = self._approval_stale_reason_locked(cmd, cmd.payload)
             if reason:
@@ -1416,6 +1472,10 @@ class ControlPlane:
                 return self._result_locked(
                     cmd, "rejected",
                     detail="stale retry: attempt moved on")
+            if admit is not None:
+                reason = admit(cmd)
+                if reason:
+                    return self._result_locked(cmd, "rejected", detail=reason)
             route = cmd.payload.get("route")
             model = str(cmd.payload.get("model")
                         or _route_field(route, "model", "") or "")
@@ -1522,6 +1582,8 @@ class ControlPlane:
 
         if cmd.kind == "branch":
             reason = self._route_rejection_locked(cmd.payload)
+            if not reason and admit is not None:
+                reason = admit(cmd)
             if reason:
                 return self._result_locked(cmd, "rejected", detail=reason)
             checkpoint_id = str(cmd.payload.get("checkpoint_id")
@@ -1538,6 +1600,8 @@ class ControlPlane:
                 "history_preserved": True,
             }
             self._queued_next.append({"kind": "branch", **entry})
+            self._branch = entry["branch"]
+            self._checkpoint = checkpoint_id
             if self._on_apply is not None:
                 try:
                     self._on_apply(cmd)
@@ -1564,6 +1628,10 @@ class ControlPlane:
                             cmd, "rejected",
                             detail="stale criteria version")
                     self._criteria_version = new_v
+                from .session_store import diff_criteria_state
+                criteria = cmd.payload.get("criteria", cmd.payload.get("items", []))
+                self._criteria_diff = diff_criteria_state(self._criteria, criteria)
+                self._criteria = criteria
                 detail = f"criteria version {self._criteria_version} recorded"
             else:
                 raw_v = cmd.payload.get("version",
@@ -1606,9 +1674,10 @@ class ControlPlane:
             diff = {k: {"a": ra.get(k), "b": rb.get(k)}
                     for k in sorted(set(ra) | set(rb))
                     if ra.get(k) != rb.get(k)}
-            self._queued_next.append({
+            self._comparison = {
                 "kind": "comparison", "attempt_a": a, "attempt_b": b,
-                "differences": diff, "command_id": cmd.command_id})
+                "differences": diff, "command_id": cmd.command_id}
+            self._queued_next.append(self._comparison)
             if self._on_apply is not None:
                 try:
                     self._on_apply(cmd)
@@ -1801,6 +1870,38 @@ class ControlPlane:
             except Exception:  # noqa: BLE001 - persistence is best-effort
                 pass
         return res
+
+
+@dataclass
+class ControlInbox:
+    """Per-worker binding; an abandoned worker keeps its own fence."""
+
+    plane: ControlPlane
+    inbox: queue.Queue
+    cancel: threading.Event
+
+    def checkpoint(self):
+        """A non-model boundary must not consume steering notes."""
+        self.plane.worker_boundary(self.cancel, finishing=True)
+        self.plane.begin_atomic()
+
+    def put(self, note):
+        self.inbox.put(note)
+
+    def qsize(self):
+        with self.plane._lock:
+            return (self.inbox.qsize() + len(self.plane._steer_outbox)
+                    + sum(self.plane.command(cid).kind == "steer"
+                          for cid in self.plane._pending))
+
+    def empty(self):
+        return not self.qsize()
+
+    def get_nowait(self):
+        if self.inbox.empty():
+            for note in self.plane.worker_boundary(self.cancel):
+                self.inbox.put(note)
+        return self.inbox.get_nowait()
 
 
 def control_command(data: Any) -> ControlCommand:

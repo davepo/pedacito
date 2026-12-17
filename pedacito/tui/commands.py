@@ -85,6 +85,10 @@ Pedacito TUI commands
                             run forces a probe, reset drops cached measurements
   /model ID                 switch to a model id directly
   /models                   list the active model and configured profiles
+  /control [attach ID|local|status]  inspect session controls and pending commands
+  /control steer TEXT | queue-next TEXT | pause | resume | cancel
+  /control branch NAME CHECKPOINT | compare A B | retry STRATEGY
+  /control revise-hunk ID BASE REPLACEMENT | update-criteria TEXT
   /auto-delegate [on|off]   specialist auto-delegation on/off
                             (/auto-route is the compatibility alias)
   /hybrid [off | PROVIDER MODEL]
@@ -1598,6 +1602,7 @@ class CommandsMixin:
             return
         self._prepare_turn_context(current_turn_id=user_turn_id)
         # Clear staged images once the task is accepted for dispatch.
+        self._retry_task = task
         if self.pending_images:
             self.pending_images.clear()
             self._dirty = True
@@ -1661,6 +1666,7 @@ class CommandsMixin:
                     post_cp = str(getattr(result, "checkpoint_id", "") or "")
                 if pre_cp:
                     self._link_turn_checkpoint(user_turn_id, pre_cp)
+                self._last_checkpoint = post_cp
                 self._record_result(task, result, checkpoint_id=post_cp)
             else:
                 self._record_result(task, result)
@@ -2365,6 +2371,16 @@ class CommandsMixin:
         parts = line[1:].split(None, 1)
         cmd = parts[0].lower() if parts else ""
         arg = parts[1].strip() if len(parts) > 1 else ""
+        if cmd == "control":
+            action, _, text = arg.partition(" ")
+            self._control_action(action or "status", text)
+            return
+        if cmd in ("steer", "queue-next", "pause", "cancel",
+                   "retry", "revise-hunk", "compare") or (
+                cmd == "resume" and not arg and (
+                    self._control_remote or self._local_control().paused)):
+            self._control_action(cmd, arg)
+            return
         if cmd == "btw":
             # Side questions never echo into the coding transcript.
             self._btw_command(arg)
@@ -4354,7 +4370,7 @@ class CommandsMixin:
             if not rest:
                 self._append("Usage: /queue add <text>", "error")
                 return
-            self.queue_add(rest)
+            self._control_action("queue-next", rest, local=True)
             return
         if action in ("edit", "cancel"):
             parts = rest.split(None, 1)
@@ -5743,12 +5759,12 @@ class CommandsMixin:
             return
         self._append("\n".join(lines), "system")
 
-    def _fork(self, arg: str) -> None:
+    def _fork(self, arg: str, *, checkpoint_id: str = "") -> bool:
         from .. import session_store
         parts = str(arg or "").split()
         if not parts:
             self._append("Usage: /fork <branch> [turn_id]", "error")
-            return
+            return False
         branch = parts[0]
         turn_id = parts[1] if len(parts) > 1 else ""
         create_wt = bool(getattr(self.cfg, "session_worktree_per_branch", False))
@@ -5757,10 +5773,10 @@ class CommandsMixin:
                 latest = self._active_store_session(store)
                 if latest is None:
                     self._append("fork: no sessions recorded yet.", "system")
-                    return
+                    return False
                 rec = store.fork_branch(
                     latest.session_id, branch, from_turn_id=turn_id or None,
-                    create_worktree=create_wt)
+                    create_worktree=create_wt, checkpoint_id=checkpoint_id)
                 # DF-013: a fork without an explicit switch left the next turn
                 # on the old branch, so the forked lineage was unreachable.
                 store.switch_branch(latest.session_id, rec.branch_name)
@@ -5768,7 +5784,7 @@ class CommandsMixin:
                 forked_title = latest.title or ""
         except Exception as exc:
             self._append(f"fork: {exc}", "error")
-            return
+            return False
         self._active_session_id = forked_sid
         self._store_sid = forked_sid
         self._store_title = forked_title
@@ -5778,7 +5794,7 @@ class CommandsMixin:
         entry["store_sid"] = forked_sid
         entry["store_title"] = forked_title
         entry["store_branch"] = rec.branch_name
-        if turn_id:
+        if turn_id or checkpoint_id:
             self._load_session_into_transcript(forked_sid, branch_name=rec.branch_name)
         else:
             ctx = self._attach_conversation_context(
@@ -5791,6 +5807,7 @@ class CommandsMixin:
                 self._resume_ctx_from_store = True
         self._append(f"forked and switched to branch {rec.branch_name} "
                      f"(head {rec.head_turn_id or 'none'})", "system")
+        return True
 
     def _branch(self, arg: str) -> None:
         """`/branch [NAME]` (alias `/switch NAME`): list or switch branches."""

@@ -941,6 +941,14 @@ class RenderMixin:
             })
         lease_badge = self._lease_wait_badge()
         queue_badge = self._queue_badge()
+        remote = getattr(self, "_control_remote", "")
+        plane = getattr(self, "_control_planes", {}).get(self._active_session_id)
+        if remote:
+            line2_parts.append({"id": "controls", "text": f"Controls: {remote}",
+                                "priority": 98})
+        elif plane and plane.paused:
+            line2_parts.append({"id": "controls", "text": "Paused · /control resume",
+                                "priority": 98})
         btw_badge = ""
         if self.btw_unread and not self.btw_open:
             btw_tag = "[btw \u2022]"

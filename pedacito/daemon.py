@@ -107,6 +107,7 @@ class QueuedPrompt:
     mode: str = "task"           # "task" | "ask" | "auto" | "explain"
     pinned: list[str] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
+    held: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -114,6 +115,7 @@ class QueuedPrompt:
             "text": self.text,
             "mode": self.mode,
             "pinned": list(self.pinned),
+            "held": self.held,
             "created_at": self.created_at,
         }
 
@@ -520,6 +522,8 @@ class WorkspaceSession:
     # cancel) against the session's root/attempt/revision and answers each with
     # a stable accepted/pending_boundary/applied/rejected/superseded result.
     control: Any = field(default=None, repr=False, compare=False)
+    last_apply: bool = False
+    checkpoint_id: str = ""
 
     @property
     def session_id(self) -> str:
@@ -530,7 +534,8 @@ class WorkspaceSession:
         if self.control is None:
             from . import steering
             self.control = steering.ControlPlane(
-                root_task_id=str(self.budget_root_task_id or self.session_id))
+                root_task_id=str(self.budget_root_task_id or self.session_id),
+                budget_ok=lambda: not _exhausted_budget(self.ctx))
         return self.control
 
     def metadata(self) -> dict[str, Any]:
@@ -624,6 +629,7 @@ class WorkspaceSession:
             for item in self.prompt_queue:
                 if item.item_id == str(item_id):
                     item.text = text
+                    item.held = False
                     return item
         return None
 
@@ -721,7 +727,7 @@ class WorkspaceSession:
     def pop_next_prompt(self) -> QueuedPrompt | None:
         """Atomically pop the head of the queue, or ``None`` when empty."""
         with self._queue_lock:
-            if not self.prompt_queue:
+            if not self.prompt_queue or self.prompt_queue[0].held:
                 return None
             return self.prompt_queue.pop(0)
 
@@ -1712,76 +1718,39 @@ class DaemonServer:
 
     def _control(self, ws: WorkspaceSession,
                  body: dict[str, Any]) -> tuple[int, Any]:
-        """WP-9316: submit one idempotent control command through the session's
-        control plane and answer with its stable outcome.
+        from . import control_ui
 
-        The plane serialises the command against the session's root/attempt/
-        revision and deduplicates by ``command_id``; this handler then applies
-        the command's side effect through the session's existing primitives
-        (steering inbox, prompt queue, cancel) so a steer lands at the next safe
-        step, a queued next prompt never touches the in-flight turn, and a
-        cancel fences the session.
-        """
-        from . import steering
-        body = body if isinstance(body, dict) else {}
-        kind = str(body.get("kind") or "").strip().lower()
-        if kind not in steering.CONTROL_COMMAND_KINDS:
-            return 400, {"ok": False, "error": "kind is required",
-                         "allowed": list(steering.CONTROL_COMMAND_KINDS)}
-        plane = ws.ensure_control()
-        cmd = steering.ControlCommand(
-            kind=kind,
-            command_id=str(body.get("command_id") or ""),
-            root_task_id=str(body.get("root_task_id")
-                             or ws.budget_root_task_id or ws.session_id),
-            attempt_id=body.get("attempt_id", 1),
-            revision=body.get("revision"),
-            payload=body.get("payload") if isinstance(
-                body.get("payload"), dict) else {},
-            draft=bool(body.get("draft")))
-        # G1/F2: side effects fire only on a fresh, non-duplicate application.
-        # A draft is stored but never executed, and a command_id the plane
-        # already knows is a duplicate ack -- its side effect landed on the
-        # first submit and must never fire twice.
-        known = bool(cmd.command_id) \
-            and plane.result(cmd.command_id) is not None
-        if cmd.draft:
-            result = plane.save_draft(cmd)
-            fresh = False
-        else:
-            result = plane.submit(cmd)
-            fresh = not known
-        ws.last_activity = time.time()
-        # Side effects through the session's existing primitives.
-        if fresh and result.ok:
-            if kind == "steer":
-                note = str(cmd.payload.get("note")
-                           or cmd.payload.get("text") or "").strip()
-                cfg = getattr(ws.ctx, "cfg", None)
-                if note and getattr(cfg, "allow_steering", True):
-                    ws.queue_steering(note)
-            elif kind == "queue_next":
-                text = str(cmd.payload.get("text")
-                           or cmd.payload.get("prompt") or "").strip()
-                if text:
-                    try:
-                        ws.enqueue_prompt(
-                            text, mode=str(cmd.payload.get("mode") or "task"),
-                            pinned=cmd.payload.get("pinned"))
-                    except ValueError:
-                        pass  # queue full: the plane result still stands
-            elif kind == "cancel":
-                self._cancel(ws)  # fence the session via the existing cancel
-        status = int(200 if result.ok else 409)
-        return status, {"ok": bool(result.ok), "session_id": ws.session_id,
-                        "status": result.status, "command_id": result.command_id,
-                        "detail": result.detail, "result": result.to_dict()}
+        def enqueue(data):
+            item = ws.enqueue_prompt(data["text"], mode=data.get("mode") or "task",
+                                     pinned=data.get("pinned"))
+            self._emit_queue_updated(ws)
+            return item.to_dict()
+
+        def retry(strategy):
+            if not ws.task or ws.workers:
+                return "No settled task to retry"
+            task = ws.task + (f"\nRetry strategy: {strategy}" if strategy else "")
+            code, reply = self._prompt(ws, {"task": task, "apply": ws.last_apply,
+                                             "client_id": "retry"})
+            return "" if code == 202 else reply["error"]
+
+        with self._lock:
+            ws.last_activity = time.time()
+            return control_ui.submit(ws.ensure_control(), ws.session_id, body or {},
+                                     cfg=ws.ctx.cfg, enqueue=enqueue,
+                                     cancel=lambda: self._cancel(ws), retry=retry)
 
     def _control_snapshot(self, ws: WorkspaceSession) -> tuple[int, Any]:
         """WP-9316: the session's control-plane snapshot (commands + drafts)."""
-        plane = ws.ensure_control()
-        return 200, {"ok": True, "session_id": ws.session_id,
-                     "control": plane.snapshot()}
+        from . import control_ui
+        with self._lock:
+            state = control_ui.snapshot(
+                ws.ensure_control(), cfg=ws.ctx.cfg, tokens=ws.tokens,
+                progress=ws.progress, queued=len(ws.list_prompt_queue()),
+                branch=ws.worktree_branch, checkpoint=ws.checkpoint_id,
+                blockers=[ws.error], approvals=[ws.state if ws.state in (
+                    "waiting_permission", "waiting_review") else None])
+            return 200, {"ok": True, "session_id": ws.session_id, "control": state}
 
     def _queue(self, ws: WorkspaceSession,
                body: dict[str, Any]) -> tuple[int, Any]:
@@ -1955,7 +1924,7 @@ class DaemonServer:
         apply_ = bool(body.get("apply", False))
         client = str(body.get("client_id") or body.get("clientId") or "http")
         with self._lock:
-            if ws.state in _ACTIVE_STATES:
+            if ws.state in _ACTIVE_STATES or ws.workers:
                 return 409, {"error": "session is busy"}
             # WP-9009: while the daemon is quiescing (this root or globally),
             # refuse NEW prompts so a concurrent `quiesce()` cannot be undercut
@@ -1985,6 +1954,10 @@ class DaemonServer:
                       apply_: bool, pinned: list[str] | None = None) -> None:
         """Mark `ws` running and start a worker for `task` (no busy/parallel
         checks: the caller owns admission, e.g. the prompt queue auto-drain)."""
+        if ws.control is not None and ws.control.fenced:
+            ws.control = None
+        ws.ensure_control().start_turn()
+        ws.last_apply = apply_
         ws.task = task
         ws.pinned = [str(p) for p in (pinned or []) if str(p)]
         ws.progress = {"phase": "running", "step": 0,
@@ -2333,14 +2306,12 @@ class DaemonServer:
         bus = ctx.event_bus
         cfg = ctx.cfg
         pins = [str(p) for p in (pinned or []) if str(p)]
-        # Steering: deliver queued messages between gather steps (the same
-        # `cfg._steer` wiring the chat/REPL paths use).
-        if getattr(cfg, "allow_steering", True):
-            try:
-                cfg._steer = ws.steering_inbox
-            except (AttributeError, TypeError, ValueError) as exc:
-                logger.debug("Could not attach steering inbox to config: %s", exc)
-                pass
+        from .steering import ControlInbox
+        plane = ws.ensure_control()
+        try:
+            cfg._steer = ControlInbox(plane, ws.steering_inbox, ctx.cancel_event)
+        except (AttributeError, TypeError, ValueError) as exc:
+            logger.debug("Could not attach steering inbox to config: %s", exc)
         # WP-5403b: only a clean, non-cancelled settle may auto-drain the queue.
         drained_cleanly = False
         result = None
@@ -2361,6 +2332,9 @@ class DaemonServer:
             self._revalidate_session_policy_and_grants(ws)
             with use_session(ctx), _DaemonBudgetScope(ws, ctx) as budget:
                 budget.guard()
+                if plane.paused:
+                    plane.worker_boundary(ctx.cancel_event, finishing=True)
+                    plane.begin_atomic()
                 if self._runner is not None:
                     try:
                         result = self._runner(ctx, task, apply_, pins)
@@ -2375,11 +2349,13 @@ class DaemonServer:
                 if detail:
                     from .llm import BudgetExceeded
                     raise BudgetExceeded(detail)
+            plane.worker_boundary(ctx.cancel_event, finishing=True)
             reply = ""
             changed: list[str] = []
             tokens: dict = {"prompt": 0, "completion": 0, "total": 0}
             cost_usd = 0.0
             if isinstance(result, dict):
+                ws.checkpoint_id = str(result.get("checkpoint_id") or ws.checkpoint_id)
                 reply = str(result.get("reply") or result.get("digest") or "")
                 changed = list(result.get("changed_files")
                                or result.get("changed") or [])
@@ -2474,6 +2450,7 @@ class DaemonServer:
             if ws.background:
                 self._notify(ws, "failed", ws.error)
         finally:
+            plane.end_atomic()
             self._clear_run_grants(ws)
             ws.last_activity = time.time()
             try:
@@ -2503,6 +2480,7 @@ class DaemonServer:
         if drained_cleanly:
             with self._lock:
                 if (not ctx.cancel_event.is_set()
+                        and not plane.fenced and not plane.paused
                         and ws.state not in _ACTIVE_STATES
                         and not self._quiescing_for(ws)):
                     nxt = ws.pop_next_prompt()
@@ -2516,6 +2494,12 @@ class DaemonServer:
                                            pinned=list(nxt.pinned))
 
     def _cancel(self, ws: WorkspaceSession) -> tuple[int, Any]:
+        with self._lock:
+            if not ws.ensure_control().fenced:
+                ws.control.submit({"kind": "cancel"})
+            with ws._queue_lock:
+                for prompt in ws.prompt_queue:
+                    prompt.held = True
         try:
             ws.ctx.cancel("cancelled")
         except (AttributeError, OSError, RuntimeError, ValueError) as exc:
@@ -2828,6 +2812,7 @@ def run_task_in_session(ctx, task: str, apply_: bool = True,
         completion = 0
     return {
         "reply": str(getattr(tr, "reply", "") or ""),
+        "checkpoint_id": str(getattr(tr, "checkpoint_id", "") or ""),
         "changed_files": changed,
         "diff": "\n".join(diffs),
         "tokens": {"prompt": prompt, "completion": completion,
