@@ -586,9 +586,22 @@ _PROFILE_DENIED_KEYS = frozenset({
 # The profile-name rule `config_editor` enforces for `[profiles.NAME]`.
 _PROFILE_NAME_RE = re.compile(r"[A-Za-z0-9_.\- ]+")
 
-# A value that looks like a private filesystem path: a home-relative path,
-# an absolute POSIX path, a Windows drive or UNC path, or a file:// URL.
-_PRIVATE_PATH_RE = re.compile(r"(^~[/\\]|^/|^[A-Za-z]:[\\/]|^\\\\|file://)")
+# A value that carries a private filesystem path: a home-relative path, an
+# absolute POSIX path, a Windows drive or UNC path, a file:// URL or a
+# home-env path -- leading or embedded in prose. URL paths are excluded by
+# the boundary lookbehind, so `https://host/v1` is never mistaken for one.
+_PRIVATE_PATH_RE = re.compile(
+    r"""(?ix)
+    (?:
+        file://[^\s"'<>]*
+      | (?<![\w:/])~[/\\][^\s"'<>]*
+      | (?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s"'<>]*
+      | (?<![\w:/])\\\\[A-Za-z0-9._$-]+\\[^\s"'<>]*
+      | (?<![\w:/])/(?:[A-Za-z0-9._~-]+)(?:/[^\s"'<>]*)?
+      | \$(?:HOME|\{HOME\})/[^\s"'<>]*
+      | %USERPROFILE%[\\/][^\s"'<>]*
+    )
+    """)
 
 _URL_SCHEME_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.\-]*://)")
 _USERINFO_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.\-]*://)([^/@]*)@(.*)$")
@@ -603,8 +616,16 @@ def is_denied_profile_key(key) -> bool:
 
 
 def has_private_path(value) -> bool:
-    """Whether a string value carries a private filesystem path."""
+    """Whether a string value carries a private filesystem path, at the start
+    or embedded in prose."""
     return isinstance(value, str) and bool(_PRIVATE_PATH_RE.search(value))
+
+
+def redact_private_paths(value, replacement: str = "[REDACTED]") -> str:
+    """Replace private filesystem paths in one string (used by exports)."""
+    if not isinstance(value, str) or not value:
+        return value
+    return _PRIVATE_PATH_RE.sub(replacement, value)
 
 
 def url_has_userinfo(value) -> bool:

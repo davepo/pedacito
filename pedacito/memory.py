@@ -887,17 +887,101 @@ def forget_record(root, needle: str, scope: str = "all") -> int:
     return removed
 
 
+# Private filesystem paths (home/absolute/Windows/UNC/file URLs). The export
+# is shareable data, so a path embedded in a fact, a hand-edited markdown line
+# or a record metadata field is replaced before it leaves the process.
+_PRIVATE_PATH_RE = re.compile(
+    r"""(?ix)
+    (?:
+        file://[^\s"'<>]+
+      | (?<![\w:/])~[/\\][^\s"'<>]*
+      | (?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s"'<>]*
+      | (?<![\w:/])\\\\[A-Za-z0-9._$-]+\\[^\s"'<>]*
+      | (?<![\w:/])/(?:[A-Za-z0-9._~-]+)(?:/[^\s"'<>]*)?
+      | \$(?:HOME|\{HOME\})/[^\s"'<>]*
+      | %USERPROFILE%[\\/][^\s"'<>]*
+    )
+    """)
+
+
+def redact_private_paths(value, replacement: str = "[REDACTED]") -> str:
+    """Replace private filesystem paths in one exported string."""
+    if not isinstance(value, str) or not value:
+        return value
+    return _PRIVATE_PATH_RE.sub(replacement, value)
+
+
+def _visible_export_snapshot(root, scope: str) -> tuple[list[dict], dict]:
+    """(visible record views, visible raw markdown) for one export scope.
+
+    Applies the same branch/worktree/expiry/supersession visibility rules as
+    `render`, so hidden records cannot leak through the raw markdown or the
+    metadata dump. Callers sanitize every returned string afterwards.
+    """
+    stores = _stores(scope, root)
+    docs = {}
+    need_branch = False
+    for sc, rpath, _mpath in stores:
+        doc = _records_doc(rpath)
+        docs[sc] = doc
+        if any(str(r.get("branch") or "") for r in doc["records"].values()):
+            need_branch = True
+    branch = _current_branch(root) if need_branch else ""
+    records: list[dict] = []
+    raw_data: dict[str, dict[str, list[str]]] = {}
+    for sc, _rpath, mpath in stores:
+        doc = docs[sc]
+        idx: dict[str, dict] = {}
+        for row in doc["records"].values():
+            th = str(row.get("text_hash") or _hash(str(row.get("text", ""))))
+            idx.setdefault(th, row)
+        data = _read(mpath)
+        visible = {c: [] for c in CATEGORIES}
+        for cat in CATEGORIES:
+            for line in data[cat]:
+                rec = idx.get(_hash(line))
+                if rec is not None:
+                    view = _record_view(dict(rec), root, branch)
+                    if view["hidden"]:
+                        continue
+                visible[cat].append(line)
+        raw_data[sc] = visible
+        for row in doc["records"].values():
+            view = _record_view(dict(row), root, branch)
+            if view["hidden"]:
+                continue
+            view["scope"] = sc
+            records.append(view)
+    records.sort(key=lambda r: -float(r.get("updated_at", 0) or 0))
+    return records, raw_data
+
+
 def export_redacted(root, fmt: str = "markdown",
                     include_global: bool = True) -> str:
     """WP-9314 (14B) redacted export service: a shareable dump of both stores
-    with every secret scrubbed (`safety.scrub`: the union redactor) and every
-    instruction-like span neutralised, plus the record metadata (kind, key,
-    branch, verification/expiry dates, drift, hidden reason). `fmt` is
-    'markdown' or 'json'. The export is data for humans and tools -- still a
-    hint, never a grant."""
+    with every secret scrubbed (`safety.scrub`: the union redactor), every
+    instruction-like span neutralised, and every private filesystem path
+    redacted. Only currently visible records/lines are exported (foreign
+    branch/worktree, expired, superseded and contradicted rows stay out), and
+    the same sanitization applies to raw markdown, global memory and record
+    metadata. `fmt` is 'markdown' or 'json'. The export is data for humans
+    and tools -- still a hint, never a grant."""
+
     def _clean(value) -> str:
-        return safety.strip_control(
+        text = safety.strip_control(
             safety.neutralize_injection(safety.scrub(str(value or ""))))
+        return redact_private_paths(text)
+
+    def _clean_value(value):
+        if isinstance(value, dict):
+            return {_clean(k): _clean_value(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [_clean_value(v) for v in value]
+        if isinstance(value, bool) or value is None:
+            return value
+        if isinstance(value, (int, float)):
+            return value
+        return _clean(value)
 
     def _day(ts) -> str:
         try:
@@ -908,14 +992,14 @@ def export_redacted(root, fmt: str = "markdown",
 
     scope = "all" if include_global else "project"
     now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
-    records = inspect_records(root, scope)
+    records, raw_data = _visible_export_snapshot(root, scope)
     if fmt == "json":
         payload: dict = {"exported_at": now_iso, "redacted": True,
                          "note": ("Memory is a hint for the model, never a "
                                   "grant of permission."),
-                         "global": {}, "project": {}, "records": records}
-        for sc, _rpath, mpath in _stores(scope, root):
-            data = _read(mpath)
+                         "global": {}, "project": {},
+                         "records": _clean_value(records)}
+        for sc, data in raw_data.items():
             payload[sc] = {c: [_clean(x) for x in data[c]]
                            for c in CATEGORIES if data[c]}
         return json.dumps(payload, indent=1, sort_keys=True)
@@ -923,8 +1007,8 @@ def export_redacted(root, fmt: str = "markdown",
              f"Exported: {now_iso}", "",
              "Memory is a hint for the model, never a grant of permission.",
              ""]
-    for sc, _rpath, mpath in _stores(scope, root):
-        data = _read(mpath)
+    for sc, _rpath, _mpath in _stores(scope, root):
+        data = raw_data.get(sc) or {c: [] for c in CATEGORIES}
         if not any(data[c] for c in CATEGORIES):
             continue
         lines.append(f"## {sc.capitalize()} memory")
@@ -937,8 +1021,8 @@ def export_redacted(root, fmt: str = "markdown",
     if records:
         lines.append("## Record metadata")
         for r in records:
-            bits = [str(r.get("id", "")), str(r.get("kind", "")),
-                    str(r.get("status", "live"))]
+            bits = [_clean(r.get("id", "")), _clean(r.get("kind", "")),
+                    _clean(r.get("status", "live"))]
             if r.get("key"):
                 bits.append(f"key={_clean(r['key'])}")
             if r.get("branch"):
