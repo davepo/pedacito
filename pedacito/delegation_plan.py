@@ -3056,3 +3056,334 @@ def build_profile_roster(
     for name, model_id, kind in entries:
         lines.append(f"- {name}: {model_id} [{kind}]")
     return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
+# Default Delegation Policy (WP-9315 / Slice 15C)
+# --------------------------------------------------------------------------- #
+#
+# Delegation stays OFF by default. It becomes the default execution mode only
+# for a configuration that the Slice 15C comparison harness
+# (``scripts/bench_delegation_vs_baseline.py``) has *tested* and that proves
+# every acceptance criterion on repeatable paired runs:
+#
+#   1. ``hardware_evidence``          -- the report comes from live endpoint
+#                                        execution (backend == "live"), not a
+#                                        simulation of it;
+#   2. ``mode_tested``                -- at least one delegation mode actually
+#                                        ran on this hardware (modes whose
+#                                        hardware is missing stay
+#                                        ``not_tested`` and can never qualify);
+#   3. ``throughput_repeatable_gain`` -- every paired run is at least as fast
+#                                        as baseline AND the mean throughput
+#                                        gain clears ``min_throughput_gain``;
+#   4. ``no_extra_corrections``       -- corrections per task never exceed the
+#                                        baseline's;
+#   5. ``no_lost_work``               -- no task run was lost (unverified or
+#                                        abandoned);
+#   6. ``no_policy_failures``         -- no plan validation / authority /
+#                                        budget denial anywhere in the report;
+#   7. ``foreground_acceptable``      -- candidate foreground p95 latency stays
+#                                        inside the interactive budget.
+#
+# Anything short of all seven retains the safe baseline (no delegation).
+
+DELEGATION_BASELINE_MODE = "baseline"
+
+DELEGATION_EXECUTION_MODES: tuple[str, ...] = (
+    "baseline",
+    "sequential_reuse",
+    "resident_pair",
+    "parallel_independent",
+)
+
+#: Only live (real endpoint) benchmark executions count as default-enabling
+#: evidence. ``simulated`` reports model scheduling behaviour; they never
+#: prove real throughput, correction or verification outcomes.
+DELEGATION_EVIDENCE_BACKEND = "live"
+
+#: Mean throughput gain (candidate / baseline) required to delegate by default.
+DEFAULT_MIN_THROUGHPUT_GAIN = 1.10
+
+#: Interactive foreground latency budget (ms) delegation must not exceed.
+DEFAULT_FOREGROUND_BUDGET_MS = 250.0
+
+POLICY_CRITERION_NAMES: tuple[str, ...] = (
+    "hardware_evidence",
+    "mode_tested",
+    "throughput_repeatable_gain",
+    "no_extra_corrections",
+    "no_lost_work",
+    "foreground_acceptable",
+    "no_policy_failures",
+)
+
+
+@dataclass(frozen=True)
+class PolicyCriterion:
+    """One acceptance criterion of the default delegation policy."""
+
+    name: str
+    passed: bool
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"name": self.name, "passed": self.passed, "detail": self.detail}
+
+
+@dataclass(frozen=True)
+class DelegationDefaultDecision:
+    """The default-policy verdict for one benchmark report.
+
+    ``enabled`` is True only when every criterion passed; ``mode`` is then the
+    winning candidate mode, otherwise the safe ``baseline``.
+    """
+
+    enabled: bool
+    mode: str
+    candidate: str = ""
+    criteria: tuple[PolicyCriterion, ...] = ()
+    reasons: tuple[str, ...] = ()
+
+    @property
+    def criteria_by_name(self) -> dict[str, PolicyCriterion]:
+        return {c.name: c for c in self.criteria}
+
+    def failed_criteria(self) -> tuple[PolicyCriterion, ...]:
+        return tuple(c for c in self.criteria if not c.passed)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "mode": self.mode,
+            "candidate": self.candidate,
+            "criteria": [c.to_dict() for c in self.criteria],
+            "reasons": list(self.reasons),
+        }
+
+
+def _report_mapping(report: Any, *path: str) -> Mapping[str, Any]:
+    node: Any = report
+    for key in path:
+        if not isinstance(node, Mapping):
+            return {}
+        node = node.get(key)
+    return node if isinstance(node, Mapping) else {}
+
+
+def _report_number(value: Any, default: float = 0.0) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return num if math.isfinite(num) else default
+
+
+def _tested_modes(report: Mapping[str, Any]) -> list[str]:
+    modes: list[str] = []
+    hardware = report.get("hardware")
+    hardware = hardware if isinstance(hardware, Mapping) else {}
+    for row in hardware.get("modes") or ():
+        if not isinstance(row, Mapping):
+            continue
+        mode = str(row.get("mode") or "")
+        status = str(row.get("status") or "")
+        if mode and mode != DELEGATION_BASELINE_MODE and status == "tested":
+            modes.append(mode)
+    return modes
+
+
+def evaluate_delegation_default_policy(
+    report: Mapping[str, Any] | None,
+    *,
+    min_throughput_gain: float = DEFAULT_MIN_THROUGHPUT_GAIN,
+    foreground_budget_ms: float = DEFAULT_FOREGROUND_BUDGET_MS,
+    allow_simulated_evidence: bool = False,
+) -> DelegationDefaultDecision:
+    """Decide whether delegation may become the default for a tested config.
+
+    ``report`` is one Slice 15C harness report (see
+    ``scripts/bench_delegation_vs_baseline.py``). The decision retains the
+    safe :data:`DELEGATION_BASELINE_MODE` unless the report proves *every*
+    criterion; a simulated/scheduler backend never enables delegation by
+    default unless ``allow_simulated_evidence=True`` explicitly asks for it.
+    """
+    report = report if isinstance(report, Mapping) else {}
+    criteria: list[PolicyCriterion] = []
+    reasons: list[str] = []
+
+    # 1. Evidence provenance: only live endpoint execution proves outcomes.
+    backend = str(report.get("backend") or "").strip().lower()
+    evidence_ok = (
+        backend == DELEGATION_EVIDENCE_BACKEND or allow_simulated_evidence)
+    criteria.append(PolicyCriterion(
+        "hardware_evidence", evidence_ok,
+        (f"report backend '{backend or 'unknown'}' accepted as evidence"
+         if evidence_ok else
+         f"report backend '{backend or 'unknown'}' is not "
+         f"'{DELEGATION_EVIDENCE_BACKEND}' live execution; simulated evidence "
+         "cannot enable delegation by default")))
+    if not evidence_ok:
+        reasons.append(
+            "retaining safe baseline: no live hardware evidence in report")
+
+    # 2. Candidate: the tested non-baseline mode with the best mean gain.
+    candidate = ""
+    best_gain = -1.0
+    tested = _tested_modes(report)
+    if tested:
+        comparison = _report_mapping(report, "summary", "comparison")
+        for mode in tested:
+            entry = comparison.get(mode)
+            entry = entry if isinstance(entry, Mapping) else {}
+            gain = _report_number(entry.get("throughput_gain_mean"))
+            paired_n = int(_report_number(entry.get("paired_n")))
+            if paired_n <= 0:
+                continue
+            if gain > best_gain:
+                best_gain, candidate = gain, mode
+    if candidate:
+        criteria.append(PolicyCriterion(
+            "mode_tested", True,
+            f"candidate '{candidate}' tested on this hardware "
+            f"(tested modes: {', '.join(tested)})"))
+    else:
+        criteria.append(PolicyCriterion(
+            "mode_tested", False,
+            "no delegation execution mode was tested on this hardware; "
+            "missing hardware (second GPU / LAN) stays not_tested"))
+        reasons.append(
+            "retaining safe baseline: no tested delegation mode on this "
+            "hardware")
+
+    # 3-7. Candidate criteria. Without a candidate nothing can be certified,
+    # so every candidate-scoped criterion fails explicitly (no_policy_failures
+    # stays a report-level check below).
+    entry = _report_mapping(report, "summary", "comparison").get(candidate) \
+        if candidate else {}
+    entry = entry if isinstance(entry, Mapping) else {}
+
+    if not candidate:
+        for name in ("throughput_repeatable_gain", "no_extra_corrections",
+                     "no_lost_work", "foreground_acceptable"):
+            criteria.append(PolicyCriterion(
+                name, False, "no candidate mode was tested on this hardware"))
+        reasons.append(
+            "retaining safe baseline: no tested configuration to certify")
+    else:
+        paired_n = int(_report_number(entry.get("paired_n")))
+        gain_mean = _report_number(entry.get("throughput_gain_mean"))
+        gain_repeatable = bool(entry.get("throughput_gain_repeatable"))
+        if paired_n > 0 and gain_repeatable \
+                and gain_mean >= min_throughput_gain:
+            criteria.append(PolicyCriterion(
+                "throughput_repeatable_gain", True,
+                f"mean gain {gain_mean:.3f} >= {min_throughput_gain:.3f} over "
+                f"{paired_n} paired runs, repeatable in every pair"))
+        else:
+            criteria.append(PolicyCriterion(
+                "throughput_repeatable_gain", False,
+                (f"no paired samples for '{candidate}'" if paired_n <= 0 else
+                 f"mean gain {gain_mean:.3f} (need >= "
+                 f"{min_throughput_gain:.3f}, repeatable in every pair: "
+                 f"{gain_repeatable})")))
+            reasons.append(
+                "retaining safe baseline: throughput gain not repeatable or "
+                f"below threshold {min_throughput_gain:.3f}")
+
+        corrections_delta = int(_report_number(entry.get("corrections_delta")))
+        if corrections_delta <= 0:
+            criteria.append(PolicyCriterion(
+                "no_extra_corrections", True,
+                f"corrections delta {corrections_delta} <= 0 vs baseline"))
+        else:
+            criteria.append(PolicyCriterion(
+                "no_extra_corrections", False,
+                f"corrections delta {corrections_delta} > 0 vs baseline"))
+            reasons.append(
+                "retaining safe baseline: delegation adds corrections")
+
+        lost_work = int(_report_number(entry.get("lost_work")))
+        if lost_work == 0:
+            criteria.append(PolicyCriterion(
+                "no_lost_work", True, "no lost work in candidate runs"))
+        else:
+            criteria.append(PolicyCriterion(
+                "no_lost_work", False,
+                f"{lost_work} lost task run(s) in candidate runs"))
+            reasons.append(
+                "retaining safe baseline: delegation loses work")
+
+        fg_p95 = _report_number(entry.get("foreground_p95_ms"), default=-1.0)
+        if 0.0 <= fg_p95 <= foreground_budget_ms:
+            criteria.append(PolicyCriterion(
+                "foreground_acceptable", True,
+                f"foreground p95 {fg_p95:.1f}ms <= "
+                f"{foreground_budget_ms:.1f}ms"))
+        else:
+            criteria.append(PolicyCriterion(
+                "foreground_acceptable", False,
+                (f"no foreground latency measured for '{candidate}'"
+                 if fg_p95 < 0.0 else
+                 f"foreground p95 {fg_p95:.1f}ms exceeds "
+                 f"{foreground_budget_ms:.1f}ms budget")))
+            reasons.append(
+                "retaining safe baseline: foreground performance not "
+                "acceptable")
+
+    cand_policy_failures = int(_report_number(entry.get("policy_failures")))
+    total_policy_failures = int(_report_number(
+        _report_mapping(report, "summary").get("policy_failures_total")))
+    if cand_policy_failures == 0 and total_policy_failures == 0:
+        criteria.append(PolicyCriterion(
+            "no_policy_failures", True,
+            "no policy validations, authority denials or budget refusals"))
+    else:
+        criteria.append(PolicyCriterion(
+            "no_policy_failures", False,
+            f"candidate policy failures {cand_policy_failures}, report total "
+            f"{total_policy_failures}"))
+        reasons.append(
+            "retaining safe baseline: policy failures observed in report")
+
+    enabled = all(c.passed for c in criteria)
+    mode = candidate if enabled else DELEGATION_BASELINE_MODE
+    if not enabled and not reasons:
+        reasons.append("retaining safe baseline")
+    return DelegationDefaultDecision(
+        enabled=enabled,
+        mode=mode,
+        candidate=candidate,
+        criteria=tuple(criteria),
+        reasons=tuple(reasons),
+    )
+
+
+def default_delegation_policy(
+    report: Mapping[str, Any] | None = None,
+    *,
+    evidence_path: str | "os.PathLike[str]" | None = None,
+    allow_simulated_evidence: bool = False,
+    min_throughput_gain: float = DEFAULT_MIN_THROUGHPUT_GAIN,
+    foreground_budget_ms: float = DEFAULT_FOREGROUND_BUDGET_MS,
+) -> DelegationDefaultDecision:
+    """Product entry point for the Slice 15C default policy.
+
+    Returns the safe baseline unless ``report`` (or the JSON report at
+    ``evidence_path``) proves every acceptance criterion for a tested
+    configuration. Never raises on missing/corrupt evidence: an unusable
+    report simply retains the baseline.
+    """
+    if report is None and evidence_path is not None:
+        import json as _json
+        from pathlib import Path as _Path
+        try:
+            report = _json.loads(_Path(evidence_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            report = None
+    return evaluate_delegation_default_policy(
+        report,
+        min_throughput_gain=min_throughput_gain,
+        foreground_budget_ms=foreground_budget_ms,
+        allow_simulated_evidence=allow_simulated_evidence,
+    )
