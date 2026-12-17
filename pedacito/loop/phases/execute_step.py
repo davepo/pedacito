@@ -54,7 +54,11 @@ from ..types import (
     _suggest_escalation,
     _task_stats,
     _task_title,
+    bind_agent_attempt,
+    current_root_task_id,
+    ensure_active_effect_root,
     fileio_norm,
+    resume_task_lineage,
     safe_text,
     task_context,
     LoopServices,
@@ -357,6 +361,8 @@ def _review(root: Path, results, task: str, cfg, backup_dir, stamp: str,
     finally stand (the page writes on Apply, so this re-stamps each result).
     `clauses` (file -> clause ids) and `clause_texts` come from the requirement
     tracker so each file shows the task clause it serves (R8)."""
+    review_root_id = current_root_task_id(cfg, root, mint=True)
+    ensure_active_effect_root(root, review_root_id)
     diffs = review_mod.diffs_from_results(results, root, clauses=clauses,
                                           clause_texts=clause_texts)
     if not diffs:
@@ -387,7 +393,7 @@ def _review(root: Path, results, task: str, cfg, backup_dir, stamp: str,
             root, f"review: {task[:180]}", mode="task",
             enabled=bool(getattr(cfg, "checkpoints", True)),
             prefix="review checkpoint",
-            root_task_id=str(task_context(cfg).root_task_id or ""),
+            root_task_id=review_root_id,
             on_error=lambda message: workspace.log_event(
                 root, f"review checkpoint skipped: {message}", "WARN"))
         # A reviewer may sign off on only some files (the GUI can), dropping
@@ -480,6 +486,8 @@ def run_investigation_task(root: Path, cfg, agent, idx, task: str, *,
     and then replaced by a stand-in built from the steps log and gathered
     evidence."""
     when = workspace.stamp()
+    resume_task_lineage(root, cfg, task)
+    bind_agent_attempt(agent, cfg)
     workspace.log_event(root, f"investigate: {_svc.safe_text(task, cfg)}")
     todo_mod.clear(root)
     client = getattr(agent, "client", None)
@@ -1036,6 +1044,11 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
         previous_route=str(getattr(cfg, "_last_intent_route", "") or ""))
     if blocked is not None:
         return blocked
+    # Resume an interrupted root lineage before any checkpoint/context can
+    # mint a fresh ownership id, and explicitly bind the worker agent to the
+    # active attempt at this valid task boundary (warm RPC/ACP reuse).
+    resume_task_lineage(root, cfg, task)
+    bind_agent_attempt(agent, cfg)
     from ... import memory as memory_mod
     has_saved_pinned = hasattr(cfg, "_pinned_refs")
     saved_pinned = getattr(cfg, "_pinned_refs", None)
@@ -1046,6 +1059,7 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
     saved_images = getattr(cfg, "_task_images", None)
     if images is not None:
         cfg._task_images = list(images)
+    pre_entry = None
     try:
         journal = None
         if bool(apply) and not review:
@@ -1061,7 +1075,6 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
             _svc._emit_run_cancelled(root, cfg, "task", task=(task or "")[:200])
             raise CancelledError("Stopped by user; no further work was done.")
         writes = bool(apply) and not review
-        pre_entry = None
         if apply or review:
             # A review task writes only after a human sign-off, but the state
             # before the proposal is exactly what an undo must restore, so the
@@ -1254,6 +1267,7 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
                 post_entry = _svc._checkpoint_task(
                     root, cfg, task, "post")
                 _bind_task_checkpoints(tr, pre_entry, post_entry)
+            bind_agent_attempt(agent, cfg)
             _finish_capture(tr)
             return tr
         try:
@@ -1296,6 +1310,7 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
             post_entry = _svc._checkpoint_task(
                 root, cfg, task, "post")
             _bind_task_checkpoints(tr, pre_entry, post_entry)
+        bind_agent_attempt(agent, cfg)
         _finish_capture(tr)
         return tr
     finally:
@@ -1314,8 +1329,23 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
             if pre_entry is not None and getattr(cfg, "checkpoints", True):
                 try:
                     from ... import checkpoints as _ckpts
+                    cancel_root_id = ""
+                    if isinstance(pre_entry, dict):
+                        cancel_root_id = str(
+                            pre_entry.get("root_task_id") or "").strip()
+                    if not cancel_root_id:
+                        cancel_root_id = current_root_task_id(
+                            cfg, root, mint=True)
+                    ensure_active_effect_root(root, cancel_root_id)
+                    cancel_wal_id = ""
+                    cancel_journal = getattr(cfg, "_task_journal", None)
+                    if cancel_journal is not None:
+                        cancel_wal_id = str(
+                            getattr(cancel_journal, "wal_id", "") or "")
                     _ckpts.record_cancelled_checkpoint(
                         root, f"cancelled: {task[:60]}", mode="cancelled",
+                        wal_id=cancel_wal_id,
+                        root_task_id=cancel_root_id,
                     )
                 except Exception:
                     pass
@@ -1403,6 +1433,7 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
         cfg._attempt_id = ctx.attempt_id
     except Exception:
         pass
+    bind_agent_attempt(agent, cfg, int(getattr(ctx, "attempt_id", 1) or 1))
 
     _has_sec = hasattr(cfg, "max_task_seconds")
     _has_tok = hasattr(cfg, "max_task_completion_tokens")

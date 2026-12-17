@@ -302,6 +302,197 @@ def task_context(cfg) -> TaskRunContext:
     return ctx
 
 
+def current_root_task_id(cfg: Any, root: Any = None, *, mint: bool = False,
+                         include_active: bool = True) -> str:
+    """Resolve the active root-task lineage for `cfg` without losing ownership.
+
+    Prefer the bound :class:`TaskRunContext` (then the legacy ``_root_task_id``
+    mirror) and optionally the active accepted-effect run for `root`. Only
+    mint a fresh id when `mint` is true and no durable/active lineage exists.
+    """
+    ctx = getattr(cfg, "_task_context", None)
+    rid = ""
+    if isinstance(ctx, TaskRunContext):
+        rid = str(ctx.root_task_id or "").strip()
+    if not rid:
+        rid = str(getattr(cfg, "_root_task_id", "") or "").strip()
+    if not rid and include_active and root is not None:
+        try:
+            active = checkpoints_mod._peek_active_effect_run(root)
+        except Exception:
+            active = None
+        if isinstance(active, dict):
+            rid = str(active.get("root_task_id") or "").strip()
+    if not rid and mint:
+        try:
+            rid = str(task_context(cfg).root_task_id or "").strip()
+        except Exception:
+            rid = ""
+    if rid:
+        try:
+            if isinstance(ctx, TaskRunContext):
+                if not str(ctx.root_task_id or "").strip():
+                    ctx.root_task_id = rid
+                if not str(ctx.task_id or "").strip():
+                    ctx.task_id = (
+                        str(getattr(cfg, "_task_id", "") or "").strip()
+                        or rid)
+                cfg._root_task_id = ctx.root_task_id
+                cfg._task_id = ctx.task_id
+            else:
+                cfg._root_task_id = rid
+                if not str(getattr(cfg, "_task_id", "") or "").strip():
+                    cfg._task_id = rid
+                if mint:
+                    ctx2 = task_context(cfg)
+                    rid = str(ctx2.root_task_id or rid)
+        except Exception:
+            pass
+    return rid
+
+
+def resume_task_lineage(root: Any, cfg: Any, task: str = "") -> str:
+    """Resume the intended durable root-task lineage for an interrupted run.
+
+    A fresh process/config normally mints a new root_task_id. When the active
+    checkpoint head is an interrupted run (a pre-run baseline or a cancelled
+    partial checkpoint) with matching task title, adopt its root_task_id so the
+    interrupted partial edits and the resumed edits share one ownership lineage
+    for root-task undo. An explicit existing lineage and a completed head are
+    never overridden.
+    """
+    existing = current_root_task_id(
+        cfg, root, mint=False, include_active=False)
+    if existing:
+        return current_root_task_id(
+            cfg, root, mint=True, include_active=False)
+    entries = []
+    if root is not None:
+        try:
+            entries = checkpoints_mod.list_checkpoints(root)
+        except Exception:
+            entries = []
+    head = None
+    if entries:
+        try:
+            head_id = str(getattr(entries, "head_id", "") or "")
+            if head_id:
+                head = next(
+                    (c for c in entries
+                     if str(c.get("id") or "") == head_id), None)
+            if head is None:
+                head = entries[-1]
+        except Exception:
+            head = None
+    if not isinstance(head, dict):
+        return current_root_task_id(
+            cfg, root, mint=True, include_active=False)
+    mode = str(head.get("mode") or "")
+    interrupted = mode == "cancelled" or bool(head.get("pre_run"))
+    if not interrupted:
+        return current_root_task_id(
+            cfg, root, mint=True, include_active=False)
+    root_id = checkpoints_mod._checkpoint_root_task_id(head)
+    labels = [str(head.get("label") or "")]
+    parent_id = str(head.get("parent_id") or "")
+    if parent_id:
+        try:
+            parent = next(
+                (c for c in entries
+                 if str(c.get("id") or "") == parent_id), None)
+        except Exception:
+            parent = None
+        if isinstance(parent, dict):
+            labels.append(str(parent.get("label") or ""))
+            if not root_id:
+                root_id = checkpoints_mod._checkpoint_root_task_id(parent)
+    if not root_id:
+        return current_root_task_id(
+            cfg, root, mint=True, include_active=False)
+    if task:
+        try:
+            title = _task_title(task).strip()
+        except Exception:
+            title = str(task or "").strip().split("\n", 1)[0]
+        if title:
+            probe = " ".join(title.split())[:60]
+            normalized = [" ".join(label.split()) for label in labels if label]
+            if not any(probe and probe in label for label in normalized):
+                return current_root_task_id(
+                    cfg, root, mint=True, include_active=False)
+    # Adopt the interrupted root id before any new checkpoint or task_context
+    # call can mint a different ownership identity.
+    try:
+        ctx = getattr(cfg, "_task_context", None)
+        if isinstance(ctx, TaskRunContext):
+            if not str(ctx.root_task_id or "").strip():
+                ctx.root_task_id = root_id
+            if not str(ctx.task_id or "").strip():
+                ctx.task_id = (
+                    str(getattr(cfg, "_task_id", "") or "").strip()
+                    or root_id)
+            cfg._root_task_id = ctx.root_task_id
+            cfg._task_id = ctx.task_id
+        else:
+            cfg._root_task_id = root_id
+            if not str(getattr(cfg, "_task_id", "") or "").strip():
+                cfg._task_id = root_id
+    except Exception:
+        pass
+    return current_root_task_id(
+        cfg, root, mint=True, include_active=False)
+
+
+def ensure_active_effect_root(root: Any, root_task_id: str) -> None:
+    """Bind the in-memory accepted-effect run for `root` to root lineage."""
+    rid = str(root_task_id or "").strip()
+    if not rid or root is None:
+        return
+    try:
+        active = checkpoints_mod._peek_active_effect_run(root)
+    except Exception:
+        active = None
+    if isinstance(active, dict):
+        active["root_task_id"] = rid
+
+
+def bind_agent_attempt(agent: Any, cfg: Any,
+                       attempt_id: int | None = None) -> int:
+    """Explicitly bind `agent` to the active attempt at a valid boundary.
+
+    Called only when the orchestrator starts a new task/attempt (fresh
+    run_task, coordinator task/repair creation) so a persistent warm-session
+    agent follows a same-model retry's advanced attempt id. ``_attempt_is_current``
+    itself stays strict, keeping stale-worker fences intact.
+    """
+    try:
+        ctx = task_context(cfg)
+        cur = int(attempt_id if attempt_id is not None
+                  else getattr(ctx, "attempt_id", 1) or 1)
+        cur = max(1, cur)
+        if int(getattr(ctx, "attempt_id", 1) or 1) != cur:
+            ctx.attempt_id = cur
+        try:
+            cfg._attempt_id = cur
+        except Exception:
+            pass
+    except Exception:
+        cur = max(1, int(attempt_id or 1))
+    if agent is not None:
+        binder = getattr(agent, "bind_attempt", None)
+        if callable(binder):
+            try:
+                return int(binder(cur))
+            except Exception:
+                pass
+        try:
+            if hasattr(agent, "_attempt_id"):
+                agent._attempt_id = cur
+        except Exception:
+            pass
+    return cur
+
+
 def detach_task_context(cfg) -> TaskRunContext:
     """A FRESH, isolated :class:`TaskRunContext` for a child ``copy.copy(cfg)``.
 
@@ -1187,9 +1378,10 @@ def _checkpoint_task(root: Path, cfg, task: str, phase: str, *,
         wal_id = str(getattr(journal, "wal_id", "") or "")
     enabled = bool(getattr(cfg, "checkpoints", True))
     try:
-        root_task_id = str(task_context(cfg).root_task_id or "")
+        root_task_id = current_root_task_id(cfg, root, mint=True)
     except Exception:
         root_task_id = str(getattr(cfg, "_root_task_id", "") or "")
+    ensure_active_effect_root(root, root_task_id)
 
     def _on_error(message: str) -> None:
         try:
