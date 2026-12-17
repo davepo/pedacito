@@ -28,6 +28,22 @@ _BUDGET_REFUSAL_MARKERS = (
 )
 
 
+def _receipt_file_valid(path) -> bool:
+    """True only for an existing, parseable receipt with the core fields."""
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return False
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return (
+            isinstance(data, dict)
+            and isinstance(data.get("totals"), dict)
+            and bool(str(data.get("root_task_id") or ""))
+        )
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 class _BudgetScope:
     """A per-run billing ledger + receipt path bound to ``cfg``."""
 
@@ -47,6 +63,9 @@ class _BudgetScope:
         self._bound = False
         self._closed = False
         self._exported = None
+        self._export_error = ""
+        self._export_failed = False
+        self._receipt_valid = False
 
     @property
     def active(self) -> bool:
@@ -159,44 +178,96 @@ class _BudgetScope:
         self.preflight_error = self._preflight_strict_unknown_pricing()
         return self
 
+    @property
+    def explicit_export_failed(self) -> bool:
+        return bool(self.receipt_explicit and self._export_failed)
+
     def export(self) -> dict:
+        """Build the receipt, then write it when a path is bound.
+
+        The in-memory receipt is retained even when the atomic write fails so
+        billing evidence (totals) still reaches JSON output and stderr.
+        """
         if self.ledger is None:
+            if self.receipt_explicit:
+                self._export_failed = True
+                self._export_error = (
+                    self._export_error or "billing ledger unavailable")
+                self._receipt_valid = False
             return {}
-        receipt = self.billing.export_receipt(
-            self.ledger, output_path=self.receipt_path)
+        try:
+            receipt = self.billing.export_receipt(self.ledger) or {}
+        except Exception as exc:
+            self._export_failed = bool(self.receipt_explicit)
+            self._export_error = str(exc)
+            self._receipt_valid = False
+            if isinstance(self._exported, dict):
+                return self._exported
+            return {}
         self._exported = receipt
+        if self.receipt_path is None:
+            self._export_failed = False
+            self._export_error = ""
+            self._receipt_valid = False
+            return receipt
+        try:
+            self.billing.export_receipt(
+                self.ledger, output_path=self.receipt_path)
+        except Exception as exc:
+            self._export_failed = True
+            self._export_error = str(exc)
+            self._receipt_valid = False
+            return receipt
+        if not _receipt_file_valid(self.receipt_path):
+            self._export_failed = True
+            self._export_error = (
+                "receipt file is missing or invalid: "
+                f"{self.receipt_path}")
+            self._receipt_valid = False
+            return receipt
+        self._export_failed = False
+        self._export_error = ""
+        self._receipt_valid = True
         return receipt
 
     def meta(self) -> dict:
         try:
             receipt = self.export()
         except Exception as exc:
-            receipt = {"totals": {}, "root_task_id": self.root_task_id}
+            receipt = {}
+            self._export_failed = bool(self.receipt_explicit)
             self._export_error = str(exc)
+        if not receipt and isinstance(self._exported, dict):
+            receipt = self._exported
         try:
             snapshot = self.ledger.snapshot() if self.ledger is not None else {}
         except Exception:
             snapshot = {}
-        return {
+        out = {
             "receipt": receipt,
             "totals": receipt.get("totals") or {},
             "snapshot": snapshot,
             "budget_mode": self.mode,
-            "receipt_path": str(self.receipt_path) if self.receipt_path else "",
+            "receipt_path": (str(self.receipt_path)
+                             if (self.receipt_path and self._receipt_valid)
+                             else ""),
             "root_task_id": self.root_task_id,
         }
+        if self._export_error:
+            out["receipt_export_error"] = self._export_error
+            out["receipt_export_failed"] = bool(self._export_failed)
+        return out
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        receipt = None
-        export_err = ""
-        try:
-            if self.ledger is not None:
-                receipt = self.export()
-        except Exception as exc:
-            export_err = str(exc)
+        if self.ledger is not None or self.receipt_explicit:
+            try:
+                self.export()
+            except Exception as exc:
+                self._export_failed = bool(self.receipt_explicit)
+                self._export_error = str(exc)
         if self._bound and self._ctx is not None:
             try:
                 self._ctx.__exit__(None, None, None)
@@ -210,9 +281,21 @@ class _BudgetScope:
             pass
         if not self.active:
             return
+        receipt = self._exported if isinstance(self._exported, dict) else {}
+        receipt_ok = bool(
+            self._receipt_valid
+            and self.receipt_path is not None
+            and not self._export_failed
+            and _receipt_file_valid(self.receipt_path)
+        )
+        if self.receipt_explicit and not receipt_ok and not self._export_error:
+            self._export_failed = True
+            self._export_error = (
+                "receipt file was not written or is invalid: "
+                f"{self.receipt_path}")
         try:
             print(self.label_text, file=sys.stderr)
-            if receipt is not None:
+            if receipt:
                 totals = receipt.get("totals") or {}
                 print(i18n.t(
                     "cli.budget.totals",
@@ -223,13 +306,13 @@ class _BudgetScope:
                     local_seconds=float(totals.get("local_gpu_seconds") or 0.0),
                     electricity=float(totals.get("electricity_usd_est") or 0.0),
                 ), file=sys.stderr)
-            if self.receipt_path is not None:
+            if receipt_ok and not self._export_failed:
                 print(i18n.t("cli.budget.receipt",
                              path=str(self.receipt_path)), file=sys.stderr)
-            if export_err:
+            if self._export_error:
                 print(i18n.t(
                     "cli.budget.receipt_export_failed",
-                    path=str(self.receipt_path), error=export_err),
+                    path=str(self.receipt_path), error=self._export_error),
                     file=sys.stderr)
         except Exception:
             pass
@@ -331,6 +414,18 @@ def _attach_budget_json_fields(payload: dict, scope, cfg=None,
     payload["local_gpu_calls"] = totals_out["local_gpu_calls"]
     payload["local_gpu_seconds"] = totals_out["local_gpu_seconds"]
     payload["electricity_usd_est"] = totals_out["electricity_usd_est"]
+    if meta.get("receipt_export_error"):
+        payload["receipt_export_error"] = str(meta["receipt_export_error"])
+        payload["receipt_export_failed"] = bool(
+            meta.get("receipt_export_failed"))
+    if scope.explicit_export_failed:
+        payload["ok"] = False
+        if not str(payload.get("error") or "").strip():
+            payload["error"] = (
+                "cost receipt export failed: "
+                + str(meta.get("receipt_export_error")
+                      or scope._export_error
+                      or "could not write the requested receipt"))
     return payload
 
 
@@ -342,9 +437,12 @@ def _begin_budget_scope(args, cfg, root, label: str = "run"):
     return scope, True
 
 
-def _end_budget_scope(scope, owned: bool) -> None:
+def _end_budget_scope(scope, owned: bool) -> bool:
+    """Close the run's budget scope; report an explicit receipt failure."""
     if owned and isinstance(scope, _BudgetScope):
         scope.close()
+        return bool(scope.explicit_export_failed)
+    return False
 
 
 @contextlib.contextmanager
@@ -358,6 +456,192 @@ def _task_budget_scope(args, cfg, root, label: str = "run"):
         yield scope
     finally:
         scope.close()
+
+
+# ---------------------------------------------------------------------------
+# WP05 (R05): WP06's authoritative terminal result -> CLI completion reporting
+# ---------------------------------------------------------------------------
+
+_TERMINAL_RESULT_EVENTS = ("two_phase_status", "repair_status")
+_TERMINAL_OK_STATUSES = ("complete", "no_op_after_completion")
+
+
+@contextlib.contextmanager
+def _capture_terminal_results(root, cfg):
+    """Collect WP06's grounded terminal status events for one task/loop."""
+    captured: list[dict] = []
+    log = None
+    listener = None
+    try:
+        log = events_mod.get(root, cfg)
+        def _listener(kind, fields):
+            if kind in _TERMINAL_RESULT_EVENTS:
+                row = {"kind": str(kind)}
+                row.update(dict(fields or {}))
+                captured.append(row)
+        listener = _listener
+        log.listeners.append(listener)
+    except Exception:
+        log = None
+        listener = None
+    try:
+        yield captured
+    finally:
+        if log is not None and listener is not None:
+            try:
+                log.listeners.remove(listener)
+            except Exception:
+                pass
+
+
+def _tracker_for_task(agent, task: str):
+    tracker = getattr(agent, "requirements", None) if agent is not None else None
+    if tracker is None:
+        return None
+    try:
+        from .. import verify as verify_mod
+        wanted = verify_mod.clean_task_for_coverage(str(task or ""))
+        have = str(getattr(tracker, "task", "") or "")
+        if have and wanted and have != wanted:
+            return None
+    except Exception:
+        pass
+    return tracker
+
+
+def _wp06_terminal_truth(tr, agent=None, events=(), task: str = "") -> dict:
+    """Resolve WP06's authoritative terminal result for one task.
+
+    An emitted ``two_phase_status``/``repair_status`` event wins; when the
+    engine emitted none (e.g. a zero-edit two-phase task) the truth is derived
+    from the same WP06 ``two_phase_result_truth`` function over the tracker,
+    accepted results and test verdict.
+    """
+    last_event = None
+    for ev in list(events or ()):
+        if isinstance(ev, dict) and ev.get("kind") in _TERMINAL_RESULT_EVENTS:
+            last_event = dict(ev)
+    base: dict = {}
+    try:
+        from ..loop import repair as loop_repair
+        tracker = _tracker_for_task(agent, task)
+        base = loop_repair.two_phase_result_truth(
+            tracker=tracker,
+            results=list(getattr(tr, "results", None) or ()),
+            tests_ok=getattr(tr, "tests_ok", None),
+            error_findings=list(getattr(tr, "findings", None) or ()),
+        ) or {}
+    except Exception:
+        base = {}
+    if last_event is not None:
+        truth = dict(base)
+        truth.update({k: v for k, v in last_event.items() if k != "kind"})
+        status = str(truth.get("status") or "")
+        if truth.get("ok") is None:
+            truth["ok"] = status in _TERMINAL_OK_STATUSES
+        truth["event"] = str(last_event.get("kind") or "")
+        return truth
+    if not base:
+        return {
+            "status": "complete", "ok": True, "necessary": False,
+            "verification_red": False, "accepted_effects": [],
+            "outstanding_count": 0, "outstanding_obligations": [],
+            "reason": "no terminal evidence was recorded",
+        }
+    return base
+
+
+def _terminal_truth_error(args, truth: dict, *,
+                          apply: bool, review: bool = False,
+                          settled: bool = True) -> str:
+    if not apply or review or not isinstance(truth, dict):
+        return ""
+    if truth.get("ok", True) is not False:
+        return ""
+    status = str(truth.get("status") or "incomplete")
+    reason = str(truth.get("reason") or truth.get("detail") or "").strip()
+    # --allow-red keeps the historical soft-red contract for verification.
+    if status == "verification_failed" and bool(
+            getattr(args, "allow_red", False)):
+        return ""
+    # An outstanding verdict on a task whose edit DID land is left to the
+    # existing accepted-effects/strict/partial gates: WP06's requirement
+    # attribution/verification can lag a landed gather edit. A failed repair,
+    # red verification, or a zero-effect completion claim are authoritative
+    # failures.
+    if status == "outstanding" and settled:
+        return ""
+    detail = f"terminal result '{status}' is not complete"
+    if reason:
+        detail += f": {reason}"
+    return detail
+
+
+def _consume_terminal_result(tr, agent=None, events=(), *,
+                             args=None, apply: bool = False,
+                             review: bool = False, task: str = ""):
+    """Store WP06's terminal truth on ``tr`` and report a completion error."""
+    truth = _wp06_terminal_truth(tr, agent, events=events, task=task)
+    try:
+        setattr(tr, "terminal_result", truth)
+    except Exception:
+        pass
+    settled = bool(
+        getattr(tr, "applied", False)
+        or getattr(tr, "settled", False)
+        or list(getattr(tr, "changed", None) or ())
+        or any(getattr(r, "ok", False)
+               for r in (getattr(tr, "results", None) or ())))
+    err = _terminal_truth_error(
+        args, truth, apply=bool(apply), review=bool(review),
+        settled=settled)
+    if err:
+        try:
+            setattr(tr, "terminal_error", err)
+        except Exception:
+            pass
+    return truth, err
+
+
+def _apply_auto_terminal_failure(tr, truth: dict, err: str) -> None:
+    """Make the coordinator treat a false completion as a failed task."""
+    try:
+        setattr(tr, "ok", False)
+        setattr(tr, "no_change_needed", False)
+    except Exception:
+        pass
+    status = str(truth.get("status") or "")
+    if status == "verification_failed":
+        try:
+            tr.tests_ok = False
+        except Exception:
+            pass
+    settled = bool(
+        getattr(tr, "settled", getattr(tr, "applied", False))
+        and (list(getattr(tr, "changed", None) or ())
+             or any(getattr(r, "ok", False)
+                    for r in (getattr(tr, "results", None) or ()))))
+    if not settled:
+        reply = str(getattr(tr, "reply", "") or "")
+        if "Unable to complete" not in reply:
+            note = f"Unable to complete: {err}"
+            try:
+                tr.reply = (reply.rstrip() + "\n\n" if reply.strip() else "") + note
+            except Exception:
+                pass
+        return
+    if status == "verification_failed":
+        return
+    try:
+        from ..edits import Result as _EditResult
+        results = list(getattr(tr, "results", None) or ())
+        results.append(_EditResult(
+            False, "",
+            f"terminal result not complete: {status or 'incomplete'}: "
+            f"{truth.get('reason', '')}"))
+        tr.results = results
+    except Exception:
+        pass
 
 
 class _AutoBudgetStop(RuntimeError):
@@ -427,6 +711,51 @@ def _auto_budget_guard_active(cfg) -> bool:
     except (TypeError, ValueError):
         cap = 0.0
     return bool(getattr(cfg, "strict_cost_budget", False) or cap > 0.0)
+
+
+@contextlib.contextmanager
+def _auto_terminal_result_guard(args, cfg, root):
+    """Consume WP06's authoritative terminal result on every auto task."""
+    from .. import loop as loop_mod
+    import functools
+
+    orig_run = getattr(loop_mod, "run_task", None)
+    failures: list[str] = []
+    if not callable(orig_run):
+        yield failures
+        return
+
+    def _wrap(orig):
+        @functools.wraps(orig)
+        def _wrapped(*a, **kw):
+            agent = a[3] if len(a) > 3 else kw.get("agent")
+            task = ""
+            if len(a) > 5:
+                task = str(a[5] or "")
+            elif "task" in kw:
+                task = str(kw.get("task") or "")
+            is_repair = bool(kw.get("is_repair", False))
+            apply_flag = bool(kw.get("apply", True))
+            review_flag = bool(kw.get("review", False))
+            with _capture_terminal_results(root, cfg) as events:
+                tr = orig(*a, **kw)
+            truth, err = _consume_terminal_result(
+                tr, agent, events, args=args, apply=apply_flag,
+                review=review_flag, task=task)
+            if err and not is_repair:
+                failures.append(err)
+                _apply_auto_terminal_failure(tr, truth, err)
+            return tr
+        return _wrapped
+
+    try:
+        setattr(loop_mod, "run_task", _wrap(orig_run))
+        yield failures
+    finally:
+        try:
+            setattr(loop_mod, "run_task", orig_run)
+        except Exception:
+            pass
 
 
 def _switch_profile(args, ref, arg: str, kind: str = "profile") -> str:
@@ -851,6 +1180,8 @@ def _ask_task_ok(args, cfg, tr, verify_passed, verify_ran: bool) -> bool:
     is not a successful task."""
     if tr is None:
         return False
+    if getattr(tr, "terminal_error", ""):
+        return False
     if getattr(tr, "ok", None) is False:
         return False
     if getattr(tr, "fabricated", False):
@@ -1244,9 +1575,21 @@ def _cmd_auto_body(args, cfg, client, idx, root: Path, *,
         mirror.task_done(str(task_title or ""), cp)
 
     budget_stop = None
+    terminal_failures: list[str] = []
     try:
-        if _auto_budget_guard_active(cfg):
-            with _auto_strict_budget_guard(cfg, budget_scope):
+        with _auto_terminal_result_guard(args, cfg, root) as terminal_failures:
+            if _auto_budget_guard_active(cfg):
+                with _auto_strict_budget_guard(cfg, budget_scope):
+                    code = loop.run_loop(
+                        root, cfg, client, idx, plan_path,
+                        apply=args.apply, verify=verify, repair_rounds=repair,
+                        max_tasks=max_tasks, max_minutes=max_minutes,
+                        stop_on_fail=not args.keep_going,
+                        auto_install=auto_install, goal=spec_text,
+                        strict=bool(getattr(args, "strict", False)),
+                        verify_final=verify_final, validate_plan=False,
+                        on_task=_on_task_done if mirror is not None else None)
+            else:
                 code = loop.run_loop(
                     root, cfg, client, idx, plan_path,
                     apply=args.apply, verify=verify, repair_rounds=repair,
@@ -1256,16 +1599,6 @@ def _cmd_auto_body(args, cfg, client, idx, root: Path, *,
                     strict=bool(getattr(args, "strict", False)),
                     verify_final=verify_final, validate_plan=False,
                     on_task=_on_task_done if mirror is not None else None)
-        else:
-            code = loop.run_loop(
-                root, cfg, client, idx, plan_path,
-                apply=args.apply, verify=verify, repair_rounds=repair,
-                max_tasks=max_tasks, max_minutes=max_minutes,
-                stop_on_fail=not args.keep_going,
-                auto_install=auto_install, goal=spec_text,
-                strict=bool(getattr(args, "strict", False)),
-                verify_final=verify_final, validate_plan=False,
-                on_task=_on_task_done if mirror is not None else None)
     except _AutoBudgetStop as exc:
         budget_stop = exc
         code = 1
@@ -1280,6 +1613,15 @@ def _cmd_auto_body(args, cfg, client, idx, root: Path, *,
         except Exception:
             pass
         return 1
+    if terminal_failures and code == 0:
+        msg = ("auto completion is not clean: "
+               + "; ".join(terminal_failures[:3]))
+        print(f"\nERROR: {msg}", file=sys.stderr)
+        try:
+            workspace.log_event(root, f"auto terminal result: {msg}", "ERROR")
+        except Exception:
+            pass
+        code = 1
 
     # Post-run verification: exercise the project once (--verify and/or a smoke
     # run of main.py) and feed a failure back for repair. With --verify-final

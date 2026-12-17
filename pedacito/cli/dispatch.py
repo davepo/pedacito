@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
@@ -798,6 +799,77 @@ def _redact_cli_text(text: str, cfg=None) -> str:
         return raw
 
 
+_LAST_BUDGET_EXPORT_FAILURE = ""
+
+
+def _main(argv=None) -> int:
+    """Run the dispatcher; an explicit receipt export failure fails the run."""
+    globals()["_LAST_BUDGET_EXPORT_FAILURE"] = ""
+    code = _dispatch_main(argv)
+    if code == 0 and globals().get("_LAST_BUDGET_EXPORT_FAILURE"):
+        return 1
+    return code
+
+
+@contextlib.contextmanager
+def _with_prior_context(cfg_obj, prior_context: str):
+    """Bind resumed prior transcript as prior context, never as task text."""
+    prior = str(prior_context or "").strip()
+    if not prior:
+        yield
+        return
+    had = hasattr(cfg_obj, "_conversation_context")
+    saved = getattr(cfg_obj, "_conversation_context", "")
+    existing = str(saved or "").strip()
+    merged = prior
+    if existing and prior not in existing:
+        merged = existing + "\n\n" + prior
+    try:
+        setattr(cfg_obj, "_conversation_context", merged)
+    except Exception:
+        pass
+    try:
+        yield
+    finally:
+        try:
+            if had:
+                setattr(cfg_obj, "_conversation_context", saved)
+            else:
+                delattr(cfg_obj, "_conversation_context")
+        except Exception:
+            pass
+
+
+def _tui_accepts_attach_daemon(fn):
+    try:
+        import inspect
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return None
+    params = sig.parameters
+    if "attach_daemon" in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD
+               for p in params.values())
+
+
+def _call_tui_startup(fn, *args, attach_daemon: bool = False, **kwargs):
+    """Forward --attach-daemon through both TUI startup entry points.
+
+    Older TUI binaries without the keyword keep starting; the parsed flag is
+    still exposed on the config for them."""
+    accepts = _tui_accepts_attach_daemon(fn)
+    if accepts is not False:
+        kw = dict(kwargs)
+        kw["attach_daemon"] = bool(attach_daemon)
+        try:
+            return fn(*args, **kw)
+        except TypeError as exc:
+            if accepts is True or "attach_daemon" not in str(exc):
+                raise
+    return fn(*args, **kwargs)
+
+
 def main(argv=None) -> int:
     """Parse arguments and dispatch to the subcommand; returns the exit code."""
     real_stdout = sys.stdout
@@ -1065,7 +1137,7 @@ def _restore_tty_broker() -> None:
     _cli_broker_prev = None
 
 
-def _main(argv=None) -> int:
+def _dispatch_main(argv=None) -> int:
     _configure_stdio_light()
     active_lang = _preparse_lang_light(argv)
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -1562,21 +1634,37 @@ def _main(argv=None) -> int:
             width = getattr(args, "width", None)
             height = getattr(args, "height", None)
             screen_reader = True if getattr(args, "screen_reader", False) else None
+            attach_daemon = bool(getattr(args, "attach_daemon", False))
+            if attach_daemon:
+                try:
+                    cfg._attach_daemon = True
+                except Exception:
+                    pass
             if width or height or resume_context:
-                session = tui_mod.TuiSession(
-                    root, cfg, headless=headless, stdin=sys.stdin,
-                    stdout=tui_stdout, apply=bool(getattr(args, "apply", True)),
+                session = _call_tui_startup(
+                    tui_mod.TuiSession, root, cfg,
+                    attach_daemon=attach_daemon,
+                    headless=headless, stdin=sys.stdin,
+                    stdout=tui_stdout,
+                    apply=bool(getattr(args, "apply", True)),
                     initial_task=str(getattr(args, "task", "") or ""),
                     initial_images=cli_images,
                     width=width, height=height,
                     lang=getattr(args, "lang", None),
                     screen_reader=screen_reader)
+                if attach_daemon:
+                    try:
+                        session.attach_daemon = True
+                    except Exception:
+                        pass
                 if resume_context:
                     session.resume_context = resume_context
                     session._resume_ctx_from_store = False
                 return session.run()
-            return tui_mod.run_tui(
-                root, cfg, initial_task=str(getattr(args, "task", "") or ""),
+            return _call_tui_startup(
+                tui_mod.run_tui, root, cfg,
+                attach_daemon=attach_daemon,
+                initial_task=str(getattr(args, "task", "") or ""),
                 initial_images=cli_images,
                 apply=bool(getattr(args, "apply", True)),
                 headless=headless, stdin=sys.stdin, stdout=tui_stdout,
@@ -2066,9 +2154,8 @@ def _main(argv=None) -> int:
             idx = locals_ref["idx"]
             if refine:
                 task = _refine_task_text(cfg, client, root, task, "ask")
-            resume_context = locals_ref.get("resume_context", "")
-            if resume_context:
-                task = (resume_context + "\n\nNEW TASK\n" + task)
+            prior_context = str(locals_ref.get("resume_context", "") or "")
+            if prior_context:
                 locals_ref["resume_context"] = ""
             locals_ref["last_result"] = None
             want_apply = bool(args.apply) if apply is None else bool(apply)
@@ -2088,11 +2175,19 @@ def _main(argv=None) -> int:
                         "(missing interactive capability: stdin is closed).")
                 if cli_images:
                     cfg._task_images = list(cli_images)
+                from .cmd_run import (_capture_terminal_results,
+                                      _consume_terminal_result)
+                _tevents: list = []
                 try:
-                    code = plan_mod.run_planned(
-                        root, cfg, client, idx, task, apply=want_apply,
-                        confirm=_confirm_plan if getattr(args, "review_plan", False)
-                        else None, strict=bool(getattr(args, "strict", False)))
+                    with _with_prior_context(cfg, prior_context):
+                        with _capture_terminal_results(
+                                root, cfg) as _tevents:
+                            code = plan_mod.run_planned(
+                                root, cfg, client, idx, task, apply=want_apply,
+                                confirm=_confirm_plan
+                                if getattr(args, "review_plan", False)
+                                else None,
+                                strict=bool(getattr(args, "strict", False)))
                 finally:
                     if cli_images and hasattr(cfg, "_task_images"):
                         delattr(cfg, "_task_images")
@@ -2108,6 +2203,10 @@ def _main(argv=None) -> int:
                     tr = SimpleNamespace(reply=None, applied=False, results=[],
                                          steps=[], stats={}, tests_ok=None,
                                          ok=(code == 0), idx=idx)
+                    _consume_terminal_result(
+                        tr, agent, _tevents, args=args,
+                        apply=want_apply, review=_wants_review(args, cfg),
+                        task=task)
                     locals_ref["last_result"] = tr
                     return tr
                 return code
@@ -2120,14 +2219,22 @@ def _main(argv=None) -> int:
                 # Buffer the answer so a clean apply cannot leak raw markers
                 # before the parser has a chance to consume them.
                 client.echo_stream = False
+            from .cmd_run import (_capture_terminal_results,
+                                  _consume_terminal_result)
             try:
-                tr = loop.run_task(root, cfg, client, agent, idx, task,
-                                   apply=want_apply,
-                                   review=_wants_review(args, cfg),
-                                   images=cli_images or None)
+                with _with_prior_context(cfg, prior_context):
+                    with _capture_terminal_results(root, cfg) as _tevents:
+                        tr = loop.run_task(
+                            root, cfg, client, agent, idx, task,
+                            apply=want_apply,
+                            review=_wants_review(args, cfg),
+                            images=cli_images or None)
             finally:
                 if suppress_protocol_stream:
                     client.echo_stream = echo_stream
+            _consume_terminal_result(
+                tr, agent, _tevents, args=args, apply=want_apply,
+                review=_wants_review(args, cfg), task=task)
             if suppress_protocol_stream and not getattr(args, "json", False):
                 reply = _ask_reply_for_stdout(
                     getattr(tr, "reply", ""),
@@ -2444,6 +2551,7 @@ def _main(argv=None) -> int:
             # verdict. An honest "No changes:" declaration still passes,
             # report-only tasks have no unaccepted edit clauses, and review
             # sign-off stays a human decision, not a CI failure.
+            terminal_error = str(getattr(tr, "terminal_error", "") or "")
             if tr is not None and not _wants_review(args, cfg):
                 if getattr(tr, "ok", None) is False:
                     # BUG-313: the planned path can exit 1 with ZERO failed
@@ -2473,6 +2581,8 @@ def _main(argv=None) -> int:
                         msg = (f"ERROR: NOTHING APPLIED: {len(results)}/"
                                f"{len(results)} edit block(s) failed; zero "
                                "files were changed")
+                        if terminal_error:
+                            msg = f"{msg} ({terminal_error})"
                         print(msg, file=sys.stderr)
                         rejection = _schema_rejection_note(cfg, tr)
                         if rejection:
@@ -2482,12 +2592,18 @@ def _main(argv=None) -> int:
                     if getattr(tr, "unaccepted", None):
                         msg = ("ERROR: NOTHING APPLIED: no task clause was "
                                "addressed by an edit")
+                        if terminal_error:
+                            msg = f"{msg} ({terminal_error})"
                         print(msg, file=sys.stderr)
                         rejection = _schema_rejection_note(cfg, tr)
                         if rejection:
                             print(rejection, file=sys.stderr)
                         elog.emit("exit", code=1)
                         return _finish(1, ok=False, error=msg)
+            if terminal_error:
+                print(f"ERROR: {terminal_error}", file=sys.stderr)
+                elog.emit("exit", code=1)
+                return _finish(1, ok=False, error=terminal_error)
             elog.emit("exit", code=0)
             return _finish(0)
 
@@ -2693,7 +2809,10 @@ def _main(argv=None) -> int:
         try:
             if budget_scope is not None and _budget_owned:
                 from .cmd_run import _end_budget_scope
-                _end_budget_scope(budget_scope, True)
+                if _end_budget_scope(budget_scope, True):
+                    globals()["_LAST_BUDGET_EXPORT_FAILURE"] = (
+                        str(getattr(budget_scope, "_export_error", "")
+                            or "requested receipt export failed"))
         except Exception:
             pass
         _restore_tty_broker()
