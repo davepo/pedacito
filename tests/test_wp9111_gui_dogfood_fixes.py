@@ -155,11 +155,17 @@ def test_bug4_run_explain_calls_ensure_index_when_project_is_unindexed(
         st.idx = SimpleNamespace(files={})
         st.agent = SimpleNamespace(index=st.idx)
 
+    lease_released: list[bool] = []
+
     class _DummyLease:
+        def release(self):
+            lease_released.append(True)
+
         def __enter__(self):
             return self
 
         def __exit__(self, *a):
+            self.release()
             return False
 
     class _DummyFeed:
@@ -200,6 +206,7 @@ def test_bug4_run_explain_calls_ensure_index_when_project_is_unindexed(
         st.end_job(job)
 
     assert ensure_calls == ["explain"]
+    assert lease_released == [True]
 
 
 # --------------------------------------------------------------------------- #
