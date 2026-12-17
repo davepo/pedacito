@@ -13,6 +13,7 @@ import platform
 import re
 import shutil
 import sys
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -187,6 +188,163 @@ _TIER_SPECS: tuple[dict, ...] = (
         },
     },
 )
+
+
+# Bounded per-stage timing budgets for setup.  A stage's reported timing is
+# clamped to its budget (the unclamped elapsed value stays in
+# ``stage_timings[stage]["seconds"]``), and an explicit ``run_setup(
+# max_seconds=...)`` budget stops setup cleanly between stages with a
+# structured setup failure instead of an external timeout kill.
+SETUP_STAGE_BUDGETS: dict[str, float] = {
+    "validate_runtime": 1.0,
+    "bundle_verify": 15.0,
+    "hardware_probe": 10.0,
+    "recommend_models": 2.0,
+    "select": 5.0,
+    "plan": 5.0,
+    "pull": 300.0,
+    "serve": 60.0,
+    "config_write": 5.0,
+    "calibration": 120.0,
+    "router": 2.0,
+}
+DEFAULT_SETUP_STAGE_BUDGET = 300.0
+
+
+class _SetupBudgetExceeded(Exception):
+    """Internal signal: the whole-setup monotonic budget was exhausted."""
+
+    def __init__(self, stage: str):
+        super().__init__(stage)
+        self.stage = str(stage or "")
+
+
+class _SetupTimer:
+    """Record bounded monotonic timings for each setup stage."""
+
+    def __init__(self, max_seconds: float | None = None):
+        self.max_seconds = (float(max_seconds)
+                            if max_seconds is not None else None)
+        self._start = time.monotonic()
+        self._stages: dict[str, dict] = {}
+        self._order: list[str] = []
+
+    def elapsed(self) -> float:
+        return max(0.0, time.monotonic() - self._start)
+
+    def remaining(self) -> float | None:
+        if self.max_seconds is None:
+            return None
+        return self.max_seconds - self.elapsed()
+
+    def _check_budget(self, stage: str) -> None:
+        remaining = self.remaining()
+        if remaining is not None and remaining <= 0:
+            raise _SetupBudgetExceeded(stage)
+
+    def record(self, stage: str, elapsed: float, *, status: str = "ok",
+               budget: float | None = None) -> None:
+        name = str(stage or "setup")
+        raw_budget = budget
+        if raw_budget is None:
+            raw_budget = SETUP_STAGE_BUDGETS.get(
+                name, DEFAULT_SETUP_STAGE_BUDGET)
+        try:
+            bound = max(0.0, float(raw_budget))
+        except (TypeError, ValueError):
+            bound = DEFAULT_SETUP_STAGE_BUDGET
+        if self.max_seconds is not None:
+            bound = min(bound, max(0.0, self.max_seconds))
+        secs = max(0.0, float(elapsed or 0.0))
+        bounded = min(secs, bound)
+        previous = self._stages.get(name)
+        if previous is None:
+            self._order.append(name)
+            total_secs = secs
+            total_bounded = bounded
+            prev_status = status
+        else:
+            total_secs = previous["seconds"] + secs
+            total_bounded = min(bound, previous["bounded_seconds"] + bounded)
+            prev_status = status if status != "ok" else previous["status"]
+        self._stages[name] = {
+            "seconds": round(total_secs, 6),
+            "bounded_seconds": round(total_bounded, 6),
+            "budget_seconds": round(bound, 6),
+            "within_budget": total_secs <= bound + 1e-9,
+            "status": str(prev_status or "ok"),
+        }
+
+    def run(self, stage: str, fn, *args, budget: float | None = None,
+            **kwargs):
+        self._check_budget(stage)
+        started = time.monotonic()
+        status = "ok"
+        try:
+            return fn(*args, **kwargs)
+        except _SetupBudgetExceeded:
+            status = "timeout"
+            raise
+        except BaseException:
+            status = "error"
+            raise
+        finally:
+            self.record(stage, time.monotonic() - started, status=status,
+                        budget=budget)
+
+    def mark(self, stage: str, started: float, *, status: str = "ok",
+             budget: float | None = None) -> None:
+        self.record(stage, time.monotonic() - started, status=status,
+                    budget=budget)
+
+    def snapshot(self) -> dict:
+        total = self.elapsed()
+        if self.max_seconds is not None:
+            total_bounded = min(total, max(0.0, self.max_seconds))
+        else:
+            total_bounded = total
+        return {
+            "total_seconds": round(total_bounded, 6),
+            "elapsed_seconds": round(total, 6),
+            "max_seconds": self.max_seconds,
+            "bounded": self.max_seconds is not None,
+            "stages": {name: dict(self._stages[name])
+                       for name in self._order},
+            "last_stage": self._order[-1] if self._order else "",
+        }
+
+
+def _attach_setup_timings(result: dict, timer: _SetupTimer) -> dict:
+    """Attach bounded stage timings and setup/edit failure classification."""
+    out = dict(result or {})
+    snap = timer.snapshot()
+    timings = {"total": snap["total_seconds"]}
+    for name, info in snap["stages"].items():
+        timings[name] = info["bounded_seconds"]
+    out["timings"] = timings
+    out["stage_timings"] = snap
+    out["total_seconds"] = snap["total_seconds"]
+    if out.get("ok"):
+        out.setdefault("failure_kind", "")
+        out.setdefault("failed_stage", "")
+        if not out.get("status"):
+            out["status"] = "dry_run" if out.get("dry_run") else "ok"
+    else:
+        kind = str(out.get("failure_kind") or "setup")
+        out["failure_kind"] = kind
+        stage = str(out.get("failed_stage") or snap.get("last_stage")
+                    or "setup")
+        out["failed_stage"] = stage
+        if not out.get("status"):
+            out["status"] = ("refused" if out.get("refused")
+                             else "declined" if out.get("declined")
+                             else "failed")
+        out.setdefault("failure", {
+            "kind": kind,
+            "stage": stage,
+            "error": str(out.get("error") or ""),
+        })
+    return out
 
 
 def _normalize_runtime(name: str) -> str:
@@ -729,6 +887,7 @@ def _calibrate_and_smoke(
     tier: str,
     runtime: str,
     skip_smoke: bool,
+    max_seconds: float | None = None,
 ) -> tuple[dict, dict]:
     cfg = config.Config()
     cfg.base_url = base_url
@@ -738,6 +897,14 @@ def _calibrate_and_smoke(
     cfg.provider = _RUNTIME_PROVIDERS.get(runtime, "")
     cfg.timeout = 30.0
     cfg.load_wait_seconds = 15
+    if max_seconds is not None:
+        try:
+            remaining = max(0.1, float(max_seconds))
+        except (TypeError, ValueError):
+            remaining = 30.0
+        cfg.timeout = min(cfg.timeout, remaining)
+        cfg.load_wait_seconds = max(1, min(int(cfg.load_wait_seconds),
+                                            max(1, int(remaining))))
 
     cal_info: dict = {"ok": False, "skipped": True, "reason": "server not reachable"}
     smoke_info: dict = (
@@ -928,29 +1095,91 @@ def run_setup(
     root: Path | None = None,
     input_fn=None,
     offline: Path | None = None,
+    max_seconds: float | None = None,
+    timeout: float | None = None,
 ) -> dict:
     """Guided setup wizard: probe hardware, recommend models, consent-gated
     pull/serve, write config, auto-calibrate, and optional smoke task.
 
-    With ``offline`` (the CLI's ``--offline BUNDLE_DIR``), the bundle is
-    verified before anything else, hardware discovery is limited to the local
-    machine (``discover=False``), no model pull/serve or calibration call is
-    attempted, and the written config pins ``check_for_updates = false`` and
-    ``auto_refresh_model_catalog = false``.  That path makes zero network
-    calls by construction."""
+    Every result exposes bounded per-stage timings (``timings`` as a
+    stage -> bounded-seconds map, ``stage_timings`` with raw/bounded/budget
+    details) and classifies any failure as a setup failure
+    (``failure_kind == "setup"``, ``failed_stage``).  ``max_seconds`` (alias
+    ``timeout``) optionally bounds the whole setup on a monotonic budget and
+    returns a structured setup failure instead of running past it.
+    """
+    budget = timeout if timeout is not None else max_seconds
+    parsed_budget: float | None = None
+    if budget is not None:
+        try:
+            parsed_budget = float(budget)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"max_seconds must be a positive number: {budget!r}") from exc
+        if parsed_budget <= 0:
+            raise ValueError("max_seconds must be positive")
+    timer = _SetupTimer(parsed_budget)
+    try:
+        raw = _run_setup_impl(
+            non_interactive=non_interactive,
+            runtime=runtime,
+            model=model,
+            skip_smoke=skip_smoke,
+            yes=yes,
+            dry_run=dry_run,
+            config_path=config_path,
+            root=root,
+            input_fn=input_fn,
+            offline=offline,
+            _timer=timer,
+        )
+    except _SetupBudgetExceeded as exc:
+        timer.record(exc.stage, 0.0, status="timeout")
+        raw = {
+            "ok": False,
+            "dry_run": bool(dry_run),
+            "failure_kind": "setup",
+            "failed_stage": exc.stage,
+            "error": (f"Setup exceeded the {parsed_budget:g}s budget "
+                      f"during {exc.stage!r}."),
+        }
+    return _attach_setup_timings(raw, timer)
+
+
+def _run_setup_impl(
+    *,
+    non_interactive: bool = False,
+    runtime: str = "",
+    model: str = "",
+    skip_smoke: bool = False,
+    yes: bool = False,
+    dry_run: bool = False,
+    config_path: Path | None = None,
+    root: Path | None = None,
+    input_fn=None,
+    offline: Path | None = None,
+    _timer: _SetupTimer | None = None,
+) -> dict:
+    """Body of :func:`run_setup` (timings are attached by the wrapper)."""
+    timer = _timer or _SetupTimer()
+    _validate_started = time.monotonic()
     if runtime and not _normalize_runtime(runtime):
+        timer.mark("validate_runtime", _validate_started, status="error")
         return {
             "ok": False,
             "dry_run": bool(dry_run),
+            "failed_stage": "validate_runtime",
             "error": f"Unsupported runtime {runtime!r}; choose ollama, lemonade, llama.cpp, or lmstudio.",
         }
+    timer.mark("validate_runtime", _validate_started)
 
     offline_dir = Path(offline).expanduser() if offline is not None else None
     offline_info: dict | None = None
     if offline_dir is not None:
         from . import bundle as bundle_mod
 
-        verified, errors = bundle_mod.verify_bundle(offline_dir)
+        verified, errors = timer.run(
+            "bundle_verify", bundle_mod.verify_bundle, offline_dir)
         offline_info = {
             "bundle_dir": offline_dir.as_posix(),
             "verified": bool(verified),
@@ -965,13 +1194,16 @@ def run_setup(
                 "offline": offline_info,
                 "discover": False,
                 "network_calls": 0,
+                "failed_stage": "bundle_verify",
                 "error": "Offline bundle verification failed; nothing was "
                          "installed or configured.",
             }
 
-    hw = probe_hardware(discover=offline_dir is None)
+    hw = timer.run("hardware_probe", probe_hardware,
+                   discover=offline_dir is None)
     chosen_rt = _pick_runtime(hw, runtime)
-    recs = recommend_models(hw, runtime=chosen_rt)
+    recs = timer.run("recommend_models", recommend_models, hw,
+                     runtime=chosen_rt)
     running = _find_running_server(hw, chosen_rt)
     default_rec = recs[-1]
 
@@ -986,6 +1218,7 @@ def run_setup(
     )
 
     hosted_setup: dict | None = None
+    _select_started = time.monotonic()
     if is_interactive and not yes:
         ask_fn = input_fn if input_fn is not None else input
         _announce_interactive(hw, recs, hw.running_servers)
@@ -996,9 +1229,11 @@ def run_setup(
             try:
                 hosted_setup = _prompt_hosted_provider(ask_fn)
             except config.ConfigError as exc:
+                timer.mark("select", _select_started, status="error")
                 return {
                     "ok": False,
                     "dry_run": False,
+                    "failed_stage": "select",
                     "hardware": _hardware_dict(hw),
                     "recommendations": [asdict(r) for r in recs],
                     "error": str(exc),
@@ -1027,6 +1262,7 @@ def run_setup(
             if running and running.get("base_url")
             else _RUNTIME_DEFAULT_URLS.get(chosen_rt, "http://127.0.0.1:11434/v1")
         )
+    timer.mark("select", _select_started)
 
     running_models = list(running.get("models") or ()) if running else []
     model_already_present = chosen_model in running_models
@@ -1049,22 +1285,39 @@ def run_setup(
         selected["vram_source"] = hw.vram_source
 
     if dry_run:
+        _plan_started = time.monotonic()
         if offline_dir is not None:
             pull_plan = {"ok": True, "dry_run": True, "skipped": True,
                          "reason": "offline bundle: no model download"}
             serve_plan = {"ok": True, "dry_run": True, "skipped": True,
                           "reason": "offline bundle: no server launch"}
         else:
-            pull_plan = (
-                servers.pull_model(chosen_model, runtime=chosen_rt, dry_run=True)
-                if supports_pull_serve and not model_already_present
-                else {"ok": True, "dry_run": True, "skipped": True, "reason": "already available or manual runtime"}
-            )
-            serve_plan = (
-                servers.serve_model(chosen_model, runtime=chosen_rt, dry_run=True, root=proj_root)
-                if supports_pull_serve and not server_already_running
-                else {"ok": True, "dry_run": True, "skipped": True, "reason": "server already running or manual runtime"}
-            )
+            pull_plan = timer.run(
+                "plan",
+                lambda: (
+                    servers.pull_model(chosen_model, runtime=chosen_rt,
+                                       dry_run=True)
+                    if supports_pull_serve and not model_already_present
+                    else {"ok": True, "dry_run": True, "skipped": True,
+                          "reason": "already available or manual runtime"}
+                ),
+            ) if supports_pull_serve and not model_already_present else {
+                "ok": True, "dry_run": True, "skipped": True,
+                "reason": "already available or manual runtime"}
+            serve_plan = timer.run(
+                "plan",
+                lambda: (
+                    servers.serve_model(chosen_model, runtime=chosen_rt,
+                                        dry_run=True, root=proj_root)
+                    if supports_pull_serve and not server_already_running
+                    else {"ok": True, "dry_run": True, "skipped": True,
+                          "reason": "server already running or manual runtime"}
+                ),
+            ) if supports_pull_serve and not server_already_running else {
+                "ok": True, "dry_run": True, "skipped": True,
+                "reason": "server already running or manual runtime"}
+        timer.mark("plan", _plan_started)
+        router_info = timer.run("router", router_cache_status)
         result = {
             "ok": True,
             "dry_run": True,
@@ -1076,7 +1329,7 @@ def run_setup(
             "config": {"written": False, "dry_run": True, "path": target_cfg.as_posix()},
             "calibration": {"ok": True, "skipped": True, "dry_run": True},
             "smoke": {"ok": True, "skipped": True, "dry_run": True},
-            "router": router_cache_status(),
+            "router": router_info,
         }
         if offline_info is not None:
             result["offline"] = offline_info
@@ -1088,7 +1341,9 @@ def run_setup(
         # The explicit --offline flag is the consent to write the local
         # profile: no model is pulled, served or calibrated, and no prompt is
         # shown (there is nothing left to ask about).
-        cfg_written, profile_name, cfg_err = _write_setup_config(
+        cfg_written, profile_name, cfg_err = timer.run(
+            "config_write",
+            _write_setup_config,
             target_cfg,
             base_url=base_url,
             model=chosen_model,
@@ -1101,6 +1356,7 @@ def run_setup(
             return {
                 "ok": False,
                 "dry_run": False,
+                "failed_stage": "config_write",
                 "offline": offline_info,
                 "discover": False,
                 "network_calls": 0,
@@ -1147,6 +1403,7 @@ def run_setup(
             "ok": False,
             "refused": True,
             "dry_run": False,
+            "failed_stage": "consent",
             "hardware": _hardware_dict(hw),
             "recommendations": [asdict(r) for r in recs],
             "selected": selected,
@@ -1170,9 +1427,12 @@ def run_setup(
     pull_result: dict = {"ok": True, "skipped": True, "reason": "model already available"}
     if supports_pull_serve and not model_already_present:
         if _ask_yes_no(f"Pull model '{chosen_model}' with {chosen_rt}? [y/N] ", default_yes=False):
-            pull_result = servers.pull_model(
-                chosen_model, runtime=chosen_rt, yes=True
-            )
+            remaining = timer.remaining()
+            pull_kwargs = {"runtime": chosen_rt, "yes": True}
+            if remaining is not None:
+                pull_kwargs["timeout"] = max(1.0, remaining)
+            pull_result = timer.run(
+                "pull", servers.pull_model, chosen_model, **pull_kwargs)
             if not pull_result.get("ok") and not servers._exe_available(
                 (pull_result.get("argv") or [""])[0]
             ):
@@ -1184,9 +1444,9 @@ def run_setup(
     serve_result: dict = {"ok": True, "skipped": True, "reason": "server already running"}
     if supports_pull_serve and not server_already_running:
         if _ask_yes_no(f"Start {chosen_rt} serving '{chosen_model}'? [y/N] ", default_yes=False):
-            serve_result = servers.serve_model(
-                chosen_model, runtime=chosen_rt, yes=True, root=proj_root
-            )
+            serve_result = timer.run(
+                "serve", servers.serve_model, chosen_model,
+                runtime=chosen_rt, yes=True, root=proj_root)
             if not serve_result.get("ok") and not servers._exe_available(
                 (serve_result.get("argv") or [""])[0]
             ):
@@ -1200,7 +1460,9 @@ def run_setup(
     cfg_err = ""
     if _ask_yes_no(f"Write configuration to {target_cfg.as_posix()}? [Y/n] ", default_yes=True):
         if hosted_setup is not None:
-            cfg_written, profile_name, cfg_err = _write_hosted_config(
+            cfg_written, profile_name, cfg_err = timer.run(
+                "config_write",
+                _write_hosted_config,
                 target_cfg,
                 base_url=base_url,
                 model=chosen_model,
@@ -1210,7 +1472,9 @@ def run_setup(
                 credential=hosted_setup.get("credential"),
             )
         else:
-            cfg_written, profile_name, cfg_err = _write_setup_config(
+            cfg_written, profile_name, cfg_err = timer.run(
+                "config_write",
+                _write_setup_config,
                 target_cfg,
                 base_url=base_url,
                 model=chosen_model,
@@ -1225,6 +1489,7 @@ def run_setup(
         return {
             "ok": False,
             "dry_run": False,
+            "failed_stage": "config_write",
             "hardware": _hardware_dict(hw),
             "recommendations": [asdict(r) for r in recs],
             "selected": selected,
@@ -1241,6 +1506,7 @@ def run_setup(
             "ok": False,
             "declined": True,
             "dry_run": False,
+            "failed_stage": "config_write",
             "hardware": _hardware_dict(hw),
             "recommendations": [asdict(r) for r in recs],
             "selected": selected,
@@ -1253,6 +1519,7 @@ def run_setup(
 
     # A hosted provider has no local server to calibrate or smoke-test.
     if hosted_setup is not None:
+        router_info = timer.run("router", router_cache_status)
         return {
             "ok": True,
             "dry_run": False,
@@ -1269,17 +1536,23 @@ def run_setup(
             "calibration": {"ok": True, "skipped": True,
                             "reason": "hosted provider"},
             "smoke": {"ok": True, "skipped": True, "reason": "hosted provider"},
-            "router": router_cache_status(),
+            "router": router_info,
         }
 
-    cal_info, smoke_info = _calibrate_and_smoke(
-        base_url=base_url,
-        model=chosen_model,
-        vram_gb=_conservative_vram_gb(hw),
-        tier=chosen_tier,
-        runtime=chosen_rt,
-        skip_smoke=skip_smoke,
-    )
+    remaining = timer.remaining()
+    cal_kwargs = {
+        "base_url": base_url,
+        "model": chosen_model,
+        "vram_gb": _conservative_vram_gb(hw),
+        "tier": chosen_tier,
+        "runtime": chosen_rt,
+        "skip_smoke": skip_smoke,
+    }
+    if remaining is not None:
+        cal_kwargs["max_seconds"] = max(0.1, remaining)
+    cal_info, smoke_info = timer.run(
+        "calibration", _calibrate_and_smoke, **cal_kwargs)
+    router_info = timer.run("router", router_cache_status)
 
     return {
         "ok": True,
@@ -1297,7 +1570,7 @@ def run_setup(
         },
         "calibration": cal_info,
         "smoke": smoke_info,
-        "router": router_cache_status(),
+        "router": router_info,
     }
 
 
@@ -1354,7 +1627,12 @@ def format_setup_report(result: dict) -> str:
     elif result.get("declined"):
         lines.append("\nSetup declined: no configuration was written.")
     elif result.get("error"):
-        lines.append(f"\nError: {result['error']}")
+        stage = result.get("failed_stage") or ""
+        kind = result.get("failure_kind") or ""
+        label = ""
+        if kind or stage:
+            label = " (" + " ".join(x for x in (kind, f"stage={stage}" if stage else "") if x) + ")"
+        lines.append(f"\nError{label}: {result['error']}")
     else:
         cfg = result.get("config") or {}
         if cfg.get("written"):
@@ -1369,5 +1647,13 @@ def format_setup_report(result: dict) -> str:
             lines.append(f"Smoke task passed: {smoke.get('reply_preview', 'OK')}")
         elif smoke.get("skipped"):
             lines.append(f"Smoke task skipped: {smoke.get('reason')}")
+    timings = result.get("timings") or {}
+    if isinstance(timings, dict) and timings:
+        parts = [f"{k}={v}s" for k, v in timings.items()
+                 if k != "total" and isinstance(v, (int, float))]
+        total = timings.get("total")
+        if parts:
+            lines.append("Setup timings: " + ", ".join(parts)
+                         + (f" (total {total}s)" if total is not None else ""))
     return "\n".join(lines)
 
