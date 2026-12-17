@@ -160,11 +160,11 @@ def test_git_index_hunk_is_revalidated_before_revision(tui):
 
     git("init")
     file = tui.root / "note.txt"
-    file.write_text("first\n")
+    file.write_text("first\n", encoding="utf-8")
     git("add", "note.txt")
     tui.handle_line("/revise-hunk")
     hid = re.search(r"/revise-hunk (\w+) 0", tui.transcript[-1][1])[1]
-    file.write_text("second\n")
+    file.write_text("second\n", encoding="utf-8")
     git("add", "note.txt")
     tui.handle_line(f"/revise-hunk {hid} 0 third")
     assert "stale" in tui.transcript[-1][1]

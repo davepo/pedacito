@@ -544,7 +544,8 @@ def test_live_servers_refresh_reconciles_legacy_modality_and_persists_meta(
         gui.cfg_path.parent.mkdir(parents=True, exist_ok=True)
         gui.cfg_path.write_text(
             'vram_gb = 24\n'
-            'check_for_updates = false\n\n'
+            'check_for_updates = false\n'
+            'default_profile = "live-vision"\n\n'
             '[profiles.live-vision]\n'
             f'base_url = "{server.v1}"\n'
             f'model = "{VISION_MODEL}"\n'

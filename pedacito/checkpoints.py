@@ -141,7 +141,7 @@ def _capture_read_bytes(path: Path) -> bytes | None:
 def _capture_lookup(path) -> tuple[str, dict | None, str]:
     try:
         p = Path(path).resolve()
-    except OSError:
+    except (OSError, NotImplementedError):
         return "", None, ""
     with _EFFECT_CAPTURE_LOCK:
         roots = sorted(_ACTIVE_EFFECT_RUNS.items(),
