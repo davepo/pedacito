@@ -1025,6 +1025,77 @@ def _steer(q, body):
     STATE.steer(text)
     return 200, {"ok": True}
 
+@post("/api/control")
+def _control(q, body):
+    """WP-9316: submit one idempotent control command through the session's
+    control plane and answer with its stable outcome.
+
+    The plane serialises the command against the session's root/attempt/
+    revision and deduplicates by ``command_id``; side effects then run through
+    the existing GUI primitives (``STATE.steer``, ``STATE.enqueue_prompt``,
+    ``jobs.stop_job``) so a steer lands at the next safe step, a queued next
+    prompt never touches the in-flight turn, and a cancel fences the run.
+    """
+    from .. import steering
+    sid, err = gui_core.resolve_post_session(body)
+    if err is not None:
+        return err
+    body = body or {}
+    kind = str(body.get("kind") or "").strip().lower()
+    if kind not in steering.CONTROL_COMMAND_KINDS:
+        return 400, {"ok": False, "detail": "kind is required",
+                     "allowed": list(steering.CONTROL_COMMAND_KINDS)}
+    with gui_core.use_session_scope(sid):
+        plane = STATE.ensure_control()
+        payload = body.get("payload") if isinstance(
+            body.get("payload"), dict) else {}
+        cmd = steering.ControlCommand(
+            kind=kind,
+            command_id=str(body.get("command_id") or ""),
+            root_task_id=str(body.get("root_task_id") or sid),
+            attempt_id=body.get("attempt_id", 1),
+            revision=body.get("revision"),
+            payload=payload,
+            draft=bool(body.get("draft")))
+        result = plane.save_draft(cmd) if cmd.draft else plane.submit(cmd)
+        if result.ok:
+            if kind == "steer":
+                note = str(payload.get("note") or payload.get("text")
+                           or "").strip()
+                job = STATE.job
+                cfg = STATE.cfg
+                if (note and job is not None and job.active
+                        and cfg is not None and getattr(cfg, "allow_steering",
+                                                         True)):
+                    STATE.steer(note)
+            elif kind == "queue_next":
+                text = str(payload.get("text") or payload.get("prompt")
+                           or "").strip()
+                if text:
+                    try:
+                        STATE.enqueue_prompt(
+                            text, mode=str(payload.get("mode") or "task"),
+                            pinned=payload.get("pinned"))
+                    except (ValueError, gui_core.QueueFullError):
+                        pass  # queue full: the plane result still stands
+            elif kind == "cancel":
+                jobs.stop_job(force=bool(body.get("force")))
+        status = 200 if result.ok else 409
+        return status, {"ok": bool(result.ok), "session_id": sid,
+                        "status": result.status,
+                        "command_id": result.command_id,
+                        "detail": result.detail, "result": result.to_dict()}
+
+@post("/api/control/snapshot")
+def _control_snapshot(q, body=None):
+    """WP-9316: the session's control-plane snapshot (commands + drafts)."""
+    sid, err = gui_core.resolve_post_session(body)
+    if err is not None:
+        return err
+    with gui_core.use_session_scope(sid):
+        return 200, {"ok": True, "session_id": sid,
+                     "control": STATE.ensure_control().snapshot()}
+
 @post("/api/answer")
 def _answer(q, body):
     try:

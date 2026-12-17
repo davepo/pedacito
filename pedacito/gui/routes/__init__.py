@@ -140,6 +140,8 @@ _ROUTE_ORDER = {
         '/api/refactor/rename',
         '/api/stop',
         '/api/steer',
+        '/api/control',
+        '/api/control/snapshot',
         '/api/answer',
         '/api/permission/decide',
         '/api/review/decide',

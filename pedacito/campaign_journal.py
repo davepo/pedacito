@@ -558,6 +558,7 @@ class CampaignJournal:
         wp_records: dict[str, dict[str, Any]] | None = None,
         takeover_wp_id: str = "",
         root_task: Any = None,
+        control: dict[str, Any] | None = None,
     ) -> None:
         self.project_root = Path(project_root).expanduser().resolve()
         self.campaign_id = _safe_campaign_id(campaign_id)
@@ -572,6 +573,12 @@ class CampaignJournal:
         self.root_task = _coerce_root_task(root_task)
         if not self.root_task.root_task_id:
             self.root_task.root_task_id = self.campaign_id
+        # WP-9316: durable log of serialized control commands (steer/pause/
+        # resume/cancel/queue_next) and their outcomes, keyed by command_id so a
+        # duplicate ack survives a restart. Stored as plain dicts.
+        self.control: dict[str, dict[str, Any]] = {
+            str(k): dict(v) for k, v in (control or {}).items()
+            if isinstance(v, dict)}
         self._sync_ledger_budget()
         self._rebuild_wp_records()
 
@@ -766,6 +773,45 @@ class CampaignJournal:
     def record_root_task_event(self, event: dict[str, Any]) -> bool:
         return bool(self.root_task.apply_event(event))
 
+    # ------------------------------------------------- control command log
+    def record_control_command(self, command: Any, result: Any) -> bool:
+        """Persist one control command and its outcome (WP-9316).
+
+        Keyed by ``command_id`` so a repeated command updates the stored
+        outcome (e.g. a pending steer that later becomes applied, or a command
+        marked superseded) instead of duplicating it. Accepts
+        ``ControlCommand``/``ControlResult`` objects or plain dicts. Returns
+        ``False`` when the command carries no id (nothing to key on).
+        """
+        from . import steering as _steering
+        cmd = command if isinstance(command, _steering.ControlCommand) \
+            else _steering.ControlCommand.from_dict(command)
+        res = result if isinstance(result, _steering.ControlResult) \
+            else _steering.ControlResult.from_dict(result)
+        cid = str(cmd.command_id or "").strip()
+        if not cid:
+            return False
+        self.control[cid] = {
+            "command": cmd.to_dict(),
+            "result": res.to_dict(),
+            "seq": int(res.seq or 0),
+        }
+        return True
+
+    def control_log(self) -> list[dict[str, Any]]:
+        """The durable control commands, oldest-first by sequence number."""
+        rows = [dict(v) for v in self.control.values()]
+        rows.sort(key=lambda r: int(r.get("seq") or 0))
+        return rows
+
+    def get_control_result(self, command_id: str) -> dict[str, Any] | None:
+        cid = str(command_id or "").strip()
+        entry = self.control.get(cid)
+        if not isinstance(entry, dict):
+            return None
+        res = entry.get("result")
+        return dict(res) if isinstance(res, dict) else None
+
     # ------------------------------------------------------------- (de)serialise
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -779,6 +825,7 @@ class CampaignJournal:
             "ledger": self.ledger.to_dict(),
             "takeover_wp_id": self.takeover_wp_id,
             "root_task": self.root_task.to_dict(),
+            "control": {k: dict(v) for k, v in self.control.items()},
         }
 
     def save(self) -> None:
@@ -881,6 +928,8 @@ def load_campaign_journal(project_root: Path | str,
                                                   or {}).items()},
         takeover_wp_id=str(data.get("takeover_wp_id") or ""),
         root_task=data.get("root_task"),
+        control=data.get("control") if isinstance(data.get("control"), dict)
+        else None,
     )
     # B7: a paused campaign must never keep showing a WP as ``running``. A WP
     # that was mid-flight when the pause landed (or a hard kill) is demoted to
@@ -1267,6 +1316,34 @@ def _wp_usage(wp: Any) -> dict[str, Any]:
         micro = getattr(wp, "micro_facts", None) or {}
     usage = micro.get("_usage") if isinstance(micro, dict) else None
     return dict(usage) if isinstance(usage, dict) else {}
+
+
+def control_plane_for_journal(journal: CampaignJournal, **plane_kwargs: Any):
+    """Build a :class:`steering.ControlPlane` bound to a campaign journal.
+
+    The plane serialises and answers control commands (steer/pause/resume/
+    cancel/queue_next) against the journal's root-task identity, and persists
+    every command + outcome durably via ``journal.record_control_command`` so a
+    duplicate ack survives a restart. Any commands already in the journal are
+    re-seeded (without re-applying) so replays are idempotent.
+    """
+    from . import steering
+
+    root = journal.root_task
+    plane = steering.ControlPlane(
+        root_task_id=str(getattr(root, "root_task_id", "")
+                         or journal.campaign_id),
+        attempt_id=int(getattr(root, "attempt_id", 1) or 1),
+        revision=getattr(root, "workspace_revision", None),
+        persist=lambda command, result: journal.record_control_command(
+            command, result),
+        **plane_kwargs)
+    for rec in journal.control_log():
+        command = rec.get("command")
+        result = rec.get("result")
+        if isinstance(command, dict) and isinstance(result, dict):
+            plane.seed_history(command, result)
+    return plane
 
 
 def make_journal_hook(journal: CampaignJournal) -> Callable[..., Any]:

@@ -1624,6 +1624,10 @@ class State:
         self._policy_fingerprint: str | None = None
 
         self.steer_queue: queue.Queue[str] = queue.Queue()
+        # WP-9316: per-session control plane (created lazily by ensure_control)
+        # that serialises idempotent control commands and answers each with a
+        # stable accepted/pending_boundary/applied/rejected/superseded result.
+        self.control: Any = None
         self._qid = 0
         self._answers: dict[int, dict] = {}
         self.question_mid = 0
@@ -4632,6 +4636,14 @@ class State:
     def steer(self, text: str) -> None:
         self.steer_queue.put(text.strip()[:500])
         self.add_message("user", text.strip(), kind="steer")
+
+    def ensure_control(self):
+        """Return (creating on first use) this session's WP-9316 control plane."""
+        if self.control is None:
+            from .. import steering
+            self.control = steering.ControlPlane(
+                root_task_id=str(self.session_id or ""))
+        return self.control
 
     # --- review -------------------------------------------------------------
 
