@@ -57,9 +57,13 @@ class _FakeResp:
 class FakeClock:
     """A lock-protected fake wall/monotonic clock that only advances on sleep."""
 
-    def __init__(self, start=0.0):
+    def __init__(self, start=0.0, *, owner_tid=None, real_sleep=None):
         self._t = float(start)
         self._lock = threading.Lock()
+        self._owner_tid = (
+            threading.get_ident() if owner_tid is None else owner_tid
+        )
+        self._real_sleep = real_sleep or time.sleep
 
     def time(self):
         with self._lock:
@@ -69,6 +73,12 @@ class FakeClock:
         return self.time()
 
     def sleep(self, seconds):
+        # Background daemon threads from earlier tests in the same xdist
+        # worker can still call time.sleep(); never let them spin or advance
+        # this test's virtual clock.
+        if threading.get_ident() != self._owner_tid:
+            self._real_sleep(seconds)
+            return
         with self._lock:
             self._t += max(0.0, float(seconds))
 
@@ -530,11 +540,13 @@ def test_cancellation_during_in_place_wait_aborts(fake_clock, monkeypatch):
     monkeypatch.setattr("pedacito.llm.requests.post", post)
     monkeypatch.setattr("pedacito.llm.random.uniform", lambda a, b: 0.0)
     # Set the cancel token on the first sleep of the in-place wait.
+    owner_tid = threading.get_ident()
     real_sleep = time.sleep
 
     def sleep_then_cancel(seconds):
         real_sleep(seconds)
-        cancel_event.set()
+        if threading.get_ident() == owner_tid:
+            cancel_event.set()
 
     monkeypatch.setattr(time, "sleep", sleep_then_cancel)
 

@@ -20,7 +20,7 @@ jobs:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
         # One job per other supported OS keeps the platform branches honest
         # without tripling the whole Python matrix. Windows unit/E2E tests are
-        # sharded into three parallel jobs; other OS entries use shard 0.
+        # sharded into three parallel jobs and macOS into two; Linux uses shard 0.
         include:
           - os: ubuntu-latest
             shard: 0
@@ -39,8 +39,12 @@ jobs:
             total_shards: 3
           - os: macos-latest
             python-version: "3.12"
-            shard: 0
-            total_shards: 1
+            shard: 1
+            total_shards: 2
+          - os: macos-latest
+            python-version: "3.12"
+            shard: 2
+            total_shards: 2
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6

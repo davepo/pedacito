@@ -272,7 +272,13 @@ class _HttpTransportMixin:
             return fn(url, **kw)
         with self._session_lock:
             sess = self._session
-        return sess.post(url, **kw)
+        try:
+            return sess.post(url, **kw)
+        except (AttributeError, OSError) as e:
+            if self._cancel_requested():
+                raise RunCancelledError(
+                    "Stopped by user; the request was cancelled.") from e
+            raise
 
     def _reset_session(self) -> None:
         with self._session_lock:

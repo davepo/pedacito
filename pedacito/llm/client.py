@@ -959,10 +959,15 @@ class LLMClient(
                     sock.shutdown(_socket.SHUT_RDWR)
                 except Exception:
                     pass
-            try:
-                conn.close()
-            except Exception:
-                pass
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            else:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     def close(self) -> None:
         """Release the transport session and any in-flight SSE response
