@@ -465,3 +465,15 @@ def test_duplicate_replay_of_events_is_idempotent(tmp_path):
     assert len(rec.receipts) == 1
     assert rec.spend["cost_usd"] == 0.5
     assert rec.spend["tokens_in"] == 10
+
+
+def test_add_spend_receipt_id_deduplicates_replay():
+    rec = RootTaskRecord(root_task_id="spend-dedupe")
+    assert rec.add_spend(
+        cost_usd=0.25, tokens_in=10, receipt_id="rcpt-dedupe") is True
+    assert rec.add_spend(
+        cost_usd=0.25, tokens_in=10, receipt_id="rcpt-dedupe") is False
+    assert len(rec.receipts) == 1
+    assert rec.receipts[0]["receipt_id"] == "rcpt-dedupe"
+    assert rec.spend["cost_usd"] == 0.25
+    assert rec.spend["tokens_in"] == 10

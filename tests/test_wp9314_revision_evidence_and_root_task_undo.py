@@ -490,6 +490,46 @@ def test_multi_run_root_task_undo_reverts_all_runs_and_preserves_outside_edits(
     assert loaded.spend["cost_usd"] == 0.25
 
 
+def test_multi_run_root_task_undo_refuses_inter_run_external_edit(tmp_path):
+    root = tmp_path / "proj"
+    rid = "root-inter-run-drift"
+    root.mkdir(parents=True)
+    _init_git(root)
+    (root / "a.py").write_text("a = 0\n", encoding="utf-8")
+    (root / "b.py").write_text("b = 0\n", encoding="utf-8")
+    _git(root, "add", ".")
+    _git(root, "commit", "-qm", "init")
+
+    pre1 = checkpoints.ensure_pre_run_checkpoint(
+        root, "baseline before run 1", root_task_id=rid)
+    (root / "a.py").write_text("a = 1\n", encoding="utf-8")
+    post1 = checkpoints.create_checkpoint(root, "run 1", root_task_id=rid)
+
+    # External edit between runs; Run 2 resumes without touching a.py.
+    (root / "a.py").write_text("a = external\n", encoding="utf-8")
+    pre2 = checkpoints.ensure_pre_run_checkpoint(
+        root, "baseline before run 2", root_task_id=rid)
+    assert pre2["id"] != post1["id"]
+    (root / "b.py").write_text("b = 2\n", encoding="utf-8")
+    checkpoints.create_checkpoint(root, "run 2", root_task_id=rid)
+    assert pre1["id"] != post1["id"]
+
+    post_head = checkpoints.head_id(root)
+    before = {p.name: p.read_bytes() for p in root.iterdir()
+              if p.is_file() and p.name != ".pedacito"}
+    res = checkpoints.undo_root_task(root, rid)
+    assert res["ok"] is False
+    assert res["code"] == "overlap_conflict"
+    assert res["clobber"] is True and res["recoverable"] is True
+    assert "a.py" in res["conflict_paths"]
+    assert res["hint"]
+    assert checkpoints.head_id(root) == post_head
+    assert {p.name: p.read_bytes() for p in root.iterdir()
+            if p.is_file() and p.name != ".pedacito"} == before
+    assert (root / "a.py").read_text(encoding="utf-8") == "a = external\n"
+    assert (root / "b.py").read_text(encoding="utf-8") == "b = 2\n"
+
+
 def test_multi_run_root_task_undo_refuses_overlap_with_recoverable_explanation(
         tmp_path):
     root = tmp_path / "proj"

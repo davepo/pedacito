@@ -2355,6 +2355,10 @@ def undo_root_task(root, root_task_id: str, *, force: bool = False,
         for cid in (target_id, latest_id, *run_ids):
             if cid and cid not in needed_ids:
                 needed_ids.append(cid)
+        for next_run in runs[1:]:
+            pre_id = str(next_run.get("parent_id") or "")
+            if pre_id and pre_id not in needed_ids:
+                needed_ids.append(pre_id)
         for cid in needed_ids:
             ok_snap, reason = _verify_checkpoint_for_undo(root, cid)
             if not ok_snap:
@@ -2380,6 +2384,81 @@ def undo_root_task(root, root_task_id: str, *, force: bool = False,
                 "runs": run_ids,
                 "detail": "The root task's runs recorded no file changes.",
             }
+        def _conflict_result(conflicts: list[dict]) -> dict:
+            paths = [c["path"] for c in conflicts]
+            kinds = sorted({c["code"] for c in conflicts})
+            code = "staged_overlap" if kinds == ["staged_overlap"] \
+                else "overlap_conflict"
+            listed = ", ".join(paths[:5])
+            more = f" (+{len(paths) - 5} more)" if len(paths) > 5 else ""
+            detail = (
+                f"undo of root task {rid!r} refused: outside edit(s) overlap "
+                f"the reversal in {listed}{more}.")
+            hint = (
+                "Preserve the outside edit (commit, stash or unstage staged "
+                "changes; reconcile working-tree changes), then retry. No "
+                "files were modified.")
+            return {
+                "ok": False,
+                "code": code,
+                "clobber": True,
+                "conflict": True,
+                "conflicts": conflicts,
+                "conflict_paths": paths,
+                "root_task_id": rid,
+                "runs": run_ids,
+                "undone_to": target_id,
+                "from": latest_id,
+                "detail": detail,
+                "hint": hint,
+                "recoverable": True,
+                "preserved_external": [
+                    p for p in _git_dirty_paths(root)
+                    if not p.startswith(".pedacito/") and p not in set(own)],
+            }
+
+        # Detect outside edits made between runs: the later run's pre-snapshot
+        # captures them, and the final post-snapshot may contain the same
+        # bytes, so latest_map alone cannot prove the task owns those bytes.
+        # Compare each run's post-snapshot with the subsequent run's
+        # pre-snapshot for every task-owned path and fail closed on drift.
+        if not force and len(runs) > 1:
+            drift_conflicts: list[dict] = []
+            drift_paths: set[str] = set()
+            snapshot_hashes: dict[str, dict[str, str]] = {}
+
+            def _hashes_for(checkpoint_id: str) -> dict[str, str]:
+                if checkpoint_id not in snapshot_hashes:
+                    snapshot_hashes[checkpoint_id] = _snapshot_full_hashes(
+                        root, checkpoint_id)
+                return snapshot_hashes[checkpoint_id]
+
+            for prev_run, next_run in zip(runs, runs[1:]):
+                post_id = str(prev_run.get("id") or "")
+                pre_id = str(next_run.get("parent_id") or "")
+                if not post_id or not pre_id:
+                    continue
+                post_hashes = _hashes_for(post_id)
+                pre_hashes = _hashes_for(pre_id)
+                for rel in own:
+                    if rel in drift_paths:
+                        continue
+                    post_hash = post_hashes.get(rel, "")
+                    pre_hash = pre_hashes.get(rel, "")
+                    if post_hash == pre_hash:
+                        continue
+                    drift_paths.add(rel)
+                    drift_conflicts.append({
+                        "path": rel,
+                        "code": "overlap_conflict",
+                        "expected": post_hash,
+                        "actual": pre_hash,
+                        "detail": (
+                            f"working-tree change between runs overlaps "
+                            f"reversal ({post_id} -> {pre_id})"),
+                    })
+            if drift_conflicts:
+                return _conflict_result(drift_conflicts)
         latest_map = _checkpoint_snapshot_map(root, latest_id)
         target_map = _checkpoint_snapshot_map(root, target_id)
         expected_hashes: dict[str, str] = {}
@@ -2466,37 +2545,7 @@ def undo_root_task(root, root_task_id: str, *, force: bool = False,
                             "detail": ("staged git change overlaps reversal"),
                         })
         if conflicts:
-            paths = [c["path"] for c in conflicts]
-            kinds = sorted({c["code"] for c in conflicts})
-            code = "staged_overlap" if kinds == ["staged_overlap"] \
-                else "overlap_conflict"
-            listed = ", ".join(paths[:5])
-            more = f" (+{len(paths) - 5} more)" if len(paths) > 5 else ""
-            detail = (
-                f"undo of root task {rid!r} refused: outside edit(s) overlap "
-                f"the reversal in {listed}{more}.")
-            hint = (
-                "Preserve the outside edit (commit, stash or unstage staged "
-                "changes; reconcile working-tree changes), then retry. No "
-                "files were modified.")
-            return {
-                "ok": False,
-                "code": code,
-                "clobber": True,
-                "conflict": True,
-                "conflicts": conflicts,
-                "conflict_paths": paths,
-                "root_task_id": rid,
-                "runs": run_ids,
-                "undone_to": target_id,
-                "from": latest_id,
-                "detail": detail,
-                "hint": hint,
-                "recoverable": True,
-                "preserved_external": [
-                    p for p in _git_dirty_paths(root)
-                    if not p.startswith(".pedacito/") and p not in set(own)],
-            }
+            return _conflict_result(conflicts)
         own_set = set(own)
         external = sorted({
             p for p in _changed_paths(
