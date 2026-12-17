@@ -503,10 +503,49 @@ function currentScope(modeOverride) {
   };
 }
 
-function readDraft() {
+function readDraft(mode) {
   if (typeof RT === 'undefined' || !RT.identityResolved) return '';
-  return readScopedDraft(currentScope());
+  return readScopedDraft(currentScope(mode));
 }
+
+// The textarea is disposable; its selection belongs to the same scope as its
+// text. Keep it tab-local and bounded like the persisted draft map.
+function rememberComposerSelection(el, scope = currentScope()) {
+  if (!el || !RT.identityResolved || el.value !== (S.drafts[scope.mode] || '')) return;
+  const key = scopeKey(scope);
+  if (!el.value) { delete RT.scopedEditors[key]; return; }
+  RT.scopedEditors[key] = {
+    text: el.value, start: el.selectionStart, end: el.selectionEnd,
+    direction: el.selectionDirection, focused: document.activeElement === el,
+  };
+  pruneScopedMap(RT.scopedEditors);
+}
+
+function restoreComposerEditor(el, restoreFocus = false) {
+  if (!el) return;
+  const saved = RT.scopedEditors[scopeKey(currentScope())];
+  const text = S.drafts[S.mode] || '';
+  if (el.value !== text) el.value = text;
+  if (!saved || saved.text !== text || el.disabled) return;
+  if (restoreFocus && saved.focused && document.activeElement === document.body)
+    el.focus({ preventScroll: true });
+  el.setSelectionRange(saved.start, saved.end, saved.direction);
+}
+
+function selectComposerMode(mode) {
+  if (mode === S.mode) return;
+  rememberComposerSelection(inputEl);
+  S.mode = mode;
+  S.drafts[mode] ??= readDraft(mode);
+  restoreComposerEditor(inputEl);
+  writeDraft(S.drafts[mode]);
+}
+
+function openNewProjectComposer() {
+  selectComposerMode('new');
+  startNewProject();
+}
+
 function writeDraft(text) {
   const val = String(text || '');
   if (typeof RT !== 'undefined') {
@@ -633,6 +672,7 @@ const RT = {
   dirtyDraftBeforeLoad: false,
   dirtyOptsBeforeLoad: false,
   switchingSession: false,
+  scopedEditors: Object.create(null),
   scopedAttachments: Object.create(null),
   scopedPinned: Object.create(null),
   pendingAttachReads: new Map(),
@@ -924,14 +964,19 @@ function adoptNewProject(root) {
   RT.lastNewRoot = root;
   const el = document.getElementById('path');
   if (el && document.activeElement !== el) el.value = root;
-  if (S.mode === 'new') {
-    S.mode = 'task';
+  // A stopped build can still publish a project root. Don't switch out from
+  // under a follow-up being composed while that build was running.
+  if (S.mode === 'new' && !S.drafts.new) {
+    selectComposerMode('task');
     try { localStorage.setItem('pedacito_mode', 'task'); } catch (e) { markStorageDenied(); }
   }
   S.ui.optsOpen = false;
   emit();
   refreshState();
-  setTimeout(() => { const ta = $('input'); if (ta) ta.focus(); }, 30);
+  setTimeout(() => {
+    const ta = $('input');
+    if (ta && document.activeElement === document.body) ta.focus();
+  }, 30);
 }
 RT.adoptNewProject = adoptNewProject;
 RT.bindCoreSseHandlers = function bindCoreSseHandlers(on) {
@@ -983,8 +1028,9 @@ function resolveTerminalStatus(s, prevJob) {
 function _saveScopeState(id) {
   if (!id) return;
   const sk = threadScopeKey(id);
-  const draftVal = inputEl ? inputEl.value : (S.drafts[S.mode] || '');
-  writeScopedDraft({ ...id, mode: S.mode }, draftVal);
+  const scope = { ...id, mode: S.mode };
+  rememberComposerSelection(inputEl, scope);
+  writeScopedDraft(scope, S.drafts[S.mode] || '');
   RT.scopedAttachments[sk] = (S.attachments || []).filter((a) => a && !a._pending).map((a) => ({ ...a }));
   RT.scopedPinned[sk] = (S.pinned || []).map((p) => ({ ...p }));
 }
@@ -1008,7 +1054,7 @@ function _hydrateScopeState(id, overrideDraft) {
     ? String(overrideDraft)
     : readScopedDraft({ ...id, mode: S.mode });
   S.drafts = restored ? { [S.mode]: restored } : {};
-  if (inputEl) inputEl.value = restored;
+  restoreComposerEditor(inputEl);
 }
 
 function applyStatus(s) {
@@ -1080,6 +1126,7 @@ function applyStatus(s) {
     if (RT.dirtyDraftBeforeLoad) {
       const typed = inputEl ? inputEl.value : (S.drafts[S.mode] || '');
       S.drafts[S.mode] = typed;
+      rememberComposerSelection(inputEl);
       writeScopedDraft({ ...nextId, mode: S.mode }, typed);
       RT.dirtyDraftBeforeLoad = false;
     } else {
@@ -1093,6 +1140,20 @@ function applyStatus(s) {
     }
     if (!RT.switchingSession && prevId) {
       _saveScopeState(prevId);
+      // New creates its target and moves the running conversation there.
+      // Carry only an unsent follow-up on that turn, never a submitted spec
+      // or a draft from an unrelated project/thread switch.
+      const creating = prev.job && prev.job.kind === 'new' && S.mode === 'new' && s.root
+        && prevId.session === nextId.session && prevId.workspace !== nextId.workspace
+        && (s.job?.id === prev.job.id || s.new_project_root === s.root);
+      if (creating && !pendingSubmit && S.drafts.new && carry == null) {
+        const target = { ...nextId, mode: 'new' };
+        if (!readScopedDraft(target)) {
+          carry = S.drafts.new;
+          rememberComposerSelection(inputEl, target);
+          writeScopedDraft(target, carry);
+        }
+      }
       cancelPendingAttachments(threadScopeKey(prevId));
     }
     RT.switchingSession = false;
@@ -1532,7 +1593,8 @@ function retrySteer() {
 
 async function send(forceAuto) {
   const s = S.status, j = s.job;
-  const text = (S.drafts[S.mode] || '').trim();
+  const submittedDraft = S.drafts[S.mode] || '';
+  const text = submittedDraft.trim();
   if (handleSideCommand(text)) return;
   if (j) {
     if (!text) return;
@@ -1706,9 +1768,14 @@ async function send(forceAuto) {
         saveOpts();
         refreshState();
       }
-      clearScopedDraft(capturedScope);
+      if (scopeKey(currentScope()) !== capturedScopeKey &&
+          readScopedDraft(capturedScope) === submittedDraft) {
+        // New can move to its new workspace before the start reply arrives.
+        clearScopedDraft(capturedScope);
+      }
       if (RT.sessionEpoch === capturedEpoch) {
-        if (RT.composerRev === capturedRev) {
+        if (RT.composerRev === capturedRev && S.mode === effectiveMode) {
+          clearScopedDraft(capturedScope);
           S.drafts[effectiveMode] = '';
           if (inputEl) inputEl.value = '';
           if (!storageDenied && !((S.status || {}).root) && S.activeSessionId === GUI_DEFAULT_SESSION) {
@@ -1734,7 +1801,7 @@ async function send(forceAuto) {
 PDC.startRun = startRun;
 PDC.openWsTab = (t) => setWsTab(t);
 PDC.enterTaskMode = () => {
-  S.mode = 'task';
+  selectComposerMode('task');
   lsSet('pedacito_mode', 'task');
   emit();
 };
@@ -2712,9 +2779,9 @@ function TopBar() {
           <//>
           <button class="primary" id="openBtn" disabled=${!!j} onClick=${open}>${PDC.t('gui.open', null, 'Open')}</button>
           <button id="newProjectBtn" title=${PDC.t('gui.new_project_title', null, 'start a new project from a description')}
-                  disabled=${!!j} onClick=${startNewProject}>+ ${PDC.t('gui.new', null, 'New')}</button>
+                  disabled=${!!j} onClick=${openNewProjectComposer}>+ ${PDC.t('gui.new', null, 'New')}</button>
           <${Menu} button=${html`<button id="projMenuBtn" title=${PDC.t('gui.project_menu_title', null, 'calibrate, index, restore and other project actions')}>${PDC.t('gui.project', null, 'Project')} \u25BE</button>`}>
-            <${MenuItem} label=${PDC.t('gui.menu.new_project', null, 'New project\u2026')} disabled=${!!j} action=${startNewProject} />
+            <${MenuItem} label=${PDC.t('gui.menu.new_project', null, 'New project\u2026')} disabled=${!!j} action=${openNewProjectComposer} />
             <${MenuItem} label=${PDC.t('gui.menu.generate_image', null, '\uD83C\uDFA8 Generate image\u2026')}
                        title=${PDC.t('gui.menu.generate_image_title', null, 'Generate an image with a configured image profile')}
                        action=${imageGenDialog} />
@@ -3124,7 +3191,7 @@ function App() {
             </div>` : null}
           ${S.search.q ? html`<${SearchMessageList} />` : html`<${MessageList} />`}
           ${S.howDrawer.open ? html`<${HelpDrawer} />` : null}
-          <${Composer} />
+          <${Composer} key=${threadScopeKey(currentScope())} />
         </section>
         <div class="splitter" title="drag to resize" onMousedown=${dragChat(appRef)}></div>
         <section class="panel" id="diffPanel">
@@ -3317,4 +3384,4 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
 }
 
 
-export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, resolveTerminalStatus, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft, writeUpdateDismissed };
+export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, rememberComposerSelection, resolveTerminalStatus, restoreComposerEditor, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, selectComposerMode, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft, writeUpdateDismissed };

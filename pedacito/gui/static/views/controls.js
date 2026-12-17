@@ -1,6 +1,7 @@
 // Both the desktop webview and browser attach to the owner's control plane.
 import { html, useEffect, useRef, useState } from '../vendor.js';
-import { PDC, RT, S } from '../app.js';
+import { currentScope, PDC, RT, S } from '../app.js';
+import { threadScopeKey } from './sessions.js';
 
 function request(state, kind, payload) {
   const id = Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
@@ -10,8 +11,26 @@ function request(state, kind, payload) {
 
 export function composerControl(kind, payload) {
   const view = RT.runControls;
-  if (!view || view.epoch !== RT.sessionEpoch || view.sid !== S.activeSessionId) return null;
+  if (!view || !view.current()) return null;
   return view.submit(kind, payload);
+}
+
+function controlKey(state) {
+  return JSON.stringify([state.root_task_id, state.attempt_id, state.revision, state.version]);
+}
+
+// History spans turns. Only the owner's current pending IDs describe work
+// still waiting at a boundary; an applied pause can settle without a new version.
+function liveCommands(state, active) {
+  return state.commands.filter(c =>
+    (c.root_task_id == null || c.root_task_id === state.root_task_id) &&
+    (c.attempt_id == null || c.attempt_id === state.attempt_id) &&
+    (c.revision == null || JSON.stringify(c.revision) === JSON.stringify(state.revision)) &&
+    (c.version == null || c.version === state.version) &&
+    (c.status !== 'pending_boundary' || (active && !state.fenced && !state.cancelled &&
+      (state.in_flight || state.paused || state.safe_step === false) &&
+      state.pending.includes(c.command_id) &&
+      (c.kind !== 'pause' || (state.in_flight && !state.paused)))));
 }
 
 function describe(value) {
@@ -52,12 +71,15 @@ export function RunControls({ agent, turn }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState(false);
-  const [ack, setAck] = useState('');
+  const [ack, setAck] = useState(null);
   const refresh = useRef(null);
   const pending = useRef(null);
+  const latest = useRef(null);
   const path = agent ? '/api/agents/' + encodeURIComponent(agent) + '/control' : '/api/control';
   const sid = S.activeSessionId, epoch = RT.sessionEpoch;
-  const current = () => epoch === RT.sessionEpoch && sid === S.activeSessionId;
+  const thread = threadScopeKey(currentScope());
+  const current = () => epoch === RT.sessionEpoch && sid === S.activeSessionId &&
+    (!!agent || (thread === threadScopeKey(currentScope()) && turn === (S.status.job?.id ?? null)));
   useEffect(() => {
     let closed = false, seq = 0, timer;
     async function load() {
@@ -67,9 +89,15 @@ export function RunControls({ agent, turn }) {
         const reply = await (agent ? PDC.api(path) : PDC.api(path + '/snapshot', {}));
         if (closed || stamp !== seq || !current()) return;
         if (reply.control) {
+          latest.current = controlKey(reply.control);
+          setAck(prev => prev?.scope === latest.current ? prev : null);
           update(reply.control);
           setError('');
-        } else if (reply._status !== 404) setError(reply.detail || 'Controls unavailable');
+        } else if (reply._status === 404) {
+          latest.current = null;
+          update(null);
+          setAck(null);
+        } else setError(reply.detail || 'Controls unavailable');
       } catch (_) {
         if (!closed && current()) setError('Reconnecting…');
       } finally {
@@ -79,33 +107,45 @@ export function RunControls({ agent, turn }) {
     }
     refresh.current = load;
     load();
-    return () => { closed = true; clearTimeout(timer); };
+    return () => { closed = true; clearTimeout(timer); refresh.current = null; };
   }, [path, turn, open, epoch, sid, S.status.profile, S.connLost]);
 
   async function submit(kind, payload = {}) {
-    if (!current() || !state || busy) return { ok: false, detail: 'Refresh session controls' };
+    if (!current() || !state || busy || !refresh.current || latest.current !== controlKey(state))
+      return { ok: false, detail: 'Refresh session controls' };
+    const scope = controlKey(state);
     // Keep the exact command across a lost acknowledgment. A changed action
     // always gets a fresh id, even if the previous one is still pending.
-    const key = JSON.stringify([path, kind, payload]);
-    if (!pending.current || pending.current.key !== key)
+    const key = JSON.stringify([path, state.root_task_id, state.attempt_id, state.revision, kind, payload]);
+    // A successful command rotates the version before its response arrives.
+    // Replay its exact ID after a lost reply only if the owner still knows it.
+    const previous = pending.current;
+    if (!previous || previous.key !== key || (previous.body.expected_version !== state.version &&
+        !state.commands.some(c => c.command_id === previous.body.command_id)))
       pending.current = { key, body: request(state, kind, payload) };
     setBusy(true);
+    setAck(null);
     try {
       const reply = await PDC.api(path, pending.current.body);
       if (reply.status) pending.current = null;
-      if (current()) setAck([reply.status, reply.detail || reply.error].filter(Boolean).join(' · '));
+      // Pending is rendered solely from the refreshed snapshot, never from a
+      // delayed response that could arrive after the operation has settled.
+      if (current() && latest.current === scope && reply.status !== 'pending_boundary') {
+        setAck({ scope, text: [reply.status, reply.detail || reply.error].filter(Boolean).join(' · ') });
+      }
       return reply;
     } catch (_) {
-      setError('No acknowledgment. Repeat the same command to check delivery.');
+      if (current() && latest.current === scope)
+        setError('No acknowledgment. Repeat the same command to check delivery.');
       return { ok: false };
     } finally {
       setBusy(false);
-      if (current()) refresh.current();
+      if (current()) refresh.current?.();
     }
   }
   useEffect(() => {
     if (agent || !state) return;
-    const view = { epoch, sid, submit };
+    const view = { current, submit };
     RT.runControls = view;
     return () => { if (RT.runControls === view) RT.runControls = null; };
   }, [state, busy, epoch, sid, agent]);
@@ -125,13 +165,16 @@ export function RunControls({ agent, turn }) {
     if (revised != null) await submit('revise_hunk', { hunk_id: id, revised,
       original: last.revised || '', file: last.file || '', base_revision: history.length });
   };
-  const last = state.commands.slice().sort((a, b) => b.seq - a.seq)[0];
+  const commands = liveCommands(state, turn || agent);
+  const waiting = commands.filter(c => c.status === 'pending_boundary');
+  const status = ack && ack.scope === controlKey(state) ? ack.text
+    : waiting.map(c => c.kind + ' · ' + c.status).join(' · ');
   const disabled = busy || state.fenced;
   return html`
-    <div class="small-text" style="max-height:12rem;overflow:auto;overflow-wrap:anywhere">
+    <div class="run-controls small-text">
       <div class="row" style="flex-wrap:wrap">
         <button class="small ghost" aria-expanded=${open} onClick=${() => setOpen(!open)}>
-          ${open ? '▾' : '▸'} ${label} · ${state.boundary} · ${state.pending.length} pending · ${state.queued} queued
+          ${open ? '▾' : '▸'} ${label} · ${state.boundary} · ${waiting.length} pending · ${state.queued} queued
         </button>
         ${agent ? html`
           <button class="small" disabled=${disabled} onClick=${prompt('steer', 'Steer now', text => ({ text }))}>Steer now</button>
@@ -140,8 +183,7 @@ export function RunControls({ agent, turn }) {
           <button class="small" disabled=${disabled || state.paused} onClick=${() => submit('pause')}>Pause</button>
           <button class="small" disabled=${disabled || !state.paused} onClick=${() => submit('resume')}>Resume</button>
           <button class="small danger" disabled=${disabled} onClick=${() => submit('cancel')}>Cancel</button>` : null}
-        <span role="status">${error || (last && (!ack || ack.startsWith('pending_boundary'))
-          ? last.kind + ' · ' + last.status : ack)}</span>
+        <span role="status">${error || status}</span>
       </div>
       ${open ? html`
         <div>Branch <b>${state.active_branch}</b> · checkpoint ${state.checkpoint_id || '—'} · attempt ${state.attempt_id} · criteria v${state.criteria_version}</div>
@@ -156,7 +198,7 @@ export function RunControls({ agent, turn }) {
               strategy, model: state.context.model, from_checkpoint: state.checkpoint_id }))}>Retry</button>
         </div>
         <${Details} state=${state} />
-        ${state.commands.slice(-5).reverse().map(c => html`<div key=${c.command_id}>${c.kind} · ${c.status} · ${c.detail}</div>`)}
+        ${commands.slice(-5).reverse().map(c => html`<div key=${c.command_id}>${c.kind} · ${c.status} · ${c.detail}</div>`)}
       ` : null}
     </div>`;
 }
