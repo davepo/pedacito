@@ -461,11 +461,12 @@ def test_scheduler_parallel_lan_inference_and_serializes_single_loopback(
     })
     monkeypatch.setattr(roles, "derive_config", _fake)
 
-    def _run_pair(profiles, urls):
+    def _run_pair(profiles, urls, expect_parallel):
         cfg = _cfg(urls[0], "Model-A", max_concurrency=1)
         parent = _parent(tmp_path / profiles[0], cfg)
         lock = threading.Lock()
         active = {"now": 0, "max": 0}
+        barrier = threading.Barrier(2, timeout=5.0) if expect_parallel else None
 
         def client_factory(child_cfg, spec):
             return _client(child_cfg.base_url, child_cfg.model)
@@ -474,7 +475,10 @@ def test_scheduler_parallel_lan_inference_and_serializes_single_loopback(
             with lock:
                 active["now"] += 1
                 active["max"] = max(active["max"], active["now"])
-            time.sleep(0.15)
+            if barrier is not None:
+                barrier.wait()
+            else:
+                time.sleep(0.05)
             with lock:
                 active["now"] -= 1
             return subagent.SubagentOutcome(spec.role, ctx.session_id, True,
@@ -493,13 +497,15 @@ def test_scheduler_parallel_lan_inference_and_serializes_single_loopback(
         assert all(o.ok for o in res.outcomes)
         return sched, res, active["max"]
 
-    sched_lan, res_lan, max_lan = _run_pair(("lan_a", "lan_b"), (LAN_A, LAN_B))
+    sched_lan, res_lan, max_lan = _run_pair(
+        ("lan_a", "lan_b"), (LAN_A, LAN_B), expect_parallel=True)
     assert max_lan == 2
     assert res_lan.telemetry["schedule"]["mode"] == "parallel_lan"
     assert len(sched_lan.capacity.lan_endpoints) >= 2
     assert mgr.snapshot()["active_leases"] == []
 
-    sched_loc, res_loc, max_loc = _run_pair(("loc_a", "loc_b"), (LOCAL_A, LOCAL_B))
+    sched_loc, res_loc, max_loc = _run_pair(
+        ("loc_a", "loc_b"), (LOCAL_A, LOCAL_B), expect_parallel=False)
     assert max_loc == 1
     assert res_loc.telemetry["schedule"]["parallel"] is False
     assert res_loc.telemetry["schedule"]["mode"] == "sequential_reuse"
@@ -605,6 +611,7 @@ def test_scheduler_parallel_independent_gpus_uses_disjoint_devices(
     parent = _parent(tmp_path, cfg)
     lock = threading.Lock()
     active = {"now": 0, "max": 0}
+    barrier = threading.Barrier(2, timeout=5.0)
 
     def client_factory(child_cfg, spec):
         return _client(child_cfg.base_url, child_cfg.model)
@@ -613,7 +620,7 @@ def test_scheduler_parallel_independent_gpus_uses_disjoint_devices(
         with lock:
             active["now"] += 1
             active["max"] = max(active["max"], active["now"])
-        time.sleep(0.12)
+        barrier.wait()
         with lock:
             active["now"] -= 1
         return subagent.SubagentOutcome(spec.role, ctx.session_id, True, "ok", [])
