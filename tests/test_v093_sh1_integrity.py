@@ -270,3 +270,24 @@ def test_handoff_report_to_dict_includes_journal_status(tmp_path):
     report = pipeline.run(journal)
     assert report.to_dict()["status"] == journal.status
     assert report.to_dict()["status"] == "completed"
+
+
+def test_campaign_report_cli_json_includes_journal_status(
+        tmp_path, monkeypatch, capsys):
+    from pedacito.cli import dispatch
+
+    monkeypatch.chdir(tmp_path)
+    code = dispatch.main(["campaign", "plan", "Status omission regression", "--json"])
+    assert code == 0
+    campaign_id = json.loads(capsys.readouterr().out)["campaign_id"]
+    assert dispatch.main(["campaign", "approve", campaign_id]) == 0
+    capsys.readouterr()
+
+    journal = cjournal.load_campaign_journal(tmp_path, campaign_id)
+    journal.status = "completed"
+    journal.save()
+
+    code = dispatch.main(["campaign", "report", campaign_id, "--json"])
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "completed"

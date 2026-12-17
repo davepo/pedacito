@@ -304,6 +304,7 @@ def _campaign_handoff_report(journal):
         wp_statuses=statuses,
         ledger=journal.ledger.to_dict(),
         caveats=caveats,
+        status=str(getattr(journal, "status", "") or ""),
     )
 
 
