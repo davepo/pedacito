@@ -498,6 +498,72 @@ class Requirement:
             "verified_files": list(self.verified_files),
         }
 
+    def to_dict(self) -> dict[str, Any]:
+        """Full JSON-safe snapshot (old records remain loadable via from_dict)."""
+        return {
+            "text": self.text,
+            "terms": list(self.terms),
+            "kind": self.kind,
+            "state": self.state,
+            "anchors": [list(tuple(x)) for x in self.anchors],
+            "read_spans": [list(tuple(x)) for x in self.read_spans],
+            "edit_spans": [list(tuple(x)) for x in self.edit_spans],
+            "req_id": self.req_id,
+            "prose_only": bool(self.prose_only),
+            "literals": list(self.literals),
+            "literal_remove": bool(self.literal_remove),
+            "replace_from": list(self.replace_from),
+            "replace_to": list(self.replace_to),
+            "missing_literals": list(self.missing_literals),
+            "literal_hits": [list(tuple(x)) for x in self.literal_hits],
+            "workspace_revision": copy.deepcopy(self.workspace_revision),
+            "check_cmd": self.check_cmd,
+            "evidence_sha": self.evidence_sha,
+            "tested": bool(self.tested),
+            "blocked_reason": self.blocked_reason,
+            "verified_files": list(self.verified_files),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "Requirement":
+        if isinstance(data, cls):
+            return copy.deepcopy(data)
+        if not isinstance(data, dict):
+            return cls("", [])
+        def _spans(value: Any) -> list[tuple]:
+            out: list[tuple] = []
+            for item in value or ():
+                if isinstance(item, (list, tuple)) and len(item) >= 3:
+                    out.append((str(item[0]), int(item[1] or 0),
+                                int(item[2] or 0)))
+                elif isinstance(item, (list, tuple)) and len(item) == 2:
+                    out.append((str(item[0]), int(item[1] or 0), 0))
+            return out
+        req = cls(
+            str(data.get("text") or ""),
+            list(data.get("terms") or ()),
+            kind=str(data.get("kind") or "edit"),
+            state=str(data.get("state") or REQ_UNLOCATED),
+            req_id=str(data.get("req_id") or ""),
+            prose_only=bool(data.get("prose_only", False)),
+            literals=list(data.get("literals") or ()),
+            literal_remove=bool(data.get("literal_remove", False)),
+            replace_from=list(data.get("replace_from") or ()),
+            replace_to=list(data.get("replace_to") or ()),
+            missing_literals=list(data.get("missing_literals") or ()),
+            workspace_revision=copy.deepcopy(data.get("workspace_revision")),
+            check_cmd=str(data.get("check_cmd") or ""),
+            evidence_sha=str(data.get("evidence_sha") or ""),
+            tested=bool(data.get("tested", False)),
+            blocked_reason=str(data.get("blocked_reason") or ""),
+            verified_files=list(data.get("verified_files") or ()),
+        )
+        req.anchors = _spans(data.get("anchors"))
+        req.read_spans = _spans(data.get("read_spans"))
+        req.edit_spans = _spans(data.get("edit_spans"))
+        req.literal_hits = _spans(data.get("literal_hits"))
+        return req
+
     def add_anchor(self, rel: str, start: int, end: int) -> None:
         span = (fileio.normalise_rel(rel or ""), int(start or 1),
                 int(end or 0))
@@ -1791,14 +1857,177 @@ class RequirementTracker:
     requirement) and the answer-phase source packer (pinned located spans).
     """
 
-    def __init__(self, task: str = "", limit: int = 16):
+    def __init__(self, task: str = "", limit: int = 16, *,
+                 root_task_id: str = "", attempt_id: int = 1,
+                 worktree_path: str = "", worktree_branch: str = "",
+                 workspace_revision: Any = None, root_task: Any = None):
         self.task = task or ""
         self.items = _requirements_from_task(self.task, limit)
         # Normalised file tokens named by the task (used to satisfy generic
         # file-read requirements on a successful read, R1-NEW-02).
         self.task_files = {fileio.path_key(t)
                            for t in _FILE_TOKEN_RE.findall(self.task)}
-        self.workspace_revision: dict[str, Any] | str | None = None
+        self.workspace_revision = _norm_workspace_rev(workspace_revision)
+        self.root_task_id = str(root_task_id or "")
+        try:
+            self.attempt_id = max(1, int(attempt_id or 1))
+        except (TypeError, ValueError):
+            self.attempt_id = 1
+        self.worktree_path = str(worktree_path or "")
+        self.worktree_branch = str(worktree_branch or "")
+        self.root_task: Any = None
+        if root_task is not None:
+            self.attach_root_task(root_task)
+        elif self.root_task_id or self.attempt_id > 1 or self.worktree_path:
+            from ..session_store import RootTaskRecord
+            self.root_task = RootTaskRecord(
+                root_task_id=self.root_task_id,
+                objective=self.task,
+                attempt_id=self.attempt_id,
+                workspace_revision=copy.deepcopy(self.workspace_revision),
+                worktree_path=self.worktree_path,
+                worktree_branch=self.worktree_branch,
+            )
+
+    # ---- durable root-task continuity (WP-9314) --------------------------
+    def attach_root_task(self, root_task: Any) -> Any:
+        """Attach a RootTaskRecord (or mapping) to this tracker."""
+        from ..session_store import RootTaskRecord
+        if isinstance(root_task, RootTaskRecord):
+            self.root_task = root_task
+        else:
+            self.root_task = RootTaskRecord.from_dict(root_task)
+        if self.root_task.root_task_id:
+            self.root_task_id = self.root_task.root_task_id
+        if self.root_task.attempt_id:
+            self.attempt_id = max(self.attempt_id, int(self.root_task.attempt_id))
+        path, branch = self.root_task.current_worktree()
+        if path and not self.worktree_path:
+            self.worktree_path = path
+        if branch and not self.worktree_branch:
+            self.worktree_branch = branch
+        if self.root_task.workspace_revision is not None and                 self.workspace_revision is None:
+            self.workspace_revision = copy.deepcopy(
+                self.root_task.workspace_revision)
+        return self.root_task
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializable snapshot preserving requirement states across restart."""
+        return {
+            "version": 1,
+            "task": self.task,
+            "items": [r.to_dict() for r in self.items],
+            "workspace_revision": copy.deepcopy(self.workspace_revision),
+            "root_task_id": self.root_task_id,
+            "attempt_id": int(self.attempt_id),
+            "worktree_path": self.worktree_path,
+            "worktree_branch": self.worktree_branch,
+            "root_task": (
+                self.root_task.to_dict() if self.root_task is not None else {}
+            ),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "RequirementTracker":
+        data = data if isinstance(data, dict) else {}
+        task = str(data.get("task") or "")
+        tracker = cls(
+            task,
+            root_task_id=str(data.get("root_task_id") or ""),
+            attempt_id=int(data.get("attempt_id") or 1),
+            worktree_path=str(data.get("worktree_path") or ""),
+            worktree_branch=str(data.get("worktree_branch") or ""),
+            workspace_revision=copy.deepcopy(data.get("workspace_revision")),
+        )
+        raw_items = data.get("items")
+        if isinstance(raw_items, list):
+            tracker.items = [
+                Requirement.from_dict(item)
+                for item in raw_items if isinstance(item, dict)
+            ]
+        # Backward-compatible legacy single-level record:
+        if isinstance(data.get("requirements"), list):
+            tracker.items = [
+                Requirement.from_dict(item)
+                for item in data.get("requirements") or ()
+                if isinstance(item, dict)
+            ]
+        if data.get("root_task") not in (None, {}, ""):
+            tracker.attach_root_task(data.get("root_task"))
+        if not tracker.task and tracker.root_task is not None:
+            tracker.task = tracker.root_task.objective or ""
+        if not isinstance(raw_items, list) and not isinstance(
+                data.get("requirements"), list) and tracker.task:
+            tracker.items = _requirements_from_task(tracker.task)
+        return tracker
+
+    def to_json(self) -> str:
+        import json
+        return json.dumps(self.to_dict(), sort_keys=True, ensure_ascii=False,
+                          default=str)
+
+    @classmethod
+    def from_json(cls, raw: str) -> "RequirementTracker":
+        import json
+        data = json.loads(raw) if raw else {}
+        return cls.from_dict(data if isinstance(data, dict) else {})
+
+    def snapshot(self) -> dict[str, Any]:
+        return self.to_dict()
+
+    @classmethod
+    def restore(cls, data: dict[str, Any] | None) -> "RequirementTracker":
+        return cls.from_dict(data)
+
+    def _identity_rejection(
+        self,
+        *,
+        attempt_id: Any = None,
+        worktree: Any = None,
+        worktree_path: Any = None,
+        worktree_branch: Any = None,
+    ) -> str:
+        """Reject evidence tagged for a stale attempt or a different worktree."""
+        if attempt_id is not None:
+            try:
+                ev_attempt = int(attempt_id)
+            except (TypeError, ValueError):
+                return "stale_attempt"
+            if ev_attempt != int(self.attempt_id or 1):
+                return "stale_attempt"
+        root_path, root_branch = ("", "")
+        if self.root_task is not None:
+            root_path, root_branch = self.root_task.current_worktree()
+        cur_path = self.worktree_path or root_path or ""
+        cur_branch = self.worktree_branch or root_branch or ""
+        ev_path = ""
+        ev_branch = ""
+        if isinstance(worktree, dict):
+            ev_path = str(worktree.get("path")
+                          or worktree.get("worktree_path") or "")
+            ev_branch = str(worktree.get("branch")
+                            or worktree.get("worktree_branch") or "")
+        elif isinstance(worktree, str):
+            ev_path = worktree
+        if worktree_path:
+            ev_path = str(worktree_path)
+        if worktree_branch:
+            ev_branch = str(worktree_branch)
+        def _norm(v: Any) -> str:
+            text = str(v or "").strip().replace("\\", "/")
+            if not text:
+                return ""
+            try:
+                return str(Path(text).expanduser().resolve())
+            except (OSError, RuntimeError, ValueError):
+                return text.rstrip("/")
+        if ev_path and cur_path and _norm(ev_path) != _norm(cur_path):
+            return "wrong_worktree"
+        if ev_path and not cur_path:
+            return "wrong_worktree"
+        if ev_branch and cur_branch and ev_branch != cur_branch:
+            return "wrong_worktree"
+        return ""
 
     # ---- container conveniences
     def __iter__(self):
@@ -1929,9 +2158,17 @@ class RequirementTracker:
 
     def observe_edit(self, edits=None, *, file: str = "", search: str = "",
                      replace: str = "", ok: bool = True,
-                     workspace_revision: Any = None) -> list[Requirement]:
+                     workspace_revision: Any = None,
+                     attempt_id: Any = None, worktree: Any = None,
+                     worktree_path: Any = None,
+                     worktree_branch: Any = None) -> list[Requirement]:
         """A clean patch whose file/text touches a requirement advances it to
         EDITED (passing through the earlier states, which the patch proves)."""
+        if self._identity_rejection(
+                attempt_id=attempt_id, worktree=worktree,
+                worktree_path=worktree_path,
+                worktree_branch=worktree_branch):
+            return []
         if edits is None:
             edits = [{"file": file, "search": search,
                       "replace": replace, "ok": ok}]
@@ -2150,6 +2387,8 @@ class RequirementTracker:
         expected_test_hashes: dict[str, str] | None = None,
         current_test_hashes: dict[str, str] | None = None,
         root: Path | str | None = None,
+        attempt_id: Any = None, worktree: Any = None,
+        worktree_path: Any = None, worktree_branch: Any = None,
     ) -> list[Requirement]:
         """Record check/test execution on EDITED requirements without marking
         them VERIFIED yet (projection status ``tested`` vs ``blocked``)."""
@@ -2157,7 +2396,10 @@ class RequirementTracker:
         if norm_rev is not None:
             self.workspace_revision = norm_rev
         eff_tests_ok = tests_ok if tests_ok is not None else (False if not passed else True)
-        rejection = self._rejection_reason(
+        identity_rejection = self._identity_rejection(
+            attempt_id=attempt_id, worktree=worktree,
+            worktree_path=worktree_path, worktree_branch=worktree_branch)
+        rejection = identity_rejection or self._rejection_reason(
             runner_output=runner_output,
             returncode=returncode,
             tests_ok=eff_tests_ok,
@@ -2233,6 +2475,8 @@ class RequirementTracker:
         expected_test_hashes: dict[str, str] | None = None,
         current_test_hashes: dict[str, str] | None = None,
         root: Path | str | None = None,
+        attempt_id: Any = None, worktree: Any = None,
+        worktree_path: Any = None, worktree_branch: Any = None,
     ) -> list[Requirement]:
         """Promote EDITED edit requirements to VERIFIED after the checks and
         tests accept the patch. `files` narrows it to the touched files.
@@ -2248,7 +2492,10 @@ class RequirementTracker:
             {_resolve_rel(f) for f in covered_files if f}
             if covered_files is not None else None
         )
-        rejection = self._rejection_reason(
+        identity_rejection = self._identity_rejection(
+            attempt_id=attempt_id, worktree=worktree,
+            worktree_path=worktree_path, worktree_branch=worktree_branch)
+        rejection = identity_rejection or self._rejection_reason(
             runner_output=runner_output,
             returncode=returncode,
             tests_ok=tests_ok,
@@ -2494,6 +2741,126 @@ class RequirementTracker:
     def clause_texts(self) -> dict[str, str]:
         """clause id -> the clause text, for the review page's legend."""
         return {req.req_id: req.text for req in self.items if req.req_id}
+
+    # ---- root-task objective/evidence continuity (WP-9314) ---------------
+    def all_requirements_met(self) -> bool:
+        """True when every tracked non-constraint clause reached a final,
+        unblocked verified/reported state."""
+        items = [r for r in self.items if r.kind != "constraint"]
+        if not items:
+            return False
+        return all(r.final and r.verified and not r.blocked for r in items)
+
+    def sync_root_task(self, root_task: Any = None) -> Any:
+        """Project remaining work, failing checks and constraints into the
+        attached root-task record while preserving its other fields."""
+        from ..session_store import RootTaskRecord
+        if root_task is not None:
+            self.attach_root_task(root_task)
+        if self.root_task is None:
+            self.root_task = RootTaskRecord(
+                root_task_id=self.root_task_id,
+                objective=self.task,
+                attempt_id=self.attempt_id,
+                workspace_revision=copy.deepcopy(self.workspace_revision),
+                worktree_path=self.worktree_path,
+                worktree_branch=self.worktree_branch,
+            )
+        rt = self.root_task
+        if self.task and not rt.objective:
+            rt.objective = self.task
+        if self.root_task_id and not rt.root_task_id:
+            rt.root_task_id = self.root_task_id
+        remaining = []
+        failing = []
+        for req in self.items:
+            ident = req.req_id or req.text
+            if req.kind == "constraint":
+                rt.record_constraint(req.text)
+                continue
+            if not req.final or not req.verified:
+                remaining.append({
+                    "requirement_id": ident,
+                    "text": req.text,
+                    "state": req.state,
+                    "verification_status": req.verification_status,
+                })
+            if req.blocked:
+                failing.append({
+                    "requirement_id": ident,
+                    "text": req.text,
+                    "reason": req.blocked_reason,
+                    "state": req.state,
+                })
+        rt.remaining_work = remaining
+        rt.failing_checks = failing
+        if self.workspace_revision is not None:
+            rt.workspace_revision = copy.deepcopy(self.workspace_revision)
+        if self.attempt_id and int(self.attempt_id) > int(rt.attempt_id or 1):
+            rt.attempt_id = int(self.attempt_id)
+        path, branch = rt.current_worktree()
+        if not path and self.worktree_path:
+            rt.worktree_path = self.worktree_path
+        if not branch and self.worktree_branch:
+            rt.worktree_branch = self.worktree_branch
+        return rt
+
+    def to_root_task(self, root_task_id: str = "", root_task: Any = None):
+        """Build/populate a durable RootTaskRecord from this tracker."""
+        if self.root_task is None:
+            from ..session_store import RootTaskRecord
+            self.root_task = RootTaskRecord(
+                root_task_id=root_task_id or self.root_task_id,
+                objective=self.task,
+                attempt_id=self.attempt_id,
+                workspace_revision=copy.deepcopy(self.workspace_revision),
+                worktree_path=self.worktree_path,
+                worktree_branch=self.worktree_branch,
+            )
+        if root_task is not None:
+            self.attach_root_task(root_task)
+            if root_task_id and not self.root_task.root_task_id:
+                self.root_task.root_task_id = root_task_id
+        return self.sync_root_task()
+
+    def objective_met(self, objective_id: str = "",
+                      evidence: dict[str, Any] | None = None) -> bool:
+        """Whether the objective is genuinely met.
+
+        With ``evidence`` the root-task identity gate rejects stale attempts,
+        wrong worktrees and failing checks. Without evidence it derives
+        verified identity evidence from the tracker's finalized requirements.
+        """
+        if evidence is not None:
+            if self.root_task is None:
+                return False
+            return bool(self.root_task.mark_objective_met(objective_id, evidence))
+        if not self.all_requirements_met():
+            return False
+        if self.root_task is not None:
+            if self.root_task.failing_checks:
+                return False
+            if self.root_task.is_objective_met(objective_id):
+                return True
+            root_path, root_branch = self.root_task.current_worktree()
+            ev: dict[str, Any] = {
+                "verified": True,
+                "attempt_id": int(max(
+                    self.attempt_id, int(self.root_task.attempt_id or 1))),
+            }
+            path = self.worktree_path or root_path
+            branch = self.worktree_branch or root_branch
+            if path:
+                ev["worktree_path"] = path
+            if branch:
+                ev["worktree_branch"] = branch
+            if self.workspace_revision is not None:
+                ev["workspace_revision"] = copy.deepcopy(
+                    self.workspace_revision)
+            return bool(self.root_task.mark_objective_met(objective_id, ev))
+        return True
+
+    is_objective_met = objective_met
 
     # ---- gather completion / packing helpers
     def next_action(self, index=None) -> tuple[dict | None, Requirement | None]:
@@ -2959,3 +3326,14 @@ def unmet_requirements(root, task: str, edits,
             req.literal_hits = hits[:8]
             out.append(req)
     return out[:16]
+
+
+def __getattr__(name):
+    if name in (
+        "RootTaskRecord", "RootTaskState", "RootTask",
+        "root_task_from_dict", "root_task_to_dict", "objective_met",
+        "evaluate_objective_evidence",
+    ):
+        from .. import session_store
+        return getattr(session_store, name)
+    raise AttributeError(name)

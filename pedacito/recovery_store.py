@@ -19,7 +19,9 @@ stays importable under every supported platform.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import re
 import stat
 import tempfile
 import threading
@@ -54,6 +56,16 @@ def is_sha256(text) -> bool:
 def _object_path(objects: Path, sha: str) -> Path:
     """``objects/<sha[:2]>/<sha>`` for a full 64-hex digest."""
     return objects / sha[:2] / sha
+
+
+_STATE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,160}$")
+
+
+def _safe_state_name(name) -> str:
+    text = str(name or "").strip()
+    if not text or text in (".", "..") or not _STATE_NAME_RE.fullmatch(text):
+        raise ValueError(f"unsafe recovery state name: {name!r}")
+    return text
 
 
 _UMASK_LOCK = threading.Lock()
@@ -427,6 +439,138 @@ class RecoveryStore:
             raise ValueError(f"rollback path escapes workspace: {raw!r}") from exc
         return "/".join(norm_parts)
 
+    # -- root-task / JSON snapshot helpers (WP-9314) -----------------------
+    @property
+    def state_dir(self) -> Path:
+        return self.root / "state"
+
+    def _state_path(self, name: str) -> Path:
+        return self.state_dir / (_safe_state_name(name) + ".json")
+
+    def put_json(self, value, *, ensure_ascii: bool = False) -> str:
+        """Store one JSON-serialisable value content-addressed; return its SHA."""
+        payload = json.dumps(
+            value, sort_keys=True, ensure_ascii=ensure_ascii,
+            separators=(",", ":"), default=str).encode("utf-8")
+        return self.put(payload)
+
+    def get_json(self, sha: str):
+        """Read and verify a JSON blob by SHA-256 (raises on tamper/corruption)."""
+        return json.loads(self.get(sha).decode("utf-8"))
+
+    def save_json_record(self, name: str, value) -> Path:
+        """Atomically persist a named JSON record (temp + fsync + os.replace).
+
+        A failed replace leaves any previous record byte-identical and removes
+        only the temporary file; re-saving the same value is idempotent.
+        """
+        path = self._state_path(name)
+        payload = json.dumps(
+            value, sort_keys=True, ensure_ascii=False, indent=2,
+            default=str) + "\n"
+        with self.lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(
+                prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, path)
+                _fsync_dir(path.parent)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        return path
+
+    def load_json_record(self, name: str):
+        """Load a named JSON record; ``None`` when absent, ValueError if torn."""
+        path = self._state_path(name)
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return None
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError(f"recovery state record {name!r} is corrupt") from exc
+
+    def put_root_task(self, root_task) -> str:
+        """Content-address a root-task record and return its SHA-256."""
+        from .session_store import RootTaskRecord
+        record = RootTaskRecord.from_dict(root_task)
+        return self.put_json(record.to_dict())
+
+    def save_root_task(self, root_task, key: str = "") -> str:
+        """Store a root-task record by SHA AND as an atomic named record.
+
+        Writes ``state/root-tasks/<key>.json`` (plus a ``latest`` pointer), so
+        a restarted process can recover the exact record even if the session or
+        campaign journal write was interrupted. Returns the content SHA.
+        """
+        from .session_store import RootTaskRecord
+        record = RootTaskRecord.from_dict(root_task)
+        data = record.to_dict()
+        sha = self.put_json(data)
+        name_key = str(key or record.root_task_id or "latest").strip() or "latest"
+        try:
+            _safe_state_name(name_key)
+        except ValueError:
+            name_key = re.sub(r"[^A-Za-z0-9._-]+", "-", name_key).strip(".-") or "latest"
+            name_key = name_key[:160]
+        wrapper = {
+            "schema_version": 1,
+            "root_task_id": record.root_task_id,
+            "sha": sha,
+            "root_task": data,
+        }
+        self.save_json_record(f"root-tasks-{_safe_state_name(name_key)}", wrapper)
+        if name_key != "latest":
+            self.save_json_record("root-tasks-latest", wrapper)
+        return sha
+
+    def load_root_task(self, key_or_sha: str = ""):
+        """Rehydrate a root-task record by name, latest pointer, or SHA."""
+        from .session_store import RootTaskRecord
+        ref = str(key_or_sha or "").strip()
+        if is_sha256(ref):
+            return RootTaskRecord.from_dict(self.get_json(ref))
+        name_key = ref or "latest"
+        try:
+            _safe_state_name(name_key)
+        except ValueError:
+            name_key = re.sub(r"[^A-Za-z0-9._-]+", "-", name_key).strip(".-") or "latest"
+            name_key = name_key[:160]
+        try:
+            wrapper = self.load_json_record(
+                f"root-tasks-{_safe_state_name(name_key)}")
+        except ValueError:
+            wrapper = None
+        if wrapper is None:
+            try:
+                wrapper = self.load_json_record(_safe_state_name(name_key))
+            except ValueError:
+                wrapper = None
+        if isinstance(wrapper, dict):
+            if isinstance(wrapper.get("root_task"), dict):
+                return RootTaskRecord.from_dict(wrapper["root_task"])
+            sha = str(wrapper.get("sha") or "")
+            if is_sha256(sha):
+                return RootTaskRecord.from_dict(self.get_json(sha))
+            return RootTaskRecord.from_dict(wrapper)
+        if is_sha256(ref):
+            return RootTaskRecord.from_dict(self.get_json(ref))
+        return None
+
+    get_root_task = load_root_task
+    put_registered_json = put_root_task
+
     def verify_manifest(
         self,
         manifest: dict[str, str | None],
@@ -599,3 +743,14 @@ class RecoveryStore:
             "preserved": preserved,
             "verified_shas": verified_shas,
         }
+
+
+def __getattr__(name):
+    if name in (
+        "RootTaskRecord", "RootTaskState", "RootTask",
+        "root_task_from_dict", "root_task_to_dict", "objective_met",
+        "evaluate_objective_evidence",
+    ):
+        from . import session_store
+        return getattr(session_store, name)
+    raise AttributeError(name)

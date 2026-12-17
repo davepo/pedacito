@@ -23,6 +23,7 @@ the ``checkpoint_id`` foreign reference on each turn.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import re
@@ -429,8 +430,850 @@ class CompactionArchive:
     archived_messages_json: str
     handoff_brief: str
     created_at: float
+    root_task: dict[str, Any] = field(default_factory=dict)
 
 
+# --------------------------------------------------------------------------- #
+# Durable root-task continuity record (WP-9314 / Slice 14A)
+# --------------------------------------------------------------------------- #
+
+ROOT_TASK_SCHEMA_VERSION = 1
+
+_ROOT_TASK_LIST_FIELDS = (
+    "objectives", "decisions", "constraints", "remaining_work",
+    "failing_checks", "pending_approvals", "receipts",
+)
+_ROOT_TASK_ITEM_KEYS = (
+    "id", "event_id", "receipt_id", "approval_id", "decision_id",
+    "check_id", "requirement_id", "key", "name", "sha", "receipt",
+)
+_ROOT_TASK_FAILURE_STATUSES = frozenset({
+    "fail", "failed", "failing", "error", "blocked", "cancelled",
+    "canceled", "timeout", "timed_out", "unverified", "pending", "skipped",
+})
+
+
+def _rt_norm_path(value: Any) -> str:
+    text = str(value or "").strip().replace("\\", "/")
+    if not text:
+        return ""
+    try:
+        return str(Path(text).expanduser().resolve())
+    except (OSError, RuntimeError, ValueError):
+        return text.rstrip("/")
+
+
+def _rt_norm_revision(value: Any) -> Any:
+    if value is None or value == "":
+        return None
+    if hasattr(value, "to_dict") and callable(value.to_dict):
+        try:
+            value = value.to_dict()
+        except Exception:
+            value = str(value)
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, val in value.items():
+            if key in ("index_generation", "mutation_seq"):
+                try:
+                    out[key] = int(val or 0)
+                except (TypeError, ValueError):
+                    out[key] = 0
+            elif key == "git_head":
+                out[key] = str(val or "")
+            else:
+                out[key] = copy.deepcopy(val)
+        return out
+    text = str(value).strip()
+    return text or None
+
+
+def _rt_as_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        return [copy.deepcopy(v) for v in value]
+    return [copy.deepcopy(value)]
+
+
+def _rt_item_key(item: Any) -> str:
+    if isinstance(item, dict):
+        for key in _ROOT_TASK_ITEM_KEYS:
+            val = item.get(key)
+            if val is not None and str(val).strip():
+                return f"{key}:{val}"
+        try:
+            return "json:" + json.dumps(
+                item, sort_keys=True, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            return "repr:" + repr(item)
+    if isinstance(item, str):
+        return "str:" + item
+    try:
+        return "json:" + json.dumps(
+            item, sort_keys=True, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return "repr:" + repr(item)
+
+
+def _rt_merge_list(existing: list[Any], incoming: list[Any]) -> list[Any]:
+    """Append items without duplicating a replayed id/text; latest wins."""
+    out = [copy.deepcopy(v) for v in existing]
+    index: dict[str, int] = {}
+    for i, item in enumerate(out):
+        index.setdefault(_rt_item_key(item), i)
+    for item in incoming:
+        key = _rt_item_key(item)
+        if key in index:
+            i = index[key]
+            if out[i] != item:
+                out[i] = copy.deepcopy(item)
+            continue
+        index[key] = len(out)
+        out.append(copy.deepcopy(item))
+    return out
+
+
+def _rt_merge_spend(current: Any, incoming: Any) -> Any:
+    """Merge cumulative spend snapshots without double-counting a replay."""
+    if incoming is None:
+        return copy.deepcopy(current)
+    if isinstance(current, dict) and isinstance(incoming, dict):
+        out = copy.deepcopy(current)
+        for key, val in incoming.items():
+            old = out.get(key)
+            if (isinstance(old, (int, float)) and not isinstance(old, bool)
+                    and isinstance(val, (int, float))
+                    and not isinstance(val, bool)):
+                if str(key).startswith("max_") or str(key) in (
+                        "budget", "limit", "max_cost", "max_minutes"):
+                    out[key] = val
+                else:
+                    out[key] = max(old, val)
+            else:
+                out[key] = copy.deepcopy(val)
+        return out
+    if (isinstance(current, (int, float)) and not isinstance(current, bool)
+            and isinstance(incoming, (int, float))
+            and not isinstance(incoming, bool)):
+        return max(current, incoming)
+    if current in (None, {}, 0, 0.0) and incoming is not None:
+        return copy.deepcopy(incoming)
+    return copy.deepcopy(current)
+
+
+def _rt_spend_dict(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return copy.deepcopy(value)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return {"cost_usd": float(value)}
+    return {}
+
+
+@dataclass
+class RootTaskRecord:
+    """Canonical, backward-compatible root-task state for continuity across
+    compaction and process restart.
+
+    Preserves decisions, objectives, constraints, remaining work, failing
+    checks, ownership, pending approvals, receipts and spend, together with the
+    current attempt/workspace/worktree identity used to reject stale evidence.
+    """
+
+    root_task_id: str = ""
+    objective: str = ""
+    objectives: list[Any] = field(default_factory=list)
+    decisions: list[Any] = field(default_factory=list)
+    constraints: list[Any] = field(default_factory=list)
+    remaining_work: list[Any] = field(default_factory=list)
+    failing_checks: list[Any] = field(default_factory=list)
+    ownership: dict[str, Any] = field(default_factory=dict)
+    pending_approvals: list[Any] = field(default_factory=list)
+    receipts: list[Any] = field(default_factory=list)
+    spend: Any = field(default_factory=dict)
+    attempt_id: int = 1
+    workspace_revision: Any = None
+    worktree_path: str = ""
+    worktree_branch: str = ""
+    met_objectives: list[str] = field(default_factory=list)
+    objective_evidence: dict[str, Any] = field(default_factory=dict)
+    applied_events: list[str] = field(default_factory=list)
+    status: str = "active"
+    created_at: float = 0.0
+    updated_at: float = 0.0
+    schema_version: int = ROOT_TASK_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        self.root_task_id = str(self.root_task_id or "")
+        self.objective = str(self.objective or "")
+        for name in _ROOT_TASK_LIST_FIELDS:
+            value = getattr(self, name)
+            setattr(self, name, _rt_as_list(value))
+        if not isinstance(self.ownership, dict):
+            self.ownership = (
+                {"owner": self.ownership} if self.ownership else {})
+        else:
+            self.ownership = copy.deepcopy(self.ownership)
+        try:
+            self.attempt_id = max(1, int(self.attempt_id or 1))
+        except (TypeError, ValueError):
+            self.attempt_id = 1
+        self.workspace_revision = _rt_norm_revision(self.workspace_revision)
+        self.worktree_path = str(self.worktree_path or "")
+        self.worktree_branch = str(self.worktree_branch or "")
+        self.met_objectives = [str(v) for v in self.met_objectives if str(v)]
+        if not isinstance(self.objective_evidence, dict):
+            self.objective_evidence = {}
+        else:
+            self.objective_evidence = copy.deepcopy(self.objective_evidence)
+        if not isinstance(self.applied_events, list):
+            self.applied_events = []
+        self.status = str(self.status or "active")
+        try:
+            self.created_at = float(self.created_at or 0.0)
+            self.updated_at = float(self.updated_at or 0.0)
+            self.schema_version = int(
+                self.schema_version or ROOT_TASK_SCHEMA_VERSION)
+        except (TypeError, ValueError):
+            self.created_at = 0.0
+            self.updated_at = 0.0
+            self.schema_version = ROOT_TASK_SCHEMA_VERSION
+
+    # -- mapping conveniences ------------------------------------------------
+    def __getitem__(self, key: str) -> Any:
+        data = self.to_dict()
+        if key in data:
+            return data[key]
+        alias = {"objective_text": "objective", "goal": "objective",
+                 "worktree": "worktree_path"}.get(key)
+        if alias:
+            return data[alias]
+        raise KeyError(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def keys(self):
+        return self.to_dict().keys()
+
+    def items(self):
+        return self.to_dict().items()
+
+    def __iter__(self):
+        return iter(self.to_dict())
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, RootTaskRecord):
+            return self.to_dict() == other.to_dict()
+        if isinstance(other, dict):
+            return self.to_dict() == other
+        return NotImplemented
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": int(self.schema_version),
+            "root_task_id": self.root_task_id,
+            "objective": self.objective,
+            "objectives": copy.deepcopy(self.objectives),
+            "decisions": copy.deepcopy(self.decisions),
+            "constraints": copy.deepcopy(self.constraints),
+            "remaining_work": copy.deepcopy(self.remaining_work),
+            "failing_checks": copy.deepcopy(self.failing_checks),
+            "ownership": copy.deepcopy(self.ownership),
+            "pending_approvals": copy.deepcopy(self.pending_approvals),
+            "receipts": copy.deepcopy(self.receipts),
+            "spend": copy.deepcopy(self.spend),
+            "attempt_id": int(self.attempt_id),
+            "workspace_revision": copy.deepcopy(self.workspace_revision),
+            "worktree_path": self.worktree_path,
+            "worktree_branch": self.worktree_branch,
+            "met_objectives": list(self.met_objectives),
+            "objective_evidence": copy.deepcopy(self.objective_evidence),
+            "applied_events": list(self.applied_events),
+            "status": self.status,
+            "created_at": float(self.created_at),
+            "updated_at": float(self.updated_at),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any = None) -> "RootTaskRecord":
+        if isinstance(data, RootTaskRecord):
+            return copy.deepcopy(data)
+        if hasattr(data, "to_dict") and callable(data.to_dict):
+            try:
+                data = data.to_dict()
+            except Exception:
+                data = None
+        if not isinstance(data, dict):
+            data = {}
+        raw = data
+        # Nested legacy shapes: {"root_task": {...}} or {"state": {...}}.
+        for wrapper in ("root_task", "state"):
+            if isinstance(raw.get(wrapper), dict) and len(raw) <= 4:
+                raw = raw[wrapper]
+                break
+
+        def pick(*keys: str, default: Any = None) -> Any:
+            for key in keys:
+                if key in raw and raw[key] is not None:
+                    return raw[key]
+            return default
+
+        objective = pick("objective", "goal", "user_goal", "task", default="")
+        objectives = _rt_as_list(pick("objectives", "goals", default=[]))
+        if not objectives and "objective_list" in raw:
+            objectives = _rt_as_list(raw.get("objective_list"))
+        ownership = pick("ownership", "owners", default={})
+        if not isinstance(ownership, dict):
+            ownership = {"owner": ownership} if ownership else {}
+        for src_key in ("owner", "worktree", "worktree_dir"):
+            if src_key in raw and src_key not in ownership:
+                if src_key == "owner":
+                    ownership["owner"] = raw[src_key]
+        spend = pick("spend", "cost", "usage", default={})
+        if not isinstance(spend, dict) and not isinstance(
+                spend, (int, float)):
+            spend = {}
+        attempt = pick("attempt_id", "attempt", default=1)
+        try:
+            attempt_id = max(1, int(attempt or 1))
+        except (TypeError, ValueError):
+            attempt_id = 1
+        record = cls(
+            root_task_id=str(pick("root_task_id", "task_id", "id",
+                                  default="") or ""),
+            objective=str(objective or ""),
+            objectives=objectives,
+            decisions=_rt_as_list(pick("decisions", "decided", default=[])),
+            constraints=_rt_as_list(
+                pick("constraints", "rules", "invariants", default=[])),
+            remaining_work=_rt_as_list(
+                pick("remaining_work", "remaining", "work_remaining",
+                     "todos", "todo", default=[])),
+            failing_checks=_rt_as_list(
+                pick("failing_checks", "failed_checks", "failures",
+                     default=[])),
+            ownership=ownership,
+            pending_approvals=_rt_as_list(
+                pick("pending_approvals", "approvals", default=[])),
+            receipts=_rt_as_list(pick("receipts", "receipt", default=[])),
+            spend=spend,
+            attempt_id=attempt_id,
+            workspace_revision=pick(
+                "workspace_revision", "revision", "workspace_rev", default=None),
+            worktree_path=str(
+                pick("worktree_path", "worktree_dir", "worktree", default="")
+                or ""),
+            worktree_branch=str(
+                pick("worktree_branch", "branch", default="") or ""),
+            met_objectives=[
+                str(v) for v in _rt_as_list(
+                    pick("met_objectives", "completed_objectives", default=[]))
+            ],
+            objective_evidence=pick(
+                "objective_evidence", "evidence", default={})
+            if isinstance(pick("objective_evidence", "evidence", default={}),
+                          dict) else {},
+            applied_events=[
+                str(v) for v in _rt_as_list(
+                    pick("applied_events", "replayed_event_ids", default=[]))
+            ],
+            status=str(pick("status", default="active") or "active"),
+            created_at=float(pick("created_at", default=0.0) or 0.0),
+            updated_at=float(pick("updated_at", default=0.0) or 0.0),
+            schema_version=int(
+                pick("schema_version", "version",
+                     default=ROOT_TASK_SCHEMA_VERSION)
+                or ROOT_TASK_SCHEMA_VERSION),
+        )
+        # Deduplicate replayed entries from older persisted records too.
+        for name in _ROOT_TASK_LIST_FIELDS:
+            setattr(record, name, _rt_merge_list([], getattr(record, name)))
+        return record
+
+    # -- mutation / merge helpers -------------------------------------------
+    def touch(self) -> None:
+        self.updated_at = time.time()
+        if not self.created_at:
+            self.created_at = self.updated_at
+
+    def merge(self, other: Any) -> "RootTaskRecord":
+        """Merge another snapshot/event set into this record idempotently."""
+        incoming = RootTaskRecord.from_dict(other)
+        if incoming.root_task_id:
+            self.root_task_id = incoming.root_task_id
+        if incoming.objective:
+            self.objective = incoming.objective
+        for name in _ROOT_TASK_LIST_FIELDS:
+            setattr(self, name, _rt_merge_list(
+                getattr(self, name), getattr(incoming, name)))
+        if incoming.ownership:
+            self.ownership.update(copy.deepcopy(incoming.ownership))
+        if incoming.spend not in ({}, None):
+            self.spend = _rt_merge_spend(self.spend, incoming.spend)
+        self.attempt_id = max(self.attempt_id, incoming.attempt_id)
+        if incoming.workspace_revision is not None:
+            self.workspace_revision = copy.deepcopy(
+                incoming.workspace_revision)
+        if incoming.worktree_path:
+            self.worktree_path = incoming.worktree_path
+        if incoming.worktree_branch:
+            self.worktree_branch = incoming.worktree_branch
+        self.met_objectives = list(dict.fromkeys(
+            [*self.met_objectives, *incoming.met_objectives]))
+        if incoming.objective_evidence:
+            self.objective_evidence.update(
+                copy.deepcopy(incoming.objective_evidence))
+        self.applied_events = list(dict.fromkeys(
+            [*self.applied_events, *incoming.applied_events]))
+        if incoming.status and incoming.status != "active":
+            self.status = incoming.status
+        self.created_at = min(
+            [v for v in (self.created_at, incoming.created_at) if v] or [0.0])
+        self.updated_at = max(self.updated_at, incoming.updated_at)
+        return self
+
+    def record_decision(self, item: Any) -> bool:
+        before = len(self.decisions)
+        self.decisions = _rt_merge_list(self.decisions, [item])
+        changed = len(self.decisions) != before or (
+            bool(self.decisions) and self.decisions[-1] != item)
+        self.touch()
+        return changed
+
+    def record_constraint(self, item: Any) -> bool:
+        before = len(self.constraints)
+        self.constraints = _rt_merge_list(self.constraints, [item])
+        self.touch()
+        return len(self.constraints) != before
+
+    def set_remaining_work(self, items: Any) -> None:
+        self.remaining_work = _rt_merge_list([], _rt_as_list(items))
+        self.touch()
+
+    def record_remaining_work(self, item: Any) -> bool:
+        before = len(self.remaining_work)
+        self.remaining_work = _rt_merge_list(self.remaining_work, [item])
+        self.touch()
+        return len(self.remaining_work) != before
+
+    def record_failing_check(self, item: Any) -> bool:
+        before = len(self.failing_checks)
+        self.failing_checks = _rt_merge_list(self.failing_checks, [item])
+        self.touch()
+        return len(self.failing_checks) != before
+
+    def clear_failing_check(self, item_or_id: Any) -> bool:
+        key = _rt_item_key(item_or_id)
+        kept = [v for v in self.failing_checks if _rt_item_key(v) != key]
+        changed = len(kept) != len(self.failing_checks)
+        self.failing_checks = kept
+        if changed:
+            self.touch()
+        return changed
+
+    def set_ownership(self, **fields: Any) -> None:
+        self.ownership.update(copy.deepcopy(fields))
+        self.touch()
+
+    def request_approval(self, item: Any) -> bool:
+        before = len(self.pending_approvals)
+        self.pending_approvals = _rt_merge_list(self.pending_approvals, [item])
+        self.touch()
+        return len(self.pending_approvals) != before
+
+    def resolve_approval(self, item_or_id: Any, decision: Any = None) -> bool:
+        key = _rt_item_key(item_or_id)
+        changed = False
+        kept: list[Any] = []
+        for item in self.pending_approvals:
+            if _rt_item_key(item) != key:
+                kept.append(item)
+                continue
+            changed = True
+            record = copy.deepcopy(item)
+            if isinstance(record, dict):
+                record["decision"] = decision
+                record["status"] = "approved" if decision in (
+                    True, "approved", "approve", "allow") else "resolved"
+                # Keep resolved approvals in decisions/receipts, not pending.
+                self.decisions = _rt_merge_list(self.decisions, [record])
+        self.pending_approvals = kept
+        if changed:
+            self.touch()
+        return changed
+
+    def add_receipt(self, receipt: Any, *, spend: Any = None) -> bool:
+        key = _rt_item_key(receipt)
+        existing_keys = {_rt_item_key(r) for r in self.receipts}
+        is_new = key not in existing_keys
+        if is_new:
+            self.receipts = _rt_merge_list(self.receipts, [receipt])
+        if spend is not None:
+            if is_new:
+                self.spend = self._add_spend_values(self.spend, spend)
+            elif isinstance(spend, dict):
+                # Replay of an existing receipt must not add its spend twice.
+                pass
+        if is_new:
+            self.touch()
+        return is_new
+
+    @staticmethod
+    def _add_spend_values(current: Any, delta: Any) -> Any:
+        if isinstance(delta, (int, float)) and not isinstance(delta, bool):
+            delta = {"cost_usd": float(delta)}
+        if not isinstance(delta, dict):
+            return current
+        out = _rt_spend_dict(current)
+        for key, val in delta.items():
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                old = out.get(key)
+                if isinstance(old, (int, float)) and not isinstance(old, bool):
+                    if str(key).startswith("max_") or str(key) in (
+                            "budget", "limit", "max_cost", "max_minutes"):
+                        out[key] = val
+                    else:
+                        out[key] = old + val
+                else:
+                    out[key] = val
+            else:
+                out[key] = copy.deepcopy(val)
+        return out
+
+    def add_spend(
+        self,
+        cost_usd: float = 0.0,
+        tokens_in: int = 0,
+        tokens_out: int = 0,
+        cached_tokens: int = 0,
+        elapsed_seconds: float = 0.0,
+        *,
+        receipt: Any = None,
+        receipt_id: str = "",
+        **extra: Any,
+    ) -> bool:
+        """Add a spend increment once; a repeated receipt id/event is ignored."""
+        if receipt is not None or receipt_id:
+            key = str(receipt_id or _rt_item_key(receipt))
+            existing = {_rt_item_key(r) for r in self.receipts}
+            if key in existing or (receipt is not None and
+                                   _rt_item_key(receipt) in existing):
+                return False
+            payload = copy.deepcopy(receipt) if isinstance(
+                receipt, dict) else {"receipt_id": key}
+            if receipt_id and "receipt_id" not in payload and "id" not in payload:
+                payload["receipt_id"] = receipt_id
+            payload.setdefault("cost_usd", float(cost_usd or 0.0))
+            payload.setdefault("tokens_in", int(tokens_in or 0))
+            payload.setdefault("tokens_out", int(tokens_out or 0))
+            self.receipts = _rt_merge_list(self.receipts, [payload])
+        delta = {
+            "cost_usd": float(cost_usd or 0.0),
+            "tokens_in": int(tokens_in or 0),
+            "tokens_out": int(tokens_out or 0),
+            "cached_tokens": int(cached_tokens or 0),
+            "elapsed_seconds": float(elapsed_seconds or 0.0),
+            **extra,
+        }
+        self.spend = self._add_spend_values(self.spend, delta)
+        self.touch()
+        return True
+
+    def apply_event(self, event: Any) -> bool:
+        """Apply one root-task event idempotently (duplicate replay is a no-op)."""
+        if not isinstance(event, dict):
+            return False
+        event_id = str(
+            event.get("event_id") or event.get("id") or "").strip()
+        if event_id and event_id in self.applied_events:
+            return False
+        kind = str(event.get("kind") or event.get("type") or "").strip().lower()
+        value = event.get("value", event.get("item", event.get("payload")))
+        changed = False
+        if kind in ("decision", "decide"):
+            changed = self.record_decision(value)
+        elif kind in ("constraint", "rule"):
+            changed = self.record_constraint(value)
+        elif kind in ("remaining_work", "todo", "work"):
+            changed = self.record_remaining_work(value)
+        elif kind in ("failing_check", "failure", "check"):
+            changed = self.record_failing_check(value)
+        elif kind in ("approval", "pending_approval"):
+            changed = self.request_approval(value)
+        elif kind in ("approval_resolved", "resolve_approval"):
+            changed = self.resolve_approval(value, event.get("decision"))
+        elif kind in ("receipt", "spend"):
+            if kind == "receipt":
+                changed = self.add_receipt(value, spend=event.get("spend"))
+            else:
+                changed = self.add_spend(
+                    receipt=event.get("receipt"),
+                    receipt_id=str(event.get("receipt_id") or ""),
+                    cost_usd=float(event.get("cost_usd") or 0.0),
+                    tokens_in=int(event.get("tokens_in") or 0),
+                    tokens_out=int(event.get("tokens_out") or 0),
+                    cached_tokens=int(event.get("cached_tokens") or 0),
+                    elapsed_seconds=float(event.get("elapsed_seconds") or 0.0))
+        elif kind in ("ownership", "owner"):
+            if isinstance(value, dict):
+                self.set_ownership(**value)
+            elif value is not None:
+                self.set_ownership(owner=value)
+            changed = True
+        elif kind in ("attempt", "attempt_id"):
+            try:
+                new_attempt = max(1, int(value or 1))
+            except (TypeError, ValueError):
+                new_attempt = self.attempt_id
+            changed = new_attempt != self.attempt_id
+            self.attempt_id = new_attempt
+        elif kind in ("workspace_revision", "revision"):
+            rev = _rt_norm_revision(value)
+            changed = rev != self.workspace_revision
+            self.workspace_revision = rev
+        elif kind in ("objective", "objective_met"):
+            obj_id = str(event.get("objective_id") or event.get("requirement_id")
+                         or value or "")
+            evidence = dict(event.get("evidence") or {})
+            if not evidence:
+                for key in ("attempt_id", "worktree_path", "worktree",
+                            "workspace_revision", "verified", "passed",
+                            "status"):
+                    if key in event:
+                        evidence[key] = event[key]
+            changed = self.mark_objective_met(obj_id, evidence)
+        elif kind in ("merge", "snapshot"):
+            before = self.to_dict()
+            self.merge(value if isinstance(value, dict) else event)
+            changed = self.to_dict() != before
+        if event_id and changed:
+            self.applied_events.append(event_id)
+        if changed:
+            self.touch()
+        return changed
+
+    # -- objective evidence gate --------------------------------------------
+    def current_worktree(self) -> tuple[str, str]:
+        own = self.ownership if isinstance(self.ownership, dict) else {}
+        path = (self.worktree_path or own.get("worktree_path")
+                or own.get("worktree") or own.get("worktree_dir") or "")
+        branch = (self.worktree_branch or own.get("worktree_branch")
+                  or own.get("worktree_branch_name") or "")
+        return str(path or ""), str(branch or "")
+
+    def evidence_identity_reason(
+        self,
+        evidence: Any,
+        *,
+        objective_id: str = "",
+    ) -> str:
+        """Return ``""`` when evidence belongs to the current attempt/worktree
+        and is a passing verification; otherwise a short rejection reason."""
+        if not isinstance(evidence, dict):
+            return "malformed_evidence"
+        ev_obj = str(evidence.get("objective_id")
+                     or evidence.get("requirement_id") or "").strip()
+        if ev_obj and objective_id and ev_obj != str(objective_id):
+            return "wrong_objective"
+        ev_task = str(
+            evidence.get("root_task_id") or evidence.get("task_id") or "").strip()
+        if ev_task and self.root_task_id and ev_task != self.root_task_id:
+            return "wrong_root_task"
+
+        raw_attempt = evidence.get("attempt_id", evidence.get("attempt"))
+        if raw_attempt is not None:
+            try:
+                ev_attempt = int(raw_attempt)
+            except (TypeError, ValueError):
+                return "malformed_attempt"
+            if ev_attempt != int(self.attempt_id):
+                return "stale_attempt"
+        elif int(self.attempt_id or 1) > 1:
+            return "missing_attempt"
+
+        cur_path, cur_branch = self.current_worktree()
+        raw_wt = evidence.get("worktree")
+        if isinstance(raw_wt, dict):
+            ev_path = (raw_wt.get("path") or raw_wt.get("worktree_path")
+                       or raw_wt.get("path_text") or "")
+            ev_branch = (raw_wt.get("branch") or raw_wt.get("worktree_branch")
+                         or "")
+        else:
+            ev_path = (evidence.get("worktree_path")
+                       or evidence.get("worktree_dir")
+                       or (raw_wt if isinstance(raw_wt, str) else "") or "")
+            ev_branch = (evidence.get("worktree_branch")
+                         or evidence.get("branch") or "")
+        ev_path = str(ev_path or "").strip()
+        ev_branch = str(ev_branch or "").strip()
+        if cur_path or cur_branch:
+            if not ev_path and not ev_branch:
+                return "missing_worktree"
+            if cur_path and ev_path and _rt_norm_path(cur_path) != _rt_norm_path(ev_path):
+                return "wrong_worktree"
+            if cur_path and not ev_path and ev_branch:
+                return "missing_worktree"
+            if cur_branch and ev_branch and cur_branch != ev_branch:
+                return "wrong_worktree"
+            if cur_branch and not ev_branch and not ev_path:
+                return "missing_worktree"
+        elif ev_path:
+            # A record with no owned worktree cannot claim evidence from one.
+            return "wrong_worktree"
+
+        if "workspace_revision" in evidence and self.workspace_revision is not None:
+            expected = _rt_norm_revision(self.workspace_revision)
+            supplied = _rt_norm_revision(evidence.get("workspace_revision"))
+            if supplied != expected:
+                return "stale_workspace_revision"
+
+        status = str(evidence.get("status") or evidence.get("result") or "").lower()
+        if status in _ROOT_TASK_FAILURE_STATUSES:
+            return "evidence_not_passing"
+        for key in ("verified", "passed", "ok", "tests_ok", "met", "success"):
+            if key in evidence and evidence.get(key) is False:
+                return "evidence_not_passing"
+        rc = evidence.get("returncode")
+        if rc is not None:
+            try:
+                if int(rc) != 0:
+                    return "check_failed"
+            except (TypeError, ValueError):
+                return "check_failed"
+        if evidence.get("blocked") or evidence.get("blocked_reason"):
+            return "evidence_blocked"
+        if evidence.get("check_failed") or evidence.get("cancelled"):
+            return "check_failed"
+        if _rt_as_list(evidence.get("failing_checks")):
+            return "failing_checks"
+        positive = any(evidence.get(k) is True for k in (
+            "verified", "passed", "ok", "tests_ok", "met", "success"))
+        positive = positive or status in (
+            "verified", "passed", "pass", "ok", "met", "success", "complete",
+            "completed", "done")
+        if not positive:
+            return "evidence_not_verified"
+        return ""
+
+    def objective_key(self, objective_id: Any = "") -> str:
+        key = str(objective_id or "").strip()
+        if key:
+            return key
+        if self.objectives:
+            first = self.objectives[0]
+            if isinstance(first, dict):
+                key = str(first.get("id") or first.get("objective_id")
+                          or first.get("text") or "").strip()
+            else:
+                key = str(first).strip()
+        return key or self.objective or "root"
+
+    def is_objective_met(self, objective_id: Any = "") -> bool:
+        key = str(objective_id or "").strip()
+        if not key:
+            return bool(self.met_objectives)
+        if key in self.met_objectives:
+            return True
+        for item in self.objectives:
+            if isinstance(item, dict):
+                ident = str(item.get("id") or item.get("objective_id")
+                            or item.get("text") or "").strip()
+                if ident == key and (item.get("met") is True
+                                     or str(item.get("status") or "").lower()
+                                     in ("met", "complete", "completed", "done")):
+                    return True
+        return False
+
+    def mark_objective_met(self, objective_id: Any, evidence: Any = None,
+                           **fields: Any) -> bool:
+        """Mark an objective met only for current-attempt/current-worktree
+        passing evidence; stale or wrong-worktree evidence is rejected."""
+        if not isinstance(evidence, dict):
+            evidence = {} if evidence is None else {"value": evidence}
+        if fields:
+            evidence = {**evidence, **fields}
+        key = self.objective_key(objective_id)
+        reason = self.evidence_identity_reason(evidence, objective_id=key)
+        if reason:
+            return False
+        if key not in self.met_objectives:
+            self.met_objectives.append(key)
+        self.objective_evidence[key] = copy.deepcopy(evidence)
+        for item in self.objectives:
+            if isinstance(item, dict):
+                ident = str(item.get("id") or item.get("objective_id")
+                            or item.get("text") or "").strip()
+                if ident == key:
+                    item["met"] = True
+                    item["status"] = "met"
+        self.touch()
+        return True
+
+    complete_objective = mark_objective_met
+
+    def validate_evidence(self, evidence: Any, objective_id: Any = "") -> bool:
+        return not self.evidence_identity_reason(
+            evidence, objective_id=str(objective_id or ""))
+
+    def objective_met(self, objective_id: Any = "", evidence: Any = None,
+                      **fields: Any) -> bool:
+        if evidence is None and not fields:
+            return self.is_objective_met(objective_id)
+        return self.mark_objective_met(objective_id, evidence, **fields)
+
+    def evaluate_objective(
+        self, objective_id: Any = "", evidence: Any = None, **fields: Any
+    ) -> dict[str, Any]:
+        if isinstance(evidence, dict) and fields:
+            evidence = {**evidence, **fields}
+        elif evidence is None and fields:
+            evidence = dict(fields)
+        key = self.objective_key(objective_id)
+        reason = self.evidence_identity_reason(evidence, objective_id=key)
+        return {
+            "objective_id": key,
+            "met": not reason and (
+                self.is_objective_met(key) or bool(evidence)),
+            "reason": reason,
+            "already_met": self.is_objective_met(key),
+        }
+
+
+RootTaskState = RootTaskRecord
+RootTask = RootTaskRecord
+
+
+def root_task_from_dict(data: Any = None) -> RootTaskRecord:
+    return RootTaskRecord.from_dict(data)
+
+
+def root_task_to_dict(data: Any = None) -> dict[str, Any]:
+    return RootTaskRecord.from_dict(data).to_dict()
+
+
+def objective_met(record: Any, objective_id: Any = "",
+                  evidence: Any = None, **fields: Any) -> bool:
+    """Module-level objective gate; with evidence it validates before marking."""
+    rec = RootTaskRecord.from_dict(record)
+    if evidence is not None or fields:
+        return rec.mark_objective_met(objective_id, evidence, **fields)
+    return rec.is_objective_met(objective_id)
+
+
+def evaluate_objective_evidence(record: Any, objective_id: Any = "",
+                                evidence: Any = None,
+                                **fields: Any) -> dict[str, Any]:
+    return RootTaskRecord.from_dict(record).evaluate_objective(
+        objective_id, evidence, **fields)
+
+
+# --------------------------------------------------------------------------- #
+# SQL schema
+# --------------------------------------------------------------------------- #
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
     key TEXT PRIMARY KEY,
@@ -501,7 +1344,8 @@ CREATE TABLE IF NOT EXISTS compaction_archives (
     prefix_hash TEXT,
     archived_messages_json TEXT NOT NULL,
     handoff_brief TEXT NOT NULL,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    root_task_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE INDEX IF NOT EXISTS idx_compaction_archives_session
@@ -601,6 +1445,12 @@ class SessionStore(SQLiteStore):
         cols = {row[1] for row in
                 self._conn.execute("PRAGMA table_info(sessions)").fetchall()}
         self._create_compaction_archives()
+        arch_cols = {row[1] for row in self._conn.execute(
+            "PRAGMA table_info(compaction_archives)").fetchall()}
+        if "root_task_json" not in arch_cols:
+            self._conn.execute(
+                "ALTER TABLE compaction_archives ADD COLUMN"
+                " root_task_json TEXT NOT NULL DEFAULT '{}'")
         for name, decl in (
             ("pinned", "INTEGER NOT NULL DEFAULT 0"),
             ("archived", "INTEGER NOT NULL DEFAULT 0"),
@@ -669,7 +1519,8 @@ class SessionStore(SQLiteStore):
             " prefix_hash TEXT,"
             " archived_messages_json TEXT NOT NULL,"
             " handoff_brief TEXT NOT NULL,"
-            " created_at REAL NOT NULL)")
+            " created_at REAL NOT NULL,"
+            " root_task_json TEXT NOT NULL DEFAULT '{}')")
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_compaction_archives_session"
             " ON compaction_archives(session_id, branch_name)")
@@ -1049,6 +1900,102 @@ class SessionStore(SQLiteStore):
                 "UPDATE sessions SET metadata_json = ? WHERE session_id = ?",
                 (self._redact_json(merged), sid),
             )
+            return bool(cur.rowcount)
+
+    # -- root-task continuity (WP-9314) -----------------------------------
+    def _read_root_task_row(self, session_id: str) -> dict[str, Any] | None:
+        sid = str(session_id or "").strip()
+        if not sid or self._missing:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT metadata_json FROM sessions WHERE session_id = ?",
+                (sid,)).fetchone()
+        if row is None:
+            return None
+        metadata = self._loads(row["metadata_json"])
+        raw = metadata.get("root_task")
+        if isinstance(raw, dict):
+            return raw
+        return None
+
+    def save_root_task(self, session_id: str,
+                       root_task: Any) -> RootTaskRecord:
+        """Persist the durable root-task record on one session atomically.
+
+        Stored inside ``sessions.metadata_json['root_task']`` so older stores
+        and older session records remain fully readable without a destructive
+        schema rewrite.
+        """
+        sid = str(session_id or "").strip()
+        if not sid or self._missing:
+            raise ValueError(f"no such session: {session_id!r}")
+        record = RootTaskRecord.from_dict(root_task)
+        record.touch()
+        payload = self._redact_json(record.to_dict())
+        with self.write_transaction():
+            row = self._conn.execute(
+                "SELECT metadata_json FROM sessions WHERE session_id = ?",
+                (sid,)).fetchone()
+            if row is None:
+                raise ValueError(f"no such session: {session_id!r}")
+            metadata = self._loads(row["metadata_json"])
+            metadata["root_task"] = json.loads(payload)
+            cur = self._conn.execute(
+                "UPDATE sessions SET metadata_json = ?, updated_at = ?"
+                " WHERE session_id = ?",
+                (self._redact_json(metadata), _now(), sid))
+            if not cur.rowcount:
+                raise ValueError(f"no such session: {session_id!r}")
+        return self.get_root_task(sid) or record  # type: ignore[return-value]
+
+    def update_root_task(self, session_id: str, root_task: Any
+                         ) -> RootTaskRecord:
+        """Merge a root-task snapshot/event into the persisted record."""
+        existing = self.get_root_task(session_id)
+        if existing is None:
+            return self.save_root_task(session_id, root_task)
+        existing.merge(root_task)
+        existing.touch()
+        return self.save_root_task(session_id, existing)
+
+    def record_root_task_event(self, session_id: str, event: dict[str, Any]
+                               ) -> tuple[RootTaskRecord, bool]:
+        """Apply one root-task event idempotently and persist it."""
+        existing = self.get_root_task(session_id) or RootTaskRecord()
+        changed = existing.apply_event(event)
+        if changed:
+            self.save_root_task(session_id, existing)
+        return existing, changed
+
+    def get_root_task(self, session_id: str) -> RootTaskRecord | None:
+        raw = self._read_root_task_row(session_id)
+        if raw is None:
+            return None
+        return RootTaskRecord.from_dict(raw)
+
+    def load_root_task(self, session_id: str) -> dict[str, Any]:
+        record = self.get_root_task(session_id)
+        return record.to_dict() if record is not None else {}
+
+    def clear_root_task(self, session_id: str) -> bool:
+        sid = str(session_id or "").strip()
+        if not sid or self._missing:
+            return False
+        with self.write_transaction():
+            row = self._conn.execute(
+                "SELECT metadata_json FROM sessions WHERE session_id = ?",
+                (sid,)).fetchone()
+            if row is None:
+                return False
+            metadata = self._loads(row["metadata_json"])
+            if "root_task" not in metadata:
+                return False
+            metadata.pop("root_task", None)
+            cur = self._conn.execute(
+                "UPDATE sessions SET metadata_json = ?, updated_at = ?"
+                " WHERE session_id = ?",
+                (self._redact_json(metadata), _now(), sid))
             return bool(cur.rowcount)
 
     # -- full-text search --------------------------------------------------
@@ -1840,6 +2787,7 @@ class SessionStore(SQLiteStore):
         prefix_hash: str = "",
         archived_messages: list[dict] | None = None,
         handoff_brief: str = "",
+        root_task: Any = None,
     ) -> CompactionArchive:
         """Durably archive the messages replaced by an EoCC/SAC compaction, so
         `/rewind` and `/tree` can restore the pre-compaction lineage losslessly.
@@ -1855,6 +2803,14 @@ class SessionStore(SQLiteStore):
         messages = archived_messages if isinstance(archived_messages, list) else []
         payload = json.dumps(self._redact_data(list(messages)),
                              ensure_ascii=False)
+        root_task_data: dict[str, Any] = {}
+        if root_task is not None:
+            root_task_data = RootTaskRecord.from_dict(root_task).to_dict()
+        else:
+            existing_rt = self._read_root_task_row(sid)
+            if existing_rt is not None:
+                root_task_data = RootTaskRecord.from_dict(existing_rt).to_dict()
+        root_task_json = self._redact_json(root_task_data)
         archive_id = _new_id("cmp")
         now = _now()
         with self.write_transaction():
@@ -1862,12 +2818,14 @@ class SessionStore(SQLiteStore):
                 "INSERT INTO compaction_archives"
                 "(archive_id, session_id, branch_name, regime, pre_turn_id,"
                 " tokens_before, tokens_after, prefix_hash,"
-                " archived_messages_json, handoff_brief, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " archived_messages_json, handoff_brief, created_at,"
+                " root_task_json)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (archive_id, sid, branch, regime, str(pre_turn_id or ""),
                  int(tokens_before or 0), int(tokens_after or 0),
                  str(prefix_hash or ""), payload,
-                 self._redact(str(handoff_brief or "")), now))
+                 self._redact(str(handoff_brief or "")), now,
+                 root_task_json))
         return self.get_compaction_archive(archive_id)  # type: ignore[return-value]
 
     def get_compaction_archive(self, archive_id: str) -> CompactionArchive | None:
@@ -1884,6 +2842,13 @@ class SessionStore(SQLiteStore):
     def _archive_from_row(row: sqlite3.Row | None) -> CompactionArchive | None:
         if row is None:
             return None
+        root_task: dict[str, Any] = {}
+        try:
+            keys = set(row.keys())
+        except AttributeError:
+            keys = set()
+        if "root_task_json" in keys:
+            root_task = SessionStore._loads(row["root_task_json"])
         return CompactionArchive(
             archive_id=str(row["archive_id"]),
             session_id=str(row["session_id"]),
@@ -1896,6 +2861,7 @@ class SessionStore(SQLiteStore):
             archived_messages_json=str(row["archived_messages_json"]),
             handoff_brief=str(row["handoff_brief"]),
             created_at=float(row["created_at"]),
+            root_task=root_task,
         )
 
     def list_compaction_archives(self, session_id: str,
@@ -1938,6 +2904,19 @@ class SessionStore(SQLiteStore):
                     "SELECT COUNT(*) FROM compaction_archives"
                     " WHERE session_id = ?", (sid,)).fetchone()
         return int(row[0])
+
+    def restore_root_task_from_archive(
+        self, archive_id: str, *, session_id: str = ""
+    ) -> RootTaskRecord | None:
+        """Rehydrate a root-task snapshot archived with a compaction segment."""
+        archive = self.get_compaction_archive(archive_id)
+        if archive is None or not archive.root_task:
+            return None
+        record = RootTaskRecord.from_dict(archive.root_task)
+        target_sid = str(session_id or archive.session_id or "").strip()
+        if target_sid and self.get_session(target_sid) is not None:
+            record = self.save_root_task(target_sid, record)
+        return record
 
     def delete_session(self, session_id: str) -> bool:
         """Delete a session and everything that belongs to it, atomically.
