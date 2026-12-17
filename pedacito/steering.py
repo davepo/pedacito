@@ -189,6 +189,241 @@ CONTROL_COMMAND_KINDS = ("steer", "queue_next", "pause", "resume", "cancel")
 CONTROL_RESULTS = ("accepted", "pending_boundary", "applied", "rejected",
                    "superseded")
 
+# WP-9316 (Slice 16B): additional explicit control operations.  They ride the
+# same ControlPlane/ControlCommand/ControlResult state contract (identity,
+# idempotency key, append-only command log, stable outcome vocabulary) without
+# changing the closed 16A vocabulary above.
+CONTROL_EXTENDED_KINDS = CONTROL_COMMAND_KINDS + (
+    "retry", "approve", "revise_hunk", "branch", "compare",
+    "update_criteria", "update_plan",
+)
+
+# Model/strategy routes must be available and authorized before an explicit
+# retry (or branch switch) may land.
+UNAVAILABLE_ROUTE_REASON = "route unavailable"
+UNAUTHORIZED_ROUTE_REASON = "route unauthorized"
+
+
+def _route_field(route: Any, name: str, default: Any = "") -> Any:
+    if isinstance(route, dict):
+        for key in (name, f"route_{name}"):
+            if key in route and route.get(key) not in (None, ""):
+                return route.get(key)
+        return default
+    if hasattr(route, name):
+        value = getattr(route, name)
+        return default if value in (None, "") else value
+    return default
+
+
+def _route_key(route: Any, model: str = "", strategy: str = "") -> str:
+    if isinstance(route, dict):
+        raw = (route.get("id") or route.get("route_id")
+               or route.get("name") or route.get("route"))
+    elif isinstance(route, str):
+        raw = route
+    else:
+        raw = (getattr(route, "id", "") if route is not None else "") or ""
+    if raw:
+        return str(raw)
+    model = str(model or (route.get("model") if isinstance(route, dict)
+                          else getattr(route, "model", "")) or "")
+    strategy = str(strategy or (route.get("strategy") if isinstance(route, dict)
+                                else getattr(route, "strategy", "")) or "")
+    if model and strategy:
+        return f"{model}:{strategy}"
+    return model or strategy or ""
+
+
+def _as_name_set(value: Any) -> set[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return {value} if value else set()
+    if isinstance(value, dict):
+        return {str(k) for k in value.keys()}
+    try:
+        return {str(v) for v in value}
+    except TypeError:
+        return {str(value)}
+
+
+def validate_route(
+    route: Any = None,
+    *,
+    model: str = "",
+    strategy: str = "",
+    available_routes: Any = None,
+    authorized_routes: Any = None,
+    unauthorized_routes: Any = None,
+    route_available: Callable[..., Any] | None = None,
+    route_authorized: Callable[..., Any] | None = None,
+    authorize_route: Callable[..., Any] | None = None,
+) -> tuple[bool, str]:
+    """Validate an explicit model/strategy route.
+
+    Returns ``(ok, reason)``.  Explicit metadata on the route payload wins
+    first (``available=False`` / ``authorized=False``), then allow/deny sets,
+    then caller callbacks.  A route is rejected when unavailable or when it is
+    unauthorized; an empty route is not itself an error here (the caller may
+    inherit the current route).
+    """
+    model = str(model or _route_field(route, "model", "") or "").strip()
+    strategy = str(strategy or _route_field(route, "strategy", "") or "").strip()
+    if isinstance(route, dict):
+        avail = route.get("available")
+        if avail is False or str(route.get("availability") or "").lower() in (
+                "unavailable", "offline", "disabled", "missing"):
+            return False, UNAVAILABLE_ROUTE_REASON
+        auth = route.get("authorized")
+        if route.get("unauthorized") or route.get("denied") or auth is False                 or route.get("allowed") is False                 or str(route.get("authorization") or "").lower() in (
+                    "unauthorized", "denied", "forbidden"):
+            return False, UNAUTHORIZED_ROUTE_REASON
+    ident = _route_key(route, model, strategy)
+    candidates = {x for x in (ident, model, strategy) if x}
+    if isinstance(route, dict):
+        for key in ("id", "route_id", "name", "model", "strategy"):
+            val = route.get(key)
+            if val:
+                candidates.add(str(val))
+        if model and strategy:
+            candidates.add(f"{model}:{strategy}")
+
+    def _registry_reason(registry: Any, missing_reason: str) -> str:
+        """Validate against a registry of route specs (dict/list/objects)."""
+        if registry is None:
+            return ""
+        specs: list[tuple[set[str], Any]] = []
+        if isinstance(registry, dict):
+            for key, val in registry.items():
+                names = {str(key)}
+                if isinstance(val, dict):
+                    for nk in ("id", "route_id", "name", "model", "strategy"):
+                        if val.get(nk) not in (None, ""):
+                            names.add(str(val[nk]))
+                    if val.get("model") and val.get("strategy"):
+                        names.add(f"{val['model']}:{val['strategy']}")
+                specs.append((names, val))
+        elif isinstance(registry, (list, tuple, set, frozenset)):
+            for val in registry:
+                if isinstance(val, dict):
+                    names = {str(val.get(k)) for k in (
+                        "id", "route_id", "name", "model", "strategy")
+                        if val.get(k) not in (None, "")}
+                    if val.get("model") and val.get("strategy"):
+                        names.add(f"{val['model']}:{val['strategy']}")
+                    specs.append((names, val))
+                elif isinstance(val, str):
+                    specs.append(({val}, None))
+                else:
+                    names = {str(getattr(val, k)) for k in (
+                        "id", "name", "model", "strategy")
+                        if getattr(val, k, None) not in (None, "")}
+                    specs.append((names, val))
+        else:
+            return ""
+        matched = [(names, val) for names, val in specs
+                   if candidates & names]
+        if not matched:
+            return missing_reason
+        for _names, val in matched:
+            if isinstance(val, dict):
+                if val.get("available") is False or str(
+                        val.get("availability") or "").lower() in (
+                            "unavailable", "offline", "disabled", "missing"):
+                    return UNAVAILABLE_ROUTE_REASON
+                if val.get("authorized") is False \
+                        or val.get("unauthorized") or val.get("denied") \
+                        or val.get("allowed") is False or str(
+                            val.get("authorization") or "").lower() in (
+                                "unauthorized", "denied", "forbidden"):
+                    return UNAUTHORIZED_ROUTE_REASON
+            elif val is not None:
+                if getattr(val, "available", True) is False:
+                    return UNAVAILABLE_ROUTE_REASON
+                if getattr(val, "authorized", True) is False \
+                        or getattr(val, "unauthorized", False):
+                    return UNAUTHORIZED_ROUTE_REASON
+        return ""
+
+    unauth = _as_name_set(unauthorized_routes)
+    if unauth is not None and candidates & unauth:
+        return False, UNAUTHORIZED_ROUTE_REASON
+    for registry, missing_reason in (
+            (authorized_routes, UNAUTHORIZED_ROUTE_REASON),
+            (available_routes, UNAVAILABLE_ROUTE_REASON)):
+        if isinstance(registry, (dict, list, tuple, set, frozenset)):
+            reason = _registry_reason(registry, missing_reason)
+            if reason:
+                return False, reason
+    avail_set = (_as_name_set(available_routes)
+                 if not isinstance(available_routes,
+                                   (dict, list, tuple, set, frozenset))
+                 or isinstance(available_routes, (set, frozenset))
+                 else None)
+    if avail_set is not None:
+        if candidates and not (candidates & avail_set):
+            return False, UNAVAILABLE_ROUTE_REASON
+        if not candidates and avail_set == set():
+            return False, UNAVAILABLE_ROUTE_REASON
+    auth_set = (_as_name_set(authorized_routes)
+                if not isinstance(authorized_routes,
+                                  (dict, list, tuple, set, frozenset))
+                or isinstance(authorized_routes, (set, frozenset))
+                else None)
+    if auth_set is not None:
+        if candidates and not (candidates & auth_set):
+            return False, UNAUTHORIZED_ROUTE_REASON
+        if not candidates and auth_set == set():
+            return False, UNAUTHORIZED_ROUTE_REASON
+
+    def _invoke(fn: Callable[..., Any]) -> Any:
+        try:
+            import inspect
+            sig = inspect.signature(fn)
+            params = [p for p in sig.parameters.values()
+                      if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+            has_var = any(p.kind == p.VAR_POSITIONAL
+                          for p in sig.parameters.values())
+            if has_var or len(params) >= 3:
+                return fn(route, model, strategy)
+            if len(params) == 2:
+                try:
+                    return fn(model, strategy)
+                except TypeError:
+                    return fn(route, model)
+            if len(params) == 1:
+                return fn(route if route is not None else model)
+            return fn()
+        except (ValueError, TypeError):
+            try:
+                return fn(route)
+            except TypeError:
+                return fn(model, strategy)
+
+    if route_available is not None:
+        try:
+            verdict = _invoke(route_available)
+        except Exception:  # noqa: BLE001 - fail closed
+            return False, UNAVAILABLE_ROUTE_REASON
+        if isinstance(verdict, dict):
+            if verdict.get("available") is False:
+                return False, UNAVAILABLE_ROUTE_REASON
+        elif not verdict:
+            return False, UNAVAILABLE_ROUTE_REASON
+    for fn in (route_authorized, authorize_route):
+        if fn is not None:
+            try:
+                verdict = _invoke(fn)
+            except Exception:  # noqa: BLE001 - fail closed
+                return False, UNAUTHORIZED_ROUTE_REASON
+            if isinstance(verdict, dict):
+                if verdict.get("authorized") is False                         or verdict.get("allowed") is False:
+                    return False, UNAUTHORIZED_ROUTE_REASON
+            elif not verdict:
+                return False, UNAUTHORIZED_ROUTE_REASON
+    return True, ""
+
 # Cancel is a safety action: it bypasses the staleness/supersession gates so it
 # always lands, even against an old revision or a newer command.
 _UNCONDITIONAL_KINDS = frozenset({"cancel"})
@@ -451,7 +686,18 @@ class ControlPlane:
                  budget_ok: Callable[[], bool] | None = None,
                  clock: Callable[[], float] = time.time,
                  persist: Callable[[ControlCommand, ControlResult], None] | None = None,
-                 on_apply: Callable[[ControlCommand], None] | None = None):
+                 on_apply: Callable[[ControlCommand], None] | None = None,
+                 routes: Any = None,
+                 available_routes: Any = None,
+                 authorized_routes: Any = None,
+                 unauthorized_routes: Any = None,
+                 route_available: Callable[..., Any] | None = None,
+                 route_authorized: Callable[..., Any] | None = None,
+                 authorize_route: Callable[..., Any] | None = None,
+                 plan_version: int = 1,
+                 criteria_version: int = 1,
+                 allowed_routes: Any = None,
+                 route_validator: Callable[..., Any] | None = None):
         self._lock = threading.RLock()
         self.root_task_id = str(root_task_id or "")
         try:
@@ -465,6 +711,24 @@ class ControlPlane:
         self._clock = clock
         self._persist = persist
         self._on_apply = on_apply
+        # route validation inputs (WP-9316 / Slice 16B)
+        self._routes = routes
+        self._available_routes = (available_routes if available_routes is not None
+                                  else allowed_routes if allowed_routes is not None
+                                  else routes)
+        self._authorized_routes = authorized_routes
+        self._unauthorized_routes = unauthorized_routes
+        self._route_available = route_available
+        self._route_authorized = route_authorized or route_validator
+        self._authorize_route = authorize_route
+        try:
+            self._plan_version = max(1, int(plan_version or 1))
+        except (TypeError, ValueError):
+            self._plan_version = 1
+        try:
+            self._criteria_version = max(1, int(criteria_version or 1))
+        except (TypeError, ValueError):
+            self._criteria_version = 1
         # runtime state
         self._in_flight = False
         self._safe_step = True
@@ -480,11 +744,19 @@ class ControlPlane:
         self._drafts: dict[str, ControlCommand] = {}
         self._steer_outbox: list[str] = []
         self._queued_next: list[dict[str, Any]] = []
+        # WP-9316 / Slice 16B: append-only history for explicit retries, hunk
+        # revisions and approvals.  Nothing here rewrites prior entries.
+        self._attempts: list[dict[str, Any]] = []
+        self._retry_outbox: list[dict[str, Any]] = []
+        self._approvals: dict[str, dict[str, Any]] = {}
+        self._hunks: dict[str, list[dict[str, Any]]] = {}
+        self._hunk_outbox: list[dict[str, Any]] = []
 
     # -- identity ------------------------------------------------------------
     def set_identity(self, *, root_task_id: str | None = None,
-                     attempt_id: int | None = None, revision: Any = None
-                     ) -> None:
+                     attempt_id: int | None = None, revision: Any = None,
+                     plan_version: int | None = None,
+                     criteria_version: int | None = None) -> None:
         """Move the plane's current identity (a new attempt or revision)."""
         with self._lock:
             if root_task_id is not None:
@@ -496,6 +768,16 @@ class ControlPlane:
                     pass
             if revision is not None:
                 self.revision = _norm_revision(revision)
+            if plan_version is not None:
+                try:
+                    self._plan_version = max(1, int(plan_version))
+                except (TypeError, ValueError):
+                    pass
+            if criteria_version is not None:
+                try:
+                    self._criteria_version = max(1, int(criteria_version))
+                except (TypeError, ValueError):
+                    pass
 
     # -- boundary signals ----------------------------------------------------
     def begin_atomic(self) -> None:
@@ -554,7 +836,7 @@ class ControlPlane:
 
     def _submit_executable_locked(self, cmd: ControlCommand) -> ControlResult:
         # 1. unknown kind is refused.
-        if cmd.kind not in CONTROL_COMMAND_KINDS:
+        if cmd.kind not in CONTROL_EXTENDED_KINDS:
             res = self._result_locked(
                 cmd, "rejected", detail=f"unknown command kind {cmd.kind!r}")
             self._remember_locked(cmd, res)
@@ -632,6 +914,178 @@ class ControlPlane:
         with self._lock:
             return [c.to_dict() for c in self._drafts.values()]
 
+    # -- Slice 16B: explicit retry, approvals, hunk revision, branches ------
+    def request_approval(self, approval: Any, *, approval_id: str = "",
+                         attempt_id: int | None = None,
+                         revision: Any = None, plan_version: int | None = None,
+                         criteria_version: int | None = None) -> dict[str, Any]:
+        """Register a pending approval bound to the current identity snapshot.
+
+        An approval only resolves while its attempt/revision/criteria/plan
+        identity is still current; anything older is stale and refused.
+        """
+        with self._lock:
+            item = dict(approval) if isinstance(approval, dict)                 else {"action": approval}
+            aid = str(approval_id or item.get("id")
+                      or item.get("approval_id") or self._mint_id())
+            item.setdefault("id", aid)
+            item.setdefault("approval_id", aid)
+            item["attempt_id"] = int(attempt_id if attempt_id is not None
+                                     else self.attempt_id)
+            if revision is not None:
+                item["revision"] = _norm_revision(revision)
+            elif self.revision is not None:
+                item["revision"] = _norm_revision(self.revision)
+            item["plan_version"] = int(plan_version if plan_version is not None
+                                       else self._plan_version)
+            item["criteria_version"] = int(
+                criteria_version if criteria_version is not None
+                else self._criteria_version)
+            item["status"] = "pending"
+            item["requested_at"] = self._clock()
+            self._approvals[aid] = item
+            return dict(item)
+
+    register_approval = request_approval
+
+    def pending_approvals(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(v) for v in self._approvals.values()
+                    if v.get("status") == "pending"]
+
+    def approve(self, approval_id: str = "", *, decision: str = "approved",
+                attempt_id: int | None = None, revision: Any = None,
+                plan_version: int | None = None,
+                criteria_version: int | None = None,
+                command_id: str = "", payload: dict[str, Any] | None = None
+                ) -> ControlResult:
+        body = dict(payload or {})
+        if approval_id:
+            body.setdefault("approval_id", approval_id)
+        body.setdefault("decision", decision)
+        if revision is not None:
+            body.setdefault("revision", _norm_revision(revision))
+        if plan_version is not None:
+            body.setdefault("plan_version", int(plan_version))
+        if criteria_version is not None:
+            body.setdefault("criteria_version", int(criteria_version))
+        cmd = ControlCommand(
+            kind="approve", command_id=command_id,
+            root_task_id=self.root_task_id,
+            attempt_id=(int(attempt_id) if attempt_id is not None
+                        else self.attempt_id),
+            revision=(_norm_revision(revision) if revision is not None
+                      else self.revision),
+            payload=body)
+        return self.submit(cmd)
+
+    submit_approval = approve
+    resolve_approval = approve
+
+    def retry(self, command_id: str = "", *, model: str = "",
+              strategy: str = "", route: Any = None,
+              attempt_id: int | None = None, revision: Any = None,
+              payload: dict[str, Any] | None = None,
+              **extra: Any) -> ControlResult:
+        """Explicitly retry on a new attempt with an explicit route.
+
+        The new attempt is appended; prior attempts, commands and checkpoints
+        are never rewritten.  An unavailable/unauthorized route is rejected.
+        """
+        body = dict(payload or {})
+        body.update(extra)
+        if model:
+            body.setdefault("model", model)
+        if strategy:
+            body.setdefault("strategy", strategy)
+        if route is not None:
+            body.setdefault("route", route)
+        cmd = ControlCommand(
+            kind="retry", command_id=command_id,
+            root_task_id=self.root_task_id,
+            attempt_id=(int(attempt_id) if attempt_id is not None
+                        else self.attempt_id),
+            revision=(_norm_revision(revision) if revision is not None
+                      else self.revision),
+            payload=body)
+        return self.submit(cmd)
+
+    def revise_hunk(self, hunk_id: str, *, revised: str = "",
+                    original: str = "", file: str = "",
+                    base_revision: int | None = None,
+                    command_id: str = "", attempt_id: int | None = None,
+                    revision: Any = None, payload: dict[str, Any] | None = None,
+                    **extra: Any) -> ControlResult:
+        body = dict(payload or {})
+        body.update(extra)
+        body.setdefault("hunk_id", hunk_id)
+        if revised:
+            body.setdefault("revised", revised)
+            body.setdefault("after", revised)
+        if original:
+            body.setdefault("original", original)
+            body.setdefault("before", original)
+        if file:
+            body.setdefault("file", file)
+        if base_revision is not None:
+            body.setdefault("base_revision", int(base_revision))
+        cmd = ControlCommand(
+            kind="revise_hunk", command_id=command_id,
+            root_task_id=self.root_task_id,
+            attempt_id=(int(attempt_id) if attempt_id is not None
+                        else self.attempt_id),
+            revision=(_norm_revision(revision) if revision is not None
+                      else self.revision),
+            payload=body)
+        return self.submit(cmd)
+
+    @property
+    def attempts(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [dict(a) for a in self._attempts]
+
+    def attempt(self, attempt_id: Any) -> dict[str, Any] | None:
+        try:
+            want = int(attempt_id)
+        except (TypeError, ValueError):
+            want = None
+        with self._lock:
+            for item in self._attempts:
+                try:
+                    if want is not None and int(item.get("attempt_id")) == want:
+                        return dict(item)
+                except (TypeError, ValueError):
+                    continue
+            return None
+
+    def take_retries(self) -> list[dict[str, Any]]:
+        with self._lock:
+            if self._fenced or self._cancelled:
+                self._retry_outbox.clear()
+                return []
+            out = list(self._retry_outbox)
+            self._retry_outbox.clear()
+            return out
+
+    def take_hunk_revisions(self) -> list[dict[str, Any]]:
+        with self._lock:
+            out = list(self._hunk_outbox)
+            self._hunk_outbox.clear()
+            return out
+
+    def hunk_revisions(self, hunk_id: str = "") -> list[dict[str, Any]]:
+        with self._lock:
+            if hunk_id:
+                return [dict(h) for h in self._hunks.get(str(hunk_id), [])]
+            out = []
+            for rows in self._hunks.values():
+                out.extend(dict(h) for h in rows)
+            return out
+
+    def current_hunk_revision(self, hunk_id: str) -> int:
+        with self._lock:
+            return len(self._hunks.get(str(hunk_id), []))
+
     # -- delivery drains -----------------------------------------------------
     def take_steering(self) -> list[str]:
         """Steering notes delivered at a safe step; [] once fenced/cancelled."""
@@ -701,6 +1155,12 @@ class ControlPlane:
                 "commands": [self._results[c].to_dict()
                              for c in self._order if c in self._results],
                 "drafts": [c.to_dict() for c in self._drafts.values()],
+                "plan_version": int(self._plan_version),
+                "criteria_version": int(self._criteria_version),
+                "attempts": [dict(a) for a in self._attempts],
+                "approvals": [dict(a) for a in self._approvals.values()],
+                "hunks": {k: [dict(h) for h in v]
+                          for k, v in self._hunks.items()},
             }
 
     # -- internals -----------------------------------------------------------
@@ -783,7 +1243,348 @@ class ControlPlane:
                 return "budget could not be revalidated"
         return ""
 
+    def _route_rejection_locked(self, payload: dict[str, Any]) -> str:
+        route = payload.get("route")
+        if route is None:
+            # allow a payload that itself carries route/model/strategy fields
+            if any(k in payload for k in ("available", "authorized",
+                                          "unauthorized", "model", "strategy")):
+                route = {k: payload.get(k) for k in (
+                    "id", "route_id", "name", "model", "strategy",
+                    "available", "authorized", "unauthorized", "denied",
+                    "allowed", "authorization", "availability") if k in payload}
+        ok, reason = validate_route(
+            route,
+            model=str(payload.get("model") or ""),
+            strategy=str(payload.get("strategy") or ""),
+            available_routes=(self._available_routes
+                              if self._available_routes is not None
+                              else payload.get("available_routes")),
+            authorized_routes=(self._authorized_routes
+                               if self._authorized_routes is not None
+                               else payload.get("authorized_routes")),
+            unauthorized_routes=(self._unauthorized_routes
+                                 if self._unauthorized_routes is not None
+                                 else payload.get("unauthorized_routes")),
+            route_available=self._route_available,
+            route_authorized=self._route_authorized,
+            authorize_route=self._authorize_route,
+        )
+        return "" if ok else reason
+
+    def _approval_stale_reason_locked(self, cmd: ControlCommand,
+                                      payload: dict[str, Any]) -> str:
+        item: dict[str, Any] = {}
+        aid = str(payload.get("approval_id") or payload.get("id") or "").strip()
+        if aid and aid in self._approvals:
+            item = self._approvals[aid]
+        elif payload.get("approval") and isinstance(payload.get("approval"), dict):
+            item = payload["approval"]
+        # status gate for a registered approval
+        status = str(item.get("status") or "pending").lower()
+        if item and status not in ("pending", "requested", "open"):
+            return f"stale approval: approval is {status}"
+        # identity gates (command + approval item + payload)
+        sources = (cmd, item, payload)
+        for src in sources:
+            if not isinstance(src, dict):
+                get = lambda k, d=None, _s=src: getattr(_s, k, d)
+            else:
+                get = lambda k, d=None, _s=src: _s.get(k, d)
+            raw_attempt = get("attempt_id", None)
+            if raw_attempt is not None:
+                try:
+                    if int(raw_attempt) < int(self.attempt_id):
+                        return "stale approval: attempt moved on"
+                except (TypeError, ValueError):
+                    return "stale approval: malformed attempt"
+            pv = get("plan_version", None)
+            if pv is not None:
+                try:
+                    if int(pv) != int(self._plan_version):
+                        return "stale approval: plan changed"
+                except (TypeError, ValueError):
+                    return "stale approval: malformed plan version"
+            cv = get("criteria_version", None)
+            if cv is not None:
+                try:
+                    if int(cv) != int(self._criteria_version):
+                        return "stale approval: criteria changed"
+                except (TypeError, ValueError):
+                    return "stale approval: malformed criteria version"
+        # workspace revision equality (stale if it names an older/different rev)
+        cur_key = _revision_key(self.revision)
+        cur_rank = _revision_rank(self.revision)
+        candidates = [cmd.revision, payload.get("revision"),
+                      payload.get("workspace_revision")]
+        if item:
+            candidates.extend([item.get("revision"),
+                               item.get("workspace_revision")])
+        for raw_rev in candidates:
+            if raw_rev is None:
+                continue
+            norm = _norm_revision(raw_rev)
+            if self.revision is None:
+                continue
+            if _revision_key(norm) != cur_key:
+                rank = _revision_rank(norm)
+                if rank is not None and cur_rank is not None:
+                    if rank != cur_rank:
+                        return "stale approval: revision moved on"
+                else:
+                    return "stale approval: revision moved on"
+        return ""
+
     def _apply_locked(self, cmd: ControlCommand) -> ControlResult:
+        if cmd.kind == "approve":
+            reason = self._approval_stale_reason_locked(cmd, cmd.payload)
+            if reason:
+                return self._result_locked(cmd, "rejected", detail=reason)
+            aid = str(cmd.payload.get("approval_id")
+                      or cmd.payload.get("id") or "").strip()
+            if aid and aid in self._approvals:
+                self._approvals[aid]["status"] = "approved"
+                self._approvals[aid]["decision"] = str(
+                    cmd.payload.get("decision") or "approved")
+                self._approvals[aid]["resolved_at"] = self._clock()
+            if self._on_apply is not None:
+                try:
+                    self._on_apply(cmd)
+                except Exception:  # noqa: BLE001
+                    pass
+            return self._result_locked(
+                cmd, "applied", applied_at=self._clock(),
+                detail="approval accepted for the current attempt/revision")
+
+        if cmd.kind == "retry":
+            raw_route = cmd.payload.get("route")
+            raw_model = str(cmd.payload.get("model") or "").strip()
+            raw_strategy = str(cmd.payload.get("strategy") or "").strip()
+            if not raw_model and not raw_strategy \
+                    and raw_route in (None, "", {}):
+                return self._result_locked(
+                    cmd, "rejected",
+                    detail="explicit retry requires a model or strategy route")
+            reason = self._route_rejection_locked(cmd.payload)
+            if reason:
+                return self._result_locked(cmd, "rejected", detail=reason)
+            if self._authority is not None:
+                try:
+                    if not self._authority():
+                        return self._result_locked(
+                            cmd, "rejected",
+                            detail="unauthorized route: no authority to retry")
+                except Exception:  # noqa: BLE001
+                    return self._result_locked(
+                        cmd, "rejected",
+                        detail="unauthorized route: authority could not be "
+                               "revalidated")
+            if cmd.attempt_id < self.attempt_id:
+                return self._result_locked(
+                    cmd, "rejected",
+                    detail="stale retry: attempt moved on")
+            route = cmd.payload.get("route")
+            model = str(cmd.payload.get("model")
+                        or _route_field(route, "model", "") or "")
+            strategy = str(cmd.payload.get("strategy")
+                           or _route_field(route, "strategy", "") or "")
+            parent_attempt = int(self.attempt_id)
+            if not any(int(a.get("attempt_id") or 0) == parent_attempt
+                       for a in self._attempts):
+                self._attempts.append({
+                    "attempt_id": parent_attempt,
+                    "parent_attempt_id": 0,
+                    "root_task_id": self.root_task_id,
+                    "model": "",
+                    "strategy": "",
+                    "route": None,
+                    "revision": _norm_revision(cmd.revision),
+                    "from_checkpoint": "",
+                    "command_id": "",
+                    "created_at": self._clock(),
+                    "status": "previous",
+                    "history_preserved": True,
+                })
+            new_attempt = parent_attempt + 1
+            record = {
+                "attempt_id": new_attempt,
+                "parent_attempt_id": int(self.attempt_id),
+                "root_task_id": self.root_task_id,
+                "model": model,
+                "strategy": strategy,
+                "route": (dict(route) if isinstance(route, dict) else route),
+                "revision": _norm_revision(cmd.revision),
+                "from_checkpoint": str(
+                    cmd.payload.get("from_checkpoint")
+                    or cmd.payload.get("checkpoint_id") or ""),
+                "command_id": cmd.command_id,
+                "created_at": self._clock(),
+                "status": "queued",
+                "history_preserved": True,
+            }
+            self._attempts.append(record)
+            self._retry_outbox.append(dict(record))
+            self.attempt_id = new_attempt
+            if self._on_apply is not None:
+                try:
+                    self._on_apply(cmd)
+                except Exception:  # noqa: BLE001
+                    pass
+            res = self._result_locked(
+                cmd, "applied", applied_at=self._clock(),
+                detail=(f"retry queued as attempt {new_attempt} on "
+                        f"{model or 'inherited'}/{strategy or 'inherited'}; "
+                        "history preserved"))
+            res.attempt_id = new_attempt
+            return res
+
+        if cmd.kind == "revise_hunk":
+            hunk_id = str(cmd.payload.get("hunk_id")
+                          or cmd.payload.get("id") or cmd.command_id)
+            rows = self._hunks.setdefault(hunk_id, [])
+            current = len(rows)
+            raw_base = cmd.payload.get("base_revision",
+                                       cmd.payload.get("revision",
+                                                       cmd.payload.get("expected_revision")))
+            if raw_base is not None:
+                try:
+                    base = int(raw_base)
+                except (TypeError, ValueError):
+                    return self._result_locked(
+                        cmd, "rejected", detail="malformed hunk revision")
+                if base < current:
+                    return self._result_locked(
+                        cmd, "rejected",
+                        detail=(f"stale hunk revision: hunk {hunk_id!r} is at "
+                                f"revision {current}, not {base}"))
+                if base > current:
+                    return self._result_locked(
+                        cmd, "rejected",
+                        detail=(f"unknown hunk revision: hunk {hunk_id!r} is at "
+                                f"revision {current}, not {base}"))
+            entry = {
+                "hunk_id": hunk_id,
+                "revision": current + 1,
+                "base_revision": current,
+                "file": str(cmd.payload.get("file") or ""),
+                "original": str(cmd.payload.get("original")
+                                or cmd.payload.get("before") or ""),
+                "revised": str(cmd.payload.get("revised")
+                               or cmd.payload.get("after") or ""),
+                "reason": str(cmd.payload.get("reason") or ""),
+                "command_id": cmd.command_id,
+                "created_at": self._clock(),
+            }
+            rows.append(entry)
+            self._hunk_outbox.append(dict(entry))
+            if self._on_apply is not None:
+                try:
+                    self._on_apply(cmd)
+                except Exception:  # noqa: BLE001
+                    pass
+            return self._result_locked(
+                cmd, "applied", applied_at=self._clock(),
+                detail=(f"hunk {hunk_id!r} revised to revision "
+                        f"{entry['revision']}; prior revisions preserved"))
+
+        if cmd.kind == "branch":
+            reason = self._route_rejection_locked(cmd.payload)
+            if reason:
+                return self._result_locked(cmd, "rejected", detail=reason)
+            checkpoint_id = str(cmd.payload.get("checkpoint_id")
+                                or cmd.payload.get("from_checkpoint") or "")
+            entry = {
+                "branch": str(cmd.payload.get("branch")
+                              or cmd.payload.get("branch_name")
+                              or cmd.payload.get("name") or ""),
+                "checkpoint_id": checkpoint_id,
+                "from_turn": str(cmd.payload.get("from_turn_id")
+                                 or cmd.payload.get("turn_id") or ""),
+                "command_id": cmd.command_id,
+                "created_at": self._clock(),
+                "history_preserved": True,
+            }
+            self._queued_next.append({"kind": "branch", **entry})
+            if self._on_apply is not None:
+                try:
+                    self._on_apply(cmd)
+                except Exception:  # noqa: BLE001
+                    pass
+            return self._result_locked(
+                cmd, "applied", applied_at=self._clock(),
+                detail="branch command recorded; history preserved")
+
+        if cmd.kind in ("update_criteria", "update_plan"):
+            if cmd.kind == "update_criteria":
+                raw_v = cmd.payload.get("version",
+                                        cmd.payload.get("criteria_version"))
+                if raw_v is None:
+                    self._criteria_version += 1
+                else:
+                    try:
+                        new_v = int(raw_v)
+                    except (TypeError, ValueError):
+                        return self._result_locked(
+                            cmd, "rejected", detail="malformed criteria version")
+                    if new_v < self._criteria_version:
+                        return self._result_locked(
+                            cmd, "rejected",
+                            detail="stale criteria version")
+                    self._criteria_version = new_v
+                detail = f"criteria version {self._criteria_version} recorded"
+            else:
+                raw_v = cmd.payload.get("version",
+                                        cmd.payload.get("plan_version"))
+                if raw_v is None:
+                    self._plan_version += 1
+                else:
+                    try:
+                        new_v = int(raw_v)
+                    except (TypeError, ValueError):
+                        return self._result_locked(
+                            cmd, "rejected", detail="malformed plan version")
+                    if new_v < self._plan_version:
+                        return self._result_locked(
+                            cmd, "rejected", detail="stale plan version")
+                    self._plan_version = new_v
+                detail = f"plan version {self._plan_version} recorded"
+            if self._on_apply is not None:
+                try:
+                    self._on_apply(cmd)
+                except Exception:  # noqa: BLE001
+                    pass
+            return self._result_locked(
+                cmd, "applied", applied_at=self._clock(), detail=detail)
+
+        if cmd.kind == "compare":
+            ids = cmd.payload.get("attempts") or cmd.payload.get("attempt_ids") or []
+            try:
+                a, b = int(ids[0]), int(ids[1])
+            except (TypeError, ValueError, IndexError):
+                return self._result_locked(
+                    cmd, "rejected", detail="compare needs two attempt ids")
+            ra = next((item for item in self._attempts
+                       if int(item.get("attempt_id")) == a), None)
+            rb = next((item for item in self._attempts
+                       if int(item.get("attempt_id")) == b), None)
+            if ra is None or rb is None:
+                return self._result_locked(
+                    cmd, "rejected", detail="unknown attempt id")
+            diff = {k: {"a": ra.get(k), "b": rb.get(k)}
+                    for k in sorted(set(ra) | set(rb))
+                    if ra.get(k) != rb.get(k)}
+            self._queued_next.append({
+                "kind": "comparison", "attempt_a": a, "attempt_b": b,
+                "differences": diff, "command_id": cmd.command_id})
+            if self._on_apply is not None:
+                try:
+                    self._on_apply(cmd)
+                except Exception:  # noqa: BLE001
+                    pass
+            return self._result_locked(
+                cmd, "applied", applied_at=self._clock(),
+                detail=f"attempts {a} and {b} compared")
+
         if cmd.kind == "cancel":
             self._cancelled = True
             self._fenced = True
@@ -947,8 +1748,19 @@ def control_command(data: Any) -> ControlCommand:
         else ControlCommand.from_dict(data)
 
 
+def route_rejection_reason(route: Any = None, **kwargs: Any) -> str:
+    """Return ``""`` when a route is allowed, else the rejection reason."""
+    ok, reason = validate_route(route, **kwargs)
+    return "" if ok else reason
+
+
+check_route = route_rejection_reason
+
+
 __all__ = [
     "MAX_QUESTIONS", "Steering", "drain", "terminal_question",
-    "CONTROL_COMMAND_KINDS", "CONTROL_RESULTS",
+    "CONTROL_COMMAND_KINDS", "CONTROL_EXTENDED_KINDS", "CONTROL_RESULTS",
+    "UNAVAILABLE_ROUTE_REASON", "UNAUTHORIZED_ROUTE_REASON", "validate_route",
+    "route_rejection_reason", "check_route",
     "ControlCommand", "ControlResult", "ControlPlane", "control_command",
 ]
