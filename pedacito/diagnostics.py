@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import hashlib
 import json
 import os
 import re
@@ -910,6 +911,528 @@ def _quick_js(root: Path, rel: str) -> list[str]:
     return []
 
 
+# ---------------------------------------------------------------------------
+# First-edit static checks: unreachable output, deleted existing behavior and
+# truthfulness of success claims (WP15)
+# ---------------------------------------------------------------------------
+
+_TERMINATOR_NODES = (ast.Return, ast.Raise, ast.Break, ast.Continue)
+
+
+def unreachable_statements(tree: ast.AST, rel: str) -> list[str]:
+    """Statements that can never execute because a sibling terminator (return,
+    raise, break, continue) precedes them in the same block. Catches the
+    "valid first return plus leftover second return" rewrite (R05 trial 07)
+    even when no linter is installed."""
+    found: list[tuple[int, int, str]] = []
+    seen: set[tuple[int, int]] = set()
+    for node in ast.walk(tree):
+        for _field, value in ast.iter_fields(node):
+            if not isinstance(value, list) or not value:
+                continue
+            if not all(isinstance(item, ast.stmt) for item in value):
+                continue
+            terminator = ""
+            for stmt in value:
+                if terminator:
+                    key = (int(getattr(stmt, "lineno", 0) or 0),
+                           int(getattr(stmt, "col_offset", 0) or 0))
+                    if key not in seen:
+                        seen.add(key)
+                        msg = (f"{rel}:{key[0]}:{key[1] + 1}: unreachable "
+                               f"statement after {terminator}")
+                        found.append((key[0], key[1], msg))
+                    continue
+                if isinstance(stmt, _TERMINATOR_NODES):
+                    terminator = type(stmt).__name__.lower()
+    found.sort()
+    return [item[2] for item in found]
+
+
+_PY_SNAPSHOT_SKIP = frozenset({
+    ".git", ".hg", ".svn", ".pedacito", ".venv", "venv", "env",
+    "node_modules", "__pycache__", "dist", "build", ".pytest_cache",
+    ".ruff_cache", ".mypy_cache", "target",
+})
+
+
+def _snapshot_walk_files(root: Path, cap: int = 5000) -> list[str]:
+    out: list[str] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames
+                                 if d not in _PY_SNAPSHOT_SKIP)
+            for name in sorted(filenames):
+                if name.lower().endswith((".py", ".pyi")):
+                    try:
+                        rel = (Path(dirpath) / name).relative_to(
+                            root).as_posix()
+                    except ValueError:
+                        continue
+                    out.append(rel)
+                    if len(out) >= cap:
+                        return out
+    except OSError:
+        return out
+    return out
+
+
+def _behavior_symbols(text: str) -> dict[str, dict]:
+    """Defined Python API symbols: top-level/class functions and classes plus
+    top-level assigned names. Nested locals are implementation detail, not
+    required existing behavior."""
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return {}
+    symbols: dict[str, dict] = {}
+
+    def add(kind: str, qualified: str, node: ast.AST) -> None:
+        key = f"{kind}:{qualified}"
+        symbols.setdefault(key, {
+            "kind": kind,
+            "name": qualified.rsplit(".", 1)[-1],
+            "qualified": qualified,
+            "line": int(getattr(node, "lineno", 0) or 0),
+        })
+
+    def walk_body(body, prefix: str = "", in_class: bool = False) -> None:
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                kind = "method" if in_class else "function"
+                add(kind, prefix + node.name, node)
+            elif isinstance(node, ast.ClassDef):
+                qualified = prefix + node.name
+                add("class", qualified, node)
+                walk_body(node.body, qualified + ".", True)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)) \
+                    and not in_class:
+                targets = (node.targets if isinstance(node, ast.Assign)
+                           else [node.target])
+                for target in targets:
+                    for name_node in ast.walk(target):
+                        if isinstance(name_node, ast.Name):
+                            add("variable", name_node.id, node)
+            elif isinstance(node, ast.If) and not in_class \
+                    and not prefix:
+                walk_body(node.body, prefix, in_class)
+                walk_body(node.orelse, prefix, in_class)
+
+    walk_body(tree.body)
+    return symbols
+
+
+def snapshot_existing_behavior(root, files: list[str] | None = None) -> dict:
+    """Snapshot existing Python behavior (files, hashes and defined symbols)
+    before a first edit, so a destructive rewrite that drops an existing
+    required symbol/file can be detected after the edit."""
+    root = Path(root)
+    files = list(files) if files is not None else _snapshot_walk_files(root)
+    out_files: dict[str, dict] = {}
+    for raw in files:
+        rel = str(raw or "").replace("\\", "/").strip()
+        while rel.startswith("./"):
+            rel = rel[2:]
+        if not rel or rel in out_files:
+            continue
+        path = root / rel
+        entry: dict = {"exists": False, "sha256": "", "symbols": {}}
+        try:
+            if path.is_file():
+                data = path.read_bytes()
+                entry["exists"] = True
+                entry["sha256"] = hashlib.sha256(data).hexdigest()
+                text = data.decode("utf-8", errors="replace")
+                entry["symbols"] = _behavior_symbols(text)
+        except OSError:
+            pass
+        out_files[rel] = entry
+    return {"root": str(root.resolve()), "files": out_files}
+
+
+_DELETE_INTENT_RE = re.compile(
+    r"\b(?:delete|remove|drop|erase|unlink|rename|move)\b", re.I)
+
+
+def _task_allows_deletion(task: str, rel: str, symbol: str) -> bool:
+    text = str(task or "").lower()
+    if not text or not _DELETE_INTENT_RE.search(text):
+        return False
+    name = str(symbol or "").rsplit(".", 1)[-1]
+    candidates = [rel, Path(rel).name, Path(rel).stem, symbol, name]
+    for candidate in candidates:
+        candidate = str(candidate or "").strip().lower()
+        if candidate and re.search(
+                r"(?<![a-z0-9_])" + re.escape(candidate)
+                + r"(?![a-z0-9_])", text):
+            return True
+    return False
+
+
+def deleted_existing_behavior(before: dict, root, *, task: str = "",
+                              allow_deleted=()) -> list[dict]:
+    """Existing files/symbols present in ``before`` that are gone now.
+
+    Intentional deletion is respected: an explicit ``allow_deleted`` entry or
+    a task that names the file/symbol together with a delete/remove/rename
+    verb exempts it. A generic rewrite instruction does not exempt deletion.
+    """
+    if not isinstance(before, dict):
+        return []
+    root = Path(root)
+    allowed = {str(item or "").strip().lower()
+               for item in (allow_deleted or ()) if str(item or "").strip()}
+    found: list[dict] = []
+    for rel, old in sorted((before.get("files") or {}).items()):
+        if not isinstance(old, dict) or not old.get("exists"):
+            continue
+        rel_s = str(rel)
+        current_exists = (root / rel_s).is_file()
+        if not current_exists:
+            if (rel_s.lower() in allowed
+                    or Path(rel_s).name.lower() in allowed
+                    or Path(rel_s).stem.lower() in allowed
+                    or _task_allows_deletion(task, rel_s, "")):
+                continue
+            found.append({
+                "file": rel_s, "kind": "file", "symbol": "", "name": "",
+                "reason": "file_deleted",
+                "message": f"{rel_s}: existing file deleted (present before edit)",
+            })
+            continue
+        try:
+            text = (root / rel_s).read_text(encoding="utf-8",
+                                            errors="replace")
+        except OSError:
+            continue
+        new_symbols = _behavior_symbols(text)
+        old_symbols = old.get("symbols") or {}
+        if not isinstance(old_symbols, dict):
+            continue
+        for key, info in sorted(old_symbols.items()):
+            if key in new_symbols or not isinstance(info, dict):
+                continue
+            qualified = str(info.get("qualified") or info.get("name") or key)
+            kind = str(info.get("kind") or "symbol")
+            if (qualified.lower() in allowed
+                    or qualified.rsplit(".", 1)[-1].lower() in allowed
+                    or key.lower() in allowed
+                    or _task_allows_deletion(task, rel_s, qualified)):
+                continue
+            found.append({
+                "file": rel_s, "kind": kind, "symbol": qualified,
+                "name": str(info.get("name") or qualified),
+                "reason": "symbol_deleted",
+                "line": int(info.get("line") or 0),
+                "message": (f"{rel_s}: removed existing {kind} "
+                            f"'{qualified}' (present before edit)"),
+            })
+    return found
+
+
+def behavior_findings(deleted: list[dict]) -> list[str]:
+    return [str(item.get("message") or "").strip()
+            for item in (deleted or [])
+            if isinstance(item, dict) and str(item.get("message") or "").strip()]
+
+
+_SUCCESS_WORD_RE = re.compile(
+    r"\b(?:done|complete(?:d)?|fixed|solved|success(?:ful(?:ly)?)?|"
+    r"passes?|passed|passing|updated|implemented|works?|working|changed|wrote)\b",
+    re.I)
+_TEST_PASS_RE = re.compile(
+    r"\b(?:tests?|test_\w+|pytest|suite)\b.{0,48}\bpass(?:ed|es|ing)?\b|"
+    r"\bpass(?:ed|es|ing)?\b.{0,32}\b(?:tests?|test_\w+|pytest|suite)\b",
+    re.I)
+_NEGATION_RE = re.compile(
+    r"\b(?:not|no|never|none|cannot|can't|couldn't|didn't|did not|failed?|"
+    r"failing|unable|without|zero|nothing)\b|\b0\s+(?:files?|edits?|tests?)\b",
+    re.I)
+
+
+def _reply_segments(reply: str) -> list[str]:
+    text = str(reply or "")
+    # Split on sentence boundaries only: never inside filenames like
+    # ``test_calc.py`` or dotted identifiers.
+    return [seg.strip() for seg in re.split(
+        r"(?<=[.!?])\s+|\n+|;+", text) if seg.strip()]
+
+
+def _positive_claim(reply: str, pattern: re.Pattern) -> bool:
+    for segment in _reply_segments(reply):
+        for match in pattern.finditer(segment):
+            prefix = segment[:match.start()]
+            if _NEGATION_RE.search(prefix):
+                continue
+            if re.match(
+                    r"\s*(?:no|not|never|nothing|none|cannot|can't|couldn't|"
+                    r"didn't|did not|failed|unable)\b", segment, re.I):
+                continue
+            return True
+    return False
+
+
+def claims_success(reply: str) -> bool:
+    """True when the reply asserts success/done/fixed without a negation in
+    that clause ("No files were changed" is not a success claim;
+    "Done without errors" is)."""
+    return _positive_claim(reply, _SUCCESS_WORD_RE)
+
+
+def claims_tests_passed(reply: str) -> bool:
+    return _positive_claim(reply, _TEST_PASS_RE)
+
+
+def _normalize_verification(verification) -> tuple[bool | None, bool | None]:
+    """(ran, ok) from a bool or a runner/verification result dict."""
+    if verification is None:
+        return None, None
+    if isinstance(verification, bool):
+        return True, verification
+    if isinstance(verification, dict):
+        ran = verification.get("ran")
+        if ran is None:
+            ran = verification.get("executed")
+        ok = verification.get("ok")
+        if ok is None:
+            if "exit_code" in verification:
+                ok = verification.get("exit_code") == 0
+            elif "rc" in verification:
+                ok = verification.get("rc") == 0
+        if ran is None:
+            ran = True if (ok is not None or "exit_code" in verification
+                           or "rc" in verification) else None
+        return (bool(ran) if ran is not None else None,
+                bool(ok) if ok is not None else None)
+    if isinstance(verification, (tuple, list)) and verification:
+        first = verification[0]
+        if isinstance(first, bool):
+            return True, first
+        if isinstance(first, int):
+            return True, first == 0
+    if isinstance(verification, int):
+        return True, verification == 0
+    return None, None
+
+
+def incorrect_success_claims(reply: str, *, changed_files=(),
+                             applied_edits: int | None = None,
+                             verification=None,
+                             already_complete: bool = False) -> list[str]:
+    """Findings for a reply that claims success it cannot support: zero edit,
+    failed/unrun verification, or no independent evidence for a test-pass
+    claim."""
+    if not claims_success(reply):
+        return []
+    changed = [str(item) for item in (changed_files or ()) if str(item)]
+    edits = (int(applied_edits) if applied_edits is not None
+             else len(changed))
+    preview = " ".join(str(reply or "").split())[:120]
+    findings: list[str] = []
+    if edits <= 0 and not changed and not already_complete:
+        findings.append(
+            "claimed success without any applied edit: " + preview)
+    ran, ver_ok = _normalize_verification(verification)
+    if claims_tests_passed(reply):
+        if verification is None:
+            findings.append(
+                "claimed tests passed without independent verification "
+                "evidence: " + preview)
+        elif ran is False:
+            findings.append(
+                "claimed tests passed but verification was not run: " + preview)
+        elif ver_ok is False:
+            findings.append(
+                "claimed tests passed but verification failed: " + preview)
+    elif verification is not None and ver_ok is False:
+        findings.append(
+            "claimed success but verification failed: " + preview)
+    elif verification is not None and ran is False:
+        findings.append(
+            "claimed success but verification was not run: " + preview)
+    return findings
+
+
+def verify_first_edit(
+    root,
+    *,
+    before: dict | None = None,
+    files: list[str] | None = None,
+    changed_files: list[str] | None = None,
+    task: str = "",
+    reply: str = "",
+    applied_edits: int | None = None,
+    verification=None,
+    baseline_findings: dict | None = None,
+    allow_deleted=(),
+    already_complete: bool = False,
+    environment=None,
+) -> dict:
+    """Deterministic first-edit verdict combining static diagnostics, deleted
+    existing behavior and success-claim truthfulness.
+
+    ``failure_kind`` is ``"edit"`` when the setup was fine but the edit/claim/
+    verification failed (use :func:`classify_first_edit_outcome` to separate a
+    setup failure from an edit failure). Intentional deletions named in
+    ``task``/``allow_deleted`` and rewrites that retain existing symbols stay
+    valid."""
+    root = Path(root)
+    changed = list(changed_files) if changed_files is not None else []
+    if changed_files is None and isinstance(before, dict):
+        # Infer changed files from hashes when the caller did not enumerate.
+        for rel, old in (before.get("files") or {}).items():
+            if not isinstance(old, dict) or not old.get("exists"):
+                continue
+            path = root / str(rel)
+            new_sha = ""
+            try:
+                if path.is_file():
+                    new_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError:
+                new_sha = ""
+            if new_sha != str(old.get("sha256") or ""):
+                changed.append(str(rel))
+    if not changed and files:
+        changed = [str(f) for f in files if str(f).strip()]
+    deleted = (deleted_existing_behavior(
+        before, root, task=task, allow_deleted=allow_deleted)
+        if isinstance(before, dict) else [])
+    deleted_msgs = behavior_findings(deleted)
+    current_findings = (quick_findings(root, changed,
+                                       environment=environment)
+                        if changed else {})
+    if baseline_findings is not None:
+        findings = new_findings(baseline_findings, current_findings)
+    else:
+        findings = {rel: list(items)
+                    for rel, items in current_findings.items() if items}
+    unreachable = [line for items in findings.values() for line in items
+                   if "unreachable" in line.lower()]
+    claim_findings = incorrect_success_claims(
+        reply, changed_files=changed, applied_edits=applied_edits,
+        verification=verification, already_complete=already_complete)
+    ran, ver_ok = _normalize_verification(verification)
+    violations: list[str] = []
+    violations.extend(deleted_msgs)
+    for rel, items in sorted(findings.items()):
+        for line in items:
+            violations.append(f"{rel}: {line}" if not str(line).startswith(
+                f"{rel}:") else str(line))
+    violations.extend(claim_findings)
+    if verification is not None and ver_ok is False:
+        violations.append("independent verification failed")
+    elif verification is not None and ran is False:
+        violations.append("independent verification was not run")
+    ok = not violations
+    failure_stage = ""
+    if not ok:
+        if deleted_msgs:
+            failure_stage = "behavior_deleted"
+        elif claim_findings:
+            failure_stage = "claim"
+        elif findings:
+            failure_stage = "diagnostics"
+        elif verification is not None and ver_ok is False:
+            failure_stage = "verification"
+        elif verification is not None and ran is False:
+            failure_stage = "verification"
+        else:
+            failure_stage = "edit"
+    return {
+        "ok": ok,
+        "failure_kind": "" if ok else "edit",
+        "failed_stage": failure_stage,
+        "deleted": deleted,
+        "deleted_behavior": deleted_msgs,
+        "findings": findings,
+        "unreachable": unreachable,
+        "claim_findings": claim_findings,
+        "violations": violations,
+        "changed_files": changed,
+        "verification": {"ran": ran, "ok": ver_ok},
+    }
+
+
+def classify_first_edit_outcome(setup_result: dict | None = None,
+                                edit_result: dict | bool | None = None,
+                                *,
+                                verification=None) -> dict:
+    """Attribute a first-edit run to setup vs edit: a failed setup is
+    ``failure_kind='setup'`` even when a later edit happened to succeed; a
+    successful setup with a failed edit/verification is ``'edit'``."""
+    setup_ok = True
+    setup_stage = ""
+    if isinstance(setup_result, dict):
+        setup_ok = bool(setup_result.get("ok"))
+        if not setup_ok:
+            setup_stage = str(setup_result.get("failed_stage")
+                              or setup_result.get("stage")
+                              or "setup")
+    elif setup_result is not None:
+        setup_ok = bool(setup_result)
+        if not setup_ok:
+            setup_stage = "setup"
+    edit_ok: bool | None = None
+    edit_stage = ""
+    if isinstance(edit_result, dict):
+        edit_ok = bool(edit_result.get("ok"))
+        if not edit_ok:
+            edit_stage = str(edit_result.get("failed_stage")
+                             or edit_result.get("failure_stage")
+                             or "edit")
+    elif edit_result is not None:
+        edit_ok = bool(edit_result)
+        if not edit_ok:
+            edit_stage = "edit"
+    ran, ver_ok = _normalize_verification(verification)
+    verification_failed = bool(verification is not None
+                               and (ver_ok is False or ran is False))
+    if not setup_ok:
+        return {
+            "ok": False,
+            "failure_kind": "setup",
+            "failed_stage": setup_stage or "setup",
+            "setup_ok": False,
+            "edit_ok": edit_ok,
+            "verification_ok": ver_ok,
+        }
+    if edit_ok is False:
+        return {
+            "ok": False,
+            "failure_kind": "edit",
+            "failed_stage": edit_stage or "edit",
+            "setup_ok": True,
+            "edit_ok": False,
+            "verification_ok": ver_ok,
+        }
+    if verification_failed:
+        return {
+            "ok": False,
+            "failure_kind": "edit",
+            "failed_stage": "verification",
+            "setup_ok": True,
+            "edit_ok": edit_ok,
+            "verification_ok": ver_ok,
+        }
+    return {
+        "ok": True,
+        "failure_kind": "",
+        "failed_stage": "",
+        "setup_ok": True,
+        "edit_ok": edit_ok if edit_ok is not None else True,
+        "verification_ok": ver_ok if ver_ok is not None else True,
+    }
+
+
+# Compatibility aliases with descriptive names used by callers/tests.
+snapshot_behavior = snapshot_existing_behavior
+deleted_behavior = deleted_existing_behavior
+check_deleted_behavior = deleted_existing_behavior
+check_success_claim = incorrect_success_claims
+verify_edit = verify_first_edit
+check_first_edit = verify_first_edit
+
+
 def quick_findings(root, files: list[str], *, environment=None
                    ) -> dict[str, list[str]]:
     """Cheap per-file syntax/lint findings as {rel: [finding lines]}.
@@ -930,7 +1453,18 @@ def quick_findings(root, files: list[str], *, environment=None
         suffix = Path(rel).suffix.lower()
         try:
             if suffix in (".py", ".pyi"):
-                out[rel] = _quick_python(root, rel, environment=environment)
+                found = _quick_python(root, rel, environment=environment)
+                try:
+                    src = (root / rel).read_text(
+                        encoding="utf-8", errors="replace")
+                    extra = unreachable_statements(ast.parse(src), rel)
+                    if extra:
+                        seen = set(found)
+                        found = list(found) + [item for item in extra
+                                               if item not in seen]
+                except (OSError, SyntaxError, ValueError):
+                    pass
+                out[rel] = found
             elif suffix in (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"):
                 out[rel] = _quick_js(root, rel)
         except Exception:

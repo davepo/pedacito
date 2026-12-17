@@ -62,10 +62,19 @@ def _read_project_config(root: Path) -> dict:
 
 
 def _python_bin() -> str:
+    """The interpreter used for detected Python targets.
+
+    Prefer the interpreter running Pedacito: it is the one with the harness's
+    dependencies (pytest, pytest plugins) installed, unlike a random ``python``
+    on PATH which may be a bare system interpreter (R13 runner observation).
+    """
+    exe = str(sys.executable or "").strip()
+    if exe:
+        return exe
     for name in ("python", "python3"):
         if shutil.which(name):
             return name
-    return sys.executable
+    return "python"
 
 
 class Preview(dict):
@@ -337,8 +346,16 @@ def _headless() -> bool:
 # it in `env_passthrough`), so a future secret naming scheme cannot slip past.
 
 
-def _child_env() -> dict:
+def _child_env(root=None) -> dict:
     env = safety.child_env()
+    if root is not None:
+        # Make the project root importable for test runners even when a
+        # console script (not ``python -m``) is the actual executable, so
+        # ``from hello import greet`` in tests/ works from the project root.
+        root_s = str(root)
+        existing = str(env.get("PYTHONPATH") or "")
+        env["PYTHONPATH"] = (root_s + (os.pathsep + existing if existing
+                                       else ""))
     if _headless():
         # Keep a GUI/Tk app from trying to open a window in a test or a
         # browser-less server; console apps ignore all of these.
@@ -375,17 +392,56 @@ def extract_traceback(*streams: str) -> str:
     return ""
 
 
+def _execution_fields(root, argv: list[str]) -> dict:
+    """Expose the actual execution contract (cwd + interpreter) so callers
+    and tests verify where/how the command ran instead of trusting a label."""
+    root_s = str(root or "")
+    exe = str(argv[0]) if argv else ""
+    base = os.path.basename(exe).lower()
+    is_python = bool(exe) and (
+        exe == str(sys.executable)
+        or base in ("python", "python3", "python.exe", "python3.exe"))
+    interpreter = str(sys.executable) if is_python else exe
+    return {
+        "cwd": root_s,
+        "root": root_s,
+        "project_root": root_s,
+        "executable": exe,
+        "interpreter": interpreter,
+        "python": str(sys.executable),
+    }
+
+
+def _normalize_argv(argv: list[str]) -> list[str]:
+    """Resolve bare python/pytest invocations to the running interpreter and
+    ``python -m pytest`` so a console-script pytest on PATH cannot run with a
+    different interpreter or miss the project root on sys.path."""
+    if not argv:
+        return []
+    out = [str(a) for a in argv]
+    exe = out[0]
+    base = os.path.basename(exe).lower()
+    if base in ("python", "python3", "python.exe", "python3.exe") \
+            and not os.path.isabs(exe):
+        out[0] = str(sys.executable)
+    elif base in ("pytest", "pytest.exe", "pytest.cmd", "py.test",
+                  "py.test.exe", "py.test.cmd"):
+        out = [str(sys.executable), "-m", "pytest", *out[1:]]
+    return out
+
+
 def _failure_result(command: str, argv: list[str], *, exit_code: int,
                     stdout: str = "", stderr: str = "", detail: str = "",
                     duration_ms: int = 0, elapsed_seconds: float | None = None,
                     timed_out: bool = False, cancelled: bool = False,
-                    stopped: str = "", expected_silent: bool = False) -> dict:
+                    stopped: str = "", expected_silent: bool = False,
+                    root=None) -> dict:
     tb = extract_traceback(stderr, stdout)
     if detail:
         stderr = (stderr + ("\n" if stderr else "") + detail).strip()
     secs = (float(elapsed_seconds) if elapsed_seconds is not None
             else float(duration_ms) / 1000.0)
-    return {
+    result = {
         "ok": exit_code == 0 and not tb and not timed_out and not cancelled,
         "exit_code": exit_code,
         "stdout": _clip(stdout),
@@ -400,6 +456,8 @@ def _failure_result(command: str, argv: list[str], *, exit_code: int,
         "stopped": str(stopped or ""),
         "expected_silent": bool(expected_silent),
     }
+    result.update(_execution_fields(root, argv))
+    return result
 
 
 def _resolve_wall_seconds(timeout: float | None,
@@ -449,28 +507,33 @@ def run_project_command(
     """
     root = _project_root(root)
     if not root.is_dir():
-        return _failure_result("", [], exit_code=127,
+        return _failure_result("", [], exit_code=127, root=root,
                                detail=f"workspace is not a directory: {root}")
 
     if cmd is None:
         targets = detect_runnable_targets(root)
         if not targets["commands"]:
             return _failure_result(
-                "", [], exit_code=127,
+                "", [], exit_code=127, root=root,
                 detail="No runnable command detected in this project.")
         cmd = targets["commands"][0]
 
     argv, display = _argv_for(cmd)
     if not argv:
-        return _failure_result(display, [], exit_code=127,
+        return _failure_result(display, [], exit_code=127, root=root,
                                detail="Empty command.")
 
-    # `python`/`python3` means the same interpreter that is running Pedacito
-    # when the PATH name does not exist (common in embedded venvs).
-    if argv[0] in ("python", "python3") and not shutil.which(argv[0]):
-        argv = [sys.executable] + argv[1:]
+    # Always run Python/pytest commands with the interpreter that is running
+    # Pedacito (never a PATH python/console-script pytest that may lack the
+    # project deps or sys.path entry), from the resolved project root.
+    normalized = _normalize_argv(argv)
+    if normalized != argv:
+        argv = normalized
         if display.startswith(("python ", "python3 ")):
             display = "python " + " ".join(argv[1:])
+        elif display.startswith(("pytest ", "pytest", "py.test")):
+            display = "pytest" + display[len("pytest"):] \
+                if display.startswith("pytest") else display
 
     wall_s = _resolve_wall_seconds(timeout, max_wall_seconds)
     try:
@@ -485,7 +548,7 @@ def run_project_command(
     rc, out, stopped, run_elapsed = proc.run(
         argv, cwd=str(root), timeout=wall_s, idle_timeout=idle_s,
         max_wall_seconds=wall_s, expected_silent=silent,
-        max_output=MAX_OUTPUT, env=_child_env(),
+        max_output=MAX_OUTPUT, env=_child_env(root),
         cancel_event=cancel_event)
 
     elapsed_s = float(run_elapsed if run_elapsed is not None
@@ -496,36 +559,36 @@ def run_project_command(
             display, argv, exit_code=127,
             detail=f"Could not run {argv[0]!r}: {out}",
             duration_ms=elapsed, elapsed_seconds=elapsed_s,
-            stopped="error", expected_silent=silent)
+            stopped="error", expected_silent=silent, root=root)
     if stopped == "timeout":
         return _failure_result(
             display, argv, exit_code=124, stdout=out,
             detail=f"Command timed out after {wall_s:g}s (wall limit).",
             duration_ms=elapsed, elapsed_seconds=elapsed_s,
-            timed_out=True, stopped="timeout", expected_silent=silent)
+            timed_out=True, stopped="timeout", expected_silent=silent, root=root)
     if stopped == "idle":
         return _failure_result(
             display, argv, exit_code=124, stdout=out,
             detail=f"Command timed out after {idle_s:g}s with no output (idle limit).",
             duration_ms=elapsed, elapsed_seconds=elapsed_s,
-            timed_out=True, stopped="idle", expected_silent=silent)
+            timed_out=True, stopped="idle", expected_silent=silent, root=root)
     if stopped == "cancelled":
         return _failure_result(
             display, argv, exit_code=130, stdout=out,
             detail="Command cancelled.",
             duration_ms=elapsed, elapsed_seconds=elapsed_s,
-            cancelled=True, stopped="cancelled", expected_silent=silent)
+            cancelled=True, stopped="cancelled", expected_silent=silent, root=root)
     if stopped == "unreaped":
         return _failure_result(
             display, argv, exit_code=1, stdout=out,
             detail="Command did not exit cleanly after termination.",
             duration_ms=elapsed, elapsed_seconds=elapsed_s,
-            stopped="unreaped", expected_silent=silent)
+            stopped="unreaped", expected_silent=silent, root=root)
 
     stdout = out
     stderr = ""
     tb = extract_traceback(stderr, stdout)
-    return {
+    result = {
         "ok": rc == 0 and not tb,
         "exit_code": int(rc) if rc is not None else 1,
         "stdout": _clip(stdout),
@@ -539,6 +602,22 @@ def run_project_command(
         "cancelled": False,
         "stopped": "",
         "expected_silent": silent,
+    }
+    result.update(_execution_fields(root, argv))
+    return result
+
+
+def execution_contract(root) -> dict:
+    """The interpreter/project-root contract the runner executes a command
+    with: resolved cwd, the running Python executable, and the standard
+    project-root test invocation."""
+    root = _project_root(root)
+    return {
+        "cwd": str(root),
+        "project_root": str(root),
+        "python": str(sys.executable),
+        "pytest_argv": [str(sys.executable), "-m", "pytest", "-q"],
+        "pythonpath": str(root),
     }
 
 
