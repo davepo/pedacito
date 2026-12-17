@@ -83,6 +83,312 @@ class ModelKey:
     model_id: str
 
 
+# --------------------------------------------------------------------------- #
+# Hardware-aware scheduling telemetry (WP-9315 / Slice 15A)
+# --------------------------------------------------------------------------- #
+
+def _latency_stats(values: list[float]) -> dict[str, Any]:
+    """JSON-safe summary for a latency sample list (seconds + milliseconds)."""
+    vals = sorted(float(v) for v in values if isinstance(v, (int, float))
+                  and math.isfinite(float(v)) and float(v) >= 0.0)
+    if not vals:
+        return {"count": 0, "min_s": 0.0, "avg_s": 0.0, "p50_s": 0.0,
+                "p95_s": 0.0, "max_s": 0.0, "last_s": 0.0,
+                "min_ms": 0.0, "avg_ms": 0.0, "p50_ms": 0.0,
+                "p95_ms": 0.0, "max_ms": 0.0, "last_ms": 0.0}
+
+    def _pct(q: float) -> float:
+        idx = min(len(vals) - 1, max(0, int(math.ceil(q * len(vals))) - 1))
+        return vals[idx]
+
+    avg = sum(vals) / len(vals)
+    last = float(values[-1]) if values else 0.0
+    return {
+        "count": len(vals),
+        "min_s": round(vals[0], 6),
+        "avg_s": round(avg, 6),
+        "p50_s": round(_pct(0.50), 6),
+        "p95_s": round(_pct(0.95), 6),
+        "max_s": round(vals[-1], 6),
+        "last_s": round(last, 6),
+        "min_ms": round(vals[0] * 1000.0, 3),
+        "avg_ms": round(avg * 1000.0, 3),
+        "p50_ms": round(_pct(0.50) * 1000.0, 3),
+        "p95_ms": round(_pct(0.95) * 1000.0, 3),
+        "max_ms": round(vals[-1] * 1000.0, 3),
+        "last_ms": round(last * 1000.0, 3),
+    }
+
+
+def _device_value_is_cpu(value: Any) -> bool:
+    text = str(value or "").strip().lower().replace("_", "-")
+    return text in ("cpu", "cpu-only", "cpuonly", "host", "none")
+
+
+def _mapping_flag_true(mapping: Any, *keys: str) -> bool:
+    if not isinstance(mapping, dict):
+        return False
+    for key in keys:
+        val = mapping.get(key)
+        if isinstance(val, bool) and val:
+            return True
+        if isinstance(val, str) and val.strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    return False
+
+
+def _profile_cpu_only(body: Any) -> bool | None:
+    """Explicit profile cpu_only/device flag, or None when it says nothing."""
+    if not isinstance(body, dict):
+        return None
+    for key in ("cpu_only", "cpu-only", "force_cpu", "no_gpu"):
+        if key in body:
+            val = body.get(key)
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, str):
+                t = val.strip().lower()
+                if t in ("1", "true", "yes", "on"):
+                    return True
+                if t in ("0", "false", "no", "off"):
+                    return False
+    for key in ("device", "execution_device", "backend", "runtime_device"):
+        if key in body and body.get(key) is not None:
+            return _device_value_is_cpu(body.get(key))
+    prov = str(body.get("provider") or "").strip().lower()
+    if prov in ("cpu", "cpu-only", "llama.cpp-cpu", "llamacpp-cpu",
+                "ollama-cpu", "vllm-cpu"):
+        return True
+    return None
+
+
+def is_cpu_only_config(cfg: Any) -> bool:
+    """True when the cfg explicitly asks for CPU-only execution."""
+    if cfg is None:
+        return False
+    for key in ("cpu_only", "cpu-only", "force_cpu", "no_gpu"):
+        val = getattr(cfg, key, None)
+        if isinstance(val, bool) and val:
+            return True
+        if isinstance(val, str) and val.strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    for key in ("device", "execution_device", "backend", "runtime_device",
+                "gpu_device"):
+        if getattr(cfg, key, None) is not None:
+            val = getattr(cfg, key, "")
+            if str(val or "").strip() and _device_value_is_cpu(val):
+                return True
+    prov = str(getattr(cfg, "provider", "") or "").strip().lower()
+    if prov in ("cpu", "cpu-only", "llama.cpp-cpu", "llamacpp-cpu",
+                "ollama-cpu", "vllm-cpu"):
+        return True
+    return False
+
+
+def is_cpu_only_target(cfg: Any, *, model_id: str = "",
+                       server_url: str = "") -> bool:
+    """True when cfg/profile configuration marks this target CPU-only.
+
+    Explicit profile flags win over the top-level cfg flag so a user can
+    mix a GPU profile and a CPU-only profile in one configuration.
+    """
+    body = None
+    profiles = getattr(cfg, "profiles", None) if cfg is not None else None
+    if isinstance(profiles, dict):
+        canonical = canonical_device_url(server_url) if server_url else ""
+        for name, entry in profiles.items():
+            if not isinstance(entry, dict):
+                continue
+            entry_model = str(entry.get("model") or name or "")
+            entry_url = str(entry.get("base_url") or "")
+            if model_id and entry_model == model_id and (
+                    not server_url or not entry_url
+                    or canonical_device_url(entry_url) == canonical):
+                body = entry
+                break
+            if model_id and entry_model == model_id and not entry_url:
+                body = entry
+                break
+        if body is None and model_id:
+            body = profiles.get(model_id)
+    explicit = _profile_cpu_only(body)
+    if explicit is not None:
+        return bool(explicit)
+    return is_cpu_only_config(cfg)
+
+
+def _is_loopback_host(host: str) -> bool:
+    h = str(host or "").strip().lower().strip("[]")
+    return h in ("", "localhost", "127.0.0.1", "::1", "0:0:0:0:0:0:0:1",
+                 "::ffff:127.0.0.1")
+
+
+def is_lan_url(base_url: str) -> bool:
+    """True for a private-LAN/mDNS endpoint that is not loopback."""
+    try:
+        parts = urlparse(str(base_url or "").strip())
+    except ValueError:
+        return False
+    host = (parts.hostname or "").lower()
+    if _is_loopback_host(host):
+        return False
+    if not host:
+        return False
+    if host.endswith(".local"):
+        return True
+    try:
+        import ipaddress
+        addr = ipaddress.ip_address(host)
+        return bool(addr.is_private or addr.is_link_local)
+    except ValueError:
+        # A non-loopback hostname/local DNS name is only treated as LAN when
+        # the canonical local predicate accepts it; never classify public hosts.
+        try:
+            from . import servers as servers_mod
+            return bool(servers_mod.is_local_url(base_url))
+        except Exception:
+            return False
+
+
+def measure_hardware_headroom(
+    cfg: Any = None,
+    *,
+    snapshot: dict | None = None,
+    requested_ctx: int | None = None,
+    free_vram_mb: float | None = None,
+    kv_mb_per_1k: float = 128.0,
+    min_ctx: int = 2048,
+    warm: bool | None = None,
+    model_weights_mb: float = 0.0,
+    reserve_mb: float = 0.0,
+) -> dict[str, Any]:
+    """Measure VRAM / KV-cache headroom for ``cfg`` without raising.
+
+    Combines a hardware snapshot (or explicit free VRAM) with the existing
+    ``bound_context_by_headroom`` sizing contract. Missing telemetry is
+    reported as unknown, never fabricated as zero headroom.
+    """
+    snap = snapshot
+    if snap is None:
+        try:
+            from . import profiler
+            snap = profiler.snapshot()
+        except Exception:
+            snap = None
+    total_gb = 0.0
+    free_gb: float | None = None
+    if isinstance(snap, dict):
+        vram = snap.get("vram") if isinstance(snap.get("vram"), dict) else {}
+        try:
+            total_gb = float(vram.get("total_gb") or snap.get("vram_total_gb") or 0.0)
+        except (TypeError, ValueError):
+            total_gb = 0.0
+        raw_free = vram.get("free_gb")
+        if raw_free is None and total_gb > 0:
+            try:
+                used = float(vram.get("used_gb") or snap.get("vram_used_gb") or 0.0)
+                raw_free = max(0.0, total_gb - used)
+            except (TypeError, ValueError):
+                raw_free = None
+        if raw_free is not None:
+            try:
+                val = float(raw_free)
+                if math.isfinite(val) and val >= 0.0:
+                    free_gb = val
+            except (TypeError, ValueError):
+                pass
+    if free_gb is None and free_vram_mb is None and cfg is not None:
+        for attr in ("_free_vram_mb", "free_vram_mb"):
+            raw = getattr(cfg, attr, None)
+            if raw is not None and not isinstance(raw, bool):
+                try:
+                    val = float(raw)
+                    if math.isfinite(val) and val >= 0.0:
+                        free_vram_mb = val
+                        break
+                except (TypeError, ValueError):
+                    pass
+    free_mb = None
+    if free_vram_mb is not None and not isinstance(free_vram_mb, bool):
+        try:
+            val = float(free_vram_mb)
+            if math.isfinite(val) and val >= 0.0:
+                free_mb = val
+        except (TypeError, ValueError):
+            free_mb = None
+    if free_mb is None and free_gb is not None:
+        free_mb = free_gb * 1024.0
+
+    req_ctx = requested_ctx
+    if req_ctx is None and cfg is not None:
+        try:
+            req_ctx = int(getattr(cfg, "context_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            req_ctx = 0
+    req_ctx = max(0, int(req_ctx or 0))
+    weights_mb = float(model_weights_mb or 0.0)
+    if weights_mb <= 0.0 and cfg is not None:
+        try:
+            size_bytes = float(getattr(cfg, "model_size_bytes", 0) or 0.0)
+            if math.isfinite(size_bytes) and size_bytes > 0:
+                weights_mb = size_bytes / (1024.0 * 1024.0)
+        except (TypeError, ValueError):
+            weights_mb = 0.0
+    if warm is None and cfg is not None:
+        raw_warm = getattr(cfg, "_model_warm", None)
+        if isinstance(raw_warm, bool):
+            warm = raw_warm
+    kv_rate = float(kv_mb_per_1k or 128.0)
+    if cfg is not None:
+        try:
+            bpt = int(getattr(cfg, "kv_cache_bytes_per_token", 0) or 0)
+            if bpt > 0:
+                kv_rate = bpt * 1000.0 / (1024.0 * 1024.0)
+        except (TypeError, ValueError):
+            pass
+    bounded = bound_context_by_headroom(
+        req_ctx,
+        free_vram_mb=free_mb,
+        kv_mb_per_1k=kv_rate,
+        min_ctx=min_ctx,
+        warm=warm,
+        model_weights_mb=weights_mb,
+        reserve_mb=reserve_mb,
+        enabled=True,
+    )
+    avail_mb: float | None = None
+    if free_mb is not None:
+        if warm is False and weights_mb > 0.0:
+            avail_mb = max(0.0, free_mb - weights_mb - max(0.0, float(reserve_mb or 0.0)))
+        else:
+            avail_mb = max(0.0, free_mb - max(0.0, float(reserve_mb or 0.0)))
+    kv_headroom_mb = avail_mb if avail_mb is not None else None
+    if avail_mb is not None and kv_rate > 0:
+        kv_headroom_tokens = int(math.floor((avail_mb / kv_rate) * 1000.0))
+    else:
+        kv_headroom_tokens = 0
+    headroom_gb = (
+        round(avail_mb / 1024.0, 3) if avail_mb is not None
+        else (round(free_gb, 3) if free_gb is not None else 0.0)
+    )
+    return {
+        "vram_total_gb": round(total_gb, 3),
+        "vram_free_gb": round(free_gb, 3) if free_gb is not None else 0.0,
+        "vram_headroom_gb": headroom_gb,
+        "free_vram_mb": round(avail_mb, 3) if avail_mb is not None else 0.0,
+        "kv_mb_per_1k": round(kv_rate, 6),
+        "kv_headroom_mb": round(kv_headroom_mb, 3) if kv_headroom_mb is not None else 0.0,
+        "kv_headroom_tokens": int(max(0, kv_headroom_tokens)),
+        "requested_context_tokens": req_ctx,
+        "context_window": int(bounded.get("context_window", req_ctx) or 0),
+        "clamped": bool(bounded.get("clamped", False)),
+        "reason": str(bounded.get("reason") or ""),
+        "known": bool(avail_mb is not None),
+        "model_weights_mb": round(max(0.0, weights_mb), 3),
+        "warm": warm,
+    }
+
+
 # Cache-affinity priority boost for waiters matching the last-resident model,
 # and the anti-starvation aging terms (priority points).
 CACHE_AFFINITY_BOOST = 10.0
@@ -356,6 +662,21 @@ class ModelLeaseManager:
         self._device_tokens: dict[str, str] = {}
         # pool_keys where a thread is performing the (blocking) file acquire.
         self._device_acquiring: set[str] = set()
+        # Hardware-aware scheduling telemetry (WP-9315 / Slice 15A). Kept under
+        # a tiny dedicated lock so recording never inverts _cond ordering.
+        self._metrics_lock = threading.Lock()
+        self._metric_load_latencies: list[float] = []
+        self._metric_swap_latencies: list[float] = []
+        self._metric_queue_waits: list[float] = []
+        self._metric_foreground_latencies: list[float] = []
+        self._metric_cancellations: dict[str, int] = {}
+        self._metric_headroom: dict[str, Any] = {}
+        self._metric_verified_tasks = 0
+        self._metric_tasks_total = 0
+        self._metric_queue_max_depth = 0
+        self._metric_residency_events: list[dict[str, Any]] = []
+        self._metric_switches = 0
+        self._metric_started_at = self._clock()
 
     # ------------------------------------------------------------- identity
     def _new_id(self) -> str:
@@ -365,21 +686,67 @@ class ModelLeaseManager:
         self._seq += 1
         return self._seq
 
-    def _pool_key(self, server_url: str, cfg: Any = None) -> str:
+    def _profile_body(self, cfg: Any, *, model_id: str = "",
+                      server_url: str = "") -> dict[str, Any] | None:
+        """Best-effort matching profile table entry for cfg/key."""
+        profiles = getattr(cfg, "profiles", None) if cfg is not None else None
+        if not isinstance(profiles, dict):
+            return None
+        canonical = canonical_device_url(server_url) if server_url else ""
+        for name, entry in profiles.items():
+            if not isinstance(entry, dict):
+                continue
+            entry_model = str(entry.get("model") or name or "")
+            entry_url = str(entry.get("base_url") or "")
+            if model_id and entry_model == model_id:
+                if not entry_url or not server_url or \
+                        canonical_device_url(entry_url) == canonical:
+                    return entry
+            if not entry_url and server_url and not model_id:
+                return entry
+        if model_id:
+            entry = profiles.get(model_id)
+            if isinstance(entry, dict):
+                return entry
+        return None
+
+    def _target_is_cpu_only(self, cfg: Any, *, model_id: str = "",
+                            server_url: str = "") -> bool:
+        if cfg is None:
+            return False
+        body = self._profile_body(cfg, model_id=model_id,
+                                  server_url=server_url)
+        explicit = _profile_cpu_only(body)
+        if explicit is not None:
+            return bool(explicit)
+        return is_cpu_only_config(cfg)
+
+    def _pool_key(self, server_url: str, cfg: Any = None, *,
+                  model_id: str = "") -> str:
         """The canonical serialisation domain for ``server_url``.
 
-        ``single_gpu_pool=True`` (the default, unknown topology) folds every
-        local endpoint onto one pool. When splitting, pools are keyed by an
-        *explicitly configured* device assignment (``gpu_device`` /
-        ``gpu_devices``) when present, else by the canonical server URL. This
-        satisfies A5 / LH2: split ONLY on verified disjoint devices, never on
-        a bare second GPU whose placement is unknown.
+        CPU-only targets never share the GPU pool. Explicitly configured
+        devices always split (respecting verified topology); on unknown
+        topology, loopback endpoints share ``_gpu_pool`` while a non-loopback
+        LAN server gets its own ``lan:<host>`` pool (independent LAN
+        capacity). When ``single_gpu_pool=False`` pools split by explicit
+        device or canonical server URL as before.
         """
-        if self.single_gpu_pool:
-            return "_gpu_pool"
+        if self._target_is_cpu_only(cfg, model_id=model_id,
+                                    server_url=server_url):
+            return f"cpu:{canonical_device_url(server_url)}"
         device = self._explicit_device(server_url, cfg)
         if device:
             return f"device:{device}"
+        if self.single_gpu_pool:
+            if is_lan_url(server_url):
+                try:
+                    host = (urlparse(str(server_url or "").strip()).hostname
+                            or "").lower()
+                except ValueError:
+                    host = canonical_device_url(server_url)
+                return f"lan:{host}" if host else "_gpu_pool"
+            return "_gpu_pool"
         return canonical_device_url(server_url)
 
     def _explicit_device(self, server_url: str, cfg: Any) -> str:
@@ -393,7 +760,25 @@ class ModelLeaseManager:
             for key, value in mapping.items():
                 if canonical_device_url(key) == canonical and value:
                     return str(value)
+        # Per-profile explicit device (body.gpu_device / body.device).
+        profiles = getattr(cfg, "profiles", None)
+        if isinstance(profiles, dict):
+            for name, entry in profiles.items():
+                if not isinstance(entry, dict):
+                    continue
+                entry_url = str(entry.get("base_url") or "")
+                if entry_url and canonical_device_url(entry_url) != canonical:
+                    continue
+                device = entry.get("gpu_device")
+                if device is None:
+                    raw = entry.get("device")
+                    if raw is not None and not _device_value_is_cpu(raw):
+                        device = raw
+                if device:
+                    return str(device).strip()
         device = str(getattr(cfg, "gpu_device", "") or "").strip()
+        if device and _device_value_is_cpu(device):
+            return ""
         return device
 
     def _pool(self, pool_key: str) -> _Pool:
@@ -576,8 +961,33 @@ class ModelLeaseManager:
 
     # ------------------------------------------------------------- acquire
     def _max_concurrency(self, cfg: Any, key: ModelKey) -> int:
+        body = self._profile_body(cfg, model_id=key.model_id,
+                                  server_url=key.server_url)
+        if self._target_is_cpu_only(cfg, model_id=key.model_id,
+                                    server_url=key.server_url):
+            # CPU-only execution respects explicit CPU limits; default to one
+            # stream rather than silently oversubscribing the host.
+            for source in (body or {}, cfg):
+                if source is None:
+                    continue
+                for attr in ("cpu_max_concurrency", "cpu_concurrency",
+                             "cpu_workers", "max_concurrency"):
+                    raw = (source.get(attr) if isinstance(source, dict)
+                           else getattr(source, attr, None))
+                    try:
+                        val = int(raw or 0)
+                    except (TypeError, ValueError):
+                        val = 0
+                    if val > 0:
+                        return val
+            return 1
         mc = 0
-        if cfg is not None:
+        if isinstance(body, dict):
+            try:
+                mc = int(body.get("max_concurrency") or 0)
+            except (TypeError, ValueError):
+                mc = 0
+        if mc <= 0 and cfg is not None:
             mc = int(getattr(cfg, "max_concurrency", 0) or 0)
         if mc > 0:
             return mc
@@ -590,6 +1000,317 @@ class ModelLeaseManager:
         except Exception:
             pass
         return 0          # 0 -> shared access for the same ModelKey
+
+    # ------------------------------------------------------ hardware telemetry
+    def _record_latency(self, bucket: list[float], seconds: Any) -> None:
+        try:
+            val = float(seconds)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(val) or val < 0.0:
+            return
+        with self._metrics_lock:
+            bucket.append(val)
+            if len(bucket) > 1024:
+                del bucket[:-512]
+
+    def record_load_latency(self, seconds: float, *, model_id: str = "",
+                            server_url: str = "", cold: bool = True,
+                            verified: bool = True) -> None:
+        """Record a measured model load latency (seconds)."""
+        del model_id, server_url, cold, verified
+        self._record_latency(self._metric_load_latencies, seconds)
+
+    # Intentional alias for callers/tests that use the shorter verb.
+    record_load = record_load_latency
+
+    def record_swap_latency(self, seconds: float, *, from_model: str = "",
+                            to_model: str = "", server_url: str = "",
+                            verified: bool = True) -> None:
+        """Record a measured unload/load swap latency (seconds)."""
+        del from_model, to_model, server_url, verified
+        self._record_latency(self._metric_swap_latencies, seconds)
+        with self._metrics_lock:
+            self._metric_switches += 1
+
+    record_swap = record_swap_latency
+
+    def record_queue_wait(self, seconds: float, *, model_id: str = "",
+                          server_url: str = "") -> None:
+        del model_id, server_url
+        self._record_latency(self._metric_queue_waits, seconds)
+
+    def record_cancellation(self, kind: str = "cancelled") -> int:
+        key = str(kind or "cancelled").strip().lower() or "cancelled"
+        with self._metrics_lock:
+            self._metric_cancellations[key] = (
+                self._metric_cancellations.get(key, 0) + 1)
+            return sum(self._metric_cancellations.values())
+
+    record_cancel = record_cancellation
+
+    def record_foreground_latency(self, seconds: float, *,
+                                  responsive: bool | None = None,
+                                  source: str = "") -> None:
+        del responsive, source
+        self._record_latency(self._metric_foreground_latencies, seconds)
+
+    record_foreground_probe = record_foreground_latency
+    record_foreground = record_foreground_latency
+
+    def record_verified_task(self, verified: bool = True,
+                             count: int = 1) -> None:
+        n = max(0, int(count or 0))
+        if n <= 0:
+            return
+        with self._metrics_lock:
+            self._metric_tasks_total += n
+            if verified:
+                self._metric_verified_tasks += n
+
+    record_task = record_verified_task
+    record_verified_tasks = record_verified_task
+
+    def record_headroom(self, *, vram_total_gb: float | None = None,
+                        vram_free_gb: float | None = None,
+                        vram_headroom_gb: float | None = None,
+                        kv_headroom_tokens: int | None = None,
+                        kv_headroom_mb: float | None = None,
+                        requested_context_tokens: int | None = None,
+                        context_window: int | None = None,
+                        clamped: bool | None = None, reason: str = "",
+                        model_id: str = "", server_url: str = "") -> None:
+        updates: dict[str, Any] = {}
+        for key, val in (
+            ("vram_total_gb", vram_total_gb),
+            ("vram_free_gb", vram_free_gb),
+            ("vram_headroom_gb", vram_headroom_gb),
+            ("kv_headroom_tokens", kv_headroom_tokens),
+            ("kv_headroom_mb", kv_headroom_mb),
+            ("requested_context_tokens", requested_context_tokens),
+            ("context_window", context_window),
+            ("clamped", clamped),
+        ):
+            if val is not None:
+                updates[key] = val
+        if reason:
+            updates["reason"] = str(reason)
+        if model_id:
+            updates["model_id"] = str(model_id)
+        if server_url:
+            updates["server_url"] = str(server_url)
+        if not updates:
+            return
+        with self._metrics_lock:
+            self._metric_headroom.update(updates)
+
+    def measure_headroom(self, cfg: Any = None, **kwargs: Any) -> dict[str, Any]:
+        """Measure VRAM/KV headroom for cfg and record it in telemetry."""
+        result = measure_hardware_headroom(cfg, **kwargs)
+        self.record_headroom(
+            vram_total_gb=result.get("vram_total_gb"),
+            vram_free_gb=result.get("vram_free_gb"),
+            vram_headroom_gb=result.get("vram_headroom_gb"),
+            kv_headroom_tokens=result.get("kv_headroom_tokens"),
+            kv_headroom_mb=result.get("kv_headroom_mb"),
+            requested_context_tokens=result.get("requested_context_tokens"),
+            context_window=result.get("context_window"),
+            clamped=result.get("clamped"),
+            reason=str(result.get("reason") or ""),
+        )
+        return result
+
+    def reset_metrics(self) -> None:
+        """Clear accumulated telemetry (tests / fresh scenario boundaries)."""
+        with self._metrics_lock:
+            self._metric_load_latencies.clear()
+            self._metric_swap_latencies.clear()
+            self._metric_queue_waits.clear()
+            self._metric_foreground_latencies.clear()
+            self._metric_cancellations.clear()
+            self._metric_headroom.clear()
+            self._metric_residency_events.clear()
+            self._metric_verified_tasks = 0
+            self._metric_tasks_total = 0
+            self._metric_queue_max_depth = 0
+            self._metric_switches = 0
+            self._metric_started_at = self._clock()
+
+    def _note_queue_depth(self, depth: int) -> None:
+        with self._metrics_lock:
+            if depth > self._metric_queue_max_depth:
+                self._metric_queue_max_depth = int(depth)
+
+    def _note_residency(self, event: str, key: ModelKey,
+                        previous: ModelKey | None = None) -> None:
+        with self._metrics_lock:
+            self._metric_residency_events.append({
+                "event": str(event),
+                "server_url": key.server_url,
+                "model_id": key.model_id,
+                "previous_model": previous.model_id if previous else "",
+                "ts": self._clock(),
+            })
+            if len(self._metric_residency_events) > 256:
+                del self._metric_residency_events[:-128]
+            if event == "resident" and previous is not None \
+                    and previous != key:
+                self._metric_switches += 1
+
+    def telemetry(self) -> dict[str, Any]:
+        """Return a JSON-safe hardware-aware scheduling telemetry snapshot."""
+        with self._metrics_lock:
+            load_vals = list(self._metric_load_latencies)
+            swap_vals = list(self._metric_swap_latencies)
+            queue_vals = list(self._metric_queue_waits)
+            fg_vals = list(self._metric_foreground_latencies)
+            cancellations = dict(self._metric_cancellations)
+            headroom = dict(self._metric_headroom)
+            verified = self._metric_verified_tasks
+            tasks_total = self._metric_tasks_total
+            max_depth = self._metric_queue_max_depth
+            res_events = list(self._metric_residency_events)
+            switches = self._metric_switches
+            started = self._metric_started_at
+        with self._cond:
+            current_waiters = sum(len(p.waiters) for p in self._pools.values())
+            resident_entries: list[dict[str, str]] = []
+            seen_keys: set[tuple[str, str]] = set()
+            for pool in self._pools.values():
+                if pool.resident is not None:
+                    k = (pool.resident.server_url, pool.resident.model_id)
+                    if k not in seen_keys:
+                        seen_keys.add(k)
+                        resident_entries.append({
+                            "server_url": pool.resident.server_url,
+                            "model_id": pool.resident.model_id,
+                        })
+                for rec in pool.active:
+                    k = (rec.key.server_url, rec.key.model_id)
+                    if k not in seen_keys:
+                        seen_keys.add(k)
+                        resident_entries.append({
+                            "server_url": rec.key.server_url,
+                            "model_id": rec.key.model_id,
+                        })
+        load_stats = _latency_stats(load_vals)
+        swap_stats = _latency_stats(swap_vals)
+        queue_stats = _latency_stats(queue_vals)
+        fg_stats = _latency_stats(fg_vals)
+        now = self._clock()
+        try:
+            elapsed = max(0.0, float(now) - float(started))
+        except (TypeError, ValueError):
+            elapsed = 0.0
+        budget_ms = 250.0
+        responsive = (fg_stats["p95_ms"] <= budget_ms) if fg_stats["count"] else True
+        verified_rate = (verified / elapsed * 3600.0) if elapsed > 0 and verified else 0.0
+        tasks_rate = (tasks_total / elapsed * 3600.0) if elapsed > 0 and tasks_total else 0.0
+        cancel_total = sum(cancellations.values())
+        observed_models: list[str] = []
+        for row in resident_entries:
+            if row["model_id"] and row["model_id"] not in observed_models:
+                observed_models.append(row["model_id"])
+        for ev in res_events:
+            mid = str(ev.get("model_id") or "")
+            if ev.get("event") in ("resident", "reuse") and mid \
+                    and mid not in observed_models:
+                observed_models.append(mid)
+        residency = {
+            "resident": resident_entries,
+            "resident_models": [e["model_id"] for e in resident_entries],
+            "active_count": len(resident_entries),
+            "observed_models": observed_models,
+            "count": len(observed_models),
+            "switches": switches,
+            "events": res_events,
+        }
+        headroom_out = {
+            "vram_total_gb": float(headroom.get("vram_total_gb", 0.0) or 0.0),
+            "vram_free_gb": float(headroom.get("vram_free_gb", 0.0) or 0.0),
+            "vram_headroom_gb": float(headroom.get("vram_headroom_gb", 0.0) or 0.0),
+            "kv_headroom_tokens": int(headroom.get("kv_headroom_tokens", 0) or 0),
+            "kv_headroom_mb": float(headroom.get("kv_headroom_mb", 0.0) or 0.0),
+            "requested_context_tokens": int(
+                headroom.get("requested_context_tokens", 0) or 0),
+            "context_window": int(headroom.get("context_window", 0) or 0),
+            "clamped": bool(headroom.get("clamped", False)),
+            "reason": str(headroom.get("reason") or ""),
+        }
+        return {
+            "load_latency": load_stats,
+            "load_latency_ms": load_stats["avg_ms"],
+            "load_latency_s": load_stats["avg_s"],
+            "swap_latency": swap_stats,
+            "swap_latency_ms": swap_stats["avg_ms"],
+            "swap_latency_s": swap_stats["avg_s"],
+            "queue": {
+                "current_depth": current_waiters,
+                "max_depth": max_depth,
+                "count": queue_stats["count"],
+                "wait": queue_stats,
+                "wait_ms": queue_stats["avg_ms"],
+                "max_wait_ms": queue_stats["max_ms"],
+                "p95_wait_ms": queue_stats["p95_ms"],
+            },
+            "queue_depth": current_waiters,
+            "queue_wait_ms": queue_stats["avg_ms"],
+            "vram": {
+                "total_gb": headroom_out["vram_total_gb"],
+                "free_gb": headroom_out["vram_free_gb"],
+                "headroom_gb": headroom_out["vram_headroom_gb"],
+            },
+            "vram_headroom_gb": headroom_out["vram_headroom_gb"],
+            "kv_headroom": {
+                "tokens": headroom_out["kv_headroom_tokens"],
+                "mb": headroom_out["kv_headroom_mb"],
+                "requested_tokens": headroom_out["requested_context_tokens"],
+                "context_window": headroom_out["context_window"],
+                "clamped": headroom_out["clamped"],
+                "reason": headroom_out["reason"],
+            },
+            "kv_headroom_tokens": headroom_out["kv_headroom_tokens"],
+            "kv_headroom_mb": headroom_out["kv_headroom_mb"],
+            "headroom": headroom_out,
+            "residency": residency,
+            "resident_models": residency["resident_models"],
+            "cancellations": {
+                "total": cancel_total,
+                "by_kind": cancellations,
+            },
+            "cancelled": cancel_total,
+            "foreground": {
+                "count": fg_stats["count"],
+                "latency": fg_stats,
+                "avg_ms": fg_stats["avg_ms"],
+                "p95_ms": fg_stats["p95_ms"],
+                "max_ms": fg_stats["max_ms"],
+                "responsive": responsive,
+                "budget_ms": budget_ms,
+            },
+            "foreground_responsiveness": fg_stats,
+            "foreground_responsiveness_ms": fg_stats["p95_ms"],
+            "throughput": {
+                "verified_tasks": verified,
+                "tasks": tasks_total,
+                "elapsed_s": round(elapsed, 6),
+                "verified_tasks_per_hour": round(verified_rate, 3),
+                "tasks_per_hour": round(tasks_rate, 3),
+            },
+            "verified_tasks": verified,
+            "verified_tasks_per_hour": round(verified_rate, 3),
+            "samples": {
+                "load_latency_s": load_vals[-100:],
+                "swap_latency_s": swap_vals[-100:],
+                "queue_wait_s": queue_vals[-100:],
+                "foreground_latency_s": fg_vals[-100:],
+            },
+        }
+
+    metrics_snapshot = telemetry
+    hardware_metrics = telemetry
+    hardware_telemetry = telemetry
+    metrics = telemetry
 
     def acquire(
         self,
@@ -604,6 +1325,7 @@ class ModelLeaseManager:
         pin: bool = False,
         timeout_s: float = DEFAULT_TIMEOUT_S,
         cancel_event: threading.Event | None = None,
+        foreground: bool = False,
     ) -> LeaseHandle:
         """Acquire a lease for ``(base_url, model_id)``.
 
@@ -636,11 +1358,14 @@ class ModelLeaseManager:
         url = servers_mod.normalize_url(base_url)
         key = ModelKey(url, model_id)
         if not servers_mod.is_local_url(base_url):
-            return self._acquire_hosted(session_id, key, priority, exclusive,
-                                        do_not_evict, pin)
+            rec = self._acquire_hosted(session_id, key, priority, exclusive,
+                                       do_not_evict, pin)
+            if foreground or priority >= LeasePriority.HIGH:
+                self.record_foreground_latency(0.0, source="hosted")
+            return rec
         return self._acquire_local(session_id, key, priority, exclusive,
                                    do_not_evict, pin, timeout_s, cancel_event,
-                                   cfg)
+                                   cfg, foreground=foreground)
 
     def _acquire_hosted(self, session_id: str, key: ModelKey,
                         priority: LeasePriority, exclusive: bool,
@@ -657,14 +1382,17 @@ class ModelLeaseManager:
                        cancel_event: threading.Event | None,
                        cfg: Any, *, handoff_ticket_id: str | None = None,
                        handoff_resume: bool = False,
-                       pool_key_override: str | None = None) -> LeaseHandle:
+                       pool_key_override: str | None = None,
+                       foreground: bool = False) -> LeaseHandle:
         mc = self._max_concurrency(cfg, key)
         pool_key = (pool_key_override if pool_key_override is not None
-                    else self._pool_key(key.server_url, cfg))
+                    else self._pool_key(key.server_url, cfg,
+                                        model_id=key.model_id))
         deadline = None
         if timeout_s and timeout_s > 0:
             deadline = self._clock() + float(timeout_s)
         waited_s = 0.0
+        acquire_started = self._clock()
         wait_info: LeaseWaitInfo | None = None
         # Cross-process device reservation (LH2): block here (with
         # cancellation/timeout and single-flight) only while another process
@@ -679,6 +1407,7 @@ class ModelLeaseManager:
             waiter.handoff_ticket_id = handoff_ticket_id
             waiter.handoff_resume = handoff_resume
             pool.waiters.append(waiter)
+            self._note_queue_depth(len(pool.waiters))
             self._drain(pool)
             if not waiter.granted:
                 # Snapshot the wait state under the lock; emit it below once
@@ -698,16 +1427,19 @@ class ModelLeaseManager:
                     if waiter.cancelled:
                         # release_session() dropped this waiter; exit immediately
                         # instead of hanging until the acquire timeout.
+                        self.record_cancellation("release_session")
                         raise RuntimeError("lease acquisition cancelled")
                     if cancel_event is not None and cancel_event.is_set():
                         self._drop_waiter(pool, waiter)
                         self._drain(pool)
                         dropped = True
+                        self.record_cancellation("cancel_event")
                         raise RuntimeError("lease acquisition cancelled")
                     if deadline is not None and self._clock() >= deadline:
                         self._drop_waiter(pool, waiter)
                         self._drain(pool)
                         dropped = True
+                        self.record_cancellation("timeout")
                         raise TimeoutError(
                             f"timed out waiting for model lease on "
                             f"{key.server_url}/{key.model_id}")
@@ -728,6 +1460,14 @@ class ModelLeaseManager:
             if dropped:
                 self._release_device_if_idle(pool_key)
 
+        self.record_queue_wait(waited_s, model_id=key.model_id,
+                               server_url=key.server_url)
+        if foreground or priority >= LeasePriority.HIGH:
+            try:
+                fg_s = max(0.0, self._clock() - acquire_started)
+            except Exception:
+                fg_s = waited_s
+            self.record_foreground_latency(fg_s, source="lease")
         if wait_info is not None:
             self._emit_lease_acquired(session_id, key, waited_s)
         return self._handle(rec)
@@ -1012,10 +1752,18 @@ class ModelLeaseManager:
         if waiter.exclusive:
             pool.exclusive = rec
         else:
+            prev_resident = pool.resident
+            was_active = bool(pool.active)
             pool.active.append(rec)
             pool.resident = waiter.key
             pool.resident_mc = waiter.mc
             pool.last_resident = waiter.key
+            if not was_active or prev_resident != waiter.key:
+                self._note_residency(
+                    "resident" if (not was_active or prev_resident is None)
+                    else "switch", waiter.key, prev_resident)
+            elif prev_resident == waiter.key:
+                self._note_residency("reuse", waiter.key, prev_resident)
         if (waiter.handoff_ticket_id is not None and pool.handoff is not None
                 and pool.handoff.ticket_id == waiter.handoff_ticket_id
                 and not waiter.handoff_resume):
@@ -1071,6 +1819,7 @@ class ModelLeaseManager:
                     for w in dropped:
                         w.cancelled = True
                         pool.waiters.remove(w)
+                        self.record_cancellation("release_session")
                     self._drain(pool)
                     touched.add(pool.key)
             self._cond.notify_all()
@@ -1431,9 +2180,11 @@ class ModelLeaseManager:
              "child_leases": list(pool.handoff.child_leases),
              "aborted": pool.handoff.aborted}
             for pool in self._pools.values() if pool.handoff is not None]
+        metrics = self.telemetry()
         return {"active_leases": leases, "pinned": pinned,
                 "single_gpu_pool": self.single_gpu_pool, "waiters": waiters,
-                "handoffs": handoffs}
+                "handoffs": handoffs, "metrics": metrics,
+                "resident_models": metrics["resident_models"]}
 
 
 def _pid_alive(pid: int) -> bool:
@@ -2106,5 +2857,6 @@ __all__ = [
     "LeaseHandle", "LeaseWaitInfo", "HandoffTicket", "CrossProcessDeviceLease",
     "ModelLeaseManager", "bound_context_by_headroom", "canonical_device_url",
     "default_lease_manager", "reconcile_lease_ownership",
-    "reset_default_lease_manager",
+    "reset_default_lease_manager", "is_cpu_only_config",
+    "is_cpu_only_target", "is_lan_url", "measure_hardware_headroom",
 ]

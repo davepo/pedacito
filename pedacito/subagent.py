@@ -20,7 +20,8 @@ import copy
 import fnmatch
 import re
 import threading
-from dataclasses import dataclass, replace
+import time
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -413,6 +414,26 @@ class SubagentOutcome:
     files_touched: tuple[str, ...] = ()
     status: str = "done"            # "done" | "review" | "failed" | "cancelled"
     patch_result: Any = None        # subagent_patchback.PatchBackResult for general
+    verified: bool = False
+    started_at: float = 0.0
+    finished_at: float = 0.0
+    load_latency_s: float = 0.0
+
+
+def _is_verified_outcome(outcome: Any) -> bool:
+    """True when an outcome is a verified completed step (for throughput)."""
+    if outcome is None or not bool(getattr(outcome, "ok", False)):
+        return False
+    status = str(getattr(outcome, "status", "done") or "done").lower()
+    if status in ("failed", "cancelled"):
+        return False
+    patch = getattr(outcome, "patch_result", None)
+    if patch is not None:
+        action = str(getattr(patch, "action", "") or "")
+        if getattr(patch, "ok", False) or action in ("applied", "review"):
+            return True
+        return False
+    return status in ("done", "review", "")
 
 
 def _norm_scope_entry(value: str) -> str:
@@ -824,8 +845,74 @@ def _spec_target(parent_ctx: session_ctx.SessionContext,
                 is_hosted = not _is_local_server(child_cfg)
             except Exception:
                 is_hosted = False
+    cpu_only = False
+    device = ""
+    gpu_device = ""
+    try:
+        from . import delegation_plan as _dp_mod
+        body = None
+        profiles = getattr(cfg, "profiles", None) if cfg is not None else None
+        if isinstance(profiles, dict) and profile:
+            entry = profiles.get(profile)
+            if isinstance(entry, dict):
+                body = entry
+        if body is None and isinstance(profiles, dict) and model:
+            for pname, pbody in profiles.items():
+                if isinstance(pbody, dict) and str(
+                        pbody.get("model") or pname) == model:
+                    body = pbody
+                    break
+        cpu_only = _dp_mod._profile_cpu_only_resolution(
+            cfg, body, is_hosted=is_hosted)
+        # A prompt-scoped CPU-only plan marks its local workers cpu_only on the
+        # approved immutable plan; respect that explicit selection even when
+        # the profile table itself did not repeat the flag.
+        plan_obj = getattr(cfg, "_delegation_plan", None) if cfg is not None else None
+        if not cpu_only and plan_obj is not None and not is_hosted:
+            try:
+                for worker in list(getattr(plan_obj, "workers", ()) or ()):
+                    wp = getattr(worker, "profile", None)
+                    w_prof = str(getattr(wp, "profile_name", "") or "")
+                    w_model = str(getattr(wp, "model_id", "") or "")
+                    match = (
+                        (profile and w_prof == profile)
+                        or (model and w_model == model)
+                        or (not profile and not model)
+                    )
+                    if match and bool(getattr(wp, "cpu_only", False)):
+                        cpu_only = True
+                        break
+            except Exception:
+                pass
+        device, gpu_device = _dp_mod._profile_device_resolution(
+            cfg, body, base_url, is_hosted)
+        if not cpu_only and child_cfg is not None and not is_hosted:
+            raw_cpu = getattr(child_cfg, "cpu_only", None)
+            raw_dev = str(getattr(child_cfg, "device", "")
+                          or getattr(child_cfg, "execution_device", "")
+                          or "").strip().lower()
+            if raw_cpu is True or raw_dev in ("cpu", "cpu-only", "cpuonly"):
+                cpu_only = True
+        if cpu_only:
+            device = "cpu"
+            gpu_device = ""
+        # Keep the resolved flags available on a DERIVED copy only (never
+        # mutate the live parent cfg for a profile-less target).
+        if child_cfg is not None and child_cfg is not cfg:
+            try:
+                setattr(child_cfg, "cpu_only", bool(cpu_only))
+                if device:
+                    setattr(child_cfg, "device", device)
+                if gpu_device:
+                    setattr(child_cfg, "gpu_device", gpu_device)
+            except Exception:
+                pass
+    except Exception:
+        pass
     return {"base_url": base_url, "model": model, "is_hosted": is_hosted,
-            "child_cfg": child_cfg, "profile": profile}
+            "child_cfg": child_cfg, "profile": profile,
+            "cpu_only": bool(cpu_only), "device": device,
+            "gpu_device": gpu_device}
 
 
 def _model_key(target: dict[str, Any]) -> Any:
@@ -956,6 +1043,16 @@ class SchedulerRunResult:
     pause_reason: str = ""
     parent_reload_failed: bool = False
     parent_reload_error: str = ""
+    telemetry: dict[str, Any] = field(default_factory=dict)
+    schedule: Any = None
+
+    @property
+    def metrics(self) -> dict[str, Any]:
+        return self.telemetry
+
+    @property
+    def verified_tasks_per_hour(self) -> float:
+        return float((self.telemetry or {}).get("verified_tasks_per_hour", 0.0) or 0.0)
 
 
 def read_subagent_checkpoint(path: Path | str) -> dict[str, Any] | None:
@@ -1022,6 +1119,9 @@ class SubagentScheduler:
         mgr: Any = None,
         verify_eviction: Callable[..., bool] | None = None,
         emit_events: bool = True,
+        hardware_schedule: Any = None,
+        clock: Callable[[], float] | None = None,
+        foreground_budget_ms: float | None = None,
     ) -> None:
         self.parent_ctx = parent_ctx
         self.specs = _assign_child_ids(list(specs or []))
@@ -1106,6 +1206,32 @@ class SubagentScheduler:
         self.parent_reload_error = ""
         self._kv_saved = False
         self._kv_restored = False
+        self._clock = clock or time.monotonic
+        # Hardware-aware scheduling telemetry (WP-9315 / Slice 15A).
+        self._load_latencies: list[float] = []
+        self._swap_latencies: list[float] = []
+        self._queue_waits: list[float] = []
+        self._foreground_latencies: list[float] = []
+        self._cancellations: dict[str, int] = {}
+        self._residency_events: list[dict[str, Any]] = []
+        self._headroom: dict[str, Any] = {}
+        self._verified_tasks = 0
+        self._tasks_total = 0
+        self._run_started_at: float | None = None
+        self._run_finished_at: float | None = None
+        self._counted_outcomes: set[tuple[str, int]] = set()
+        self._foreground_budget_ms = float(
+            foreground_budget_ms if foreground_budget_ms is not None else
+            (getattr(cfg, "foreground_budget_ms", 250.0) if cfg is not None else 250.0)
+            or 250.0)
+        self._schedule_decisions: list[Any] = []
+        self.hardware_schedule = hardware_schedule
+        if self.hardware_schedule is None and self.specs:
+            try:
+                self.hardware_schedule = self._plan_hardware_schedule(self.specs)
+            except Exception:
+                self.hardware_schedule = None
+        self.capacity = getattr(self.hardware_schedule, "capacity", None)
         self.run_result: SchedulerRunResult | None = None
 
     # ------------------------------------------------------------- helpers
@@ -1114,6 +1240,461 @@ class SubagentScheduler:
             return self.mgr
         from . import leases
         return leases.default_lease_manager()
+
+    def _safe_manager(self) -> Any:
+        if self.mgr is not None:
+            return self.mgr
+        if getattr(self.parent_ctx, "model_lease", None) is not None:
+            try:
+                return self._mgr()
+            except Exception:
+                return None
+        return None
+
+    def _schedule_parent_info(self) -> dict[str, Any] | None:
+        cfg = getattr(self.parent_ctx, "cfg", None)
+        if cfg is None:
+            return None
+        client = getattr(self.parent_ctx, "client", None)
+        client_cfg = getattr(client, "cfg", None) if client is not None else None
+        src = client_cfg if client_cfg is not None else cfg
+        info = {
+            "worker_id": "__parent__",
+            "role": "parent",
+            "profile": str(getattr(src, "active_profile", "")
+                           or getattr(cfg, "active_profile", "") or ""),
+            "model_id": str(getattr(src, "model", "")
+                            or getattr(cfg, "model", "") or ""),
+            "base_url": str(getattr(src, "base_url", "")
+                            or getattr(cfg, "base_url", "") or ""),
+        }
+        if not info["model_id"] or not info["base_url"]:
+            return None
+        try:
+            from . import servers as servers_mod
+            info["is_hosted"] = not servers_mod.is_local_url(info["base_url"])
+        except Exception:
+            info["is_hosted"] = False
+        try:
+            from . import delegation_plan as _dp_mod
+            resolved = _dp_mod._worker_info(cfg, info)
+            info.update(resolved)
+        except Exception:
+            pass
+        return info
+
+    def _schedule_worker(self, spec: SubagentSpec) -> dict[str, Any]:
+        target = self._targets.get(spec.child_id, {})
+        return {
+            "worker_id": spec.child_id,
+            "role": spec.role,
+            "profile": target.get("profile") or "",
+            "model_id": target.get("model") or "",
+            "base_url": target.get("base_url") or "",
+            "is_hosted": bool(target.get("is_hosted")),
+            "cpu_only": bool(target.get("cpu_only", False)),
+            "device": target.get("device") or "",
+            "gpu_device": target.get("gpu_device") or "",
+        }
+
+    def _plan_hardware_schedule(self, specs: list[SubagentSpec]) -> Any:
+        from . import delegation_plan as dp_mod
+        cfg = getattr(self.parent_ctx, "cfg", None)
+        workers = [self._schedule_worker(s) for s in specs]
+        mgr = self._safe_manager()
+        telemetry = None
+        if mgr is not None:
+            try:
+                fn = getattr(mgr, "telemetry", None)
+                if callable(fn):
+                    telemetry = fn()
+            except Exception:
+                telemetry = None
+        decision = dp_mod.plan_hardware_schedule(
+            cfg, workers=workers, parent=self._schedule_parent_info(),
+            manager=mgr, telemetry=telemetry,
+        )
+        try:
+            self._schedule_decisions.append(decision)
+        except Exception:
+            pass
+        return decision
+
+    # ------------------------------------------- hardware scheduling metrics
+    def _record_latency_list(self, bucket: list[float], seconds: Any) -> float:
+        try:
+            val = float(seconds)
+        except (TypeError, ValueError):
+            return 0.0
+        if val < 0.0 or val != val:
+            return 0.0
+        bucket.append(val)
+        if len(bucket) > 1024:
+            del bucket[:-512]
+        return val
+
+    def record_load_latency(self, seconds: float, *, model_id: str = "",
+                            server_url: str = "", cold: bool = True,
+                            verified: bool = True) -> None:
+        del model_id, server_url, cold, verified
+        self._record_latency_list(self._load_latencies, seconds)
+
+    record_load = record_load_latency
+
+    def record_swap_latency(self, seconds: float, *, from_model: str = "",
+                            to_model: str = "", server_url: str = "",
+                            verified: bool = True) -> None:
+        del from_model, to_model, server_url, verified
+        self._record_latency_list(self._swap_latencies, seconds)
+
+    record_swap = record_swap_latency
+
+    def record_queue_wait(self, seconds: float, *, model_id: str = "",
+                          server_url: str = "") -> None:
+        del model_id, server_url
+        self._record_latency_list(self._queue_waits, seconds)
+
+    def record_cancellation(self, kind: str = "cancelled") -> int:
+        key = str(kind or "cancelled").strip().lower() or "cancelled"
+        with self._lock:
+            self._cancellations[key] = self._cancellations.get(key, 0) + 1
+            return sum(self._cancellations.values())
+
+    record_cancel = record_cancellation
+
+    def record_foreground_latency(self, seconds: float, *,
+                                  responsive: bool | None = None,
+                                  source: str = "") -> None:
+        del responsive, source
+        self._record_latency_list(self._foreground_latencies, seconds)
+
+    record_foreground_probe = record_foreground_latency
+
+    def record_verified_task(self, verified: bool = True,
+                             count: int = 1) -> None:
+        n = max(0, int(count or 0))
+        if n <= 0:
+            return
+        with self._lock:
+            self._tasks_total += n
+            if verified:
+                self._verified_tasks += n
+
+    record_task = record_verified_task
+
+    def record_headroom(self, **fields: Any) -> None:
+        updates = {k: v for k, v in fields.items() if v is not None}
+        if updates:
+            self._headroom.update(updates)
+
+    def _note_residency(self, event: str, model_id: str, server_url: str,
+                        previous: str = "") -> None:
+        self._residency_events.append({
+            "event": str(event),
+            "model_id": str(model_id or ""),
+            "server_url": str(server_url or ""),
+            "previous_model": str(previous or ""),
+            "ts": self._clock(),
+        })
+        if len(self._residency_events) > 256:
+            del self._residency_events[:-128]
+
+    def _sample_headroom(self) -> None:
+        cfg = getattr(self.parent_ctx, "cfg", None)
+        if cfg is None:
+            return
+        try:
+            from . import leases as leases_mod
+            data = leases_mod.measure_hardware_headroom(cfg)
+            self.record_headroom(
+                vram_total_gb=data.get("vram_total_gb"),
+                vram_free_gb=data.get("vram_free_gb"),
+                vram_headroom_gb=data.get("vram_headroom_gb"),
+                kv_headroom_tokens=data.get("kv_headroom_tokens"),
+                kv_headroom_mb=data.get("kv_headroom_mb"),
+                requested_context_tokens=data.get("requested_context_tokens"),
+                context_window=data.get("context_window"),
+                clamped=data.get("clamped"),
+                reason=data.get("reason"),
+            )
+            mgr = self._safe_manager()
+            recorder = getattr(mgr, "record_headroom", None)
+            if callable(recorder):
+                recorder(
+                    vram_total_gb=data.get("vram_total_gb"),
+                    vram_free_gb=data.get("vram_free_gb"),
+                    vram_headroom_gb=data.get("vram_headroom_gb"),
+                    kv_headroom_tokens=data.get("kv_headroom_tokens"),
+                    kv_headroom_mb=data.get("kv_headroom_mb"),
+                    requested_context_tokens=data.get("requested_context_tokens"),
+                    context_window=data.get("context_window"),
+                    clamped=data.get("clamped"),
+                    reason=str(data.get("reason") or ""),
+                )
+        except Exception:
+            return
+
+    def measure_headroom(self, **kwargs: Any) -> dict[str, Any]:
+        cfg = getattr(self.parent_ctx, "cfg", None)
+        from . import leases as leases_mod
+        data = leases_mod.measure_hardware_headroom(cfg, **kwargs)
+        self.record_headroom(
+            vram_total_gb=data.get("vram_total_gb"),
+            vram_free_gb=data.get("vram_free_gb"),
+            vram_headroom_gb=data.get("vram_headroom_gb"),
+            kv_headroom_tokens=data.get("kv_headroom_tokens"),
+            kv_headroom_mb=data.get("kv_headroom_mb"),
+            requested_context_tokens=data.get("requested_context_tokens"),
+            context_window=data.get("context_window"),
+            clamped=data.get("clamped"),
+            reason=data.get("reason"),
+        )
+        return data
+
+    def reset_metrics(self) -> None:
+        with self._lock:
+            self._load_latencies.clear()
+            self._swap_latencies.clear()
+            self._queue_waits.clear()
+            self._foreground_latencies.clear()
+            self._cancellations.clear()
+            self._residency_events.clear()
+            self._headroom.clear()
+            self._verified_tasks = 0
+            self._tasks_total = 0
+            self._counted_outcomes.clear()
+            self._run_started_at = None
+            self._run_finished_at = None
+            self._schedule_decisions.clear()
+
+    def telemetry(self) -> dict[str, Any]:
+        """JSON-safe hardware-aware scheduling telemetry snapshot."""
+        from . import leases as leases_mod
+        with self._lock:
+            load_vals = list(self._load_latencies)
+            swap_vals = list(self._swap_latencies)
+            queue_vals = list(self._queue_waits)
+            fg_vals = list(self._foreground_latencies)
+            cancellations = dict(self._cancellations)
+            headroom = dict(self._headroom)
+            verified = self._verified_tasks
+            tasks_total = self._tasks_total
+            res_events = list(self._residency_events)
+            started = self._run_started_at
+            finished = self._run_finished_at
+        mgr = self._safe_manager()
+        mgr_tel: dict[str, Any] = {}
+        if mgr is not None:
+            try:
+                fn = getattr(mgr, "telemetry", None)
+                if callable(fn):
+                    got = fn()
+                    if isinstance(got, dict):
+                        mgr_tel = got
+            except Exception:
+                mgr_tel = {}
+        if mgr_tel:
+            # Ensure manager-recorded high-priority waits and queue/cancel/
+            # residency data appear even if the scheduler did not own a swap.
+            m_cancel = mgr_tel.get("cancellations")
+            if isinstance(m_cancel, dict):
+                for k, v in (m_cancel.get("by_kind") or {}).items():
+                    cancellations[k] = cancellations.get(k, 0) + int(v or 0)
+            if not headroom and isinstance(mgr_tel.get("headroom"), dict):
+                headroom.update(mgr_tel["headroom"])
+            mres = mgr_tel.get("residency")
+            if isinstance(mres, dict) and not res_events:
+                res_events = list(mres.get("events") or [])
+            if not fg_vals:
+                fg = mgr_tel.get("foreground")
+                if isinstance(fg, dict) and isinstance(fg.get("latency"), dict):
+                    if int(fg["latency"].get("count", 0) or 0) > 0:
+                        fg_vals = list((mgr_tel.get("samples") or {}).get(
+                            "foreground_latency_s") or [])
+            if not queue_vals:
+                q = mgr_tel.get("queue")
+                if isinstance(q, dict) and isinstance(q.get("wait"), dict):
+                    if int(q["wait"].get("count", 0) or 0) > 0:
+                        queue_vals = list((mgr_tel.get("samples") or {}).get(
+                            "queue_wait_s") or [])
+            if not load_vals and isinstance(mgr_tel.get("samples"), dict):
+                load_vals = list(mgr_tel["samples"].get("load_latency_s") or [])
+            if not swap_vals and isinstance(mgr_tel.get("samples"), dict):
+                swap_vals = list(mgr_tel["samples"].get("swap_latency_s") or [])
+        load_stats = leases_mod._latency_stats(load_vals)
+        swap_stats = leases_mod._latency_stats(swap_vals)
+        queue_stats = leases_mod._latency_stats(queue_vals)
+        fg_stats = leases_mod._latency_stats(fg_vals)
+        end = finished if finished is not None else self._clock()
+        elapsed = 0.0
+        if started is not None:
+            try:
+                elapsed = max(0.0, float(end) - float(started))
+            except (TypeError, ValueError):
+                elapsed = 0.0
+        denom = max(elapsed, 1e-9)
+        verified_rate = (verified / denom * 3600.0) if verified else 0.0
+        tasks_rate = (tasks_total / denom * 3600.0) if tasks_total else 0.0
+        cancel_total = sum(cancellations.values())
+        budget_ms = float(self._foreground_budget_ms or 250.0)
+        responsive = (fg_stats["p95_ms"] <= budget_ms) if fg_stats["count"] else True
+        resident_map: dict[tuple[str, str], dict[str, str]] = {}
+        if isinstance(mgr_tel.get("residency"), dict):
+            for row in (mgr_tel["residency"].get("resident") or []):
+                if isinstance(row, dict):
+                    r = {
+                        "server_url": str(row.get("server_url") or ""),
+                        "model_id": str(row.get("model_id") or ""),
+                    }
+                    if r["model_id"]:
+                        resident_map[(r["server_url"], r["model_id"])] = r
+        # Replay scheduler residency events so evicted models are not reported
+        # as still resident.
+        for ev in res_events:
+            url = str(ev.get("server_url") or "")
+            model = str(ev.get("model_id") or "")
+            if not model:
+                continue
+            event = str(ev.get("event") or "")
+            if event in ("resident", "reuse"):
+                resident_map[(url, model)] = {
+                    "server_url": url, "model_id": model}
+            elif event == "evicted":
+                resident_map.pop((url, model), None)
+        resident_entries = list(resident_map.values())
+        headroom_out = {
+            "vram_total_gb": float(headroom.get("vram_total_gb", 0.0) or 0.0),
+            "vram_free_gb": float(headroom.get("vram_free_gb", 0.0) or 0.0),
+            "vram_headroom_gb": float(headroom.get("vram_headroom_gb", 0.0) or 0.0),
+            "kv_headroom_tokens": int(headroom.get("kv_headroom_tokens", 0) or 0),
+            "kv_headroom_mb": float(headroom.get("kv_headroom_mb", 0.0) or 0.0),
+            "requested_context_tokens": int(
+                headroom.get("requested_context_tokens", 0) or 0),
+            "context_window": int(headroom.get("context_window", 0) or 0),
+            "clamped": bool(headroom.get("clamped", False)),
+            "reason": str(headroom.get("reason") or ""),
+        }
+        resident_ids: list[str] = []
+        for row in resident_entries:
+            if row["model_id"] and row["model_id"] not in resident_ids:
+                resident_ids.append(row["model_id"])
+        schedule_obj = self.hardware_schedule
+        schedule_dict = (
+            schedule_obj.to_dict() if hasattr(schedule_obj, "to_dict")
+            else schedule_obj)
+        return {
+            "load_latency": load_stats,
+            "load_latency_ms": load_stats["avg_ms"],
+            "load_latency_s": load_stats["avg_s"],
+            "swap_latency": swap_stats,
+            "swap_latency_ms": swap_stats["avg_ms"],
+            "swap_latency_s": swap_stats["avg_s"],
+            "queue": {
+                "current_depth": int(
+                    ((mgr_tel.get("queue") or {}).get("current_depth", 0)
+                     if isinstance(mgr_tel.get("queue"), dict) else 0) or 0),
+                "max_depth": int(
+                    ((mgr_tel.get("queue") or {}).get("max_depth", 0)
+                     if isinstance(mgr_tel.get("queue"), dict) else 0) or 0),
+                "count": queue_stats["count"],
+                "wait": queue_stats,
+                "wait_ms": queue_stats["avg_ms"],
+                "max_wait_ms": queue_stats["max_ms"],
+                "p95_wait_ms": queue_stats["p95_ms"],
+            },
+            "queue_depth": int(
+                ((mgr_tel.get("queue") or {}).get("current_depth", 0)
+                 if isinstance(mgr_tel.get("queue"), dict) else 0) or 0),
+            "queue_wait_ms": queue_stats["avg_ms"],
+            "vram": {
+                "total_gb": headroom_out["vram_total_gb"],
+                "free_gb": headroom_out["vram_free_gb"],
+                "headroom_gb": headroom_out["vram_headroom_gb"],
+            },
+            "vram_headroom_gb": headroom_out["vram_headroom_gb"],
+            "kv_headroom": {
+                "tokens": headroom_out["kv_headroom_tokens"],
+                "mb": headroom_out["kv_headroom_mb"],
+                "requested_tokens": headroom_out["requested_context_tokens"],
+                "context_window": headroom_out["context_window"],
+                "clamped": headroom_out["clamped"],
+                "reason": headroom_out["reason"],
+            },
+            "kv_headroom_tokens": headroom_out["kv_headroom_tokens"],
+            "kv_headroom_mb": headroom_out["kv_headroom_mb"],
+            "headroom": headroom_out,
+            "residency": {
+                "resident": resident_entries,
+                "resident_models": resident_ids,
+                "active_count": len(resident_ids),
+                "observed_models": list(dict.fromkeys(
+                    [str(e.get("model_id") or "") for e in res_events
+                     if e.get("model_id")] + resident_ids)),
+                "count": len(dict.fromkeys(
+                    [str(e.get("model_id") or "") for e in res_events
+                     if e.get("model_id")] + resident_ids)),
+                "switches": int(
+                    ((mgr_tel.get("residency") or {}).get("switches", 0)
+                     if isinstance(mgr_tel.get("residency"), dict) else 0) or 0),
+                "events": res_events,
+            },
+            "resident_models": resident_ids,
+            "cancellations": {
+                "total": cancel_total,
+                "by_kind": cancellations,
+            },
+            "cancelled": cancel_total,
+            "foreground": {
+                "count": fg_stats["count"],
+                "latency": fg_stats,
+                "avg_ms": fg_stats["avg_ms"],
+                "p95_ms": fg_stats["p95_ms"],
+                "max_ms": fg_stats["max_ms"],
+                "responsive": responsive,
+                "budget_ms": budget_ms,
+            },
+            "foreground_responsiveness": fg_stats,
+            "foreground_responsiveness_ms": fg_stats["p95_ms"],
+            "throughput": {
+                "verified_tasks": verified,
+                "tasks": tasks_total,
+                "elapsed_s": round(elapsed, 6),
+                "verified_tasks_per_hour": round(verified_rate, 3),
+                "tasks_per_hour": round(tasks_rate, 3),
+            },
+            "verified_tasks": verified,
+            "verified_tasks_per_hour": round(verified_rate, 3),
+            "schedule": schedule_dict,
+            "samples": {
+                "load_latency_s": load_vals[-100:],
+                "swap_latency_s": swap_vals[-100:],
+                "queue_wait_s": queue_vals[-100:],
+                "foreground_latency_s": fg_vals[-100:],
+            },
+        }
+
+    metrics_snapshot = telemetry
+    hardware_metrics = telemetry
+    hardware_telemetry = telemetry
+
+    def metrics(self) -> dict[str, Any]:
+        return self.telemetry()
+
+    @property
+    def hardware_plan(self) -> Any:
+        return self.hardware_schedule
+
+    @property
+    def schedule(self) -> Any:
+        return self.hardware_schedule
+
+    @property
+    def schedule_plan(self) -> Any:
+        return self.hardware_schedule
+
+    @property
+    def verified_tasks_per_hour(self) -> float:
+        return float(self.telemetry().get("verified_tasks_per_hour", 0.0) or 0.0)
 
     def _cancelled(self, child_id: str | None = None) -> bool:
         try:
@@ -1140,6 +1721,7 @@ class SubagentScheduler:
             self._attempts[child_id] = self._attempts.get(child_id, 1) + 1
             ev = self._cancel_events.setdefault(child_id, threading.Event())
         ev.set()
+        self.record_cancellation("child_cancel")
 
     def retry_child(self, child_id: str) -> int:
         """Reassign a child: bump its attempt id so a late earlier attempt is
@@ -1160,6 +1742,7 @@ class SubagentScheduler:
             pass
         for ev in self._cancel_events.values():
             ev.set()
+        self.record_cancellation("cancel_all")
 
     # ---------------------------------------------------------------- budget
     def _reserve(self, spec: SubagentSpec) -> Any:
@@ -1274,11 +1857,24 @@ class SubagentScheduler:
     def _record(self, child_id: str, outcome: SubagentOutcome) -> None:
         """Record a child outcome, rejecting a stale attempt (W084)."""
         attempt = int(getattr(outcome, "attempt_id", 0) or 0)
+        verified = bool(getattr(outcome, "verified", False)
+                        or _is_verified_outcome(outcome))
+        if verified != bool(getattr(outcome, "verified", False)):
+            outcome = replace(outcome, verified=verified)
         with self._lock:
             current = self._attempts.get(child_id, 0)
             if attempt and current and attempt < current:
                 return   # a late earlier attempt can never overwrite progress
             self._outcomes[child_id] = outcome
+            key = (str(child_id), int(attempt))
+            if key not in self._counted_outcomes:
+                self._counted_outcomes.add(key)
+                self._tasks_total += 1
+                if verified:
+                    self._verified_tasks += 1
+                if str(getattr(outcome, "status", "")).lower() == "cancelled":
+                    self._cancellations["outcome_cancelled"] = (
+                        self._cancellations.get("outcome_cancelled", 0) + 1)
 
     def _blocked_outcome(self, spec: SubagentSpec, reason: str) -> SubagentOutcome:
         return SubagentOutcome(spec.role, "", False, "", [], child_id=spec.child_id,
@@ -1456,8 +2052,12 @@ class SubagentScheduler:
     def _execute_child(self, spec: SubagentSpec,
                        client_override: Any = None) -> SubagentOutcome:
         cid = spec.child_id
+        t0 = self._clock()
         if self._cancelled(cid):
-            return self._cancelled_outcome(spec)
+            outcome = self._cancelled_outcome(spec)
+            self._record(cid, replace(outcome, started_at=t0,
+                                      finished_at=self._clock()))
+            return outcome
         with self._lock:
             self._attempts[cid] = self._attempts.get(cid, 1)
             attempt = self._attempts[cid]
@@ -1477,7 +2077,8 @@ class SubagentScheduler:
             outcome = SubagentOutcome(
                 spec.role, getattr(child, "session_id", ""), False, "", [],
                 child_id=cid, attempt_id=attempt, status="failed",
-                error=f"budget refused: {exc}"[:300])
+                error=f"budget refused: {exc}"[:300],
+                started_at=t0, finished_at=self._clock())
             self._record(cid, outcome)
             self._emit_finished(spec, outcome)
             return outcome
@@ -1538,9 +2139,12 @@ class SubagentScheduler:
                         sp.cleanup_staging(staging)
                     except Exception:
                         pass
+        finished = self._clock()
         outcome = replace(outcome, child_id=cid, attempt_id=attempt,
                           cost_usd=cost_usd, files_touched=tuple(files_touched),
-                          patch_result=patch_result)
+                          patch_result=patch_result,
+                          started_at=getattr(outcome, "started_at", 0.0) or t0,
+                          finished_at=finished)
         self._record(cid, outcome)
         self._emit_finished(spec, outcome)
         return outcome
@@ -1604,23 +2208,53 @@ class SubagentScheduler:
 
     def _make_child_client(self, spec: SubagentSpec, target: dict[str, Any]) -> Any:
         child_cfg = target.get("child_cfg")
+        model_id = str(target.get("model") or "")
+        server_url = str(target.get("base_url") or "")
+        t0 = self._clock()
         if self.client_factory is not None:
-            return self.client_factory(child_cfg, spec)
-        from .llm import LLMClient
-        client = LLMClient(child_cfg)
-        check = getattr(client, "check", None)
-        if callable(check):
-            check(warn=False)
-        warmup = getattr(client, "warmup", None)
-        if callable(warmup):
-            warmup()
+            client = self.client_factory(child_cfg, spec)
+        else:
+            from .llm import LLMClient
+            client = LLMClient(child_cfg)
+            check = getattr(client, "check", None)
+            if callable(check):
+                check(warn=False)
+            warmup = getattr(client, "warmup", None)
+            if callable(warmup):
+                warmup()
+        try:
+            latency = max(0.0, float(self._clock()) - float(t0))
+        except Exception:
+            latency = 0.0
+        self.record_load_latency(latency, model_id=model_id,
+                                 server_url=server_url)
+        mgr = self._safe_manager()
+        record = getattr(mgr, "record_load_latency", None)
+        if callable(record):
+            try:
+                record(latency, model_id=model_id, server_url=server_url)
+            except Exception:
+                pass
+        try:
+            setattr(client, "_pdc_load_latency_s", latency)
+        except Exception:
+            pass
         return client
 
     def _unload_model(self, client: Any) -> dict[str, Any]:
         from .llm.diagnostics import verified_unload_model
-        return verified_unload_model(
+        t0 = self._clock()
+        result = verified_unload_model(
             client, cancel_event=self._global_cancel,
             verify_eviction=self.verify_eviction, reason="model_swap")
+        try:
+            latency = max(0.0, float(self._clock()) - float(t0))
+            if isinstance(result, dict):
+                result = dict(result)
+                result.setdefault("unload_latency_s", latency)
+        except Exception:
+            pass
+        return result
 
     def _kv_persist_enabled(self) -> bool:
         cfg = getattr(self.parent_ctx, "cfg", None)
@@ -1690,15 +2324,22 @@ class SubagentScheduler:
         parent_client = getattr(self.parent_ctx, "client", None)
         parent_key = self._parent_model_key()
         child_lease = None
+        pending_unload_s = 0.0
+        previous_model = ""
         try:
             for g_idx, group in enumerate(groups):
                 if self._cancelled():
                     break
-                key = _model_key(self._targets[group[0].child_id])
+                target0 = self._targets[group[0].child_id]
+                key = _model_key(target0)
                 same_as_parent = (parent_key is not None and key == parent_key
                                   and self._ticket is None)
                 if same_as_parent and parent_client is not None:
                     # 0 swaps: reuse the already-loaded parent model.
+                    self._note_residency("reuse", key.model_id,
+                                         key.server_url,
+                                         previous=previous_model)
+                    previous_model = key.model_id
                     for spec in group:
                         if self._cancelled(spec.child_id):
                             self._record(spec.child_id, self._cancelled_outcome(spec))
@@ -1736,6 +2377,12 @@ class SubagentScheduler:
                                             status="failed",
                                             error=f"parent unload refused: {err}"))
                             break
+                        unload_s = float(unload.get("unload_latency_s", 0.0) or 0.0)
+                        pending_unload_s = max(pending_unload_s, unload_s)
+                        self._note_residency(
+                            "evicted", parent_key.model_id, parent_key.server_url,
+                            previous=previous_model or parent_key.model_id)
+                        previous_model = parent_key.model_id
                         self._emit_swap(
                             "SUSPENDING_PARENT", "PARENT_UNLOADED",
                             unloaded_model=str(unload.get("model") or ""),
@@ -1748,8 +2395,13 @@ class SubagentScheduler:
                                                             group[0].child_id)
                     if self._cancelled():
                         break
-                    current_child_client = self._make_child_client(
-                        group[0], self._targets[group[0].child_id])
+                    load_t0 = self._clock()
+                    if self.client_factory is None:
+                        current_child_client = None
+                    else:
+                        current_child_client = self._make_child_client(
+                            group[0], self._targets[group[0].child_id])
+                    load_s = max(0.0, float(self._clock()) - float(load_t0))
                 except BaseException as exc:
                     # Child model failed to load: surface a recoverable failure
                     # for every child in the group, then reload the parent cleanly
@@ -1768,6 +2420,25 @@ class SubagentScheduler:
                                 status="failed",
                                 error=f"child model load failed: {err}"))
                     break
+                swap_s = pending_unload_s + load_s
+                if key.model_id != previous_model or pending_unload_s > 0.0:
+                    self.record_swap_latency(
+                        swap_s, from_model=previous_model,
+                        to_model=key.model_id, server_url=key.server_url)
+                    mgr = self._safe_manager()
+                    rec = getattr(mgr, "record_swap_latency", None)
+                    if callable(rec):
+                        try:
+                            rec(swap_s, from_model=previous_model,
+                                to_model=key.model_id,
+                                server_url=key.server_url)
+                        except Exception:
+                            pass
+                pending_unload_s = 0.0
+                prev_for_note = previous_model
+                previous_model = key.model_id
+                self._note_residency("resident", key.model_id, key.server_url,
+                                     previous=prev_for_note)
                 self._emit_swap("PARENT_UNLOADED", "CHILD_BATCH_RUNNING",
                                 loaded_model=key.model_id, server_url=key.server_url)
                 for spec in group:
@@ -1779,10 +2450,14 @@ class SubagentScheduler:
                                 unloaded_model=key.model_id, server_url=key.server_url)
                 if current_child_client is not None:
                     try:
-                        self._unload_model(current_child_client)
+                        unload_res = self._unload_model(current_child_client)
+                        pending_unload_s = float(
+                            (unload_res or {}).get("unload_latency_s", 0.0) or 0.0)
                     except Exception:
                         if not self._cancelled():
                             raise
+                self._note_residency("evicted", key.model_id, key.server_url,
+                                     previous=previous_model)
                 if child_lease is not None:
                     child_lease.release()
                     child_lease = None
@@ -1838,6 +2513,7 @@ class SubagentScheduler:
             kv_restored = self._kv_restore(getattr(self.parent_ctx, "client", None))
             self.parent_reload_failed = False
             self.parent_reload_error = ""
+            self._note_residency("resident", parent_model, parent_url)
             self._emit_swap("RELOADING_PARENT", "ACTIVE",
                             loaded_model=parent_model, server_url=parent_url,
                             kv_restored=kv_restored)
@@ -1885,6 +2561,7 @@ class SubagentScheduler:
             kv_restored = self._kv_restore(getattr(self.parent_ctx, "client", None))
             self.parent_reload_failed = False
             self.parent_reload_error = ""
+            self._note_residency("resident", parent_model, parent_url)
             if self.run_result is not None:
                 self.run_result.parent_reload_failed = False
                 self.run_result.parent_reload_error = ""
@@ -1912,22 +2589,188 @@ class SubagentScheduler:
 
     def _acquire_child_lease(self, ticket: Any, key: Any, child_id: str) -> Any:
         target = self._targets.get(child_id, {})
-        if ticket is not None:
-            return ticket.acquire_child(
-                child_id, key, cfg=target.get("child_cfg"),
-                cancel_event=self._global_cancel, timeout_s=300.0)
-        return self._mgr().acquire(
-            child_id, key.server_url, key.model_id,
-            cfg=target.get("child_cfg"),
-            cancel_event=self._global_cancel, timeout_s=300.0)
+        t0 = self._clock()
+        try:
+            if ticket is not None:
+                handle = ticket.acquire_child(
+                    child_id, key, cfg=target.get("child_cfg"),
+                    cancel_event=self._global_cancel, timeout_s=300.0)
+            else:
+                handle = self._mgr().acquire(
+                    child_id, key.server_url, key.model_id,
+                    cfg=target.get("child_cfg"),
+                    cancel_event=self._global_cancel, timeout_s=300.0)
+        except RuntimeError:
+            self.record_cancellation("lease_cancelled")
+            raise
+        try:
+            wait = max(0.0, float(self._clock()) - float(t0))
+        except Exception:
+            wait = 0.0
+        self.record_queue_wait(wait, model_id=key.model_id,
+                               server_url=key.server_url)
+        return handle
 
     def _reload_parent(self) -> None:
         client = getattr(self.parent_ctx, "client", None)
         if client is None:
             return
+        t0 = self._clock()
         warmup = getattr(client, "warmup", None)
         if callable(warmup):
             warmup()
+        try:
+            self.record_swap_latency(
+                max(0.0, float(self._clock()) - float(t0)),
+                from_model="child", to_model=str(
+                    getattr(getattr(client, "cfg", None), "model", "") or ""),
+                server_url=str(getattr(getattr(client, "cfg", None),
+                                      "base_url", "") or ""))
+        except Exception:
+            pass
+
+    def _run_independent_lane(self, lane_specs: list[SubagentSpec]) -> None:
+        """Execute one worker lane on its own independent GPU/LAN/CPU pool.
+
+        Used only for real parallel inference with verified independent
+        capacity; never suspends the parent's lease because the lane's pool is
+        disjoint from the parent's pool/device.
+        """
+        if not lane_specs:
+            return
+        parent_client = getattr(self.parent_ctx, "client", None)
+        parent_key = self._parent_model_key()
+        capacity_residents: set[Any] = set()
+        cap = getattr(self, "capacity", None)
+        if cap is not None:
+            try:
+                from . import leases as leases_mod
+                for url, model in getattr(cap, "resident_models", ()) or ():
+                    capacity_residents.add(leases_mod.ModelKey(
+                        leases_mod.canonical_device_url(str(url)), str(model)))
+            except Exception:
+                capacity_residents = set()
+        if parent_key is not None:
+            capacity_residents.add(parent_key)
+        # Group by model within the lane to reduce swaps.
+        groups: list[tuple[Any, list[SubagentSpec]]] = []
+        for spec in lane_specs:
+            key = _model_key(self._targets[spec.child_id])
+            for existing_key, items in groups:
+                if existing_key == key:
+                    items.append(spec)
+                    break
+            else:
+                groups.append((key, [spec]))
+        if parent_key is not None:
+            for idx, (key, items) in enumerate(groups):
+                if key == parent_key and idx > 0:
+                    groups.insert(0, groups.pop(idx))
+                    break
+        for key, group in groups:
+            if self._cancelled():
+                for spec in group:
+                    if self._outcomes.get(spec.child_id) is None:
+                        self._record(spec.child_id,
+                                     self._cancelled_outcome(spec))
+                continue
+            same_as_parent = (parent_key is not None and key == parent_key
+                              and parent_client is not None)
+            if same_as_parent:
+                self._note_residency("reuse", key.model_id, key.server_url)
+                for spec in group:
+                    if self._cancelled(spec.child_id):
+                        self._record(spec.child_id,
+                                     self._cancelled_outcome(spec))
+                        continue
+                    self._execute_child(spec, client_override=parent_client)
+                continue
+            child_lease = None
+            current_client = None
+            load_t0 = self._clock()
+            try:
+                child_lease = self._acquire_child_lease(
+                    None, key, group[0].child_id)
+                if self._cancelled():
+                    for spec in group:
+                        if self._outcomes.get(spec.child_id) is None:
+                            self._record(spec.child_id,
+                                         self._cancelled_outcome(spec))
+                    continue
+                if self.client_factory is None:
+                    current_client = None
+                else:
+                    current_client = self._make_child_client(
+                        group[0], self._targets[group[0].child_id])
+                load_s = max(0.0, float(self._clock()) - float(load_t0))
+                if key not in capacity_residents:
+                    self.record_swap_latency(
+                        load_s, to_model=key.model_id,
+                        server_url=key.server_url)
+                self._note_residency("resident", key.model_id, key.server_url)
+                for spec in group:
+                    if self._cancelled(spec.child_id):
+                        self._record(spec.child_id,
+                                     self._cancelled_outcome(spec))
+                        continue
+                    self._execute_child(spec, client_override=current_client)
+                if current_client is not None and key not in capacity_residents:
+                    try:
+                        self._unload_model(current_client)
+                    except Exception:
+                        if not self._cancelled():
+                            raise
+                    self._note_residency("evicted", key.model_id,
+                                         key.server_url)
+            except Exception as exc:
+                err = f"{type(exc).__name__}: {exc}"[:300]
+                for spec in group:
+                    if self._outcomes.get(spec.child_id) is None:
+                        self._record(spec.child_id, SubagentOutcome(
+                            spec.role, "", False, "", [],
+                            child_id=spec.child_id, status="failed",
+                            error=f"independent lane failed: {err}"))
+            finally:
+                if child_lease is not None:
+                    try:
+                        child_lease.release()
+                    except Exception:
+                        pass
+
+    def _run_parallel_local(self, local: list[SubagentSpec],
+                            decision: Any) -> None:
+        """Dispatch independent local lanes concurrently (verified capacity)."""
+        by_id = {s.child_id: s for s in local}
+        lanes: list[list[SubagentSpec]] = []
+        covered: set[str] = set()
+        for lane_ids in (getattr(decision, "lanes", ()) or ()):
+            lane: list[SubagentSpec] = []
+            for cid in lane_ids:
+                spec = by_id.get(str(cid))
+                if spec is not None and spec.child_id not in covered:
+                    lane.append(spec)
+                    covered.add(spec.child_id)
+            if lane:
+                lanes.append(lane)
+        leftovers = [s for s in local if s.child_id not in covered]
+        if len(lanes) < 2:
+            self._run_local_batch(local)
+            return
+        from .session_ctx import ContextThreadPoolExecutor
+        max_w = max(1, min(self.max_workers, len(lanes)))
+        executor = ContextThreadPoolExecutor(max_workers=max_w)
+        futures = [executor.submit(self._run_independent_lane, lane)
+                   for lane in lanes]
+        try:
+            for f in futures:
+                try:
+                    f.result()
+                except Exception:
+                    pass
+        finally:
+            executor.shutdown(wait=True)
+        if leftovers:
+            self._run_local_batch(leftovers)
 
     def _swapping(self) -> bool:
         """Whether the single-GPU swapper is active: only when the parent holds
@@ -1935,8 +2778,46 @@ class SubagentScheduler:
         pool (backward compatible; no GPU orchestration)."""
         return getattr(self.parent_ctx, "model_lease", None) is not None
 
+    def _local_conflicts_with_parent(self, local: list[SubagentSpec]) -> bool:
+        """True when a local worker needs the parent's occupied pool/device.
+
+        Such a worker requires the serialized single-GPU handoff (parent
+        suspend/unload/reload); running it beside the parent would deadlock
+        the lease manager or thrash the same GPU.
+        """
+        parent_key = self._parent_model_key()
+        if parent_key is None:
+            return False
+        cfg = getattr(self.parent_ctx, "cfg", None)
+        mgr = self._safe_manager()
+        parent_pool = ""
+        if mgr is not None and hasattr(mgr, "_pool_key"):
+            try:
+                parent_pool = str(mgr._pool_key(
+                    parent_key.server_url, cfg,
+                    model_id=parent_key.model_id))
+            except Exception:
+                parent_pool = ""
+        for spec in local:
+            target = self._targets[spec.child_id]
+            key = _model_key(target)
+            if key == parent_key:
+                continue
+            if mgr is not None and hasattr(mgr, "_pool_key"):
+                try:
+                    child_pool = str(mgr._pool_key(
+                        key.server_url, cfg, model_id=key.model_id))
+                    if child_pool and child_pool == parent_pool:
+                        return True
+                except Exception:
+                    pass
+            if key.server_url == parent_key.server_url:
+                return True
+        return False
+
     # -------------------------------------------------------------- waves
     def _run_wave(self, specs: list[SubagentSpec]) -> None:
+        wave_start = self._clock()
         swapping = self._swapping()
         cfg = getattr(self.parent_ctx, "cfg", None)
         allow_hosted = bool(getattr(cfg, "auto_route_allow_hosted", False)) \
@@ -1952,12 +2833,45 @@ class SubagentScheduler:
                 status="failed",
                 error="hosted delegation refused "
                       "(auto_route_allow_hosted=false or local_only)"))
-        local = [s for s in specs if swapping
-                 and self._targets[s.child_id]["model"]
-                 and not self._targets[s.child_id]["is_hosted"]]
+
+        def _uses_local(s: SubagentSpec) -> bool:
+            target = self._targets[s.child_id]
+            if not target.get("model") or target.get("is_hosted"):
+                return False
+            if swapping or target.get("cpu_only") or target.get("gpu_device") \
+                    or target.get("device") or target.get("profile"):
+                return True
+            if cfg is not None:
+                if getattr(cfg, "gpu_devices", None):
+                    return True
+                try:
+                    from . import delegation_plan as _dp_mod
+                    if _dp_mod._cfg_cpu_only_local(cfg):
+                        return True
+                except Exception:
+                    pass
+            return False
+
+        local = [s for s in specs if _uses_local(s)]
         handled = set(hosted) | set(local) | set(refused)
         unresolved = [s for s in specs if s not in handled]
         plain = hosted + unresolved
+        decision = None
+        if local:
+            try:
+                decision = self._plan_hardware_schedule(local)
+                self.hardware_schedule = decision
+                self.capacity = getattr(decision, "capacity", self.capacity)
+            except Exception:
+                decision = None
+        # Measure scheduling responsiveness (control-path overhead only, NOT
+        # the worker's own inference wall time).
+        try:
+            self.record_foreground_latency(
+                max(0.0, float(self._clock()) - float(wave_start)),
+                source="wave_dispatch")
+        except Exception:
+            pass
         # Hosted + unresolved run concurrently on non-GPU threads while the
         # local batch serializes below; every child in the wave completes
         # before this returns, so the dependency loop can advance.
@@ -1970,7 +2884,19 @@ class SubagentScheduler:
             futures = [executor.submit(self._execute_child, s) for s in plain]
         try:
             if local:
-                self._run_local_batch(local)
+                use_parallel = bool(
+                    decision is not None
+                    and getattr(decision, "parallel", False)
+                    and getattr(getattr(decision, "capacity", None),
+                                "can_parallel", False)
+                    and len(getattr(decision, "lanes", ()) or ()) >= 2
+                    and len(getattr(decision, "lanes", ()) or ()) <= self.max_workers
+                    and self.max_workers >= 2
+                    and not self._local_conflicts_with_parent(local))
+                if use_parallel:
+                    self._run_parallel_local(local, decision)
+                else:
+                    self._run_local_batch(local)
         finally:
             for f in futures:
                 try:
@@ -1986,6 +2912,9 @@ class SubagentScheduler:
             return self.run_result
         register_active_scheduler(self)
         try:
+            self._run_started_at = self._clock()
+            self._run_finished_at = None
+            self._sample_headroom()
             self._load_checkpoint()
             if self._paused:
                 self.run_result = self._finalize()
@@ -2047,6 +2976,8 @@ class SubagentScheduler:
             unregister_active_scheduler(self)
 
     def _finalize(self) -> SchedulerRunResult:
+        if self._run_started_at is not None and self._run_finished_at is None:
+            self._run_finished_at = self._clock()
         outcomes = []
         for s in self.specs:
             o = self._outcomes.get(s.child_id)
@@ -2057,12 +2988,15 @@ class SubagentScheduler:
                     status="cancelled" if cancelled else "failed",
                     error="cancelled" if cancelled else "not run")
             outcomes.append(o)
+        metrics = self.telemetry()
         return SchedulerRunResult(outcomes,
                                   tuple(sorted(self._cancelled_children)),
                                   tuple(self._resumed), self._paused,
                                   self._pause_reason,
                                   self.parent_reload_failed,
-                                  self.parent_reload_error)
+                                  self.parent_reload_error,
+                                  telemetry=metrics,
+                                  schedule=self.hardware_schedule)
 
 
 # --------------------------------------------------------------------------- #
