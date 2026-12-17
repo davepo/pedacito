@@ -35,6 +35,7 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from . import fileio, recovery_store, security
 from .index import state_dir
@@ -164,7 +165,7 @@ def snapshot_manifest_path(root, checkpoint_id: str) -> Path:
 
 def _empty_index() -> dict:
     return {"version": VERSION, "next_seq": 1, "head_id": None,
-            "checkpoints": []}
+            "checkpoints": [], "hunks": {}}
 
 
 def _load_index(root) -> dict:
@@ -184,6 +185,10 @@ def _load_index(root) -> dict:
     except (TypeError, ValueError):
         out["next_seq"] = 1
     out["head_id"] = str(data.get("head_id") or "") or None
+    hunks = data.get("hunks")
+    out["hunks"] = ({str(k): [dict(r) for r in v if isinstance(r, dict)]
+                     for k, v in hunks.items() if isinstance(v, list)}
+                    if isinstance(hunks, dict) else {})
     # Repair a missing head: the newest checkpoint is the natural one.
     if out["head_id"] is None and out["checkpoints"]:
         out["head_id"] = str(out["checkpoints"][-1].get("id") or "") or None
@@ -199,6 +204,10 @@ def _save_index(root, data: dict) -> None:
         "head_id": data.get("head_id"),
         "checkpoints": list(data.get("checkpoints") or []),
     }
+    if data.get("hunks"):
+        payload["hunks"] = {
+            str(k): [dict(r) for r in v] for k, v in data["hunks"].items()
+            if isinstance(v, list)}
     fileio.write_bytes(
         path,
         (json.dumps(payload, indent=1, ensure_ascii=False) + "\n").encode(
@@ -832,7 +841,10 @@ def create_checkpoint(root, label: str, mode: str = "task",
                       require_complete: bool = False,
                       content_addressed: bool = True,
                       root_task_id: str = "",
-                      metadata: dict | None = None) -> dict:
+                      metadata: dict | None = None,
+                      session_id: str = "",
+                      branch_name: str = "",
+                      turn_id: str = "") -> dict:
     """Snapshot the tracked workspace and append one checkpoint.
 
     `parent_id` defaults to the active head, which makes the normal case a
@@ -1028,6 +1040,11 @@ def create_checkpoint(root, label: str, mode: str = "task",
                 # multi-run undo collect every checkpoint belonging to one
                 # durable root task without guessing from labels.
                 "root_task_id": str(root_task_id or ""),
+                # WP-9316 (Slice 16B): optional conversation-branch link so a
+                # checkpoint can be forked back into a session branch.
+                "session_id": str(session_id or ""),
+                "branch_name": str(branch_name or ""),
+                "turn_id": str(turn_id or ""),
             }
             if metadata:
                 entry["metadata"] = dict(metadata)
@@ -1520,6 +1537,282 @@ def diff_checkpoint(root, checkpoint_id: str,
         "removed": sum(int(f["removed"]) for f in files),
         "count": len(files),
     }
+
+
+# --- WP-9316 (Slice 16B): branch links, checkpoint diffs/auth, hunk revisions
+
+
+def link_checkpoint_branch(root, checkpoint_id: str, *, session_id: str = "",
+                           branch_name: str = "", turn_id: str = "",
+                           metadata: dict | None = None) -> dict:
+    """Attach a conversation session/branch/turn link to a checkpoint entry.
+
+    The link is metadata only: the checkpoint snapshot and parent chain are
+    unchanged.  Returns the updated entry.
+    """
+    root = Path(root).resolve()
+    with _ckpt_index_lock(root):
+        data, entry = _checkpoint_entry(root, checkpoint_id)
+        if session_id:
+            entry["session_id"] = str(session_id)
+        if branch_name:
+            entry["branch_name"] = str(branch_name)
+        if turn_id:
+            entry["turn_id"] = str(turn_id)
+        if metadata:
+            merged = dict(entry.get("metadata") or {})
+            merged.update(metadata)
+            entry["metadata"] = merged
+        _save_index(root, data)
+        return dict(entry)
+
+
+set_checkpoint_branch = link_checkpoint_branch
+link_branch = link_checkpoint_branch
+
+
+def checkpoint_branches(root, checkpoint_id: str = "",
+                        session_id: str = "") -> list[dict]:
+    """Checkpoint entries linked to a checkpoint / session / branch."""
+    root = Path(root).resolve()
+    data = _load_index(root)
+    out: list[dict] = []
+    cid = str(checkpoint_id or "").strip()
+    sid = str(session_id or "").strip()
+    if cid:
+        try:
+            cid = resolve_id(root, cid)
+        except CheckpointError:
+            return []
+    for entry in data.get("checkpoints") or []:
+        if cid and str(entry.get("id")) != cid:
+            continue
+        if sid and str(entry.get("session_id") or "") != sid:
+            continue
+        if not cid and not sid:
+            if not (entry.get("session_id") or entry.get("branch_name")):
+                continue
+        out.append(dict(entry))
+    return out
+
+
+branches_for_checkpoint = checkpoint_branches
+
+
+def branch_from_checkpoint(root, checkpoint_id: str, label: str = "branch",
+                           mode: str = "task", *,
+                           metadata: dict | None = None,
+                           session_id: str = "",
+                           branch_name: str = "",
+                           turn_id: str = "",
+                           require_complete: bool = False) -> dict:
+    """Create a new checkpoint branched from an existing one (parent chain
+    preserved, active head moved to the new branch)."""
+    root = Path(root).resolve()
+    parent = resolve_id(root, checkpoint_id)
+    entry = create_checkpoint(
+        root, label, mode=mode, parent_id=parent,
+        require_complete=require_complete, metadata=metadata,
+        session_id=session_id, branch_name=branch_name, turn_id=turn_id)
+    return entry
+
+
+fork_checkpoint = branch_from_checkpoint
+
+
+def diff_checkpoints(root, checkpoint_a: str, checkpoint_b: str) -> dict:
+    """Diff two checkpoint snapshots directly (checkpoint A -> B)."""
+    root = Path(root).resolve()
+    data_a, entry_a = _checkpoint_entry(root, checkpoint_a)
+    data_b, entry_b = _checkpoint_entry(root, checkpoint_b)
+    id_a, id_b = str(entry_a["id"]), str(entry_b["id"])
+    before = _checkpoint_snapshot_map(root, id_a)
+    after = _checkpoint_snapshot_map(root, id_b)
+    changed = _changed_paths(before, after)
+    files = [_diff_pair(rel, before.get(rel), after.get(rel))
+             for rel in changed]
+    combined = "\n".join(f["diff"] for f in files if f["diff"])
+    return {
+        "a": id_a,
+        "b": id_b,
+        "from_id": id_a,
+        "to_id": id_b,
+        "label_a": entry_a.get("label", ""),
+        "label_b": entry_b.get("label", ""),
+        "files": files,
+        "changed_files": [f["path"] for f in files],
+        "changed": [f["path"] for f in files],
+        "diff": combined,
+        "unified_diff": combined,
+        "added": sum(int(f["added"]) for f in files),
+        "removed": sum(int(f["removed"]) for f in files),
+        "count": len(files),
+        "same": not files,
+    }
+
+
+compare_checkpoints = diff_checkpoints
+compare_attempts = diff_checkpoints
+
+
+class _RevisionResult(dict):
+    @property
+    def ok(self) -> bool:
+        return bool(self.get("ok"))
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
+def _now_iso_cp() -> str:
+    from datetime import datetime, timezone
+    return (datetime.now(timezone.utc).isoformat(timespec="seconds")
+            .replace("+00:00", "Z"))
+
+
+def record_hunk(root, hunk_id: str, *, file: str = "", before: str = "",
+                after: str = "", requirement_id: str = "",
+                metadata: dict | None = None) -> _RevisionResult:
+    """Record the first revision of a review hunk in the checkpoint index."""
+    root = Path(root).resolve()
+    hid = str(hunk_id or "").strip()
+    if not hid:
+        return _RevisionResult(ok=False, status="rejected",
+                               reason="missing_hunk_id")
+    with _ckpt_index_lock(root):
+        data = _load_index(root)
+        rows = data.setdefault("hunks", {}).setdefault(hid, [])
+        if rows:
+            return revise_hunk(
+                root, hid, before=before, after=after, file=file,
+                base_revision=len(rows), requirement_id=requirement_id,
+                metadata=metadata)
+        entry = {
+            "hunk_id": hid, "revision": 1, "base_revision": 0,
+            "file": str(file or ""), "before": str(before or ""),
+            "after": str(after or ""), "original": str(before or ""),
+            "revised": str(after or ""),
+            "requirement_id": str(requirement_id or ""),
+            "status": "recorded", "created_at": _now_iso_cp(),
+            "metadata": dict(metadata or {}),
+        }
+        rows.append(entry)
+        _save_index(root, data)
+        out = _RevisionResult(dict(entry))
+        out.update(ok=True)
+        return out
+
+
+def revise_hunk(root, hunk_id: str, *, before: str | None = None,
+                after: str | None = None, original: str | None = None,
+                revised: str | None = None, file: str = "",
+                base_revision: int | None = None, reason: str = "",
+                requirement_id: str = "", metadata: dict | None = None,
+                strict: bool = False) -> _RevisionResult:
+    """Append a new hunk revision; stale/unknown bases are rejected and old
+    revisions stay untouched."""
+    import copy as _copy
+    root = Path(root).resolve()
+    hid = str(hunk_id or "").strip()
+    with _ckpt_index_lock(root):
+        data = _load_index(root)
+        rows = data.setdefault("hunks", {}).setdefault(hid, [])
+        current = len(rows)
+        if base_revision is None and current:
+            base_revision = current
+        if base_revision is not None:
+            try:
+                base = int(base_revision)
+            except (TypeError, ValueError):
+                out = _RevisionResult(ok=False, status="rejected",
+                                      reason="malformed_hunk_revision",
+                                      hunk_id=hid, current_revision=current)
+                if strict:
+                    raise CheckpointError(str(out["reason"]))
+                return out
+            if base != current:
+                stale = base < current
+                out = _RevisionResult(
+                    ok=False, status="rejected",
+                    reason=("stale_hunk_revision" if stale
+                            else "unknown_hunk_revision"),
+                    hunk_id=hid, base_revision=base, revision=current)
+                if strict:
+                    raise CheckpointError(str(out["reason"]))
+                return out
+        new_before = (before if before is not None
+                      else original if original is not None
+                      else (rows[-1].get("after", "") if rows else ""))
+        new_after = (after if after is not None
+                     else revised if revised is not None
+                     else (rows[-1].get("after", "") if rows else ""))
+        entry = {
+            "hunk_id": hid, "revision": current + 1,
+            "base_revision": current,
+            "file": str(file or (rows[-1].get("file", "") if rows else "")),
+            "before": str(new_before or ""), "after": str(new_after or ""),
+            "original": str(new_before or ""),
+            "revised": str(new_after or ""),
+            "requirement_id": str(
+                requirement_id or (rows[-1].get("requirement_id", "")
+                                    if rows else "")),
+            "reason": str(reason or ""), "status": "revised",
+            "created_at": _now_iso_cp(),
+            "metadata": _copy.deepcopy(metadata or {}),
+        }
+        rows.append(entry)
+        _save_index(root, data)
+        out = _RevisionResult(_copy.deepcopy(entry))
+        out.update(ok=True)
+        return out
+
+
+record_hunk_revision = revise_hunk
+
+
+def hunk_revisions(root, hunk_id: str = "") -> list[dict]:
+    root = Path(root).resolve()
+    data = _load_index(root)
+    hunks = data.get("hunks") or {}
+    if hunk_id:
+        return [dict(r) for r in hunks.get(str(hunk_id), [])]
+    out: list[dict] = []
+    for rows in hunks.values():
+        out.extend(dict(r) for r in rows)
+    return out
+
+
+def diff_hunk_revisions(root, hunk_id: str, rev_a: Any = None,
+                        rev_b: Any = None) -> dict:
+    import difflib
+    rows = hunk_revisions(root, hunk_id)
+    def _pick(rev):
+        if rev is None:
+            return None
+        try:
+            want = int(rev)
+        except (TypeError, ValueError):
+            return None
+        return next((r for r in rows
+                     if int(r.get("revision") or 0) == want), None)
+    a = _pick(rev_a) if rev_a is not None else (
+        rows[-2] if len(rows) >= 2 else None)
+    b = _pick(rev_b) if rev_b is not None else (rows[-1] if rows else None)
+    old_text = str((a or {}).get("after") or "")
+    new_text = str((b or {}).get("after") or "")
+    diff = "".join(difflib.unified_diff(
+        old_text.splitlines(keepends=True),
+        new_text.splitlines(keepends=True),
+        fromfile=f"{hunk_id}@{(a or {}).get('revision', '?')}",
+        tofile=f"{hunk_id}@{(b or {}).get('revision', '?')}"))
+    return {"hunk_id": str(hunk_id), "a": a, "b": b,
+            "revision_a": (a or {}).get("revision"),
+            "revision_b": (b or {}).get("revision"),
+            "diff": diff, "changed": old_text != new_text}
+
+
+def _get_revision_int(entry: dict) -> int:
+    return int(entry.get("revision") or 0)
 
 
 # --- restore ------------------------------------------------------------------

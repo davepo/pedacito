@@ -1848,6 +1848,135 @@ def requirement_ledger(
             if r.kind != "constraint"]
 
 
+class VersionedList(list):
+    """A list that can also be called (``obj.versions()``) for ergonomics."""
+
+    def __call__(self):
+        return [copy.deepcopy(v) for v in self]
+
+
+class RevisionResult(dict):
+    """Dict result whose truthiness follows ``ok`` (rejections are falsy)."""
+
+    @property
+    def ok(self) -> bool:
+        return bool(self.get("ok"))
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
+def _norm_criteria_list(criteria: Any) -> list[Any]:
+    if criteria is None:
+        return []
+    if isinstance(criteria, (str, Requirement)):
+        criteria = [criteria]
+    elif isinstance(criteria, dict):
+        criteria = [criteria]
+    out: list[Any] = []
+    for idx, item in enumerate(criteria, 1):
+        if isinstance(item, Requirement):
+            out.append({
+                "id": item.req_id or f"C{idx}",
+                "text": item.text,
+                "kind": item.kind,
+            })
+        elif isinstance(item, dict):
+            copy_item = copy.deepcopy(item)
+            text = (copy_item.get("text") or copy_item.get("criterion")
+                    or copy_item.get("description") or copy_item.get("name")
+                    or copy_item.get("requirement") or "")
+            copy_item.setdefault("text", str(text or ""))
+            copy_item.setdefault(
+                "id", copy_item.get("req_id")
+                or copy_item.get("requirement_id") or f"C{idx}")
+            out.append(copy_item)
+        else:
+            text = str(item or "").strip()
+            if text:
+                out.append(text)
+    return out
+
+
+def _criterion_text(item: Any) -> str:
+    if isinstance(item, Requirement):
+        return item.text
+    if isinstance(item, dict):
+        return str(item.get("text") or item.get("criterion")
+                   or item.get("description") or item.get("name")
+                   or item.get("requirement") or "").strip()
+    return str(item or "").strip()
+
+
+def _criterion_key(item: Any, idx: int = 0) -> str:
+    if isinstance(item, dict):
+        for key in ("id", "req_id", "requirement_id", "key", "name"):
+            val = item.get(key)
+            if val not in (None, ""):
+                return f"{key}:{val}"
+    text = _criterion_text(item)
+    return "text:" + text if text else f"idx:{idx}"
+
+
+def _criteria_digest(criteria: list[Any]) -> str:
+    import json
+    blob = json.dumps(criteria, sort_keys=True, ensure_ascii=False,
+                      default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+
+
+def diff_criteria_lists(old: Any, new: Any) -> dict[str, Any]:
+    """Structured + unified diff between two criteria lists (diffable versions)."""
+    import difflib
+    old_n = _norm_criteria_list(old)
+    new_n = _norm_criteria_list(new)
+    old_map = {_criterion_key(v, i): v
+               for i, v in enumerate(old_n, 1)}
+    new_map = {_criterion_key(v, i): v
+               for i, v in enumerate(new_n, 1)}
+    added = [new_map[k] for k in new_map if k not in old_map]
+    removed = [old_map[k] for k in old_map if k not in new_map]
+    changed: list[dict[str, Any]] = []
+    unchanged: list[Any] = []
+    for key, new_val in new_map.items():
+        if key not in old_map:
+            continue
+        old_val = old_map[key]
+        if old_val != new_val:
+            changed.append({
+                "id": key,
+                "old": copy.deepcopy(old_val),
+                "new": copy.deepcopy(new_val),
+                "old_text": _criterion_text(old_val),
+                "new_text": _criterion_text(new_val),
+            })
+        else:
+            unchanged.append(copy.deepcopy(new_val))
+    def _lines(vals: list[Any]) -> list[str]:
+        return [f"- {_criterion_text(v)}\n" for v in vals]
+    diff = "".join(difflib.unified_diff(
+        _lines([old_map[k] for k in old_map]),
+        _lines([new_map[k] for k in new_map]),
+        fromfile="criteria-old", tofile="criteria-new"))
+    return {
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+        "unchanged": unchanged,
+        "diff": diff,
+        "unified_diff": diff,
+        "changed_any": bool(added or removed or changed),
+        "old_digest": _criteria_digest(old_n),
+        "new_digest": _criteria_digest(new_n),
+    }
+
+
+def _iso_now() -> str:
+    from datetime import datetime, timezone
+    return (datetime.now(timezone.utc).isoformat(timespec="seconds")
+            .replace("+00:00", "Z"))
+
+
 class RequirementTracker:
     """Run-scoped requirement evidence state machine.
 
@@ -1860,7 +1989,9 @@ class RequirementTracker:
     def __init__(self, task: str = "", limit: int = 16, *,
                  root_task_id: str = "", attempt_id: int = 1,
                  worktree_path: str = "", worktree_branch: str = "",
-                 workspace_revision: Any = None, root_task: Any = None):
+                 workspace_revision: Any = None, root_task: Any = None,
+                 criteria: Any = None, criteria_version: int = 0,
+                 criteria_versions: Any = None):
         self.task = task or ""
         self.items = _requirements_from_task(self.task, limit)
         # Normalised file tokens named by the task (used to satisfy generic
@@ -1888,6 +2019,357 @@ class RequirementTracker:
                 worktree_path=self.worktree_path,
                 worktree_branch=self.worktree_branch,
             )
+        # WP-9316 (Slice 16B): versioned criteria (append-only, diffable)
+        # behind the existing tracker/root-task state contract.
+        if criteria is None and self.root_task is not None:
+            attached = getattr(self.root_task, "criteria", None)
+            if attached:
+                criteria = attached
+        if criteria_versions is None and self.root_task is not None:
+            attached_versions = getattr(
+                self.root_task, "criteria_versions", None)
+            if attached_versions:
+                criteria_versions = attached_versions
+        self.criteria: list[Any] = _norm_criteria_list(criteria) \
+            if criteria is not None else [
+                r.text for r in self.items if r.kind != "constraint"]
+        self.criteria_versions: VersionedList = VersionedList()
+        self.criteria_version: int = 0
+        self._hunks: dict[str, list[dict[str, Any]]] = {}
+        if isinstance(criteria_versions, (list, tuple)) and criteria_versions:
+            for item in criteria_versions:
+                if isinstance(item, dict):
+                    self.criteria_versions.append(copy.deepcopy(item))
+            if self.criteria_versions:
+                self.criteria_version = max(
+                    int(v.get("version") or i + 1)
+                    for i, v in enumerate(self.criteria_versions))
+                last = self.criteria_versions[-1]
+                loaded = last.get("criteria", last.get("content"))
+                if loaded is not None:
+                    self.criteria = _norm_criteria_list(loaded)
+        else:
+            self._record_criteria_version(
+                self.criteria, note="initial", version=1)
+        if criteria_version:
+            try:
+                self.criteria_version = max(self.criteria_version,
+                                            int(criteria_version))
+            except (TypeError, ValueError):
+                pass
+        self._sync_criteria_root_task()
+
+    def _sync_criteria_root_task(self) -> None:
+        if self.root_task is None:
+            return
+        self.root_task.criteria = copy.deepcopy(self.criteria)
+        self.root_task.criteria_versions = [
+            copy.deepcopy(v) for v in self.criteria_versions]
+        self.root_task.criteria_version = int(self.criteria_version)
+
+    def _record_criteria_version(
+        self, criteria: Any, *, note: str = "", actor: str = "",
+        version: int | None = None, task: str | None = None,
+        items: list[Requirement] | None = None,
+    ) -> dict[str, Any]:
+        content = _norm_criteria_list(criteria)
+        next_v = (int(version) if version is not None
+                  else int(self.criteria_version or 0) + 1)
+        parent = int(self.criteria_version or 0)
+        entry = {
+            "version": next_v,
+            "parent_version": parent if version is None else max(0, next_v - 1),
+            "criteria": copy.deepcopy(content),
+            "content": copy.deepcopy(content),
+            "items": [r.to_dict() for r in (items if items is not None
+                                            else self.items)],
+            "task": str(self.task if task is None else task),
+            "digest": _criteria_digest(content),
+            "note": str(note or ""),
+            "actor": str(actor or ""),
+            "created_at": _iso_now(),
+        }
+        # replace only if same version exists (reload/repair), else append
+        for i, existing in enumerate(self.criteria_versions):
+            if int(existing.get("version") or 0) == next_v:
+                self.criteria_versions[i] = entry
+                break
+        else:
+            self.criteria_versions.append(entry)
+        self.criteria_version = max(int(self.criteria_version or 0), next_v)
+        self.criteria = copy.deepcopy(content)
+        return copy.deepcopy(entry)
+
+    def update_criteria(self, criteria: Any, *, task: str | None = None,
+                        note: str = "", actor: str = "",
+                        version: int | None = None) -> dict[str, Any]:
+        """Append a new criteria version and adopt it (old versions preserved)."""
+        content = _norm_criteria_list(criteria)
+        if task is not None:
+            self.task = str(task or "")
+        # Rebuild requirements preserving state for unchanged criteria.
+        old_items = list(self.items)
+        new_items: list[Requirement] = []
+        for idx, item in enumerate(content, 1):
+            if isinstance(item, Requirement):
+                req = copy.deepcopy(item)
+                new_items.append(req)
+                continue
+            text = _criterion_text(item)
+            if not text:
+                continue
+            wanted_id = ""
+            if isinstance(item, dict):
+                wanted_id = str(item.get("req_id") or item.get("id") or "")
+            match = next((r for r in old_items
+                          if (wanted_id and r.req_id == wanted_id)
+                          or r.text == text), None)
+            if match is not None:
+                req = copy.deepcopy(match)
+                if wanted_id:
+                    req.req_id = wanted_id
+                if text:
+                    req.text = text
+                new_items.append(req)
+                continue
+            derived = _requirements_from_task(text, limit=1)
+            if derived:
+                req = derived[0]
+                req.req_id = wanted_id or f"R{len(new_items) + 1}"
+            else:
+                words = [w for w in _WORD_RE.findall(text)
+                         if w.lower() not in _VERBS]
+                req = Requirement(text, list(dict.fromkeys(words))[:16],
+                                  req_id=wanted_id or f"R{len(new_items) + 1}")
+            new_items.append(req)
+        self.items = new_items
+        entry = self._record_criteria_version(
+            content, note=note, actor=actor, version=version,
+            task=self.task, items=self.items)
+        self._sync_criteria_root_task()
+        return entry
+
+    set_criteria = update_criteria
+    record_criteria = update_criteria
+    update_task = update_criteria
+
+    def list_criteria_versions(self) -> list[dict[str, Any]]:
+        return [copy.deepcopy(v) for v in self.criteria_versions]
+
+    criteria_history = list_criteria_versions
+
+    @property
+    def current_criteria_version(self) -> int:
+        return int(self.criteria_version or 0)
+
+    latest_criteria_version = current_criteria_version
+
+    def get_criteria_version_entry(self, version: Any = None
+                                   ) -> dict[str, Any] | None:
+        if version is None:
+            version = self.criteria_version
+        try:
+            want = int(version)
+        except (TypeError, ValueError):
+            want = None
+        for entry in self.criteria_versions:
+            if want is not None and int(entry.get("version") or 0) == want:
+                return copy.deepcopy(entry)
+        return None
+
+    def get_criteria_version(self, version: Any = None) -> list[Any]:
+        entry = self.get_criteria_version_entry(version)
+        if entry is None:
+            return []
+        content = entry.get("criteria", entry.get("content"))
+        return copy.deepcopy(content if isinstance(content, list) else [])
+
+    criteria_at_version = get_criteria_version
+
+    def diff_criteria(self, from_version: Any = None, to_version: Any = None,
+                      **kwargs: Any) -> dict[str, Any]:
+        if "v1" in kwargs:
+            from_version = kwargs["v1"]
+        if "v2" in kwargs:
+            to_version = kwargs["v2"]
+        if "from_" in kwargs:
+            from_version = kwargs["from_"]
+        if from_version is None and to_version is None:
+            versions = [v for v in self.criteria_versions]
+            if len(versions) >= 2:
+                from_version = versions[-2].get("version")
+                to_version = versions[-1].get("version")
+            else:
+                from_version = to_version = self.criteria_version
+        if to_version is None:
+            to_version = self.criteria_version
+        if isinstance(from_version, list):
+            old = from_version
+        else:
+            old = self.get_criteria_version(from_version)
+        if isinstance(to_version, list):
+            new = to_version
+        else:
+            new = self.get_criteria_version(to_version)
+        out = diff_criteria_lists(old, new)
+        if not isinstance(from_version, list):
+            out["from_version"] = from_version
+        if not isinstance(to_version, list):
+            out["to_version"] = to_version
+        return out
+
+    diff_criteria_versions = diff_criteria
+    diff_versions = diff_criteria
+    criteria_diff = diff_criteria
+
+    def revert_criteria(self, version: Any, *, note: str = "",
+                        actor: str = "") -> dict[str, Any]:
+        content = self.get_criteria_version(version)
+        return self.update_criteria(
+            content, note=note or f"revert to version {version}",
+            actor=actor)
+
+    # ---- hunk revision (append-only; stale base revisions rejected) -------
+    def record_hunk(self, hunk_id: str, *, file: str = "",
+                    before: str = "", after: str = "",
+                    requirement_id: str = "",
+                    metadata: dict | None = None) -> dict[str, Any]:
+        hid = str(hunk_id or "").strip()
+        if not hid:
+            return RevisionResult(ok=False, status="rejected",
+                                  reason="missing_hunk_id")
+        rows = self._hunks.setdefault(hid, [])
+        if rows:
+            return self.revise_hunk(
+                hid, before=before, after=after, file=file,
+                base_revision=len(rows), requirement_id=requirement_id,
+                metadata=metadata)
+        entry = {
+            "hunk_id": hid,
+            "revision": 1,
+            "base_revision": 0,
+            "file": str(file or ""),
+            "before": str(before or ""),
+            "after": str(after or ""),
+            "original": str(before or ""),
+            "revised": str(after or ""),
+            "requirement_id": str(requirement_id or ""),
+            "status": "recorded",
+            "created_at": _iso_now(),
+            "metadata": dict(metadata or {}),
+        }
+        rows.append(entry)
+        out = RevisionResult(copy.deepcopy(entry))
+        out.update(ok=True, status="recorded")
+        return out
+
+    def revise_hunk(self, hunk_id: str, *, before: str | None = None,
+                    after: str | None = None, original: str | None = None,
+                    revised: str | None = None, file: str = "",
+                    base_revision: int | None = None,
+                    reason: str = "", requirement_id: str = "",
+                    metadata: dict | None = None) -> RevisionResult:
+        hid = str(hunk_id or "").strip()
+        rows = self._hunks.setdefault(hid, [])
+        current = len(rows)
+        if base_revision is None and current:
+            # default to the current revision when omitted
+            base_revision = current
+        if base_revision is not None:
+            try:
+                base = int(base_revision)
+            except (TypeError, ValueError):
+                return RevisionResult(
+                    ok=False, status="rejected",
+                    reason="malformed_hunk_revision", hunk_id=hid,
+                    current_revision=current)
+            if base != current:
+                stale = base < current
+                return RevisionResult(
+                    ok=False,
+                    status="rejected",
+                    reason=("stale_hunk_revision" if stale
+                            else "unknown_hunk_revision"),
+                    hunk_id=hid, base_revision=base, revision=current)
+        new_before = (before if before is not None
+                      else original if original is not None
+                      else (rows[-1].get("after", "") if rows else ""))
+        new_after = (after if after is not None
+                     else revised if revised is not None
+                     else (rows[-1].get("after", "") if rows else ""))
+        entry = {
+            "hunk_id": hid,
+            "revision": current + 1,
+            "base_revision": current,
+            "file": str(file or (rows[-1].get("file", "") if rows else "")),
+            "before": str(new_before or ""),
+            "after": str(new_after or ""),
+            "original": str(new_before or ""),
+            "revised": str(new_after or ""),
+            "requirement_id": str(
+                requirement_id or (rows[-1].get("requirement_id", "")
+                                    if rows else "")),
+            "reason": str(reason or ""),
+            "status": "revised",
+            "created_at": _iso_now(),
+            "metadata": dict(metadata or {}),
+        }
+        rows.append(entry)          # append-only: never rewrite old entries
+        out = RevisionResult(copy.deepcopy(entry))
+        out.update(ok=True, status="revised")
+        return out
+
+    def hunk_revisions(self, hunk_id: str = "") -> list[dict[str, Any]]:
+        if hunk_id:
+            return [copy.deepcopy(r) for r in self._hunks.get(str(hunk_id), [])]
+        out: list[dict[str, Any]] = []
+        for rows in self._hunks.values():
+            out.extend(copy.deepcopy(r) for r in rows)
+        return out
+
+    def current_hunk_revision(self, hunk_id: str) -> int:
+        return len(self._hunks.get(str(hunk_id), []))
+
+    def get_hunk_revision(self, hunk_id: str, revision: Any = None
+                          ) -> dict[str, Any] | None:
+        rows = self._hunks.get(str(hunk_id), [])
+        if not rows:
+            return None
+        if revision is None:
+            return copy.deepcopy(rows[-1])
+        try:
+            want = int(revision)
+        except (TypeError, ValueError):
+            return None
+        for row in rows:
+            if int(row.get("revision") or 0) == want:
+                return copy.deepcopy(row)
+        return None
+
+    def diff_hunk_revisions(self, hunk_id: str, rev_a: Any = None,
+                            rev_b: Any = None) -> dict[str, Any]:
+        import difflib
+        rows = self._hunks.get(str(hunk_id), [])
+        a = self.get_hunk_revision(hunk_id, rev_a) if rev_a is not None else (
+            copy.deepcopy(rows[-2]) if len(rows) >= 2 else None)
+        b = self.get_hunk_revision(hunk_id, rev_b) if rev_b is not None else (
+            copy.deepcopy(rows[-1]) if rows else None)
+        old_text = str((a or {}).get("after") or (a or {}).get("revised") or "")
+        new_text = str((b or {}).get("after") or (b or {}).get("revised") or "")
+        diff = "".join(difflib.unified_diff(
+            old_text.splitlines(keepends=True),
+            new_text.splitlines(keepends=True),
+            fromfile=f"{hunk_id}@{(a or {}).get('revision', '?')}",
+            tofile=f"{hunk_id}@{(b or {}).get('revision', '?')}"))
+        return {
+            "hunk_id": str(hunk_id),
+            "a": a,
+            "b": b,
+            "revision_a": (a or {}).get("revision"),
+            "revision_b": (b or {}).get("revision"),
+            "diff": diff,
+            "changed": old_text != new_text,
+        }
 
     # ---- durable root-task continuity (WP-9314) --------------------------
     def attach_root_task(self, root_task: Any) -> Any:
@@ -1925,6 +2407,11 @@ class RequirementTracker:
             "root_task": (
                 self.root_task.to_dict() if self.root_task is not None else {}
             ),
+            "criteria": copy.deepcopy(self.criteria),
+            "criteria_version": int(self.criteria_version),
+            "criteria_versions": copy.deepcopy(
+                list(self.criteria_versions)),
+            "hunks": {k: copy.deepcopy(v) for k, v in self._hunks.items()},
         }
 
     @classmethod
@@ -1959,6 +2446,50 @@ class RequirementTracker:
         if not isinstance(raw_items, list) and not isinstance(
                 data.get("requirements"), list) and tracker.task:
             tracker.items = _requirements_from_task(tracker.task)
+        # WP-9316 (Slice 16B): restore versioned criteria / hunk revisions;
+        # legacy records without them seed version 1 from their items.
+        raw_versions = data.get("criteria_versions")
+        if isinstance(raw_versions, list) and raw_versions:
+            tracker.criteria_versions = VersionedList(
+                copy.deepcopy(v) for v in raw_versions if isinstance(v, dict))
+            tracker.criteria_version = max(
+                [int(v.get("version") or i + 1)
+                 for i, v in enumerate(tracker.criteria_versions)] or [1])
+            last = tracker.criteria_versions[-1] if tracker.criteria_versions else {}
+            loaded = last.get("criteria", last.get("content"))
+            tracker.criteria = _norm_criteria_list(
+                loaded if loaded is not None else data.get("criteria"))
+        else:
+            if "criteria" in data and data.get("criteria") is not None:
+                tracker.criteria = _norm_criteria_list(data.get("criteria"))
+            else:
+                tracker.criteria = [
+                    r.text for r in tracker.items if r.kind != "constraint"]
+            tracker.criteria_versions = VersionedList()
+            tracker.criteria_version = 0
+            tracker._record_criteria_version(
+                tracker.criteria, note="restored", version=1,
+                task=tracker.task, items=tracker.items)
+        raw_cv = data.get("criteria_version")
+        if raw_cv:
+            try:
+                tracker.criteria_version = max(
+                    tracker.criteria_version, int(raw_cv))
+            except (TypeError, ValueError):
+                pass
+        raw_hunks = data.get("hunks", data.get("hunk_revisions"))
+        if isinstance(raw_hunks, dict):
+            tracker._hunks = {
+                str(k): [copy.deepcopy(r) for r in v if isinstance(r, dict)]
+                for k, v in raw_hunks.items() if isinstance(v, list)}
+        elif isinstance(raw_hunks, list):
+            for row in raw_hunks:
+                if not isinstance(row, dict):
+                    continue
+                hid = str(row.get("hunk_id") or row.get("id") or "")
+                if hid:
+                    tracker._hunks.setdefault(hid, []).append(copy.deepcopy(row))
+        tracker._sync_criteria_root_task()
         return tracker
 
     def to_json(self) -> str:
@@ -2803,6 +3334,15 @@ class RequirementTracker:
             rt.worktree_path = self.worktree_path
         if not branch and self.worktree_branch:
             rt.worktree_branch = self.worktree_branch
+        if self.criteria:
+            rt.criteria = copy.deepcopy(self.criteria)
+        elif not rt.criteria:
+            rt.criteria = copy.deepcopy(self.criteria)
+        if len(self.criteria_versions) > len(rt.criteria_versions):
+            rt.criteria_versions = [
+                copy.deepcopy(v) for v in self.criteria_versions]
+        rt.criteria_version = max(int(rt.criteria_version or 0),
+                                  int(self.criteria_version or 0))
         return rt
 
     def to_root_task(self, root_task_id: str = "", root_task: Any = None):
