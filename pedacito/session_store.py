@@ -54,6 +54,17 @@ SCHEMA_VERSION = 4
 # (`schema_meta.schema_version`).
 USER_VERSION = 2
 
+# WP02: durable staged-review records (`review.ReviewQueue` persistence). One
+# row per (session, review, revision); the record payload is data only -- a
+# writer/on_discard callback is never stored, so a recovered review re-arms
+# its writer from the host, never from the database.
+STAGED_REVIEW_SCHEMA_VERSION = 1
+# Lifecycle states a staged-review record may carry. `pending` is the only
+# pre-decision state; the rest are terminal (history is never mutated).
+STAGED_REVIEW_STATUSES = ("pending", "applied", "cancelled", "expired",
+                          "stale", "superseded")
+_STAGED_REVIEW_DECIDED = ("applied", "cancelled", "expired", "stale")
+
 # `distill_summary()` never returns more than this many characters, whatever
 # a caller asks for (the moat: a pinned summary must stay small).
 SUMMARY_HARD_MAX_CHARS = 4000
@@ -1920,6 +1931,24 @@ class SessionStore(SQLiteStore):
             " created_at REAL NOT NULL,"
             " metadata_json TEXT NOT NULL DEFAULT '{}',"
             " PRIMARY KEY (session_id, hunk_id, revision))")
+        # WP02: durable staged-review records. Additive and idempotent like
+        # hunk_revisions: no SCHEMA_VERSION bump, older stores stay readable.
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS staged_reviews ("
+            " session_id TEXT NOT NULL DEFAULT '',"
+            " review_id TEXT NOT NULL,"
+            " revision INTEGER NOT NULL DEFAULT 1,"
+            " status TEXT NOT NULL DEFAULT 'pending',"
+            " record_version INTEGER NOT NULL DEFAULT 1,"
+            " record_json TEXT NOT NULL DEFAULT '{}',"
+            " created_at REAL NOT NULL,"
+            " expires_at REAL NOT NULL DEFAULT 0,"
+            " updated_at REAL NOT NULL,"
+            " decided_at REAL,"
+            " PRIMARY KEY (session_id, review_id, revision))")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_staged_reviews_session"
+            " ON staged_reviews(session_id, status, created_at)")
         branch_cols = {row[1] for row in self._conn.execute(
             "PRAGMA table_info(branches)").fetchall()}
         for name, decl in (
@@ -3566,6 +3595,363 @@ class SessionStore(SQLiteStore):
                 "revision_a": (a or {}).get("revision"),
                 "revision_b": (b or {}).get("revision"),
                 "diff": diff, "changed": old_text != new_text}
+
+    # -- durable staged reviews (WP02) ---------------------------------------
+    # One data-only record per (session, review, revision): identity, base
+    # hashes, hunk ids, selection state, replacement data and lifecycle. The
+    # payload is the proposal itself and is stored UNREDACTED on purpose --
+    # replacement text must round-trip byte-exactly for a revalidated accept
+    # -- and the database is private project state, exactly like the GUI's
+    # pending-review JSON. Executable callbacks never enter it.
+
+    @staticmethod
+    def _staged_review_content(record: dict[str, Any]) -> str:
+        """Canonical JSON of a record's PROPOSAL content, for idempotency
+        compares. `expires_at` (a refreshed review window) and `revision`
+        (the authoritative row counter) are excluded: neither is a content
+        change, and a replayed revise must not append a duplicate revision
+        because of them."""
+        stable = {k: v for k, v in record.items()
+                  if k not in ("expires_at", "revision")}
+        return json.dumps(stable, sort_keys=True, ensure_ascii=False,
+                          default=str)
+
+    @classmethod
+    def _staged_review_same(cls, record: dict[str, Any],
+                            stored_json: Any) -> bool:
+        """True when a proposed record carries the same proposal content as
+        the stored record JSON (both normalized through `_staged_review_content`)."""
+        try:
+            stored = json.loads(stored_json or "{}")
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(stored, dict):
+            return False
+        return cls._staged_review_content(record) == \
+            cls._staged_review_content(stored)
+
+    @staticmethod
+    def _staged_review_rejection(reason: str, **extra: Any) -> dict[str, Any]:
+        out = {"ok": False, "status": "rejected", "reason": str(reason)}
+        out.update(extra)
+        return out
+
+    def _staged_review_row(self, session_id: str, review_id: str,
+                           revision: Any = None):
+        """One row (or the latest) for (session, review); caller holds the
+        store lock. `revision=None` means the highest revision."""
+        if revision is None:
+            row = self._conn.execute(
+                "SELECT * FROM staged_reviews"
+                " WHERE session_id = ? AND review_id = ?"
+                " ORDER BY revision DESC LIMIT 1",
+                (session_id, review_id)).fetchone()
+        else:
+            try:
+                want = int(revision)
+            except (TypeError, ValueError):
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM staged_reviews"
+                " WHERE session_id = ? AND review_id = ? AND revision = ?",
+                (session_id, review_id, want)).fetchone()
+        return row
+
+    def _staged_review_envelope(self, row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            record = json.loads(row["record_json"] or "{}")
+        except (TypeError, ValueError):
+            record = {}
+        if not isinstance(record, dict):
+            record = {}
+        decided_at = row["decided_at"]
+        return {
+            "ok": True,
+            "session_id": str(row["session_id"]),
+            "review_id": str(row["review_id"]),
+            "revision": int(row["revision"]),
+            "status": str(row["status"]),
+            "version": int(row["record_version"]),
+            "record": record,
+            "created_at": float(row["created_at"]),
+            "expires_at": float(row["expires_at"] or 0.0),
+            "updated_at": float(row["updated_at"]),
+            "decided_at": float(decided_at) if decided_at is not None else None,
+        }
+
+    @staticmethod
+    def _staged_review_record_error(record: Any, session_id: str,
+                                    review_id: str) -> dict[str, Any] | None:
+        """Reject a record that is not a durable WP02 staged-review payload.
+
+        Returns None when the record is acceptable, else the rejection dict.
+        """
+        if not isinstance(record, dict):
+            return {"ok": False, "status": "rejected",
+                    "reason": "record_must_be_an_object"}
+        version = record.get("version")
+        try:
+            version = int(version)
+        except (TypeError, ValueError):
+            version = None
+        if version != STAGED_REVIEW_SCHEMA_VERSION:
+            return {"ok": False, "status": "rejected",
+                    "reason": "unsupported_record_version",
+                    "version": version}
+        if str(record.get("review_id") or "") != str(review_id or ""):
+            return {"ok": False, "status": "rejected",
+                    "reason": "review_identity_mismatch"}
+        if str(record.get("session_id") or "") != str(session_id or ""):
+            return {"ok": False, "status": "rejected",
+                    "reason": "session_identity_mismatch"}
+        return None
+
+    def stage_staged_review(self, session_id: str, review_id: str,
+                            record: dict[str, Any], *,
+                            created_at: float | None = None,
+                            expires_at: float = 0.0) -> dict[str, Any]:
+        """Durably stage one review record (revision 1, status `pending`).
+
+        Idempotent: staging the very same content again returns the existing
+        record unchanged, so a retried process never duplicates or overwrites
+        a staged review. Staging DIFFERENT content under the same
+        (session_id, review_id) is rejected -- a replacement proposal is an
+        explicit :meth:`revise_staged_review`, never a silent re-stage.
+        """
+        sid = str(session_id or "").strip()
+        rid = str(review_id or "").strip()
+        if not sid or not rid:
+            return self._staged_review_rejection(
+                "missing_staged_review_identity")
+        if self._missing:
+            return self._staged_review_rejection("store_unavailable")
+        bad = self._staged_review_record_error(record, sid, rid)
+        if bad is not None:
+            return bad
+        now = _now()
+        stamp = float(created_at) if created_at is not None else now
+        expiry = float(expires_at or 0.0)
+        with self.write_transaction():
+            existing = self._staged_review_row(sid, rid)
+            if existing is not None:
+                if self._staged_review_same(record,
+                                            existing["record_json"]):
+                    out = self._staged_review_envelope(existing)
+                    return {**out, "ok": True, "status": "unchanged"}
+                return self._staged_review_rejection(
+                    "review_already_staged",
+                    review_id=rid, revision=int(existing["revision"]),
+                    status=str(existing["status"]))
+            self._conn.execute(
+                "INSERT INTO staged_reviews(session_id, review_id, revision,"
+                " status, record_version, record_json, created_at,"
+                " expires_at, updated_at, decided_at)"
+                " VALUES (?, ?, 1, 'pending', ?, ?, ?, ?, ?, NULL)",
+                (sid, rid, STAGED_REVIEW_SCHEMA_VERSION,
+                 json.dumps(record, sort_keys=True, ensure_ascii=False,
+                            default=str),
+                 stamp, expiry, now))
+            row = self._staged_review_row(sid, rid, 1)
+        out = self._staged_review_envelope(row)
+        return {**out, "ok": True, "status": "recorded"}
+
+    record_staged_review = stage_staged_review
+
+    def revise_staged_review(self, session_id: str, review_id: str,
+                             record: dict[str, Any], *,
+                             base_revision: int | None = None) -> dict[str, Any]:
+        """Add a new revision of a pending staged review (WP02).
+
+        History is never mutated: the previous revision keeps its record and
+        only flips to `superseded`. Optimistic concurrency mirrors
+        :meth:`revise_hunk` -- an explicit `base_revision` that is no longer
+        current is rejected (`stale_review_revision` /
+        `unknown_review_revision`). Idempotent: revising with content equal
+        to the current revision returns it unchanged instead of appending a
+        duplicate. A decided review is never revised.
+        """
+        sid = str(session_id or "").strip()
+        rid = str(review_id or "").strip()
+        if not sid or not rid:
+            return self._staged_review_rejection(
+                "missing_staged_review_identity")
+        if self._missing:
+            return self._staged_review_rejection("store_unavailable")
+        bad = self._staged_review_record_error(record, sid, rid)
+        if bad is not None:
+            return bad
+        now = _now()
+        with self.write_transaction():
+            rows = self._conn.execute(
+                "SELECT * FROM staged_reviews WHERE session_id = ?"
+                " AND review_id = ? ORDER BY revision ASC",
+                (sid, rid)).fetchall()
+            if not rows:
+                return self._staged_review_rejection("unknown_review",
+                                                     review_id=rid)
+            current = int(rows[-1]["revision"])
+            latest = rows[-1]
+            if str(latest["status"]) not in ("pending", "stale"):
+                return self._staged_review_rejection(
+                    "review_already_decided", review_id=rid,
+                    revision=current, status=str(latest["status"]))
+            if base_revision is not None:
+                try:
+                    base = int(base_revision)
+                except (TypeError, ValueError):
+                    return self._staged_review_rejection(
+                        "malformed_review_revision", review_id=rid,
+                        current_revision=current)
+                if base != current:
+                    return self._staged_review_rejection(
+                        "stale_review_revision" if base < current
+                        else "unknown_review_revision",
+                        review_id=rid, base_revision=base,
+                        revision=current)
+            if self._staged_review_same(record, latest["record_json"]):
+                out = self._staged_review_envelope(latest)
+                return {**out, "ok": True, "status": "unchanged"}
+            revision = current + 1
+            self._conn.execute(
+                "UPDATE staged_reviews SET status = 'superseded',"
+                " updated_at = ? WHERE session_id = ? AND review_id = ?"
+                " AND revision = ?",
+                (now, sid, rid, current))
+            self._conn.execute(
+                "INSERT INTO staged_reviews(session_id, review_id, revision,"
+                " status, record_version, record_json, created_at,"
+                " expires_at, updated_at, decided_at)"
+                " VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, NULL)",
+                (sid, rid, revision, STAGED_REVIEW_SCHEMA_VERSION,
+                 json.dumps(record, sort_keys=True, ensure_ascii=False,
+                            default=str),
+                 float(latest["created_at"]),
+                 float(latest["expires_at"] or 0.0), now))
+            row = self._staged_review_row(sid, rid, revision)
+        out = self._staged_review_envelope(row)
+        return {**out, "ok": True, "status": "revised"}
+
+    def get_staged_review(self, session_id: str, review_id: str, *,
+                          revision: Any = None) -> dict[str, Any] | None:
+        """One staged-review envelope (latest revision unless `revision`)."""
+        sid = str(session_id or "").strip()
+        rid = str(review_id or "").strip()
+        if self._missing or not sid or not rid:
+            return None
+        with self._lock:
+            row = self._staged_review_row(sid, rid, revision)
+            return self._staged_review_envelope(row) if row is not None \
+                else None
+
+    load_staged_review = get_staged_review
+
+    def list_staged_reviews(self, session_id: str = "", *,
+                            status: str = "",
+                            include_superseded: bool = False
+                            ) -> list[dict[str, Any]]:
+        """Staged-review envelopes, oldest first.
+
+        `session_id=""` lists every session; `status` filters one lifecycle
+        state. Superseded history rows are excluded unless explicitly asked
+        for (recovery only cares about live records).
+        """
+        if self._missing:
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        sid = str(session_id or "").strip()
+        if sid:
+            clauses.append("session_id = ?")
+            params.append(sid)
+        want = str(status or "").strip()
+        if want:
+            if want not in STAGED_REVIEW_STATUSES:
+                return []
+            clauses.append("status = ?")
+            params.append(want)
+        if not include_superseded and not want:
+            clauses.append("status != 'superseded'")
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM staged_reviews" + where
+                + " ORDER BY created_at ASC, session_id ASC, review_id ASC,"
+                  " revision ASC", tuple(params)).fetchall()
+        return [self._staged_review_envelope(row) for row in rows]
+
+    def decide_staged_review(self, session_id: str, review_id: str,
+                             status: str, *, detail: str = "",
+                             revision: Any = None,
+                             record_patch: dict[str, Any] | None = None,
+                             effect: dict[str, Any] | None = None,
+                             decided_at: float | None = None) -> dict[str, Any]:
+        """Move one staged review through its lifecycle (WP02).
+
+        Valid terminal states: `applied`, `cancelled`, `expired`, `stale`.
+        Idempotent: deciding the same terminal state again returns the
+        existing record unchanged, so a replayed accept/reject never
+        re-records or mutates history. A review already decided to a
+        DIFFERENT state is rejected (`review_already_decided`). The record
+        payload is updated in place with `record_patch` (final selection
+        state and replacement data) and the effect receipt identity, so
+        recovery can see exactly what landed without replaying it.
+        """
+        sid = str(session_id or "").strip()
+        rid = str(review_id or "").strip()
+        want = str(status or "").strip().lower()
+        if want not in _STAGED_REVIEW_DECIDED:
+            return self._staged_review_rejection("unknown_staged_review_status",
+                                                 status=status)
+        if not sid or not rid:
+            return self._staged_review_rejection(
+                "missing_staged_review_identity")
+        if self._missing:
+            return self._staged_review_rejection("store_unavailable")
+        now = _now()
+        stamp = float(decided_at) if decided_at is not None else now
+        with self.write_transaction():
+            row = self._staged_review_row(sid, rid, revision)
+            if row is None:
+                return self._staged_review_rejection("unknown_review",
+                                                     review_id=rid)
+            current = str(row["status"])
+            if current == want:
+                out = self._staged_review_envelope(row)
+                return {**out, "ok": True, "status": "unchanged"}
+            if current == "superseded":
+                return self._staged_review_rejection(
+                    "review_superseded", review_id=rid,
+                    revision=int(row["revision"]))
+            if current in _STAGED_REVIEW_DECIDED:
+                return self._staged_review_rejection(
+                    "review_already_decided", review_id=rid,
+                    revision=int(row["revision"]), status=current)
+            try:
+                record = json.loads(row["record_json"] or "{}")
+            except (TypeError, ValueError):
+                record = {}
+            if not isinstance(record, dict):
+                record = {}
+            if isinstance(record_patch, dict):
+                record.update(copy.deepcopy(record_patch))
+            record["status"] = want
+            record["detail"] = str(detail or "")
+            record["decided_at"] = stamp
+            if effect is not None:
+                record["effect"] = copy.deepcopy(effect)
+            self._conn.execute(
+                "UPDATE staged_reviews SET status = ?, record_json = ?,"
+                " updated_at = ?, decided_at = ?"
+                " WHERE session_id = ? AND review_id = ? AND revision = ?",
+                (want,
+                 json.dumps(record, sort_keys=True, ensure_ascii=False,
+                            default=str),
+                 now, stamp, sid, rid, int(row["revision"])))
+            row = self._staged_review_row(sid, rid, int(row["revision"]))
+        out = self._staged_review_envelope(row)
+        return {**out, "ok": True, "status": "decided"}
+
+    resolve_staged_review = decide_staged_review
 
     def switch_branch(self, session_id: str, branch_name: str) -> BranchRecord:
         sid = str(session_id or "")
