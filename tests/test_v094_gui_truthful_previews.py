@@ -152,7 +152,7 @@ def test_playwright_selected_preview_matches_wp02_and_written_file(gui, page, tm
     check([1])
     page.click("#acceptReviewBtn")
     page.wait_for_selector(".badge-out.applied")
-    assert (tmp_path / "example.txt").read_text() == expected
+    assert (tmp_path / "example.txt").read_text(encoding="utf-8") == expected
     check([1])
 
 
@@ -176,7 +176,7 @@ def test_playwright_prefill_replace_and_validate_before_save(gui, page):
     assert model.input_value() == "other:7b"
     form.locator("button.primary").click()
     page.wait_for_selector(".settings-modal .prow-name")
-    assert tomllib.loads(gui.cfg_path.read_text())["profiles"]["default"]["model"] == "other:7b"
+    assert tomllib.loads(gui.cfg_path.read_text(encoding="utf-8"))["profiles"]["default"]["model"] == "other:7b"
 
 
 def test_playwright_mcp_edit_refresh_and_late_test_results(gui, page):

@@ -337,7 +337,8 @@ def test_tui_external_write_choices_and_blocked_path(tmp_path, monkeypatch):
     finally:
         sess_w.close()
 
-    # Blocked path hides [w] and refuses `w`
+    # WP11: protected host paths are refused outright before any TUI prompt,
+    # grant, or Always-Allow consideration (~/.ssh/config can never prompt).
     ssh_target = Path.home() / ".ssh" / "config"
     out_blk = io.StringIO()
     sess_blk = TuiSession(proj, Config(), client=_FakeClient(), headless=True,
@@ -350,11 +351,16 @@ def test_tui_external_write_choices_and_blocked_path(tmp_path, monkeypatch):
             always_allow_blocked=True,
             always_allow_block_reason="SSH keys/config")
         assert allowed is False
-        assert msg == security.DENIED_MESSAGE
+        assert msg.startswith("ERROR:")
+        assert "protected system path" in msg
+        assert "refused outright" in msg
         rendered_blk = out_blk.getvalue()
         assert "[w]" not in rendered_blk
-        assert "SSH keys/config" in rendered_blk
+        assert "Permission Required" not in rendered_blk
         assert str(ssh_target) not in sess_blk._external_write_allows
+        assert str(ssh_target) not in sess_blk._session_allows
+        persisted_after = security.load_trusted_external_write_roots(proj)
+        assert [p.resolve() for p in persisted_after] == [ext.resolve()]
     finally:
         sess_blk.close()
 

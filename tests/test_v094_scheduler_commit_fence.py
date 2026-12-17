@@ -140,7 +140,7 @@ def test_cancel_during_general_worker_fences_late_patchback(tmp_path):
     assert "sub-1" in res.cancelled_children
     assert not subprocess.check_output(
         ["git", "branch", "--list", "pedacito/sub-*"], cwd=root,
-        text=True).strip()
+        text=True, encoding="utf-8").strip()
 
 
 def test_scheduler_rejects_cross_file_semantic_coupling_before_parent(tmp_path):
@@ -179,7 +179,7 @@ def test_scheduler_rejects_cross_file_semantic_coupling_before_parent(tmp_path):
     assert any(k == "subagent_conflict" for k, _ in events)
     assert not subprocess.check_output(
         ["git", "branch", "--list", "pedacito/sub-*"], cwd=root,
-        text=True).strip()
+        text=True, encoding="utf-8").strip()
 
 
 def test_scheduler_rejects_duplicate_definitions_and_lost_route_handler(
@@ -406,7 +406,8 @@ def test_remove_recorded_worktree_reclaims_only_provably_dead_owner(tmp_path):
         assert ok, detail
         assert not dead.path.exists()
         assert dead.branch not in subprocess.check_output(
-            ["git", "branch", "--list"], cwd=root, text=True)
+            ["git", "branch", "--list"], cwd=root, text=True,
+            encoding="utf-8")
     finally:
         worktree.remove_session_worktree(live, force=True, delete_branch=True)
 
@@ -511,7 +512,8 @@ def test_startup_recovery_reclaims_abandoned_owned_resources_only(tmp_path):
     try:
         assert not orphan.path.exists()
         assert orphan_branch not in subprocess.check_output(
-            ["git", "branch", "--list"], cwd=root, text=True)
+            ["git", "branch", "--list"], cwd=root, text=True,
+            encoding="utf-8")
         assert active.path.exists()
         assert unrelated.exists() and (unrelated / "notes.txt").exists()
         held = {l["session_id"] for l in mgr.snapshot()["active_leases"]}
@@ -555,6 +557,6 @@ def test_cross_process_lease_recovery_never_steals_live_owner(tmp_path):
     reclaimed = lease.reclaim_stale()
     assert any(r["lease_file"] == "dead.lease" for r in reclaimed)
     assert not any(r["lease_file"] == rec_path.name for r in reclaimed)
-    assert json.loads((lease_dir / "dead.lease").read_text()) == {}
-    assert json.loads((lease_dir / rec_path.name).read_text())["token"] == tok
+    assert json.loads((lease_dir / "dead.lease").read_text(encoding="utf-8")) == {}
+    assert json.loads((lease_dir / rec_path.name).read_text(encoding="utf-8"))["token"] == tok
     live.release(tok)

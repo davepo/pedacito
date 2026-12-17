@@ -42,7 +42,8 @@ def test_restart_invalid_preflight_never_acknowledged(gui, monkeypatch):  # noqa
 
 def test_scratchpad_voice_uses_user_settings(gui):  # noqa: F811
     gui.cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    gui.cfg_path.write_text('voice_backend = "off"\nvoice_model = "tiny"\n')
+    gui.cfg_path.write_text('voice_backend = "off"\nvoice_model = "tiny"\n',
+                            encoding="utf-8")
     assert server.STATE.root is None
     status, voice = gui.get("/api/voice/status")
     assert status == 200 and not voice["available"]
