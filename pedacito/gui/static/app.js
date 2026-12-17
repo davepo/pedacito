@@ -2540,7 +2540,7 @@ function ProfileSelect(props) {
   const profiles = org.ordered;
   const defName = peek ? peek.default : s.default_profile;
   const active = S.ui.pendingProfile !== null ? S.ui.pendingProfile
-    : (s.profile && s.profile !== defName ? s.profile : '');
+    : (s.profile_request || (s.profile && s.profile !== defName ? s.profile : ''));
   const availability = peek ? {} : (S.profile_availability || {});
   const optionFor = (p) => {
     const model = (s.profile_models || {})[p] || '';
@@ -2578,7 +2578,7 @@ function ProfileSelect(props) {
     <select id="profile" ref=${ref} title=${active || defName || PDC.t('gui.profile', null, 'Profile')}
             disabled=${!!props.busy && !!s.root}
             onchange=${(e) => props.onChange(e.target.value)}>
-      <option value="">(default${defName ? ': ' + defName : ''})</option>
+      <option value="">(${PDC.t('gui.profile.default', null, 'default')}${defName ? ': ' + defName : ''})</option>
       ${renderGroup(PDC.t('settings.profiles.group.local', null, 'Local'), org.groups.local)}
       ${renderGroup(PDC.t('settings.profiles.group.hosted', null, 'Hosted'), org.groups.hosted)}
       ${renderGroup(PDC.t('settings.profiles.group.image', null, 'Image Generators'), org.groups.image)}
@@ -2661,12 +2661,10 @@ function TopBar() {
   const activeProf = s.profile || s.default_profile || '';
   const profOffline = ((S.profile_availability || {})[activeProf] === 'offline');
   const lw = s.lease_wait || null;
-  const sessionProfiles = s.profiles || [];
   const activeCal = (s.calibration || {})[activeProf] || {};
   const activeHosted = !!activeCal.is_hosted;
   const activeImage = !!activeCal.is_image_model;
   const eng = s.engine || {};
-  const teleVisible = Boolean((s.root && s.telemetry && s.telemetry.context_tokens) || s.job || (s.llm_call && s.llm_call.started));
   const rawPhase = eng.phase || (j ? 'gather' : 'idle');
   const termStatus = (!j && (rawPhase === 'done' || s.terminal_status || RT.lastEndedJob))
     ? resolveTerminalStatus(s, null)
@@ -2760,23 +2758,25 @@ function TopBar() {
                   onClick=${openPalette}>\u2318K</button>
           <button id="runnerDrawerBtn" title=${PDC.t('gui.runner.btn_title', null, 'Open streaming Command Runner / Terminal drawer')}
                   disabled=${!s.root} onClick=${openRunnerDrawer}>\u25B6 ${PDC.t('gui.runner.btn', null, 'Runner')}</button>
-          <button id="alertToggleBtn" class=${S.ui.webAlerts ? 'on' : ''}
-                  aria-pressed=${S.ui.webAlerts ? 'true' : 'false'}
-                  title=${PDC.t('gui.alerts.btn_title', null, 'Toggle desktop/tab attention alerts when runs finish or await permission')}
-                  onClick=${toggleWebAlerts}>\uD83D\uDD14</button>
           <button id="gitBtn" title=${PDC.t('gui.git_title', null, 'guided git: stage, secret-scan and commit locally; draft a pull request (Pedacito never pushes)')}
                   disabled=${!s.root} onClick=${openGitDialog}>\u2387 ${PDC.t('gui.git', null, 'Git')}</button>
           <button id="checkpointsBtn" title=${PDC.t('gui.checkpoints_title', null, 'time-travel: inspect, diff, restore or branch from any checkpoint')}
                   disabled=${!s.root} onClick=${openCheckpointsDialog}>\u23F1 ${PDC.t('gui.checkpoints', null, 'Checkpoints / Undo')}</button>
-          <button id="rulesBtn" title=${PDC.t('gui.rules_title', null, 'edit persistent project rules (.pedacito/rules.md) applied to every Task, Auto and Refine call')}
-                  onClick=${openRulesDialog}>\uD83D\uDCDC ${PDC.t('gui.rules', null, 'Rules')}</button>
           <button id="serversBtn" title=${PDC.t('gui.servers_title', null, 'live VRAM/RAM and local model-server lifecycle')}
                   onClick=${() => serversDialog()}>${PDC.t('gui.servers', null, 'Servers')}</button>
           <button id="agentsBtn" title=${PDC.t('gui.agents_title', null, 'live view of background and daemon sessions: attach, steer, cancel, open diff')}
                   onClick=${() => agentsDialog()}>${PDC.t('gui.agents', null, 'Agents')}</button>
-          <button id="benchBtn" title=${PDC.t('gui.benchmarks_title', null, 'run a diagnostic benchmark against a configured profile')} onClick=${() => openBenchmarks()}>\u25A6 ${PDC.t('gui.benchmarks', null, 'Benchmarks')}</button>
-          <button id="arenaBtn" title=${PDC.t('gui.arena_title', null, 'compare two models on one prompt in isolated sandboxes, then apply the winner')}
-                  disabled=${!s.root} onClick=${() => openArena()}>\u2694 ${PDC.t('gui.arena', null, 'Arena')}</button>
+          <${Menu} button=${html`<button id="toolsMenuBtn" aria-haspopup="menu">${PDC.t('gui.more', null, 'More')} ▾</button>`}>
+            <button role="menuitem" id="alertToggleBtn" class=${S.ui.webAlerts ? 'on' : ''}
+                    aria-pressed=${S.ui.webAlerts ? 'true' : 'false'}
+                    title=${PDC.t('gui.alerts.btn_title', null, 'Toggle desktop/tab attention alerts when runs finish or await permission')}
+                    onClick=${toggleWebAlerts}>\uD83D\uDD14 ${PDC.t('gui.alerts.btn_title', null, 'Toggle desktop alerts')}</button>
+            <button role="menuitem" id="rulesBtn" title=${PDC.t('gui.rules_title', null, 'edit persistent project rules (.pedacito/rules.md) applied to every Task, Auto and Refine call')}
+                    onClick=${openRulesDialog}>\uD83D\uDCDC ${PDC.t('gui.rules', null, 'Rules')}</button>
+            <button role="menuitem" id="benchBtn" title=${PDC.t('gui.benchmarks_title', null, 'run a diagnostic benchmark against a configured profile')} onClick=${() => openBenchmarks()}>\u25A6 ${PDC.t('gui.benchmarks', null, 'Benchmarks')}</button>
+            <button role="menuitem" id="arenaBtn" title=${PDC.t('gui.arena_title', null, 'compare two models on one prompt in isolated sandboxes, then apply the winner')}
+                    disabled=${!s.root} onClick=${() => openArena()}>\u2694 ${PDC.t('gui.arena', null, 'Arena')}</button>
+          <//>
           <button id="settingsBtn" title=${PDC.t('gui.settings_title', null, 'profiles and settings')} onClick=${() => callSettings()}>\u2699 ${PDC.t('gui.settings', null, 'Settings')}</button>
           <button id="themeBtn" title=${PDC.t('gui.theme_title', null, 'theme manager and custom color editor')}
                   onClick=${() => openThemeManager()}>\uD83C\uDFA8 ${PDC.t('gui.theme', null, 'Theme')}</button>
@@ -2795,9 +2795,9 @@ function TopBar() {
         </div>
       </div>
       <div class="tb-row" id="tbRow2">
-        <label class="tb-label" for="profile">${PDC.t('gui.profile', null, 'Profile')}</label>
+        <label class="tb-label" for="profile" title=${PDC.t('gui.session.profile_title', null, 'Per-tab profile; the saved default is unchanged.')}>${s.root && !peekOn ? PDC.t('gui.session.tab_profile', null, 'Tab profile') : PDC.t('gui.profile', null, 'Profile')}</label>
         <${ProfileSelect} busy=${j} peek=${peekOn ? S.peek : null}
-                          onChange=${(name) => switchProfile(name)} />
+                          onChange=${(name) => s.root && !peekOn && S.activeSessionId !== GUI_DEFAULT_SESSION ? switchSessionProfile(name) : switchProfile(name)} />
         ${profOffline ? html`<span class="chip warn" id="profileOfflineBadge" title=${PDC.t('gui.profile_offline_title', null, 'The server for this profile is currently unreachable; start it anytime.')}>\u26A0 ${PDC.t('gui.offline', null, 'offline')}</span>` : null}
         <${ThinkingSelect} busy=${j} />
         ${lw ? html`<span class="chip lease-wait" id="leaseWaitPill"
@@ -2805,30 +2805,12 @@ function TopBar() {
           <i class="dot busy"></i>
           <b>Queued: waiting for GPU lease held by ${lw.holder_session_id || lw.holder_model || 'another session'}</b>
         </span>` : null}
-        ${sessionProfiles.length ? (() => {
-          const org = PDC.organizeProfiles(s);
-          const tabGrp = (lbl, list) => (!list.length ? null : html`
-            <optgroup label=${lbl}>${list.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}</optgroup>`);
-          return html`
-          <label class="chip sess-profile" id="sessProfileChip"
-                 title=${PDC.t('gui.session.profile_title', null, 'Per-session profile override: this tab runs its own profile without changing your saved config or other tabs.')}>
-            <span class="muted small-text">Tab</span>
-            <select value=${s.profile || ''} disabled=${!!j}
-                    onchange=${(e) => switchSessionProfile(e.target.value)}>
-              <option value="">(default)</option>
-              ${tabGrp(PDC.t('settings.profiles.group.local', null, 'Local'), org.groups.local)}
-              ${tabGrp(PDC.t('settings.profiles.group.hosted', null, 'Hosted'), org.groups.hosted)}
-              ${tabGrp(PDC.t('settings.profiles.group.image', null, 'Image Generators'), org.groups.image)}
-            </select>
-          </label>`;
-        })() : null}
         <span class="chip" id="modelChip"
               title=${(s.model_status || PDC.t('gui.model_check_title', null, 'click to check the model server')) + (s.base_url ? '\n' + s.base_url : '') + (s.context_tokens ? '\nwindow ' + PDC.fmtInt(s.context_tokens) + ' tokens (' + s.context_origin + ')' : '') + (s.auto_tune ? '\nauto-tune: timeout ' + Number(s.timeout || 0).toFixed(0) + 's, max_concurrency ' + (s.max_concurrency || 0) + '\ncontext: ' + ((s.tuning_sources || {}).context_tokens || s.context_origin || 'default') : '')}
               onClick=${() => { if (s.root && !j) checkModel(); }}>
           <i class=${'dot ' + (j ? 'busy' : s.model_ok === true ? 'ok' : s.model_ok === false ? 'bad' : 'idle')}></i>
           <b>${s.needs_setup ? PDC.t('gui.no_model', null, 'no model selected') : (s.model || (s.root ? '\u2014' : PDC.t('gui.no_model', null, 'no model selected')))}</b>
         </span>
-        <${HardwareBadge} />
         ${!S.statusLoaded ? html`<span class="chip" id="workspaceChip" aria-live="polite">
           <b>${PDC.t('gui.opening_workspace', null, 'Opening workspace\u2026')}</b>
         </span>` : !s.root ? html`<span class="chip" id="workspaceChip"
@@ -2858,19 +2840,6 @@ function TopBar() {
             ${indexed ? html`<span class="muted small-text">${PDC.fmtInt(s.index_files)} ${PDC.t('gui.files_unit', null, 'files')} \u00B7 ${PDC.fmtInt(s.index_chunks)} ${PDC.t('gui.units', null, 'units')}</span>` : null}
             <i class="reidx" aria-hidden="true">\u21BB</i>
           </button>
-          ${(s.cache_ttl && s.cache_ttl.state && s.cache_ttl.state !== 'local') ? html`
-            <span class="chip" id="costTtlChip" title=${'hosted prompt-cache TTL and live session spend'
-              + (s.subagent_cost_usd ? ' (subagents $' + Number(s.subagent_cost_usd).toFixed(4) + ')' : '')}>
-              <b>${'\u23F1 ' + s.cache_ttl.state
-                + (s.cache_ttl.remaining_s > 0 ? ' ' + Math.round(s.cache_ttl.remaining_s) + 's' : '')
-                + ' \u00B7 $' + Number(s.session_cost_usd || 0).toFixed(4)}</b>
-            </span>` : null}
-          ${(!teleVisible && s.usage && s.usage.calls) ? html`
-            <span class="chip" id="usageChip" title=${'model usage this session (' + Math.round(s.usage.seconds) + 's)'}>
-              <b>${s.usage.calls + ' ' + PDC.t('gui.calls', null, 'calls') + ' \u00B7 ' + PDC.fmtTokens(s.usage.tokens_in) + ' in / ' + PDC.fmtTokens(s.usage.tokens_out) + ' out'
-                + (s.usage.cache_hit ? ' \u00B7 cache ' + Math.round(s.usage.cache_hit * 100) + '%' : '')
-                + (s.usage.cost ? ' \u00B7 $' + Number(s.usage.cost).toFixed(4) : '')}</b>
-            </span>` : null}
           <span class=${'phase ' + phase} id="phaseChip"
                 title=${PDC.t('gui.engine_phase', null, 'engine phase')}>${phaseName}</span>
         </div>
@@ -3168,7 +3137,7 @@ function App() {
         </aside>
       </div>
       </main>
-      <${TelemetryBar} />
+      <${TelemetryBar}><${HardwareBadge} /><//>
       <nav id="mobileTabs" role="tablist"
            onKeyDown=${(e) => handleTablistKeyDown(e)}>
         <button role="tab" aria-selected=${S.ui.view === 'chat' ? 'true' : 'false'}
