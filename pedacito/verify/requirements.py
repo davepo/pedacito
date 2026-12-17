@@ -1205,6 +1205,100 @@ def strip_handoff_context(text: str) -> str:
     return t
 
 
+# WP06 (R10): the harness prepends HISTORICAL transcript text above the
+# current task -- `checkpoint.render`'s "PRIOR CONVERSATION ..." block (ask
+# --continue / chat --resume / TUI resume), the SessionStore handoff payload
+# behind the same header, and `memory.handoff_prompt`'s "CONSOLIDATED
+# SESSION HANDOFF" compact seed. Mining that text as current user
+# instructions turned a stale prior task into phantom requirements, phantom
+# coverage clauses and follow-ups that did not belong to this task.
+# `checkpoint.render` wraps its block in the explicit markers below so the
+# provenance is machine-readable; the bare-header forms are recognised too.
+# Keep these marker strings in sync with `pedacito.checkpoint`.
+PRIOR_CONTEXT_START = "<!-- pedacito:prior-context:start -->"
+PRIOR_CONTEXT_END = "<!-- pedacito:prior-context:end -->"
+
+_PRIOR_CONTEXT_START_RE = re.compile(
+    r"<!--\s*pedacito:prior-context:start\s*-->", re.IGNORECASE)
+_PRIOR_CONTEXT_END_RE = re.compile(
+    r"<!--\s*pedacito:prior-context:end\s*-->", re.IGNORECASE)
+# A bare prior-context header: the checkpoint/session-store "PRIOR
+# CONVERSATION ..." line and the consolidated-handoff seeds (including the
+# clean-slate "ARCHIVED" variant). Anchored to its own line so user prose
+# that merely mentions the words stays untouched.
+_PRIOR_CONTEXT_HEAD_RE = re.compile(
+    r"(?m)^[ \t]*(?:PRIOR CONVERSATION\b|"
+    r"CONSOLIDATED SESSION HANDOFF(?: ARCHIVED)?\b)[^\n]*",
+    re.IGNORECASE)
+
+
+def _split_prior_regions(text: str) -> tuple[str, list[str]]:
+    """Split `text` into (current text, prior-context regions).
+
+    A delimited block runs from its start marker to its end marker; an
+    unterminated block (a truncation ate the end marker) is cut up to the
+    next NEW/CURRENT/TASK marker or the end. A bare header region runs from
+    the header line up to the next task marker (the current task that
+    follows it) or the end of the text. Every removed region is returned in
+    order so the caller can keep the prior-context source separate."""
+    t = text or ""
+    prior: list[str] = []
+    while True:
+        m = _PRIOR_CONTEXT_START_RE.search(t)
+        if m is None:
+            break
+        em = _PRIOR_CONTEXT_END_RE.search(t, m.end())
+        if em is not None:
+            prior.append(t[m.start():em.end()])
+            t = t[:m.start()] + t[em.end():]
+            continue
+        rest = t[m.end():]
+        marker = _TASK_MARKER_RE.search(rest)
+        cut = m.end() + marker.start() if marker is not None else len(t)
+        prior.append(t[m.start():cut])
+        t = t[:m.start()] + t[cut:]
+    while True:
+        m = _PRIOR_CONTEXT_HEAD_RE.search(t)
+        if m is None:
+            break
+        rest = t[m.end():]
+        marker = _TASK_MARKER_RE.search(rest)
+        cut = m.end() + marker.start() if marker is not None else len(t)
+        prior.append(t[m.start():cut])
+        t = t[:m.start()] + t[cut:]
+    return t, prior
+
+
+def strip_prior_conversation_context(text: str) -> str:
+    """Remove harness-injected prior-context blocks from a task before any
+    requirement/coverage mining (WP06 / R10).
+
+    Removes every delimited ``<!-- pedacito:prior-context:start --> ...
+    <!-- pedacito:prior-context:end -->`` block and every bare
+    ``PRIOR CONVERSATION ...`` / ``CONSOLIDATED SESSION HANDOFF ...`` header
+    region (the header and everything up to the next NEW/CURRENT/TASK marker
+    or the end of the text). The user's own clauses are never touched, and
+    text carrying no prior-context marker comes back byte-identical."""
+    return _split_prior_regions(text or "")[0]
+
+
+def split_task_sources(task: str) -> tuple[str, str]:
+    """The WP06 provenance split: ``(current_task, prior_context)``.
+
+    `current_task` is the only text requirement mining and coverage may read
+    as the user's CURRENT instruction: prior-context blocks/regions removed,
+    and when a NEW/CURRENT/TASK marker separates them, only the segment
+    after the LAST marker -- exactly what `_requirements_from_task` mines.
+    `prior_context` is the historical transcript text the harness injected
+    (delimited blocks and bare-header regions joined in order), or "" when
+    the task carries none. A plain task comes back as ``(task.strip(), "")``."""
+    raw = task or ""
+    cleaned, prior = _split_prior_regions(raw)
+    segments = re.split(r"\n(?:NEW TASK|CURRENT TASK|TASK)\n", cleaned)
+    current = segments[-1].strip() if segments else ""
+    return current, "\n\n".join(part for part in prior if part.strip())
+
+
 # R-102 / F-03c / F-11: the campaign repair loop feeds gate / review-packet /
 # autopsy prose back into the executor's task ("Repair instructions (fix these
 # before anything else):" + the gate's reasons, or a full REVIEW PACKET
@@ -1533,6 +1627,11 @@ def _requirements_from_task(task: str, limit: int = 16) -> list[Requirement]:
     # R1-NEW-05: injected creation guidance and pasted crash tracebacks are
     # scaffolding/tool transcripts, not user-authored requirement clauses.
     task = strip_injected_task_scaffolding(task)
+    # WP06 (R10): the harness-injected prior transcript ("PRIOR CONVERSATION"
+    # resume context, consolidated session handoff) is HISTORY of earlier
+    # sessions, never a current user instruction: strip it before the task
+    # marker split so a stale prior task can never become R1 of this task.
+    task = strip_prior_conversation_context(task)
     text = re.split(r"\n(?:NEW TASK|CURRENT TASK|TASK)\n", task or "")[-1].strip()
     if not text:
         return []
@@ -1991,9 +2090,23 @@ class RequirementTracker:
                  worktree_path: str = "", worktree_branch: str = "",
                  workspace_revision: Any = None, root_task: Any = None,
                  criteria: Any = None, criteria_version: int = 0,
-                 criteria_versions: Any = None):
+                 criteria_versions: Any = None, prior_context: Any = None):
         self.task = task or ""
+        # WP06 (R10): the provenance split keeps the harness-injected prior
+        # transcript ("PRIOR CONVERSATION" resume context, consolidated
+        # session handoff) OUT of the mined ledger: `current_task` is the
+        # only source the requirements are read from, `prior_context` is
+        # carried separately as background. An explicitly supplied
+        # `prior_context` (e.g. carried over from a checkpoint record) wins
+        # over the one embedded in the task text.
+        self.current_task, self.prior_context = split_task_sources(self.task)
+        if prior_context is not None:
+            self.prior_context = str(prior_context)
         self.items = _requirements_from_task(self.task, limit)
+        # WP06 (R05): explicit outstanding obligations -- obligations
+        # recorded from prior context / checkpoints that the continuation
+        # must still honour, kept separate from the current-task ledger.
+        self._recorded_obligations: list[dict[str, Any]] = []
         # Normalised file tokens named by the task (used to satisfy generic
         # file-read requirements on a successful read, R1-NEW-02).
         self.task_files = {fileio.path_key(t)
@@ -2399,6 +2512,9 @@ class RequirementTracker:
             "version": 1,
             "task": self.task,
             "items": [r.to_dict() for r in self.items],
+            "prior_context": self.prior_context,
+            "outstanding_obligations":
+                copy.deepcopy(self._recorded_obligations),
             "workspace_revision": copy.deepcopy(self.workspace_revision),
             "root_task_id": self.root_task_id,
             "attempt_id": int(self.attempt_id),
@@ -2439,6 +2555,16 @@ class RequirementTracker:
                 for item in data.get("requirements") or ()
                 if isinstance(item, dict)
             ]
+        # WP06: restore the provenance split and the explicit outstanding
+        # obligations recorded from prior context / checkpoints.
+        prior = data.get("prior_context")
+        if isinstance(prior, str) and prior:
+            tracker.prior_context = prior
+        raw_obligations = data.get("outstanding_obligations")
+        if isinstance(raw_obligations, list) and raw_obligations:
+            tracker._recorded_obligations = [
+                copy.deepcopy(row) for row in raw_obligations
+                if isinstance(row, dict)]
         if data.get("root_task") not in (None, {}, ""):
             tracker.attach_root_task(data.get("root_task"))
         if not tracker.task and tracker.root_task is not None:
@@ -2590,6 +2716,120 @@ class RequirementTracker:
 
     verification_ledger = requirement_ledger
     status_projection = requirement_ledger
+
+    # ---- WP06 (R05): explicit outstanding obligations ---------------------
+    # The two-phase completion/repair status must be derived from obligations
+    # that actually remain outstanding -- not from a reply that merely claims
+    # the work is done. The tracker keeps them explicit: every current-task
+    # requirement that has not reached its final verified state, plus every
+    # obligation recorded from prior context / checkpoints that is not
+    # resolved.
+
+    def _obligation_rows(self, obligations: Any, *,
+                         source: str) -> list[dict[str, Any]]:
+        """Normalise recorded obligations (dicts or plain strings) into rows."""
+        if isinstance(obligations, (str, dict, Requirement)):
+            obligations = [obligations]
+        rows: list[dict[str, Any]] = []
+        for item in list(obligations or ()):
+            if isinstance(item, Requirement):
+                item = {"text": item.text, "requirement_id": item.req_id,
+                        "state": item.state}
+            if isinstance(item, str):
+                item = {"text": item}
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text") or item.get("requirement")
+                       or item.get("description") or "").strip()
+            if not text:
+                continue
+            oid = str(item.get("obligation_id") or item.get("id")
+                      or item.get("requirement_id") or "").strip()
+            rows.append({
+                "obligation_id": oid or (
+                    "PO%d" % (len(self._recorded_obligations) + len(rows) + 1)),
+                "source": str(item.get("source") or source),
+                "requirement_id": str(item.get("requirement_id") or ""),
+                "text": text,
+                "state": str(item.get("state") or ""),
+                "verification_status":
+                    str(item.get("verification_status") or ""),
+                "resolved": bool(item.get("resolved", False)),
+                "resolution_note": str(item.get("resolution_note") or ""),
+                "resolved_at": str(item.get("resolved_at") or ""),
+            })
+        return rows
+
+    def record_outstanding_obligations(self, obligations: Any, *,
+                                       source: str = "prior_context") \
+            -> list[dict[str, Any]]:
+        """Record explicit outstanding obligations (WP06 / R05): requirement
+        rows carried over from a prior session / checkpoint that the current
+        run must still honour. Accepts dicts, `Requirement` objects or plain
+        strings; rows merge by ``obligation_id`` (a re-record updates the row
+        in place). Returns a snapshot of every recorded row."""
+        for row in self._obligation_rows(obligations, source=source):
+            for existing in self._recorded_obligations:
+                if existing.get("obligation_id") == row["obligation_id"]:
+                    existing.update(copy.deepcopy(row))
+                    break
+            else:
+                self._recorded_obligations.append(copy.deepcopy(row))
+        return copy.deepcopy(self._recorded_obligations)
+
+    record_obligations = record_outstanding_obligations
+
+    def resolve_outstanding_obligation(self, obligation_id: Any, *,
+                                       resolved: bool = True,
+                                       note: str = "") -> bool:
+        """Mark one recorded obligation resolved (accepted/verified by the
+        continuation). Returns True when a row matched."""
+        oid = str(obligation_id or "").strip()
+        if not oid:
+            return False
+        for row in self._recorded_obligations:
+            if str(row.get("obligation_id") or "") == oid:
+                row["resolved"] = bool(resolved)
+                row["resolution_note"] = str(note or "")
+                row["resolved_at"] = _iso_now() if resolved else ""
+                return True
+        return False
+
+    def outstanding_obligations(self) -> list[dict[str, Any]]:
+        """The explicit outstanding obligations of this run (WP06 / R05).
+
+        Every requirement of the CURRENT task that has not reached its final
+        verified state (an obligation the success derivation must still see),
+        followed by every recorded prior-context obligation that is not
+        resolved. Constraint clauses never appear: they are satisfied by not
+        violating them, and are always final. Each row carries its `source`
+        so a caller can tell a current-task gap from a carried-over one."""
+        rows: list[dict[str, Any]] = []
+        for req in self.items:
+            if req.kind == "constraint" or req.final:
+                continue
+            rows.append({
+                "obligation_id": req.req_id or "O%d" % (len(rows) + 1),
+                "source": "current_task",
+                "requirement_id": req.req_id,
+                "text": req.text,
+                "kind": req.kind,
+                "state": req.state,
+                "verification_status": req.verification_status,
+                "implemented": req.implemented,
+                "tested": bool(req.tested),
+                "verified": req.verified,
+                "blocked": req.blocked,
+                "blocked_reason": req.blocked_reason,
+                "resolved": False,
+            })
+        for row in self._recorded_obligations:
+            if row.get("resolved"):
+                continue
+            copied = copy.deepcopy(row)
+            copied.setdefault("source", "prior_context")
+            rows.append(copied)
+        return rows
 
     def unmet(self, states=(REQ_UNLOCATED, REQ_LOCATED)) -> list[Requirement]:
         return [r for r in self.items if r.state in states]
@@ -3536,9 +3776,18 @@ def clean_task_for_coverage(task: str) -> str:
     # repair loop injected is never a coverage requirement. Strip it before the
     # meta-instruction pass collapses the blank line that anchors its lead-in.
     text = strip_review_packet_context(text)
+    # WP06 (R10): the harness-injected prior transcript (PRIOR CONVERSATION /
+    # consolidated session handoff) is prior context, never the current task.
+    text = strip_prior_conversation_context(text)
     marker = "\nCURRENT TASK\n"
+    new_task_marker = "\nNEW TASK\n"
     if marker in text:
         text = text.split(marker, 1)[1]
+    elif new_task_marker in text:
+        # The ask/chat/TUI resume path prepends the prior context above
+        # "\nNEW TASK\n": the current task is the segment after the LAST
+        # marker, exactly as _requirements_from_task mines it.
+        text = text.rsplit(new_task_marker, 1)[1]
     text = strip_injected_task_scaffolding(text)
     cut = len(text)
     for m in _HARNESS_MARKERS:

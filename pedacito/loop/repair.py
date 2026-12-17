@@ -1599,6 +1599,10 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                     or _svc._lang_gates_enabled(cfg))
     if not (tests_wanted or gates_wanted):
         _svc._note_tests_not_run(root, cfg, task)
+        # WP06 (R05): still ground the closing status in the tracker's
+        # accepted requirements -- verification being off means "no evidence
+        # either way", never "green".
+        _emit_two_phase_close(root, cfg, agent, results, None, collect)
         return results, reply, None, False
     from .. import verify as verify_mod
 
@@ -2417,7 +2421,185 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             "failed assertion, or a loop that never ends) after the repair "
             "rounds; the edits apply but the code does not work")
     _svc._note_lesson_run(root, cfg, lesson_kinds, injected)
+    # WP06 (R05): the ladder's closing status is grounded in the tracker's
+    # accepted requirements and the verification verdict -- never in the
+    # reply's own claim of completion. The per-attempt necessary-vs-no-op
+    # distinction is emitted by repair_from_findings as `repair_status`.
+    _emit_two_phase_close(root, cfg, agent, results, tests_ok, collect)
     return results, reply, tests_ok, preexisting_only
+
+# ---------------------------------------------------------------------------
+# WP06 (R05): two-phase result truth -- the completion/repair status of a
+# two-phase run is derived from what actually landed (accepted effects) and
+# what was actually verified (the tracker's accepted requirements and their
+# verification verdict), never from a reply that merely claims the work is
+# done. A repair attempt that produced nothing is judged against the same
+# obligations: a NECESSARY repair that failed is a real failure; an
+# UNNECESSARY no-op after completion is not -- the run stays complete.
+# ---------------------------------------------------------------------------
+
+TWO_PHASE_STATUS_COMPLETE = "complete"
+TWO_PHASE_STATUS_VERIFICATION_FAILED = "verification_failed"
+TWO_PHASE_STATUS_OUTSTANDING = "outstanding"
+TWO_PHASE_STATUS_REPAIR_FAILED = "repair_failed"
+TWO_PHASE_STATUS_NOOP_AFTER_COMPLETION = "no_op_after_completion"
+
+TWO_PHASE_STATUSES = (
+    TWO_PHASE_STATUS_COMPLETE,
+    TWO_PHASE_STATUS_VERIFICATION_FAILED,
+    TWO_PHASE_STATUS_OUTSTANDING,
+    TWO_PHASE_STATUS_REPAIR_FAILED,
+    TWO_PHASE_STATUS_NOOP_AFTER_COMPLETION,
+)
+
+
+def _accepted_effect_files(results) -> list[str]:
+    """The files an edit Result actually landed (the accepted effects)."""
+    out: list[str] = []
+    for r in results or ():
+        if not getattr(r, "ok", False):
+            continue
+        rel = fileio_norm(getattr(r, "file", "") or "")
+        if rel and rel not in out:
+            out.append(rel)
+    return out
+
+
+def two_phase_result_truth(*, tracker=None, results=(), obligations=None,
+                           repair_attempted: bool = False,
+                           repair_succeeded: bool = False,
+                           tests_ok: bool | None = None,
+                           error_findings=()) -> dict:
+    """Ground one two-phase run's completion/repair status (WP06 / R05).
+
+    Success is derived from what actually landed and what was actually
+    verified: the tracker's outstanding obligations (every current-task
+    requirement that has not reached its final verified state, plus any
+    recorded prior-context obligation still open) and the verification
+    verdict -- never from a reply that claims the work is done.
+
+    A repair attempt that produced nothing is judged against those same
+    obligations:
+
+    - obligations outstanding -> the repair was NECESSARY and it FAILED
+      (``repair_failed``, not ok);
+    - nothing outstanding -> the attempt was an UNNECESSARY no-op after
+      completion (``no_op_after_completion``, ok): the run stays complete
+      and the failed attempt is not a task failure.
+
+    ``obligations`` overrides the tracker's ``outstanding_obligations()``
+    (e.g. a carried-over checkpoint list). ``tests_ok`` / ``error_findings``
+    supply the verification dimension: ``None`` / empty means "no
+    verification evidence either way", never "green". The returned dict is
+    JSON-safe for the event stream."""
+    if obligations is None:
+        getter = getattr(tracker, "outstanding_obligations", None)
+        outstanding = list(getter()) if callable(getter) else []
+    else:
+        outstanding = [o for o in (obligations or ()) if o]
+    accepted = _accepted_effect_files(results)
+    verification_red = (bool(tests_ok is False)
+                        or any(getattr(f, "severity", "") == "error"
+                               for f in (error_findings or ())))
+    necessary = bool(outstanding)
+    rows: list[dict] = []
+    for ob in outstanding:
+        if isinstance(ob, dict):
+            rows.append({
+                "obligation_id": str(ob.get("obligation_id") or ""),
+                "text": str(ob.get("text") or ""),
+                "source": str(ob.get("source") or ""),
+                "state": str(ob.get("state") or ""),
+            })
+        else:
+            rows.append({"obligation_id": "", "text": str(ob),
+                         "source": "", "state": ""})
+    if repair_attempted and not repair_succeeded:
+        if necessary:
+            status = TWO_PHASE_STATUS_REPAIR_FAILED
+            ok = False
+            reason = (f"necessary repair failed: {len(outstanding)} "
+                      "obligation(s) remain outstanding and the repair "
+                      "attempt produced no accepted fix")
+        else:
+            status = TWO_PHASE_STATUS_NOOP_AFTER_COMPLETION
+            ok = True
+            reason = ("unnecessary no-op after completion: every obligation "
+                      "is already accepted and verified; the failed attempt "
+                      "changed nothing and the run stays complete")
+    elif necessary:
+        status = TWO_PHASE_STATUS_OUTSTANDING
+        ok = False
+        reason = (f"{len(outstanding)} obligation(s) not yet accepted and "
+                  "verified")
+    elif verification_red:
+        status = TWO_PHASE_STATUS_VERIFICATION_FAILED
+        ok = False
+        reason = ("obligations accepted, but verification is red: success "
+                  "requires accepted requirements AND verification")
+    else:
+        status = TWO_PHASE_STATUS_COMPLETE
+        ok = True
+        reason = ("success: every obligation accepted and verified, "
+                  "verification not red")
+    return {
+        "status": status,
+        "ok": ok,
+        "necessary": necessary,
+        "verification_red": verification_red,
+        "accepted_effects": accepted,
+        "outstanding_count": len(outstanding),
+        "outstanding_obligations": rows,
+        "reason": reason,
+    }
+
+
+def _emit_repair_status(agent, truth: dict, *,
+                        event: str = "repair_status") -> None:
+    """Best-effort grounded-status event (WP06): telemetry must never sink a
+    run, and an agent without an emit hook simply skips it."""
+    emit = getattr(agent, "_emit", None)
+    if not callable(emit):
+        return
+    try:
+        emit(event, **truth)
+    except Exception:
+        pass
+
+
+def _emit_two_phase_close(root, cfg, agent, results, tests_ok,
+                          collect) -> None:
+    """The two-phase ladder's closing status (WP06 / R05), grounded in the
+    tracker's accepted requirements and the verification verdict -- never in
+    the reply's own claim of completion. Best-effort: telemetry never sinks
+    a run."""
+    try:
+        truth = two_phase_result_truth(
+            tracker=getattr(agent, "requirements", None),
+            results=results,
+            tests_ok=tests_ok,
+            error_findings=list(collect or ()),
+        )
+        events_mod.get(root, cfg).emit(
+            "two_phase_status",
+            status=truth["status"], ok=truth["ok"],
+            necessary=truth["necessary"],
+            verification_red=truth["verification_red"],
+            accepted_effects=truth["accepted_effects"],
+            outstanding_count=truth["outstanding_count"],
+            reason=truth["reason"])
+    except Exception:
+        pass
+
+
+def _repair_truth(agent, results, *, repair_attempted: bool,
+                  repair_succeeded: bool) -> dict:
+    """The grounded status of one repair attempt against the run's tracker."""
+    return two_phase_result_truth(
+        tracker=getattr(agent, "requirements", None),
+        results=results, repair_attempted=repair_attempted,
+        repair_succeeded=repair_succeeded)
+
 
 def collapse_repair_turns(agent, messages: list[dict], prefix_index: int,
                            *, receipt: str = "",
@@ -2469,6 +2651,10 @@ def repair_from_findings(agent, task: str, reply: str, errors,
     the task's own DRAFT, before any test ran) passes False."""
     from .. import verify as verify_mod
     if agent._task_budget_exceeded("gate repair"):
+        # WP06 (R05): the budget skipped the repair; the status is still
+        # grounded in the obligations that remain outstanding.
+        _emit_repair_status(agent, _repair_truth(
+            agent, results, repair_attempted=False, repair_succeeded=False))
         return ""
 
     v2_on = bool(getattr(getattr(agent, "cfg", None), "failure_recovery_v2", False))
@@ -2483,6 +2669,14 @@ def repair_from_findings(agent, task: str, reply: str, errors,
             ),
             cfg=agent.cfg,
         )
+        attempt = should_attempt_repair(cls)
+        if not attempt:
+            # WP06 (R05): ground the fail-closed verdict FIRST -- the repair
+            # status says whether a repair was even necessary -- so
+            # failure_classified stays the last event of the verdict.
+            _emit_repair_status(agent, _repair_truth(
+                agent, results, repair_attempted=False,
+                repair_succeeded=False))
         if hasattr(agent, "_emit"):
             try:
                 agent._emit(
@@ -2495,7 +2689,7 @@ def repair_from_findings(agent, task: str, reply: str, errors,
                 )
             except Exception:
                 pass
-        if not should_attempt_repair(cls):
+        if not attempt:
             print(
                 f"  [repair: fail closed ({cls.failure_class} -> "
                 f"{cls.bounded_action}); {cls.reason}]",
@@ -2568,10 +2762,17 @@ def repair_from_findings(agent, task: str, reply: str, errors,
     except LLMError as e:
         print("  [repair: re-ask failed (%s); failing checks remain]"
               % type(e).__name__, file=sys.stderr)
+        # WP06 (R05): a re-ask that died is a FAILED attempt -- the status
+        # says whether it was necessary (obligations outstanding) or an
+        # unnecessary no-op after completion.
+        _emit_repair_status(agent, _repair_truth(
+            agent, results, repair_attempted=True, repair_succeeded=False))
         return ""
     if not parse_edits(new):
         print("  [repair: re-ask produced no usable fix; failing checks "
               "remain]", file=sys.stderr)
+        _emit_repair_status(agent, _repair_truth(
+            agent, results, repair_attempted=True, repair_succeeded=False))
         return ""
     agent._collapse_repair_turns(msgs, repair_prefix, clean_reply=new,
                                 reason="repair accepted after "
@@ -2584,6 +2785,8 @@ def repair_from_findings(agent, task: str, reply: str, errors,
         # broken are exempt: that is deterministic proof the file
         # contradicts the current code, not a red assertion to game.
         agent._arm_repair_test_lock(task, _svc._gate_flagged_files(errors))
+    _emit_repair_status(agent, _repair_truth(
+        agent, results, repair_attempted=True, repair_succeeded=True))
     return new
 
 def arm_repair_test_lock(agent, task: str, exempt=()) -> None:
