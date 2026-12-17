@@ -339,6 +339,7 @@ def _session_summary_dict(s) -> dict:
         "git_branch": s.git_branch,
         "pr_url": s.pr_url,
         "status": _resolve_session_status(s.session_id, meta),
+        "review_ref": str((meta or {}).get("review_ref") or ""),
         **_subagent_meta_fields(meta),
     }
 
@@ -711,6 +712,9 @@ def _sessions_open(sid: str, body: dict):
         code = 404 if "no such session" in str(result.get("detail") or "") \
             else 400
         return code, result
+    if STATE.review is not None and not STATE.review.outcome:
+        result["review"] = STATE.review_meta_brief()
+        result["status"] = "waiting_review"
     return 200, result
 
 def _sessions_fork(sid: str, body: dict):

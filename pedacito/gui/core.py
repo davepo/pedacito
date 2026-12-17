@@ -28,12 +28,13 @@ import time
 import tomllib
 import uuid
 from collections import deque
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from .. import config as config_mod
+from .. import checkpoints, config as config_mod
 from .. import fileio
 from .. import i18n
 from .. import review as review_mod
@@ -491,6 +492,7 @@ def read_thread_file(path):
             "session_store_branch": str(data.get("session_store_branch") or ""),
             "mirrored_max_id": mirrored_max_id,
             "last_turn_failure": last_turn_failure,
+            "review_ref": str(data.get("review_ref") or ""),
             "messages": messages}
 
 
@@ -962,31 +964,156 @@ class Job:
         self.lock_root = None
 
 
-class Review:
+class Review(review_mod.StagedReview):
     """A set of proposed file changes waiting for the user's decision.
 
     `done` is set when a job thread is blocked on the answer (the loop's
     review step); a deferred review has no waiter and applies directly."""
 
     def __init__(self, rid: int, task: str, diffs: list, writer,
-                 on_discard=None, partial_ok: bool = True, clause_texts=None):
+                 on_discard=None, partial_ok: bool = True, clause_texts=None,
+                 *, session_id="", review_id="", thread_id="", root=None,
+                 loop_checkpoint=False):
+        super().__init__(
+            review_id=review_id or "rev_" + uuid.uuid4().hex,
+            session_id=session_id, task=task, diffs=diffs, writer=writer,
+            on_discard=on_discard, partial_ok=partial_ok,
+            clause_texts=dict(clause_texts or {}), created_at=time.time())
         self.id = rid
-        self.task = task
-        self.diffs = diffs
-        self.writer = writer
-        self.on_discard = on_discard
-        self.partial_ok = partial_ok
-        self.outcome = ""           # "", "applied", "cancelled", "timeout"
-        self.detail = ""
-        self.done = threading.Event()
-        self.edits: dict[str, str] = {}
-        self.mid = 0                # the chat message announcing this review
-        self.created = time.time()
-        # R8 provenance: clause id -> text for the legend, and the clause ids
-        # a partial accept left unaccepted (filled by decide_review).
-        self.clause_texts: dict[str, str] = dict(clause_texts or {})
-        self.unaccepted: list[str] = []
-        self.accepted_hunks: dict[str, list[int]] = {}
+        self.created = self.created_at
+        self.thread_id = thread_id
+        self.root = root
+        self.loop_checkpoint = loop_checkpoint
+        self.preimages: dict[str, list] = {}
+        self.root_task_id = ""
+
+
+class _GuiReviewQueue(review_mod.ReviewQueue):
+    """The queue id and legacy int id must address the very same proposal.
+
+    Run selection once, under the state's apply lock, rather than first
+    editing a queue copy and then passing indices to a different writer.
+    """
+
+    def __init__(self, state):
+        super().__init__(state.session_id)
+        self.state = state
+
+    def bind(self, rv: Review) -> None:
+        with self._lock:
+            self._reviews[rv.review_id] = rv
+
+    def stage(self, *, ttl_s=None, **kwargs):
+        if self.state.root is None:
+            return super().stage(ttl_s=ttl_s, **kwargs)
+        rv = self.state.stage_review(kwargs)
+        rv.expires_at = rv.created_at + (
+            self.default_ttl_s if ttl_s is None else max(0.0, float(ttl_s)))
+        if callable(self.listener):
+            self.listener(rv)
+        return rv
+
+    def decide(self, review_id, action, *, files=None, accepted_hunks=None):
+        rv = self.get(review_id)
+        if not isinstance(rv, Review):
+            return super().decide(review_id, action, files=files,
+                                  accepted_hunks=accepted_hunks)
+        if self.state.review is not rv:
+            return False, "This review is no longer active."
+        if rv.expires_at and time.time() >= rv.expires_at:
+            self.state.decide_review(rv.id, "reject", None)
+            return False, "This review expired; stage it again."
+        return self.state.decide_review(rv.id, action, files, accepted_hunks)
+
+
+def _review_path(ref: str) -> Path:
+    # The project thread is untrusted. Only an opaque id can point into
+    # private user state; proposals (including hand edits) are never in chat.
+    if not re.fullmatch(r"rev_[0-9a-f]{32}", ref):
+        raise ValueError("invalid pending review reference")
+    return config_mod.USER_STATE_DIR / "gui" / "reviews" / (ref + ".json")
+
+
+def _review_image(root: Path, rel: str) -> tuple[Path, bytes | None]:
+    p = Path(rel).expanduser()
+    path = p.resolve() if p.is_absolute() else security.resolve_safe_path(root, rel)
+    if security.is_sensitive_path(path):
+        raise ValueError("sensitive review target")
+    try:
+        return path, path.read_bytes()
+    except FileNotFoundError:
+        return path, None
+
+
+def _image_pin(path: Path, raw: bytes | None) -> list:
+    # FileDiff.sha hashes normalized text, conflating absent and empty
+    # files. Pin exact bytes and resolved target as well (including BOM/EOL).
+    return [str(path), hashlib.sha256(raw).hexdigest() if raw is not None else None]
+
+
+def _pin_review(rv: Review) -> None:
+    rv.preimages.clear()
+    if rv.root is None or rv.on_discard is not None:
+        return
+    for fd in rv.diffs:
+        for rel in (fd.rel, *fd.renames_from):
+            try:
+                rv.preimages[rel] = _image_pin(*_review_image(rv.root, rel))
+            except (security.SecurityError, OSError, ValueError):
+                # An unreadable baseline must fail closed until explicit reload.
+                continue
+
+
+def _checked_review_images(rv: Review) -> dict:
+    """Validate the entire selected batch before any writer or permission."""
+    images = {}
+    if rv.root is None or rv.on_discard is not None:
+        return images
+    for fd in rv.diffs:
+        for rel in (fd.rel, *fd.renames_from):
+            path, raw = _review_image(rv.root, rel)
+            stale = rv.preimages.get(rel) != _image_pin(path, raw)
+            if rel == fd.rel:
+                text = fileio.read_text(path) if raw is not None else ""
+                sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                stale |= sha != (fd.sha or hashlib.sha256(b"").hexdigest())
+            if stale:
+                raise ValueError(f"{rel} changed on disk")
+            if path.is_relative_to(rv.root):
+                images[rel] = (path, raw)
+    return images
+
+
+def _record_review_effects(rv: Review, images: dict) -> None:
+    """Own only selected paths that the successful writer actually changed."""
+    effects = []
+    for rel, (path, before) in images.items():
+        target, after = _review_image(rv.root, rel)
+        if path != target:
+            raise ValueError(f"{rel} changed target during acceptance")
+        if before == after:
+            continue
+        effects.append({
+            "path": path.relative_to(rv.root).as_posix(),
+            "before": before, "after": after,
+            "sequence": len(effects) + 1,
+            "metadata": {"review_id": rv.review_id, "session_id": rv.session_id,
+                         "thread_id": rv.thread_id, "edited": rel in rv.edits,
+                         "accepted_hunks": rv.accepted_hunks.get(rel)},
+        })
+    ctx = checkpoints._peek_active_effect_run(rv.root) or {}
+    identity = dict(acceptance_type="review", acceptance_id=rv.review_id,
+                    root_task_id=rv.root_task_id,
+                    task_id=ctx.get("task_id") or rv.review_id,
+                    run_id=ctx.get("run_id") or rv.review_id)
+    if rv.loop_checkpoint:
+        # execute_step._review records the post-run checkpoint on wake.
+        # WP00 binds these pre-recorded effects to it by active run id.
+        checkpoints.record_accepted_effects(rv.root, effects, **identity)
+    else:
+        # A deferred/reopened review has no waiting loop to checkpoint it.
+        checkpoints.create_checkpoint(rv.root, "review: GUI sign-off",
+                                      accepted_effects=effects, **identity)
 
 
 def before_text(fd) -> str:
@@ -1122,6 +1249,8 @@ def _disk_text_and_sha(root: Path | None, rel: str) -> tuple[str, str, bool]:
                 target = p.resolve()
     except (security.SecurityError, OSError, ValueError):
         return "", "", False
+    if security.is_sensitive_path(target):
+        return "", "", False
     try:
         text, _ = fileio.read(target, errors="replace")
     except FileNotFoundError:
@@ -1138,8 +1267,6 @@ def _reload_diffs_from_disk(diffs: list, edits: dict[str, str],
     without throwing away the staged review."""
     reloaded: list[str] = []
     for fd in diffs:
-        if getattr(fd, "removed_source", False):
-            continue
         disk_text, disk_sha, ok = _disk_text_and_sha(root, fd.rel)
         if not ok:
             continue
@@ -1152,7 +1279,7 @@ def _reload_diffs_from_disk(diffs: list, edits: dict[str, str],
         fd.rows = rows
         fd.added = added
         fd.removed = removed
-        fd.hunks = hunks
+        fd.hunks = [] if fd.removed_source else hunks
         fd.hunk_selection = None
     return reloaded
 
@@ -1587,23 +1714,20 @@ class State:
         self.threads: dict[str, dict] = {}
         self.thread_id = ""
         self._thread_io = threading.Lock()
+        self._thread_save_error = None
         self._mirror_lock = threading.Lock()
         self._last_thread_save = 0.0
         self._deferred_global_threads = False
+        self.review: Review | None = None
+        # Avoid reusing another thread's or a previous process's int id.
+        self._rid = uuid.uuid4().int & ((1 << 48) - 1)
+        self.apply_lock = threading.Lock()
         if load_global_threads:
             self._load_threads()
         else:
             rec = self._new_thread_locked()
             self.threads[rec["id"]] = rec
             self._attach_thread(rec)
-
-        self.review: Review | None = None
-        self._rid = 0
-        self.apply_lock = threading.Lock()
-        # D9: every GUI session owns a review queue; /api/review* can route by
-        # (session_id, review_id) while the legacy `review`/int-id flow keeps
-        # working unchanged.
-        self.review_queue = review_mod.ReviewQueue(self.session_id)
 
         # Live Permission Broker: a gated tool call (web fetch,
         # pip install, unapproved shell command, sensitive file read) parks
@@ -1837,6 +1961,7 @@ class State:
                 rec = self._new_thread_locked()
                 self.threads[rec["id"]] = rec
                 self._attach_thread(rec)
+        self._recover_review()
 
     def apply_index(self, idx) -> None:
         """Refresh the reported index metadata after `STATE.idx` changed.
@@ -2482,6 +2607,11 @@ class State:
                     }
                 new_msgs.append(msg)
 
+            # The store mirrors user/assistant turns, not the review card.
+            if target_rec.get("review_ref"):
+                for card in target_rec["messages"]:
+                    if card.get("role") == "review" and not card.get("outcome"):
+                        new_msgs.append(dict(card, id=len(new_msgs) + 1))
             target_rec["messages"][:] = new_msgs
             if title and not target_rec.get("title_custom"):
                 target_rec["title"] = thread_title_from(title) or title[:THREAD_TITLE_CHARS]
@@ -2504,6 +2634,7 @@ class State:
                     pass
             imported = len(new_msgs)
             out_tid = target_rec["id"]
+        self._recover_review()
         self.bus.publish("msgs_clear")
         self.save_active_thread(force=True)
         self.bus.publish("status")
@@ -2540,6 +2671,11 @@ class State:
         """Point the live transcript at a thread record. Caller holds `self.lock`."""
         self.thread_id = rec["id"]
         self.messages = rec["messages"]
+        self.review_queue = rec.get("_review_queue") or _GuiReviewQueue(self)
+        rec["_review_queue"] = self.review_queue
+        self.review = rec.get("_review")
+        if self.review is not None:
+            self.review.mid = self._review_message_id(self.review.id)
         self._mid = max((m.get("id", 0) for m in self.messages), default=0)
         self._msg_revs = {
             int(m.get("id", 0) or 0): 1
@@ -2576,6 +2712,7 @@ class State:
                 rec = self._new_thread_locked()
                 self.threads[rec["id"]] = rec
                 self._attach_thread(rec)
+        self._recover_review()
 
     def _snapshot_thread_locked(self, rec: dict) -> dict:
         """Take a fast raw snapshot of a thread record under `self.lock` with
@@ -2600,6 +2737,7 @@ class State:
             "session_store_branch": str(rec.get("session_store_branch") or ""),
             "mirrored_max_id": int(rec.get("mirrored_max_id") or 0),
             "last_turn_failure": failure,
+            "review_ref": rec.get("review_ref", ""),
             "raw_messages": raw_msgs,
         }
 
@@ -2646,6 +2784,7 @@ class State:
             "session_store_id": snap["session_store_id"],
             "session_store_branch": snap.get("session_store_branch", ""),
             "mirrored_max_id": snap["mirrored_max_id"],
+            "review_ref": snap["review_ref"],
             "last_turn_failure": _scrub_thread_value(failure, root)
                 if failure is not None else None,
             "messages": msgs,
@@ -2679,8 +2818,14 @@ class State:
                     path,
                     json.dumps(payload, ensure_ascii=False, indent=1).encode(
                         "utf-8"))
+                self._thread_save_error = None
             except OSError as exc:
-                sys.stderr.write("[gui] could not save thread %s: %s\n" % (path, exc))
+                # Atomic writes use a new random temporary filename each
+                # time. Report once per failure episode, still retry every save.
+                key = (path, type(exc), exc.errno, exc.strerror or str(exc))
+                if key != self._thread_save_error:
+                    self._thread_save_error = key
+                    sys.stderr.write("[gui] could not save thread %s: %s\n" % (path, exc))
 
     def save_active_thread(self, force: bool = False) -> None:
         """Persist the active thread to `<root>/.pedacito/gui/threads/<id>.json`,
@@ -2923,6 +3068,7 @@ class State:
             if rec is None:
                 return False
             self._attach_thread(rec)
+        self._recover_review()
         self.bus.publish("msgs_clear")
         self.bus.publish("status")
         return True
@@ -2957,6 +3103,7 @@ class State:
                     sys.stderr.write("[gui] could not delete thread %s: %s\n"
                                      % (path, exc))
         if was_active:
+            self._recover_review()
             self.bus.publish("msgs_clear")
         self.bus.publish("status")
         return True
@@ -3044,6 +3191,9 @@ class State:
         with self.lock:
             root = self.root
             rec = self.threads.get(self.thread_id)
+            ref = (rec or {}).get("review_ref", "")
+            if ref and norm in ("running", "done", "idle"):
+                norm = "waiting_review"
             sid = (
                 str(rec.get("session_store_id") or "")
                 if isinstance(rec, dict)
@@ -3054,7 +3204,8 @@ class State:
         try:
             from .. import session_store
             with session_store.SessionStore(root) as store:
-                store.update_session_metadata(sid, {"last_status": norm})
+                store.update_session_metadata(
+                    sid, {"last_status": norm, "review_ref": ref})
         except Exception as exc:
             logger.debug(
                 "Could not persist session status %r for %s: %s",
@@ -3108,6 +3259,7 @@ class State:
 
     def end_job(self, job: Job, error: str = "") -> None:
         settled = ""
+        pending = bool(self.review_queue.pending_reviews())
         with self.lock:
             job.active = False
             job.done_event.set()
@@ -3126,11 +3278,14 @@ class State:
             if not job.terminal_status:
                 job.terminal_status = ("cancelled" if job.cancelled
                                        else "failed" if error else "success")
+            pending = pending or bool(self.review and not self.review.outcome)
+            if pending and job.terminal_status == "success":
+                job.terminal_status = "waiting_review"
             self.last_job_error = str(error or "")
             # A nonzero Auto exit (W089) is a failed run even with no error
             # string: the tab badge and attention state must never call it done.
             self.last_job_done = (
-                not error and not job.cancelled
+                not pending and not error and not job.cancelled
                 and job.terminal_status not in ("failed", "blocked", "partial"))
             self.last_job_terminal_status = job.terminal_status
             job_budget_mode = str(getattr(job, "budget_mode", "") or "")
@@ -3140,11 +3295,13 @@ class State:
                     getattr(job, "receipt_path", "") or "")
             self.updated_at = time.time()
             if job.kind in RUN_KINDS:
-                self.phase = "done"    # the panel keeps the finished run's feed
+                self.phase = "waiting_review" if pending else "done"
                 self.run_allow.clear()
             if job.kind == "new" and job.project_root:
                 self.new_project_root = job.project_root
-            if self.rate_limit and job.terminal_status == "blocked":
+            if pending:
+                settled = "waiting_review"
+            elif self.rate_limit and job.terminal_status == "blocked":
                 settled = "paused_rate_limit"
             elif job.cancelled or job.terminal_status == "cancelled":
                 settled = "stopped"
@@ -4650,6 +4807,93 @@ class State:
 
     # --- review -------------------------------------------------------------
 
+    def _review_message_id(self, rid):
+        # Thread JSON renumbers message ids on load (and after truncation).
+        return next((m["id"] for m in reversed(self.messages)
+                     if m.get("role") == "review" and m.get("review_id") == rid), 0)
+
+    def _save_review(self, rv: Review) -> None:
+        """Persist data, never a writer, a permission grant or a decision."""
+        if rv.root is None or rv.on_discard is not None:
+            # Post-build keep/discard callbacks have already changed disk;
+            # they cannot safely be replayed as ordinary proposed writes.
+            return
+        with self.lock:
+            rec = self.threads.get(rv.thread_id)
+            if rec is None or rv.outcome:
+                return
+            sid = rec.get("session_store_id", "")
+        try:
+            data = {
+                "version": 1, "pending": True, "review_id": rv.review_id,
+                "id": rv.id, "root": str(rv.root), "session_id": rv.session_id,
+                "thread_id": rv.thread_id, "session_store_id": sid,
+                "root_task_id": rv.root_task_id, "preimages": rv.preimages,
+                "task": rv.task, "partial_ok": rv.partial_ok,
+                "clause_texts": rv.clause_texts, "edited": list(rv.edits),
+                "diffs": [asdict(fd) for fd in rv.diffs],
+            }
+            fileio.write_bytes(_review_path(rv.review_id),
+                               json.dumps(data).encode("utf-8"), mode=0o600)
+        except (OSError, TypeError, ValueError) as exc:
+            logger.warning("Could not save pending review %s: %s", rv.review_id, exc)
+            return
+        with self.lock:
+            rec["review_ref"] = rv.review_id
+        self.save_active_thread(force=True)
+
+    def _recover_review(self) -> None:
+        """Reattach only this session's pending proposal, without rebasing it."""
+        with self.lock:
+            rec = self.threads.get(self.thread_id) or {}
+            ref = rec.get("review_ref")
+            if not ref or self.root is None or self.review is not None:
+                return
+            root = self.root
+            sid = rec.get("session_store_id", "")
+        try:
+            root = Path(root).resolve()
+            data = json.loads(_review_path(ref).read_text(encoding="utf-8"))
+            if (data["version"] != 1 or data["pending"] is not True
+                    or data["review_id"] != ref or data["root"] != str(root)
+                    or data["session_id"] != self.session_id
+                    or data["thread_id"] != rec["id"]
+                    or data["session_store_id"] != sid):
+                return
+            diffs = []
+            for item in data["diffs"]:
+                item["rows"] = [review_mod.Row(**row) for row in item["rows"]]
+                item["hunks"] = [review_mod.Hunk(**h) for h in item["hunks"]]
+                fd = review_mod.FileDiff(**item)
+                if review_mod.is_sensitive_diff(fd):
+                    raise ValueError("sensitive review path")
+                diffs.append(fd)
+
+            def writer():
+                backup = (workspace.new_backup_dir(root, unique=True)
+                          if getattr(self.cfg, "backup", True) else None)
+                return review_mod.write_files(root, diffs, backup)
+
+            rv = Review(int(data["id"]), data["task"], diffs, writer,
+                        partial_ok=data["partial_ok"], clause_texts=data["clause_texts"],
+                        session_id=self.session_id, thread_id=rec["id"],
+                        review_id=ref, root=root)
+            rv.root_task_id = data["root_task_id"]
+            rv.preimages = dict(data["preimages"])
+            rv.edits = {fd.rel: fd.after_text for fd in diffs if fd.rel in data["edited"]}
+        except _GUI_CORE_ERRORS as exc:
+            logger.warning("Cannot reopen pending review %s: %s", ref, exc)
+            return
+        with self.lock:
+            if self.threads.get(self.thread_id) is not rec or rec.get("review_ref") != ref:
+                return
+            rv.mid = self._review_message_id(rv.id)
+            self._rid = max(self._rid, rv.id)
+            self.review = rec["_review"] = rv
+            self.review_queue.bind(rv)
+            self.last_job_done = False
+        self.bus.publish("review", id=rv.id)
+
     def stage_review(self, rv_args: dict) -> Review:
         # Publish the transcript before exposing `self.review`. A polling
         # client treats "review is pending" as "the transcript already says
@@ -4659,16 +4903,27 @@ class State:
         rv_args = dict(rv_args or {})
         # D10: secret/credential files never reach the review page, the JSON
         # preview or the write step.
-        rv_args["diffs"] = review_mod.filter_sensitive_diffs(
-            rv_args.get("diffs") or [])
+        diffs = rv_args.get("diffs") or []
+        # Preserve the list captured by the loop writer even when filtering.
+        diffs[:] = review_mod.filter_sensitive_diffs(diffs)
         # WP-8103: collapse canonical-path duplicates (./a.py vs a.py) with
         # their hunks merged in order, so the page shows one entry per file
         # and the sign-off writes the union of every hunk exactly once.
         rv_args["diffs"], dup_errors = review_mod.dedupe_review_diffs(
-            rv_args["diffs"])
+            diffs)
+        self._ensure_threads_loaded()
         with self.lock:
+            if self.review is not None and not self.review.outcome:
+                raise ValueError("Resolve the pending review before staging another.")
             self._rid += 1
-            rv = Review(self._rid, **rv_args)
+            rv = Review(self._rid, session_id=self.session_id,
+                        thread_id=self.thread_id, **rv_args)
+            root = self.root
+        if root is not None:
+            rv.root = Path(root).resolve()
+            ctx = checkpoints._peek_active_effect_run(rv.root) or {}
+            rv.root_task_id = str(ctx.get("root_task_id") or "")
+            _pin_review(rv)
         n = len([d for d in rv.diffs if not d.removed_source])
         total_h = sum(len(getattr(d, "hunks", ()) or ())
                       for d in rv.diffs if not d.removed_source)
@@ -4680,9 +4935,15 @@ class State:
         self.add_message("assistant",
                          f"Staged changes across {n} file(s) for review.",
                          kind="review_staged", review_id=rv.id, files=n)
-        with self.lock:
-            self.review = rv
-        self._persist_session_status("waiting_review")
+        with self.apply_lock:
+            with self.lock:
+                if rv.thread_id != self.thread_id or root != self.root:
+                    raise RuntimeError("The active thread changed during review staging.")
+                self.review = self.threads[self.thread_id]["_review"] = rv
+                self.review_queue.bind(rv)
+                self.last_job_done = False
+            self._save_review(rv)
+            self._persist_session_status("waiting_review")
         self.bus.publish("review", id=rv.id)
         return rv
 
@@ -4692,7 +4953,8 @@ class State:
             if rv is None:
                 return None
             return {
-                "id": rv.id, "task": rv.task, "outcome": rv.outcome,
+                "id": rv.id, "review_id": rv.review_id,
+                "task": rv.task, "outcome": rv.outcome,
                 "detail": rv.detail, "partial_ok": rv.partial_ok,
                 "pending": not rv.outcome,
                 "clause_texts": rv.clause_texts,
@@ -4735,41 +4997,31 @@ class State:
     def review_rediff(self, rid: int, rel: str, text: str) -> dict | None:
         """Store the user's hand-edited version of a proposed file and return
         its diff against the original."""
-        with self.lock:
-            rv = self.review
-            if rv is None or rv.id != rid or rv.outcome or not rv.partial_ok:
-                return None
-            fd = self._find_diff(rv, rel)
-            if fd is None or fd.removed_source:
-                return None
-            before = before_text(fd)
-            text = text.replace("\r\n", "\n")
-            rv.edits[rel] = text
-        rows, added, removed, hunks = review_mod.build_diff(before, text)
-        with self.lock:
-            fd.rows, fd.added, fd.removed = rows, added, removed
-            fd.after_text = text
-            fd.hunks = hunks
-            # A hand edit re-segments the file: any earlier hunk selection
-            # referred to the old segmentation and is dropped.
-            fd.hunk_selection = None
-        return {"rel": rel, "rows": pack_rows(rows), "after": text,
-                "added": added, "removed": removed, "message": fd.message,
-                "hunks": pack_hunks(hunks)}
+        with self.apply_lock:
+            with self.lock:
+                rv = self.review
+                if rv is None or rv.id != rid:
+                    return None
+                out = staged_review_rediff(rv, rel, text)
+            if out:
+                self._save_review(rv)
+            return out
 
     def review_reload(self, rid: int) -> dict | None:
         """Re-read target files from disk and recompute the staged review's
         diffs and SHA baselines so external-edit conflicts can be resolved."""
-        with self.lock:
-            rv = self.review
-            root = self.root
-            if rv is None or rv.id != rid or rv.outcome:
-                return None
-            diffs = list(rv.diffs)
-            edits = dict(rv.edits)
-        reloaded = _reload_diffs_from_disk(diffs, edits, root)
-        with self.lock:
+        with self.apply_lock:
+            with self.lock:
+                rv = self.review
+                if rv is None or rv.id != rid or rv.outcome:
+                    return None
+            old = rv.preimages.copy()
+            reloaded = _reload_diffs_from_disk(rv.diffs, rv.edits, rv.root)
+            _pin_review(rv)
+            reloaded.extend(rel for rel, pin in rv.preimages.items()
+                            if old.get(rel) != pin and rel not in reloaded)
             rv.accepted_hunks = {}
+            self._save_review(rv)
         self.bus.publish("review", id=rv.id)
         return {"review": self.review_meta(rv), "reloaded_files": reloaded}
 
@@ -4831,12 +5083,22 @@ class State:
                 rv = self.review
                 if rv is None or rv.id != rid or rv.outcome:
                     return False, "This review is no longer valid."
-            if action == "reject":
+                root = self.root
+                # Legacy in-memory Review instances have no binding. All GUI
+                # staged and recovered reviews carry the full owner tuple.
+                if rv.thread_id and (rv.thread_id != self.thread_id
+                                     or rv.session_id != self.session_id):
+                    return False, "This review belongs to another session or thread."
+            if rv.thread_id and rv.root != (Path(root).resolve() if root is not None else None):
+                return False, "This review belongs to another project."
+            if action in ("reject", "cancel", "discard"):
                 self._finish_review(rv, "cancelled", "No files were changed.",
                                     discard=True)
                 self.add_message("assistant", "Rejected staged changes",
                                  kind="review_rejected", review_id=rv.id)
                 return True, rv.detail
+            if action != "apply":
+                return False, "An explicit apply or reject decision is required."
             hmap = accepted_hunks if isinstance(accepted_hunks, dict) else {}
             # DAT-01: capture the staged diffs and hunk bookkeeping BEFORE any
             # mutation, so a failed writer can always restore them (a partial
@@ -4888,12 +5150,15 @@ class State:
 
             if rv.partial_ok and (files is not None or hmap):
                 keep = (set(files) if files is not None
-                        else {d.rel for d in rv.diffs if not d.removed_source}) | set(hmap)
+                        else {d.rel for d in rv.diffs if not d.removed_source})
                 with self.lock:
                     all_clauses = {c for d in rv.diffs if not d.removed_source
                                    for c in getattr(d, "clauses", ())}
-                    kept = [d for d in rv.diffs
-                            if d.removed_source or d.rel in keep]
+                    kept = [d for d in rv.diffs if not d.removed_source
+                            and d.rel in keep and hmap.get(d.rel) != []]
+                    sources = {src for d in kept for src in getattr(d, "renames_from", ())}
+                    kept.extend(d for d in rv.diffs if d.removed_source
+                                and (rv.root is None or d.rel in sources))
                     if not any(not d.removed_source for d in kept):
                         return False, ("Select at least one file or hunk to accept."
                                        if hmap else
@@ -4937,6 +5202,35 @@ class State:
                 for d in rv.diffs:
                     if d.rel in rv.edits:
                         d.after_text = rv.edits[d.rel]
+            try:
+                images = _checked_review_images(rv)
+            except (security.SecurityError, ValueError, OSError) as exc:
+                _restore_review()
+                return False, (f"Not written: review preimage conflict: {exc}. "
+                               "Reload the review and inspect the new diff before applying.")
+            capture = bool(images and getattr(self.cfg, "checkpoints", True))
+            if capture and (not rv.loop_checkpoint
+                            or not checkpoints._peek_active_effect_run(rv.root)):
+                try:
+                    checkpoints.acquire_pre_run_checkpoint(
+                        rv.root, "before GUI review", root_task_id=rv.root_task_id)
+                except checkpoints.CheckpointRequiredError as exc:
+                    _restore_review()
+                    return False, str(exc)
+
+            def _write_selected():
+                # The explicit ledger below replaces WP00's generic fileio
+                # hooks; recording both breaks the undo pre/post image chain.
+                guard = (checkpoints._suppress_effect_capture() if capture
+                         else contextlib.nullcontext())
+                try:
+                    with guard:
+                        selected = [d.rel for d in rv.diffs if not d.removed_source]
+                        return review_mod._call_staged_writer(
+                            rv.writer, rv.diffs, selected, rv.accepted_hunks)
+                except Exception as exc:
+                    return False, f"Review write failed: {exc}"
+
             # B3 (P0): an external (out-of-root) file staged for review must
             # route through the CAT_EXTERNAL_WRITE pipeline (diff-gated
             # approval + preimage backup) on Apply. The ordinary review writer
@@ -4966,7 +5260,7 @@ class State:
                 detail = ""
                 if internal:
                     rv.diffs[:] = internal
-                    ok, detail = rv.writer()
+                    ok, detail = _write_selected()
                     if not ok:
                         # DAT-02: an in-root file changed on disk (rv.writer
                         # validates its SHAs before writing); roll back the
@@ -4981,10 +5275,18 @@ class State:
                         [detail] + ext_notes).strip() if detail \
                         else " ".join(ext_notes)
             else:
-                ok, detail = rv.writer()
+                ok, detail = _write_selected()
                 if not ok:
                     _restore_review()
                     return False, detail
+            if capture:
+                try:
+                    _record_review_effects(rv, images)
+                except _GUI_CORE_ERRORS as exc:
+                    # The write committed. Never leave a retryable Apply that
+                    # would replay it because a post-run checkpoint failed.
+                    logger.warning("Could not record review %s: %s", rv.review_id, exc)
+                    detail = f"{detail} Warning: undo recording failed: {exc}"
             if rv.unaccepted:
                 detail += ("; clause(s) left unaccepted: "
                            + ", ".join(rv.unaccepted))
@@ -5048,8 +5350,16 @@ class State:
                 detail = f"Discard failed: {e}"
         with self.lock:
             rv.outcome, rv.detail = outcome, detail
+            rec = self.threads.get(rv.thread_id)
+            if rec and rec.get("_review") is rv:
+                rec.pop("review_ref", None)
+                rec.pop("_review", None)
             if self.job is not None and self.job.active:
                 self.job.stall_reset_at = time.time()
+            elif self.last_job_terminal_status in ("", "waiting_review"):
+                self.last_job_done = outcome == "applied"
+                self.last_job_terminal_status = "success" if self.last_job_done else "cancelled"
+                self.phase = "done"
             extra: dict = {"outcome": outcome, "detail": detail}
             if outcome == "applied":
                 total_h = 0
@@ -5071,18 +5381,16 @@ class State:
                 if total_h and (partial_any or getattr(rv, "accepted_hunks", None)):
                     extra["hunks_accepted"] = acc_h
                     extra["hunks_total"] = total_h
-        self.set_message(rv.mid, **extra)
+        if rv.root is not None:
+            try:
+                _review_path(rv.review_id).unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Could not remove resolved review %s: %s", rv.review_id, exc)
+        if self.review is rv:
+            self.set_message(rv.mid, **extra)
+            self.save_active_thread(force=True)
+            self._persist_session_status(self._current_persist_status() or "idle")
         rv.done.set()
-        # Keep the per-session queue mirror consistent when the legacy int-id
-        # flow made the decision (no second write: the queue only records it).
-        attached = getattr(rv, "queue_review", None)
-        if attached is not None and not attached.outcome:
-            attached.outcome = outcome
-            attached.detail = detail
-            attached.done.set()
-        cur_st = self._current_persist_status()
-        if cur_st:
-            self._persist_session_status(cur_st)
         self.bus.publish("review_done", id=rv.id, outcome=outcome)
 
     # --- snapshots for the browser ---------------------------------------------
@@ -5652,7 +5960,8 @@ class State:
         rv = self.review
         if rv is None:
             return None
-        return {"id": rv.id, "pending": not rv.outcome, "outcome": rv.outcome,
+        return {"id": rv.id, "review_id": rv.review_id,
+                "pending": not rv.outcome, "outcome": rv.outcome,
                 "task": rv.task, "partial_ok": rv.partial_ok,
                 "clause_texts": rv.clause_texts, "unaccepted": rv.unaccepted,
                 "accepted_hunks": dict(getattr(rv, "accepted_hunks", {}) or {}),
@@ -6091,6 +6400,7 @@ def delete_store_session_and_reconcile(root, sid: str) -> tuple[bool, list[str]]
                                 % (tid, exc)
                             )
                 if was_active:
+                    st._recover_review()
                     st.bus.publish("msgs_clear")
                 st.bus.publish("status")
 
@@ -6126,28 +6436,19 @@ def install_runner() -> None:
         rv = STATE.stage_review({
             "task": task, "diffs": diffs, "writer": writer,
             "on_discard": on_discard, "partial_ok": on_discard is None,
+            "loop_checkpoint": on_discard is None,
             "clause_texts": clause_texts})
-        # D9: mirror the review into this session's ReviewQueue so the
-        # /api/review* routes can address it by (session_id, review_id) while
-        # the legacy `STATE.review` int-id flow keeps working.
-        try:
-            state = STATE._resolve() if hasattr(STATE, "_resolve") else STATE
-            staged = state.review_queue.stage(
-                task=task, diffs=copy.deepcopy(rv.diffs), writer=(
-                    lambda *, files=None, accepted_hunks=None:
-                    state.decide_review(rv.id, "apply", files,
-                                        accepted_hunks=accepted_hunks)),
-                on_discard=lambda: state.decide_review(
-                    rv.id, "reject", None),
-                partial_ok=rv.partial_ok,
-                clause_texts=clause_texts, ttl_s=timeout)
-            rv.queue_review = staged
-        except _GUI_CORE_ERRORS as exc:
-            logger.debug("Could not queue legacy GUI review: %s", exc)
-            pass                    # the legacy review path still works
         job = STATE.job
         deadline = time.time() + float(timeout or 1800)
         while not rv.done.wait(0.5):
+            if STATE.bus.closed and rv.root is not None and on_discard is None:
+                # Closing the GUI is not a decision. Detach the waiter so a
+                # later timeout/cancellation cannot retire the saved review.
+                with STATE.apply_lock:
+                    if not rv.outcome:
+                        rv.loop_checkpoint = False
+                        return "pending", "Review pending; nothing was written."
+                break
             if time.time() > deadline:
                 with STATE.apply_lock:
                     with STATE.lock:

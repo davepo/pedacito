@@ -55,7 +55,7 @@ def _staged_for(queue, review_id):
 @get("/api/review/file")
 def _review_file(q, body=None):
     sid, rid = _review_params(q)
-    if sid or rid:
+    if rid or (sid and not q.get("id")):
         queue = _review_queue_for(sid)
         staged = _staged_for(queue, rid)
         if staged is None:
@@ -69,7 +69,10 @@ def _review_file(q, body=None):
         rid_int = int(q.get("id", ["0"])[0])
     except ValueError:
         rid_int = 0
-    out = STATE.review_file(rid_int, q.get("rel", [""])[0])
+    target = REGISTRY.get(sid, create=False) if sid else STATE
+    if target is None:
+        return 404, {"ok": False, "detail": "unknown session"}
+    out = target.review_file(rid_int, q.get("rel", [""])[0])
     return (200, out) if out else (404, {"ok": False, "detail": "no such file"})
 
 @get("/api/artifacts")
@@ -187,6 +190,11 @@ def _decide(q, body):
         or (sid and raw_id in (None, "", 0)))
     files = body.get("files")
     raw_hunks = body.get("accepted_hunks")
+    if files is not None and (not isinstance(files, list)
+                              or not all(isinstance(f, str) for f in files)):
+        return 400, {"ok": False, "detail": "files must be a list of paths."}
+    if raw_hunks is not None and not isinstance(raw_hunks, dict):
+        return 400, {"ok": False, "detail": "accepted_hunks must be an object."}
     hunks = None
     if isinstance(raw_hunks, dict):
         hunks = {}
@@ -209,14 +217,7 @@ def _decide(q, body):
             staged.review_id, str(body.get("action", "")),
             files=list(files) if isinstance(files, list) else None,
             accepted_hunks=hunks)
-        dl = str(detail or "").lower()
-        conflict = (not ok) and (
-            "changed on disk" in dl
-            or "was created by something else" in dl
-            or "(deleted)" in dl
-        )
-        return (200 if ok else 409), {"ok": ok, "detail": detail,
-                                      "conflict": conflict}
+        return _decision_response(ok, detail)
     try:
         rid = int(body.get("id") or 0)
     except (TypeError, ValueError):
@@ -228,35 +229,51 @@ def _decide(q, body):
         rid, str(body.get("action", "")),
         list(files) if isinstance(files, list) else None,
         accepted_hunks=hunks)
+    return _decision_response(ok, detail)
+
+
+def _decision_response(ok, detail):
     dl = str(detail or "").lower()
     conflict = (not ok) and (
-        "changed on disk" in dl
+        "review preimage conflict" in dl
+        or "changed on disk" in dl
         or "was created by something else" in dl
         or "(deleted)" in dl
     )
+    if conflict:
+        return 409, {"ok": False, "detail": detail, "conflict": True,
+                     "code": "stale_review", "recoverable": True,
+                     "pending": True, "reload": "/api/review/reload"}
     return (200 if ok else 409), {"ok": ok, "detail": detail,
                                   "conflict": conflict}
 
 @post("/api/review/rediff")
 def _rediff(q, body):
     sid, rid = _review_params(q, body)
-    if sid or rid:
+    if rid or (sid and not body.get("id")):
         queue = _review_queue_for(sid)
         staged = _staged_for(queue, rid)
         if staged is None:
             return 404, {"ok": False, "detail": "unknown review"}
         if sid and staged.session_id != sid:
             return 403, {"ok": False, "detail": "session mismatch"}
-        out = gui_core.staged_review_rediff(
-            staged, str(body.get("rel", "")), str(body.get("text", "")))
+        rel, text = str(body.get("rel", "")), str(body.get("text", ""))
+        if isinstance(staged, gui_core.Review):
+            target = REGISTRY.get(sid, create=False) if sid else REGISTRY.resolve()
+            out = target.review_rediff(staged.id, rel, text)
+        else:
+            out = gui_core.staged_review_rediff(staged, rel, text)
         return (200, out) if out else (
             409, {"ok": False, "detail": "This file can't be edited."})
     try:
         rid_int = int(body.get("id") or 0)
     except (TypeError, ValueError):
         return 400, {"ok": False, "detail": "id must be an integer."}
-    out = STATE.review_rediff(rid_int, str(body.get("rel", "")),
-                              str(body.get("text", "")))
+    target = REGISTRY.get(sid, create=False) if sid else STATE
+    if target is None:
+        return 404, {"ok": False, "detail": "unknown session"}
+    out = target.review_rediff(rid_int, str(body.get("rel", "")),
+                               str(body.get("text", "")))
     return (200, out) if out else (409, {"ok": False,
                                          "detail": "This file can't be edited."})
 
@@ -279,7 +296,12 @@ def _review_reload(q, body):
             return 403, {"ok": False, "detail": "session mismatch"}
         target = REGISTRY.get(sid, create=False) if sid else REGISTRY.resolve()
         root = getattr(target, "root", None) if target is not None else STATE.root
-        out = gui_core.staged_review_reload(staged, root)
+        if isinstance(staged, gui_core.Review):
+            out = target.review_reload(staged.id)
+            if out:
+                out["review"] = gui_core.staged_review_meta(staged)
+        else:
+            out = gui_core.staged_review_reload(staged, root)
         if out is None:
             return 409, {"ok": False, "detail": "This review can't be reloaded."}
         return 200, {"ok": True, **out}

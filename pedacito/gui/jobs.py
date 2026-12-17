@@ -1068,8 +1068,9 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                 job.terminal_status = (
                     "cancelled" if job.cancelled else
                     "failed" if err else "success")
-            _uninterruptible(_notify_job, job, err, run_cfg,
-                             Path(str(root or "")).name, sid)
+            if job.terminal_status != "success" or not _pending_review_open(target_state):
+                _uninterruptible(_notify_job, job, err, run_cfg,
+                                 Path(str(root or "")).name, sid)
             # H4: fold the per-job client's usage/cache telemetry back into the
             # session's shared client so /api/state reflects real calls, tokens,
             # cost and a warm cache TTL the moment the run settles. A detached
@@ -2989,7 +2990,9 @@ def open_project(path: str, profile: str, announce: bool = True,
             STATE.thinking_override = None
             STATE.index_gen += 1
             STATE.model_checked, STATE.model_status, STATE.model_ok = False, "", None
-            STATE.review = None
+            # set_root attached this thread's pending review, if any.
+            if STATE.review is not None and STATE.review.outcome:
+                STATE.review = None
             STATE.plan_path = None
             STATE.last_auto = {}
             STATE.last_resolved_route = ""
