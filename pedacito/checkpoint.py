@@ -39,9 +39,15 @@ def _safe_cmd(cmd: str) -> str:
 
 
 def save(root, cmd: str, task: str, messages, reply: str,
-         cfg=None, extra: dict | None = None) -> Path | None:
+         cfg=None, extra: dict | None = None,
+         obligations: list | None = None) -> Path | None:
     """Write one checkpoint. Returns its path, or None when session logging is
-    disabled. Existing files are never overwritten (a numeric suffix is added)."""
+    disabled. Existing files are never overwritten (a numeric suffix is added).
+
+    `obligations` (WP06) records the explicit outstanding obligations of the
+    finished task -- requirement rows the run ended without reaching a final
+    verified state -- so a continuation can honour them without re-mining the
+    prior transcript. Accepts dicts or plain strings."""
     if cfg is not None and not getattr(cfg, "log_sessions", True):
         return None
     root = Path(root).resolve()
@@ -80,6 +86,21 @@ def save(root, cmd: str, task: str, messages, reply: str,
         "messages": msgs,
         "reply": clean(reply)[:20000],
     }
+    if obligations:
+        rows = []
+        for item in list(obligations):
+            if isinstance(item, dict):
+                text = str(item.get("text") or item.get("requirement")
+                           or "").strip()
+                if not text:
+                    continue
+                row = dict(item)
+                row["text"] = clean(text)[:400]
+                rows.append(row)
+            elif isinstance(item, str) and item.strip():
+                rows.append({"text": clean(item.strip())[:400]})
+        if rows:
+            rec["outstanding_obligations"] = rows
     if extra:
         for k, v in extra.items():
             if isinstance(v, (str, int, float, bool, list, dict)) or v is None:
@@ -143,11 +164,40 @@ def latest(root, cmd: str = "") -> dict | None:
     return load(root, found[0].name) if found else None
 
 
+def outstanding_obligations(cp: dict | None) -> list[dict]:
+    """The explicit outstanding obligations recorded in a checkpoint (WP06).
+
+    Normalised rows a continuation can hand to
+    ``verify.RequirementTracker.record_outstanding_obligations`` so the prior
+    session's unfinished work stays explicit instead of being re-mined from
+    the transcript. Records that carry none return an empty list."""
+    rows: list[dict] = []
+    for item in (cp or {}).get("outstanding_obligations") or ():
+        if isinstance(item, dict):
+            text = str(item.get("text") or item.get("requirement")
+                       or "").strip()
+            if text:
+                row = dict(item)
+                row["text"] = text
+                rows.append(row)
+        elif isinstance(item, str) and item.strip():
+            rows.append({"text": item.strip()})
+    return rows
+
+
 def render(cp: dict | None, max_chars: int = 3000) -> str:
     """Compact continuation context: the prior task, reply, and the last few
-    conversation turns. Empty for a missing checkpoint."""
+    conversation turns. Empty for a missing checkpoint.
+
+    WP06 (R10): the whole block is wrapped in explicit prior-context markers
+    (``PRIOR_CONTEXT_START`` / ``PRIOR_CONTEXT_END`` of
+    ``verify.requirements``) so requirement extraction can tell historical
+    transcript text apart from the current user instructions. Both markers
+    survive truncation, and the task-precedence rule stays last (D3): the
+    current task outranks whatever the prior conversation says was done."""
     if not cp:
         return ""
+    from .verify.requirements import PRIOR_CONTEXT_END, PRIOR_CONTEXT_START
     bits = [("PRIOR CONVERSATION (resume/continue; verify current source "
              "before editing):")]
     if cp.get("task"):
@@ -167,14 +217,31 @@ def render(cp: dict | None, max_chars: int = 3000) -> str:
         turns.append(f"[{role}] {text}")
     if turns:
         bits.append("Recent turns:\n" + "\n".join(turns))
+    # WP06 (R05): the prior session's explicit outstanding obligations ride
+    # along as prior context -- the continuation honours them or the current
+    # task supersedes them; it never has to re-derive them from the transcript.
+    obligations = outstanding_obligations(cp)
+    if obligations:
+        lines = ["- " + str(ob.get("text") or "")
+                 for ob in obligations if str(ob.get("text") or "").strip()]
+        if lines:
+            bits.append("Outstanding obligations from the prior session "
+                        "(still to honour unless the current task supersedes "
+                        "them):\n" + "\n".join(lines))
     text = "\n\n".join(bits).strip()
     limit = max(300, int(max_chars or 3000))
-    if len(text) > limit:
+    # Budget the delimited block so BOTH markers always survive truncation:
+    # the body is clipped inside the markers, and the precedence rule is
+    # appended after them (D3).
+    overhead = len(PRIOR_CONTEXT_START) + len(PRIOR_CONTEXT_END) + 4
+    body_limit = max(200, limit - overhead)
+    if len(text) > body_limit:
         suffix = "\n[... checkpoint truncated ...]"
-        text = text[:max(0, limit - len(suffix))].rstrip() + suffix
+        text = text[:max(0, body_limit - len(suffix))].rstrip() + suffix
     # Appended AFTER truncation so the precedence rule always survives: the
     # current task outranks whatever the prior conversation says was done.
-    return text + "\n\n" + memory.TASK_PRECEDENCE_RULE
+    return (PRIOR_CONTEXT_START + "\n" + text + "\n" + PRIOR_CONTEXT_END
+            + "\n\n" + memory.TASK_PRECEDENCE_RULE)
 
 
 def render_list(root, limit: int = 10) -> str:
