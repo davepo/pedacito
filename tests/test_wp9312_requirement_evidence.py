@@ -703,6 +703,10 @@ def test_recovery_store_fault_injection_traversal_hashes_blob_perms_and_replace(
     priv_file.write_bytes(b"token=dirty\n")
     os.chmod(exec_file, 0o755)
     os.chmod(priv_file, 0o600)
+    # Windows chmod only controls the read-only flag. Compare the modes the
+    # filesystem actually stored, including all permission bits on POSIX.
+    exec_mode = exec_file.stat().st_mode & 0o777
+    priv_mode = priv_file.stat().st_mode & 0o777
 
     rb_res = store.selective_rollback(
         ws,
@@ -711,8 +715,8 @@ def test_recovery_store_fault_injection_traversal_hashes_blob_perms_and_replace(
     assert rb_res["restored"] == ["run.sh", "secret.cfg"]
     assert exec_file.read_bytes() == exec_orig
     assert priv_file.read_bytes() == priv_orig
-    assert (exec_file.stat().st_mode & 0o777) == 0o755
-    assert (priv_file.stat().st_mode & 0o777) == 0o600
+    assert (exec_file.stat().st_mode & 0o777) == exec_mode
+    assert (priv_file.stat().st_mode & 0o777) == priv_mode
 
     # 6. os.replace OSError cleans up temp files with no torn write
     (ws / "atomic.txt").write_bytes(b"dirty-atomic\n")

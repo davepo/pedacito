@@ -416,6 +416,7 @@ def test_post_api_chat_accepts_text_field(gui):
     status, data = gui.post("/api/chat", {"text": "hello via text"})
     assert status == 202
     assert data.get("ok") is True
+    assert gui.wait_idle(30)
 
 
 def test_status_formats_model_card_score_on_ten_point_scale(tmp_path):

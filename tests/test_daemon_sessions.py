@@ -356,9 +356,8 @@ def test_shutdown_endpoint_stops_and_cleans_discovery(tmp_path):
     code, body = _request(info, "POST", "/v1/shutdown", {},
                           token=info["token"])
     assert code == 202 and body["stopping"] is True
-    deadline = time.time() + 5
-    while time.time() < deadline and daemon.read_daemon_info(state) is not None:
-        time.sleep(0.02)
+    # Polling the file itself can block its deletion on Windows.
+    assert srv._stopped.wait(5)
     assert daemon.read_daemon_info(state) is None
     srv.stop()
 

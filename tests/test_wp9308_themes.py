@@ -69,7 +69,9 @@ def _run_themes_js(expr: str) -> str:
         + pure
         + "\nconsole.log(JSON.stringify((" + expr + ")));\n"
     )
-    proc = subprocess.run([node, "-e", script], capture_output=True, text=True, encoding="utf-8", timeout=30)
+    # The full palette script exceeds the Windows command-line length limit.
+    proc = subprocess.run([node, "-"], input=script, capture_output=True,
+                          text=True, encoding="utf-8", timeout=30)
     assert proc.returncode == 0, proc.stderr
     return proc.stdout.strip()
 

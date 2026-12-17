@@ -220,6 +220,7 @@ def test_desktop_profile_and_toolbar_at_startup_and_minimum_size(gui):
             browser.close()
 
 
+@requires_pw
 @pytest.mark.parametrize("width", [360, 768, 980, 981, 1024, 1440])
 def test_gui_responsive_widths_work_area_and_zero_overflow(gui, width):
     from playwright.sync_api import sync_playwright
