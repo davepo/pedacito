@@ -23,7 +23,13 @@ const PERM_LABELS = {
 const PERM_TIMEOUT_S = 120;
 const PERM_DIFF_CLIP = 30;
 let permModal = null, permShownId = '';
-let permCountdownTimer = null, permKeydown = null, permResolvedId = '';
+let permCountdownTimer = null, permKeydown = null;
+// Polls can replay the same slot until the worker consumes its decision.
+// Never reuse an answer for another request, even one with identical text.
+const answered = new Set();
+function requestKey(pp) {
+  return JSON.stringify([pp.session_id, pp.id, pp.created_at, pp.category]);
+}
 let permDeadlineMs = 0, permDeadlineId = '';
 
 function stopPermExtras() {
@@ -77,8 +83,10 @@ function renderPermDiff(diffText) {
 }
 
 function decidePermission(id, decision) {
-  if (id && permResolvedId === id) return;
-  if (id) permResolvedId = id;
+  const key = permShownId;
+  if (!key || answered.has(key)) return;
+  answered.add(key);
+  if (answered.size > 64) answered.delete(answered.values().next().value);
   stopPermExtras();
   if (permModal) { const m = permModal; permModal = null; permShownId = ''; m.close(); }
   // A remote/PWA session approves/denies through the remote permission endpoint
@@ -87,24 +95,22 @@ function decidePermission(id, decision) {
   PDC.api(path, { id: id, decision: decision }).then((j) => {
     // GUI-05: surface the backend refusal / 409 detail instead of discarding
     // the JSON response (Always-Allow refusal, session mismatch, stale slot).
-    if (j && !j.ok) {
-      PDC.toast(j.detail || 'This permission request could not be decided.', true);
+    if (!j || !j.ok) {
+      answered.delete(key);
+      PDC.toast(j?.detail || 'This permission request could not be decided.', true);
     } else if (j && j.detail) {
       PDC.toast(j.detail, true);
     }
     refreshState();
-  }, () => refreshState());
+  }, () => { answered.delete(key); refreshState(); });
 }
 
 function syncPermissionModal(s) {
   const pp = s.pending_permission || null;
-  if (pp && pp.id !== permShownId) {          // a new request: open the modal
-    permShownId = pp.id;
-    permResolvedId = '';
+  if (pp && pp.id) {
     showPermissionModal(pp, s);
   } else if (!pp && permShownId) {            // answered/timed out: close it
     permShownId = '';
-    permResolvedId = '';
     stopPermExtras();
     if (permModal) { const m = permModal; permModal = null; m.close(); }
   }
@@ -134,11 +140,15 @@ function standardButtons(pp, btn) {
 }
 
 function showPermissionModal(pp, s) {
+  const key = requestKey(pp);
+  if (answered.has(key) || permShownId === key) return;
   stopPermExtras();
   if (permModal) { const prev = permModal; permModal = null; prev.close(); }
-  permResolvedId = '';
+  permShownId = key;
   const cat = pp.category || '';
   const isExtWrite = cat === 'external_write';
+  const blocked = isExtWrite && pp.always_allow_blocked;
+  const isMode = cat === 'mode_escalation';
   const isLocalSvc = cat === 'local_service';
   const special = cat === 'external_read' ? 'external_read'
     : cat === 'mode_escalation' ? 'mode_escalation'
@@ -166,19 +176,21 @@ function showPermissionModal(pp, s) {
     } else if (pp.detail) {
       children.push(h('pre', { class: 'perm-detail', text: pp.detail }));
     }
-    if (pp.always_allow_blocked) {
+    if (blocked) {
       const whyBlocked = pp.always_allow_block_reason || 'protected host path';
       children.push(h('p', {
         class: 'perm-blocked-note',
-        text: PDC.t('gui.perm.external_write_blocked', { reason: whyBlocked },
-          'Always Allow is blocked for this path (' + whyBlocked + '). You can still approve this single edit.')
+        text: 'Protected host paths cannot be approved, even once (' + whyBlocked + ').',
       }));
-    }
-    children.push(h('p', {
+    } else children.push(h('p', {
       class: 'perm-risk',
-      text: PDC.t('gui.perm.external_write_hint', null,
-        'Diff-gated write outside the project root. A preimage backup is captured first so /undo can revert it.')
+      text: 'This approves an actual file write outside the project. Protected host paths are always refused.',
     }));
+  } else if (isMode) {
+    children.push(h('pre', { class: 'perm-detail', text: pp.detail || pp.setting_key || '' }));
+    children.push(h('p', { class: 'perm-risk', text: pp.setting_key
+      ? 'Enable ' + pp.setting_key + ' for this action. It may run immediately. External writes still require separate authorization.'
+      : 'Switch from read-only mode to editing. This does not approve a specific file write or bypass review.' }));
   } else if (isLocalSvc) {
     const ports = Array.isArray(pp.service_ports) ? pp.service_ports : [];
     const portsText = ports.map((p) => 'localhost:' + p).join(', ');
@@ -229,7 +241,7 @@ function showPermissionModal(pp, s) {
 
   let resolved = false;
   const choose = (decision) => {
-    if (resolved) return;
+    if (resolved || permShownId !== key || (blocked && decision !== 'deny')) return;
     resolved = true;
     stopPermExtras();
     PDC.decidePermission(pp.id, decision);
@@ -237,8 +249,8 @@ function showPermissionModal(pp, s) {
 
   // Live countdown + queue count ("1 of N pending") + shortcut legend.
   const totalPending = Math.max(1, Number(s.pending_permission_count) || 1);
-  const canProjectAllow = !isExtWrite && !isLocalSvc && !!(pp.suggested_pattern && pp.project_root);
-  const shortcutHint = canProjectAllow
+  const canProjectAllow = !isExtWrite && !isLocalSvc && !isMode && !!(pp.suggested_pattern && pp.project_root);
+  const shortcutHint = blocked ? 'N / Esc = Deny' : canProjectAllow
     ? 'Shortcuts: Y = Allow Once \u00B7 S = Session \u00B7 P = Project \u00B7 N / Esc = Deny'
     : 'Shortcuts: Y = Allow Once \u00B7 S = Session \u00B7 N / Esc = Deny';
   const queueLine = h('div', { style: 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px;font-size:11.5px' },
@@ -255,21 +267,29 @@ function showPermissionModal(pp, s) {
     extra || {});
 
   let buttons;
-  if (isExtWrite) {
+  if (blocked) {
+    buttons = [btn(PDC.t('gui.perm.deny', null, 'Deny & Redirect'), 'deny', { danger: true, title: 'Shortcut: N or Esc' })];
+  } else if (isMode) {
+    const action = pp.setting_key ? 'Enable capability' : 'Switch mode';
+    buttons = [
+      btn(action + ' once', 'allow_once', { primary: true, title: 'Shortcut: Y' }),
+      btn(action + ' for session', 'allow_session', { title: 'Shortcut: S' }),
+      btn(PDC.t('gui.perm.deny', null, 'Deny & Redirect'), 'deny', { danger: true, title: 'Shortcut: N or Esc' }),
+    ];
+  } else if (isExtWrite) {
+    const fileOnly = pp.key && pp.key === pp.target_path;
     buttons = [
       btn(PDC.t('gui.perm.external_write.allow_once', null, 'Allow This Edit'),
         'allow_once', { primary: true, title: 'Shortcut: Y' }),
-    ];
-    if (!pp.always_allow_blocked) {
-      buttons.push(btn(
+      btn(fileOnly ? 'Allow File for Session' :
         PDC.t('gui.perm.external_write.allow_session', null, 'Allow Folder for Session'),
-        'allow_session', { title: 'Shortcut: S' }));
-      buttons.push(btn(
+        'allow_session', { title: 'Shortcut: S' }),
+      btn(fileOnly ? 'Always Allow File' :
         PDC.t('gui.perm.external_write.allow_always', null, 'Always Allow Folder'),
-        'allow_always', {}));
-    }
-    buttons.push(btn(PDC.t('gui.perm.deny', null, 'Deny & Redirect'),
-      'deny', { danger: true, title: 'Shortcut: N or Esc' }));
+        'allow_always'),
+      btn(PDC.t('gui.perm.deny', null, 'Deny & Redirect'),
+        'deny', { danger: true, title: 'Shortcut: N or Esc' }),
+    ];
   } else if (isLocalSvc) {
     buttons = [
       btn(PDC.t('gui.perm.local_service.allow_once', null, 'Allow Once'),
@@ -296,22 +316,24 @@ function showPermissionModal(pp, s) {
     const t = (target && target.tagName) || '';
     if (t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT' || (target && target.isContentEditable)) return;
     const k = (e.key || '').toLowerCase();
-    if (k === 'y') { e.preventDefault(); e.stopPropagation(); choose('allow_once'); }
-    else if (k === 's') { e.preventDefault(); e.stopPropagation(); choose('allow_session'); }
+    if (k === 'y' && !blocked) { e.preventDefault(); e.stopPropagation(); choose('allow_once'); }
+    else if (k === 's' && !blocked) { e.preventDefault(); e.stopPropagation(); choose('allow_session'); }
     else if (k === 'p' && canProjectAllow) { e.preventDefault(); e.stopPropagation(); choose('allow_project'); }
     else if (k === 'n' || k === 'escape') { e.preventDefault(); e.stopPropagation(); choose('deny'); }
   };
   document.addEventListener('keydown', permKeydown, true);
 
-  permModal = PDC.modal('Permission requested', body, buttons,
+  const title = blocked ? 'Write blocked' : isExtWrite ? 'Approve file write?'
+    : isMode ? (pp.setting_key ? 'Enable capability?' : 'Switch mode?') : 'Permission requested';
+  permModal = PDC.modal(title, body, buttons,
     { narrow: !(isExtWrite && pp.diff_preview), locked: true,
       onClose: () => { permModal = null; permShownId = ''; stopPermExtras(); } });
   const primaryBtn = permModal && permModal.box && permModal.box.querySelector('.modal-foot button.primary');
   if (primaryBtn && primaryBtn.focus) primaryBtn.focus();
 
   // Live 120s countdown inside the modal; preserve deadline across language switches (W012).
-  if (permDeadlineId !== pp.id || !permDeadlineMs) {
-    permDeadlineId = pp.id || '';
+  if (permDeadlineId !== key || !permDeadlineMs) {
+    permDeadlineId = key;
     permDeadlineMs = pp.expires_at ? Number(pp.expires_at) * 1000 : Date.now() + PERM_TIMEOUT_S * 1000;
   }
   let remaining = Math.max(0, Math.ceil((permDeadlineMs - Date.now()) / 1000));

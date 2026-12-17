@@ -478,10 +478,18 @@ def _calibration_map(cfg, out: dict) -> dict:
     `Not calibrated yet`, and hosted rows show the cloud badge instead."""
     from .. import modelcard
     view = _merged_profile_view(cfg, out)
-    cal = modelcard.calibration_map(view)
+    # The modelcard cache shares the inner dicts with other consumers.
+    cal = {name: dict(meta) for name, meta in modelcard.calibration_map(view).items()}
     for name, meta in cal.items():
         body = view.profiles.get(name) or {}
         meta["specialties"] = [str(t) for t in (body.get("specialties") or [])]
+        if meta.get("calibrated_stale") or meta.get("image_invalidated"):
+            meta["card_choices"] = {}
+            meta["image_ok"] = False
+        if meta.get("is_image_model") and not (
+            meta.get("calibrated") and meta.get("image_ok") is True
+        ):
+            meta.update(image_ok=False, image_latency_s=0.0, card_score=0.0)
     return cal
 
 
@@ -530,13 +538,26 @@ def _thinking_specs(cfg, out: dict) -> dict:
         raw_model = str(getattr(prof_cfg, "model", "") or "")
         clean_model, _ = thinking_mod.parse_inline_thinking(raw_model)
         model_id = clean_model or raw_model
-        card = getattr(prof_cfg, "_card", None)
+        # A copied config can carry the active profile's card. Resolve only
+        # this model's current card; an explicit empty mapping also prevents
+        # the thinking resolver from falling back to an expired raw card.
+        meta = (out.get("calibration") or {}).get(name) or {}
+        card = {}
+        if meta.get("calibrated") and not (
+            meta.get("calibrated_stale") or meta.get("image_invalidated")
+        ):
+            try:
+                loaded = modelcard.load(prof_cfg)
+            except (OSError, ValueError, TypeError):
+                loaded = None
+            if loaded and not (loaded.get("calibrated_stale") or loaded.get("_requires_reprobe")):
+                card = loaded
         spec = thinking_mod.resolve_thinking_spec(
             model_id,
             base_url=str(getattr(prof_cfg, "base_url", "") or ""),
             provider=str(getattr(prof_cfg, "provider", "") or ""),
             server_kind=str(getattr(prof_cfg, "server_kind", "") or ""),
-            model_card=card if isinstance(card, dict) else None,
+            model_card=card,
             cfg=prof_cfg,
         )
         hint_level = spec.levels[0] if spec.levels and not spec.ui_hint else "default"
@@ -797,10 +818,22 @@ def _semantic_router_status(cfg) -> dict:
     }
 
 
+def _validated_model_id(value: str) -> str:
+    model = value.strip() if isinstance(value, str) else ""
+    if (not model or model.lower() in {"model-id", "model id", "?"}
+            or model.lower().startswith(("http://", "https://"))
+            or re.search(r"[\x00-\x1f\x7f]", model)):
+        raise ConfigError("Enter the model ID as reported by the server.")
+    return model
+
+
 def _changes_clean(changes: dict) -> dict:
     """Drop an empty secret (the form leaves it blank to mean 'unchanged')."""
-    return {k: v for k, v in changes.items()
-            if not (k in SECRET_MASK_KEYS and v in ("", None))}
+    cleaned = {k: v for k, v in changes.items()
+               if not (k in SECRET_MASK_KEYS and v in ("", None))}
+    if "model" in cleaned:
+        cleaned["model"] = _validated_model_id(cleaned["model"])
+    return cleaned
 
 
 def apply_changes(which: str, profile: str | None, changes: dict,
@@ -1062,8 +1095,9 @@ def _finalize_first_run_workspace() -> None:
 def create_user_config(base_url: str, model: str, vram_gb) -> dict:
     if USER_CONFIG.exists():
         raise ConfigError(f"{USER_CONFIG} already exists.")
-    if not base_url or not model:
-        raise ConfigError("Give the server URL and the model name.")
+    model = _validated_model_id(model)
+    if _url_origin(base_url) is None:
+        raise ConfigError("Server URL must use http or https.")
     try:
         vram = int(vram_gb) if vram_gb not in (None, "") else None
     except (TypeError, ValueError):
@@ -1102,14 +1136,12 @@ def create_hosted_config(
     if USER_CONFIG.exists():
         raise ConfigError(f"{USER_CONFIG} already exists.")
     base_url = str(base_url or "").strip()
-    model = str(model or "").strip()
+    model = _validated_model_id(model)
     provider = str(provider or "").strip()
     api_key_env = str(api_key_env or "").strip()
     api_key_ref = str(api_key_ref or "").strip()
     api_key = str(api_key or "").strip()
     preset_id = str(preset_id or "").strip().lower()
-    if not base_url or not model:
-        raise ConfigError("Give the provider base URL and the model name.")
     if _url_origin(base_url) is None:
         raise ConfigError("Provider base URL must use http or https.")
 
@@ -1137,6 +1169,10 @@ def create_hosted_config(
         if not probe.get("ok"):
             raise ConfigError(
                 str(probe.get("error") or "the provider rejected the key"))
+        offered = {row["id"] for row in probe.get("models", []) if row.get("id")}
+        if offered and _clean_model_id(model) not in offered:
+            raise ConfigError("The provider did not report that model ID. "
+                              "Check the model name before saving.")
 
     sample = (
         '[profiles.default]\n'
@@ -1678,7 +1714,7 @@ def configure_scout(body: dict) -> dict:
         scout_spec = {
             "base_url": str(body.get("scout_base_url")
                             or "http://localhost:11434/v1").strip(),
-            "model": str(body.get("scout_model") or "qwen3:4b").strip(),
+            "model": _validated_model_id(body.get("scout_model", "qwen3:4b")),
             "vram_gb": max(1, vram),
             "tier": str(body.get("scout_tier") or "small").strip(),
         }
@@ -1810,6 +1846,7 @@ def mcp_servers_payload() -> dict:
     servers (it layers over the user config), and the live tool listing comes
     from `mcp.list_mcp_tools`: a down server lists nothing but is still shown.
     """
+    import copy
     from .. import mcp
     user_path = USER_CONFIG
     specs: dict[str, dict] = {}
@@ -1827,12 +1864,16 @@ def mcp_servers_payload() -> dict:
         for name, body in _mcp_specs(project_path).items():
             specs[name] = body
             sources[name] = "project"
-    cfg = _mcp_config()
+    cfg = copy.copy(_mcp_config())
+    # A raw config edit can precede the live config reload. Never pair an
+    # old tool catalog with a new command, URL or credentials of the same name.
+    live = mcp.named_servers(cfg)
+    cfg.mcp_servers = {name: body for name, body in specs.items()
+                       if name in live and mcp.normalise_named_spec(body) == live[name]}
     tools = mcp.list_mcp_tools(cfg)
     out = []
     for name in sorted(specs):
         body = specs[name]
-        spec = mcp.normalise_named_spec(body) or {}
         out.append({
             "name": name,
             "source": sources.get(name, "user"),
@@ -1848,7 +1889,7 @@ def mcp_servers_payload() -> dict:
             "trusted": bool(body.get("trusted", False)),
             "tools": [{"name": t["name"], "description": t["description"]}
                       for t in tools if t.get("server") == name],
-            "live": bool(spec),
+            "live": name in cfg.mcp_servers,
         })
     return {"servers": out, "tools": tools,
             "user_config": str(user_path),
@@ -1992,19 +2033,19 @@ def test_mcp_server(body: dict) -> dict:
     from .. import mcp
     body = body or {}
     name = str(body.get("name") or "").strip() or "test"
-    stored = _stored_mcp_spec(name)
+    if body.get("file"):
+        # Restore masked values from the same source the editor will save to.
+        path, _ = _mcp_write_target(body)
+        stored = _mcp_specs(path).get(name) or {}
+    else:
+        stored = _stored_mcp_spec(name)
     if body.get("command") or body.get("url") or body.get("transport"):
         env = body.get("env") or {}
         if isinstance(env, dict) and any(
                 v == config_editor.REDACTED_SECRET for v in env.values()):
             stored_env = stored.get("env") or {}
             env = _restore_mcp_env(env, stored_env) or {}
-        raw = {"command": body.get("command"),
-               "args": body.get("args") or [],
-               "url": body.get("url"),
-               "env": env,
-               "enabled": bool(body.get("enabled", True)),
-               "trusted": bool(body.get("trusted", False))}
+        _, _, raw = _mcp_body_from_request({**body, "name": name, "env": env})
         # W076: an OAuth server's "Test" must authenticate exactly like the
         # real connection. Prefer an explicit `oauth` from the dialog, then
         # inherit the saved server's `oauth` (the GUI payload omits it).

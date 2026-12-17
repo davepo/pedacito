@@ -2,7 +2,7 @@
 // file. The server patches the TOML text in place (comments survive), checks
 // it with the loader's own rules, and keeps the old file as <name>.bak.
 import {
-  HC, SCAN,
+  HC, SCAN, currentCalibration, modelError, modelField,
   autotuneTab as renderAutotuneTab, buildHcRender, calChips, calLine, calTitle,
   calibrateAllModal, calibrateModal, checkUpdateNow, checkedAtText,
   credentialsTab as renderCredentialsTab, depsSection as renderDepsSection,
@@ -11,7 +11,7 @@ import {
   routerCard, rowKey, sanitizeName, setPicks, wizard as renderWizard,
 } from './views/settings_providers.js';
 import {
-  MCP, loadMcp, openMcpEditor, renderMcpServers,
+  MCP, loadMcp, openMcpEditor, renderMcpServers, resetMcp,
 } from './views/settings_mcp.js';
 
 (function () {
@@ -73,6 +73,9 @@ import {
   };
   function setSettingsData(d) {
     if (!X) return;
+    if (X.data && ['user', 'project'].some(function (k) {
+      return X.data[k]?.revision !== d[k]?.revision || X.data[k]?.path !== d[k]?.path;
+    })) resetMcp();
     X.data = d;
     rememberRevisions(d);
   }
@@ -192,6 +195,7 @@ import {
   PDC.openSettings = function (opts) {
     opts = opts || {};
     closeExistingSettingsModal();
+    resetMcp();
     if (settingsLoadAbort) {
       try { settingsLoadAbort.abort(); } catch (e) {}
       settingsLoadAbort = null;
@@ -199,7 +203,7 @@ import {
     settingsLoadSeq++;
     X = { data: null, which: opts.which || 'user',
           tab: opts.tab || 'discovery', profile: opts.profile || '',
-          target: opts.target || '', pending: {}, models: [],
+          target: opts.target || '', pending: {},
           rawDraft: {}, rawConflict: null, revisions: {}, conflict: null,
           search: opts.search || '', focusSearch: !!opts.search };
     liveCalFingerprint = null;
@@ -245,14 +249,16 @@ import {
     // `/api/state?lite=1` omits `status.calibration` and sends `calibration_hash`
     // instead. Never overwrite `X.data.calibration` with `{}` when the field is
     // absent (doing so strips `is_hosted` from every hosted profile in Settings).
-    var hasCalObj = !!(status.calibration && typeof status.calibration === 'object'
+    // app.js carries the previous full catalog forward on a lite poll.
+    var hasCalObj = !!(!status.calibration_hash && status.calibration && typeof status.calibration === 'object'
       && Object.keys(status.calibration).length);
     var cal = hasCalObj ? status.calibration : (X.data.calibration || {});
     var fingerprint = status.calibration_hash
       ? 'h:' + String(status.calibration_hash)
       : JSON.stringify(Object.keys(cal).sort().map(function (name) {
           var item = cal[name] || {};
-          return [name, item.calibrated_at || '', Number(item.card_score || 0), !!item.calibrated_stale, !!item.is_hosted];
+          return [name, item.calibrated_at || '', Number(item.card_score || 0), !!item.calibrated_stale, !!item.is_hosted,
+            item.calibrated, item.is_image_model, item.image_ok, item.image_invalidated];
         }));
     var job = status.job && status.job.kind === 'calibrate'
       ? String(status.job.id || '') + ':' + String(status.job.title || '') : '';
@@ -579,7 +585,7 @@ import {
     var prof = (X.tab === 'profiles') ? X.profile : (X.tab === 'all' ? X.target : '');
     if (!prof) return null;
     var cal = ((X.data && X.data.calibration) || {})[prof];
-    if (!cal || !cal.calibrated || cal.is_hosted || cal.is_image_model) return null;
+    if (!currentCalibration(cal) || cal.is_hosted || cal.is_image_model) return null;
     var ch = cal.card_choices || {};
     if (!(name in ch) || ch[name] === undefined || ch[name] === null) return null;
     var overridesGlobal = (name === 'temperature' || name === 'temperature_answer');
@@ -967,7 +973,7 @@ import {
               hosted ? h('span', { class: 'tag hosted', text: '\u2601 hosted' }) : null),
             h('div', { class: 'prow-sub mono ellip', text: sub, title: sub }),
             h('div', { class: 'prow-chips' }, calChips(cal)),
-            h('div', { class: 'prow-cal small-text ' + (hosted ? 'muted' : cal.calibrated ? (cal.calibrated_stale ? 'stale' : 'ok') : 'muted'),
+            h('div', { class: 'prow-cal small-text ' + (hosted ? 'muted' : currentCalibration(cal) ? 'ok' : cal.calibrated ? 'stale' : 'muted'),
               text: calLine(cal), title: calTitle(cal) })),
           h('span', { class: 'prow-actions' },
             h('button', {
@@ -1206,7 +1212,7 @@ import {
       starter.appendChild(h('div', { class: 'form' },
         h('label', { text: t('settings.pair.starter_name', null, 'Scout profile name') }), nm,
         h('label', { text: t('settings.pair.base_url', null, 'Second server base URL') }), base,
-        h('label', { text: t('settings.pair.model_id', null, 'Scout model id') }), model,
+        h('label', { text: t('settings.pair.model_id', null, 'Scout model id') }), modelField(model),
         h('label', { text: t('settings.pair.vram', null, 'VRAM (GB)') }), vram,
         h('label', { text: t('settings.pair.tier', null, 'Tier') }), tier));
       starter.appendChild(h('div', { class: 'muted small-text',
@@ -1225,6 +1231,8 @@ import {
         if (!PAIR.architect || !scout) { PDC.toast(t('settings.pair.pick_error', null, 'Pick an architect and a scout.'), true); return; }
         var payload = { architect: PAIR.architect, scout: scout };
         if (scoutSel.value === '__new__') {
+          var error = modelError(PAIR.model);
+          if (error) { PDC.toast(error, true); return; }
           payload.create_scout = true; payload.scout_base_url = PAIR.base;
           payload.scout_model = PAIR.model; payload.scout_vram_gb = PAIR.vram; payload.scout_tier = PAIR.tier;
         }
@@ -1294,7 +1302,7 @@ import {
         var cal = calMap[n] || {}, p = f.profiles[n] || {}, model = p.model ? ' (' + p.model + ')' : '', scoreChip = null;
         if (cal.is_image_model) scoreChip = h('span', { class: 'tag image', text: '\uD83C\uDFA8', title: calTitle(cal) });
         else if (cal.is_hosted) scoreChip = h('span', { class: 'tag hosted', text: '\u2601', title: calTitle(cal) });
-        else if (cal.calibrated) scoreChip = h('span', { class: 'tag ' + (cal.calibrated_stale ? 'warn' : 'act'), text: '\u2713 ' + Number(cal.card_score || 0).toFixed(2), title: calTitle(cal) });
+        else if (cal.calibrated) scoreChip = h('span', { class: 'tag ' + (currentCalibration(cal) ? 'act' : 'warn'), text: currentCalibration(cal) ? '\u2713 ' + Number(cal.card_score || 0).toFixed(2) : 'Stale', title: calTitle(cal) });
         var mvBtn = function (dir, glyph, key, fb) {
           var lbl = t(key, { name: n }, fb);
           return h('button', { type: 'button', class: 'small ghost pmove-btn ' + (dir < 0 ? 'pmove-up' : 'pmove-down'),
@@ -1356,10 +1364,25 @@ import {
     setTimeout(function () { inp.focus(); }, 30);
   }
   function newProfile() {
-    askName('New profile name', '', function (name) {
-      if (!name) return;
-      save({ file: X.which, action: 'create', name: name, values: { base_url: 'http://localhost:1234/v1', model: 'model-id' } }, '/api/settings/profile', 'Profile created \u2014 fill in its model.').then(function (j) { if (j.ok) { X.profile = name; render(); } });
-    });
+    var profile = h('input', { type: 'text', placeholder: 'Profile name' });
+    var model = h('input', { type: 'text', placeholder: 'Model ID as reported by the server' });
+    var url = h('input', { type: 'text', value: 'http://localhost:1234/v1' });
+    PDC.modal('New profile', h('div', { class: 'form' },
+      h('label', { text: 'Profile name' }), profile,
+      h('label', { text: 'Server URL' }), url,
+      h('label', { text: 'Model' }), model), [
+      { label: 'Cancel' },
+      { label: 'Create profile', primary: true, onclick: function () {
+        var name = profile.value.trim();
+        var error = modelError(model.value);
+        if (!name || !url.value.trim() || error) {
+          PDC.toast(error || 'Enter the profile name and server URL.', true);
+          return false;
+        }
+        save({ file: X.which, action: 'create', name: name, values: { base_url: url.value.trim(), model: model.value.trim() } },
+          '/api/settings/profile', 'Profile created.').then(function (j) { if (j.ok) { X.profile = name; render(); } });
+      } },
+    ], { narrow: true });
   }
   function dupProfile() {
     askName('Duplicate "' + X.profile + '" as', X.profile + '-copy', function (name) {
@@ -1389,6 +1412,12 @@ import {
   function commit(profile) {
     var changes = {}, removes = [];
     Object.keys(X.pending).forEach(function (k) { if (X.pending[k] === null) removes.push(k); else changes[k] = X.pending[k]; });
+    if ('model' in changes) {
+      var offered = Array.from(X.body.querySelectorAll('#modelOptions option'), function (o) { return o.value; });
+      var error = modelError(changes.model, offered);
+      if (error) { PDC.toast(error, true); return Promise.resolve({ ok: false }); }
+      changes.model = changes.model.trim();
+    }
     return save({ file: X.which, profile: profile || null, changes: changes, removes: removes }, '/api/settings/set');
   }
 
@@ -1413,7 +1442,7 @@ import {
     if (el && el.setAttribute) el.setAttribute('data-setting-key', key);
     if (key === 'model') el.setAttribute('list', 'modelOptions');
     form.appendChild(h('label', { text: key, title: item.help }));
-    form.appendChild(key === 'model' ? h('div', { class: 'row' }, h('div', { class: 'grow' }, el), h('datalist', { id: 'modelOptions' }, X.models.map(function (m) { return h('option', { value: m }); }))) : el);
+    form.appendChild(key === 'model' ? modelField(el, h('datalist', { id: 'modelOptions' })) : el);
     var helpText = item.help || '';
     if (key === 'thinking_level') {
       var tspec = profileThinkingSpec();
@@ -1429,6 +1458,14 @@ import {
     var form = h('div', { class: 'form' });
     COMMON.forEach(function (key) { profileControl(form, key, body); });
     var result = h('div', { class: 'muted small-text', style: 'margin-top:8px' });
+    var probeId = 0;
+    var dl = form.querySelector('#modelOptions');
+    form.addEventListener('input', function (e) {
+      if (!['base_url', 'api_key'].includes(e.target.dataset.settingKey)) return;
+      probeId++;
+      if (dl) PDC.clear(dl);
+      result.textContent = '';
+    });
     var extras = Object.keys(body).filter(function (k) {
       return COMMON.indexOf(k) < 0 && REASONING.indexOf(k) < 0 && k.charAt(0) !== '_' && k !== 'sort_order' && k !== 'model_size_bytes';
     });
@@ -1446,7 +1483,7 @@ import {
       save({ file: X.which, profile: null, changes: { default_profile: name } }, '/api/settings/set', '"' + name + '" is now the default profile.');
     } });
     var cal = ((X.data && X.data.calibration) || {})[name] || {};
-    var calCh = (cal.calibrated && !cal.is_hosted && !cal.is_image_model) ? (cal.card_choices || {}) : null;
+    var calCh = (currentCalibration(cal) && !cal.is_hosted && !cal.is_image_model) ? (cal.card_choices || {}) : null;
     var calBanner = null;
     if (calCh && (calCh.temperature !== undefined || calCh.temperature_answer !== undefined)) {
       var parts = [];
@@ -1472,16 +1509,19 @@ import {
         h('button', { text: 'Test connection', onclick: function () {
           var url = X.pending.base_url !== undefined && X.pending.base_url !== null ? X.pending.base_url : (body.base_url || (X.data.resolved.base_url || {}).value || '');
           var key = X.pending.api_key || '';
+          var id = ++probeId;
+          if (dl) PDC.clear(dl);
           result.textContent = 'Testing ' + url + '\u2026';
           PDC.api('/api/settings/models', { base_url: url, api_key: key, file: X.which, profile: name }).then(function (j) {
+            if (id !== probeId || !form.isConnected) return;
             if (!j || !j.ok) { result.textContent = '\u2717 ' + ((j && j.error) || 'probe failed'); return; }
-            X.models = j.models;
-            var dl = document.getElementById('modelOptions'); if (dl) { PDC.clear(dl); j.models.forEach(function (m) { dl.appendChild(h('option', { value: m })); }); }
+            if (dl) j.models.forEach(function (m) { dl.appendChild(h('option', { value: m })); });
             var want = X.pending.model || body.model;
             result.textContent = '\u2713 reachable \u2014 ' + j.models.length + ' model(s) (offered in the model box): ' + j.models.slice(0, 8).join(', ') +
               (want && j.models.indexOf(want) < 0 ? '\n\u26A0 "' + want + '" is not in that list.' : '');
             result.style.whiteSpace = 'pre-wrap';
           }).catch(function () {
+            if (id !== probeId) return;
             result.textContent = '\u2717 Could not reach the GUI server.';
           });
         } }),
@@ -1493,7 +1533,7 @@ import {
     if (!recipeName) return;
     PDC.api('/api/mcp/recipes/add', { name: recipeName, file: 'user' }).then(function (j) {
       if (!j || !j.ok) { PDC.toast((j && j.detail) || 'Could not add MCP recipe.', true); return; }
-      MCP.data = j; MCP.test = {};
+      resetMcp(j);
       var envNote = (j.env_keys && j.env_keys.length) ? (' Set ' + j.env_keys.join(', ') + ' in your environment.') : '';
       PDC.toast('Added MCP recipe "' + recipeName + '" (trusted = false).' + envNote);
       try { localStorage.setItem('pedacito_settings_sync', String(Date.now())); } catch (e) {}
@@ -1509,9 +1549,11 @@ import {
     }, over || {});
   }
   function saveMcp(payload, okMsg) {
+    resetMcp(MCP.data);
+    render();
     return PDC.api('/api/mcp/servers', payload).then(function (j) {
       if (!j.ok) { PDC.toast(j.detail || 'could not save the MCP server', true); return j; }
-      MCP.data = j; MCP.test = {};
+      resetMcp(j);
       PDC.toast(okMsg || ('MCP server "' + (j.saved || payload.name) + '" saved.'));
       try { localStorage.setItem('pedacito_settings_sync', String(Date.now())); } catch (e) {}
       PDC.refreshState(); render();
@@ -1520,7 +1562,7 @@ import {
   }
 
   function mcpTab() {
-    if (!MCP.data && !MCP.loading) loadMcp(render);
+    if (!MCP.data && !MCP.loading && !MCP.err) loadMcp(render);
     var box = h('div', {});
     box.appendChild(h('div', { class: 'note-box' },
       h('b', { text: 'Named MCP servers' }),
@@ -1528,7 +1570,8 @@ import {
         text: 'Each [mcp_servers.<name>] table adds one external tool server. Gather injects only the tools that match the current task, and every call goes through the mcp_call action. Servers are written to the user config; a project file needs trust first.' })));
     if (MCP.err) box.appendChild(h('div', { class: 'note-box err', text: MCP.err }));
     if (MCP.loading || !MCP.data) {
-      box.appendChild(h('div', { class: 'tip', text: 'Loading the MCP servers\u2026' }));
+      box.appendChild(MCP.err ? h('button', { text: 'Retry', onclick: function () { loadMcp(render); render(); } })
+        : h('div', { class: 'tip', text: 'Loading the MCP servers\u2026' }));
       return box;
     }
     var servers = MCP.data.servers || [];
@@ -1545,7 +1588,7 @@ import {
     box.appendChild(h('div', { class: 'row', style: 'margin:10px 0;flex-wrap:wrap;gap:6px' },
       h('button', { class: 'primary', text: '+ Add MCP server\u2026', onclick: function () { openMcpEditor(null, saveMcp); } }),
       recipeSel, addRecipeBtn,
-      h('button', { class: 'small', text: 'Refresh tools', onclick: function () { MCP.data = null; MCP.loading = false; loadMcp(render); } }),
+      h('button', { class: 'small', text: 'Refresh tools', onclick: function () { loadMcp(render); render(); } }),
       h('span', { class: 'muted small-text grow',
         text: MCP.data.enabled ? (servers.length + ' server(s) configured') : 'enable_mcp = false: named servers are off' }),
       h('span', { class: 'mono muted small-text', text: MCP.data.user_config || '' })));
