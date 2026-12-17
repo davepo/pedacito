@@ -605,7 +605,13 @@ def test_real_pty_a11y_toggle_and_exact_command_enter(tmp_path):
         # on a single Enter instead of being swallowed by the popup.
         h.send_line("/think")
         assert h.wait_canvas("Thinking:", 3), h.canvas()
-        assert not h.canvas().splitlines()[-1].endswith("> /think")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            lines = h.canvas().splitlines()
+            if lines and lines[-1].startswith("pdc tui (") and not lines[-1].endswith("> /think"):
+                break
+            time.sleep(0.02)
+        assert not h.canvas().splitlines()[-1].endswith("> /think"), h.canvas()
         assert h.wait_prompt(3), h.canvas()
 
         h.send_line("/profile")
