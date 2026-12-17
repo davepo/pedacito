@@ -158,6 +158,35 @@ def test_lease_manager_measures_all_hardware_telemetry():
     assert mgr.snapshot()["metrics"]["load_latency"]["count"] == 1
 
 
+def test_measure_headroom_respects_profile_vram_on_gpuless_host(monkeypatch):
+    # Headless CI runner: the profiler sees RAM but no GPU, so the host
+    # snapshot reports zero VRAM. The profile's measured free VRAM must win
+    # over that snapshot instead of being masked by it (ubuntu-latest fix).
+    from pedacito import profiler
+    monkeypatch.setattr(profiler, "snapshot", lambda: {
+        "ok": True, "available": True,
+        "ram": {"total_gb": 16.0, "used_gb": 4.0, "free_gb": 12.0},
+        "vram": {"total_gb": 0.0, "used_gb": 0.0, "free_gb": 0.0,
+                 "cards": []},
+        "vram_total_gb": 0.0, "vram_used_gb": 0.0,
+    })
+    head = leases.measure_hardware_headroom(SimpleNamespace(
+        context_tokens=4096, model_size_bytes=2 * 1024 ** 3,
+        _free_vram_mb=8192.0, _model_warm=False))
+    assert head["vram_total_gb"] == 0.0
+    assert head["vram_free_gb"] == pytest.approx(8.0)
+    # 8192 MB free - 2048 MB cold weights = 6144 MB usable headroom.
+    assert head["vram_headroom_gb"] == pytest.approx(6.0)
+    assert head["kv_headroom_tokens"] > 0
+    assert head["context_window"] > 0
+    assert head["known"] is True
+    # An explicit kwarg still wins over both the profile attribute and the
+    # host snapshot.
+    over = leases.measure_hardware_headroom(
+        SimpleNamespace(_free_vram_mb=8192.0), free_vram_mb=1024.0)
+    assert over["vram_headroom_gb"] == pytest.approx(1.0)
+
+
 def test_lease_cancellation_and_timeout_metrics():
     mgr = leases.ModelLeaseManager()
     held = mgr.acquire("s1", LOCAL_A, "m1",

@@ -255,6 +255,11 @@ def measure_hardware_headroom(
     Combines a hardware snapshot (or explicit free VRAM) with the existing
     ``bound_context_by_headroom`` sizing contract. Missing telemetry is
     reported as unknown, never fabricated as zero headroom.
+
+    An explicit per-profile free-VRAM measurement (the ``free_vram_mb``
+    kwarg or the ``_free_vram_mb`` / ``free_vram_mb`` cfg attributes) wins
+    over the generic host snapshot: on a GPU-less host the snapshot reports
+    zero VRAM, which must not mask the value the profile actually measured.
     """
     snap = snapshot
     if snap is None:
@@ -285,7 +290,10 @@ def measure_hardware_headroom(
                     free_gb = val
             except (TypeError, ValueError):
                 pass
-    if free_gb is None and free_vram_mb is None and cfg is not None:
+    # An explicit per-profile free-VRAM measurement wins over the generic
+    # host snapshot: the snapshot reports zero VRAM on a GPU-less host,
+    # which must not mask the value the profile actually measured.
+    if free_vram_mb is None and cfg is not None:
         for attr in ("_free_vram_mb", "free_vram_mb"):
             raw = getattr(cfg, attr, None)
             if raw is not None and not isinstance(raw, bool):
@@ -302,6 +310,9 @@ def measure_hardware_headroom(
             val = float(free_vram_mb)
             if math.isfinite(val) and val >= 0.0:
                 free_mb = val
+                # Keep the reported free VRAM consistent with the value the
+                # headroom sizing actually uses.
+                free_gb = val / 1024.0
         except (TypeError, ValueError):
             free_mb = None
     if free_mb is None and free_gb is not None:
