@@ -209,14 +209,27 @@ def test_pty_resize_stream(tmp_path, monkeypatch):
             session.activity.extend([f'read {i}' for i in range(80)])
             session._plan_path().write_text('- [x] finished\n- [ ] next task\n',
                                             encoding="utf-8")
+            import threading
             for i, width in enumerate((55, 80, 99, 100, 99, 100, 55)):
                 termios.tcsetwinsize(slave, (24, width))
                 session._apply_event('llm_stream', {'tokens_so_far': i, 'delta_content': '中文例文'})
-                session._redraw(force=True)
+                redraw_errors = []
+
+                def _redraw():
+                    try:
+                        session._redraw(force=True)
+                    except BaseException as exc:
+                        redraw_errors.append(exc)
+
+                worker = threading.Thread(target=_redraw)
+                worker.start()
                 raw = b''
                 while not raw.endswith(render._SYNC_OFF.encode()):
                     assert select.select([master], [], [], 2)[0], 'incomplete PTY paint'
                     raw += os.read(master, 8192)
+                worker.join(timeout=2)
+                if redraw_errors:
+                    raise redraw_errors[0]
                 text = _ANSI_RE.sub('', raw.decode())
                 assert len(text.splitlines()) == 24
                 assert all(_display_width(line) == width for line in text.splitlines())

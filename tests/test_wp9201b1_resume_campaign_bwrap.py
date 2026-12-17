@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pedacito import campaign_cockpit as cockpit
 from pedacito import campaign_journal as cjournal
-from pedacito import checkpoints, config as config_mod, journal, processes, watcher
+from pedacito import checkpoints, config as config_mod, journal, processes, scheduler, watcher
 from pedacito import worktree as worktree_mod
 from pedacito.config import Config
 from test_gui import gui  # noqa: F401,E402  (shared real HTTP GUI fixture)
@@ -283,6 +283,8 @@ def test_restore_checkpoint_reopens_completed_campaign_for_resume(tmp_path):
 def test_watch_once_carries_newly_edited_dirty_git_tree(tmp_path, monkeypatch):
     root = _repo(tmp_path / "proj")
     monkeypatch.setattr(config_mod, "USER_STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(scheduler.sandbox, "enforce_unattended_gate",
+                        lambda *a, **k: None)
     cfg = Config()
     cfg.log_events = False
     cfg.log_sessions = False

@@ -355,19 +355,20 @@ def test_selective_rollback_preserves_staged_unstaged_and_refuses_staged_overlap
     ws = tmp_path / "proj"
     ws.mkdir()
     _init_git(ws)
-    (ws / "a.py").write_text("a = 0\n", encoding="utf-8")
-    (ws / "b.py").write_text("b = 0\n", encoding="utf-8")
-    (ws / "c.py").write_text("c = 0\n", encoding="utf-8")
+    (ws / "a.py").write_text("a = 0\n", encoding="utf-8", newline="\n")
+    (ws / "b.py").write_text("b = 0\n", encoding="utf-8", newline="\n")
+    (ws / "c.py").write_text("c = 0\n", encoding="utf-8", newline="\n")
     _git(ws, "add", ".")
     _git(ws, "commit", "-qm", "init")
 
     store = RecoveryStore(ws / ".pedacito" / "recovery")
     target_sha = store.put(b"a = 0\n")
     # Agent writes a.py; outside user stages b.py and edits c.py unstaged.
-    (ws / "a.py").write_text("a = agent\n", encoding="utf-8")
-    (ws / "b.py").write_text("b = staged\n", encoding="utf-8")
+    (ws / "a.py").write_text("a = agent\n", encoding="utf-8", newline="\n")
+    (ws / "b.py").write_text("b = staged\n", encoding="utf-8", newline="\n")
     _git(ws, "add", "b.py")
-    (ws / "c.py").write_text("c = unstaged\n", encoding="utf-8")
+    (ws / "c.py").write_text("c = unstaged\n", encoding="utf-8",
+                             newline="\n")
 
     res = store.selective_rollback(
         ws, {"a.py": target_sha}, targets=["a.py"],
@@ -383,7 +384,8 @@ def test_selective_rollback_preserves_staged_unstaged_and_refuses_staged_overlap
     assert _git(ws, "diff", "--name-only").stdout.strip() == "c.py"
 
     # Staged change overlapping the target refuses before mutating anything.
-    (ws / "a.py").write_text("a = agent 2\n", encoding="utf-8")
+    (ws / "a.py").write_text("a = agent 2\n", encoding="utf-8",
+                             newline="\n")
     _git(ws, "add", "a.py")
     with pytest.raises(RecoveryConflictError) as exc:
         store.selective_rollback(

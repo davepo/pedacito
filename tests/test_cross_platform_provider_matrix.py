@@ -589,15 +589,18 @@ def test_sandbox_backend_fallback_per_os(monkeypatch):
         ("darwin", lambda n: n == "sandbox-exec", False, "seatbelt"),
         ("linux", lambda n: n == "bwrap", False, "bwrap"),
     )
-    for platform, which, win_ready, expected in cases:
+    try:
+        for platform, which, win_ready, expected in cases:
+            sandbox.reset_linux_probe()
+            monkeypatch.setattr(sandbox.sys, "platform", platform)
+            monkeypatch.setattr(sandbox.shutil, "which", which)
+            monkeypatch.setattr(sandbox, "_win_ready", lambda ready=win_ready: ready)
+            assert sandbox.backend_name() == expected, platform
+        # No backend -> honest "", never a crash.
         sandbox.reset_linux_probe()
-        monkeypatch.setattr(sandbox.sys, "platform", platform)
-        monkeypatch.setattr(sandbox.shutil, "which", which)
-        monkeypatch.setattr(sandbox, "_win_ready", lambda ready=win_ready: ready)
-        assert sandbox.backend_name() == expected, platform
-    # No backend -> honest "", never a crash.
-    sandbox.reset_linux_probe()
-    monkeypatch.setattr(sandbox, "_win_ready", lambda: False)
-    monkeypatch.setattr(sandbox.shutil, "which", lambda n: None)
-    monkeypatch.setattr(sandbox.sys, "platform", "linux")
-    assert sandbox.backend_name() == ""
+        monkeypatch.setattr(sandbox, "_win_ready", lambda: False)
+        monkeypatch.setattr(sandbox.shutil, "which", lambda n: None)
+        monkeypatch.setattr(sandbox.sys, "platform", "linux")
+        assert sandbox.backend_name() == ""
+    finally:
+        sandbox.reset_linux_probe()
