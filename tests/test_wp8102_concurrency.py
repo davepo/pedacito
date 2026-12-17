@@ -511,8 +511,21 @@ def test_stop_job_does_not_mutate_shared_client(monkeypatch):
         def publish(self, *a, **k):
             self.published.append((a, k))
 
+    class _FakeControl:
+        """The WP-9316 control-plane surface stop_job touches."""
+        fenced = False
+
+        def __init__(self):
+            self.submitted = []
+
+        def submit(self, command):
+            self.submitted.append(command)
+
+    control = _FakeControl()
     fake_state = SimpleNamespace(lock=threading.RLock(), job=job,
-                                 client=shared, bus=_Bus())
+                                 client=shared, bus=_Bus(),
+                                 prompt_queue=[], control=control,
+                                 ensure_control=lambda: control)
     monkeypatch.setattr(jobs, "STATE", fake_state)
 
     assert jobs.stop_job() is True

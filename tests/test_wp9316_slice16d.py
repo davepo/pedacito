@@ -207,7 +207,8 @@ def test_pty_resize_stream(tmp_path, monkeypatch):
         try:
             session._task_running = True
             session.activity.extend([f'read {i}' for i in range(80)])
-            session._plan_path().write_text('- [x] finished\n- [ ] next task\n')
+            session._plan_path().write_text('- [x] finished\n- [ ] next task\n',
+                                            encoding="utf-8")
             for i, width in enumerate((55, 80, 99, 100, 99, 100, 55)):
                 termios.tcsetwinsize(slave, (24, width))
                 session._apply_event('llm_stream', {'tokens_so_far': i, 'delta_content': '中文例文'})

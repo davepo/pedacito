@@ -23,7 +23,7 @@ def test_live_controls_across_cli_gui_tui(
     root = tmp_path / "project"
     root.mkdir()
     path = root / "a.txt"
-    path.write_text("one\n")
+    path.write_text("one\n", encoding="utf-8")
     inferring, next_step = threading.Event(), threading.Event()
     editing, commit = threading.Event(), threading.Event()
     notes, tasks = [], []
@@ -67,10 +67,10 @@ def test_live_controls_across_cli_gui_tui(
         state = gui.get(endpoint)[1]["control"]
         assert gui.post(endpoint, control_ui.command(state, "pause"))[1][
             "status"] == "pending_boundary"
-        assert path.read_text() == "one\n"
+        assert path.read_text(encoding="utf-8") == "one\n"
         commit.set()
         assert _wait_until(lambda: ws.control.paused)
-        assert path.read_text() == "ONE\n"
+        assert path.read_text(encoding="utf-8") == "ONE\n"
         tui.input_buf, tui.cursor_pos = "unsent", 3
         tui.handle_line(f"/control attach {sid}")
         assert tui._control_snapshot["paused"]

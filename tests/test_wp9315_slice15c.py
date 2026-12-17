@@ -31,7 +31,7 @@ import json
 import subprocess
 import sys
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import pytest
@@ -39,6 +39,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pedacito import delegation_plan as dp
+from pedacito.local_server import LocalHTTPServer
 from scripts.bench_delegation_vs_baseline import (
     BASELINE_MODE,
     EXECUTION_MODES,
@@ -144,7 +145,7 @@ class _FakeHandler(BaseHTTPRequestHandler):
 
 @pytest.fixture(scope="module")
 def fake_openai_server():
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _FakeHandler)
+    srv = LocalHTTPServer(("127.0.0.1", 0), _FakeHandler)
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     yield f"http://127.0.0.1:{srv.server_address[1]}/v1"
@@ -541,7 +542,7 @@ def test_cli_prints_json_report_and_keeps_safe_baseline(tmp_path):
         [sys.executable, str(SCRIPT), "--repeats", "2", "--topology",
          "single", "--json", "--out", str(out)],
         capture_output=True, text=True, timeout=180,
-        cwd=str(SCRIPT.parents[1]))
+        encoding="utf-8", cwd=str(SCRIPT.parents[1]))
     assert proc.returncode == 0, proc.stderr
     report = json.loads(proc.stdout)
     assert report["work_package"] == "WP-9315"

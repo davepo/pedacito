@@ -4,14 +4,14 @@ This is the checklist for cutting a Pedacito (`pdc`) release. It covers the
 two-file version contract, the pre-flight gates, and the merge → tag → build →
 publish sequence.
 
-## Current release: v0.9.3 (prerelease)
+## Current release: v0.9.4 (prerelease)
 
 | Item | State |
 |---|---|
-| Release branch | `v0.9.3-dev` |
+| Release branch | `v0.9.4-dev` (Prerelease: WP-9314 root-task continuity & scoped memory, WP-9315 hardware-aware scheduling & delegation, WP-9316 control/steering & compact layouts, WP-9317 diagnostics services, desktop & recovery wiring, G1 gate fixes, WP-9319 phase-5 release integration) |
 | License | `AGPL-3.0-only` starting with v0.9.3. Preserve previous MIT releases and tags. |
-| Version in the tree | `0.9.3` in `pyproject.toml` and `pedacito/__init__.py` (bump both together in this release; see step 2) |
-| CHANGELOG | `## v0.9.3 — 2026-12-16 (Prerelease)` covers all v0.9.3 work packages |
+| Version in the tree | `0.9.4` in `pyproject.toml` and `pedacito/__init__.py` (bump both together in this release; see step 2) |
+| CHANGELOG | `## v0.9.4 — 2026-12-17 (Prerelease)` covers all v0.9.4 work packages |
 | Merged to `main`, tagged, built for upload, or published | No. Each of these happens only after the release is approved (steps 1, 5, 6 and 9 below) |
 
 Check PyPI and `git tag --list` before quoting what is published. This file

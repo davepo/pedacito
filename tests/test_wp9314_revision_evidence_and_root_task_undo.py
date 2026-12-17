@@ -279,7 +279,8 @@ with open({str(ws / 'a.txt')!r}, "wb") as fh:
 os._exit(0)
 """
     proc1 = subprocess.run([sys.executable, "-c", script1],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, timeout=30,
+                           encoding="utf-8")
     assert proc1.returncode == 0, proc1.stderr
     assert (ws / "a.txt").read_bytes() == after
 
@@ -314,7 +315,8 @@ store.acknowledge_effect("crash-after-receipt", {{"applied": True}})
 os._exit(0)
 """
     proc2 = subprocess.run([sys.executable, "-c", script2],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, timeout=30,
+                           encoding="utf-8")
     assert proc2.returncode == 0, proc2.stderr
     assert store.is_effect_acknowledged("crash-after-receipt")
     out2 = store.run_effect_once(

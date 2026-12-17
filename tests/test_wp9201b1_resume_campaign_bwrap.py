@@ -350,6 +350,12 @@ def test_cli_serve_survives_exit_under_bwrap_and_stops_cleanly(tmp_path):
             sys.executable, "-u", "-c", code]
     env = dict(os.environ)
     env["PEDACITO_CHECK_FOR_UPDATES"] = "false"
+    # A dev checkout runs without an installed package: make
+    # `python -m pedacito` resolvable from the temp cwd (CI installs the
+    # package, so the extra PYTHONPATH prefix is harmless there).
+    repo = str(Path(__file__).resolve().parents[1])
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in (repo, env.get("PYTHONPATH", "")) if p)
     proc = subprocess.run(argv, cwd=str(tmp_path), env=env,
                           capture_output=True, text=True, encoding="utf-8",
                           timeout=30)

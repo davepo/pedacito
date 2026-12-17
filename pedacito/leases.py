@@ -125,18 +125,6 @@ def _device_value_is_cpu(value: Any) -> bool:
     return text in ("cpu", "cpu-only", "cpuonly", "host", "none")
 
 
-def _mapping_flag_true(mapping: Any, *keys: str) -> bool:
-    if not isinstance(mapping, dict):
-        return False
-    for key in keys:
-        val = mapping.get(key)
-        if isinstance(val, bool) and val:
-            return True
-        if isinstance(val, str) and val.strip().lower() in ("1", "true", "yes", "on"):
-            return True
-    return False
-
-
 def _profile_cpu_only(body: Any) -> bool | None:
     """Explicit profile cpu_only/device flag, or None when it says nothing."""
     if not isinstance(body, dict):
