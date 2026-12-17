@@ -699,7 +699,8 @@ class ControlPlane:
                  plan_version: int = 1,
                  criteria_version: int = 1,
                  allowed_routes: Any = None,
-                 route_validator: Callable[..., Any] | None = None):
+                 route_validator: Callable[..., Any] | None = None,
+                 stage_hunk: Callable[[dict[str, Any]], Any] | None = None):
         self._lock = threading.RLock()
         self._changed = threading.Condition(self._lock)
         self._version = uuid.uuid4().hex
@@ -730,6 +731,11 @@ class ControlPlane:
         self._route_available = route_available
         self._route_authorized = route_authorized or route_validator
         self._authorize_route = authorize_route
+        # WP08: when the owning surface has real staged review objects, every
+        # hunk revision must validate/resolve through this callback BEFORE it
+        # is recorded or acknowledged as applied.  A standalone plane keeps
+        # its legacy advisory behaviour (no callback attached).
+        self._stage_hunk = stage_hunk
         try:
             self._plan_version = max(1, int(plan_version or 1))
         except (TypeError, ValueError):
@@ -760,6 +766,12 @@ class ControlPlane:
         self._approvals: dict[str, dict[str, Any]] = {}
         self._hunks: dict[str, list[dict[str, Any]]] = {}
         self._hunk_outbox: list[dict[str, Any]] = []
+
+    def set_hunk_stager(
+            self, stage_hunk: Callable[[dict[str, Any]], Any] | None) -> None:
+        """Install/replace the callback that stages a real hunk replacement."""
+        with self._lock:
+            self._stage_hunk = stage_hunk
 
     # -- identity ------------------------------------------------------------
     def set_identity(self, *, root_task_id: str | None = None,
@@ -1532,9 +1544,16 @@ class ControlPlane:
             return res
 
         if cmd.kind == "revise_hunk":
+            # WP08: a revision target must be a real, existing hunk id; never
+            # fall back to the command id or create an empty history bucket
+            # for a hunk that does not exist.
             hunk_id = str(cmd.payload.get("hunk_id")
-                          or cmd.payload.get("id") or cmd.command_id)
-            rows = self._hunks.setdefault(hunk_id, [])
+                          or cmd.payload.get("id") or "").strip()
+            if not hunk_id:
+                return self._result_locked(
+                    cmd, "rejected",
+                    detail="Provide an existing hunk id for a hunk revision")
+            rows = self._hunks.get(hunk_id, [])
             current = len(rows)
             raw_base = cmd.payload.get("base_revision",
                                        cmd.payload.get("revision",
@@ -1555,19 +1574,83 @@ class ControlPlane:
                         cmd, "rejected",
                         detail=(f"unknown hunk revision: hunk {hunk_id!r} is at "
                                 f"revision {current}, not {base}"))
+            staged: dict[str, Any] = {}
+            if self._stage_hunk is not None:
+                context = {
+                    "command": cmd,
+                    "payload": dict(cmd.payload),
+                    "hunk_id": hunk_id,
+                    "base_revision": (int(raw_base)
+                                      if raw_base is not None else None),
+                    "current_revision": current,
+                    "revisions": [dict(r) for r in rows],
+                    "history": {k: [dict(r) for r in v]
+                                for k, v in self._hunks.items()},
+                    "plane": self,
+                }
+                try:
+                    outcome = self._stage_hunk(context)
+                except Exception as exc:  # noqa: BLE001 - fail closed
+                    return self._result_locked(
+                        cmd, "rejected",
+                        detail=f"could not stage hunk revision: {exc}")
+                ok = True
+                detail = ""
+                if isinstance(outcome, tuple) and len(outcome) == 2 \
+                        and isinstance(outcome[0], bool):
+                    ok, value = outcome
+                    if isinstance(value, dict):
+                        staged = dict(value)
+                        detail = str(value.get("detail") or "")
+                    else:
+                        detail = str(value or "")
+                elif isinstance(outcome, dict):
+                    ok = bool(outcome.get("ok", True))
+                    staged = dict(outcome)
+                    detail = str(outcome.get("detail") or "")
+                elif isinstance(outcome, bool):
+                    ok = outcome
+                elif outcome is None:
+                    ok = False
+                else:
+                    staged = {"value": outcome}
+                if not ok:
+                    return self._result_locked(
+                        cmd, "rejected",
+                        detail=detail or "hunk revision was not staged")
+            has_revised = ("revised" in cmd.payload
+                           or "after" in cmd.payload)
+            has_original = ("original" in cmd.payload
+                            or "before" in cmd.payload)
+            revised = (cmd.payload.get("revised")
+                       if "revised" in cmd.payload
+                       else cmd.payload.get("after"))
+            original = (cmd.payload.get("original")
+                        if "original" in cmd.payload
+                        else cmd.payload.get("before"))
             entry = {
                 "hunk_id": hunk_id,
                 "revision": current + 1,
                 "base_revision": current,
-                "file": str(cmd.payload.get("file") or ""),
-                "original": str(cmd.payload.get("original")
-                                or cmd.payload.get("before") or ""),
-                "revised": str(cmd.payload.get("revised")
-                               or cmd.payload.get("after") or ""),
+                "file": str(staged.get("file")
+                            or cmd.payload.get("file") or ""),
+                "original": str(staged.get("original")
+                                if staged.get("original") is not None
+                                else (original if has_original and
+                                      original is not None else "")),
+                "revised": str(staged.get("revised")
+                               if staged.get("revised") is not None
+                               else (revised if has_revised and
+                                     revised is not None else "")),
                 "reason": str(cmd.payload.get("reason") or ""),
                 "command_id": cmd.command_id,
                 "created_at": self._clock(),
             }
+            for key in ("review_id", "hunk_index", "staged_revision",
+                        "review_revision", "preimage"):
+                if staged.get(key) is not None:
+                    entry[key] = staged[key]
+            rows = self._hunks.setdefault(hunk_id, [])
             rows.append(entry)
             self._hunk_outbox.append(dict(entry))
             if self._on_apply is not None:

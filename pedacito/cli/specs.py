@@ -1022,6 +1022,9 @@ COMMAND_SPECS = [
         arg(("--message",), metavar="TEXT", default="",
             help="note, prompt, retry strategy, branch [checkpoint], two attempt "
                  "ids or HUNK_ID BASE_REVISION REPLACEMENT"),
+        arg(("--root",), default=None,
+            help="workspace root used to resolve a session when SESSION_ID is "
+                 "omitted (default: current directory)"),
         arg(("--command-id",), default="", help="stable id for duplicate acknowledgments"),
         arg(("--expected-version",), default="", help="require this status snapshot version"),
         arg(("--json",), action="store_true", help="print one JSON object"),
@@ -1508,6 +1511,9 @@ COMMAND_SPECS = [
         arg(("paths",), nargs="*", default=["."]),
         arg(("--keep-sessions",), type=int, default=None, metavar="N"),
         arg(("--keep-backups",), type=int, default=None, metavar="N"),
+        arg(("--keep-events",), dest="keep_events", type=int, default=None,
+            metavar="N",
+            help="keep the newest N event files (0 keeps every event file)"),
         arg(("--dry-run",), action="store_true"),
         arg(("--root",), default=None),
         arg(("--config",), metavar="FILE"),

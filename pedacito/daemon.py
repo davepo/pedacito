@@ -95,6 +95,19 @@ _BODY_MALFORMED = object()
 MAX_QUEUED_PROMPTS = 20
 
 
+class SessionResolveError(ValueError):
+    """A daemon session could not be resolved unambiguously (WP08)."""
+
+    def __init__(self, status: int, detail: str,
+                 *, sessions: list[dict[str, Any]] | None = None,
+                 session_id: str = "") -> None:
+        super().__init__(detail)
+        self.status = int(status)
+        self.detail = str(detail)
+        self.sessions = list(sessions or [])
+        self.session_id = str(session_id or "")
+
+
 @dataclass
 class QueuedPrompt:
     """One prompt queued for a busy session; raw text lives in memory only.
@@ -529,13 +542,21 @@ class WorkspaceSession:
     def session_id(self) -> str:
         return self.ctx.session_id
 
+    def _stage_hunk_revision(self, context: dict[str, Any]) -> Any:
+        """Validate/stage a hunk revision into this session's real review."""
+        from . import control_ui
+        return control_ui.stage_hunk_revision(
+            getattr(self.ctx, "review_queue", None), context,
+            root=self.ctx.root or self.project_root)
+
     def ensure_control(self) -> Any:
         """Return (creating on first use) this session's :class:`ControlPlane`."""
         if self.control is None:
             from . import steering
             self.control = steering.ControlPlane(
                 root_task_id=str(self.budget_root_task_id or self.session_id),
-                budget_ok=lambda: not _exhausted_budget(self.ctx))
+                budget_ok=lambda: not _exhausted_budget(self.ctx),
+                stage_hunk=self._stage_hunk_revision)
         return self.control
 
     def metadata(self) -> dict[str, Any]:
@@ -1028,6 +1049,15 @@ class DaemonServer:
             # `idx.root`. Re-root a copy onto the worktree so reads and writes
             # land in the isolated checkout, never the primary working tree.
             ctx.idx = self._re_root_index(idx, handle.path)
+        # WP08/WP02: bind the session's review queue to the FINAL workspace
+        # root and durable store before any prompt can stage a review, so
+        # hunk revisions have real, revalidatable review identities.
+        if ctx.review_queue is not None:
+            try:
+                ctx.review_queue.root = Path(ctx.root).expanduser().resolve()
+                ctx.review_queue.durable = True
+            except _DAEMON_BEST_EFFORT_ERRORS as exc:
+                logger.debug("Could not bind review queue root: %s", exc)
         ctx.policy = policy_mod.PolicyEngine(
             cfg, root=ctx.root, event_bus=bus,
             budget_ledger=ctx.budget_ledger)
@@ -1044,6 +1074,78 @@ class DaemonServer:
     def get_session(self, session_id: str) -> WorkspaceSession | None:
         with self._lock:
             return self._sessions.get(str(session_id))
+
+    @staticmethod
+    def _workspace_paths(ws: WorkspaceSession) -> list[Path]:
+        out: list[Path] = []
+        for raw in (getattr(ws.ctx, "root", None),
+                    getattr(ws, "project_root", None)):
+            if raw is None or str(raw).strip() == "":
+                continue
+            try:
+                path = Path(raw).expanduser().resolve()
+            except OSError:
+                continue
+            if path not in out:
+                out.append(path)
+        return out
+
+    def _workspace_matches(self, ws: WorkspaceSession, root: Any) -> bool:
+        try:
+            wanted = Path(str(root)).expanduser().resolve()
+        except (OSError, ValueError):
+            return False
+        return wanted in self._workspace_paths(ws)
+
+    def resolve_session(self, session_id: str = "", root: Any = None, *,
+                        include_closed: bool = False) -> WorkspaceSession:
+        """Resolve an active session by explicit id or unambiguous workspace.
+
+        Explicit identity always wins (and a supplied workspace must match it).
+        A workspace-only lookup refuses ambiguity instead of picking one of
+        several sessions on the same root.
+        """
+        sid = str(session_id or "").strip()
+        root_raw = "" if root is None else str(root).strip()
+        if sid:
+            ws = self.get_session(sid)
+            if ws is None or (not include_closed and ws.state == "closed"):
+                raise SessionResolveError(404, f"session not found: {sid}",
+                                          session_id=sid)
+            if root_raw and not self._workspace_matches(ws, root_raw):
+                raise SessionResolveError(
+                    409,
+                    f"session {sid} belongs to a different workspace",
+                    session_id=sid)
+            return ws
+        if not root_raw:
+            raise SessionResolveError(
+                400, "session_id or workspace root is required")
+        try:
+            wanted = Path(root_raw).expanduser().resolve()
+        except (OSError, ValueError) as exc:
+            raise SessionResolveError(
+                400, f"invalid workspace root: {exc}") from exc
+        matches = [
+            ws for ws in self._all_sessions()
+            if ws.state != "closed" and self._workspace_matches(ws, wanted)
+        ]
+        if not matches:
+            raise SessionResolveError(
+                404, f"no active daemon session matches workspace: {wanted}")
+        if len(matches) > 1:
+            raise SessionResolveError(
+                409,
+                f"ambiguous workspace match: {len(matches)} active sessions "
+                f"for {wanted}; pass an explicit session_id",
+                sessions=[ws.metadata() for ws in matches])
+        return matches[0]
+
+    def resolve(self, session_id: str = "", root: Any = None, *,
+                include_closed: bool = False) -> WorkspaceSession:
+        """Alias for :meth:`resolve_session`."""
+        return self.resolve_session(session_id, root,
+                                    include_closed=include_closed)
 
     def close_session(self, session_id: str, *, reason: str = "closed") -> bool:
         with self._lock:
@@ -1425,6 +1527,9 @@ class DaemonServer:
                 "sessions": len([ws for ws in self._all_sessions()
                                  if ws.state != "closed"]),
             }
+        if path.rstrip("/") == "/v1/sessions/resolve" \
+                and method in ("GET", "POST"):
+            return self._resolve_session_endpoint(method, query, body)
         if path == "/v1/sessions" and method == "GET":
             return 200, {"sessions": [
                 ws.metadata() for ws in self._all_sessions()
@@ -1514,6 +1619,8 @@ class DaemonServer:
                 }
             if len(parts) == 4 and method == "GET" and parts[3] == "control":
                 return self._control_snapshot(ws)
+            if len(parts) == 4 and method == "GET" and parts[3] == "snapshot":
+                return 200, self._session_view(ws)
         return 404, {"error": f"not found: {method} {path}"}
 
     # ------------------------------------------------------------------ #
@@ -1705,6 +1812,136 @@ class DaemonServer:
         spawn_thread_with_context(
             _send, name=f"pedacito-relay-{request_id[-6:]}", daemon=True)
 
+    def _control_state(self, ws: WorkspaceSession) -> dict[str, Any]:
+        from . import control_ui
+        with self._lock:
+            ws.last_activity = ws.last_activity
+            return control_ui.snapshot(
+                ws.ensure_control(), cfg=ws.ctx.cfg, tokens=ws.tokens,
+                progress=ws.progress, queued=len(ws.list_prompt_queue()),
+                branch=ws.worktree_branch, checkpoint=ws.checkpoint_id,
+                blockers=[ws.error], approvals=[ws.state if ws.state in (
+                    "waiting_permission", "waiting_review") else None],
+                review_queue=getattr(ws.ctx, "review_queue", None),
+                root=ws.ctx.root or ws.project_root)
+
+    def _diff_payload(self, ws: WorkspaceSession, *,
+                      state: dict[str, Any] | None = None) -> dict[str, Any]:
+        """The session diff plus authoritative staged diff / revision state."""
+        from . import safety
+        root = ws.ctx.root or ws.project_root
+        diff = ""
+        try:
+            if root is not None and (Path(root) / ".git").exists():
+                from . import worktree as worktree_mod
+                diff = worktree_mod._git_raw(
+                    root, ["diff", "HEAD", "--"])
+        except _DAEMON_BEST_EFFORT_ERRORS as exc:
+            logger.debug("Could not read worktree diff: %s", exc)
+            diff = ""
+        if state is None:
+            state = self._control_state(ws)
+        staged = state.get("staged_diff") or {}
+        staged_text = str(staged.get("diff") or "")
+        combined = str(diff or "")
+        if staged_text:
+            combined = (combined.rstrip("\n") + "\n" + staged_text
+                        if combined.strip() else staged_text)
+        changed = [str(f) for f in (ws.changed_files or [])]
+        for item in staged.get("files") or []:
+            rel = str(item.get("rel") or item.get("file") or "")
+            if rel and rel not in changed:
+                changed.append(rel)
+        return {
+            "ok": True,
+            "session_id": ws.session_id,
+            "changed_files": changed,
+            "diff": safety.scrub(combined),
+            "version": state.get("version"),
+            "snapshot_version": state.get("version"),
+            "control": state,
+            "staged_diff": staged,
+            "staged_reviews": list(state.get("staged_reviews") or []),
+            "revision_targets": list(state.get("revision_targets") or []),
+            "revision_target_map": dict(state.get("revision_target_map") or {}),
+        }
+
+    def _session_view(self, ws: WorkspaceSession, *,
+                      extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        meta = ws.metadata()
+        state = self._control_state(ws)
+        diffp = self._diff_payload(ws, state=state)
+        out = {
+            **meta,
+            "ok": True,
+            "session_id": ws.session_id,
+            "session": dict(meta),
+            "control": state,
+            "snapshot": state,
+            "version": state.get("version"),
+            "diff": diffp.get("diff", ""),
+            "changed_files": diffp.get("changed_files", []),
+            "staged_diff": state.get("staged_diff"),
+            "staged_reviews": list(state.get("staged_reviews") or []),
+            "revision_targets": list(state.get("revision_targets") or []),
+            "revision_target_map": dict(state.get("revision_target_map") or {}),
+        }
+        if extra:
+            out.update(extra)
+        return out
+
+    def _resolve_session_endpoint(self, method: str,
+                                  query: dict[str, list[str]],
+                                  body: dict[str, Any]) -> tuple[int, Any]:
+        src: dict[str, Any] = {}
+        if method == "GET":
+            for key in ("session_id", "sessionId", "id", "sid", "session",
+                        "root", "project", "workspace", "path", "cwd",
+                        "client_id", "clientId", "attach"):
+                vals = query.get(key) or []
+                if vals:
+                    src[key] = vals[0]
+        else:
+            src = dict(body or {})
+        sid = str(src.get("session_id") or src.get("sessionId")
+                  or src.get("id") or src.get("sid")
+                  or src.get("session") or "").strip()
+        root = (src.get("root") or src.get("project")
+                or src.get("workspace") or src.get("path")
+                or src.get("cwd") or "")
+        client = str(src.get("client_id") or src.get("clientId") or "").strip()
+        if sid.lower() == "local":
+            return 400, {
+                "ok": False, "error": "local is not a daemon session; use the "
+                                      "explicit local-session path",
+                "detail": "local is not a daemon session",
+            }
+        try:
+            ws = self.resolve_session(sid, root or None)
+        except SessionResolveError as exc:
+            payload: dict[str, Any] = {
+                "ok": False, "error": exc.detail, "detail": exc.detail,
+                "status": exc.status,
+            }
+            if exc.sessions:
+                payload["sessions"] = exc.sessions
+            if exc.session_id:
+                payload["session_id"] = exc.session_id
+            return exc.status, payload
+        attach_raw = src.get("attach", True)
+        attach = not (isinstance(attach_raw, str)
+                      and attach_raw.strip().lower() in ("0", "false", "no"))
+        if client and attach:
+            ws.attached_clients.add(client)
+            ws.last_activity = time.time()
+        extra = {
+            "resolved": True,
+            "attached": bool(client and attach),
+            "created": False,
+            "mode": "daemon",
+        }
+        return 200, self._session_view(ws, extra=extra)
+
     def _steer(self, ws: WorkspaceSession,
                body: dict[str, Any]) -> tuple[int, Any]:
         """Queue a steering message into the session's steering inbox."""
@@ -1736,21 +1973,29 @@ class DaemonServer:
 
         with self._lock:
             ws.last_activity = time.time()
-            return control_ui.submit(ws.ensure_control(), ws.session_id, body or {},
-                                     cfg=ws.ctx.cfg, enqueue=enqueue,
-                                     cancel=lambda: self._cancel(ws), retry=retry)
+            plane = ws.ensure_control()
+            code, payload = control_ui.submit(
+                plane, ws.session_id, body or {},
+                cfg=ws.ctx.cfg, enqueue=enqueue,
+                cancel=lambda: self._cancel(ws), retry=retry,
+                review_queue=getattr(ws.ctx, "review_queue", None),
+                root=ws.ctx.root or ws.project_root)
+            if code == 200:
+                payload["version"] = plane.snapshot().get("version")
+            return code, payload
 
     def _control_snapshot(self, ws: WorkspaceSession) -> tuple[int, Any]:
         """WP-9316: the session's control-plane snapshot (commands + drafts)."""
-        from . import control_ui
-        with self._lock:
-            state = control_ui.snapshot(
-                ws.ensure_control(), cfg=ws.ctx.cfg, tokens=ws.tokens,
-                progress=ws.progress, queued=len(ws.list_prompt_queue()),
-                branch=ws.worktree_branch, checkpoint=ws.checkpoint_id,
-                blockers=[ws.error], approvals=[ws.state if ws.state in (
-                    "waiting_permission", "waiting_review") else None])
-            return 200, {"ok": True, "session_id": ws.session_id, "control": state}
+        state = self._control_state(ws)
+        return 200, {
+            "ok": True,
+            "session_id": ws.session_id,
+            "version": state.get("version"),
+            "control": state,
+            "staged_diff": state.get("staged_diff"),
+            "staged_reviews": list(state.get("staged_reviews") or []),
+            "revision_targets": list(state.get("revision_targets") or []),
+        }
 
     def _queue(self, ws: WorkspaceSession,
                body: dict[str, Any]) -> tuple[int, Any]:
@@ -1850,35 +2095,60 @@ class DaemonServer:
 
     def _diff(self, ws: WorkspaceSession) -> tuple[int, Any]:
         """A redacted unified diff of the session's worktree / changed files."""
-        from . import safety
-        root = ws.ctx.root or ws.project_root
-        diff = ""
-        try:
-            if root is not None and (Path(root) / ".git").exists():
-                from . import worktree as worktree_mod
-                diff = worktree_mod._git_raw(
-                    root, ["diff", "HEAD", "--"])
-        except _DAEMON_BEST_EFFORT_ERRORS as exc:
-            logger.debug("Could not read worktree diff: %s", exc)
-            diff = ""
-        return 200, {
-            "ok": True,
-            "session_id": ws.session_id,
-            "changed_files": list(ws.changed_files),
-            "diff": safety.scrub(diff),
-        }
+        return 200, self._diff_payload(ws)
 
     def _create_or_attach(self, body: dict[str, Any]) -> tuple[int, Any]:
-        sid = str(body.get("session_id") or body.get("sessionId") or "")
+        sid = str(body.get("session_id") or body.get("sessionId")
+                  or body.get("sid") or "").strip()
         client = str(body.get("client_id") or body.get("clientId") or "http")
+        root = (body.get("root") or body.get("project")
+                or body.get("workspace") or body.get("path")
+                or body.get("cwd") or "")
         if sid:
+            if sid.lower() == "local":
+                return 400, {
+                    "ok": False, "error": "local is not a daemon session; use "
+                                          "the explicit local-session path",
+                    "detail": "local is not a daemon session",
+                }
             ws = self.get_session(sid)
             if ws is None:
                 return 404, {"error": f"session not found: {sid}"}
+            if str(root).strip() and not self._workspace_matches(ws, root):
+                return 409, {
+                    "ok": False,
+                    "error": f"session {sid} belongs to a different workspace",
+                    "detail": f"session {sid} belongs to a different workspace",
+                    "session_id": sid,
+                }
             ws.attached_clients.add(client)
             ws.last_activity = time.time()
-            return 200, {"ok": True, "attached": True, **ws.metadata()}
-        root = body.get("root") or body.get("project") or ""
+            return 200, self._session_view(
+                ws, extra={"attached": True, "resolved": True,
+                           "created": False, "mode": "daemon"})
+        resolve_only = any(bool(body.get(key)) for key in (
+            "attach", "resolve", "resolve_existing", "existing",
+            "existing_only", "attach_existing", "workspace_match"))
+        if body.get("create") is False:
+            resolve_only = True
+        if resolve_only:
+            if not str(root).strip():
+                return 400, {"error": "root is required to resolve a session"}
+            try:
+                ws = self.resolve_session("", root)
+            except SessionResolveError as exc:
+                payload: dict[str, Any] = {
+                    "ok": False, "error": exc.detail, "detail": exc.detail,
+                    "status": exc.status,
+                }
+                if exc.sessions:
+                    payload["sessions"] = exc.sessions
+                return exc.status, payload
+            ws.attached_clients.add(client)
+            ws.last_activity = time.time()
+            return 200, self._session_view(
+                ws, extra={"attached": True, "resolved": True,
+                           "created": False, "mode": "daemon"})
         if not str(root).strip():
             return 400, {"error": "root is required to create a session"}
         try:
@@ -1897,7 +2167,9 @@ class DaemonServer:
             return 400, {"error": f"{type(exc).__name__}: {exc}"}
         ws.background = bool(body.get("background", False))
         ws.attached_clients.add(client)
-        return 201, {"ok": True, "attached": False, **ws.metadata()}
+        return 201, self._session_view(
+            ws, extra={"attached": False, "resolved": False,
+                       "created": True, "mode": "daemon"})
 
     def _max_parallel(self, cfg: Any = None) -> int:
         """The clamped `max_parallel_sessions` ceiling (1..16, default 3)."""
@@ -2732,6 +3004,27 @@ def daemon_request(method: str, path: str, body: dict[str, Any] | None = None,
                       method.upper(), path, body, timeout)
 
 
+def resolve_session(session_id: str = "", root: Path | str | None = None,
+                    *, state_dir: Path | str | None = None,
+                    client_id: str = "", timeout: float = 3.0
+                    ) -> tuple[int, dict[str, Any]]:
+    """Resolve an authenticated daemon session by id or workspace match."""
+    body: dict[str, Any] = {}
+    if session_id:
+        body["session_id"] = str(session_id)
+    if root is not None:
+        body["root"] = str(root)
+    if client_id:
+        body["client_id"] = str(client_id)
+    if not body.get("session_id") and "root" not in body:
+        body["root"] = str(Path.cwd())
+    return daemon_request("POST", "/v1/sessions/resolve", body,
+                          state_dir=state_dir, timeout=timeout)
+
+
+resolve = resolve_session
+
+
 def daemon_status(state_dir: Path | str | None = None) -> dict[str, Any]:
     """A JSON-safe status record that is always safe to call offline."""
     info = read_daemon_info(state_dir)
@@ -2827,9 +3120,11 @@ __all__ = [
     "MAX_QUEUED_PROMPTS",
     "QueuedPrompt",
     "DaemonServer",
+    "SessionResolveError",
     "WorkspaceSession",
     "daemon_request",
     "daemon_status",
     "read_daemon_info",
+    "resolve_session",
     "run_task_in_session",
 ]
