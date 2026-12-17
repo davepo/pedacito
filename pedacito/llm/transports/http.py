@@ -267,6 +267,10 @@ class _HttpTransportMixin:
                     message_count=len(messages or ()))
             except Exception:
                 pass
+        # WP04/R07 audit: count this wire POST against the in-flight billing
+        # reservation so a receipt can prove every dispatch maps onto a ledger
+        # entry. No-op when the attempt holds no reservation.
+        self._note_wire_dispatch()
         fn = requests.post
         if fn is not _real_post():
             return fn(url, **kw)
@@ -298,6 +302,55 @@ class _HttpTransportMixin:
             self._session_used = False
         try:
             old.close()
+        except Exception:
+            pass
+
+    def _billing_boundary_active(self) -> bool:
+        """True when the in-flight attempt holds a billing reservation: a
+        durable :class:`billing.BillingLedger` reservation or a strict
+        ``RunBudget`` token (WP04)."""
+        if getattr(self, "_active_ledger_reservation", None):
+            return True
+        return getattr(self, "_active_reservation", None) is not None
+
+    def _may_replay_after_connection_error(self, exc: BaseException) -> bool:
+        """WP04/R07: may this POST be replayed on a fresh session without
+        hiding a billable dispatch beneath the billing boundary?
+
+        A reused pooled connection that dies mid-exchange may already have
+        been ACCEPTED (and billed) by the provider, so a hidden replay would
+        put two wire POSTs behind one reservation -- R07 saw 3 wire POSTs for
+        2 settled attempts, with the first POST's liability never recorded.
+        Replay is therefore allowed only when no billing reservation is in
+        flight for the attempt, or when the failure provably predates request
+        acceptance (DNS, refused, connect timeout, TLS handshake). Ambiguous
+        post-accept failures must propagate so the ledger retains the
+        upper-bound liability; any further billable attempt then goes through
+        a fresh authorized quote/reservation.
+        """
+        if not self._billing_boundary_active():
+            return True
+        return _is_pre_connect_error(exc)
+
+    def _note_wire_dispatch(self) -> None:
+        """Best-effort durable wire-dispatch count for the active attempt's
+        reservation (WP04/R07 audit trail): every socket-level POST --
+        streaming and non-streaming, every provider branch -- increments
+        ``wire_posts`` so receipts can prove dispatches map onto entries."""
+        res_id = getattr(self, "_active_ledger_reservation", None)
+        if not res_id:
+            return
+        getter = getattr(self, "_billing_ledger", None)
+        if not callable(getter):
+            return
+        try:
+            ledger = getter()
+        except Exception:
+            ledger = None
+        if ledger is None:
+            return
+        try:
+            ledger.record_wire_post(res_id)
         except Exception:
             pass
 
@@ -355,16 +408,22 @@ class _HttpTransportMixin:
                 r = self._http_post(
                     self.url, headers=self.headers, json=payload,
                     timeout=req_timeout, stream=stream)
-            except requests.exceptions.ConnectionError:
+            except requests.exceptions.ConnectionError as e:
                 if self._cancel_requested():
                     raise RunCancelledError(
                         "Stopped by user; the request was cancelled.")
                 # A pooled keep-alive connection the server already closed
                 # looks like a refused connection; retry once on a fresh
-                # session before declaring the server unreachable.
+                # session before declaring the server unreachable -- but
+                # never beneath the billing boundary unless the failure
+                # provably predates acceptance (WP04/R07): a hidden replay
+                # of a potentially accepted POST would double-charge under
+                # one reservation. Ambiguous failures propagate so the
+                # ledger retains the liability; a further billable attempt
+                # needs a fresh authorized quote/reservation.
                 with self._session_lock:
                     used = self._session_used
-                if not used:
+                if not used or not self._may_replay_after_connection_error(e):
                     raise
                 self._reset_session()
                 r = self._http_post(
@@ -529,13 +588,19 @@ class _HttpTransportMixin:
             try:
                 r = self._http_post(url, headers=headers, json=payload,
                                     timeout=req_timeout, stream=stream)
-            except requests.exceptions.ConnectionError:
+            except requests.exceptions.ConnectionError as e:
                 if self._cancel_requested():
                     raise RunCancelledError(
                         "Stopped by user; the request was cancelled.")
+                # Retry a stale pooled connection only when the failure
+                # provably predates acceptance (WP04/R07): beneath the
+                # billing boundary a potentially accepted POST is never
+                # hidden-replayed; the exception propagates so the ledger
+                # retains the ambiguous liability and any further billable
+                # attempt goes through a fresh authorized quote/reservation.
                 with self._session_lock:
                     used = self._session_used
-                if not used:
+                if not used or not self._may_replay_after_connection_error(e):
                     raise
                 self._reset_session()
                 r = self._http_post(url, headers=headers, json=payload,
@@ -660,13 +725,19 @@ class _HttpTransportMixin:
             try:
                 r = self._http_post(url, headers=headers, json=payload,
                                     timeout=req_timeout, stream=stream)
-            except requests.exceptions.ConnectionError:
+            except requests.exceptions.ConnectionError as e:
                 if self._cancel_requested():
                     raise RunCancelledError(
                         "Stopped by user; the request was cancelled.")
+                # Retry a stale pooled connection only when the failure
+                # provably predates acceptance (WP04/R07): beneath the
+                # billing boundary a potentially accepted POST is never
+                # hidden-replayed; the exception propagates so the ledger
+                # retains the ambiguous liability and any further billable
+                # attempt goes through a fresh authorized quote/reservation.
                 with self._session_lock:
                     used = self._session_used
-                if not used:
+                if not used or not self._may_replay_after_connection_error(e):
                     raise
                 self._reset_session()
                 r = self._http_post(url, headers=headers, json=payload,
@@ -976,4 +1047,9 @@ class _HttpTransportMixin:
                 retryable=(not committed) and not bool(oom),
                 hard_quota=False,
                 tokens_committed=committed,
+                # WP04 audit: a mid-reply drop is always post-accept --
+                # never release this reservation at $0; a retry (if allowed)
+                # goes through a fresh authorized quote/reservation.
+                unbilled=False,
+                post_accept_ambiguous=True,
             ) from e
