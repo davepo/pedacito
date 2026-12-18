@@ -37,11 +37,11 @@ jobs:
             python-version: "3.12"
             shard: 3
             total_shards: 3
-          - os: macos-14
+          - os: macos-latest
             python-version: "3.12"
             shard: 1
             total_shards: 2
-          - os: macos-14
+          - os: macos-latest
             python-version: "3.12"
             shard: 2
             total_shards: 2
