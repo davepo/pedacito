@@ -1259,6 +1259,17 @@ def _cmd_agents(args) -> int:
     json_out = bool(getattr(args, "json", False))
     state_dir = getattr(args, "state_dir", None)
     checked_dir = daemon_mod.state_dir_path(state_dir)
+
+    def transport_error(payload):
+        error = payload.get("error") or payload.get("detail") or "daemon request failed"
+        if json_out:
+            print(json.dumps({"ok": False, **payload, "error": error}, default=str))
+        elif error == "daemon not running":
+            print(f"daemon not running (state dir: {checked_dir})", file=sys.stderr)
+        else:
+            print(f"{action}: daemon request failed: {error}", file=sys.stderr)
+        return 1
+
     if action == "list":
         info = daemon_mod.read_daemon_info(state_dir)
         if info is None:
@@ -1272,6 +1283,8 @@ def _cmd_agents(args) -> int:
             return 0
         code, body = daemon_mod.daemon_request(
             "GET", "/v1/sessions", state_dir=state_dir, timeout=3.0)
+        if code == 0:
+            return transport_error(body)
         sessions = (body.get("sessions") or []) if code == 200 else []
         # `--channels` narrows the list to sessions using the named relay
         # channels (empty = show every live session).
@@ -1302,6 +1315,7 @@ def _cmd_agents(args) -> int:
             print(f"{ws.get('session_id')}  {ws.get('state')}  "
                   f"{ws.get('root')}{extra}{rinfo}  {task}")
         return 0
+    resolved = None
     if not sid:
         # WP08: explicit identity OR an unambiguous workspace match.  A
         # daemon attach never silently falls back to a local session.
@@ -1319,9 +1333,7 @@ def _cmd_agents(args) -> int:
             client_id=("cli" if action == "attach" else ""),
             timeout=3.0)
         if code == 0:
-            print(f"daemon not running (state dir: {checked_dir})",
-                  file=sys.stderr)
-            return 1
+            return transport_error(resolved)
         if code != 200 or not resolved.get("session_id"):
             err = (resolved.get("error") or resolved.get("detail")
                    or f"could not resolve workspace {root_val}")
@@ -1355,7 +1367,11 @@ def _cmd_agents(args) -> int:
     else:
         from .. import control_ui
         try:
-            code, body = control_ui.remote(sid, state_dir=state_dir)
+            if resolved and resolved.get("control"):
+                code, body = 200, resolved
+            else:
+                code, body = control_ui.command_context(
+                    sid, action, state_dir=state_dir)
             if code == 200 and action != "status":
                 request = control_ui.command(
                     body["control"], action, getattr(args, "message", "") or "",
@@ -1367,9 +1383,7 @@ def _cmd_agents(args) -> int:
             print(str(exc), file=sys.stderr)
             return 2
     if code == 0:
-        print(f"daemon not running (state dir: {checked_dir})",
-              file=sys.stderr)
-        return 1
+        return transport_error(body)
     if json_out:
         print(json.dumps(body, default=str))
     elif action == "attach":
