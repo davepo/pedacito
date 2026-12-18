@@ -2,6 +2,24 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.9.5 — 2026-12-18 (Prerelease)
+
+**v0.9.5** is a **prerelease** landing onboarding and calibration hardening, bounded skills, recipes and execution controls, Spanish command aliases, and OS-enforced instance isolation across CLI, TUI, GUI and Desktop — still 100% pure Python 3.11+ with zero Node.js, under AGPL-3.0-only.
+
+### Highlights
+- **WP-9501 (CI Preflight & Baseline):** Shared fast preflight and shard selection for CI, deterministic historical failure fixtures and triage, plus frozen v0.9.4 development tasks and comparison manifest.
+- **WP-9502 (Discovery, Setup & Doctor):** Prioritized setup failure recovery with custom config preservation on retries, recoverable setup failure attribution and truthful partial calibration reporting, and integrated onboarding guidance.
+- **WP-9503 (Calibration & Profiles):** Capability calibration evidence, versioned metadata and conservative fallback.
+- **WP-9504 (Bounded Skills & Recipes):** Bounded change impact, failure extraction and completion evidence over the frozen schema, with skill recipes.
+- **WP-9505 (Bounded Execution & Recovery):** Isolated measured small-model completion controls.
+- **WP-9507 (Command Aliases & UX):** Canonical Spanish command alias parser exposed across CLI and TUI help and slash completion.
+- **WP-9508 (OS Isolation & Instance Identity):** OS-enforced isolated and protect-config modes, frozen instance identity resolver and lifecycle, identity propagation across runtime surfaces, visible isolation flags and guarded lifecycle UX, plus isolation, keyring namespace and wrapper fixes.
+- **G4 Integration (Release Candidate):** Two-file version sync, quality gates, full release-gate pytest and clean wheel/sdist packaging.
+
+### Known Limits & Compatibility
+- v0.9.5 adds no breaking configuration changes; existing v0.9.4 SQLite stores, event logs and traces load cleanly.
+- Existing v0.9.3 optimization kill-switches remain opt-in (`false` by default).
+
 ## v0.9.4 — 2026-12-17 (Prerelease)
 
 **v0.9.4** is a **prerelease** landing root-task continuity, scoped memory records, hardware-aware scheduling and delegation, shared control & steering, versioned criteria with checkpoint-linked hunk revisions, and discovery/doctor/calibration diagnostics services across GUI, Desktop, TUI and CLI — still 100% pure Python 3.11+ with zero Node.js, under AGPL-3.0-only.

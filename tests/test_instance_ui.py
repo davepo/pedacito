@@ -21,7 +21,7 @@ def isolated(tmp_path, monkeypatch):
 
 def cli(*args, code=0):
     run = subprocess.run([sys.executable, "-m", "pedacito", "instance", *args, "--json"],
-                         capture_output=True, text=True, timeout=30)
+                         capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert run.returncode == code, (run.stdout, run.stderr)
     assert "Traceback" not in run.stderr
     assert "owner_token" not in run.stdout

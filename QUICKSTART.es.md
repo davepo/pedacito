@@ -1451,6 +1451,7 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito parsers prefetch [--languages ...]` | Precarga las gramáticas de tree-sitter para que la herramienta funcione sin conexión o aislada; informa ok o failed por lenguaje |
 | `pedacito acp [PROJ]` | Protocolo Agent Client Protocol (JSON-RPC 2.0) por stdin/stdout para editores y hosts de agentes; texto, recursos `@file`, imágenes, actualizaciones en streaming y avisos de permiso |
 | `pedacito daemon [start\|stop\|status\|sessions]` | Daemon de sesiones headless solo en loopback con un índice compartido caliente; `status` funciona sin conexión y sale con 0 cuando no hay daemon |
+| `pedacito instance [status\|list\|inspect\|create\|restart\|cleanup] [NOMBRE]` | Muestra la identidad activa de ejecución y gestiona instancias aisladas del SO (`--temporary`, `--yes`, `--json`); `--isolated` y `--protect-config` fijan el modo de aislamiento de la ejecución |
 | `pedacito commit [--all] [-m MSG] [-y]` | Escanea el diff preparado en busca de secretos y luego crea un commit local. Nunca hace push; `--no-model` redacta sin conexión y `--allow-secrets` es la excepción explícita |
 | `pedacito pr [--base main] [--draft] [--dry-run] [-y]` | Redacta título y cuerpo del PR a partir del diff y los commits de la rama, y luego lo abre con `gh`. Nunca hace push de la rama |
 | `pedacito pr --watch [--pr NUM] [--once]` | Sondea comprobaciones de CI y comentarios de revisión; prepara una corrección acotada en un worktree aislado y escribe una propuesta redactada. Nunca hace push |

@@ -187,7 +187,8 @@ def test_windows_restart_spawns_before_closing_socket(monkeypatch):
         lambda: events.append("close"),
     )
     monkeypatch.setattr(
-        gui_jobs.subprocess, "Popen", lambda argv: events.append("popen")
+        gui_jobs.subprocess, "Popen",
+        lambda argv, *args, **kwargs: events.append("popen"),
     )
     monkeypatch.setattr(gui_jobs.os, "_exit", lambda code: events.append(f"exit:{code}"))
 

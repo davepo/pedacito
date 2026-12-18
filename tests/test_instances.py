@@ -400,7 +400,7 @@ def test_config_paths_use_frozen_instance_in_subprocess(tmp_path):
     )
     done = subprocess.run(
         [sys.executable, "-c", probe], cwd=str(REPO_ROOT), env=env,
-        capture_output=True, text=True, timeout=60, check=False)
+        capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip().splitlines()[-1] == "ok"
     assert info.identity.user_config == root / "work" / "config" / "config.toml"
@@ -411,7 +411,7 @@ def test_config_paths_use_frozen_instance_in_subprocess(tmp_path):
     done = subprocess.run(
         [sys.executable, "-c", "import pedacito.config"],
         cwd=str(REPO_ROOT), env=bad_env,
-        capture_output=True, text=True, timeout=60, check=False)
+        capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
     assert done.returncode != 0
     assert "InstanceNotFoundError" in done.stderr or "does not exist" in done.stderr
 
@@ -419,14 +419,14 @@ def test_config_paths_use_frozen_instance_in_subprocess(tmp_path):
     done = subprocess.run(
         [sys.executable, "-m", "pedacito", "--instance", "work", "--version"],
         cwd=str(REPO_ROOT), env=env,
-        capture_output=True, text=True, timeout=60, check=False)
+        capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
     assert done.returncode == 0, done.stderr
     for argv in (["--instance", "missing", "--version"],
                  ["--instance", "bad/name", "--version"]):
         done = subprocess.run(
             [sys.executable, "-m", "pedacito", *argv],
             cwd=str(REPO_ROOT), env=env,
-            capture_output=True, text=True, timeout=60, check=False)
+            capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
         assert done.returncode == 2
         assert "ERROR:" in done.stderr
     env_missing = dict(env)
@@ -434,7 +434,7 @@ def test_config_paths_use_frozen_instance_in_subprocess(tmp_path):
     done = subprocess.run(
         [sys.executable, "-m", "pedacito", "--version"],
         cwd=str(REPO_ROOT), env=env_missing,
-        capture_output=True, text=True, timeout=60, check=False)
+        capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
     assert done.returncode == 2
     assert "ERROR:" in done.stderr
 
@@ -450,7 +450,7 @@ def test_importing_instance_module_does_not_load_config():
     )
     done = subprocess.run(
         [sys.executable, "-c", probe], cwd=str(REPO_ROOT), env=env,
-        capture_output=True, text=True, timeout=60, check=False)
+        capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip().splitlines()[-1] == "ok"
 

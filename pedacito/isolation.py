@@ -2031,19 +2031,6 @@ def protected_read_refusal(path, *, root: Path | str | None = None) -> str:
         "child processes cannot access it.")
 
 
-@contextmanager
-def _nested_owner_flag():
-    with owner_config_change():
-        yield
-
-
-def _is_under_any(path: Path, roots: tuple[Path, ...]) -> bool:
-    for root in roots:
-        if path == root or _within(path, root):
-            return True
-    return False
-
-
 # ---------------------------------------------------------------------------
 # owner broker: authorized writes out of the OS-denied sandbox
 # ---------------------------------------------------------------------------

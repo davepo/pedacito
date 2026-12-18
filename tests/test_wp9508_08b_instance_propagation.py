@@ -395,7 +395,7 @@ def test_child_execution_environment_propagates_and_fails_closed(
              "print(instances.get_instance_identity().name)\n")
     done = subprocess.run(
         [sys.executable, "-c", probe], cwd=str(REPO_ROOT), env=env,
-        capture_output=True, text=True, timeout=60, check=False)
+        capture_output=True, text=True, encoding="utf-8", timeout=60, check=False)
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip().splitlines()[-1] == "one"
     assert ident.keyring_service == "pedacito.instance.one"
@@ -429,7 +429,7 @@ def test_cli_flag_propagates_to_daemon_endpoint_and_state(tmp_path):
             done = subprocess.run(
                 [sys.executable, "-m", "pedacito", "--instance", name,
                  "daemon", "status", "--json"],
-                cwd=str(REPO_ROOT), env=env, capture_output=True, text=True,
+                cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, encoding="utf-8",
                 timeout=60, check=False)
             assert done.returncode == 0, done.stderr
             payload = json.loads(done.stdout)

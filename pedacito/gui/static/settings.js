@@ -246,8 +246,7 @@ import {
       : JSON.stringify(Object.keys(cal).sort().map(function (name) {
           var item = cal[name] || {};
           return [name, item.calibrated_at || '', Number(item.card_score || 0), !!item.calibrated_stale, !!item.is_hosted,
-            item.calibrated, item.is_image_model, item.image_ok, item.image_invalidated,
-            item.calibration_partial, item.calibration_counts, item.score_measured];
+            item.calibrated, item.is_image_model, item.image_ok, item.image_invalidated, item.calibration_partial, item.calibration_counts, item.score_measured];
         }));
     var job = status.job && status.job.kind === 'calibrate'
       ? String(status.job.id || '') + ':' + String(status.job.title || '') : '';
@@ -1269,8 +1268,7 @@ import {
         else if (cal.calibrated) {
           var score = !currentCalibration(cal) ? 'Stale' : cal.calibration_partial ? 'Partial'
             : cal.score_measured === false ? 'Not measured' : '\u2713 ' + Number(cal.card_score || 0).toFixed(2);
-          scoreChip = h('span', { class: 'tag ' + (score.startsWith('\u2713') ? 'act' : 'warn'),
-            text: score, title: calTitle(cal) });
+          scoreChip = h('span', { class: 'tag ' + (score.startsWith('\u2713') ? 'act' : 'warn'), text: score, title: calTitle(cal) });
         }
         var mvBtn = function (dir, glyph, key, fb) {
           var lbl = t(key, { name: n }, fb);

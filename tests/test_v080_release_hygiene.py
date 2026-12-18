@@ -113,9 +113,9 @@ def test_v080_eocc_warm_prefix_stability_over_long_session():
 
 
 def test_current_version_matches_0_9_1():
-    assert __version__ == "0.9.4"
+    assert __version__ == "0.9.5"
     pyproject = _read("pyproject.toml")
-    assert re.search(r'^version = "0\.9\.4"$', pyproject, re.M)
+    assert re.search(r'^version = "0\.9\.5"$', pyproject, re.M)
     changelog = _read("CHANGELOG.md")
     assert re.search(r"^## v0\.9\.1\b", changelog, re.M)
     assert re.search(r"^## v0\.9\.0\b", changelog, re.M)

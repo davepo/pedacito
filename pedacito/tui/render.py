@@ -1021,7 +1021,8 @@ class RenderMixin:
              "priority": 100, "flex": True, "min_width": min(44, width // 2)},
             {"id": "auto", "text": (f"{self._style(line2_auto_route + ':', 'muted')} "
                                     f"{self._style(routing, 'success' if routing.startswith('ON') else 'muted')}"),
-             "priority": 55},
+             "priority": 55, "flex": True,
+             "min_width": _display_width(line2_auto_route + ": ON")},
             {"id": "scout", "text": (f"{self._style(line2_scout + ':', 'muted')} "
                                      f"{self._style(scout, 'text')}"),
              "priority": 25},

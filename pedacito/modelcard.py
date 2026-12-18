@@ -1125,10 +1125,10 @@ def apply(cfg) -> dict | None:
             card.get("capabilities"), dict) else {}
         fallback = caps.get("fallback") if isinstance(
             caps.get("fallback"), dict) else {}
-        if fallback.get("applied") and (
-                fallback.get("degraded_domains")
-                or any("probe failed" in str(r)
-                       for r in fallback.get("reasons") or ())):
+        reasons = [str(r) for r in fallback.get("reasons") or ()]
+        hard_failure = bool(caps.get("stale")) or any(
+            "failed" in reason for reason in reasons)
+        if fallback.get("applied") and hard_failure:
             for name, value in (fallback.get("choices") or {}).items():
                 if name in _card_fields and not explicit_override(name):
                     src = sources.get(name, "default")

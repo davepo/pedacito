@@ -1419,6 +1419,7 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito rpc [PROJ]` | JSONL-RPC over stdin/stdout for editors and agents; the index stays warm |
 | `pedacito acp [PROJ]` | Agent Client Protocol (JSON-RPC 2.0) over stdin/stdout for editor and agent hosts; text, `@file` resources, images, streamed updates and permission prompts |
 | `pedacito daemon [start\|stop\|status\|sessions]` | Headless loopback-only session daemon with a warm shared index; `status` works offline and exits 0 when no daemon is running |
+| `pedacito instance [status\|list\|inspect\|create\|restart\|cleanup] [NAME]` | Show the active runtime identity and manage OS-isolated instances (`--temporary`, `--yes`, `--json`); `--isolated` and `--protect-config` set the run isolation mode |
 | `pedacito agents [list\|attach\|steer\|cancel\|diff] [SESSION_ID] [--message TEXT] [--json]` | Supervise live daemon/background sessions (list, attach, steer, cancel, diff); `pedacito sessions` is the list alias |
 | `pedacito schedule list\|add\|remove\|run-once\|start [--json]` | Local cron tasks. `add --id NAME --cron '0 3 * * *' --project . -t '...'`; every run is worktree-isolated, D14 sandbox-gated and budget-capped |
 | `pedacito watch [PROJECT] --glob '*.py' -t "..." [--debounce-ms 1500] [--once] [--json]` | Debounced file-triggered tasks: run the task when a watched file changes (skips `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, sensitive files and symlinks) |

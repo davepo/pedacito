@@ -635,7 +635,7 @@ def _restart_process(argv: list[str], ready=None, outcome=None, *,
                 ready.set()
             return result
         try:
-            from ... import instance_paths
+            from pedacito import instance_paths
             subprocess.Popen(
                 argv,
                 env=instance_paths.apply_identity_env(os.environ))

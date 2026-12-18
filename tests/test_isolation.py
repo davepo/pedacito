@@ -389,7 +389,7 @@ def test_protect_config_wraps_child_command_and_status(tmp_path):
             [sys.executable, "-c", script, str(cfg), str(proj / "out.txt")],
             root=proj, extra_rw=[tmp], network=False)
         assert "Landlock" in note or "bwrap" in note or "Seatbelt" in note
-        done = subprocess.run(argv, capture_output=True, text=True, timeout=20,
+        done = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", timeout=20,
                               cwd=str(proj), env=_clean_env())
         assert done.returncode == 0, done.stderr
         assert "WROTE" not in done.stdout
@@ -407,7 +407,7 @@ def test_protect_config_wraps_child_command_and_status(tmp_path):
         argv2, _note = sandbox.wrap(
             [sys.executable, "-c", script, str(cfg), str(proj / "out2.txt")],
             cfg_obj, proj)
-        done2 = subprocess.run(argv2, capture_output=True, text=True,
+        done2 = subprocess.run(argv2, capture_output=True, text=True, encoding="utf-8",
                                timeout=20, cwd=str(proj), env=_clean_env())
         assert done2.returncode == 0, done2.stderr
         assert "WROTE" not in done2.stdout
@@ -570,7 +570,7 @@ print("RESULT=" + json.dumps(out))
     })
     done = subprocess.run(
         [sys.executable, "-c", probe, str(proj)],
-        env=env, capture_output=True, text=True, timeout=40)
+        env=env, capture_output=True, text=True, encoding="utf-8", timeout=40)
     assert done.returncode == 0, done.stderr
     line = [l for l in done.stdout.splitlines() if l.startswith("RESULT=")][-1]
     out = json.loads(line.split("=", 1)[1])
@@ -622,7 +622,7 @@ def test_os_enforced_isolated_denies_reads_writes_children_and_egress(tmp_path):
         done = subprocess.run(
             [sys.executable, "-c", _PROBE_ISOLATED, str(proj), str(allowed),
              str(sibling), str(sibling / "canary"), str(port)],
-            env=env, capture_output=True, text=True, timeout=40)
+            env=env, capture_output=True, text=True, encoding="utf-8", timeout=40)
     finally:
         srv.close()
     assert done.returncode == 0, done.stderr
@@ -705,7 +705,7 @@ def test_os_enforced_protect_config_parent_broker_and_child(tmp_path):
     done = subprocess.run(
         [sys.executable, "-c", _PROBE_PROTECT, str(cfgdir), str(proj),
          str(state), str(tmp)],
-        env=_clean_env(), capture_output=True, text=True, timeout=30)
+        env=_clean_env(), capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert done.returncode == 0, done.stderr
     line = [l for l in done.stdout.splitlines() if l.startswith("RESULT=")][-1]
     out = json.loads(line.split("=", 1)[1])
@@ -789,7 +789,7 @@ def test_cli_isolated_refuses_unsupported_backend_and_cleans_up(tmp_path):
     })
     done = subprocess.run(
         [sys.executable, "-m", "pedacito", "--isolated", "--version"],
-        env=env, cwd=str(REPO_ROOT), capture_output=True, text=True,
+        env=env, cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8",
         timeout=20)
     assert done.returncode == 2
     assert "ERROR:" in done.stderr
@@ -808,7 +808,7 @@ def test_cli_isolated_refuses_unsupported_backend_and_cleans_up(tmp_path):
         })
         done = subprocess.run(
             [sys.executable, "-m", "pedacito", "--isolated", "--version"],
-            env=env2, cwd=str(REPO_ROOT), capture_output=True, text=True,
+            env=env2, cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8",
             timeout=30)
         assert done.returncode == 0, done.stderr
         after2 = {p.name for p in Path("/tmp").glob("pedacito-isolated-*")} \
@@ -825,7 +825,7 @@ def test_cli_env_isolated_flag_normalizes_whitespace_and_case(tmp_path):
     })
     done = subprocess.run(
         [sys.executable, "-m", "pedacito", "--version"],
-        env=env, cwd=str(REPO_ROOT), capture_output=True, text=True,
+        env=env, cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8",
         timeout=20)
     assert done.returncode == 2
     assert "ERROR:" in done.stderr
@@ -853,7 +853,7 @@ def test_cli_protect_config_owner_upgrade_persists_and_is_owner_only(tmp_path):
     done = subprocess.run(
         [sys.executable, "-m", "pedacito", "--protect-config", "config",
          "--reference"],
-        env=env, cwd=str(proj), capture_output=True, text=True, timeout=30)
+        env=env, cwd=str(proj), capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert done.returncode == 0, done.stderr
     assert "# Pedacito configuration." in done.stdout
     # The owner upgrade wrote through the authenticated broker (no fallback).

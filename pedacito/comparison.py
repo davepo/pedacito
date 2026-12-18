@@ -405,7 +405,7 @@ def _probe_version(path: str, *, timeout: float = 5.0) -> str:
     """Offline ``--version`` probe; bounded and never runs a model call."""
     try:
         proc = subprocess.run(
-            [path, "--version"], capture_output=True, text=True,
+            [path, "--version"], capture_output=True, text=True, encoding="utf-8",
             timeout=timeout, stdin=subprocess.DEVNULL,
             env={"PATH": os.environ.get("PATH", ""), "HOME": "/tmp/opencode",
                  "NO_COLOR": "1"},
@@ -557,7 +557,7 @@ def _full_commit(repo_root: Path, commit: str) -> str:
     try:
         proc = subprocess.run(
             ["git", "-C", str(repo_root), "rev-parse", f"{commit}^{{commit}}"],
-            capture_output=True, text=True, timeout=10,
+            capture_output=True, text=True, encoding="utf-8", timeout=10,
         )
         if proc.returncode == 0 and proc.stdout.strip():
             return proc.stdout.strip()
