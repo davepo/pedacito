@@ -99,6 +99,127 @@ def _note_refusal(cfg, *rels: str) -> None:
             seen.append(rel)
 
 
+def _note_external_effect(cfg, *,
+                          target: str = "",
+                          resolved: Path | str = "",
+                          operation: str = "write",
+                          content: str = "",
+                          sha256: str = "",
+                          existed: bool = False,
+                          backup_id: str = "") -> dict | None:
+    """Record a task-scoped receipt for an APPROVED external write.
+
+    The workspace mutation ledger (`_task_mutations`) stores project-relative
+    paths, so external targets must stay out of it: adding one would feed an
+    absolute host path into changed-file collection, linting and repository
+    diff operations.  This separate ledger records the successful commit with
+    the intended target, the verified resulting content/digest and the task
+    identity so execute_step can settle obligations from effects that
+    actually landed (and still survive on disk)."""
+    if cfg is None:
+        return None
+    path = str(resolved or target or "").strip()
+    if not path or not sha256:
+        return None
+    seen = getattr(cfg, "_task_external_effects", None)
+    if seen is None:
+        seen = []
+        try:
+            cfg._task_external_effects = seen
+        except AttributeError:
+            return None
+    try:
+        from ..loop.types import task_context
+        ctx = task_context(cfg)
+        task_id = str(getattr(ctx, "task_id", "") or "")
+        root_task_id = str(getattr(ctx, "root_task_id", "") or "")
+        attempt_id = int(getattr(ctx, "attempt_id", 1) or 1)
+    except Exception:
+        task_id = str(getattr(cfg, "_task_id", "") or "")
+        root_task_id = str(getattr(cfg, "_root_task_id", "") or "")
+        attempt_id = int(getattr(cfg, "_attempt_id", 1) or 1)
+    receipt = {
+        "ok": True,
+        "status": "accepted",
+        "kind": "external_write",
+        "target": str(target or path),
+        "path": path,
+        "resolved": path,
+        "operation": str(operation or "write"),
+        "existed": bool(existed),
+        "content": str(content or ""),
+        "after": str(content or ""),
+        "sha256": str(sha256),
+        "after_sha": str(sha256),
+        "size": len(str(content or "").encode("utf-8")),
+        "verified": True,
+        "backup_id": str(backup_id or ""),
+        "task_id": task_id,
+        "root_task_id": root_task_id,
+        "attempt_id": attempt_id,
+    }
+    seen.append(receipt)
+    return receipt
+
+
+def _external_effect_survives(effect) -> bool:
+    """True when an external-effect receipt still matches disk content.
+
+    A write is only an accepted effect while the target still carries the
+    exact resulting content that was verified after the commit.  A later
+    overwrite, deletion or failed write leaves the receipt stale and it must
+    not settle a task obligation."""
+    if not isinstance(effect, dict):
+        return False
+    path = str(effect.get("path") or effect.get("resolved")
+               or effect.get("target") or "").strip()
+    expected = str(effect.get("sha256") or effect.get("after_sha") or "")
+    if not path or not expected:
+        return False
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return False
+        return hashlib.sha256(p.read_bytes()).hexdigest() == expected
+    except OSError:
+        return False
+
+
+def _surviving_external_effects(cfg, root=None) -> list[dict]:
+    """The task's external-effect receipts whose target content still matches.
+
+    Returns one latest surviving receipt per resolved target in ledger order,
+    so callers can use them for obligation settlement and truthful events.
+    `root`, when given, restricts results to targets outside that workspace."""
+    ledger = list(getattr(cfg, "_task_external_effects", None) or ())
+    latest: dict[str, dict] = {}
+    order: list[str] = []
+    root_resolved = None
+    if root is not None:
+        try:
+            root_resolved = Path(root).resolve()
+        except (OSError, TypeError, ValueError):
+            root_resolved = None
+    for effect in ledger:
+        if not _external_effect_survives(effect):
+            continue
+        path = str(effect.get("path") or effect.get("resolved")
+                   or effect.get("target") or "").strip()
+        if not path:
+            continue
+        if root_resolved is not None:
+            try:
+                Path(path).resolve().relative_to(root_resolved)
+                continue
+            except (OSError, ValueError):
+                pass
+        key = fileio.path_key(path)
+        if key not in latest:
+            order.append(key)
+        latest[key] = effect
+    return [dict(latest[k]) for k in order]
+
+
 def _parse_error(path: Path, text: str) -> str:
     """'' when `text` parses as this file's language (or the language is
     unknown), else a short description of the syntax error."""
@@ -650,20 +771,39 @@ def _perform_external_write(index, cfg, resolved: Path, text: str,
         _note_refusal(cfg, raw)
         return f"ERROR: could not save preimage backup for {raw}: {e}"
 
+    payload = text.encode("utf-8")
     try:
         resolved.parent.mkdir(parents=True, exist_ok=True)
-        fileio.write_bytes(resolved, text.encode("utf-8"))
+        fileio.write_bytes(resolved, payload)
     except OSError as e:
         return f"ERROR: could not write {raw}: {e}"
+
+    # Verify the committed bytes before recording an accepted-effect receipt:
+    # only the exact resulting content that is actually on disk can settle a
+    # task obligation or be reported as a successful external effect.
+    try:
+        actual = resolved.read_bytes()
+    except OSError as e:
+        _note_refusal(cfg, raw)
+        return f"ERROR: could not verify external write {raw}: {e}"
+    if actual != payload:
+        _note_refusal(cfg, raw)
+        return (f"ERROR: external write verification failed for {raw}: the "
+                "file on disk does not match the approved content.")
+    sha_after = hashlib.sha256(actual).hexdigest()
 
     if backup is not None:
         try:
             from .. import external_backups
-            sha_after = hashlib.sha256(resolved.read_bytes()).hexdigest()
             external_backups.finalize_external_backup(
                 index.root, backup["backup_id"], sha256_after=sha_after)
         except Exception:
             pass
+
+    _note_external_effect(
+        cfg, target=raw, resolved=resolved, operation=verb,
+        content=text, sha256=sha_after, existed=existed,
+        backup_id=str((backup or {}).get("backup_id") or ""))
 
     n = len(text.splitlines())
     if append and existed:

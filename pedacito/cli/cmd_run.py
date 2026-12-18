@@ -509,6 +509,56 @@ def _tracker_for_task(agent, task: str):
     return tracker
 
 
+def _task_external_effects(tr, agent=None) -> list[str]:
+    """Surviving external-effect targets for one completed TaskResult.
+
+    Accepts the task's separate external-effect receipt/target fields and the
+    live task ledger on `cfg`; each candidate must still match disk content
+    before it can count as an accepted effect."""
+    from ..tools import write as write_mod
+    root = None
+    idx = getattr(tr, "idx", None) if tr is not None else None
+    root = getattr(idx, "root", None)
+    if root is None and agent is not None:
+        root = getattr(getattr(agent, "index", None), "root", None)
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add_path(path: str) -> None:
+        path = str(path or "").strip()
+        if not path:
+            return
+        try:
+            p = Path(path)
+            if not p.is_file():
+                return
+            key = str(p.resolve())
+        except (OSError, TypeError, ValueError):
+            return
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+
+    def _add_item(item) -> None:
+        if isinstance(item, str):
+            _add_path(item)
+        elif isinstance(item, dict):
+            if write_mod._external_effect_survives(item):
+                _add_path(str(item.get("path") or item.get("resolved")
+                              or item.get("target") or ""))
+
+    if tr is not None:
+        for attr in ("external_effects", "accepted_external_effects",
+                     "external_effect_receipts"):
+            for item in (getattr(tr, attr, None) or ()):
+                _add_item(item)
+    cfg = getattr(agent, "cfg", None) if agent is not None else None
+    if cfg is not None:
+        for effect in write_mod._surviving_external_effects(cfg, root=root):
+            _add_item(effect)
+    return out
+
+
 def _wp06_terminal_truth(tr, agent=None, events=(), task: str = "") -> dict:
     """Resolve WP06's authoritative terminal result for one task.
 
@@ -522,6 +572,7 @@ def _wp06_terminal_truth(tr, agent=None, events=(), task: str = "") -> dict:
         if isinstance(ev, dict) and ev.get("kind") in _TERMINAL_RESULT_EVENTS:
             last_event = dict(ev)
     base: dict = {}
+    external_effects = _task_external_effects(tr, agent)
     try:
         from ..loop import repair as loop_repair
         tracker = _tracker_for_task(agent, task)
@@ -530,6 +581,7 @@ def _wp06_terminal_truth(tr, agent=None, events=(), task: str = "") -> dict:
             results=list(getattr(tr, "results", None) or ()),
             tests_ok=getattr(tr, "tests_ok", None),
             error_findings=list(getattr(tr, "findings", None) or ()),
+            external_effects=external_effects,
         ) or {}
     except Exception:
         base = {}
@@ -544,7 +596,9 @@ def _wp06_terminal_truth(tr, agent=None, events=(), task: str = "") -> dict:
     if not base:
         return {
             "status": "complete", "ok": True, "necessary": False,
-            "verification_red": False, "accepted_effects": [],
+            "verification_red": False,
+            "accepted_effects": list(external_effects),
+            "external_effects": list(external_effects),
             "outstanding_count": 0, "outstanding_obligations": [],
             "reason": "no terminal evidence was recorded",
         }
@@ -590,6 +644,7 @@ def _consume_terminal_result(tr, agent=None, events=(), *,
         getattr(tr, "applied", False)
         or getattr(tr, "settled", False)
         or list(getattr(tr, "changed", None) or ())
+        or _task_external_effects(tr, agent)
         or any(getattr(r, "ok", False)
                for r in (getattr(tr, "results", None) or ())))
     err = _terminal_truth_error(
@@ -619,6 +674,7 @@ def _apply_auto_terminal_failure(tr, truth: dict, err: str) -> None:
     settled = bool(
         getattr(tr, "settled", getattr(tr, "applied", False))
         and (list(getattr(tr, "changed", None) or ())
+             or _task_external_effects(tr)
              or any(getattr(r, "ok", False)
                     for r in (getattr(tr, "results", None) or ()))))
     if not settled:
@@ -1123,10 +1179,22 @@ def _ask_result_changes(tr, applied: bool) -> tuple[list[str], str]:
     if not applied or tr is None:
         return [], ""
     files, diffs = [], []
+    root = getattr(getattr(tr, "idx", None), "root", None)
+    try:
+        from ..edits.validate_targets import is_external_edit_target
+        root_resolved = Path(root).resolve() if root is not None else None
+    except Exception:
+        is_external_edit_target = None
+        root_resolved = None
     for r in (getattr(tr, "results", None) or []):
         if not getattr(r, "ok", False):
             continue
         rel = str(getattr(r, "file", "") or "")
+        if (root_resolved is not None and is_external_edit_target is not None
+                and rel and is_external_edit_target(root_resolved, rel)):
+            # External effects are tracked separately from workspace-relative
+            # changed-file collection and repository diff reporting.
+            continue
         if rel:
             files.append(rel)
         text = str(getattr(r, "diff", "") or "")
@@ -1192,7 +1260,8 @@ def _ask_task_ok(args, cfg, tr, verify_passed, verify_ran: bool) -> bool:
     if verify_ran and verify_passed is False:
         return False
     landed = bool(getattr(tr, "applied", False)
-                  or getattr(tr, "settled", False))
+                  or getattr(tr, "settled", False)
+                  or _task_external_effects(tr))
     if (getattr(args, "apply", False) and not _wants_review(args, cfg)
             and not landed
             and not loop._is_noop(getattr(tr, "reply", "") or "")):
