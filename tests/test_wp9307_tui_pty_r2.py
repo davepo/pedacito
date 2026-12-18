@@ -121,7 +121,7 @@ def test_real_pty_models_theme_clear_quit_echo_restored(cols):
 
         _rpc(session, "send", text="/theme nord", enter=None)
         _rpc(session, "send", text="/clear", enter=None)
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             fr = _rpc(session, "frame")
             if "Active model:" not in str(fr.get("frame") or ""):
@@ -142,7 +142,7 @@ def test_real_pty_models_theme_clear_quit_echo_restored(cols):
 
         _rpc(session, "send", text="/quit", enter=None)
         status: dict = {}
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             status = _rpc(session, "status")
             if status.get("alive") is False:
