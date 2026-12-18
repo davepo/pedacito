@@ -2343,6 +2343,12 @@ def is_host_denylisted(path) -> tuple[bool, str]:
     raw = str(path or "").strip().strip("`\"'")
     if not raw:
         return False, ""
+    try:
+        from . import isolation as _isolation
+        if _isolation.protected_config_blocked(raw):
+            return True, "protected configuration"
+    except Exception:
+        pass
     norm_raw = raw.replace("\\", "/").strip()
     # Overly broad roots, judged cross-platform so a Windows spelling is caught
     # on any host.

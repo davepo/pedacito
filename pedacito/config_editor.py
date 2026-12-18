@@ -28,7 +28,7 @@ from datetime import date
 from pathlib import Path
 
 from . import config as config_mod
-from . import fileio, safety
+from . import fileio, isolation as _isolation, safety
 from .config import ConfigError
 
 
@@ -408,6 +408,7 @@ def set_values(text: str, changes: dict | None = None,
     return out + nl if (trailing_nl or not out) else out
 
 
+@_isolation.owner_action
 def disable_auto_tune_opt_in(path: Path | str, profile: str = "") -> str:
     """Turn an explicit `auto_tune = true` off in `path`, preserving comments.
 
@@ -726,6 +727,7 @@ def upgrade_config_text(text: str, reference_text: str =
     return new_text, [b["key"] for b in missing]
 
 
+@_isolation.owner_action
 def write_config_backup(path: Path | str, data: bytes) -> Path:
     """Write a config backup with restricted permissions on POSIX.
 
@@ -735,6 +737,11 @@ def write_config_backup(path: Path | str, data: bytes) -> Path:
     backup is tightened too. No-op mode-wise where POSIX modes do not exist.
     """
     p = Path(path)
+    if _isolation.is_protected_config_path(p):
+        if not _isolation.in_owner_config_change():
+            _isolation.guard_config_write(p, verb="backup")
+        _isolation.owner_write_bytes(p, data, mode=0o600)
+        return p
     p.parent.mkdir(parents=True, exist_ok=True)
     if os.name == "posix":
         fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -756,6 +763,7 @@ def backup_config_file(path: Path | str) -> Path:
     return write_config_backup(dst, src.read_bytes())
 
 
+@_isolation.owner_action
 def upgrade_config_file(path: Path, dry_run: bool = False) -> list[str]:
     """Upgrade the config file at `path` in place; the added keys, or [] when
     the file is absent/empty or already documents every option.

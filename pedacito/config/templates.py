@@ -1388,6 +1388,8 @@ def write_template(path: Path | None = None, force: bool = False) -> Path:
                   f"{_live_config().USER_CONFIG}, so the server, model and profile lines are "
                   "left commented. Uncomment them only when this repository "
                   "truly needs its own model.", file=sys.stderr)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(text, encoding="utf-8")
+    from .. import isolation as _isolation
+    with _isolation.owner_config_change():
+        p.parent.mkdir(parents=True, exist_ok=True)
+        _isolation.owner_write_bytes(p, text.encode("utf-8"), mode=0o600)
     return p

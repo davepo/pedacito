@@ -87,6 +87,17 @@ def _apply_external_group(root_resolved: Path, rel: str, group: list[Edit],
     if resolved.is_dir():
         return Result(False, rel, "this path is a directory, not a file")
 
+    # Protected configuration is refused outright even with a live broker
+    # (--protect-config); no read/preimage or approval path may expose it.
+    try:
+        from .. import isolation as _isolation
+        protected_refusal = _isolation.protected_write_refusal(
+            resolved, verb="edit")
+        if protected_refusal:
+            return Result(False, rel, protected_refusal)
+    except Exception:
+        pass
+
     # Defense in depth: with no broker to ask, a host-denylisted target is
     # refused here, BEFORE the file is opened for the preimage read.
     if not security.permission_broker_active():

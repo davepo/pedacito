@@ -215,6 +215,13 @@ def detect(raw: bytes) -> TextStyle:
 
 def read(path: Path, errors: str = "replace") -> tuple[str, TextStyle]:
     """Read a file and return (text normalised to LF, its original style)."""
+    try:
+        from . import isolation as _isolation
+        if _isolation.protected_config_blocked(path):
+            raise _isolation.ProtectedConfigError(
+                _isolation.protected_read_refusal(path).removeprefix("ERROR: "))
+    except ImportError:
+        pass
     raw = Path(path).read_bytes()
     style = detect(raw)
     _enc, _bom, payload = _detect_bom_encoding(raw)
@@ -310,6 +317,15 @@ def write_bytes(path: Path, data: bytes, *, follow_symlinks: bool = False,
     instead. `mode` sets the permission bits of a newly created file; when
     it is None the process umask is honoured (`0o666 & ~umask`)."""
     p = Path(path)
+    # Protected configuration (--protect-config): unauthorized writes from
+    # tools/helpers fail closed; authorized owner writes go through the
+    # out-of-sandbox owner broker when the OS boundary is active.
+    try:
+        from . import isolation as _isolation
+        if _isolation.before_file_write(p, data, mode=mode):
+            return
+    except ImportError:
+        pass
     if follow_symlinks and p.is_symlink():
         p = p.resolve()          # replace through the link, not the link itself
     try:
@@ -369,6 +385,16 @@ def copy_file_atomic(src: Path, dest: Path, *, follow_symlinks: bool = False) ->
     p = Path(dest)
     if follow_symlinks and p.is_symlink():
         p = p.resolve()          # replace through the link, not the link itself
+    try:
+        from . import isolation as _isolation
+        if _isolation.is_protected_config_path(p):
+            data = src.read_bytes()
+            if not _isolation.in_owner_config_change():
+                _isolation.guard_config_write(p, verb="copy")
+            _isolation.owner_write_bytes(p, data)
+            return
+    except ImportError:
+        pass
     p.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=p.name + ".", suffix=".pedacito-tmp",
                                dir=str(p.parent))

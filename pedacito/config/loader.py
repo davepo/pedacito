@@ -500,8 +500,11 @@ def trust_project(config_path: Path) -> Path:
     except (OSError, ValueError):
         data = {}
     data[str(Path(config_path).resolve())] = _file_digest(config_path)
-    tp.parent.mkdir(parents=True, exist_ok=True)
-    tp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+    from .. import isolation as _isolation
+    with _isolation.owner_config_change():
+        tp.parent.mkdir(parents=True, exist_ok=True)
+        _isolation.owner_write_bytes(
+            tp, json.dumps(data, indent=1).encode("utf-8"), mode=0o600)
     return tp
 
 
@@ -512,7 +515,7 @@ def add_project_shell_pattern(project_root, pattern: str) -> bool:
     there or the config could not be read/validated/written (the caller's
     live Config update still applies for this session). The user config is
     always trusted, so no `pedacito trust` step is involved."""
-    from .. import config_editor, fileio, security
+    from .. import config_editor, security
     root = security.normalize_project_root(project_root)
     pattern = str(pattern or "").strip()
     if not root or not pattern:
@@ -553,11 +556,15 @@ def add_project_shell_pattern(project_root, pattern: str) -> bool:
     except ConfigError:
         return False
     try:
-        if path.exists():
-            fileio.write_bytes(path.with_name(path.name + ".bak"),
-                               path.read_bytes())
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fileio.write_bytes(path, new_text.encode("utf-8"))
+        from .. import isolation as _isolation
+        with _isolation.owner_config_change():
+            if path.exists():
+                _isolation.owner_write_bytes(
+                    path.with_name(path.name + ".bak"),
+                    path.read_bytes(), mode=0o600)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _isolation.owner_write_bytes(
+                path, new_text.encode("utf-8"), mode=0o600)
     except OSError:
         return False
     return True

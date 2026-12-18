@@ -906,6 +906,11 @@ def main(argv=None) -> int:
             pass
         return 130
     finally:
+        try:
+            from .. import isolation as _isolation_mod
+            _isolation_mod.finish_cli_isolation()
+        except Exception:
+            pass
         if not broken_pipe:
             sys.stdout = real_stdout
         if _RUNTIME is not None:
@@ -1144,17 +1149,43 @@ def _restore_tty_broker() -> None:
     _cli_broker_prev = None
 
 
+def env_iso_flag(name: str) -> bool:
+    return str(os.environ.get(name, "")).strip().lower() in (
+        "1", "true", "yes", "on")
+
+
 def _dispatch_main(argv=None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     # Freeze the instance identity BEFORE language/config path lookup and
     # before importing pedacito.config or anything that logs.  Fail closed
     # with exit 2 rather than silently falling back to personal paths.
     from .. import instances as _instances_mod
+    from .. import isolation as _isolation
+    isolated_env = None
+    protect_config = False
     try:
         raw_argv, explicit_instance = _instances_mod.extract_instance_flag(
             raw_argv)
+        raw_argv, isolated, protect_config = (
+            _isolation.extract_isolation_flags(raw_argv))
+        env_iso = str(os.environ.get(_isolation.ENV_ISOLATED, "")) in (
+            "1", "true", "yes", "on")
+        if isolated or env_iso:
+            isolated_env = _isolation.begin_isolated_cli(
+                raw_argv, instance_name=explicit_instance)
+            # The isolated private instance already carries the selected
+            # name; do not resolve a name from the outer registry again.
+            explicit_instance = None
+        else:
+            # Personal paths are environment-dynamic by contract; a fresh CLI
+            # invocation in the same process (tests, embedded callers) must
+            # not be stuck on an earlier personal resolution. Named/frozen
+            # non-personal identities still fail closed on a mismatch.
+            frozen = _instances_mod.frozen_identity()
+            if frozen is not None and frozen.is_personal:
+                _instances_mod.reset_instance_identity()
         _instances_mod.freeze_for_cli(explicit_name=explicit_instance)
-    except _instances_mod.InstanceError as exc:
+    except (_instances_mod.InstanceError, _isolation.IsolationError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     _configure_stdio_light()
@@ -1173,6 +1204,14 @@ def _dispatch_main(argv=None) -> int:
         _default_codemod_action_light(raw_argv))
     if wait_lock_timeout is not None:
         args.wait_lock = wait_lock_timeout
+    try:
+        _isolation.enforce_after_parse(
+            args, raw_argv, isolated_env=isolated_env,
+            protect_config=protect_config or bool(
+                env_iso_flag(_isolation.ENV_PROTECT_CONFIG)))
+    except (_instances_mod.InstanceError, _isolation.IsolationError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     # `pedacito rpc --describe` is a pure protocol-introspection command: no
     # runtime, model, config or index is needed (and none must be touched).
     if args.cmd == "rpc" and getattr(args, "describe", False):

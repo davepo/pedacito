@@ -259,21 +259,9 @@ def save_user_language(lang: str) -> dict:
             else path.read_text(encoding="utf-8-sig"))
     new_text = gui_settings.set_values(text, {"language": code})
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
-    try:
-        tmp.write_text(new_text, encoding="utf-8")
-        # The user config may hold credentials: never leave it looser than
-        # 0o600 (W071). `os.replace` keeps the temp file's mode, so chmod
-        # before swapping the path onto the final inode.
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, path)
-    finally:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+    from . import isolation as _isolation
+    with _isolation.owner_config_change():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _isolation.owner_write_bytes(
+            path, new_text.encode("utf-8"), mode=0o600)
     return {"language": code, "persisted": True, "created": created}
