@@ -17,7 +17,7 @@ import { HelpDrawer, HowPane } from './views/help.js';
 import { openBenchmarks } from './views/benchmarks.js';
 import { SecurityBanner } from './views/security.js';
 import { decidePermission, syncPermissionModal } from './views/permission.js';
-import { SearchMessageList, SessionTabItem, SessionsSidebar, closeGuiSession, loadRecentSessions, persistSessionDrafts, pruneScopedMap, readScopedDraft, readSessionDrafts, safeJsonMap, scopeKey, threadScopeKey, toggleSessionsSidebar, writeScopedDraft } from './views/sessions.js';
+import { SearchMessageList, SessionTabItem, SessionsSidebar, clearScopedDraft, closeGuiSession, loadRecentSessions, persistSessionDrafts, pruneScopedMap, readScopedDraft, readSessionDrafts, rememberComposerSelection, restoreComposerEditor, safeJsonMap, scopeKey, threadScopeKey, toggleSessionsSidebar, writeScopedDraft } from './views/sessions.js';
 import { openIndexScopeModal } from './views/index_scope.js';
 import { md } from './views/markdown.js';
 import { CommandPalette, closePalette, openPalette } from './views/palette.js';
@@ -485,7 +485,6 @@ function ssRemove(key) {
 
 const GUI_DEFAULT_SESSION = 'gui-default';
 const DRAFT_KEY = 'pedacito_draft_prompt';
-const SELECTIONS_KEY = 'pdc_scoped_selections_v1';
 const SCOPED_OPTS_KEY = 'pdc_scoped_opts_v1';
 
 function scopeIdentityOf(s, sid) {
@@ -509,56 +508,6 @@ function currentScope(modeOverride) {
 function readDraft(mode) {
   if (typeof RT === 'undefined' || !RT.identityResolved) return '';
   return readScopedDraft(currentScope(mode));
-}
-
-// Mirror the draft's tab-first, local-fallback storage without persisting
-// another copy of the prompt or carrying focus into a new browser tab.
-function storeComposerRange(key, range) {
-  for (const [get, set] of [[ssGet, ssSet], [lsGet, lsSet]]) {
-    const ranges = safeJsonMap(get(SELECTIONS_KEY, '{}'));
-    delete ranges[key];
-    if (range) ranges[key] = range;
-    set(SELECTIONS_KEY, JSON.stringify(pruneScopedMap(ranges)));
-  }
-}
-
-function clearScopedDraft(scope) {
-  if (!scope) return;
-  writeScopedDraft(scope, '');
-  const key = scopeKey(scope);
-  delete RT.scopedEditors[key];
-  storeComposerRange(key, null);
-}
-
-function rememberComposerSelection(el, scope = currentScope()) {
-  if (!el || !RT.identityResolved || el.value !== (S.drafts[scope.mode] || '')) return;
-  const key = scopeKey(scope);
-  if (!el.value) return;
-  const prev = RT.scopedEditors[key];
-  const range = { start: el.selectionStart, end: el.selectionEnd,
-    direction: el.selectionDirection, length: el.value.length };
-  RT.scopedEditors[key] = { ...range, text: el.value, focused: document.activeElement === el };
-  pruneScopedMap(RT.scopedEditors);
-  if (prev?.text !== el.value || prev.start !== range.start ||
-      prev.end !== range.end || prev.direction !== range.direction)
-    storeComposerRange(key, range);
-}
-
-function restoreComposerEditor(el, restoreFocus = false) {
-  if (!el) return;
-  const key = scopeKey(currentScope());
-  const text = S.drafts[S.mode] || '';
-  if (el.value !== text) el.value = text;
-  if (!text || el.disabled || !RT.identityResolved) return;
-  const saved = RT.scopedEditors[key] || safeJsonMap(ssGet(SELECTIONS_KEY))[key]
-    || safeJsonMap(lsGet(SELECTIONS_KEY))[key];
-  if (!saved || (saved.text != null && saved.text !== text) || saved.length !== text.length ||
-      !Number.isInteger(saved.start) || !Number.isInteger(saved.end) ||
-      saved.start < 0 || saved.end < saved.start || saved.end > text.length ||
-      !['forward', 'backward', 'none'].includes(saved.direction)) return;
-  el.setSelectionRange(saved.start, saved.end, saved.direction);
-  if (restoreFocus && saved.focused && document.activeElement === document.body)
-    el.focus({ preventScroll: true });
 }
 
 function selectComposerMode(mode) {
