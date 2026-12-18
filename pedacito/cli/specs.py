@@ -1437,6 +1437,19 @@ COMMAND_SPECS = [
             help="project root for background serve logs"),
         arg(("--offline",), metavar="BUNDLE_DIR", default=None,
             help=t_("cli.setup.offline")),
+        arg(("--lan", "--allow-lan", "--lan-consent"), dest="lan",
+            action="store_true",
+            help="explicitly consent to probing private LAN server "
+                 "candidates (off by default)"),
+        arg(("--lan-host",), dest="lan_host", action="append", default=[],
+            metavar="HOST", help="LAN host to probe when --lan is given"),
+        arg(("--lan-url",), dest="lan_url", action="append", default=[],
+            metavar="URL", help="LAN server URL to probe when --lan is given"),
+        arg(("--manual",), action="store_true",
+            help="skip automatic download/server launch; use the manual "
+                 "path and show the config snippet"),
+        arg(("--no-practice",), dest="no_practice", action="store_true",
+            help="skip the disposable edit/test/undo practice task"),
     ]},
     {"name": "bundle", "help": t_("cli.cmd.bundle"), "args": [
         arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),

@@ -37,7 +37,8 @@ SEVERITIES = ("error", "warning", "info")
 
 # The checks this service can run, in report order.
 CHECK_IDS = ("model_cards", "chat_templates", "reasoning_parsers",
-             "vram_fit", "server_reachability", "profile_safety")
+             "vram_fit", "server_reachability", "profile_safety",
+             "setup_recommendation")
 
 _GIB = 1024 ** 3
 
@@ -326,14 +327,18 @@ def check_server_reachability(scan) -> list[dict]:
             f"nothing is listening at {root}",
             {"root": root, "status": "unreachable"},
             "start the server (or fix its port), then re-run the scan to "
-            "confirm recovery"))
+            "confirm recovery; if no server is installed, run `pdc setup` "
+            "for per-OS installation steps with download/disk estimates, or "
+            "use the manual/offline path"))
     for root in scan.get("no_answer") or ():
         out.append(_finding(
             "server_reachability", f"server:{root}", "warning", root,
             f"{root} is listening but no known endpoint answered",
             {"root": root, "status": "no-answer"},
             "the server may be down or unrecognized; open it in a browser "
-            "or check its logs, then re-run the scan"))
+            "or check its logs, then re-run the scan; `pdc doctor` includes "
+            "installation and manual/offline guidance if you need a "
+            "different server"))
     return out
 
 
@@ -361,10 +366,238 @@ def check_profile_safety(bodies) -> list[dict]:
     return out
 
 
+# ------------------------------------------------------------ setup / onboarding
+
+def _local_profile_bodies(bodies) -> dict:
+    from . import config as config_mod
+    out = {}
+    for name, body in (bodies or {}).items():
+        if not isinstance(body, dict):
+            continue
+        base_url = str(body.get("base_url") or "")
+        provider = str(body.get("provider") or "")
+        if base_url and config_mod._endpoint_is_local(base_url, provider):
+            out[name] = body
+    return out
+
+
+def _hardware_dict_for_advice(hardware=None, *, os_name=None) -> dict:
+    if hardware is None:
+        return {
+            "os_name": str(os_name or "unknown"),
+            "arch": "unknown", "ram_gb": 0.0, "vram_gb": None,
+            "vram_source": "unknown", "disk_free_gb": 0.0,
+            "runtimes": [], "running_servers": [],
+        }
+    if isinstance(hardware, dict):
+        return dict(hardware)
+    out = {}
+    for name in ("os_name", "arch", "ram_gb", "vram_gb", "vram_source",
+                 "disk_free_gb", "runtimes", "running_servers"):
+        out[name] = getattr(hardware, name, None)
+    if not out.get("os_name") and os_name:
+        out["os_name"] = str(os_name)
+    return out
+
+
+def setup_advice(cfg=None, *, bodies=None, scan=None, rows=None, cards=None,
+                 hardware=None, installed_models=(), lan_consent=None,
+                 offline=None, practice=None, os_name=None) -> dict:
+    """One deterministic onboarding plan for the doctor report (WP-9502).
+
+    Folds discovery reachability, hardware/installed models and the setup
+    recommendation into one explained next step: the single recommended
+    configuration, its speed/quality alternatives, per-OS installation guidance
+    with download/disk estimates, explicit LAN consent state, and the
+    preserved manual/offline path. Pure over its inputs (no probing here)."""
+    from . import setup_wizard
+    if bodies is None:
+        bodies = dict(getattr(cfg, "profiles", None) or {}) \
+            if cfg is not None else {}
+    hw = _hardware_dict_for_advice(hardware, os_name=os_name)
+    servers = []
+    if isinstance(scan, dict):
+        servers = list(scan.get("servers") or ())
+    lan_info = None
+    if isinstance(scan, dict) and isinstance(scan.get("lan"), dict):
+        lan_info = dict(scan["lan"])
+    elif lan_consent is not None:
+        lan_info = {"consent": bool(lan_consent), "scanned": [],
+                    "skipped": [], "hosts": []}
+    plan = setup_wizard.recommend_configuration(
+        hw, installed_models=installed_models,
+        reachable_servers=servers,
+        disk_free_gb=hw.get("disk_free_gb"))
+    rec = plan.get("recommended") or {}
+    os_label = setup_wizard._normalize_os_name(hw.get("os_name"))
+    installation = setup_wizard.installation_guidance(
+        os_label, rec=rec, runtime=rec.get("runtime", ""),
+        model=rec.get("model_id", ""), tier=rec.get("tier", ""),
+        disk_free_gb=hw.get("disk_free_gb"))
+    local_bodies = _local_profile_bodies(bodies)
+    has_server = bool(servers)
+    install_required = not has_server and not local_bodies
+    installation["required"] = install_required
+    manual = setup_wizard.manual_setup_path(
+        os_label, rec=rec, offline_dir=offline)
+    offline_guidance = {
+        "bundle_dir": str(offline) if offline else "",
+        "offline": bool(offline),
+        "deterministic": True,
+        "network_calls": 0,
+        "steps": list(manual.get("offline_steps") or ()),
+        "commands": list(manual.get("offline_commands") or ()),
+        "model_weights_bundled": False,
+    }
+    disk_ok = plan.get("disk_ok")
+    lan_skipped = list((lan_info or {}).get("skipped") or ())
+    blocked_reasons: list[str] = []
+    if install_required:
+        blocked_reasons.append("no reachable local model server is configured")
+    if disk_ok is False:
+        blocked_reasons.append("insufficient disk for the recommended model")
+    if isinstance(practice, dict) and practice and not practice.get("ok") \
+            and not practice.get("skipped"):
+        blocked_reasons.append(
+            "practice edit/test/undo failed: "
+            + str(practice.get("error")
+                  or practice.get("next_action") or "see result"))
+    next_action = str(plan.get("next_action") or "")
+    if install_required:
+        cmds = [step.get("command") for step in installation.get("steps") or ()
+                if step.get("command")]
+        first_cmd = cmds[0] if cmds else ""
+        next_action = (
+            f"Install {rec.get('runtime', 'a local runtime')} for {os_label}"
+            + (f" (`{first_cmd}`)" if first_cmd else "")
+            + f", then run `pdc setup --yes`; or follow the manual/offline "
+              f"path in the doctor evidence (download ~"
+              f"{installation.get('download_gb', 0):.2f} GB, disk ~"
+              f"{installation.get('disk_gb', 0):.2f} GB)."
+        )
+        if lan_skipped and not (lan_info or {}).get("consent"):
+            next_action += (
+                " If the server is on your LAN, re-run with explicit LAN "
+                "consent (`pdc setup --lan`)."
+            )
+    elif lan_skipped and not (lan_info or {}).get("consent") and not has_server:
+        next_action = (
+            "No local server answered. LAN candidates were skipped: re-run "
+            "with explicit LAN consent only if you trust the local network, "
+            "or use the installation/manual path."
+        )
+    if disk_ok is False and plan.get("next_action"):
+        next_action = str(plan["next_action"])
+    if isinstance(practice, dict) and practice and not practice.get("ok") \
+            and practice.get("next_action"):
+        next_action = str(practice["next_action"])
+    return {
+        "version": 1,
+        "hardware": hw,
+        "recommendation": rec,
+        "alternatives": list(plan.get("alternatives") or ()),
+        "explanation": str(plan.get("explanation") or ""),
+        "installation": installation,
+        "manual": manual,
+        "offline": offline_guidance,
+        "lan": lan_info or {
+            "consent": bool(lan_consent),
+            "scanned": [],
+            "skipped": [],
+            "hosts": [],
+        },
+        "practice": dict(practice) if isinstance(practice, dict) else None,
+        "blocked": bool(blocked_reasons),
+        "blocked_reasons": blocked_reasons,
+        "next_action": next_action,
+    }
+
+
+def check_setup_recommendation(cfg=None, *, bodies=None, scan=None,
+                               hardware=None, installed_models=(),
+                               lan_consent=None, offline=None, practice=None,
+                               advice=None) -> list[dict]:
+    """Explainable onboarding findings: no-server install guidance, explicit
+    LAN consent, insufficient disk, and practice-task blockers (WP-9502)."""
+    if bodies is None:
+        bodies = dict(getattr(cfg, "profiles", None) or {}) \
+            if cfg is not None else {}
+    adv = advice if isinstance(advice, dict) else setup_advice(
+        cfg, bodies=bodies, scan=scan, hardware=hardware,
+        installed_models=installed_models, lan_consent=lan_consent,
+        offline=offline, practice=practice)
+    out: list[dict] = []
+    servers = list((scan or {}).get("servers") or ()) \
+        if isinstance(scan, dict) else []
+    local_bodies = _local_profile_bodies(bodies)
+    if isinstance(scan, dict) and not servers and not local_bodies:
+        rec = adv.get("recommendation") or {}
+        inst = adv.get("installation") or {}
+        out.append(_finding(
+            "setup_recommendation", "setup:no-server", "warning",
+            "local-model",
+            f"No reachable local model server was found; recommended "
+            f"{rec.get('model_id', '?')} on {rec.get('runtime', '?')} "
+            f"(download ~{inst.get('download_gb', 0):.2f} GB, disk ~"
+            f"{inst.get('disk_gb', 0):.2f} GB).",
+            {
+                "recommended": rec,
+                "alternatives": adv.get("alternatives") or [],
+                "installation": inst,
+                "manual": adv.get("manual") or {},
+                "offline": adv.get("offline") or {},
+                "lan": adv.get("lan") or {},
+                "explanation": adv.get("explanation", ""),
+                "next_action": adv.get("next_action", ""),
+            },
+            str(adv.get("next_action") or
+                "Run `pdc setup` for installation guidance.")))
+    lan = adv.get("lan") or {}
+    skipped = list(lan.get("skipped") or ())
+    if isinstance(scan, dict) and skipped and not lan.get("consent"):
+        out.append(_finding(
+            "setup_recommendation", "setup:lan-consent", "info", "lan",
+            f"{len(skipped)} LAN server candidate(s) were skipped without "
+            "explicit LAN consent.",
+            {"lan": lan, "skipped": skipped, "consent": False,
+             "next_action": ("Re-run discovery/setup with explicit LAN "
+                             "consent only if the local network is trusted.")},
+            "Re-run with explicit LAN consent (`lan_consent=True` / "
+            "`pdc setup --lan`) if the model server is on your LAN; "
+            "otherwise follow the installation or offline/manual path."))
+    if adv.get("recommendation", {}).get("disk_ok") is False:
+        rec = adv.get("recommendation") or {}
+        out.append(_finding(
+            "setup_recommendation", "setup:disk", "warning",
+            rec.get("model_id", "local-model"),
+            f"Not enough free disk for {rec.get('model_id', 'the model')}: "
+            f"{rec.get('disk_free_gb', 0):.1f} GB free, about "
+            f"{rec.get('disk_gb', 0):.1f} GB needed.",
+            {"recommended": rec, "disk_free_gb": rec.get("disk_free_gb"),
+             "disk_estimate_mb": rec.get("disk_estimate_mb"),
+             "alternatives": adv.get("alternatives") or []},
+            str(rec.get("next_action") or adv.get("next_action")
+                or "Free disk space or choose a smaller model.")))
+    practice_info = adv.get("practice")
+    if isinstance(practice_info, dict) and practice_info \
+            and not practice_info.get("ok") \
+            and not practice_info.get("skipped"):
+        out.append(_finding(
+            "setup_recommendation", "setup:practice", "warning",
+            "first-edit",
+            "The disposable first edit/test/Undo practice did not pass.",
+            {"practice": practice_info,
+             "next_action": practice_info.get("next_action", "")},
+            str(practice_info.get("next_action")
+                or "Re-run `pdc setup` with a reliable local model.")))
+    return out
+
+
 # ------------------------------------------------------------ the report
 
 def run_checks(cfg=None, *, rows=None, cards=None, scan=None, bodies=None,
-               now=None) -> dict:
+               now=None, hardware=None, installed_models=(),
+               lan_consent=None, offline=None, practice=None) -> dict:
     """Run every doctor check over the given inputs (WP-9317 P1 slice 17B).
 
     Pure: no network, no writes, no rendering. Defaults -- `bodies` from
@@ -395,6 +628,14 @@ def run_checks(cfg=None, *, rows=None, cards=None, scan=None, bodies=None,
     findings += check_vram_fit(bodies, rows=rows, cfg=cfg)
     findings += check_server_reachability(scan)
     findings += check_profile_safety(bodies)
+    advice = setup_advice(
+        cfg, bodies=bodies, scan=scan, rows=rows, cards=cards,
+        hardware=hardware, installed_models=installed_models,
+        lan_consent=lan_consent, offline=offline, practice=practice)
+    findings += check_setup_recommendation(
+        cfg, bodies=bodies, scan=scan, hardware=hardware,
+        installed_models=installed_models, lan_consent=lan_consent,
+        offline=offline, practice=practice, advice=advice)
     findings.sort(key=lambda f: (f["check"], f["id"], f["subject"]))
 
     skipped: list[dict] = []
@@ -416,12 +657,15 @@ def run_checks(cfg=None, *, rows=None, cards=None, scan=None, bodies=None,
         "checks": list(CHECK_IDS),
         "skipped": skipped,
         "findings": findings,
+        "advice": advice,
+        "next_action": advice.get("next_action", ""),
         "summary": {
             "findings": len(findings),
             "by_severity": by_severity,
             "by_check": by_check,
             "healthy": not any(f["severity"] in ("error", "warning")
                                for f in findings),
+            "blocked": bool(advice.get("blocked")),
         },
     }
 
