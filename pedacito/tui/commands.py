@@ -44,7 +44,7 @@ from .. import themes as themes_mod
 from .. import update as update_mod
 from .. import workspace
 from .. import agent as agent_mod
-from ..command_aliases import resolve_tui_command
+from ..command_aliases import TUI_COMMAND_ALIASES, resolve_tui_command
 from . import common as _tui_common
 from .common import sr_rows
 from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _FILES_LIMIT, _MAP_FILE_LIMIT, _MAP_SYMBOL_KINDS, _MAP_SYMBOL_LIMIT, _SWAP_ARROW, _active_label, _as_int, _meter, _safe_glyph
@@ -436,6 +436,12 @@ Enter: enviar | PgUp/PgDn/Rueda: desplazar | Up/Down: historial | Tab: completar
 F2: ratón | F3: [en|ES] | Shift+Tab: Plan/Código | Esc/End: final | Ctrl+C: cancelar | /help | /quit
 El texto normal se enruta automáticamente (Ask/Task/Auto/Plan) salvo que /chat-mode fije un modo.
 Web: https://www.pedacito.dev · Contact: contact@pedacito.dev"""
+
+
+_ALIAS_HELP = "\n".join(f"  {alias} = {target}"
+                        for alias, target in TUI_COMMAND_ALIASES.items())
+HELP_TEXT += "\n\nSpanish aliases:\n" + _ALIAS_HELP
+HELP_TEXT_ES += "\n\nAlias en español:\n" + _ALIAS_HELP
 
 
 def help_text(lang: str = "en") -> str:
