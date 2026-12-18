@@ -10,6 +10,7 @@ import copy
 import difflib
 import json
 import re
+import time
 import uuid
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -97,35 +98,160 @@ def _unified_file_diff(rel: str, before: str, after: str) -> str:
         fromfile=f"a/{rel}", tofile=f"b/{rel}"))
 
 
-def _pending_reviews(review_queue) -> list:
+def _norm_root(value) -> str:
+    if value is None or str(value).strip() == "":
+        return ""
+    try:
+        return str(Path(str(value)).expanduser().resolve())
+    except (OSError, ValueError, TypeError):
+        return str(value)
+
+
+def _durable_pending_records(review_queue, *, root=None) -> list[dict]:
+    """Read-only durable pending staged-review records for this session.
+
+    The review queue owns the live proposal objects; the project's
+    SessionStore owns the durable lifecycle.  A pending record that is not in
+    memory (for example after a restart or when a host has not re-attached it
+    yet) is still actionable pending state and must be derived here.  Opening
+    the store read-only means inspecting pending state never creates a DB.
+    """
     if review_queue is None:
         return []
+    sid = str(getattr(review_queue, "session_id", "") or "")
+    if not sid:
+        return []
+    store = getattr(review_queue, "_store", None)
+    rows: list[dict] = []
+    if store is not None:
+        try:
+            rows = list(store.list_staged_reviews(sid, status="pending") or [])
+        except Exception:
+            rows = []
+    else:
+        qroot = getattr(review_queue, "root", None) or root
+        if qroot is None:
+            try:
+                qroot = review_queue._durable_root()
+            except Exception:
+                qroot = None
+        if qroot is None:
+            return []
+        try:
+            from . import session_store
+            with session_store.SessionStore(qroot, read_only=True) as st:
+                rows = list(st.list_staged_reviews(sid, status="pending") or [])
+        except Exception:
+            rows = []
+    root_text = _norm_root(root or getattr(review_queue, "root", None))
+    if not root_text:
+        qroot = getattr(review_queue, "root", None)
+        if qroot is None:
+            try:
+                qroot = review_queue._durable_root()
+            except Exception:
+                qroot = None
+        root_text = _norm_root(qroot)
+    now = time.time()
+    out: list[dict] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        rec = row.get("record")
+        if not isinstance(rec, dict):
+            continue
+        if str(row.get("status") or "") not in ("", "pending"):
+            continue
+        rid = str(row.get("review_id") or rec.get("review_id") or "")
+        if not rid or str(rec.get("review_id") or rid) != rid:
+            continue
+        if str(rec.get("session_id") or sid) != sid:
+            continue
+        rec_root = _norm_root(rec.get("root"))
+        if rec_root and root_text and rec_root != root_text:
+            continue
+        try:
+            exp = float(row.get("expires_at")
+                        or rec.get("expires_at") or 0.0)
+        except (TypeError, ValueError):
+            exp = 0.0
+        if exp and now >= exp:
+            continue
+        out.append(rec)
+    return out
+
+
+def _pending_reviews(review_queue, *, root=None) -> list:
+    if review_queue is None:
+        return []
+    out: list = []
+    seen: set[str] = set()
     try:
         pending = review_queue.pending_reviews()
         if isinstance(pending, list):
-            out = []
             for item in pending:
                 if getattr(item, "outcome", ""):
                     continue
                 # ignore expired-but-not-yet-collected proposals
                 try:
-                    import time
                     exp = float(getattr(item, "expires_at", 0.0) or 0.0)
                     if exp and time.time() >= exp:
                         continue
                 except (TypeError, ValueError):
                     pass
+                rid = str(getattr(item, "review_id", "") or "")
+                if rid and rid in seen:
+                    continue
+                if rid:
+                    seen.add(rid)
                 out.append(item)
-            return out
     except Exception:
-        pass
-    out = []
+        pending = None
+    if not out and pending is None:
+        try:
+            for item in (review_queue._reviews or {}).values():
+                if getattr(item, "outcome", ""):
+                    continue
+                try:
+                    exp = float(getattr(item, "expires_at", 0.0) or 0.0)
+                    if exp and time.time() >= exp:
+                        continue
+                except (TypeError, ValueError):
+                    pass
+                rid = str(getattr(item, "review_id", "") or "")
+                if rid and rid in seen:
+                    continue
+                if rid:
+                    seen.add(rid)
+                out.append(item)
+        except Exception:
+            pass
+    # Merge durable staged state without resurrecting a live/decided proposal.
     try:
-        for item in (review_queue._reviews or {}).values():
-            if not getattr(item, "outcome", ""):
-                out.append(item)
+        review_mod = _review_mod()
+        records = _durable_pending_records(review_queue, root=root)
     except Exception:
-        pass
+        records = []
+    for rec in records:
+        rid = str(rec.get("review_id") or "")
+        if not rid or rid in seen:
+            continue
+        try:
+            if review_queue.get(rid) is not None:
+                continue
+        except Exception:
+            pass
+        try:
+            item = review_mod.staged_review_from_record(rec)
+        except Exception:
+            continue
+        if getattr(item, "outcome", ""):
+            continue
+        seen.add(rid)
+        out.append(item)
+    out.sort(key=lambda r: (
+        float(getattr(r, "created_at", 0.0) or 0.0),
+        str(getattr(r, "review_id", "") or "")))
     return out
 
 
@@ -149,13 +275,14 @@ def _safe_int(value, default: int = 0) -> int:
         return default
 
 
-def _collect_targets(review_queue, *, history: dict | None = None
+def _collect_targets(review_queue, *, history: dict | None = None,
+                     root=None
                      ) -> tuple[list[dict], dict[str, dict], list[dict]]:
     review_mod = _review_mod()
     raw_targets: list[dict] = []
     aliases: dict[str, dict] = {}
     reviews: list[dict] = []
-    for review in _pending_reviews(review_queue):
+    for review in _pending_reviews(review_queue, root=root):
         review_targets: list[dict] = []
         review_files: list[dict] = []
         review_diff_parts: list[str] = []
@@ -264,7 +391,7 @@ def staged_snapshot(review_queue, *, history: dict | None = None,
                     root=None) -> dict:
     """The authoritative staged-review diff and genuine revision targets."""
     raw_targets, _aliases, reviews = _collect_targets(
-        review_queue, history=history)
+        review_queue, history=history, root=root)
     public_targets = [_public_target(t) for t in raw_targets]
     # Attach the public target view to each review/file as well.
     by_review: dict[str, list[dict]] = {}
@@ -387,7 +514,7 @@ def stage_hunk_revision(review_queue, context: dict, *, root=None) -> dict:
     hunk_id = str(context.get("hunk_id")
                   or payload.get("hunk_id") or payload.get("id") or "").strip()
     history = context.get("history") or {}
-    reviews = _pending_reviews(review_queue)
+    reviews = _pending_reviews(review_queue, root=root)
     if not reviews:
         # No staged review exists.  Explicit review/preimage fields still
         # cannot conjure a hunk into existence; only the legacy synthetic
@@ -403,7 +530,7 @@ def stage_hunk_revision(review_queue, context: dict, *, root=None) -> dict:
         return {"ok": True, "legacy": True}
 
     raw_targets, aliases, _reviews = _collect_targets(
-        review_queue, history=history)
+        review_queue, history=history, root=root)
     target = aliases.get(hunk_id)
     if target is None:
         return {
@@ -576,10 +703,208 @@ def _find_target(state: dict, hunk_id: str) -> dict | None:
     return None
 
 
+def _permission_entry(item) -> dict | None:
+    if item is None:
+        return None
+    if isinstance(item, dict):
+        entry = copy.deepcopy(item)
+        ident = str(entry.get("request_id") or entry.get("id")
+                    or entry.get("approval_id") or "")
+        if not ident:
+            ident = str(entry.get("action") or entry.get("action_summary")
+                        or "").strip()
+        entry.setdefault("kind", "permission")
+        if ident:
+            entry.setdefault("id", ident)
+            if not entry.get("request_id"):
+                entry["request_id"] = ident
+        entry.setdefault("status", "pending")
+        entry.setdefault("action_summary",
+                         str(entry.get("action") or ident or "permission"))
+        return entry
+    text = str(item or "").strip()
+    if not text:
+        return None
+    return {
+        "kind": "permission",
+        "id": text,
+        "request_id": text,
+        "status": "pending",
+        "action": text,
+        "action_summary": text,
+    }
+
+
+def _review_entry(review) -> dict | None:
+    if isinstance(review, dict):
+        rid = str(review.get("review_id") or review.get("id") or "")
+        if not rid:
+            return None
+        files = []
+        for item in review.get("files") or ():
+            if isinstance(item, dict):
+                rel = str(item.get("rel") or item.get("file") or "")
+            else:
+                rel = str(item or "")
+            if rel:
+                files.append(rel)
+        return {
+            "kind": "review",
+            "id": rid,
+            "review_id": rid,
+            "session_id": str(review.get("session_id") or ""),
+            "task": str(review.get("task") or ""),
+            "revision": _safe_int(review.get("revision", 1), 1),
+            "status": "pending",
+            "pending": True,
+            "files": files,
+            "action": "review",
+            "action_summary": str(review.get("action_summary")
+                                  or f"Review {rid}"),
+        }
+    rid = str(getattr(review, "review_id", "") or "")
+    if not rid:
+        return None
+    files = [str(getattr(d, "rel", "") or "")
+             for d in (getattr(review, "diffs", None) or ())
+             if not getattr(d, "removed_source", False)
+             and str(getattr(d, "rel", "") or "")]
+    return {
+        "kind": "review",
+        "id": rid,
+        "review_id": rid,
+        "session_id": str(getattr(review, "session_id", "") or ""),
+        "task": str(getattr(review, "task", "") or ""),
+        "revision": _safe_int(getattr(review, "revision", 1), 1),
+        "status": "pending",
+        "pending": True,
+        "files": files,
+        "action": "review",
+        "action_summary": f"Review {rid}",
+    }
+
+
+def pending_state(*, approvals=(), permission_broker=None, permissions=None,
+                  review_queue=None, root=None, staged=None) -> dict:
+    """Canonical separate permission and review pending state for clients.
+
+    Permissions come from the session's permission broker (and any explicit
+    approval gates); reviews come from the live review queue plus durable
+    pending staged records.  Counts always mirror the identity lists, and the
+    lists are ordered oldest-first by their authoritative source.
+    """
+    raw_permissions: list = []
+    if permission_broker is not None:
+        pending_fn = getattr(permission_broker, "pending", None)
+        if callable(pending_fn):
+            try:
+                raw_permissions.extend(list(pending_fn() or []))
+            except Exception:
+                pass
+    if permissions is not None:
+        if isinstance(permissions, dict):
+            raw_permissions.extend(
+                v for v in permissions.values() if v is not None)
+        elif isinstance(permissions, (list, tuple, set)):
+            raw_permissions.extend(permissions)
+        else:
+            raw_permissions.append(permissions)
+    legacy_reviews: list = []
+    for item in approvals or ():
+        if not item:
+            continue
+        if isinstance(item, str) and item.strip().lower().startswith("review"):
+            legacy_reviews.append(item)
+            continue
+        if isinstance(item, dict):
+            kind = str(item.get("kind") or "").strip().lower()
+            if kind == "review" or (
+                    item.get("review_id")
+                    and not item.get("request_id")
+                    and not item.get("approval_id")
+                    and not item.get("category")):
+                legacy_reviews.append(item)
+                continue
+        raw_permissions.append(item)
+    perm_entries: list[dict] = []
+    seen_perm: set[str] = set()
+    for raw in raw_permissions:
+        entry = _permission_entry(raw)
+        if entry is None:
+            continue
+        ident = str(entry.get("request_id") or entry.get("id")
+                    or entry.get("action_summary") or "")
+        key = ident or json.dumps(entry, sort_keys=True, default=str)
+        if key in seen_perm:
+            continue
+        seen_perm.add(key)
+        perm_entries.append(entry)
+    if isinstance(staged, dict):
+        review_source = list(staged.get("reviews") or [])
+    elif review_queue is not None:
+        review_source = _pending_reviews(review_queue, root=root)
+    else:
+        review_source = []
+    review_entries: list[dict] = []
+    seen_review: set[str] = set()
+    for raw in review_source:
+        entry = _review_entry(raw)
+        if entry is None:
+            continue
+        rid = entry["review_id"]
+        if rid in seen_review:
+            continue
+        seen_review.add(rid)
+        review_entries.append(entry)
+    legacy_entries = []
+    for raw in legacy_reviews:
+        entry = _review_entry(raw)
+        if entry is not None and entry["review_id"] not in seen_review:
+            legacy_entries.append(entry)
+        elif not isinstance(raw, dict):
+            legacy_entries.append(raw)
+    perm_ids = [str(e.get("request_id") or e.get("id") or "")
+                for e in perm_entries]
+    rev_ids = [e["review_id"] for e in review_entries]
+    combined_approvals = ([copy.deepcopy(e) for e in perm_entries]
+                          + [copy.deepcopy(e) for e in review_entries]
+                          + list(legacy_entries))
+    return {
+        "pending_approvals": combined_approvals,
+        "pending_permissions": perm_entries,
+        "pending_permission_ids": perm_ids,
+        "pending_permission_count": len(perm_entries),
+        "permission_ids": list(perm_ids),
+        "permission_count": len(perm_entries),
+        "pending_reviews": review_entries,
+        "pending_review_ids": rev_ids,
+        "pending_review_count": len(review_entries),
+        "review_ids": list(rev_ids),
+        "review_count": len(review_entries),
+    }
+
+
 def snapshot(plane, *, cfg=None, progress=None, tokens=None, queued=0,
              branch="", checkpoint="", blockers=(), approvals=(),
-             review_queue=None, root=None, staged=None):
+             review_queue=None, root=None, staged=None,
+             permission_broker=None, permissions=None):
     state = plane.snapshot()
+    if staged is None:
+        staged = staged_snapshot(review_queue, history=state.get("hunks") or {},
+                                 root=root)
+    elif not isinstance(staged, dict):
+        staged = {"reviews": [], "files": [], "hunks": [], "targets": {},
+                  "target_list": [], "diff": ""}
+    plane_pending = [a for a in state["approvals"]
+                     if isinstance(a, dict) and a.get("status") == "pending"]
+    pending = pending_state(
+        approvals=list(plane_pending) + list(approvals),
+        permission_broker=permission_broker,
+        permissions=permissions,
+        review_queue=review_queue,
+        root=root,
+        staged=staged,
+    )
     state.update(
         boundary="atomic operation" if state["in_flight"] else "safe step",
         progress=progress or {},
@@ -587,18 +912,12 @@ def snapshot(plane, *, cfg=None, progress=None, tokens=None, queued=0,
                  "profile": str(getattr(cfg, "active_profile", "") or ""),
                  "tokens": tokens or {}},
         queued=queued,
-        pending_approvals=[a for a in state["approvals"] if a["status"] == "pending"]
-        + [a for a in approvals if a],
         blockers=[str(b) for b in blockers if b],
         active_branch=state["active_branch"] or branch or "main",
         checkpoint_id=state["checkpoint_id"] or checkpoint,
     )
-    if staged is None:
-        staged = staged_snapshot(review_queue, history=state.get("hunks") or {},
-                                 root=root)
-    elif not isinstance(staged, dict):
-        staged = {"reviews": [], "files": [], "hunks": [], "targets": {},
-                  "target_list": [], "diff": ""}
+    state.update(pending)
+    state["pending_approval_count"] = len(pending["pending_approvals"])
     state["staged_diff"] = staged
     state["staged"] = staged
     state["staged_reviews"] = list(staged.get("reviews") or [])

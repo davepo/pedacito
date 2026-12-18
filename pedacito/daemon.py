@@ -133,6 +133,162 @@ class QueuedPrompt:
         }
 
 
+_PROMPT_REVIEW_MODES = frozenset({
+    "review", "staged", "stage", "staged_review", "stage_review",
+})
+_PROMPT_DRY_MODES = frozenset({
+    "dry_run", "dryrun", "preview", "preview_only", "ask", "explain", "plan",
+})
+_PROMPT_APPLY_MODES = frozenset({
+    "task", "auto", "apply", "write", "code",
+})
+
+
+def _mode_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "y", "on", "review", "staged"):
+        return True
+    if text in ("0", "false", "no", "n", "off", "dry", "dry_run",
+                "dry-run", "preview", "none", ""):
+        return False
+    return default
+
+
+def resolve_prompt_mode(body: dict[str, Any] | None, *,
+                        default_apply: bool = False) -> tuple[bool, bool, str]:
+    """Resolve the explicit prompt mode into (apply, review, mode_name).
+
+    The three modes stay distinct: ``dry_run`` previews without writing,
+    ``apply`` writes directly, and ``review`` stages the proposal for an
+    explicit sign-off.  A review request never silently becomes a direct
+    apply, and a dry run never stages a review.
+    """
+    data = dict(body or {})
+    raw_mode = data.get("mode")
+    if raw_mode is None:
+        raw_mode = data.get("write")
+    mode = str(raw_mode or "").strip().lower().replace("-", "_")
+    apply = bool(default_apply)
+    review = False
+    dry = False
+    if mode in _PROMPT_REVIEW_MODES:
+        review = True
+    elif mode in _PROMPT_DRY_MODES:
+        dry = True
+    elif mode in _PROMPT_APPLY_MODES:
+        apply = True
+    if any(k in data for k in ("review", "review_mode", "reviewMode",
+                               "staged")):
+        value = data.get("review", data.get("review_mode",
+                        data.get("reviewMode", data.get("staged"))))
+        review = _mode_bool(value, False)
+    if any(k in data for k in ("no_review", "noReview")):
+        if _mode_bool(data.get("no_review", data.get("noReview")), False):
+            review = False
+    if any(k in data for k in ("dry_run", "dryRun", "preview")):
+        value = data.get("dry_run", data.get("dryRun", data.get("preview")))
+        dry = _mode_bool(value, False)
+    if any(k in data for k in ("apply", "apply_")):
+        apply = _mode_bool(data.get("apply", data.get("apply_")), False)
+    if dry:
+        return False, False, "dry_run"
+    if review:
+        return False, True, "review"
+    return bool(apply), False, ("apply" if apply else "dry_run")
+
+
+def _call_daemon_runner(runner: Callable[..., Any], ctx: Any, task: str,
+                        apply_: bool, pins: list[str],
+                        review: bool) -> Any:
+    """Invoke a daemon runner while keeping legacy signatures working.
+
+    The stock runner accepts an explicit ``review`` flag; older custom/test
+    runners may only accept ``(ctx, task, apply_)`` or ``pinned``.  Passing a
+    keyword the callable does not accept used to fall back by dropping
+    arguments, so resolve the accepted signature before the call.
+    """
+    import inspect
+
+    try:
+        sig = inspect.signature(runner)
+    except (TypeError, ValueError):
+        sig = None
+    if sig is None:
+        try:
+            return runner(ctx, task, apply_, pins, review=bool(review))
+        except TypeError:
+            try:
+                return runner(ctx, task, apply_, pins)
+            except TypeError:
+                try:
+                    return runner(ctx, task, apply_)
+                except TypeError:
+                    return runner(ctx, task)
+    params = sig.parameters
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD
+                     for p in params.values())
+    has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL
+                      for p in params.values())
+    pos_params = [p for p in params.values()
+                  if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                                inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    kwargs: dict[str, Any] = {}
+    if "review" in params:
+        kwargs["review"] = bool(review)
+    elif "review_" in params:
+        kwargs["review_"] = bool(review)
+    elif "review_mode" in params:
+        kwargs["review_mode"] = bool(review)
+    elif has_var_kw:
+        kwargs["review"] = bool(review)
+    pinned_param = params.get("pinned")
+    if pinned_param is not None and pinned_param.kind is not inspect.Parameter.POSITIONAL_ONLY:
+        kwargs["pinned"] = list(pins)
+    elif has_var_kw:
+        kwargs["pinned"] = list(pins)
+
+    def _binds(args: list[Any], kw: dict[str, Any]) -> bool:
+        try:
+            sig.bind(*args, **kw)
+            return True
+        except TypeError:
+            return False
+
+    args = [ctx, task, apply_]
+    if _binds(args, kwargs):
+        return runner(*args, **kwargs)
+    if not has_var_pos and len(pos_params) >= 4 and "pinned" not in kwargs:
+        cand = [ctx, task, apply_, list(pins)]
+        if _binds(cand, kwargs):
+            return runner(*cand, **kwargs)
+    if not has_var_pos and len(pos_params) < len(args):
+        cand = args[:len(pos_params)]
+        if _binds(cand, kwargs):
+            return runner(*cand, **kwargs)
+    # Last compatibility path: drop the review/pinned extras and trim.
+    for key in ("review", "review_", "pinned"):
+        if key in kwargs:
+            trial = dict(kwargs)
+            trial.pop(key)
+            for cand in ([ctx, task, apply_, list(pins)],
+                         [ctx, task, apply_], [ctx, task]):
+                if _binds(cand, trial):
+                    return runner(*cand, **trial)
+    try:
+        return runner(ctx, task, apply_)
+    except TypeError:
+        try:
+            return runner(ctx, task, apply_, kwargs.get("pinned"))
+        except TypeError:
+            return runner(ctx, task)
+
+
 def _exhausted_budget(ctx: Any) -> str:
     """The ledger's reason when a budget is spent, else '' (never raises)."""
     try:
@@ -494,6 +650,7 @@ class WorkspaceSession:
     rate_limit_provider: str = ""
     journal_wal_id: str = ""
     rate_limit_apply: bool = True
+    rate_limit_review: bool = False
     # WP-9105 5C (W041/W074): credential-slot identity and hard-quota flag for
     # the paused call, and the in-place resume signal. A worker parked on a
     # cooldown sets `_rate_limit_worker_parked` and waits on `_rate_limit_resume`;
@@ -536,6 +693,7 @@ class WorkspaceSession:
     # a stable accepted/pending_boundary/applied/rejected/superseded result.
     control: Any = field(default=None, repr=False, compare=False)
     last_apply: bool = False
+    last_review: bool = False
     checkpoint_id: str = ""
 
     @property
@@ -564,7 +722,7 @@ class WorkspaceSession:
         tokens = dict(self.tokens or {})
         tokens.setdefault("total", int(tokens.get("prompt", 0))
                           + int(tokens.get("completion", 0)))
-        return {
+        out = {
             "session_id": self.ctx.session_id,
             "root": str(self.ctx.root or ""),
             "project_root": str(self.project_root or self.ctx.root or ""),
@@ -586,6 +744,9 @@ class WorkspaceSession:
             "rate_limit_provider": self.rate_limit_provider,
             "journal_wal_id": self.journal_wal_id,
             "rate_limit_apply": bool(self.rate_limit_apply),
+            "rate_limit_review": bool(self.rate_limit_review),
+            "last_apply": bool(self.last_apply),
+            "last_review": bool(self.last_review),
             "rate_limit_credential_id": self.rate_limit_credential_id,
             "rate_limit_hard_quota": bool(self.rate_limit_hard_quota),
             "background": bool(self.background),
@@ -598,6 +759,26 @@ class WorkspaceSession:
                 self.budget_mode or _daemon_budget_mode(cfg)),
             "receipt_path": str(self.receipt_path or ""),
         }
+        try:
+            from . import control_ui
+            pending = control_ui.pending_state(
+                permission_broker=getattr(self.ctx, "permission_broker", None),
+                review_queue=getattr(self.ctx, "review_queue", None),
+                root=self.ctx.root or self.project_root,
+            )
+            for key in (
+                "pending_approvals", "pending_permissions",
+                "pending_permission_ids", "pending_permission_count",
+                "permission_ids", "permission_count",
+                "pending_reviews", "pending_review_ids",
+                "pending_review_count", "review_ids", "review_count",
+            ):
+                out[key] = pending.get(key)
+            out["pending_approval_count"] = len(
+                pending.get("pending_approvals") or [])
+        except Exception:
+            pass
+        return out
 
     def _relay_channel_names(self) -> list[str]:
         relay = getattr(self, "relay", None)
@@ -1820,8 +2001,8 @@ class DaemonServer:
                 ws.ensure_control(), cfg=ws.ctx.cfg, tokens=ws.tokens,
                 progress=ws.progress, queued=len(ws.list_prompt_queue()),
                 branch=ws.worktree_branch, checkpoint=ws.checkpoint_id,
-                blockers=[ws.error], approvals=[ws.state if ws.state in (
-                    "waiting_permission", "waiting_review") else None],
+                blockers=[ws.error], approvals=(),
+                permission_broker=getattr(ws.ctx, "permission_broker", None),
                 review_queue=getattr(ws.ctx, "review_queue", None),
                 root=ws.ctx.root or ws.project_root)
 
@@ -1852,7 +2033,7 @@ class DaemonServer:
             rel = str(item.get("rel") or item.get("file") or "")
             if rel and rel not in changed:
                 changed.append(rel)
-        return {
+        out = {
             "ok": True,
             "session_id": ws.session_id,
             "changed_files": changed,
@@ -1865,6 +2046,8 @@ class DaemonServer:
             "revision_targets": list(state.get("revision_targets") or []),
             "revision_target_map": dict(state.get("revision_target_map") or {}),
         }
+        self._publish_pending(out, state)
+        return out
 
     def _session_view(self, ws: WorkspaceSession, *,
                       extra: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1886,9 +2069,22 @@ class DaemonServer:
             "revision_targets": list(state.get("revision_targets") or []),
             "revision_target_map": dict(state.get("revision_target_map") or {}),
         }
+        self._publish_pending(out, state)
         if extra:
             out.update(extra)
         return out
+
+    @staticmethod
+    def _publish_pending(out: dict[str, Any], state: dict[str, Any]) -> None:
+        for key in (
+            "pending_approvals", "pending_approval_count",
+            "pending_permissions", "pending_permission_ids",
+            "pending_permission_count", "permission_ids", "permission_count",
+            "pending_reviews", "pending_review_ids",
+            "pending_review_count", "review_ids", "review_count",
+        ):
+            if key in state:
+                out[key] = copy.deepcopy(state[key])
 
     def _resolve_session_endpoint(self, method: str,
                                   query: dict[str, list[str]],
@@ -1967,10 +2163,15 @@ class DaemonServer:
             if not ws.task or ws.workers:
                 return "No settled task to retry"
             task = ws.task + (f"\nRetry strategy: {strategy}" if strategy else "")
-            code, reply = self._prompt(ws, {"task": task, "apply": ws.last_apply,
-                                             "client_id": "retry"})
+            payload = {"task": task, "apply": ws.last_apply,
+                       "client_id": "retry"}
+            if ws.last_review:
+                payload["review"] = True
+            code, reply = self._prompt(ws, payload)
             return "" if code == 202 else reply["error"]
 
+        if getattr(ws.ctx.review_queue, "durable", False):
+            self._recover_session_reviews(ws)
         with self._lock:
             ws.last_activity = time.time()
             plane = ws.ensure_control()
@@ -1987,7 +2188,7 @@ class DaemonServer:
     def _control_snapshot(self, ws: WorkspaceSession) -> tuple[int, Any]:
         """WP-9316: the session's control-plane snapshot (commands + drafts)."""
         state = self._control_state(ws)
-        return 200, {
+        out = {
             "ok": True,
             "session_id": ws.session_id,
             "version": state.get("version"),
@@ -1996,6 +2197,8 @@ class DaemonServer:
             "staged_reviews": list(state.get("staged_reviews") or []),
             "revision_targets": list(state.get("revision_targets") or []),
         }
+        self._publish_pending(out, state)
+        return 200, out
 
     def _queue(self, ws: WorkspaceSession,
                body: dict[str, Any]) -> tuple[int, Any]:
@@ -2193,7 +2396,8 @@ class DaemonServer:
                    or body.get("message") or "").strip()
         if not task:
             return 400, {"error": "task is required"}
-        apply_ = bool(body.get("apply", False))
+        apply_, review_, mode_name = resolve_prompt_mode(
+            body, default_apply=False)
         client = str(body.get("client_id") or body.get("clientId") or "http")
         with self._lock:
             if ws.state in _ACTIVE_STATES or ws.workers:
@@ -2217,19 +2421,25 @@ class DaemonServer:
                                  f"session(s) already running; cancel one or "
                                  f"wait for it to finish"}
             ws.attached_clients.add(client)
-            self._spawn_prompt(ws, task, apply_)
+            if review_:
+                self._spawn_prompt(ws, task, apply_, review=True)
+            else:
+                self._spawn_prompt(ws, task, apply_)
             state = ws.state
         return 202, {"ok": True, "session_id": ws.session_id,
-                     "state": state}
+                     "state": state, "mode": mode_name,
+                     "apply": bool(apply_), "review": bool(review_)}
 
     def _spawn_prompt(self, ws: WorkspaceSession, task: str,
-                      apply_: bool, pinned: list[str] | None = None) -> None:
+                      apply_: bool, pinned: list[str] | None = None,
+                      review: bool = False) -> None:
         """Mark `ws` running and start a worker for `task` (no busy/parallel
         checks: the caller owns admission, e.g. the prompt queue auto-drain)."""
         if ws.control is not None and ws.control.fenced:
             ws.control = None
         ws.ensure_control().start_turn()
-        ws.last_apply = apply_
+        ws.last_apply = bool(apply_)
+        ws.last_review = bool(review)
         ws.task = task
         ws.pinned = [str(p) for p in (pinned or []) if str(p)]
         ws.progress = {"phase": "running", "step": 0,
@@ -2251,7 +2461,8 @@ class DaemonServer:
             # finally-prune (which takes self._lock), so a fast finishing
             # worker can never be appended after it already pruned itself.
             worker = spawn_thread_with_context(
-                self._prompt_worker, args=(ws.session_id, task, apply_, ws.pinned),
+                self._prompt_worker,
+                args=(ws.session_id, task, apply_, ws.pinned, bool(review)),
                 name=f"pedacito-daemon-{ws.session_id[-6:]}", daemon=True)
             ws.workers.append(worker)
 
@@ -2334,8 +2545,15 @@ class DaemonServer:
                             continue
                         else:
                             # Restored session (no live worker): re-dispatch.
-                            self._spawn_prompt(ws, ws.task, ws.rate_limit_apply,
-                                               pinned=getattr(ws, "pinned", None))
+                            if ws.rate_limit_review:
+                                self._spawn_prompt(
+                                    ws, ws.task, ws.rate_limit_apply,
+                                    pinned=getattr(ws, "pinned", None),
+                                    review=True)
+                            else:
+                                self._spawn_prompt(
+                                    ws, ws.task, ws.rate_limit_apply,
+                                    pinned=getattr(ws, "pinned", None))
                             resumed = True
                 if resumed and journal is not None:
                     try:
@@ -2353,6 +2571,14 @@ class DaemonServer:
             return
         if kind == "permission_decision":
             if ws.state == "waiting_permission":
+                ws.state = "running"
+            return
+        if kind == "review_staged":
+            if ws.state == "running":
+                ws.state = "waiting_review"
+            return
+        if kind == "review_decision":
+            if ws.state == "waiting_review":
                 ws.state = "running"
             return
         if kind == "permission_request":
@@ -2485,7 +2711,8 @@ class DaemonServer:
 
     def _park_for_rate_limit(self, ws: WorkspaceSession, exc: RateLimitPausedError,
                              task: str, apply_: bool,
-                             parked_worker: bool = False) -> bool:
+                             parked_worker: bool = False,
+                             review: bool = False) -> bool:
         """Record a rate-limit pause and report whether to auto-resume in-place.
 
         W041: stores the pause metadata + journal WAL, clears run-scoped
@@ -2499,6 +2726,7 @@ class DaemonServer:
         ws.rate_limit_provider = exc.provider
         ws.rate_limit_reset_at = exc.reset_at or (time.time() + exc.retry_after_s)
         ws.rate_limit_apply = bool(apply_)
+        ws.rate_limit_review = bool(review)
         ws.rate_limit_credential_id = str(getattr(exc, "credential_id", "") or "")
         ws.rate_limit_hard_quota = bool(getattr(exc, "hard_quota", False))
         ws.auto_resume_rate_limits = bool(
@@ -2519,7 +2747,8 @@ class DaemonServer:
                 str(exc), provider=exc.provider,
                 retry_after_s=exc.retry_after_s,
                 reset_at=ws.rate_limit_reset_at,
-                resume_payload={"task": task, "apply": bool(apply_)})
+                resume_payload={"task": task, "apply": bool(apply_),
+                                "review": bool(review)})
             ws.journal_wal_id = journal.wal_id
         except _DAEMON_BEST_EFFORT_ERRORS as exc2:
             logger.debug("Could not record rate-limit pause: %s", exc2)
@@ -2532,7 +2761,8 @@ class DaemonServer:
         return ws.auto_resume_rate_limits
 
     def _make_rate_limit_pause_hook(self, ws: WorkspaceSession, ctx: Any,
-                                    task: str, apply_: bool) -> Callable[..., bool]:
+                                    task: str, apply_: bool,
+                                    review: bool = False) -> Callable[..., bool]:
         """Return the in-place pause hook the LLM client calls when a long
         cooldown cannot be waited out against a wall-clock budget (W041).
 
@@ -2551,7 +2781,7 @@ class DaemonServer:
             exc.credential_id = str(cred_id or "")
             exc.hard_quota = bool(hard_quota)
             self._park_for_rate_limit(ws, exc, task, apply_,
-                                      parked_worker=True)
+                                      parked_worker=True, review=review)
             if not self._wait_rate_limit_resume(ws, ctx):
                 # Cancelled during the wakeup race: park cleanly and abort.
                 ws.error = "cancelled during the rate-limit wait"
@@ -2570,7 +2800,8 @@ class DaemonServer:
         return hook
 
     def _prompt_worker(self, session_id: str, task: str,
-                       apply_: bool, pinned: list[str] | None = None) -> None:
+                       apply_: bool, pinned: list[str] | None = None,
+                       review: bool = False) -> None:
         ws = self.get_session(session_id)
         if ws is None or ws.state == "closed":
             return
@@ -2590,6 +2821,9 @@ class DaemonServer:
         try:
             if bus is not None:
                 bus.emit("prompt_started", task=task[:4000], apply=bool(apply_),
+                         review=bool(review),
+                         mode=("review" if review else
+                               "apply" if apply_ else "dry_run"),
                          pinned=list(pins))
             # W041: install the in-place pause hook so a long cooldown during
             # the task's LLM calls parks + resumes INSIDE the pending call
@@ -2597,7 +2831,7 @@ class DaemonServer:
             # (which would duplicate already-completed edits).
             try:
                 cfg._rate_limit_pause_hook = self._make_rate_limit_pause_hook(
-                    ws, ctx, task, apply_)
+                    ws, ctx, task, apply_, review=review)
             except (AttributeError, TypeError, ValueError) as exc:
                 logger.debug("Could not install rate-limit pause hook: %s", exc)
                 pass
@@ -2608,13 +2842,8 @@ class DaemonServer:
                     plane.worker_boundary(ctx.cancel_event, finishing=True)
                     plane.begin_atomic()
                 if self._runner is not None:
-                    try:
-                        result = self._runner(ctx, task, apply_, pins)
-                    except TypeError:
-                        try:
-                            result = self._runner(ctx, task, apply_)
-                        except TypeError:
-                            result = self._runner(ctx, task)
+                    result = _call_daemon_runner(
+                        self._runner, ctx, task, apply_, pins, bool(review))
                 else:
                     result = None
                 detail = budget.check_refusal(result)
@@ -2685,7 +2914,7 @@ class DaemonServer:
                                "max_steps": 0}
                 return
             self._park_for_rate_limit(ws, exc, task, apply_,
-                                      parked_worker=False)
+                                      parked_worker=False, review=review)
             ws.progress = {"phase": "paused", "step": 0, "max_steps": 0}
             if bus is not None:
                 bus.emit("prompt_error", ok=False, error=ws.error[:1000])
@@ -2760,10 +2989,15 @@ class DaemonServer:
                         # WP-9009: honor the queued item's mode and carry its
                         # pinned files instead of forcing apply=True / dropping
                         # the pins on every auto-drained prompt.
-                        apply_nxt = str(nxt.mode or "task").lower() in (
-                            "task", "auto")
-                        self._spawn_prompt(ws, nxt.text, apply_nxt,
-                                           pinned=list(nxt.pinned))
+                        apply_nxt, review_nxt, _mode = resolve_prompt_mode(
+                            {"mode": nxt.mode}, default_apply=False)
+                        if review_nxt:
+                            self._spawn_prompt(
+                                ws, nxt.text, apply_nxt,
+                                pinned=list(nxt.pinned), review=True)
+                        else:
+                            self._spawn_prompt(ws, nxt.text, apply_nxt,
+                                               pinned=list(nxt.pinned))
 
     def _cancel(self, ws: WorkspaceSession) -> tuple[int, Any]:
         with self._lock:
@@ -2826,6 +3060,8 @@ class DaemonServer:
             return 404, {"error": "no review queue for this session"}
         if not review_id or not action:
             return 400, {"error": "review_id and action are required"}
+        if queue.get(review_id) is None:
+            self._recover_session_reviews(ws)
         files = body.get("files")
         if files is not None and not isinstance(files, list):
             files = None
@@ -2834,8 +3070,51 @@ class DaemonServer:
             hunks = None
         ok, detail = queue.decide(review_id, action, files=files,
                                   accepted_hunks=hunks)
+        if ok:
+            bus = getattr(ws.ctx, "event_bus", None)
+            emit = getattr(bus, "emit", None)
+            if callable(emit):
+                try:
+                    staged = queue.get(review_id)
+                    emit("review_decision", review_id=review_id,
+                         action=str(action or ""),
+                         outcome=str(getattr(staged, "outcome", "") or ""))
+                except _DAEMON_BEST_EFFORT_ERRORS as exc:
+                    logger.debug("Could not emit review decision: %s", exc)
         ws.last_activity = time.time()
         return (200 if ok else 409), {"ok": bool(ok), "detail": detail}
+
+    def _recover_session_reviews(self, ws: WorkspaceSession) -> list[Any]:
+        """Re-attach durable pending reviews with a host writer (best effort)."""
+        queue = getattr(ws.ctx, "review_queue", None)
+        if queue is None:
+            return []
+        recover = getattr(queue, "recover_staged_reviews", None)
+        if not callable(recover):
+            return []
+        root = ws.ctx.root or ws.project_root
+        if root is None:
+            return []
+
+        def _factory(record):
+            rid = str(record.get("review_id") or "")
+            root_path = Path(root)
+
+            def _writer():
+                from . import review as review_mod
+                live = queue.get(rid)
+                if live is not None:
+                    diffs = list(live.diffs)
+                else:
+                    diffs = review_mod.staged_review_from_record(record).diffs
+                return review_mod.write_files(root_path, diffs, None)
+            return _writer
+
+        try:
+            return list(recover(writer_factory=_factory) or [])
+        except _DAEMON_BEST_EFFORT_ERRORS as exc:
+            logger.debug("Could not recover durable reviews: %s", exc)
+            return []
 
     def _stream_events(self, handler: BaseHTTPRequestHandler,
                        query: dict[str, list[str]]) -> None:
@@ -3041,7 +3320,8 @@ def daemon_status(state_dir: Path | str | None = None) -> dict[str, Any]:
 
 
 def run_task_in_session(ctx, task: str, apply_: bool = True,
-                        pinned: list[str] | None = None) -> dict:
+                        pinned: list[str] | None = None,
+                        review: bool = False) -> dict:
     """The daemon's default worker runner: run `task` in the session's context.
 
     Builds the LLM client and agent from the session's (warm, shared) index and
@@ -3076,7 +3356,7 @@ def run_task_in_session(ctx, task: str, apply_: bool = True,
         pass
     agent = Agent(idx, client, cfg)
     tr = loop_mod.run_task(root, cfg, client, agent, idx, str(task),
-                           apply=bool(apply_),
+                           apply=bool(apply_), review=bool(review),
                            pinned=[str(p) for p in (pinned or []) if str(p)])
     changed: list[str] = []
     diffs: list[str] = []
@@ -3125,6 +3405,7 @@ __all__ = [
     "daemon_request",
     "daemon_status",
     "read_daemon_info",
+    "resolve_prompt_mode",
     "resolve_session",
     "run_task_in_session",
 ]

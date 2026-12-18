@@ -468,3 +468,188 @@ def test_prune_parser_accepts_keep_events():
     assert args.keep_events == 0
     args = parser.parse_args(["prune"])
     assert args.keep_events is None
+
+
+# --------------------------------------------------------------------------- #
+# 5. WP-E: stock daemon review routing and canonical pending state
+# --------------------------------------------------------------------------- #
+
+def test_stock_runner_propagates_explicit_review_mode(monkeypatch, tmp_path):
+    from pedacito import loop, session_ctx
+    from pedacito.config import Config
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    captured: dict = {}
+
+    def fake_run_task(run_root, cfg, client, agent, idx, task, **kwargs):
+        captured.update({"root": run_root, "task": task, **kwargs})
+        return SimpleNamespace(
+            results=[], changed=[], stats={}, reply="staged",
+            checkpoint_id="")
+
+    monkeypatch.setattr(loop, "run_task", fake_run_task)
+    ctx = session_ctx.SessionContext(
+        root=root, cfg=Config(model="offline"), mode="daemon")
+
+    result = daemon.run_task_in_session(
+        ctx, "change a.py", False, ["a.py"], review=True)
+    assert result["reply"] == "staged"
+    assert captured["apply"] is False
+    assert captured["review"] is True
+    assert captured["pinned"] == ["a.py"]
+
+    # Direct apply stays direct apply (review is not inferred from apply).
+    daemon.run_task_in_session(ctx, "change a.py", True)
+    assert captured["apply"] is True
+    assert captured["review"] is False
+
+    # Dry run keeps both flags false.
+    daemon.run_task_in_session(ctx, "preview a.py", False)
+    assert captured["apply"] is False
+    assert captured["review"] is False
+
+
+def test_prompt_endpoint_preserves_dry_apply_and_review_modes(tmp_path):
+    calls: list[tuple] = []
+
+    def runner(ctx, task, apply_, pinned=None, review=False):
+        calls.append((task, apply_, review, list(pinned or [])))
+        return {"reply": "done"}
+
+    srv = daemon.DaemonServer(state_dir=tmp_path / "state", runner=runner)
+    info = srv.start()
+    try:
+        root = tmp_path / "proj"
+        root.mkdir()
+        created = _create(info, root)
+        sid = created["session_id"]
+
+        def wait_idle():
+            import time
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                if srv.get_session(sid).state == "idle":
+                    return
+                time.sleep(0.02)
+            raise AssertionError("session did not return to idle")
+
+        for body, expected in (
+            ({"task": "preview"}, (False, False)),
+            ({"task": "write", "apply": True}, (True, False)),
+            ({"task": "stage", "review": True}, (False, True)),
+            ({"task": "mode-stage", "mode": "review"}, (False, True)),
+            ({"task": "mode-dry", "mode": "dry-run", "apply": True},
+             (False, False)),
+        ):
+            code, reply = _request(info, "POST", f"/v1/sessions/{sid}/prompt",
+                                   body, token=info["token"])
+            assert code == 202, reply
+            assert (reply["apply"], reply["review"]) == expected
+            wait_idle()
+        assert [(task, apply_, review) for task, apply_, review, _ in calls] == [
+            ("preview", False, False),
+            ("write", True, False),
+            ("stage", False, True),
+            ("mode-stage", False, True),
+            ("mode-dry", False, False),
+        ]
+
+        # A queued review-mode prompt carries its mode through auto-drain.
+        code, _ = _request(info, "POST", f"/v1/sessions/{sid}/queue",
+                           {"text": "queued review", "mode": "review"},
+                           token=info["token"])
+        assert code == 200
+        code, _ = _request(info, "POST", f"/v1/sessions/{sid}/prompt",
+                           {"task": "trigger", "apply": True},
+                           token=info["token"])
+        assert code == 202
+        import time
+        deadline = time.time() + 5
+        while time.time() < deadline and len(calls) < 7:
+            time.sleep(0.02)
+        assert ("queued review", False, True) in [
+            (task, apply_, review) for task, apply_, review, _ in calls]
+    finally:
+        srv.stop()
+
+
+def test_daemon_control_publishes_separate_permission_and_review_state(
+        server, tmp_path):
+    import threading
+    import time
+
+    srv, info = server
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+    created = _create(info, root)
+    sid = created["session_id"]
+    ws = srv.get_session(sid)
+    staged = _stage(ws, root)
+
+    code, snap = _request(info, "GET", f"/v1/sessions/{sid}/control",
+                          token=info["token"])
+    assert code == 200
+    state = snap["control"]
+    assert state["pending_review_count"] == 1
+    assert state["review_count"] == 1
+    assert state["pending_review_ids"] == [staged.review_id]
+    assert state["review_ids"] == [staged.review_id]
+    assert state["pending_reviews"][0]["review_id"] == staged.review_id
+    assert state["pending_permission_count"] == 0
+    assert state["pending_permission_ids"] == []
+    # Top-level response and session metadata carry the same identities.
+    assert snap["pending_review_ids"] == [staged.review_id]
+    assert snap["pending_permission_count"] == 0
+    code, meta = _request(info, "GET", f"/v1/sessions/{sid}",
+                          token=info["token"])
+    assert code == 200
+    assert meta["pending_review_ids"] == [staged.review_id]
+    assert meta["pending_review_count"] == 1
+    assert meta["pending_permission_count"] == 0
+    # The backward-compatible pending approvals list is never empty while a
+    # durable/live staged review exists.
+    assert state["pending_approvals"]
+    assert any(str(a.get("review_id") or a.get("id")) == staged.review_id
+               for a in state["pending_approvals"] if isinstance(a, dict))
+
+    broker = ws.ctx.permission_broker
+    worker = threading.Thread(target=lambda: broker.request({
+        "category": "shell", "detail": "pytest -q", "key": "pytest"}),
+        daemon=True)
+    worker.start()
+    deadline = time.time() + 3
+    while time.time() < deadline and not broker.pending():
+        time.sleep(0.01)
+    pending = broker.pending()
+    assert pending
+    request_id = pending[0]["request_id"]
+    code, snap2 = _request(info, "GET", f"/v1/sessions/{sid}/control",
+                           token=info["token"])
+    assert code == 200
+    state2 = snap2["control"]
+    assert state2["pending_permission_count"] == 1
+    assert state2["pending_permission_ids"] == [request_id]
+    assert state2["pending_permissions"][0]["request_id"] == request_id
+    # Review state remains separate from the permission identity.
+    assert state2["pending_review_count"] == 1
+    assert state2["pending_review_ids"] == [staged.review_id]
+    assert {a.get("kind") for a in state2["pending_approvals"]
+            if isinstance(a, dict)} == {"permission", "review"}
+    broker.decide(sid, request_id, "deny")
+    worker.join(timeout=2)
+
+    # Deciding the review clears both the canonical review state and approvals.
+    code, applied = _request(
+        info, "POST", f"/v1/sessions/{sid}/review",
+        {"review_id": staged.review_id, "action": "apply"},
+        token=info["token"])
+    assert code == 200 and applied["ok"]
+    code, snap3 = _request(info, "GET", f"/v1/sessions/{sid}/control",
+                           token=info["token"])
+    state3 = snap3["control"]
+    assert state3["pending_review_count"] == 0
+    assert state3["pending_review_ids"] == []
+    assert state3["pending_reviews"] == []
+    assert state3["pending_approvals"] == []
