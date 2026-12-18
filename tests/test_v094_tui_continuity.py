@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import re
 import subprocess
+import threading
 
 import pytest
 
@@ -187,6 +188,32 @@ def test_permission_arriving_during_key_read_consumes_answer_not_draft(tui, monk
     assert tui._modal_answer == "n"
     assert (tui.input_buf, tui.cursor_pos) == ("do not steer", 2)
     assert not tui._local_control().take_steering()
+
+
+def test_busy_input_is_queued_or_refused_before_turn_side_effects(tui):
+    release = threading.Event()
+    tui._run_in_worker(lambda: release.wait(5))
+    worker = tui._task_thread
+    try:
+        tui.input_buf = "preserve the comments"
+        tui._submit_input()
+        assert "queued" in tui.transcript[-1][1].lower()
+        assert tui._steer_q.get_nowait() == "preserve the comments"
+        tui.pending_images.append({"name": "draft.png"})
+        for text in ("another task", "/ask explain", "/auto! change it",
+                     "/new other make it", "/plan execute"):
+            n = len(tui.transcript)
+            tui.handle_line(text)
+            row, = tui.transcript[n:]
+            assert row[0] == "error" and "not run" in row[1]
+        assert tui._task_thread is worker
+        assert tui._store_sid == "" and tui._last_route == ""
+        assert tui.pending_images == [{"name": "draft.png"}]
+        assert not (tui.root / "other").exists()
+    finally:
+        release.set()
+        worker.join(5)
+        tui._poll_task()
 
 
 @pytest.mark.parametrize("fields", [

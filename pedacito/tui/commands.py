@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from .. import btw as btw_mod
 from .. import checkpoints as checkpoints_mod
@@ -76,7 +77,7 @@ Pedacito TUI commands
                             holds, with deterministic gates and a bounded budget
   /plan [GOAL|execute]      review a diffable plan, or execute the reviewed plan
   /plan clear               archive and remove the active plan (U-05)
-  /ask QUESTION             read-only Q&A about the code (no edits)
+  /ask QUESTION             Q&A about the code; /undo reverses approved edits
   /chat-mode [MODE]         unified composer mode: auto-route (default), ask,
                             task, auto or plan; shown as the status-bar pill
   /how QUESTION             ephemeral help overlay (CLI/GUI/settings); /how
@@ -304,8 +305,8 @@ Comandos de Pedacito TUI
   /control [attach ID|local|status]  supervisar la sesión y ver sus controles
   /hunks                    listar cambios preparados, sus ID y bases
   /revise-hunk ID BASE TEXTO  solicitar una revisión en el siguiente paso
-  /ask PREGUNTA             preguntas y respuestas de solo lectura sobre el
-                            código (sin ediciones)
+  /ask PREGUNTA             preguntas sobre el código; /undo revierte los
+                            cambios aprobados
   /chat-mode [MODO]         modo del compositor unificado: auto-route (por
                             defecto), ask, task, auto o plan; mostrado en la píldora
   /how PREGUNTA             superposición de ayuda efímera (CLI/GUI/ajustes);
@@ -1505,9 +1506,53 @@ class CommandsMixin:
         ev = getattr(self, "_cancel_event", None)
         return bool(ev is not None and ev.is_set())
 
-    # --- read-only Q&A -----------------------------------------------------
+    # --- Q&A (gather tools may receive write approval) ----------------------
+    def _finish_ask_checkpoint(self, pre, run_id, label, interrupted, mutations):
+        """Claim only this turn's tool effects, never a whole-tree diff."""
+        root = self.root
+        pre_id = pre["id"]
+        active = checkpoints_mod._peek_active_effect_run(root)
+        if not active or active["checkpoint_id"] != pre_id:
+            # A tool with its own checkpoint envelope already finalized it.
+            return ""
+        captured = checkpoints_mod._collapse_captured_effects(active)
+        # Moves bypass fileio.write. Supplement capture only for paths the
+        # successful gather tools recorded, not concurrent user edits.
+        missing = set(mutations) - {e["path"] for e in captured}
+        extra = []
+        if missing:
+            before = checkpoints_mod._checkpoint_snapshot_map(root, pre_id)
+            after = dict(checkpoints_mod.iter_workspace_files(root))
+            for rel in sorted(missing):
+                old = before[rel].read_bytes() if rel in before else None
+                new = after[rel].read_bytes() if rel in after else None
+                if old != new:
+                    extra.append({"path": rel, "before": old, "after": new})
+        if not captured and not extra:
+            # A denied or read-only question must not displace Undo, even
+            # when the workspace had drifted before the question was asked.
+            if pre.get("pre_run") and pre.get("root_task_id") == run_id:
+                with checkpoints_mod._ckpt_index_lock(root):
+                    if checkpoints_mod.head_id(root) == pre_id:
+                        checkpoints_mod._clear_active_effect_run(root, pre_id)
+                        checkpoints_mod.remove_checkpoint_entries(root, [pre_id])
+                        if pre.get("parent_id"):
+                            checkpoints_mod._set_head(root, pre["parent_id"])
+                        checkpoints_mod.snapshot_manifest_path(root, pre_id).unlink(
+                            missing_ok=True)
+            return ""
+        post = checkpoints_mod.create_checkpoint(
+            root, label, parent_id=pre_id, require_complete=True,
+            mode="cancelled" if interrupted else "task",
+            root_task_id=run_id, task_id=run_id, run_id=run_id,
+            acceptance_type="ask", accepted_effects=extra,
+            metadata={"route": "ask"})
+        return post["id"]
+
     def run_ask(self, question: str, *, plan: bool = False) -> None:
-        """Read-only Q&A turn (`ask`/`plan` routes): explain, never edit."""
+        """Answer in prose, checkpointing any approved gather-time edits."""
+        if self._reject_busy("/ask"):
+            return
         question = " ".join(str(question or "").split())
         if not question:
             self._append("Usage: /ask QUESTION", "error")
@@ -1550,20 +1595,44 @@ class CommandsMixin:
         # backend setup (evict, ensure, warmup) onto the worker so the UI
         # never freezes on the model/index handshake.
         self._redraw(force=True)
+        post_id = ""
 
         def work():
+            nonlocal post_id
+            from ..loop.types import bind_agent_attempt
+
             self._evict_servers()
             client, agent, _idx = self._ensure_backend()
             self._sync_pins()
             self._refresh_warmup(client)
-            if run_images:
-                return explain_mod.answer(agent, question, verbose=False,
-                                          stream=not no_stream,
-                                          images=run_images)
-            return explain_mod.answer(agent, question, verbose=False,
-                                      stream=not no_stream)
+            cfg = self.cfg
+            bind_agent_attempt(agent, cfg)
+            cfg._task_mutations = []
+            run_id = f"ask_{user_turn_id or uuid.uuid4().hex}"
+            label = f"Ask: {question[:200]}"
+            pre = checkpoints_mod.acquire_pre_run_checkpoint(
+                self.root, f"baseline before {label}", root_task_id=run_id,
+                enabled=getattr(cfg, "checkpoints", True))
+            interrupted = True
+            try:
+                answer = explain_mod.answer(
+                    agent, question, verbose=False, stream=not no_stream,
+                    **({"images": run_images} if run_images else {}))
+                interrupted = self._worker_cancel_requested()
+                return answer
+            finally:
+                # Stop may detach the worker before its last tool returns.
+                # Finalize here, before releasing the workspace, not on_done.
+                if pre:
+                    post_id = self._finish_ask_checkpoint(
+                        pre, run_id, label, interrupted, cfg._task_mutations)
+                    if post_id:
+                        self._link_turn_checkpoint(user_turn_id, pre["id"])
+                        self._last_checkpoint = post_id
 
         def on_done(holder):
+            if post_id:
+                self.refresh_diff_pane()
             error = holder.get("error")
             if error is not None:
                 if self._worker_was_cancelled(error):
@@ -1574,7 +1643,7 @@ class CommandsMixin:
                 answer = str(holder.get("result") or "").strip()
                 if not answer:
                     answer = "The model finished without returning an answer."
-                self._append(answer, "assistant")
+                self._append(answer, "assistant", checkpoint_id=post_id)
             self._security_notice()
             self._report_run_telemetry(holder)
             self._sync_telemetry()
@@ -1585,6 +1654,8 @@ class CommandsMixin:
     # --- tasks -------------------------------------------------------------
     def run_task(self, task: str) -> None:
         """Run one plain-text coding task, keeping the UI live while it runs."""
+        if self._reject_busy("Task"):
+            return
         if not self._guard_direct_escalation(str(task or ""), "task"):
             return
         self._last_route = "task"
@@ -2454,7 +2525,7 @@ class CommandsMixin:
             return False
         if text.startswith("/"):
             self._slash(text)
-        else:
+        elif not self._reject_busy("Prompt"):
             self._route_plain_text(text)
         return not self._quit
 
@@ -2462,6 +2533,17 @@ class CommandsMixin:
         parts = line[1:].split(None, 1)
         cmd = parts[0].lower() if parts else ""
         arg = parts[1].strip() if len(parts) > 1 else ""
+        # Check before echoing, mirroring a turn, switching roots or consuming
+        # attachments. Inspection and live controls remain available.
+        sub = arg.split(None, 1)[0].lower() if arg else ""
+        if (cmd in ("undo", "checkout", "rewind", "reset", "new", "auto", "auto!",
+                    "goal", "plan", "run", "fix", "fork", "clone", "update")
+                or (cmd in ("branch", "switch", "resume", "arena") and arg)
+                or (cmd == "campaign" and sub in ("restore", "run"))
+                or (cmd == "worktree" and sub in ("merge", "cherry-pick"))
+                or (cmd == "agents" and sub in ("retry", "followup"))):
+            if self._reject_busy(f"/{cmd}"):
+                return
         if cmd == "control":
             action, _, text = arg.partition(" ")
             self._control_action(action or "status", text, explicit_control=True)
@@ -5743,12 +5825,19 @@ class CommandsMixin:
         self._append("\n".join(lines), "system")
 
     def _undo(self, force: bool = False, selective: bool = False) -> None:
+        # Ask can run alongside unrelated editor changes. Its checkpoint
+        # proves which writes were accepted; don't restore the entire tree.
+        if not selective:
+            selective = any(
+                cp.get("head") and (cp.get("metadata") or {}).get("route") == "ask"
+                for cp in checkpoints_mod.list_checkpoints(self.root))
         if selective:
             result = checkpoints_mod.undo_last_run(self.root, force=force,
                                                    selective=True)
         else:
             result = checkpoints_mod.undo_last_run(self.root, force=force)
         if result.get("ok"):
+            self._last_checkpoint = result["undone_to"]
             self._append(f"undo: back to {result['undone_to']} "
                          f"({result['files']} file(s) restored)", "system")
             for rel in result["restored"]:
@@ -5770,7 +5859,7 @@ class CommandsMixin:
         # BUG-019: a git-HEAD move or a workspace clobber refused the workspace
         # undo. Show the reason and hint clearly instead of silently falling
         # through to a legacy restore that would skip the external backup too.
-        if result.get("clobber"):
+        if result.get("clobber") or result.get("code"):
             self._append(f"undo: {result.get('detail') or 'refused'}", "error")
             hint = result.get("hint")
             if hint:
