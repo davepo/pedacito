@@ -656,3 +656,96 @@ def test_durable_queue_without_root_degrades_to_memory(tmp_path):
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+# ---------------------------------------------------------------------------
+# 7. WP-E: durable pending reviews are canonical pending review state.
+# ---------------------------------------------------------------------------
+
+def test_unrecovered_durable_pending_review_is_derived_and_not_duplicated(tmp_path):
+    from pedacito import control_ui
+    from pedacito.steering import ControlPlane
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+    before, after = "x = 1\n", "x = 2\n"
+
+    q = review.ReviewQueue("ses_durable_pending", root=root, durable=True)
+    staged = q.stage(task="fix x", diffs=[_fd("a.py", before, after)],
+                     writer=lambda: (True, "ok"))
+    rid = staged.review_id
+    q.close()
+
+    # A fresh queue has no in-memory proposal: only the durable record exists.
+    q2 = review.ReviewQueue("ses_durable_pending", root=root, durable=True)
+    try:
+        assert q2.pending_reviews() == []
+        state = control_ui.snapshot(
+            ControlPlane(root_task_id="root"),
+            review_queue=q2, root=root)
+        assert state["pending_review_count"] == 1
+        assert state["pending_review_ids"] == [rid]
+        assert state["pending_reviews"][0]["review_id"] == rid
+        assert state["pending_approvals"]
+        assert state["staged_diff"]["reviews"][0]["review_id"] == rid
+        assert state["staged_diff"]["hunks"]
+        assert state["revision_targets"][0]["review_id"] == rid
+
+        # Recovery re-attaches the same identity without doubling pending state.
+        got = q2.recover_staged_reviews(
+            writer_factory=lambda rec: (
+                lambda: review.write_files(
+                    root,
+                    [f for f in review.staged_review_from_record(rec).diffs],
+                    None)))
+        assert [r.review_id for r in got] == [rid]
+        state2 = control_ui.snapshot(
+            ControlPlane(root_task_id="root"),
+            review_queue=q2, root=root)
+        assert state2["pending_review_count"] == 1
+        assert state2["pending_review_ids"] == [rid]
+    finally:
+        q2.close()
+
+
+def test_durable_pending_review_record_is_root_scoped_in_pending_state(tmp_path):
+    from pedacito import control_ui
+    from pedacito.steering import ControlPlane
+
+    root = tmp_path / "proj"
+    other = tmp_path / "other"
+    root.mkdir()
+    other.mkdir()
+    (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+    q = review.ReviewQueue("ses_root_pending", root=root, durable=True)
+    staged = q.stage(task="t", diffs=[_fd("a.py", "x = 1\n", "x = 2\n")],
+                     writer=lambda: (True, "ok"))
+    rid = staged.review_id
+    q.close()
+
+    with session_store.SessionStore(root) as store:
+        row = store.get_staged_review("ses_root_pending", rid)
+        foreign = json.loads(json.dumps(row["record"]))
+        foreign["review_id"] = "rev_foreign_2"
+        foreign["root"] = str(other.resolve())
+        out = store.stage_staged_review(
+            "ses_root_pending", "rev_foreign_2", foreign)
+        assert out["ok"] and out["status"] == "recorded"
+
+    q2 = review.ReviewQueue("ses_root_pending", root=root, durable=True)
+    try:
+        state = control_ui.snapshot(
+            ControlPlane(root_task_id="root"), review_queue=q2, root=root)
+        assert state["pending_review_ids"] == [rid]
+        assert "rev_foreign_2" not in state["pending_review_ids"]
+    finally:
+        q2.close()
+    # Another project's durable store has none of this root's pending review.
+    q_other = review.ReviewQueue("ses_root_pending", root=other, durable=True)
+    try:
+        state_other = control_ui.snapshot(
+            ControlPlane(root_task_id="root"),
+            review_queue=q_other, root=other)
+        assert state_other["pending_review_ids"] == []
+    finally:
+        q_other.close()
