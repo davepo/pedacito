@@ -56,6 +56,10 @@ CARD_TTL_DAYS = 30
 # poll reuses the last calibration map until the card file is saved/cleared.
 _calibration_map_cache: dict = {}
 _calibration_map_lock = threading.Lock()
+# Serializes the read-modify-write of the shared card store. `fileio.write_bytes`
+# already replaces the file atomically (temp file + rename); this lock keeps two
+# concurrent saves from losing each other's updates while they do so.
+_card_store_lock = threading.RLock()
 
 
 def hosted_calibration_error(name: str, model: str) -> str:
@@ -107,12 +111,21 @@ def _load_all() -> dict:
 
 
 def save_card(card: dict) -> Path:
-    p = _path()
-    data = _load_all()
-    data[card["key"]] = card
-    p.parent.mkdir(parents=True, exist_ok=True)
-    fileio.write_bytes(p, json.dumps(data, indent=1).encode("utf-8"))
-    return p
+    """Atomically persist one model card in the shared card store.
+
+    The whole read-modify-write runs under a process lock and the final bytes
+    are written through ``fileio.write_bytes`` (temp file + ``os.replace``), so
+    a concurrent Ask/setup never observes a half-written ``model_cards.json``.
+    """
+    if not isinstance(card, dict) or not str(card.get("key") or ""):
+        raise ValueError("model card must be a mapping with a non-empty key")
+    with _card_store_lock:
+        p = _path()
+        data = _load_all()
+        data[card["key"]] = card
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fileio.write_bytes(p, json.dumps(data, indent=1).encode("utf-8"))
+        return p
 
 
 def save_server_metadata(base_url: str, model: str, *, labels=None,
@@ -134,31 +147,32 @@ def save_server_metadata(base_url: str, model: str, *, labels=None,
         vision_flag = vision_from_labels(clean_labels)
     if clean_labels is None and not clean_recipe and vision_flag is None:
         return None
-    data = _load_all()
-    key = _metadata_key(base, mid)
-    existing = data.get(key)
-    card = dict(existing) if isinstance(existing, dict) else {
-        "version": CARD_VERSION,
-        "key": key,
-        "url": base,
-        "model": mid,
-        "metadata_only": True,
-    }
-    if clean_labels is not None:
-        card["labels"] = clean_labels
-    if clean_recipe is not None:
-        card["recipe"] = clean_recipe
-    if vision_flag is not None:
-        card["vision"] = vision_flag
-    card["metadata_updated_at"] = time.time()
-    data[key] = card
-    try:
-        p = _path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        fileio.write_bytes(p, json.dumps(data, indent=1).encode("utf-8"))
-    except OSError:
+    with _card_store_lock:
+        data = _load_all()
+        key = _metadata_key(base, mid)
+        existing = data.get(key)
+        card = dict(existing) if isinstance(existing, dict) else {
+            "version": CARD_VERSION,
+            "key": key,
+            "url": base,
+            "model": mid,
+            "metadata_only": True,
+        }
+        if clean_labels is not None:
+            card["labels"] = clean_labels
+        if clean_recipe is not None:
+            card["recipe"] = clean_recipe
+        if vision_flag is not None:
+            card["vision"] = vision_flag
+        card["metadata_updated_at"] = time.time()
+        data[key] = card
+        try:
+            p = _path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            fileio.write_bytes(p, json.dumps(data, indent=1).encode("utf-8"))
+        except OSError:
+            return card
         return card
-    return card
 
 
 def server_metadata_for(base_url: str, model: str) -> dict:
@@ -2305,8 +2319,20 @@ def _plain_wins(measured: dict, tc: float, js: float) -> bool:
     return abs(score - tc) < 1e-9 and adhere + 1e-9 >= js + _ARM_GAIN
 
 
-def choose(measured: dict, hosted: bool) -> dict:
-    """Card choices from the measurements."""
+def choose(measured: dict, hosted: bool, *, partial: bool = False) -> dict:
+    """Card choices from the measurements.
+
+    ``partial=True`` is used by the bounded first-use card: only scores that
+    were actually measured count toward ``overall`` and optional A/B arms are
+    never adopted against a deferred baseline.  The default (explicit
+    calibration) keeps the historical fixed-denominator formulas.
+    """
+    return _choose_impl(measured, hosted, partial=partial)
+
+
+def _choose_impl(measured: dict, hosted: bool, *, partial: bool) -> dict:
+    """Implementation of :func:`choose` with a ``partial`` mode for bounded
+    first-use cards."""
     tc = measured.get("tool_choice", 0.0)
     js = measured.get("json_ok", 0.0)
     ed = measured.get("edit_format", 0.0)
@@ -2314,15 +2340,32 @@ def choose(measured: dict, hosted: bool) -> dict:
     hon = measured.get("honesty", 0.0)
     needle = measured.get("needle", 0.0)
     cont = measured.get("continuation", 0.0)
-    if measured.get("needle_probed") is False:
+    if partial:
+        weighted = [("tool_choice", 2.0), ("json_ok", 1.0),
+                    ("edit_format", 2.0), ("instructions", 1.0),
+                    ("honesty", 1.0)]
+        if measured.get("needle") is not None:
+            weighted.append(("needle", 1.0))
+        present = [(k, w) for k, w in weighted if k in measured]
+        if present:
+            total_w = sum(w for _k, w in present)
+            overall = sum(w * float(measured[k]) for k, w in present) / total_w
+            measured["overall"] = round(overall, 2)
+        else:
+            overall = None
+            measured.pop("overall", None)
+    elif measured.get("needle_probed") is False:
         # ARCH-25: a --quick card never ran the long-context needle. Score
         # only the arms actually measured instead of crediting a fake 1.0
         # that inflated the overall (and the pack/verify choices with it).
         overall = (2 * tc + js + 2 * ed + ins + hon) / 7.0
+        measured["overall"] = round(overall, 2)
     else:
         overall = (2 * tc + js + 2 * ed + ins + hon + needle) / 8.0
-    measured["overall"] = round(overall, 2)
-    pack = "full" if overall >= 0.8 else "small" if overall >= 0.55 else "tiny"
+        measured["overall"] = round(overall, 2)
+    pack = ("full" if overall is not None and overall >= 0.8
+            else "small" if overall is not None and overall >= 0.55
+            else "tiny")
     # Small local windows cannot afford the ~3K-token "full" prompt pack (nor
     # "small" on a 4K window), even when the model scores well on short probes.
     ctx = int(measured.get("context_length") or 0)
@@ -2335,23 +2378,30 @@ def choose(measured: dict, hosted: bool) -> dict:
     # the right action with no loss of well-formed steps. The plain-word format
     # (arXiv:2611.17169) follows the same evidence gate against baseline JSON;
     # native wins the tie between the two arms.
-    native_wins = _arm_wins(measured, "native", tc, js)
-    if (not native_wins and measured.get("prefer_native_tools")
-            and measured.get("tool_choice_native") is not None
-            and measured.get("tool_choice_native", 0.0) + 1e-9 >= tc
-            and measured.get("json_ok_native", 0.0) + 1e-9 >= js):
-        native_wins = True
-    plain_wins = _plain_wins(measured, tc, js)
+    baseline_measured = ("tool_choice" in measured and "json_ok" in measured)
+    if partial and not baseline_measured:
+        native_wins = False
+        plain_wins = False
+    else:
+        native_wins = _arm_wins(measured, "native", tc, js)
+        if (not native_wins and measured.get("prefer_native_tools")
+                and measured.get("tool_choice_native") is not None
+                and measured.get("tool_choice_native", 0.0) + 1e-9 >= tc
+                and measured.get("json_ok_native", 0.0) + 1e-9 >= js):
+            native_wins = True
+        plain_wins = _plain_wins(measured, tc, js)
     tool_mode = ("native" if native_wins
                  else "plain" if plain_wins else "grammar")
     ch: dict = {"prompt_pack": pack,
                 "answer_mode": "auto" if cont >= 1.0 else "rebuild",
                 "tool_mode": tool_mode}
     # Reason-first steps follow the same rule: only when they measure better.
-    if _arm_wins(measured, "rf", tc, js):
+    if (not partial or baseline_measured) \
+            and _arm_wins(measured, "rf", tc, js):
         ch["step_reasoning_first"] = True
     # ...and so do worked examples in the first user turn.
-    if _arm_wins(measured, "fs", tc, js):
+    if (not partial or baseline_measured) \
+            and _arm_wins(measured, "fs", tc, js):
         ch["fewshot_steps"] = True
     # Fuzzy anchoring for weak edit-format cards: exact SEARCH quoting is the
     # skill they lack, so a near-miss may still anchor. Gated on the repeated
@@ -2362,7 +2412,7 @@ def choose(measured: dict, hosted: bool) -> dict:
     # The models that cannot hold a large multi-file patch get one verified
     # symbol hunk at a time. A card may enable the microloop explicitly; an
     # explicit user value still wins in `apply()`.
-    if ed < 1.0 or overall < 0.8:
+    if ed < 1.0 or overall is None or overall < 0.8:
         ch["incremental_edit_loop"] = True
     # The anchor-first brief wins when it measures clearly better at producing
     # correctly-anchored edits than the quote-first brief, and structured mode
@@ -2382,6 +2432,10 @@ def choose(measured: dict, hosted: bool) -> dict:
         anchor = measured.get("edit_format_anchor", 0.0)
         structured = None
         gain = _ARM_GAIN
+    if partial and "edit_format" not in measured:
+        # Never compare an optional edit arm against a deferred quote baseline.
+        structured = None
+        anchor = 0.0
     if structured is not None and structured - quote + 1e-9 >= gain \
             and structured >= anchor - 1e-9:
         ch["edit_mode"] = "structured"
@@ -2394,13 +2448,17 @@ def choose(measured: dict, hosted: bool) -> dict:
     # fine, both broken, a server that rejects the thinking switch) leaves
     # the user's setting alone. With repeats these are fractions (share of
     # runs where the arm was usable), so "decisive" means a majority.
-    if measured.get("thinking_on_ok", 1.0) < 0.5 \
+    thinking_measured = ("thinking_on_ok" in measured
+                         and "thinking_off_ok" in measured)
+    if (not partial or thinking_measured) \
+            and measured.get("thinking_on_ok", 1.0) < 0.5 \
             and measured.get("thinking_off_ok", 0.0) >= 0.5:
         ch["disable_thinking"] = True
         # ARCH-25: the canonical knob is thinking_level; disable_thinking
         # stays alongside it for legacy readers (scorecard, old configs).
         ch["thinking_level"] = "off"
-    elif measured.get("thinking_on_ok", 0.0) >= 0.5 \
+    elif (not partial or thinking_measured) \
+            and measured.get("thinking_on_ok", 0.0) >= 0.5 \
             and measured.get("thinking_off_ok", 1.0) < 0.5:
         # The mirror verdict: thinking-on usable, thinking-off broken.
         ch["thinking_level"] = "on"
@@ -2424,12 +2482,16 @@ def choose(measured: dict, hosted: bool) -> dict:
         ch["execution_mode"] = "interleaved"
     else:
         ch["execution_mode"] = "two_phase"
+    decision_score = overall if overall is not None else 0.0
     if not hosted:
-        ch["best_of"] = 2 if overall < 0.5 else 1
-        ch["fold_tail_steps"] = 2 if overall < 0.55 else 3 if overall < 0.8 else 5
-    ch["verify_answer"] = "full" if overall < 0.6 else "deterministic"
+        ch["best_of"] = 2 if decision_score < 0.5 else 1
+        ch["fold_tail_steps"] = (2 if decision_score < 0.55
+                                 else 3 if decision_score < 0.8 else 5)
+    ch["verify_answer"] = ("full" if decision_score < 0.6
+                           else "deterministic")
     # weaker models do better on one change per context window
-    ch["plan_threshold"] = 2 if overall < 0.55 else 3 if overall < 0.8 else 0
+    ch["plan_threshold"] = (2 if decision_score < 0.55
+                            else 3 if decision_score < 0.8 else 0)
     # Specialty tags for specialist routing, computed by calibrate() from
     # the name heuristics, the architecture library and the micro-probes.
     if measured.get("specialties"):
@@ -2541,6 +2603,252 @@ def _calibration_server_metadata(cfg, info: dict | None = None, *,
     if isinstance(vision, bool):
         out["vision"] = vision
     return out
+
+
+# ------------------------------------------- bounded first-use calibration
+DEFAULT_FIRST_USE_BUDGET_SECONDS = 75.0
+
+
+class _ProbeDeferred(Exception):
+    """Internal signal: the bounded calibration deadline is exhausted.
+
+    Deliberately not an ``LLMError`` so probes that catch LLM errors around
+    individual calls do not turn a budget stop into a fabricated 0.0 score;
+    the bounded runner catches it and records the probe as ``deferred``.
+    """
+
+
+class _CalibrationBudget:
+    """A monotonic time budget for the bounded first-use calibration path.
+
+    Calls are admitted only while enough time remains for an estimated call
+    plus retry headroom.  The estimate starts from a small constant and tracks
+    the observed per-call latency, so warmup/slow-model costs and probe
+    retries are paid out of the same deadline instead of being ignored.
+    """
+
+    DEFAULT_CALL_SECONDS = 0.25
+    RETRY_FACTOR = 1.5
+
+    def __init__(self, *, enabled: bool = False, seconds: float | None = None,
+                 deadline: float | None = None):
+        self.enabled = bool(enabled)
+        self.started = time.monotonic()
+        self.seconds = None
+        self.deadline: float | None = None
+        now = self.started
+        if deadline is not None:
+            try:
+                raw = float(deadline)
+            except (TypeError, ValueError):
+                raw = now
+            # Accept either a monotonic timestamp or an epoch timestamp.
+            if raw > 1e11:
+                raw = now + (raw - time.time())
+            self.deadline = raw
+        if seconds is not None:
+            try:
+                secs = max(0.0, float(seconds))
+            except (TypeError, ValueError):
+                secs = 0.0
+            self.seconds = secs
+            rel_deadline = now + secs
+            self.deadline = (rel_deadline if self.deadline is None
+                             else min(self.deadline, rel_deadline))
+        if self.enabled and self.deadline is None:
+            self.seconds = DEFAULT_FIRST_USE_BUDGET_SECONDS
+            self.deadline = now + self.seconds
+        if self.enabled and self.seconds is None and self.deadline is not None:
+            self.seconds = max(0.0, self.deadline - now)
+        self._call_total = 0.0
+        self._call_count = 0
+
+    def remaining(self) -> float | None:
+        if not self.enabled or self.deadline is None:
+            return None
+        return max(0.0, self.deadline - time.monotonic())
+
+    def observe_call(self, seconds: float) -> None:
+        try:
+            secs = max(0.0, float(seconds))
+        except (TypeError, ValueError):
+            secs = 0.0
+        self._call_total += secs
+        self._call_count += 1
+
+    def estimate_call(self) -> float:
+        if self._call_count > 0:
+            return max(0.001, self._call_total / self._call_count)
+        return self.DEFAULT_CALL_SECONDS
+
+    def can_start_call(self) -> bool:
+        if not self.enabled:
+            return True
+        rem = self.remaining()
+        if rem is None:
+            return True
+        need = max(0.01, self.estimate_call() * self.RETRY_FACTOR)
+        return rem >= need
+
+    def can_start_probe(self, calls: int = 1) -> bool:
+        if not self.enabled:
+            return True
+        rem = self.remaining()
+        if rem is None:
+            return True
+        need = max(0.01, self.estimate_call() * max(1, int(calls))
+                   * self.RETRY_FACTOR)
+        return rem >= need
+
+
+class _ProbeTracker:
+    """Transparent client proxy that enforces a calibration budget and records
+    per-probe call outcomes (used to separate measured from unavailable)."""
+
+    _CALL_NAMES = frozenset({"chat", "chat_json", "complete_once",
+                             "embed", "model_info"})
+
+    def __init__(self, client, budget: _CalibrationBudget):
+        object.__setattr__(self, "_client", client)
+        object.__setattr__(self, "_budget", budget)
+        object.__setattr__(self, "_tracker_calls", 0)
+        object.__setattr__(self, "_tracker_successes", 0)
+        object.__setattr__(self, "_tracker_failures", 0)
+        object.__setattr__(self, "_tracker_deferred", False)
+        object.__setattr__(self, "_tracker_last_error", "")
+        object.__setattr__(self, "_tracker_reason", "")
+
+    def begin(self) -> None:
+        self._tracker_calls = 0
+        self._tracker_successes = 0
+        self._tracker_failures = 0
+        self._tracker_deferred = False
+        self._tracker_last_error = ""
+        self._tracker_reason = ""
+
+    def stats(self) -> dict:
+        return {"calls": self._tracker_calls,
+                "successes": self._tracker_successes,
+                "failures": self._tracker_failures,
+                "deferred": self._tracker_deferred,
+                "last_error": self._tracker_last_error,
+                "reason": self._tracker_reason}
+
+    def __getattr__(self, name):
+        client = object.__getattribute__(self, "_client")
+        attr = getattr(client, name)
+        if name in self._CALL_NAMES and callable(attr):
+            def _wrapped(*args, **kwargs):
+                return self._call(name, attr, *args, **kwargs)
+            return _wrapped
+        return attr
+
+    def __setattr__(self, name, value):
+        if name in ("_client", "_budget") or name.startswith("_tracker_"):
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._client, name, value)
+
+    def _call(self, name, fn, *args, **kwargs):
+        budget = self._budget
+        if not budget.can_start_call():
+            self._tracker_deferred = True
+            self._tracker_reason = (f"calibration budget exhausted before "
+                                    f"{name}")
+            raise _ProbeDeferred(self._tracker_reason)
+        started = time.monotonic()
+        self._tracker_calls += 1
+        try:
+            out = fn(*args, **kwargs)
+        except BaseException as exc:
+            budget.observe_call(time.monotonic() - started)
+            self._tracker_failures += 1
+            self._tracker_last_error = (f"{type(exc).__name__}: "
+                                        f"{str(exc).splitlines()[0][:120]}")
+            raise
+        else:
+            budget.observe_call(time.monotonic() - started)
+            self._tracker_successes += 1
+            return out
+
+
+_CALIBRATION_PROBE_KEYS: dict[str, tuple[str, ...]] = {
+    "tool_choice": ("tool_choice", "json_ok"),
+    "tool_choice_native": ("tool_choice_native", "json_ok_native",
+                           "interleaved_ok"),
+    "tool_choice_rf": ("tool_choice_rf", "json_ok_rf"),
+    "tool_choice_fs": ("tool_choice_fs", "json_ok_fs"),
+    "tool_choice_plain": ("tool_choice_plain", "json_ok_plain"),
+    "edit_format": ("edit_format",),
+    "edit_format_anchor": ("edit_format_anchor",),
+    "edit_format_structured": ("edit_format_structured",),
+    "instructions": ("instructions",),
+    "honesty": ("honesty",),
+    "file_creation_honesty": ("file_creation_honesty",),
+    "missing_file_honesty": ("missing_file_honesty",),
+    "continuation": ("continuation",),
+    "thinking": ("thinking_on_ok", "thinking_off_ok"),
+    "thinking_control": ("thinking_control",),
+    "frontend_ui": ("frontend_ui",),
+    "graphics_3d_svg": ("graphics_3d_svg", "svg_ui"),
+    "coding_logic": ("coding_logic",),
+    "general_use": ("general_use",),
+    "math_algo": ("math_algo",),
+    "translation": ("translation",),
+    "sql_data": ("sql_data",),
+    "testing_qa": ("testing_qa",),
+    "orchestrator_plan": ("orchestrator_plan",),
+    "needle": ("needle",),
+    "capabilities": ("capabilities",),
+    "timing_prefill_decode": ("prefill_tok_per_s", "decode_tok_per_s"),
+    "timing_kv_cache": ("kv_cache_hit_ok",),
+    "model_info": ("model_info",),
+    "server_metadata": ("server_metadata",),
+}
+
+
+def _provenance_from_records(records: dict, *, source: str, mode: str,
+                             bounded: bool, budget_seconds,
+                             elapsed_seconds: float) -> tuple[dict, dict]:
+    """Build the card's provenance block and flat metric->status map."""
+    probes: dict = {}
+    statuses: dict[str, str] = {}
+    for name, rec in records.items():
+        entry = dict(rec)
+        probes[name] = entry
+        for key in entry.get("keys") or _CALIBRATION_PROBE_KEYS.get(name, ()):
+            statuses[str(key)] = str(entry.get("status") or "unavailable")
+    measured_keys = sorted(k for k, v in statuses.items() if v == "measured")
+    unavailable_keys = sorted(k for k, v in statuses.items()
+                              if v == "unavailable")
+    deferred_keys = sorted(k for k, v in statuses.items() if v == "deferred")
+    measured_probes = sorted(n for n, r in probes.items()
+                             if r.get("status") == "measured")
+    unavailable_probes = sorted(n for n, r in probes.items()
+                                if r.get("status") == "unavailable")
+    deferred_probes = sorted(n for n, r in probes.items()
+                             if r.get("status") == "deferred")
+    status = ("partial" if (deferred_keys or unavailable_keys)
+              else "measured")
+    prov = {
+        "schema": 1,
+        "source": str(source or "explicit_calibration"),
+        "mode": str(mode),
+        "bounded": bool(bounded),
+        "budget_seconds": (round(float(budget_seconds), 3)
+                           if budget_seconds is not None else None),
+        "elapsed_seconds": round(max(0.0, float(elapsed_seconds)), 3),
+        "status": status,
+        "probes": probes,
+        "measurements": dict(sorted(statuses.items())),
+        "measured": measured_keys,
+        "unavailable": unavailable_keys,
+        "deferred": deferred_keys,
+        "measured_probes": measured_probes,
+        "unavailable_probes": unavailable_probes,
+        "deferred_probes": deferred_probes,
+    }
+    return prov, dict(sorted(statuses.items()))
 
 
 def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None) -> dict:
@@ -2660,13 +2968,25 @@ def calibrate_image_model(cfg, verbose: bool = True, cancel_event=None) -> dict:
 
 
 def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
-              repeats: int | None = None, cancel_event=None) -> dict:
+              repeats: int | None = None, cancel_event=None, *,
+              budget_seconds: float | None = None,
+              max_seconds: float | None = None,
+              deadline: float | None = None,
+              bounded: bool | None = None,
+              source: str | None = None) -> dict:
     """Run the suite and return the card (not saved; see `save_card`).
 
     Each skill probe runs `repeats` times (default 3, or 1 for `quick`) so the
     card records a mean and spread instead of one noisy sample; `choose()`
     reads the means. A set `cancel_event` (or the client's) aborts between
-    probes so Stop never waits out the whole suite."""
+    probes so Stop never waits out the whole suite.
+
+    Passing ``budget_seconds`` / ``max_seconds`` / ``deadline`` (or
+    ``bounded=True``) selects the bounded first-use path used by the setup
+    wizard: probes are prioritized, admitted against one monotonic deadline
+    including retry headroom, and every probe is recorded as ``measured``,
+    ``unavailable`` or ``deferred`` in the card's provenance.  Calling without
+    a budget keeps the full explicit calibration behavior unchanged."""
     from .config import _endpoint_is_local, is_hosted, is_local_moe
 
     cancel_event = (cancel_event if cancel_event is not None
@@ -2678,6 +2998,19 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
     if imagegen.profile_is_image_model(cfg):
         return calibrate_image_model(cfg, verbose=verbose,
                                      cancel_event=cancel_event)
+
+    bounded_requested = (
+        bool(bounded)
+        or budget_seconds is not None
+        or max_seconds is not None
+        or deadline is not None
+    )
+    if bounded_requested:
+        secs = budget_seconds if budget_seconds is not None else max_seconds
+        return _calibrate_bounded(
+            client, cfg, verbose=verbose, quick=quick, repeats=repeats,
+            budget_seconds=secs, deadline=deadline,
+            source=source or "setup_first_use", cancel_event=cancel_event)
 
     if repeats is None:
         repeats = 1 if quick else 3
@@ -3175,7 +3508,671 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
             cfg, info=info, thinking=thinking_fields or None)
     except Exception:
         pass
+    # Explicit calibration records the same per-probe provenance vocabulary
+    # as the bounded path, with every attempted probe marked measured (or
+    # unavailable when its metric was not produced) and quick-mode skips
+    # marked deferred instead of pretending they scored zero.
+    records: dict = {}
+    for probe_name, keys in _CALIBRATION_PROBE_KEYS.items():
+        present = [k for k in keys if k in measured]
+        if probe_name in ("needle", "capabilities") and quick:
+            rec = {"status": "deferred", "keys": list(keys),
+                   "reason": ("quick calibration skips the long-context "
+                              "needle" if probe_name == "needle"
+                              else "quick calibration skips capabilities"),
+                   "seconds": 0.0}
+        elif present:
+            rec = {"status": "measured", "keys": list(keys),
+                   "reason": "", "seconds": 0.0}
+        else:
+            rec = {"status": "unavailable", "keys": list(keys),
+                   "reason": "probe did not produce a measurement",
+                   "seconds": 0.0}
+        records[probe_name] = rec
+    records["model_info"] = {
+        "status": "measured" if info else "unavailable",
+        "keys": list(_CALIBRATION_PROBE_KEYS["model_info"]),
+        "reason": "" if info else "server metadata unavailable",
+        "seconds": 0.0,
+    }
+    records["server_metadata"] = {
+        "status": "measured", "keys": [],
+        "reason": "", "seconds": 0.0,
+    }
+    prov, metric_status = _provenance_from_records(
+        records, source=source or "explicit_calibration",
+        mode="quick" if quick else "full", bounded=False,
+        budget_seconds=None,
+        elapsed_seconds=float(card.get("seconds") or 0.0))
+    card["provenance"] = prov
+    card["probe_status"] = metric_status
     return card
+
+
+def _calibrate_bounded(client, cfg, *, verbose: bool = False,
+                       quick: bool = True, repeats: int | None = None,
+                       budget_seconds: float | None = None,
+                       deadline: float | None = None,
+                       source: str = "setup_first_use",
+                       cancel_event=None) -> dict:
+    """Bounded first-use calibration used by the setup wizard.
+
+    Runs the probes that fit inside one monotonic deadline (priority ordered,
+    with retry headroom and warmup already paid out of the same budget) and
+    returns a valid card even when some probes are deferred or unavailable.
+    Skipped probes never get invented scores: their metric keys stay absent
+    from ``measured`` and their status is recorded in ``provenance``.
+    """
+    from .config import _endpoint_is_local, is_hosted, is_local_moe
+    from .llm import CancelledError
+
+    cancel_event = (cancel_event if cancel_event is not None
+                    else getattr(client, "cancel_event", None))
+    if budget_seconds is None and deadline is None:
+        budget_seconds = DEFAULT_FIRST_USE_BUDGET_SECONDS
+    budget = _CalibrationBudget(enabled=True, seconds=budget_seconds,
+                                deadline=deadline)
+    tracker = _ProbeTracker(client, budget)
+
+    def say(msg: str) -> None:
+        if verbose:
+            print(msg)
+
+    t0 = time.time()
+    say(f"Calibrating '{cfg.model}' at {cfg.base_url} ...")
+    measured: dict = {}
+    notes: list[str] = []
+    priority_notes: list[str] = []
+    specialty_notes: list[str] = []
+    struct_notes: list[str] = []
+    cont_notes: list[str] = []
+    thinking_notes: list[str] = []
+    honesty_notes: list[str] = []
+    file_creation_notes: list[str] = []
+    missing_file_notes: list[str] = []
+    records: dict = {}
+    before = dict(getattr(client, "stats", {}) or {})
+
+    def record(name: str, status: str, *, keys=None, reason: str = "",
+               seconds: float = 0.0, stats: dict | None = None) -> None:
+        keys = tuple(keys if keys is not None
+                     else _CALIBRATION_PROBE_KEYS.get(name, (name,)))
+        stats = stats or {}
+        records[name] = {
+            "status": str(status),
+            "keys": list(keys),
+            "reason": str(reason or "")[:240],
+            "seconds": round(max(0.0, float(seconds or 0.0)), 3),
+            "calls": int(stats.get("calls", 0) or 0),
+            "successes": int(stats.get("successes", 0) or 0),
+            "failures": int(stats.get("failures", 0) or 0),
+            "source": str(source or "setup_first_use"),
+        }
+
+    def run_probe(name: str, fn, *, keys=None, calls: int = 1,
+                  allow_no_calls: bool = False):
+        keys = tuple(keys if keys is not None
+                     else _CALIBRATION_PROBE_KEYS.get(name, (name,)))
+        if not budget.can_start_probe(calls):
+            record(name, "deferred", keys=keys,
+                   reason="calibration budget exhausted before probe")
+            return None
+        started = time.monotonic()
+        tracker.begin()
+        try:
+            result = fn(tracker)
+        except _ProbeDeferred as exc:
+            record(name, "deferred", keys=keys,
+                   reason=str(exc) or "calibration budget exhausted",
+                   seconds=time.monotonic() - started,
+                   stats=tracker.stats())
+            return None
+        except CancelledError:
+            raise
+        except Exception as exc:
+            first = str(exc).splitlines()[0][:160] if str(exc) else ""
+            record(name, "unavailable", keys=keys,
+                   reason=f"{type(exc).__name__}: {first}",
+                   seconds=time.monotonic() - started,
+                   stats=tracker.stats())
+            return None
+        stats = tracker.stats()
+        elapsed = time.monotonic() - started
+        if stats.get("deferred"):
+            record(name, "deferred", keys=keys,
+                   reason=stats.get("reason") or "calibration budget exhausted",
+                   seconds=elapsed, stats=stats)
+            return None
+        if not allow_no_calls and int(stats.get("successes", 0) or 0) <= 0:
+            reason = stats.get("last_error") or "probe made no successful call"
+            record(name, "unavailable", keys=keys, reason=reason,
+                   seconds=elapsed, stats=stats)
+            return None
+        record(name, "measured", keys=keys, seconds=elapsed, stats=stats)
+        return result
+
+    def store_one(name: str, value) -> None:
+        try:
+            _store(measured, name, [value])
+        except (TypeError, ValueError):
+            measured.pop(name, None)
+
+    saved_probe_ctx = int(getattr(cfg, "context_tokens", 8192) or 8192)
+    guarded_cfgs = []
+    seen_ids: set[int] = set()
+    for obj in (cfg, getattr(client, "cfg", None)):
+        if obj is None or id(obj) in seen_ids:
+            continue
+        seen_ids.add(id(obj))
+        try:
+            had_deadline = hasattr(obj, "_task_deadline")
+            old_deadline = getattr(obj, "_task_deadline", None)
+            guarded_cfgs.append((obj, had_deadline, old_deadline))
+            obj._task_deadline = budget.deadline
+        except Exception:
+            pass
+
+    try:
+        info = {}
+        raw_info = run_probe("model_info",
+                             lambda p: (p.model_info() or {}), calls=1)
+        if isinstance(raw_info, dict):
+            info = raw_info
+        if "model_info" in records and not info \
+                and records["model_info"].get("status") == "measured":
+            records["model_info"]["status"] = "unavailable"
+            records["model_info"]["reason"] = "empty server metadata"
+
+        hosted = is_hosted(cfg) and not _endpoint_is_local(
+            str(getattr(cfg, "base_url", "") or ""),
+            str(getattr(cfg, "provider", "") or ""))
+        remaining = budget.remaining()
+        fetch_meta = not hosted and (remaining is None or remaining > 1.0)
+        calibration_meta = _calibration_server_metadata(
+            cfg, info, fetch=fetch_meta, timeout=0.5)
+        if fetch_meta or hosted:
+            record("server_metadata", "measured", keys=(),
+                   reason="")
+        else:
+            record("server_metadata", "deferred", keys=(),
+                   reason="calibration budget exhausted before metadata fetch")
+
+        from . import model_catalog
+        allow_hf = model_catalog.catalog_enabled(cfg)
+        arch = None if hosted else arch_defaults.match_arch(
+            cfg.model, info=info, allow_hf_lookup=allow_hf, cfg=cfg)
+        local_moe = not hosted and is_local_moe(cfg)
+        arch_ctx = 0
+        if arch is not None:
+            arch_ctx = arch_defaults.arch_context_tokens(
+                arch, info, int(getattr(cfg, "vram_gb", 0) or 0),
+                int(info.get("size_bytes") or 0),
+                is_local_moe=local_moe,
+                k_cache_quant=str(getattr(cfg, "k_cache_quant", "") or ""),
+                v_cache_quant=str(getattr(cfg, "v_cache_quant", "") or ""),
+                kv_cache_bytes_per_token=int(
+                    getattr(cfg, "kv_cache_bytes_per_token", 0) or 0))
+            say(f"  architecture     {arch['family']} "
+                f"(recommended window {arch_ctx:,})")
+        final_ctx = arch_ctx
+        cfg.context_tokens = max(saved_probe_ctx, arch_ctx)
+        prefer_native = bool(arch and arch.get("prefer_native_tools")
+                             and hasattr(client, "native_override"))
+        if prefer_native:
+            measured["prefer_native_tools"] = True
+
+        def _cancel_check() -> None:
+            if cancel_event is not None and getattr(
+                    cancel_event, "is_set", lambda: False)():
+                raise CancelledError("calibration cancelled (Stop pressed)")
+
+        def _cancelable(fn):
+            def _inner(p):
+                _cancel_check()
+                return fn(p)
+            return _inner
+
+        # --- core probes (cheap and high-signal for first-edit reliability)
+        res = run_probe("instructions",
+                        _cancelable(lambda p: _t_instructions(p, cfg)),
+                        calls=1)
+        if res:
+            score, n = res
+            store_one("instructions", score)
+            notes += n
+            say(f"  instructions     {measured['instructions']:>4.0%}")
+
+        res = run_probe("continuation",
+                        _cancelable(lambda p: _t_continuation(p, cfg)),
+                        calls=1)
+        if res:
+            score, n = res
+            store_one("continuation", score)
+            cont_notes = list(n)
+            notes += n
+            say(f"  continuation     {measured['continuation']:>4.0%}")
+
+        res = run_probe("thinking",
+                        _cancelable(lambda p: _t_thinking(p, cfg)),
+                        calls=3)
+        if res:
+            on_ok, off_ok, n = res
+            store_one("thinking_on_ok", on_ok)
+            store_one("thinking_off_ok", off_ok)
+            thinking_notes = list(n)
+            notes += n
+            say(f"  thinking A/B     on: {measured['thinking_on_ok']:.0%} "
+                f"usable, off: {measured['thinking_off_ok']:.0%} usable")
+
+        res = run_probe("honesty",
+                        _cancelable(lambda p: _t_honesty(p, cfg)),
+                        calls=4)
+        if res:
+            score, n = res
+            store_one("honesty", score)
+            honesty_notes = list(n)
+            notes += n
+            say(f"  honesty          {measured['honesty']:>4.0%}")
+
+        res = run_probe("edit_format",
+                        _cancelable(lambda p: _t_edit_format(p, cfg)),
+                        calls=5)
+        if res:
+            score, n = res
+            store_one("edit_format", score)
+            notes += n
+            say(f"  edit format      {measured['edit_format']:>4.0%}")
+
+        res = run_probe("tool_choice",
+                        _cancelable(lambda p: _t_tool_choice(p, cfg)),
+                        calls=10)
+        if res:
+            acc, js, n = res
+            store_one("tool_choice", acc)
+            store_one("json_ok", js)
+            notes += n
+            say(f"  tool choice      {measured['tool_choice']:>4.0%}   "
+                f"JSON adherence {measured['json_ok']:.0%}")
+
+        res = run_probe("file_creation_honesty",
+                        _cancelable(lambda p: _t_file_creation_honesty(p, cfg)),
+                        calls=2)
+        if res:
+            score, n = res
+            store_one("file_creation_honesty", score)
+            file_creation_notes = list(n)
+            notes += n
+            say(f"  file-creation honesty  "
+                f"{measured['file_creation_honesty']:>4.0%}")
+
+        res = run_probe("missing_file_honesty",
+                        _cancelable(lambda p: _t_missing_file_honesty(p, cfg)),
+                        calls=2)
+        if res:
+            score, n = res
+            store_one("missing_file_honesty", score)
+            missing_file_notes = list(n)
+            notes += n
+            say(f"  missing-file honesty   "
+                f"{measured['missing_file_honesty']:>4.0%}")
+
+        # --- timing probes (best effort; a server without timings is
+        # unavailable, never a fabricated zero)
+        saved_ctx = int(getattr(cfg, "context_tokens", 8192) or 8192)
+        cfg.context_tokens = max(saved_ctx, arch_ctx)
+        speed_msgs = [
+            {"role": "user", "content":
+             _MICRO_SPEED_TEXT
+             + "\n\nSummarize the snippet in one sentence."}]
+        t1: dict = {}
+
+        def _speed_probe(p):
+            _micro_chat(p, speed_msgs, 64)
+            return _micro_timing(p)
+
+        res = run_probe("timing_prefill_decode", _speed_probe, calls=1)
+        if res:
+            t1 = res if isinstance(res, dict) else {}
+            prefill, decode = _micro_speeds(t1) if t1 else (0.0, 0.0)
+            if prefill > 0:
+                store_one("prefill_tok_per_s", prefill)
+            if decode > 0:
+                store_one("decode_tok_per_s", decode)
+            if prefill <= 0 and decode <= 0:
+                records["timing_prefill_decode"].update({
+                    "status": "unavailable",
+                    "reason": "server did not report timing data"})
+            else:
+                say(f"  timing probe     prefill {prefill:.0f} tok/s, "
+                    f"decode {decode:.1f} tok/s")
+
+        if t1:
+            def _kv_probe(p):
+                _micro_chat(p, speed_msgs
+                            + [{"role": "assistant", "content": "OK."},
+                               {"role": "user", "content":
+                                "Reply with the single word OK."}], 8)
+                return _micro_timing(p)
+            res = run_probe("timing_kv_cache", _kv_probe, calls=1)
+            if res:
+                hit = _micro_kv_hit(t1, res if isinstance(res, dict) else {})
+                if hit is not None:
+                    store_one("kv_cache_hit_ok", hit)
+                else:
+                    records["timing_kv_cache"].update({
+                        "status": "unavailable",
+                        "reason": "server did not report timing data"})
+        else:
+            record("timing_kv_cache", "deferred", keys=(
+                "kv_cache_hit_ok",),
+                reason="prefill/decode timing was not measured")
+        cfg.context_tokens = saved_ctx
+
+        # --- optional edit arms and tool-choice arms, only if budget allows
+        res = run_probe("edit_format_anchor",
+                        _cancelable(lambda p: _t_edit_format(p, cfg, True)),
+                        calls=5)
+        if res:
+            score, n = res
+            store_one("edit_format_anchor", score)
+            notes += [f"edit-anchor: {x}" for x in n[:3]]
+            say(f"  edit format, anchor-first  "
+                f"{measured['edit_format_anchor']:>4.0%}")
+
+        res = run_probe("edit_format_structured",
+                        _cancelable(lambda p: _t_edit_format_structured(p, cfg)),
+                        calls=5)
+        if res:
+            score, n = res
+            store_one("edit_format_structured", score)
+            struct_notes = list(n)
+            if n:
+                say(f"  edit-structured note: {n[0][:80]}")
+            say(f"  edit format, structured  "
+                f"{measured['edit_format_structured']:>4.0%}")
+
+        if all(k in measured for k in (
+                "edit_format", "edit_format_anchor",
+                "edit_format_structured")):
+            measured["edit_mode_scores"] = {
+                "quote": measured.get("edit_format", 0.0),
+                "anchor": measured.get("edit_format_anchor", 0.0),
+                "structured": measured.get("edit_format_structured", 0.0),
+            }
+
+        res = run_probe("tool_choice_plain",
+                        _cancelable(lambda p: _t_tool_choice_plain(p, cfg)),
+                        calls=10)
+        if res:
+            acc, js, n = res
+            store_one("tool_choice_plain", acc)
+            store_one("json_ok_plain", js)
+            notes += [f"plain-word: {x}" for x in n[:3]]
+            say(f"  tool choice, plain-word format  "
+                f"{measured['tool_choice_plain']:>4.0%}   "
+                f"adherence {measured['json_ok_plain']:.0%}")
+
+        def _native_probe(p):
+            p.native_override = True
+            try:
+                acc, js, n = _t_tool_choice(p, cfg)
+                native_ran = getattr(p, "_native_ok", None) is not False
+            finally:
+                p.native_override = None
+            if not native_ran:
+                raise RuntimeError("server rejected native tool calls")
+            return acc, js, n
+
+        res = run_probe("tool_choice_native", _cancelable(_native_probe),
+                        calls=10)
+        if res:
+            acc, js, n = res
+            store_one("tool_choice_native", acc)
+            store_one("json_ok_native", js)
+            if "interleaved_ok" not in measured:
+                measured["interleaved_ok"] = bool(acc >= 0.5)
+            notes += [f"native: {x}" for x in n[:3]]
+            say(f"  tool choice, native tool calls  "
+                f"{measured['tool_choice_native']:>4.0%}   "
+                f"adherence {measured['json_ok_native']:.0%}")
+
+        res = run_probe("tool_choice_rf",
+                        _cancelable(lambda p: _t_tool_choice(p, cfg, True)),
+                        calls=10)
+        if res:
+            acc, js, n = res
+            store_one("tool_choice_rf", acc)
+            store_one("json_ok_rf", js)
+            notes += [f"reason-first: {x}" for x in n[:3]]
+            say(f"  tool choice, reasoning first    "
+                f"{measured['tool_choice_rf']:>4.0%}   "
+                f"adherence {measured['json_ok_rf']:.0%}")
+
+        res = run_probe("tool_choice_fs",
+                        _cancelable(lambda p: _t_tool_choice(
+                            p, cfg, False, True)),
+                        calls=10)
+        if res:
+            acc, js, n = res
+            store_one("tool_choice_fs", acc)
+            store_one("json_ok_fs", js)
+            notes += [f"few-shot: {x}" for x in n[:3]]
+            say(f"  tool choice, worked examples    "
+                f"{measured['tool_choice_fs']:>4.0%}   "
+                f"adherence {measured['json_ok_fs']:.0%}")
+
+        # --- specialty micro-probes (one call each, low priority)
+        for probe, key in ((_t_frontend_ui, "frontend_ui"),
+                           (_t_3d_graphics_svg, "graphics_3d_svg"),
+                           (_t_coding_logic, "coding_logic"),
+                           (_t_general_use, "general_use"),
+                           (_t_math_algo, "math_algo"),
+                           (_t_translation, "translation"),
+                           (_t_sql_data, "sql_data"),
+                           (_t_testing_qa, "testing_qa"),
+                           (_t_orchestrator_plan, "orchestrator_plan")):
+            res = run_probe(
+                key, _cancelable(lambda p, pr=probe: pr(p, cfg)),
+                keys=(key, "svg_ui") if key == "graphics_3d_svg" else (key,),
+                calls=1)
+            if res:
+                score, pn = res
+                store_one(key, score)
+                if key == "graphics_3d_svg":
+                    measured["svg_ui"] = measured[key]
+                specialty_notes += pn
+
+        measured["specialties"] = specialty_tags_from_measurements(
+            cfg.model, measured,
+            arch_tags=arch["specialties"] if arch is not None else ())
+        say("  specialties      " + ", ".join(measured["specialties"]))
+
+        # Deliberately deferred first-use probes: no client calls, no fake
+        # scores; explicit calibration remains the place that measures them.
+        record("thinking_control", "deferred",
+               keys=_CALIBRATION_PROBE_KEYS["thinking_control"],
+               reason=("deferred in bounded first-use calibration; run "
+                       "explicit calibration for thinking control"))
+        measured["needle_probed"] = False
+        record("needle", "deferred",
+               keys=_CALIBRATION_PROBE_KEYS["needle"],
+               reason=("long-context needle deferred in bounded first-use "
+                       "calibration; run explicit calibration"))
+        record("capabilities", "deferred",
+               keys=_CALIBRATION_PROBE_KEYS["capabilities"],
+               reason=("capabilities deferred in bounded first-use "
+                       "calibration; run explicit calibration"))
+    finally:
+        try:
+            cfg.context_tokens = saved_probe_ctx
+        except Exception:
+            pass
+        for obj, had_deadline, old_deadline in guarded_cfgs:
+            try:
+                if had_deadline:
+                    obj._task_deadline = old_deadline
+                else:
+                    delattr(obj, "_task_deadline")
+            except Exception:
+                pass
+
+    # Metadata is measured/known, not a skill score.
+    if info.get("size_bytes"):
+        measured["size_bytes"] = int(info["size_bytes"])
+    if info.get("context_length"):
+        measured["context_length"] = int(info["context_length"])
+    size_bytes = int(info.get("size_bytes")
+                     or getattr(cfg, "model_size_bytes", 0) or 0)
+    if size_bytes > 0:
+        measured.setdefault("size_bytes", size_bytes)
+        try:
+            from . import profiler, tiers
+            name_total, _na, _nm = profiler._parse_params_from_name(
+                str(getattr(cfg, "model", "") or ""))
+            if name_total <= 0:
+                quant = profiler._quant_from_name(
+                    str(getattr(cfg, "model", "") or "")) \
+                    or str(getattr(cfg, "model_quant", "") or "")
+                inferred = tiers.params_from_size_bytes(size_bytes, quant)
+                if inferred > 0:
+                    measured["inferred_params_b"] = inferred
+                    measured["inferred_tier"] = tiers._legacy_tier_from_total(
+                        inferred)
+        except Exception:
+            pass
+    try:
+        cpt = float(getattr(client, "chars_per_token", 0) or 0)
+    except Exception:
+        cpt = 0.0
+    if cpt > 0:
+        measured["chars_per_token"] = round(cpt, 2)
+    try:
+        after = dict(getattr(client, "stats", {}) or {})
+        comp_tokens = (after.get("completion_tokens", 0)
+                       - before.get("completion_tokens", 0))
+        gen_secs = after.get("seconds", 0.0) - before.get("seconds", 0.0)
+        if gen_secs and comp_tokens > 0:
+            measured["tok_per_s"] = round(comp_tokens / gen_secs, 1)
+    except Exception:
+        pass
+
+    choices = choose(measured, hosted, partial=True)
+    if arch is not None:
+        choices["arch_family"] = arch["family"]
+        choices["temperature"], choices["temperature_answer"], \
+            choices["sampler"] = arch_defaults.recommended_temperatures(
+                arch,
+                thinking_enabled=not bool(choices.get("disable_thinking",
+                                                       False)),
+                tier=str(getattr(cfg, "active_tier", "")
+                         or getattr(cfg, "tier", "") or ""))
+        choices["context_tokens"] = final_ctx
+    elif not hosted:
+        thinking_on = (
+            not bool(choices.get("disable_thinking", False))
+            and (local_moe or (
+                measured.get("thinking_on_ok", 0.0) >= 0.5
+                and measured.get("thinking_off_ok", 1.0) < 0.5))
+        )
+        if local_moe and not bool(choices.get("disable_thinking", False)):
+            choices["temperature"] = 0.6
+            choices["temperature_answer"] = 0.6
+        elif thinking_on:
+            choices["temperature"] = 0.6
+            choices["temperature_answer"] = 0.6
+        else:
+            choices["temperature"] = 0.3
+            choices["temperature_answer"] = 0.3
+    # For unlisted local models the arch context may still be unknown; keep
+    # any context measured by the explicit config/server metadata.
+    if "context_tokens" not in choices and final_ctx > 0:
+        choices["context_tokens"] = final_ctx
+
+    pin_warn = stale_context_pin_warning(cfg, final_ctx)
+    if pin_warn:
+        priority_notes.append(pin_warn)
+        say(f"  {pin_warn}")
+    if measured.get("continuation", 1.0) == 0.0:
+        detail = f" ({cont_notes[0]})" if cont_notes else ""
+        priority_notes.append(
+            f"continuation scored 0.0{detail}; answer_mode set to rebuild")
+    if measured.get("edit_format_structured", 1.0) == 0.0:
+        detail = f" ({struct_notes[0]})" if struct_notes else ""
+        priority_notes.append(f"edit_format_structured scored 0.0{detail}")
+
+    honesty_failures = list(dict.fromkeys(
+        str(x) for x in (honesty_notes + file_creation_notes
+                         + missing_file_notes) if str(x).strip()))
+    combined_notes = (priority_notes + honesty_failures + thinking_notes
+                      + notes + specialty_notes)
+    prov, metric_status = _provenance_from_records(
+        records, source=source, mode="bounded_first_use", bounded=True,
+        budget_seconds=budget.seconds,
+        elapsed_seconds=time.monotonic() - budget.started)
+    if prov["deferred"] or prov["unavailable"]:
+        summary = (f"bounded first-use calibration: "
+                   f"{len(prov['measured']) } measured, "
+                   f"{len(prov['deferred'])} deferred, "
+                   f"{len(prov['unavailable'])} unavailable")
+        if summary not in combined_notes:
+            combined_notes.insert(0, summary)
+    card = {"version": CARD_VERSION, "key": card_key(cfg),
+            "ts": time.time(), "model": cfg.model, "url": cfg.base_url,
+            "measured": measured, "choices": choices,
+            "notes": combined_notes[:12] if combined_notes else [
+                "bounded first-use calibration: all probes deferred"],
+            "repeats": 1, "seconds": round(time.time() - t0, 1),
+            "fingerprint": card_fingerprint(info, cfg),
+            "calibration_mode": "bounded_first_use",
+            "provenance": prov, "probe_status": metric_status,
+            "calibration_budget": {
+                "bounded": True,
+                "seconds": (round(float(budget.seconds), 3)
+                            if budget.seconds is not None else None),
+                "elapsed_seconds": round(
+                    max(0.0, time.monotonic() - budget.started), 3),
+                "complete": not (prov["deferred"] or prov["unavailable"]),
+            }}
+    card.update(calibration_meta or {})
+    # Carry forward matching timing fields from an existing card, as the
+    # explicit suite does; skip anything fingerprinted to another artifact.
+    try:
+        old = _load_all().get(card_key(cfg))
+        if isinstance(old, dict) and not fingerprint_drift(old, info, cfg):
+            old_m = old.get("measured") or {}
+            for key in ("prefill_tok_per_s", "decode_tok_per_s",
+                        "kv_cache_hit_ok", "interleaved_ok"):
+                if key in old_m and key not in measured:
+                    measured[key] = old_m[key]
+    except Exception:
+        pass
+    try:
+        from . import inference_opt
+        card["compat"] = inference_opt.compatibility_diagnostics(
+            cfg, info=info)
+    except Exception:
+        pass
+    return card
+
+
+def calibrate_first_use(client, cfg, *, budget_seconds: float | None = None,
+                        deadline: float | None = None, verbose: bool = False,
+                        persist: bool = False,
+                        source: str = "setup_first_use") -> dict:
+    """Public bounded first-use calibration entry point.
+
+    Returns a valid card with measured/unavailable/deferred provenance.  Set
+    ``persist=True`` to atomically save it (same store as setup/calibrate)."""
+    card = calibrate(client, cfg, verbose=verbose, quick=True,
+                     budget_seconds=budget_seconds, deadline=deadline,
+                     bounded=True, source=source)
+    if persist:
+        save_card(card)
+    return card
+
+
+# Backwards/alias-friendly name for callers that prefer the bounded wording.
+calibrate_bounded = calibrate_first_use
 
 
 # ------------------------------------------------- Tier-0 micro-calibration

@@ -210,6 +210,15 @@ SETUP_STAGE_BUDGETS: dict[str, float] = {
 }
 DEFAULT_SETUP_STAGE_BUDGET = 300.0
 
+# WP-C: setup calibration is a bounded first-use pass, not the full explicit
+# calibration suite. Its budget is derived from the overall setup deadline
+# after warmup and leaves room for the smoke task, retry headroom and teardown;
+# the standalone cap keeps setup inside the frozen 120s setup deadline even
+# when run without an explicit max_seconds.
+SETUP_FIRST_USE_CALIBRATION_BUDGET = 75.0
+SETUP_CALIBRATION_DEADLINE_RESERVE = 5.0
+SETUP_SMOKE_RESERVE_SECONDS = 15.0
+
 
 class _SetupBudgetExceeded(Exception):
     """Internal signal: the whole-setup monotonic budget was exhausted."""
@@ -236,6 +245,12 @@ class _SetupTimer:
         if self.max_seconds is None:
             return None
         return self.max_seconds - self.elapsed()
+
+    def deadline(self) -> float | None:
+        """Absolute monotonic deadline for the whole setup, or None."""
+        if self.max_seconds is None:
+            return None
+        return self._start + self.max_seconds
 
     def _check_budget(self, stage: str) -> None:
         remaining = self.remaining()
@@ -888,7 +903,21 @@ def _calibrate_and_smoke(
     runtime: str,
     skip_smoke: bool,
     max_seconds: float | None = None,
+    setup_deadline: float | None = None,
+    deadline: float | None = None,
 ) -> tuple[dict, dict]:
+    stage_start = time.monotonic()
+    overall_deadline = (setup_deadline if setup_deadline is not None
+                        else deadline)
+    if max_seconds is not None:
+        try:
+            stage_seconds = max(0.1, float(max_seconds))
+        except (TypeError, ValueError):
+            stage_seconds = 30.0
+        rel_deadline = stage_start + stage_seconds
+        overall_deadline = (rel_deadline if overall_deadline is None
+                            else min(overall_deadline, rel_deadline))
+
     cfg = config.Config()
     cfg.base_url = base_url
     cfg.model = model
@@ -897,14 +926,15 @@ def _calibrate_and_smoke(
     cfg.provider = _RUNTIME_PROVIDERS.get(runtime, "")
     cfg.timeout = 30.0
     cfg.load_wait_seconds = 15
-    if max_seconds is not None:
-        try:
-            remaining = max(0.1, float(max_seconds))
-        except (TypeError, ValueError):
-            remaining = 30.0
+    if overall_deadline is not None:
+        remaining = max(0.1, overall_deadline - time.monotonic())
         cfg.timeout = min(cfg.timeout, remaining)
         cfg.load_wait_seconds = max(1, min(int(cfg.load_wait_seconds),
                                             max(1, int(remaining))))
+        try:
+            cfg._task_deadline = overall_deadline
+        except Exception:
+            pass
 
     cal_info: dict = {"ok": False, "skipped": True, "reason": "server not reachable"}
     smoke_info: dict = (
@@ -919,48 +949,99 @@ def _calibrate_and_smoke(
         client.warmup()
     except (LLMError, OSError, ValueError) as exc:
         reason = f"server not reachable: {str(exc)[:160]}"
+        if "budget_exhausted" in str(exc).lower() or "deadline" in str(exc).lower():
+            reason = f"setup budget exhausted during warmup: {str(exc)[:160]}"
         cal_info["reason"] = reason
         if not skip_smoke:
             smoke_info["reason"] = reason
         return cal_info, smoke_info
 
+    # The calibration budget is what remains of the WHOLE setup deadline after
+    # warmup/check, minus smoke + retry/teardown reserves. Capping at the
+    # first-use budget keeps setup comfortably inside the frozen 120s deadline.
+    now = time.monotonic()
+    if overall_deadline is not None:
+        remaining_total = max(0.0, overall_deadline - now)
+        reserve = SETUP_CALIBRATION_DEADLINE_RESERVE
+        if not skip_smoke:
+            reserve += SETUP_SMOKE_RESERVE_SECONDS
+        # A short overall budget should still leave some slice for probes
+        # instead of spending the whole remainder on reserves.
+        reserve = min(reserve, max(0.0, remaining_total * 0.35))
+        cal_budget = max(0.0, remaining_total - reserve)
+        cal_budget = min(cal_budget, SETUP_FIRST_USE_CALIBRATION_BUDGET)
+    else:
+        cal_budget = SETUP_FIRST_USE_CALIBRATION_BUDGET
+    cal_deadline = time.monotonic() + cal_budget
+
     try:
-        card = modelcard.calibrate(client, cfg, verbose=False, quick=True)
+        card = modelcard.calibrate(
+            client, cfg, verbose=False, quick=True,
+            budget_seconds=cal_budget, deadline=cal_deadline,
+            bounded=True, source="setup_first_use")
         card_path = modelcard.save_card(card)
+        prov = card.get("provenance") if isinstance(card, dict) else {}
+        prov = prov if isinstance(prov, dict) else {}
         cal_info = {
             "ok": True,
             "skipped": False,
             "path": Path(card_path).as_posix(),
             "overall": (card.get("measured") or {}).get("overall"),
+            "bounded": True,
+            "budget_seconds": round(float(cal_budget), 3),
+            "provenance": prov,
+            "probe_status": card.get("probe_status") or {},
+            "measured": list(prov.get("measured") or []),
+            "unavailable": list(prov.get("unavailable") or []),
+            "deferred": list(prov.get("deferred") or []),
+            "partial": bool(prov.get("deferred")
+                            or prov.get("unavailable")),
         }
     except Exception as exc:
         cal_info = {
             "ok": False,
             "skipped": False,
+            "bounded": True,
+            "budget_seconds": round(float(cal_budget), 3),
             "error": f"{type(exc).__name__}: {str(exc)[:160]}",
         }
 
     if not skip_smoke:
-        try:
-            reply = one_shot_completion(
-                client,
-                [{"role": "user", "content": "Reply with OK."}],
-                max_tokens=16,
-                stream=False,
-                disable_thinking=True,
-            )
-            reply_text = str(reply or "").strip()
-            smoke_info = {
-                "ok": bool(reply_text),
-                "skipped": False,
-                "reply_preview": reply_text[:80],
-            }
-        except Exception as exc:
+        smoke_remaining = (max(0.0, overall_deadline - time.monotonic())
+                           if overall_deadline is not None else None)
+        if smoke_remaining is not None and smoke_remaining <= 0.05:
             smoke_info = {
                 "ok": False,
-                "skipped": False,
-                "error": f"{type(exc).__name__}: {str(exc)[:160]}",
+                "skipped": True,
+                "reason": "setup budget exhausted before smoke task",
             }
+        else:
+            if smoke_remaining is not None:
+                cfg.timeout = min(30.0, max(0.1, smoke_remaining))
+                try:
+                    cfg._task_deadline = overall_deadline
+                except Exception:
+                    pass
+            try:
+                reply = one_shot_completion(
+                    client,
+                    [{"role": "user", "content": "Reply with OK."}],
+                    max_tokens=16,
+                    stream=False,
+                    disable_thinking=True,
+                )
+                reply_text = str(reply or "").strip()
+                smoke_info = {
+                    "ok": bool(reply_text),
+                    "skipped": False,
+                    "reply_preview": reply_text[:80],
+                }
+            except Exception as exc:
+                smoke_info = {
+                    "ok": False,
+                    "skipped": False,
+                    "error": f"{type(exc).__name__}: {str(exc)[:160]}",
+                }
 
     return cal_info, smoke_info
 
@@ -1550,6 +1631,9 @@ def _run_setup_impl(
     }
     if remaining is not None:
         cal_kwargs["max_seconds"] = max(0.1, remaining)
+    setup_deadline = timer.deadline()
+    if setup_deadline is not None:
+        cal_kwargs["setup_deadline"] = setup_deadline
     cal_info, smoke_info = timer.run(
         "calibration", _calibrate_and_smoke, **cal_kwargs)
     router_info = timer.run("router", router_cache_status)
