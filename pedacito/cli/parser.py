@@ -6,6 +6,7 @@ import argparse
 import sys
 
 from .. import __version__, i18n
+from ..command_aliases import normalize_cli_argv
 from .specs import COMMAND_GROUPS, COMMAND_SPECS, _Marker
 
 __doc__ = """Command line interface: argument parsing and the pedacito subcommands.
@@ -534,7 +535,8 @@ class _PedacitoArgumentParser(argparse.ArgumentParser):
             self._reattach_shadows(saved)
 
     def parse_args(self, args=None, namespace=None):
-        argv = list(sys.argv[1:] if args is None else args)
+        argv = normalize_cli_argv(
+            list(sys.argv[1:] if args is None else args))
         shadow = self._shadow_invocation(argv)
         if shadow is not None:
             head, child, tail = shadow

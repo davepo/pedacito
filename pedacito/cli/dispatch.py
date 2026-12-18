@@ -43,6 +43,7 @@ class _TelemetrySuppressingStream:
         return getattr(self._inner, name)
 
 from .. import i18n
+from ..command_aliases import extract_cli_lang, normalize_cli_argv
 from . import registry as _registry
 
 
@@ -639,17 +640,7 @@ def _user_config_path_light() -> Path:
 def _preparse_lang_light(argv=None) -> str:
     """Resolve CLI language lightly (no full config load) before build_parser()."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    cli_lang = None
-    i = 0
-    while i < len(raw_argv):
-        tok = str(raw_argv[i])
-        if tok == "--lang" and i + 1 < len(raw_argv):
-            cli_lang = raw_argv[i + 1]
-            i += 2
-            continue
-        if tok.startswith("--lang="):
-            cli_lang = tok.split("=", 1)[1]
-        i += 1
+    cli_lang = extract_cli_lang(raw_argv)
     cfg_stub = None
     if cli_lang is None and not os.environ.get("PEDACITO_LANG") \
             and not os.environ.get("PEDACITO_LANGUAGE"):
@@ -672,6 +663,7 @@ def _preparse_lang_light(argv=None) -> str:
 
 def _default_codemod_action_light(argv: list[str]) -> list[str]:
     """Insert `preview` when the codemod action is omitted (stdlib-only)."""
+    argv = normalize_cli_argv(argv)
     i = 0
     while i < len(argv):
         token = argv[i]
@@ -1188,6 +1180,7 @@ def _dispatch_main(argv=None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     _configure_stdio_light()
+    raw_argv = normalize_cli_argv(raw_argv)
     active_lang = _preparse_lang_light(raw_argv)
     from .parser import (_HELP_FLAGS, _command_position,
                          _normalize_package_alias, build_parser)
