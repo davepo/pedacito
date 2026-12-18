@@ -1878,17 +1878,8 @@ function BtwOverlay() {
   const closeRef = useRef(null);
   useEffect(() => {
     const prev = document.activeElement;
-    const onKey = (e) => {
-      if (e.key === 'Escape' && !e.defaultPrevented) {
-        e.preventDefault();
-        e.stopPropagation();
-        btwClose();
-      }
-    };
-    document.addEventListener('keydown', onKey, true);
     if (closeRef.current) try { closeRef.current.focus({ preventScroll: true }); } catch (e) {}
     return () => {
-      document.removeEventListener('keydown', onKey, true);
       const active = document.activeElement;
       if (!active || active === document.body || (active.closest && active.closest('#btwOverlay'))) {
         const target = (prev && prev.isConnected && typeof prev.focus === 'function') ? prev : $('btwBtn');
@@ -1896,8 +1887,7 @@ function BtwOverlay() {
       }
     };
   }, []);
-  return html`<div id="btwOverlay" class="btw-overlay" role="dialog" aria-label="Side question"
-                   onKeyDown=${(e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); btwClose(); } }}>
+  return html`<div id="btwOverlay" class="btw-overlay" role="dialog" aria-label="Side question">
     <div class="btw-head">
       <b>/btw</b>
       <span class="muted small-text">${b.busy ? 'thinking\u2026' : (b.answer && b.answer.model ? b.answer.model : '')}</span>
@@ -2586,12 +2576,19 @@ function Composer() {
     const el = taRef.current;
     inputEl = el;
     histRef.current.index = -1;
-    return () => { if (inputEl === el) inputEl = null; };
+    const onSelection = () => {
+      if (!el.disabled && el === inputEl && editorKey === scopeKey(currentScope())) rememberComposerSelection(el);
+    };
+    el.addEventListener('selectionchange', onSelection);
+    return () => {
+      el.removeEventListener('selectionchange', onSelection);
+      if (inputEl === el) inputEl = null;
+    };
   }, [editorKey]);
   useLayoutEffect(() => {
     if (!composingRef.current && editorKey === scopeKey(currentScope()))
       restoreComposerEditor(taRef.current, true);
-  }, [editorKey, s.profile, S.connLost, j?.id, j?.cancelled, forceStopReady]);
+  }, [editorKey, RT.identityResolved, s.profile, S.connLost, j?.id, j?.cancelled, forceStopReady]);
   const rememberEditor = (e) => {
     // The previous textarea may fire blur/select while Preact replaces it.
     if (editorKey === scopeKey(currentScope())) rememberComposerSelection(e.target);
@@ -2599,14 +2596,11 @@ function Composer() {
   useEffect(() => {
     loadSlashCommands(true);
   }, [s.root]);
-  useEffect(() => {                       // the mode menu: Esc / Tab / outside click close it
+  useEffect(() => {                       // the mode menu: Tab / outside click close it
     if (!menuOpen) return undefined;
     const items = () => Array.from(document.querySelectorAll('#modeMenu [role="menuitemradio"]'));
     const onKey = (e) => {
-      if (e.key === 'Escape') {
-        e.preventDefault(); setMenuOpen(false);
-        const pill = $('modePill'); if (pill) pill.focus();
-      } else if (e.key === 'Tab') setMenuOpen(false);
+      if (e.key === 'Tab') setMenuOpen(false);
       else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         const list = items();
         if (!list.length) return;
@@ -2711,21 +2705,39 @@ function Composer() {
       })}
       <div class="ctx-foot">\u2191\u2193 move \u00B7 Enter/Tab expand \u00B7 Esc dismiss</div>
     </div>`;
-  useEffect(() => {
-    if (!S.ui.optsOpen) return undefined;
+  // Dismiss just one composer layer, even if focus is outside its trigger.
+  useLayoutEffect(() => {
     const onKey = (e) => {
-      if (e.key === 'Escape' && !e.defaultPrevented && !document.querySelector('.overlay')) {
-        e.preventDefault();
-        e.stopPropagation();
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || e.keyCode === 229 ||
+          S.ui.paletteOpen || document.querySelector('.overlay')) return;
+      const dropdown = document.querySelector('.menuwrap > .dropdown');
+      if (dropdown) {
+        // A workspace menu can already be visible before its effect binds
+        // the document listener. Toggle the opener, never a menu action.
+        const trigger = dropdown.parentElement.querySelector('.menubtn');
+        trigger.click();
+        trigger.querySelector('button')?.focus({ preventScroll: true });
+      } else if (menuOpen) {
+        setMenuOpen(false);
+        $('modePill')?.focus({ preventScroll: true });
+      } else if (S.ui.suggest) clearContextSuggest();
+      else if (S.ui.slashSuggest) clearSlashSuggest();
+      else if (S.ui.optsOpen) {
         S.ui.optsOpen = false;
         emit();
-        const btn = $('optsBtn');
-        if (btn) try { btn.focus({ preventScroll: true }); } catch (err) {}
-      }
+        $('optsBtn')?.focus({ preventScroll: true });
+      } else if (S.ui.modeConfirm) {
+        S.ui.modeConfirm = null;
+        emit();
+      } else if (S.btw.open && !e.target.closest?.('#helpDrawer')) btwClose();
+      else if (S.howDrawer.open) helpToggle();
+      else return;
+      e.preventDefault();
+      e.stopPropagation();
     };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [S.ui.optsOpen]);
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
+  }, [menuOpen]);
   const optsBox = !S.ui.optsOpen ? null : (() => {
     let style = '';
     const panel = document.getElementById('chatPanel');
@@ -2944,7 +2956,7 @@ function Composer() {
                 onkeydown=${(e) => {
                   // W011: commit IME composition before any autocomplete/submit key handling.
                   const isIme = !!(e.isComposing || (e.nativeEvent && e.nativeEvent.isComposing) || e.keyCode === 229 || composingRef.current);
-                  if (isIme) return;
+                  if (isIme) { if (e.key === 'Escape') e.stopPropagation(); return; }
                   const sg = S.ui.suggest;
                   if (sg && sg.items.length) {
                     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -2959,9 +2971,6 @@ function Composer() {
                       insertPinned(sg.items[sg.index] || sg.items[0]);
                       return;
                     }
-                    if (e.key === 'Escape') {
-                      e.preventDefault(); clearContextSuggest(); return;
-                    }
                   }
                   const sl = S.ui.slashSuggest;
                   if (sl && sl.items.length) {
@@ -2975,17 +2984,6 @@ function Composer() {
                     if (e.key === 'Enter' || e.key === 'Tab') {
                       e.preventDefault();
                       insertSlashCommand(sl.items[sl.index] || sl.items[0]);
-                      return;
-                    }
-                    if (e.key === 'Escape') {
-                      e.preventDefault(); clearSlashSuggest(); return;
-                    }
-                  }
-                  if (e.key === 'Escape' && !menuOpen && !S.ui.optsOpen && !document.querySelector('.overlay')) {
-                    if (j && (!j.cancelled || forceStopReady)) {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      stop(forceStopReady);
                       return;
                     }
                   }
