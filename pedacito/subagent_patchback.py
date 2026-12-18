@@ -1306,8 +1306,12 @@ class PatchBackCoordinator:
         self.policy = policy
         self.review = bool(review)
         self.lease_manager = lease_manager
-        self.receipt_dir = Path(receipt_dir) if receipt_dir is not None \
-            else self.root / ".pedacito" / "receipts"
+        if receipt_dir is not None:
+            self.receipt_dir = Path(receipt_dir)
+        else:
+            from . import instance_paths
+            self.receipt_dir = (instance_paths.project_state_dir(self.root)
+                                / "receipts")
         self.test_command = str(test_command or "")
         self._clock = clock or time.monotonic
         self._lock = threading.Lock()

@@ -173,8 +173,9 @@ class TaskJournal:
             root_path = None
         self._path: Path | None = None
         if root_path is not None and str(root_path):
-            self._path = (root_path / ".pedacito" / JOURNAL_DIR
-                          / f"{self.wal_id}.jsonl")
+            from . import instance_paths
+            self._path = (instance_paths.project_state_dir(root_path)
+                          / JOURNAL_DIR / f"{self.wal_id}.jsonl")
             self._enabled = True
             if wal_id and _valid_uuid(wal_id):
                 self._resume_from_disk()
@@ -630,7 +631,8 @@ def _contained_journal_dir(root: Path) -> Path | None:
         root_res = Path(root).resolve()
     except OSError:
         return None
-    ped_dir = root_res / ".pedacito"
+    from . import instance_paths
+    ped_dir = instance_paths.project_state_dir(root_res)
     jdir = ped_dir / JOURNAL_DIR
     if not jdir.is_dir():
         return None
@@ -1456,8 +1458,9 @@ def find_incomplete_tasks(root: Path | str) -> list[dict[str, Any]]:
     committed record is ``task_end``. A completed run followed by a crashed
     run with the same title is still incomplete (the old "any earlier
     ``task_end`` is terminal" reading was wrong)."""
+    from . import instance_paths
     root = Path(root)
-    jdir = root / ".pedacito" / JOURNAL_DIR
+    jdir = instance_paths.project_state_dir(root) / JOURNAL_DIR
     out: list[dict[str, Any]] = []
     if not jdir.is_dir():
         return out
@@ -1588,7 +1591,8 @@ class AtomicTxn:
 
 
 def _atomic_root(root: Path | str) -> Path:
-    return Path(root).resolve() / ".pedacito" / ATOMIC_DIR
+    from . import instance_paths
+    return instance_paths.project_state_dir(Path(root).resolve()) / ATOMIC_DIR
 
 
 def _atomic_txn_path(root: Path | str, tx_id: str) -> Path:
@@ -1827,8 +1831,9 @@ def _atomic_store_safe(root: Path) -> Path | None:
     """``.pedacito/atomic`` only when it is a real directory inside ``root``
     (never through a symlink or junction)."""
     from . import security
+    from . import instance_paths
     root_res = Path(root).resolve()
-    store = root_res / ".pedacito" / ATOMIC_DIR
+    store = instance_paths.project_state_dir(root_res) / ATOMIC_DIR
     if not store.is_dir():
         return None
     try:

@@ -230,8 +230,9 @@ class _RpcRunBudget:
                 rp = (Path.cwd() / rp).resolve()
             self.receipt_path = rp
         elif self.root_task_id:
+            from . import instance_paths
             self.receipt_path = (
-                Path(root) / ".pedacito" / "receipts"
+                instance_paths.project_state_dir(Path(root)) / "receipts"
                 / f"{self.root_task_id}.json")
         self.enabled = True
         return self
@@ -432,8 +433,9 @@ _METHOD_DOCS: dict[str, dict] = {
                                        "writes, index, session, cache_hit, "
                                        "context_utilization_pct, budget_mode, "
                                        "max_cost, busy, protocol_version, "
-                                       "capabilities"},
-    "hello": {"params": {}, "result": "protocol_version, capabilities"},
+                                       "capabilities, instance"},
+    "hello": {"params": {}, "result": "protocol_version, capabilities, "
+                                      "instance"},
 }
 
 
@@ -801,6 +803,15 @@ class RpcServer:
         if not isinstance(params, dict):
             params = {}
 
+        # Fail closed on an instance-identity mismatch instead of serving a
+        # request under the process's default identity.
+        try:
+            from . import instance_paths as _instance_paths
+            _instance_paths.check_requested_instance(
+                params.get("instance"), source="rpc request")
+        except Exception as exc:
+            return self._frame(req_id, method, error=str(exc))
+
         if method in _TASK_METHODS:
             if self._busy.is_set():
                 return self._frame(req_id, method,
@@ -848,12 +859,22 @@ class RpcServer:
             payload["busy"] = self._busy.is_set()
             payload["protocol_version"] = PROTOCOL_VERSION
             payload["capabilities"] = dict(CAPABILITIES)
+            from . import instance_paths as _instance_paths
+            ident = _instance_paths.current_identity()
+            payload["instance"] = _instance_paths.identity_payload(ident)
+            payload["instance_name"] = ident.name
+            payload["instance_kind"] = ident.kind
             return self._frame(req_id, method, result=payload)
 
         if method == "hello":
+            from . import instance_paths as _instance_paths
+            ident = _instance_paths.current_identity()
             return self._frame(req_id, method, result={
                 "protocol_version": PROTOCOL_VERSION,
                 "capabilities": dict(CAPABILITIES),
+                "instance": _instance_paths.identity_payload(ident),
+                "instance_name": ident.name,
+                "instance_kind": ident.kind,
             })
 
         if method == "consolidate":

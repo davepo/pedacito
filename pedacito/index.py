@@ -87,8 +87,14 @@ def file_stat(path: Path) -> "list[int] | None":
 
 
 def state_dir(root: Path, *parts: str) -> Path:
-    """Path under <root>/.pedacito/ with optional subpath components."""
-    d = Path(root) / INDEX_DIR
+    """Path under the active instance's project state dir with subpaths.
+
+    Personal (no instance selected) remains ``<root>/.pedacito``; named and
+    temporary instances isolate project state under
+    ``<root>/.pedacito/instances/<name>``.
+    """
+    from . import instance_paths
+    d = instance_paths.project_state_dir(Path(root))
     for p in parts:
         d = d / p
     return d
@@ -518,7 +524,7 @@ class Index:
         """Load any not-yet-loaded file chunks from ``.pedacito/index.db``."""
         if self._all_chunks_loaded:
             return
-        db_path = self.root / INDEX_DIR / index_store.INDEX_DB_FILE
+        db_path = state_dir(self.root, index_store.INDEX_DB_FILE)
         unloaded = self._known_files - self._loaded_files
         if unloaded and db_path.exists():
             try:
@@ -551,7 +557,7 @@ class Index:
         if (self._all_chunks_loaded or rel in self._loaded_files
                 or rel not in self._known_files):
             return
-        db_path = self.root / INDEX_DIR / index_store.INDEX_DB_FILE
+        db_path = state_dir(self.root, index_store.INDEX_DB_FILE)
         if not db_path.exists():
             self._loaded_files.add(rel)
             return
@@ -906,7 +912,7 @@ class Index:
                         if base != call_name:
                             missing_names.append(base)
             if missing_names:
-                db_path = self.root / INDEX_DIR / index_store.INDEX_DB_FILE
+                db_path = state_dir(self.root, index_store.INDEX_DB_FILE)
                 if db_path.exists():
                     try:
                         with index_store.IndexStore(self.root, read_only=True) as store:
@@ -1370,7 +1376,7 @@ class Index:
                 _add_edge(src, "caller_in", "caller", "incoming", sym, f"calls {sym}" if sym else f"calls {Path(target).name}")
 
         # 2. Lazy SQLite edge lookup (plus graceful fallback on v0.9.2 DBs)
-        db_path = self.root / INDEX_DIR / index_store.INDEX_DB_FILE
+        db_path = state_dir(self.root, index_store.INDEX_DB_FILE)
         db_edges: list[tuple[str, str, str, str]] = []
         if not all_loaded and target not in retired and db_path.exists():
             try:
@@ -1639,7 +1645,7 @@ class Index:
 
             unloaded = self._known_files - self._loaded_files
             db_hits: list[Chunk] = []
-            if unloaded and (self.root / INDEX_DIR / index_store.INDEX_DB_FILE).exists():
+            if unloaded and (state_dir(self.root, index_store.INDEX_DB_FILE)).exists():
                 try:
                     with index_store.IndexStore(self.root, read_only=True) as store:
                         db_hits = [
@@ -1688,7 +1694,7 @@ class Index:
 
             unloaded = self._known_files - self._loaded_files
             db_hits: list[Chunk] = []
-            if unloaded and (self.root / INDEX_DIR / index_store.INDEX_DB_FILE).exists():
+            if unloaded and (state_dir(self.root, index_store.INDEX_DB_FILE)).exists():
                 try:
                     with index_store.IndexStore(self.root, read_only=True) as store:
                         db_hits = [
@@ -1719,7 +1725,7 @@ class Index:
             if (
                 not self._all_chunks_loaded
                 and self.generation == 0
-                and (self.root / INDEX_DIR / index_store.INDEX_DB_FILE).exists()
+                and (state_dir(self.root, index_store.INDEX_DB_FILE)).exists()
             ):
                 try:
                     with index_store.IndexStore(self.root, read_only=True) as store:
@@ -2204,10 +2210,10 @@ class Index:
             self._dirty_edge_files.clear()
             self._retired_edge_files.clear()
         try:
-            (self.root / INDEX_DIR / INDEX_FILE).unlink(missing_ok=True)
+            state_dir(self.root, INDEX_FILE).unlink(missing_ok=True)
         except OSError:
             pass
-        return self.root / INDEX_DIR / index_store.INDEX_DB_FILE
+        return state_dir(self.root, index_store.INDEX_DB_FILE)
 
     def save_files(self, rels) -> Path:
         """Incremental persistence (WP-9004 / ARCH-20): write ONLY the given
@@ -2242,10 +2248,10 @@ class Index:
             self._dirty_edge_files -= wanted_set
             self._retired_edge_files -= wanted_set
         try:
-            (self.root / INDEX_DIR / INDEX_FILE).unlink(missing_ok=True)
+            state_dir(self.root, INDEX_FILE).unlink(missing_ok=True)
         except OSError:
             pass
-        return self.root / INDEX_DIR / index_store.INDEX_DB_FILE
+        return state_dir(self.root, index_store.INDEX_DB_FILE)
 
     @classmethod
     def load(cls, root: Path) -> "Index | None":
@@ -2256,10 +2262,10 @@ class Index:
 
         A legacy ``.pedacito/index.json`` left by a pre-FTS5 build triggers a
         one-line upgrade notice; the caller rebuilds into ``index.db``."""
-        db = root / INDEX_DIR / index_store.INDEX_DB_FILE
+        db = state_dir(Path(root), index_store.INDEX_DB_FILE)
         if db.exists():
             return cls._load_store(root)
-        legacy = root / INDEX_DIR / INDEX_FILE
+        legacy = state_dir(Path(root), INDEX_FILE)
         if legacy.exists():
             print("[index] legacy index.json detected; rebuilding into SQLite "
                   "FTS5 index.db", file=sys.stderr)
@@ -2358,7 +2364,7 @@ _CACHE_MEMO_MAX = 64
 
 
 def _cache_path(root: Path) -> Path:
-    return root / INDEX_DIR / CACHE_FILE
+    return state_dir(Path(root), CACHE_FILE)
 
 
 def _evict_cache_memo(path: Path | None = None) -> None:
@@ -2420,9 +2426,8 @@ def _save_cache(root: Path, cache: dict) -> None:
     stamp over the fresh write (the workspace file lock serialises processes;
     this lock serialises threads -- workspace never calls back into index,
     so the ordering cannot cycle)."""
-    d = root / INDEX_DIR
-    d.mkdir(exist_ok=True)
     p = _cache_path(root)
+    p.parent.mkdir(parents=True, exist_ok=True)
     from . import workspace
     with _cache_lock:
         snapshot = dict(cache)

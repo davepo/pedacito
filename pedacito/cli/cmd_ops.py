@@ -994,9 +994,11 @@ def _cmd_daemon(args) -> int:
             cmd += ["--state-dir", str(state_dir)]
         if channels_arg:
             cmd += ["--channels", str(channels_arg)]
+        from .. import instance_paths as _instance_paths
         kwargs: dict = {"shell": False, "stdin": subprocess.DEVNULL,
                         "stdout": subprocess.DEVNULL,
-                        "stderr": subprocess.DEVNULL}
+                        "stderr": subprocess.DEVNULL,
+                        "env": _instance_paths.apply_identity_env(os.environ)}
         if os.name == "nt":
             kwargs["creationflags"] = (0x00000008 | 0x00000200)  # detached
         else:
@@ -1884,9 +1886,11 @@ def _submit_background(args, cfg) -> int:
         import subprocess
         cmd = [sys.executable, "-m", "pedacito", "daemon", "start",
                "--foreground"]
+        from .. import instance_paths as _instance_paths
         kwargs: dict = {"shell": False, "stdin": subprocess.DEVNULL,
                         "stdout": subprocess.DEVNULL,
-                        "stderr": subprocess.DEVNULL}
+                        "stderr": subprocess.DEVNULL,
+                        "env": _instance_paths.apply_identity_env(os.environ)}
         if os.name == "nt":
             kwargs["creationflags"] = (0x00000008 | 0x00000200)
         else:

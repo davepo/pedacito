@@ -1152,8 +1152,8 @@ def consolidated_file(root) -> Path:
     """The checkpoint path: the project's, or the per-user state folder when
     a session has no project root (the GUI's project-less mode)."""
     if root is None:
-        from . import config as config_mod
-        return config_mod.USER_STATE_DIR / CONSOLIDATED_FILE
+        from . import instance_paths
+        return instance_paths.user_state_dir() / CONSOLIDATED_FILE
     return Path(root) / ".pedacito" / CONSOLIDATED_FILE
 
 

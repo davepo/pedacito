@@ -62,6 +62,7 @@ export interface AskOptions {
 export interface ClientOptions {
   profile?: string;
   configPath?: string;
+  instance?: string;
   pythonExe?: string;
   timeoutMs?: number;
   onPermission?: (

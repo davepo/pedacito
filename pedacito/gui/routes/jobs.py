@@ -635,7 +635,10 @@ def _restart_process(argv: list[str], ready=None, outcome=None, *,
                 ready.set()
             return result
         try:
-            subprocess.Popen(argv)
+            from ... import instance_paths
+            subprocess.Popen(
+                argv,
+                env=instance_paths.apply_identity_env(os.environ))
         except OSError as exc:
             result.update(ok=False,
                           detail="Could not start the restarted Pedacito: "

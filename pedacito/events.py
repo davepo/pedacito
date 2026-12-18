@@ -239,7 +239,8 @@ class EventLog:
     def _open(self) -> Path | None:
         if self.path is not None:
             return self.path
-        d = self.root / ".pedacito" / EVENT_DIR
+        from . import instance_paths
+        d = instance_paths.project_state_dir(self.root) / EVENT_DIR
         try:
             d.mkdir(parents=True, exist_ok=True)
         except OSError:
@@ -827,7 +828,8 @@ def prune(root, keep: int | None, current: Path | None = None,
     still-growing audit trail. ``dry_run`` reports what would be removed
     without unlinking anything.
     """
-    d = Path(root) / ".pedacito" / EVENT_DIR
+    from . import instance_paths
+    d = instance_paths.project_state_dir(Path(root)) / EVENT_DIR
     if keep is None:
         return 0
     try:
@@ -873,7 +875,8 @@ def prune(root, keep: int | None, current: Path | None = None,
 def load(root, limit_files: int = 5, max_events: int = 20000) -> list[dict]:
     """Events from the newest `limit_files` files, oldest first (for eval
     reports and `config --cost`), bounded to `max_events` records."""
-    d = Path(root) / ".pedacito" / EVENT_DIR
+    from . import instance_paths
+    d = instance_paths.project_state_dir(Path(root)) / EVENT_DIR
     if not d.is_dir():
         return []
     out: list[dict] = []

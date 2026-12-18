@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable
 
 from .. import rpc as rpc_mod
+from .. import instances as instances_mod
+from .. import instance_paths
 from .types import (
     AskResult,
     PermissionRequest,
@@ -112,6 +114,19 @@ def _merge_ask_payload(frame: dict[str, Any],
     return base
 
 
+def _check_explicit_instance(instance: str | None) -> str | None:
+    """Validate an explicit SDK instance against the frozen process identity."""
+    if instance is None:
+        return None
+    name = instances_mod.validate_instance_name(str(instance))
+    frozen = instances_mod.frozen_identity()
+    if frozen is not None and frozen.name != name:
+        raise instances_mod.InstanceSelectionError(
+            f"instance mismatch: SDK requested {name!r}, but this process is "
+            f"frozen as {frozen.name!r}")
+    return name
+
+
 def build_argv(
     project: str | Path = ".",
     *,
@@ -121,6 +136,7 @@ def build_argv(
     strict_cost: bool | None = None,
     max_cost: float | None = None,
     receipt: str | Path | None = None,
+    instance: str | None = None,
 ) -> list[str]:
     """The argv-only command that starts a warm RPC session.
 
@@ -131,6 +147,13 @@ def build_argv(
     exe = str(python_exe or sys.executable)
     root = Path(project).expanduser()
     argv = [exe, "-m", "pedacito", "rpc", root.as_posix()]
+    explicit_instance = _check_explicit_instance(instance)
+    if explicit_instance is None:
+        frozen = instances_mod.frozen_identity()
+        if frozen is not None and not frozen.is_personal:
+            explicit_instance = frozen.name
+    if explicit_instance:
+        argv.extend(["--instance", explicit_instance])
     if profile:
         argv.extend(["--profile", str(profile)])
     if config_path:
@@ -223,6 +246,7 @@ class PedacitoClient:
         strict_cost: bool | None = None,
         max_cost: float | None = None,
         receipt: str | Path | None = None,
+        instance: str | None = None,
     ) -> None:
         self.project = Path(project).expanduser()
         self.profile = profile
@@ -231,6 +255,7 @@ class PedacitoClient:
         self.strict_cost = strict_cost
         self.max_cost = max_cost
         self.receipt = receipt
+        self.instance = _check_explicit_instance(instance)
         self.timeout_s = max(0.1, float(timeout_s))
         self.on_permission = on_permission
         self.on_event = on_event
@@ -265,14 +290,55 @@ class PedacitoClient:
                           python_exe=self.python_exe,
                           strict_cost=self.strict_cost,
                           max_cost=self.max_cost,
-                          receipt=self.receipt)
+                          receipt=self.receipt,
+                          instance=self.instance)
 
     def _spawn_env(self) -> dict[str, str]:
         env = dict(os.environ if self.env is None else self.env)
         env.setdefault("PYTHONUNBUFFERED", "1")
         env.setdefault("PYTHONIOENCODING", "utf-8")
         env.setdefault("PYTHONUTF8", "1")
-        return env
+        frozen = instances_mod.frozen_identity()
+        if self.instance:
+            existing = str(env.get(instances_mod.ENV_INSTANCE) or "")
+            if existing and existing != self.instance:
+                raise instances_mod.InstanceSelectionError(
+                    f"conflicting SDK instance env: {existing!r} != "
+                    f"{self.instance!r}")
+            env[instances_mod.ENV_INSTANCE] = self.instance
+            if frozen is not None:
+                return instance_paths.apply_identity_env(env, identity=frozen)
+            return env
+        if frozen is not None:
+            return instance_paths.apply_identity_env(env, identity=frozen)
+        return instance_paths.apply_identity_env(env, source=env)
+
+    def _expected_instance(self) -> str | None:
+        if self.instance is not None:
+            return self.instance
+        frozen = instances_mod.frozen_identity()
+        return frozen.name if frozen is not None else None
+
+    def _verify_hello_instance(self, hello: dict[str, Any]) -> None:
+        expected = self._expected_instance()
+        if expected is None:
+            return
+        info = hello.get("instance")
+        if isinstance(info, dict):
+            actual = str(info.get("name") or "")
+        elif isinstance(info, str):
+            actual = info
+        else:
+            actual = ""
+        if actual == expected:
+            return
+        # Legacy servers predate the identity field; only a personal client
+        # tolerates an unreported identity, never a mismatched one.
+        if not actual and expected == instances_mod.DEFAULT_INSTANCE_NAME:
+            return
+        raise RpcError(
+            f"instance mismatch: server reported {actual or None!r}, "
+            f"expected {expected!r}", {"hello": hello})
 
     def _cwd(self) -> str | None:
         try:
@@ -378,6 +444,7 @@ class PedacitoClient:
         try:
             hello = self.hello()
             check_protocol(str(hello.get("protocol_version") or ""))
+            self._verify_hello_instance(hello)
         except BaseException:
             # A failed handshake must not leave a live child behind.
             self.close()
@@ -633,6 +700,7 @@ class AsyncPedacitoClient:
         strict_cost: bool | None = None,
         max_cost: float | None = None,
         receipt: str | Path | None = None,
+        instance: str | None = None,
     ) -> None:
         self.project = Path(project).expanduser()
         self.profile = profile
@@ -641,6 +709,7 @@ class AsyncPedacitoClient:
         self.strict_cost = strict_cost
         self.max_cost = max_cost
         self.receipt = receipt
+        self.instance = _check_explicit_instance(instance)
         self.timeout_s = max(0.1, float(timeout_s))
         self.on_permission = on_permission
         self.on_event = on_event
@@ -673,14 +742,55 @@ class AsyncPedacitoClient:
                           python_exe=self.python_exe,
                           strict_cost=self.strict_cost,
                           max_cost=self.max_cost,
-                          receipt=self.receipt)
+                          receipt=self.receipt,
+                          instance=self.instance)
 
     def _spawn_env(self) -> dict[str, str]:
         env = dict(os.environ if self.env is None else self.env)
         env.setdefault("PYTHONUNBUFFERED", "1")
         env.setdefault("PYTHONIOENCODING", "utf-8")
         env.setdefault("PYTHONUTF8", "1")
-        return env
+        frozen = instances_mod.frozen_identity()
+        if self.instance:
+            existing = str(env.get(instances_mod.ENV_INSTANCE) or "")
+            if existing and existing != self.instance:
+                raise instances_mod.InstanceSelectionError(
+                    f"conflicting SDK instance env: {existing!r} != "
+                    f"{self.instance!r}")
+            env[instances_mod.ENV_INSTANCE] = self.instance
+            if frozen is not None:
+                return instance_paths.apply_identity_env(env, identity=frozen)
+            return env
+        if frozen is not None:
+            return instance_paths.apply_identity_env(env, identity=frozen)
+        return instance_paths.apply_identity_env(env, source=env)
+
+    def _expected_instance(self) -> str | None:
+        if self.instance is not None:
+            return self.instance
+        frozen = instances_mod.frozen_identity()
+        return frozen.name if frozen is not None else None
+
+    def _verify_hello_instance(self, hello: dict[str, Any]) -> None:
+        expected = self._expected_instance()
+        if expected is None:
+            return
+        info = hello.get("instance")
+        if isinstance(info, dict):
+            actual = str(info.get("name") or "")
+        elif isinstance(info, str):
+            actual = info
+        else:
+            actual = ""
+        if actual == expected:
+            return
+        # Legacy servers predate the identity field; only a personal client
+        # tolerates an unreported identity, never a mismatched one.
+        if not actual and expected == instances_mod.DEFAULT_INSTANCE_NAME:
+            return
+        raise RpcError(
+            f"instance mismatch: server reported {actual or None!r}, "
+            f"expected {expected!r}", {"hello": hello})
 
     def _cwd(self) -> str | None:
         try:
@@ -782,6 +892,7 @@ class AsyncPedacitoClient:
         try:
             hello = await self.hello()
             check_protocol(str(hello.get("protocol_version") or ""))
+            self._verify_hello_instance(hello)
         except BaseException:
             await self.close()
             raise

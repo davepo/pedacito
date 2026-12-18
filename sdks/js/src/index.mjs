@@ -92,6 +92,7 @@ export function buildArgv(project = ".", options = {}) {
   const argv = [python, "-m", "pedacito", "rpc", String(project)];
   if (options.profile) argv.push("--profile", String(options.profile));
   if (options.configPath) argv.push("--config", String(options.configPath));
+  if (options.instance) argv.push("--instance", String(options.instance));
   return argv;
 }
 
@@ -186,6 +187,19 @@ export class PedacitoClient extends EventEmitter {
     try {
       hello = await this.hello();
       checkProtocol(String(hello.protocol_version || ""));
+      if (this.options.instance) {
+        const info = hello.instance;
+        const actual = info && typeof info === "object"
+          ? String(info.name || "")
+          : String(info || hello.instance_name || "");
+        const expected = String(this.options.instance);
+        if (actual !== expected) {
+          throw new RpcError(
+            `instance mismatch: server reported ${actual || "none"}, ` +
+            `expected ${expected}`,
+            { hello });
+        }
+      }
     } catch (error) {
       await this.close();
       throw error;

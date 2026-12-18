@@ -399,6 +399,10 @@ def child_env(cfg=None, base: dict | None = None, extra: dict | None = None
                PYTHONDONTWRITEBYTECODE="1")
     if extra:
         env.update(extra)
+    # Propagate the active/frozen instance identity to child processes, fail
+    # closed on a conflicting selection. Personal identity clears stale vars.
+    from . import instance_paths as _instance_paths
+    env = _instance_paths.apply_identity_env(env, source=src)
     return env
 
 

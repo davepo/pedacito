@@ -32,7 +32,6 @@ import re
 import sqlite3
 from pathlib import Path
 
-from . import config as config_mod
 from .index import SESSION_DIR, state_dir
 
 logger = logging.getLogger(__name__)
@@ -105,7 +104,8 @@ def session_dir(root) -> Path:
     """Path of the session directory: the project's, or the shared per-user
     one when a run has no project root."""
     if root is None:
-        return config_mod.USER_STATE_DIR / GLOBAL_SESSIONS_SUBDIR
+        from . import instance_paths
+        return instance_paths.user_state_dir() / GLOBAL_SESSIONS_SUBDIR
     return state_dir(Path(root), SESSION_DIR)
 
 

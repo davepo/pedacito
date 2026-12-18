@@ -50,8 +50,8 @@ def _history_lock():
 
 
 def _backup_store() -> Path:
-    from .config import USER_STATE_DIR
-    return Path(USER_STATE_DIR) / _BACKUP_ROOT_NAME
+    from . import instance_paths
+    return instance_paths.user_state_dir() / _BACKUP_ROOT_NAME
 
 
 def _project_key(project_root) -> str:

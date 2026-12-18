@@ -4478,7 +4478,6 @@ class CommandsMixin:
     def _import_context(self, wanted: str) -> None:
         """Resolve `wanted` in the project store, then the global store, and
         pin its distilled summary. Never copies raw turns or tool output."""
-        from .. import config as config_mod
         from .. import session_store
 
         ref_id = str(wanted or "").strip().lstrip("@").strip()
@@ -4500,7 +4499,8 @@ class CommandsMixin:
         if record is None:
             # Global store (the GUI's project-less mode). Only open it when it
             # already exists: importing a missing id must not create state.
-            global_db = (config_mod.USER_STATE_DIR
+            from .. import instance_paths
+            global_db = (instance_paths.user_state_dir()
                          / session_store.GLOBAL_SESSIONS_SUBDIR
                          / session_store.DB_NAME)
             if global_db.exists():

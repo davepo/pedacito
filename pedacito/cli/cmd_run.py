@@ -172,8 +172,9 @@ class _BudgetScope:
             self.receipt_path = rp
             self.receipt_explicit = True
         elif self.root_task_id:
+            from .. import instance_paths
             self.receipt_path = (
-                self.root / ".pedacito" / "receipts"
+                instance_paths.project_state_dir(self.root) / "receipts"
                 / f"{self.root_task_id}.json")
         self.preflight_error = self._preflight_strict_unknown_pricing()
         return self

@@ -142,8 +142,9 @@ class _JobBudgetScope:
             self.root_task_id = str(
                 getattr(self.ledger, "root_task_id", "") or "")
             if self.root is not None and self.root_task_id:
+                from .. import instance_paths
                 self.receipt_path = (
-                    self.root / ".pedacito" / "receipts"
+                    instance_paths.project_state_dir(self.root) / "receipts"
                     / f"{self.root_task_id}.json")
             self.preflight_error = self._preflight_strict_unknown_pricing()
         if self.job is not None:

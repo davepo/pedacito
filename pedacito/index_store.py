@@ -160,10 +160,11 @@ class IndexStats:
 
 
 def _db_path(root: Path, db_path: Path | None = None) -> Path:
-    """The SQLite path under ``<root>/.pedacito/index.db`` (or an override)."""
+    """The SQLite path under the active instance's project state dir."""
     if db_path is not None:
         return Path(db_path)
-    return Path(root) / INDEX_DIR / INDEX_DB_FILE
+    from . import instance_paths
+    return instance_paths.project_state_dir(Path(root)) / INDEX_DB_FILE
 
 
 def _dumps(value: Any) -> str:

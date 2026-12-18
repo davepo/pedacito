@@ -44,7 +44,6 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
-from . import config as config_mod
 from . import fileio, notify, proc as proc_mod, safety, sandbox, worktree, workspace
 from .session_ctx import RunBudget, RunBudgetError
 
@@ -234,7 +233,8 @@ def validate_cron(expr: str) -> str | None:
 # ------------------------------------------------------------------- store --
 def store_path() -> Path:
     """The per-user schedules store (``USER_STATE_DIR / "schedules.json"``)."""
-    return Path(config_mod.USER_STATE_DIR) / "schedules.json"
+    from . import instance_paths
+    return instance_paths.user_state_dir() / "schedules.json"
 
 
 def _posix(project: str) -> str:
@@ -353,6 +353,8 @@ def run_command(argv, *, timeout: float | None = None,
     if os.name != "nt":
         # Its own session/process group lets us signal the whole tree on expiry.
         kwargs["start_new_session"] = True
+    from . import instance_paths
+    kwargs["env"] = instance_paths.apply_identity_env(os.environ)
     try:
         proc = subprocess.Popen(
             list(argv), shell=False, cwd=str(cwd) if cwd is not None else None,
@@ -451,12 +453,14 @@ def _safe_id(spec_id: str) -> str:
 
 def occurrence_store_dir() -> Path:
     """The durable per-user occurrence-claim store (``USER_STATE_DIR``)."""
-    return Path(config_mod.USER_STATE_DIR) / "scheduler" / "occurrences"
+    from . import instance_paths
+    return instance_paths.user_state_dir() / "scheduler" / "occurrences"
 
 
 def artifacts_dir() -> Path:
     """The scheduler artifacts directory for recoverable work-product patches."""
-    return Path(config_mod.USER_STATE_DIR) / "scheduler" / "artifacts"
+    from . import instance_paths
+    return instance_paths.user_state_dir() / "scheduler" / "artifacts"
 
 
 def _occurrence_path(spec_id: str, due: datetime) -> Path:

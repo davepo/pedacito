@@ -190,7 +190,9 @@ def current_git_branch(project_root: Path | str) -> str:
 
 
 def _campaigns_dir(project_root: Path | str) -> Path:
-    return Path(project_root).expanduser().resolve() / ".pedacito" / CAMPAIGNS_DIR
+    from . import instance_paths
+    root = Path(project_root).expanduser().resolve()
+    return instance_paths.project_state_dir(root) / CAMPAIGNS_DIR
 
 
 def _journal_path(project_root: Path | str, campaign_id: str) -> Path:

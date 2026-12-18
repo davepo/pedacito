@@ -346,8 +346,8 @@ def load_manifest(path: Path | str) -> PackageManifest:
 
 def _trust_store() -> Path:
     """The per-user trust store path, resolved at call time (tests patch it)."""
-    from . import config as config_mod
-    return Path(config_mod.USER_STATE_DIR) / TRUST_FILENAME
+    from . import instance_paths
+    return instance_paths.user_state_dir() / TRUST_FILENAME
 
 
 def _path_key(path: Path | str) -> str:
