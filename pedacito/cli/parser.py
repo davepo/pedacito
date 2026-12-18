@@ -6,6 +6,7 @@ import argparse
 import sys
 
 from .. import __version__, i18n
+from ..command_aliases import ALIAS_PAIRS, normalize_cli_argv
 from .specs import COMMAND_GROUPS, COMMAND_SPECS, _Marker
 
 __doc__ = """Command line interface: argument parsing and the pedacito subcommands.
@@ -534,7 +535,8 @@ class _PedacitoArgumentParser(argparse.ArgumentParser):
             self._reattach_shadows(saved)
 
     def parse_args(self, args=None, namespace=None):
-        argv = list(sys.argv[1:] if args is None else args)
+        argv = normalize_cli_argv(
+            list(sys.argv[1:] if args is None else args))
         shadow = self._shadow_invocation(argv)
         if shadow is not None:
             head, child, tail = shadow
@@ -559,6 +561,27 @@ class _PedacitoArgumentParser(argparse.ArgumentParser):
             else:
                 argv = _reorder_codemod_argv(argv)
         return super().parse_args(argv, namespace)
+
+
+def _alias_help(parser, lang, command=None):
+    """Show only aliases available at this command, without adding choices."""
+    lines = []
+    for surface, alias, target in ALIAS_PAIRS:
+        if surface == "cli.option":
+            if target not in parser._option_string_actions:
+                continue
+        elif surface in ("cli.command", "cli.nested"):
+            if command and target.split()[0] != command:
+                continue
+        else:
+            continue
+        lines.append(f"{alias} = {target}")
+    if not lines:
+        return None
+    title = "Alias en español" if lang == "es" else "Spanish aliases"
+    if command:  # Subcommand formatters reflow the epilog as one paragraph.
+        return title + ": " + "; ".join(lines)
+    return title + ":\n  " + "\n  ".join(lines)
 
 
 def _build_subcommand(sub, spec, t, active_lang):
@@ -614,8 +637,10 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
     sub._pedacito_groups = COMMAND_GROUPS
 
     for spec in COMMAND_SPECS:
-        _build_subcommand(sub, spec, t, active_lang)
+        parser = _build_subcommand(sub, spec, t, active_lang)
+        parser.epilog = _alias_help(parser, active_lang, spec["name"])
 
+    ap.epilog = _alias_help(ap, active_lang)
     ap._pedacito_inject_default = True
     return ap
 

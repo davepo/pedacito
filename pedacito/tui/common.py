@@ -13,6 +13,8 @@ import sys
 import textwrap
 import unicodedata
 
+from ..command_aliases import TUI_COMMAND_ALIASES
+
 _ALT_SCREEN_ON = ("\x1b[?1049h\x1b[?1007h\x1b[?1000l\x1b[?1006l"
                   "\x1b[?2004h\x1b[?25l\x1b[2J\x1b[H")
 
@@ -123,6 +125,7 @@ _SLASH_COMMANDS = [
     "/map", "/files",
     "/reset", "/sidebar", "/scroll", "/mouse", "/a11y", "/clear",
     "/quit", "/exit",
+    *TUI_COMMAND_ALIASES,
 ]
 
 _KNOWN_KEYS = {
