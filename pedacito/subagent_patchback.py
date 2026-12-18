@@ -178,17 +178,90 @@ class StagingArea:
     _temp: bool = False
 
 
+# Conservative generated-cache directory names for non-Git staging copies,
+# which have no ignore metadata to consult. Keep this list limited to caches
+# and build-environment directories already excluded from the non-Git baseline
+# so legitimate source files/additions are never dropped.
+_NON_GIT_ARTIFACT_PARTS = frozenset({
+    ".git", ".pedacito", ".venv", "venv", "node_modules",
+    "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache",
+    ".pytype", ".pyre", ".tox", ".nox", ".hypothesis",
+})
+
+
+def _is_non_git_artifact(rel: str) -> bool:
+    return any(part in _NON_GIT_ARTIFACT_PARTS
+               for part in str(rel or "").replace("\\", "/").split("/"))
+
+
+def _git_ignored_untracked(staging: Path) -> set[str] | None:
+    """Untracked paths ignored by Git in ``staging``, or ``None`` when the
+    staging area is not a Git-backed checkout (or Git is unavailable).
+
+    Using ``ls-files --others --ignored --exclude-standard`` delegates all
+    ignore semantics (nested ``.gitignore`` files, negations, global and
+    repository-local excludes) to Git, and lists only untracked paths -- so
+    tracked files are preserved even when their names match an ignore rule.
+    """
+    if not (staging / ".git").exists() or not shutil.which("git"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-c", "core.quotepath=false", "ls-files", "--others",
+             "--ignored", "--exclude-standard", "-z"],
+            cwd=str(staging), check=False, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    raw = os.fsdecode(proc.stdout or b"")
+    return {item for item in raw.split("\0") if item}
+
+
+def _matches_path_or_parent(rel: str, paths: set[str]) -> bool:
+    if rel in paths:
+        return True
+    parts = rel.split("/")
+    prefix = ""
+    for part in parts[:-1]:
+        prefix = f"{prefix}/{part}" if prefix else part
+        if prefix in paths:
+            return True
+    return False
+
+
+def _is_sensitive_rel(rel: str) -> bool:
+    try:
+        from . import security
+        return security.is_sensitive_path(rel)
+    except Exception:
+        return False
+
+
 def snapshot_base(staging_path: Path | str) -> dict[str, bytes]:
     """The exact carried-over base of a staging area: ``{rel: bytes}`` for every
     regular file, excluding git and Pedacito bookkeeping (``.git/`` and
-    ``.pedacito/``)."""
+    ``.pedacito/``) plus generated artifacts.
+
+    In a Git-backed worktree, untracked paths ignored by Git are excluded
+    while tracked files (even ignored ones) and non-ignored additions remain.
+    In a non-Git staging copy, conservative cache directories are excluded.
+    The same filter is applied to the baseline and post-worker snapshots so
+    generated caches never appear as child changes."""
     staging = Path(staging_path)
+    ignored = _git_ignored_untracked(staging)
     out: dict[str, bytes] = {}
     for p in sorted(staging.rglob("*")):
         if not p.is_file() or p.is_symlink():
             continue
         rel = p.relative_to(staging).as_posix()
         if rel == ".git" or rel.startswith(".git/") or _is_state_path(rel):
+            continue
+        if ignored is not None:
+            if _matches_path_or_parent(rel, ignored) \
+                    and not _is_sensitive_rel(rel):
+                continue
+        elif _is_non_git_artifact(rel):
             continue
         try:
             out[rel] = p.read_bytes()
@@ -218,6 +291,10 @@ def isolated_staging_copy(
     base_content: dict[str, bytes] = {}
     for rel, data in sorted(baseline.working_bytes.items()):
         if data is None:                   # absent (deleted/renamed-away): nothing to copy
+            continue
+        if rel == ".git" or rel.startswith(".git/") or _is_state_path(rel):
+            continue
+        if _is_non_git_artifact(rel):      # match the post-worker snapshot filter
             continue
         dst = dest / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
