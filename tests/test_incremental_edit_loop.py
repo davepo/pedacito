@@ -294,3 +294,60 @@ def test_no_followup_when_every_clause_is_addressed(tmp_path):
     assert not [name for name, _ in events if name == "coverage_followup"]
     assert "Coverage follow-up" not in reply
     assert len(client.chat_calls) == 2
+
+
+# ------------------------------------- bounded small-model recovery (WP-D)
+def test_prose_and_malformed_incremental_replays_recover_with_target_prompts(
+        tmp_path):
+    root, idx, cfg = _two_file_project(tmp_path, repair_rounds=2)
+    malformed = (
+        "--- FILE: pricing.py\n<<<<<<< SEARCH\n"
+        "def add_tax(price, rate):\n"
+        "    return round(price * (1 + rate), 2)\n=======\n"
+        "def add_tax(price, rate):\n"
+        "    return round(price * (1 + rate), 3)\n")
+    client = SeqModel(
+        ["I will update add_tax in prose.", malformed, HUNK_ADD_TAX])
+    agent = Agent(idx, client, cfg)
+
+    results, _reply, _findings = agent.apply_edit_intents(
+        "Change add_tax", "gathered source", INTENTS[:1], verbose=False)
+
+    assert [r.ok for r in results] == [True]
+    assert len(client.chat_calls) == 3
+    prose_prompt = client.chat_calls[1][-1]["content"]
+    assert "pricing.py" in prose_prompt and "add_tax" in prose_prompt
+    assert "prose-only" in prose_prompt
+    assert "--- FILE: pricing.py SYMBOL add_tax" in prose_prompt
+    malformed_prompt = client.chat_calls[2][-1]["content"]
+    assert "malformed edit block" in malformed_prompt
+    assert "rate), 3" in (root / "pricing.py").read_text(encoding="utf-8")
+
+
+def test_unreachable_duplicate_return_is_fed_into_incremental_repair(tmp_path):
+    root, idx, cfg = _two_file_project(tmp_path, repair_rounds=2)
+    (root / "calc.py").write_text(
+        "def add(a, b):\n    return a - b\n", encoding="utf-8")
+    idx = index_mod.reindex_file(idx, "calc.py", cfg, save=False)
+    bad = (
+        "--- FILE: calc.py SYMBOL add\n<<<<<<< SEARCH\n=======\n"
+        "def add(a, b):\n    return a + b\n    return a - b\n"
+        ">>>>>>> REPLACE\n")
+    good = (
+        "--- FILE: calc.py SYMBOL add\n<<<<<<< SEARCH\n=======\n"
+        "def add(a, b):\n    return a + b\n>>>>>>> REPLACE\n")
+    client = SeqModel([bad, good])
+    agent = Agent(idx, client, cfg)
+
+    results, _reply, _findings = agent.apply_edit_intents(
+        "Fix add in calc.py", "", [
+            {"file": "calc.py", "symbol": "add",
+             "intended_change": "return a + b"}], verbose=False)
+
+    assert [r.ok for r in results] == [True]
+    assert len(client.chat_calls) == 2
+    prompt = client.chat_calls[1][-1]["content"]
+    assert "unreachable statement after return" in prompt
+    assert "duplicate return" in prompt
+    assert (root / "calc.py").read_text(encoding="utf-8") == (
+        "def add(a, b):\n    return a + b\n")

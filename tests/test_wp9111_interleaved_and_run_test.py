@@ -501,3 +501,107 @@ def test_planner_preserves_delegation_instructions_in_prompt_and_filter():
     assert titles[0] in kept
     assert titles[1] in kept
     assert titles[2] not in kept
+
+
+# ===================================================================== 6 ====
+# WP-D: already-applied edit re-read and requested CLI behavior validation
+
+
+def test_interleaved_already_applied_edit_returns_fresh_current_content(
+        tmp_path):
+    from pedacito.interleaved import run_interleaved
+
+    client = _ScriptedClient([
+        [("edit_file", {
+            "file": "calc.py",
+            "search": "    total = a - b\n    return total",
+            "replace": "    total = a + b\n    return total",
+        })],
+        [("edit_file", {
+            "file": "calc.py",
+            "search": "    total = a - b\n    return total",
+            "replace": "    total = a + b\n    return total",
+        })],
+        [("finish", {"summary": "fixed"})],
+    ])
+    root, agent = _make_agent(
+        tmp_path, client, allow_write=True,
+        files={"calc.py": "def add(a, b):\n    total = a - b\n"
+                          "    return total\n"})
+    res = run_interleaved(agent, "fix add in calc.py", apply=True)
+    edits = [m["content"] for m in res.transcript
+             if m["role"] == "tool" and m.get("name") == "edit_file"]
+    assert "already applied" in edits[1]
+    assert "CURRENT CONTENT of calc.py" in edits[1]
+    assert "total = a + b" in edits[1]
+    assert (root / "calc.py").read_text(encoding="utf-8") == (
+        "def add(a, b):\n    total = a + b\n    return total\n")
+
+
+def test_interleaved_requested_cli_behavior_is_validated_and_repairs(
+        tmp_path):
+    from pedacito.interleaved import STOP_FINISH, run_interleaved
+
+    initial = (
+        "import argparse\n\n\ndef main():\n"
+        "    p = argparse.ArgumentParser()\n"
+        "    p.add_argument('--name')\n"
+        "    a = p.parse_args()\n"
+        "    print('Hi, ' + a.name)\n\n"
+        "if __name__ == '__main__':\n"
+        "    main()\n"
+    )
+    fixed = initial.replace("print('Hi, ' + a.name)",
+                            "print('Hello, ' + a.name)")
+    broken = initial.replace("print('Hi, ' + a.name)",
+                             "print('Hello there, ' + a.name)")
+    client = _ScriptedClient([
+        [("write_file", {"file": "cli.py", "content": broken})],
+        [("finish", {"summary": "done"})],
+        [("write_file", {"file": "cli.py", "content": fixed})],
+        [("finish", {"summary": "fixed"})],
+    ])
+    root, agent = _make_agent(
+        tmp_path, client, allow_write=True, files={"cli.py": initial})
+    res = run_interleaved(
+        agent,
+        "Fix the CLI in cli.py: `python cli.py --name Ada` prints "
+        "`Hello, Ada`.",
+        apply=True,
+    )
+    msgs = [m["content"] for m in res.transcript if m["role"] == "tool"]
+    assert "requested CLI behavior failed" in msgs[0]
+    assert msgs[1].startswith("NOT FINISHED")
+    assert res.ok and res.stop_reason == STOP_FINISH
+    assert "print('Hello, ' + a.name)" in (
+        root / "cli.py").read_text(encoding="utf-8")
+
+
+def test_interleaved_unreachable_duplicate_return_is_gated(tmp_path):
+    from pedacito.interleaved import run_interleaved
+
+    client = _ScriptedClient([
+        [("edit_file", {
+            "file": "calc.py",
+            "search": "return a + b",
+            "replace": "return a + b\n    return a - b",
+        })],
+        [("edit_file", {
+            "file": "calc.py",
+            "search": "return a + b\n    return a - b",
+            "replace": "return a + b + 1",
+        })],
+        [("finish", {"summary": "fixed"})],
+    ])
+    root, agent = _make_agent(
+        tmp_path, client, allow_write=True,
+        files={"calc.py": "def add(a, b):\n    return a + b\n"})
+    res = run_interleaved(agent, "fix add in calc.py", apply=True)
+    edits = [m["content"] for m in res.transcript
+             if m["role"] == "tool" and m.get("name") == "edit_file"]
+    assert "GATE ERROR" in edits[0]
+    assert "unreachable statement after return" in edits[0]
+    assert "GATE ERROR" not in edits[1]
+    assert res.ok and res.stop_reason == STOP_FINISH
+    assert "return a + b + 1" in (
+        root / "calc.py").read_text(encoding="utf-8")
