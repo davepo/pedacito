@@ -582,6 +582,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # main loop pumps redraws, steering, and Esc/Ctrl+C cancellation.
         self._task_running = False
         self._task_thread: threading.Thread | None = None
+        self._detached_worker: threading.Thread | None = None
         self._task_holder: dict | None = None
         self._task_on_done = None
         # Mid-run steering queue (cfg._steer) and clarifying questions
@@ -2530,6 +2531,19 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         else:
             self._steer_q = None
 
+    def _reject_busy(self, action: str) -> bool:
+        """Stop requests cancellation; only worker exit makes a restore safe."""
+        worker = getattr(self, "_task_thread", None) or getattr(self, "_detached_worker", None)
+        if not (getattr(self, "_task_running", False) or getattr(self, "_busy", False)
+                or (worker is not None and worker.is_alive())):
+            return False
+        self._append(
+            f"{action} not run: a task is already running. "
+            "Stop it (Esc/Ctrl+C) and wait for it to finish, then retry.",
+            "error")
+        self._dirty = True
+        return True
+
     def _run_in_worker(self, work, on_done=None) -> dict:
         """Run `work` on the `pdc-tui-task` worker thread.
 
@@ -2544,11 +2558,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # WP-9107: a mid-run worker-spawning slash command must not clobber the
         # active task's thread/holder/cancel event. Refuse cleanly and keep the
         # in-flight task running (its thread and cancel token stay untouched).
-        if self.interactive and getattr(self, "_task_running", False):
-            self._append(
-                "a task is already running; press Esc/Ctrl+C to cancel it, "
-                "or use /queue add ...", "system")
-            self._dirty = True
+        if self._reject_busy("Command"):
             return {"result": None, "error": None, "telemetry": {},
                     "done": True, "cancelled": False}
         holder: dict = {"result": None, "error": None, "telemetry": {},
@@ -2873,7 +2883,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 still_alive = bool(worker.is_alive())
             except Exception:
                 still_alive = False
-            if not still_alive:
+            if still_alive:
+                self._detached_worker = worker
+            else:
                 events.pop(worker_tid, None)
         self._poll_events(force=True)
         self._stop_watcher()
@@ -3125,6 +3137,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                     cancel=self._cancel_task, retry=retry, branch=branch)
                 if code == 200 and action == "retry":
                     self.run_task(f"{self._retry_task}\nRetry strategy: {text}")
+            if not remote and action == "steer" and code == 200:
+                # 'applied' means the control plane accepted a note, not that
+                # the model has seen it or acted on it.
+                self._append(f"Steering queued for the next model step: {text}", "system")
+                return
             self._append(f"{remote or 'local'} · {action} · {reply.get('status', code)}"
                          f" · {reply.get('detail') or reply.get('error', '')}",
                          "system" if code == 200 else "error")
