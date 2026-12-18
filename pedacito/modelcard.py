@@ -326,6 +326,15 @@ def card_meta(card: dict | None) -> dict:
             # edit-format cleanliness measured by `pedacito calibrate`.
             "tok_per_s": float(measured.get("tok_per_s") or 0.0),
             "edit_format": float(measured.get("edit_format") or 0.0)}
+    if not is_image:
+        meta["score_measured"] = measured.get("overall") is not None
+        provenance = card.get("provenance")
+        if isinstance(provenance, dict) and provenance.get("status") == "partial":
+            meta["calibration_partial"] = True
+            meta["calibration_counts"] = {
+                key: len(values) if isinstance(values := provenance.get(key), list) else 0
+                for key in ("measured", "deferred", "unavailable")
+            }
     labels = _clean_labels(card.get("labels"))
     if labels is not None:
         meta["labels"] = labels
@@ -4672,7 +4681,10 @@ def render(card: dict) -> str:
     c = card.get("choices", {})
     age = (time.time() - float(card.get("ts", 0))) / 86400
     lines = [f"model card for {card.get('model')}  ({age:.1f} days old, "
-             f"overall {m.get('overall', '?')})"]
+             f"overall {m.get('overall', 'not measured')})"]
+    provenance = card.get("provenance")
+    if isinstance(provenance, dict) and provenance.get("status") == "partial":
+        lines.append("  Partial calibration; run `pdc calibrate --recalibrate` for a full measurement.")
     if card.get("_needs_recalibrate"):
         lines.append("  (v1 card: re-calibrate to record per-probe means)")
     if _card_missing_temperatures(card):

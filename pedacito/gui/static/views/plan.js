@@ -292,12 +292,18 @@ function CalibrationBadge(props) {
       title=${'Hosted provider model \u2014 uses provider-table defaults automatically.\nCalibration disabled for hosted models.'}>
       <b>\u2601 Hosted API</b></span>`;
   }
+  if (cal.calibrated && !cal.calibrated_stale && cal.calibration_partial) {
+    const counts = cal.calibration_counts || {};
+    return html`<span class="chip cal-chip stale" id="calChip" onClick=${openProfiles}
+      title=${`${counts.measured || 0} measured, ${counts.deferred || 0} deferred, ${counts.unavailable || 0} unavailable. Click to open Model discovery.`}>
+      <b>Partial calibration</b></span>`;
+  }
   if (cal.calibrated && !cal.calibrated_stale) {
     const age = cal.calibrated_age_days || 0;
     const ago = age <= 0 ? 'today' : age + 'd ago';
     return html`<span class="chip cal-chip ok" id="calChip" onClick=${openProfiles}
       title=${'Calibrated ' + (cal.calibrated_at || '') + '\nscore: '
-        + Number(cal.card_score || 0).toFixed(2) + calChoicesTip(cal.card_choices)
+        + (cal.score_measured === false ? 'not measured' : Number(cal.card_score || 0).toFixed(2)) + calChoicesTip(cal.card_choices)
         + tuneTip()
         + '\nClick to open Settings \u2192 Model discovery'}>
       <b>\u2713 Calibrated (${ago})</b></span>`;
