@@ -394,7 +394,7 @@ def test_crash_between_write_and_record_is_reconciled_once(tmp_path):
     rid = staged.review_id
     # The process died after the writer landed the bytes but before the
     # lifecycle/effect update was recorded.
-    (root / "b.py").write_text("y = 99\n", encoding="utf-8")
+    (root / "b.py").write_bytes(b"y = 99\n")
     q.close()
 
     q2 = review.ReviewQueue("ses_cr", root=root, durable=True)

@@ -49,6 +49,8 @@ def _repo(tmp_path: Path, files: dict[str, str], name: str = "proj") -> Path:
     root = tmp_path / name
     root.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    # Parent and worker checkouts must start with byte-identical files.
+    subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=root, check=True)
     subprocess.run(["git", "config", "user.email", "t@example.com"],
                    cwd=root, check=True)
     subprocess.run(["git", "config", "user.name", "t"], cwd=root, check=True)

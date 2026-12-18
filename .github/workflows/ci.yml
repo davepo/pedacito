@@ -103,18 +103,16 @@ jobs:
           cache: pip
       - name: Install (with browser extras)
         run: pip install -e ".[dev,browser]"
+      - name: Resolve Playwright version
+        id: playwright
+        run: echo "version=$(python -m playwright --version)" >> "$GITHUB_OUTPUT"
       - name: Cache Playwright browsers
-        id: playwright-cache
         uses: actions/cache@v5
         with:
           path: ~/.cache/ms-playwright
-          key: ${{ runner.os }}-playwright-${{ hashFiles('pyproject.toml') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-playwright-${{ steps.playwright.outputs.version }}
       - name: Install browser dependencies and Chromium
-        run: |
-          python -m playwright install-deps chromium
-          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
-            python -m playwright install chromium
-          fi
+        run: python -m playwright install --with-deps chromium
       - name: Browser layout checks
         run: |
           python -c "from pedacito import domcheck; assert domcheck.available()[0]"
