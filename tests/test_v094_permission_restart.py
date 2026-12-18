@@ -65,6 +65,15 @@ def _park_permission(srv, info, root, *, timeout_s=30.0):
     sid = created["session_id"]
     ws = srv.get_session(sid)
     ws.ctx.permission_broker.timeout_s = timeout_s
+    notified = threading.Event()
+
+    def _on_permission_emitted(env):
+        if getattr(env, "kind", "") == "permission_request":
+            notified.set()
+
+    # Registered after DaemonServer._on_bus_event, so `notified` fires only
+    # after durable persistence and notification dispatch have completed.
+    ws.ctx.event_bus.add_listener(_on_permission_emitted)
     result: dict = {}
 
     def ask():
@@ -73,8 +82,12 @@ def _park_permission(srv, info, root, *, timeout_s=30.0):
             "detail": "echo hi", "key": "echo hi"})
 
     worker = threading.Thread(target=ask, daemon=True)
-    worker.start()
-    assert _wait_until(lambda: bool(ws.ctx.permission_broker.pending()))
+    try:
+        worker.start()
+        assert notified.wait(timeout=5.0)
+        assert _wait_until(lambda: bool(ws.ctx.permission_broker.pending()))
+    finally:
+        ws.ctx.event_bus.remove_listener(_on_permission_emitted)
     ws.state = "waiting_permission"
     return sid, ws, worker, result, ws.ctx.permission_broker.pending()[0]
 
@@ -381,11 +394,18 @@ def test_real_daemon_restart_preserves_actionable_parked_permission(tmp_path):
             {"task": "parked task", "background": True},
             token=info1["token"])
         assert code in (200, 202), body
-        assert _wait_until(
-            lambda: _request(
-                info1, "GET", f"/v1/sessions/{sid}",
-                token=info1["token"])[1].get("pending_permission_count") == 1,
-            timeout=8.0)
+        def _parked_and_notified():
+            _c, meta = _request(
+                info1, "GET", f"/v1/sessions/{sid}", token=info1["token"])
+            return (
+                meta.get("pending_permission_count") == 1
+                and meta.get("state") == "waiting_permission"
+                and alerts.exists()
+                and alerts.read_text(encoding="utf-8").splitlines() == [
+                    "permission"]
+            )
+
+        assert _wait_until(_parked_and_notified, timeout=8.0)
         code, before_meta = _request(
             info1, "GET", f"/v1/sessions/{sid}", token=info1["token"])
         assert code == 200
