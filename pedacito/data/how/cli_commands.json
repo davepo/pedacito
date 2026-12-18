@@ -1240,6 +1240,18 @@
     "common": true
   },
   {
+    "name": "instance",
+    "usage": "pedacito instance [status|list|inspect|create|restart|cleanup] [NAME] [--temporary] [--yes] [--json]",
+    "summary": "Show the active runtime identity and manage stored instances. Restart preserves named state but recreates stale temporary instances. Cleanup removes the instance root. Active and live resources are protected.",
+    "keywords": ["instance", "temporary", "cleanup", "isolation"],
+    "examples": ["pedacito instance create demo", "pedacito instance inspect demo --json", "pedacito instance cleanup demo --yes"],
+    "flags": [
+      {"flag": "--temporary", "help": "Create a process-owned instance that becomes stale when the command exits."},
+      {"flag": "--yes", "help": "Confirm deletion or temporary recreation."},
+      {"flag": "--json", "help": "Print a JSON object."}
+    ]
+  },
+  {
     "name": "daemon",
     "usage": "pedacito daemon [start|stop|restart|status|sessions] [--port N] [--foreground] [--channels NAME[,NAME...]] [--json]",
     "summary": "Headless loopback-only daemon: a warm index and model leases shared by isolated workspace sessions. Every endpoint requires the per-run bearer token and nothing is exposed beyond 127.0.0.1. `status` (the default) exits 0 cleanly when no daemon is running, `restart` stops a running daemon and starts a fresh one, and `sessions` lists attached clients. Also serves the scoped Blackboard and an optional Permission Relay.",

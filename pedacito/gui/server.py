@@ -192,6 +192,15 @@ def index_html(data: bytes) -> bytes:
     so a reload with no project open paints in the user's language and
     colorscheme instead of flashing defaults until /api/state answers.
     theme.js still lets a browser-local pick override them."""
+    from html import escape
+
+    from ..instance_ui import label
+
+    badge = escape(label()).encode("utf-8")
+    data = data.replace(b"<title>pedacito</title>",
+                        "<title>pedacito — ".encode() + badge + b"</title>", 1)
+    data = data.replace(b'<body data-view="chat">',
+                        b'<body data-view="chat" data-instance="' + badge + b'">', 1)
     theme = STATE.user_theme()
     lang = i18n.normalize_lang(STATE.user_language())
     high_contrast = STATE.user_high_contrast()
