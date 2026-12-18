@@ -9,7 +9,11 @@ adds the phrase-matching layer on top.
 
 from __future__ import annotations
 
+import ast
+import hashlib
+import json
 import re
+import shlex
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -1249,6 +1253,796 @@ def _prose_collapse(reply: str) -> bool:
     return len(set(words)) / len(words) < 0.22
 
 
+# ---------------------------------------------------------------------------
+# Evidence-backed conditional repair completion (WP-D / R05 attempt 2)
+# ---------------------------------------------------------------------------
+
+_CONDITIONAL_REPAIR_RES = (
+    re.compile(
+        r"\b(?:fix|repair|resolve|address|correct)\s+"
+        r"(?:any|all|the\s+remaining|remaining|existing)\s+"
+        r"(?:test\s+)?(?:failures?|failing\s+tests?|failed\s+tests?)\b",
+        re.IGNORECASE),
+    re.compile(
+        r"\b(?:fix|repair|resolve|address|correct)\s+"
+        r"(?:the\s+)?(?:failing|failed)\s+tests?\b",
+        re.IGNORECASE),
+    re.compile(
+        r"\b(?:fix|repair|resolve|address|correct)\s+"
+        r"(?:the\s+)?test\s+failures?\b",
+        re.IGNORECASE),
+    re.compile(
+        r"\b(?:fix|repair|resolve|address|correct)\s+failures?\b",
+        re.IGNORECASE),
+    re.compile(
+        r"\b(?:make|get|ensure)\b[^.\n]{0,60}\b"
+        r"all\s+(?:the\s+)?tests?\s+(?:pass|passing|green)\b",
+        re.IGNORECASE),
+)
+
+
+def _is_conditional_repair_task(task: str) -> bool:
+    """True for a conditional repair checkpoint ("fix any failures", "fix
+    failing tests", "fix any failures until all tests pass").
+
+    Such a task is satisfied by evidence that the current suite is green, not
+    by editing a particular file: a clean no-op is a legitimate completion
+    when a fresh, relevant test run passed on the current workspace."""
+    from ... import verify as verify_mod
+    cleaned = verify_mod.clean_task_for_coverage(str(task or ""))
+    text = " ".join(cleaned.split())
+    if not text:
+        return False
+    if any(rx.search(text) for rx in _CONDITIONAL_REPAIR_RES):
+        return True
+    low = text.lower()
+    if re.search(r"\b(?:fix|repair|make|get|ensure)\b", low) and re.search(
+            r"\buntil\s+(?:all\s+)?(?:the\s+)?tests?\s+"
+            r"(?:pass|passes|are\s+green|go\s+green)\b", low):
+        return True
+    return False
+
+
+_PASS_TALLY_RE = re.compile(
+    r"\b([1-9]\d*)\s+passed\b|^#\s*pass\s+([1-9]\d*)\b|"
+    r"^ℹ\s*pass\s+([1-9]\d*)\b|\bpass\s+([1-9]\d*)\b",
+    re.MULTILINE | re.IGNORECASE)
+_FAIL_TALLY_RE = re.compile(
+    r"\b([1-9]\d*)\s+(?:failed|errors?)\b|"
+    r"^#\s*fail\s+([1-9]\d*)\b|^ℹ\s*fail\s+([1-9]\d*)\b|"
+    r"\bfail\s+([1-9]\d*)\b",
+    re.MULTILINE | re.IGNORECASE)
+_SKIP_TALLY_RE = re.compile(
+    r"\b([1-9]\d*)\s+(?:skipped|deselected|xfailed)\b",
+    re.IGNORECASE)
+_COLLECTION_ERROR_RE = re.compile(
+    r"collection[_ ]error|error\s+collecting|errors?\s+during\s+collection|"
+    r"not\s+collected|nothing\s+was\s+collected|collected\s+0\s+items|"
+    r"collected\s+no\s+tests|no\s+tests\s+ran|nothing\s+to\s+verify|"
+    r"exit\s+code\s+means:\s*interrupted|function\s+uses\s+no\s+argument|"
+    r"interrupted:\s*\d+\s+error|pytest:\s*error:|"
+    r"exited\s+2\s+before\s+test\s+verdicts|"
+    r"stopped:\s*timed\s+out|no\s+working\s+pytest\s+runner|"
+    r"pytest\s+is\s+not\s+installed|no\s+module\s+named\s+pytest",
+    re.IGNORECASE)
+_NUDGE_TAIL_RE = re.compile(
+    r"\n\n(?:\[\d+ lookups left after this one\] Next action\?|"
+    r"This is your LAST lookup\. Choose 'done' unless you truly need one more\.|"
+    r"\[Next action\? No lookup limit[^\]]*\])\s*$")
+
+
+def _parse_test_run_observation(obs: str) -> dict[str, Any]:
+    """Strictly classify one `run_test` observation as fresh green evidence.
+
+    Only a complete, non-empty, passing run qualifies. Runner errors,
+    collection errors, empty suites, skipped/ filtered subsets, failed tests
+    and malformed output all return ok=False with a short reason."""
+    text = str(obs or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if text.startswith("RESULT:\n"):
+        text = text[len("RESULT:\n"):]
+    text = _NUDGE_TAIL_RE.sub("", text).strip()
+    out: dict[str, Any] = {
+        "ok": False, "reason": "", "command": "", "returncode": None,
+        "passed": 0, "failed": 0, "output": text,
+    }
+    if not text:
+        out["reason"] = "empty test output"
+        return out
+    m = re.search(r"(?m)^RUN TEST:\s*(.+?)\s*$", text)
+    if m:
+        out["command"] = m.group(1).strip()
+    em = re.search(r"(?m)^EXIT:\s*(-?\d+)\b", text)
+    if em:
+        out["returncode"] = int(em.group(1))
+    if text.startswith("ERROR") or re.search(r"(?m)^ERROR\b", text):
+        out["reason"] = "test runner returned an error"
+        return out
+    if not m and "RUN TEST:" not in text:
+        out["reason"] = "output is not a test-run observation"
+        return out
+    if out["returncode"] is None:
+        out["reason"] = "test run has no exit code"
+        return out
+    if out["returncode"] != 0:
+        out["reason"] = f"test run exited {out['returncode']}"
+        return out
+    if _COLLECTION_ERROR_RE.search(text):
+        out["reason"] = "test run had a collection or runner error"
+        return out
+    if _is_skipped_output(text, out["returncode"]):
+        out["reason"] = "test suite was empty or skipped"
+        return out
+    if _SKIP_TALLY_RE.search(text):
+        out["reason"] = "test run was filtered or skipped tests"
+        return out
+    fm = _FAIL_TALLY_RE.search(text)
+    if fm:
+        out["reason"] = "test run reported failures"
+        return out
+    pm = _PASS_TALLY_RE.search(text)
+    passed = int(next(g for g in pm.groups() if g)) if pm else 0
+    out["passed"] = passed
+    if passed <= 0:
+        out["reason"] = "test run recorded no passing tests"
+        return out
+    if re.search(r"\bSTOPPED\s*:", text):
+        out["reason"] = "test run was stopped before a verdict"
+        return out
+    out["ok"] = True
+    return out
+
+
+def _workspace_test_files(root: Path) -> list[str]:
+    """Current workspace test files, bounded and skipping state/cache dirs."""
+    from ... import ratchet as ratchet_mod
+    root = Path(root)
+    skip = set(ratchet_mod.SKIP_DIRS)
+    js_suffixes = (
+        ".test.js", ".test.jsx", ".test.mjs", ".test.cjs",
+        ".test.ts", ".test.tsx", ".test.mts", ".test.cts",
+        ".spec.js", ".spec.jsx", ".spec.mjs", ".spec.cjs",
+        ".spec.ts", ".spec.tsx", ".spec.mts", ".spec.cts",
+    )
+    found: list[str] = []
+    seen = 0
+    stack = [root]
+    while stack and seen < 2000:
+        current = stack.pop()
+        try:
+            entries = sorted(current.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if seen >= 2000:
+                break
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir():
+                    name = entry.name
+                    if name in skip or name.startswith(".") \
+                            or name.startswith("pytest-of-"):
+                        continue
+                    stack.append(entry)
+                    continue
+                if not entry.is_file():
+                    continue
+            except OSError:
+                continue
+            seen += 1
+            try:
+                rel = entry.relative_to(root).as_posix()
+            except ValueError:
+                rel = entry.name
+            low = entry.name.lower()
+            if ratchet_mod.is_test_file(rel) or low.endswith(js_suffixes):
+                found.append(rel)
+    return sorted(set(found))
+
+
+def _workspace_fingerprint(root: Path | str | None) -> str:
+    """Content fingerprint of the current workspace files bound to tests.
+
+    Excludes state/cache/SCM directories so a test run's own caches do not
+    make its evidence look stale, while any source/test/config change does."""
+    if root is None:
+        return ""
+    from ... import ratchet as ratchet_mod
+    base = Path(root)
+    try:
+        base = base.resolve()
+    except OSError:
+        pass
+    skip = set(ratchet_mod.SKIP_DIRS)
+    digest = hashlib.sha256()
+    count = 0
+    stack = [base]
+    paths: list[Path] = []
+    while stack and count < 1500:
+        current = stack.pop()
+        try:
+            entries = sorted(current.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if count >= 1500:
+                break
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir():
+                    name = entry.name
+                    if name in skip or name.startswith(".") \
+                            or name.startswith("pytest-of-"):
+                        continue
+                    stack.append(entry)
+                    continue
+                if not entry.is_file():
+                    continue
+            except OSError:
+                continue
+            count += 1
+            paths.append(entry)
+    for path in sorted(paths, key=lambda p: p.relative_to(base).as_posix()):
+        try:
+            rel = path.relative_to(base).as_posix()
+            data = path.read_bytes()
+        except (OSError, ValueError):
+            continue
+        digest.update(rel.encode("utf-8", errors="replace"))
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(data).digest())
+    return digest.hexdigest()
+
+
+def _task_named_test_files(task: str, tests: list[str]) -> set[str]:
+    """Workspace test files explicitly named by the task text."""
+    text = str(task or "").replace("\\", "/")
+    if not text:
+        return set()
+    named: set[str] = set()
+    for rel in tests:
+        base = rel.rsplit("/", 1)[-1]
+        if rel in text or re.search(
+                r"(?<![\w/.-])" + re.escape(base) + r"(?![\w.-])", text):
+            named.add(rel)
+    return named
+
+
+def _command_test_coverage(root: Path, command: str, target: str,
+                           tests: list[str]) -> tuple[set[str], bool]:
+    """(covered test files, whole-suite) for a run_test command."""
+    covered: set[str] = set()
+    whole = False
+    raw = str(command or "").strip()
+    tokens: list[str] = []
+    if raw:
+        try:
+            tokens = shlex.split(raw, posix=True)
+        except ValueError:
+            tokens = raw.split()
+    if target:
+        tokens.extend(str(target).split())
+    by_base: dict[str, list[str]] = {}
+    for rel in tests:
+        by_base.setdefault(rel.rsplit("/", 1)[-1], []).append(rel)
+    runner_words = {"python", "python3", "pytest", "py.test", "node",
+                    "npm", "pnpm", "yarn", "go", "cargo", "unittest",
+                    "vitest", "jest", "mocha", "npx"}
+    skip_next = False
+    saw_target = False
+    for tok in tokens:
+        tok = str(tok).strip().strip("`'\"")
+        if not tok:
+            continue
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in ("-k", "--test-name-pattern", "-o", "-m", "--tb",
+                   "--maxfail", "-p", "-c", "--rootdir", "--confcutdir"):
+            skip_next = True
+            continue
+        if tok.startswith("-"):
+            continue
+        if "::" in tok:
+            tok = tok.split("::", 1)[0]
+        norm = tok.replace("\\", "/")
+        if norm in (".", "./") or norm == root.as_posix():
+            whole = True
+            saw_target = True
+            continue
+        if norm.lower() in runner_words:
+            continue
+        # An absolute path inside the root.
+        p = Path(norm)
+        rel = ""
+        if p.is_absolute():
+            try:
+                rel = p.resolve().relative_to(root.resolve()).as_posix()
+            except Exception:
+                rel = ""
+        else:
+            rel = norm.removeprefix("./")
+        if not rel:
+            continue
+        candidate = root / rel
+        try:
+            exists = candidate.exists()
+        except OSError:
+            exists = False
+        if exists and candidate.is_dir():
+            saw_target = True
+            prefix = rel.rstrip("/") + "/"
+            matched = [t for t in tests if t.startswith(prefix)]
+            if matched:
+                covered.update(matched)
+            elif rel in ("", "."):
+                whole = True
+            continue
+        if rel in tests:
+            saw_target = True
+            covered.add(rel)
+            continue
+        base = rel.rsplit("/", 1)[-1]
+        if base in by_base and (not exists or candidate.is_file()):
+            saw_target = True
+            covered.update(by_base[base])
+            continue
+        if exists and candidate.is_file():
+            saw_target = True
+            continue
+        if "/" in norm or re.search(
+                r"\.(?:py|js|jsx|mjs|cjs|ts|tsx|mts|cts|go|rs|rb|java)$",
+                norm, re.IGNORECASE):
+            # An explicit path-like target that is not a workspace test file
+            # is an unrelated/missing check, not an omitted whole-suite run.
+            saw_target = True
+    if not saw_target:
+        whole = True
+    return covered, whole
+
+
+def _conditional_repair_run_relevant(
+        root: Path | str | None, task: str, run: dict,
+        outcome: dict) -> tuple[bool, str]:
+    """Whether a passing run covers the workspace/task test scope."""
+    command = str(outcome.get("command") or run.get("command") or "")
+    target = str(run.get("target") or "")
+    filt = str(run.get("filter") or "").strip()
+    if filt:
+        return False, "filtered test run is not full-suite evidence"
+    if re.search(r"(?:^|\s)(?:-k|--test-name-pattern)(?:\s|=)", command):
+        return False, "filtered test run is not full-suite evidence"
+    if "::" in target or re.search(r"[\w./-]+\.(?:py|js|ts|mjs|cjs)::",
+                                  command):
+        return False, "single test node is not full-suite evidence"
+    if root is None:
+        return (True, "") if run.get("relevant") else (
+            False, "test relevance could not be verified")
+    base = Path(root)
+    tests = _workspace_test_files(base)
+    if not tests:
+        return False, "no test files exist in the current workspace"
+    covered, whole = _command_test_coverage(base, command, target, tests)
+    if whole:
+        covered = set(tests)
+    if not covered:
+        return False, "test run did not target a workspace test file"
+    named = _task_named_test_files(task, tests)
+    required = named if named else set(tests)
+    missing = sorted(required - covered)
+    if missing:
+        return (False,
+                "test run does not cover the relevant test file(s): "
+                + ", ".join(missing[:6]))
+    return True, ""
+
+
+def _message_text(msg: Any) -> str:
+    if not isinstance(msg, dict):
+        return ""
+    content = msg.get("content")
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict):
+                parts.append(str(item.get("text") or ""))
+            else:
+                parts.append(str(item or ""))
+        return "".join(parts)
+    return str(content or "")
+
+
+def _extract_gather_test_runs(agent, results=()) -> list[dict]:
+    """Ordered `run_test` observations from the gather conversation.
+
+    Freshness is tracked by action order: a successful mutation after a test
+    makes that earlier run stale. Accepted answer edits after gather also
+    invalidate gather test evidence."""
+    messages = list(getattr(agent, "_messages", None) or ())
+    actions: list[tuple[int, dict, str]] = []
+    seq = 0
+    for pos, msg in enumerate(messages):
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        raw = _message_text(msg)
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        action = str(obj.get("action") or obj.get("tool") or "").strip().lower()
+        if not action:
+            continue
+        obs = ""
+        for nxt in messages[pos + 1:]:
+            if isinstance(nxt, dict) and nxt.get("role") == "user":
+                obs = _message_text(nxt)
+                break
+        actions.append((seq, obj, obs))
+        seq += 1
+
+    mutating = {
+        "write", "append", "move", "delete", "rename", "rename_symbol",
+        "edit_file", "write_file", "edit_files", "create", "create_file",
+        "run",
+    }
+    mutation_seqs: list[int] = []
+    for idx, obj, obs in actions:
+        action = str(obj.get("action") or obj.get("tool") or "").strip().lower()
+        if action not in mutating:
+            continue
+        head = obs.lstrip()
+        if head.startswith(("ERROR", "NOT WRITTEN", "STAGED for Diff Review",
+                            "[PERMISSION DENIED", "refused")):
+            continue
+        if action == "run" and head.startswith("RUN ") and "BLOCKED" in head:
+            continue
+        mutation_seqs.append(idx)
+
+    runs: list[dict] = []
+    for idx, obj, obs in actions:
+        action = str(obj.get("action") or obj.get("tool") or "").strip().lower()
+        if action != "run_test":
+            continue
+        target = str(obj.get("target") or obj.get("file") or "").strip()
+        filt = str(obj.get("filter") or "").strip()
+        parsed = _parse_test_run_observation(obs)
+        runs.append({
+            "action": "run_test",
+            "seq": idx,
+            "target": target,
+            "filter": filt,
+            "task": str(getattr(agent, "_gather_task", "") or ""),
+            "output": parsed["output"],
+            "command": parsed["command"],
+            "ok": bool(parsed["ok"]),
+            "reason": parsed["reason"],
+            "returncode": parsed["returncode"],
+            "passed": parsed["passed"],
+            "stale_after": any(m > idx for m in mutation_seqs),
+        })
+
+    if not runs:
+        # Fallback for agents/mocks without a full message log: the gathered
+        # source keeps each action's observation in order.
+        gathered = str(getattr(agent, "gathered_source", "") or "")
+        if not gathered:
+            gathered = str(getattr(agent, "gathered", "") or "")
+        if gathered:
+            chunks = re.split(r"\n\n(?=--- )", gathered)
+            muts: list[int] = []
+            parsed_runs: list[tuple[int, str]] = []
+            for idx, chunk in enumerate(chunks):
+                if not chunk.startswith("--- "):
+                    continue
+                first, _, rest = chunk[4:].partition("\n")
+                action = first.strip().split(" ", 1)[0].lower()
+                if action == "run_test":
+                    parsed_runs.append((idx, rest))
+                elif action in mutating and not rest.lstrip().startswith(
+                        ("ERROR", "NOT WRITTEN", "STAGED")):
+                    muts.append(idx)
+            for idx, obs in parsed_runs:
+                parsed = _parse_test_run_observation(obs)
+                runs.append({
+                    "action": "run_test", "seq": idx, "target": "",
+                    "filter": "", "output": parsed["output"],
+                    "command": parsed["command"], "ok": bool(parsed["ok"]),
+                    "reason": parsed["reason"],
+                    "returncode": parsed["returncode"],
+                    "passed": parsed["passed"],
+                    "stale_after": any(m > idx for m in muts),
+                })
+    if any(getattr(r, "ok", False) and getattr(r, "file", "")
+           for r in (results or ())):
+        for run in runs:
+            run["stale_after"] = True
+    return runs
+
+
+def _collect_task_test_runs(root: Path | str | None, agent, task: str = "",
+                            results=(), *,
+                            gather_fingerprint: str | None = None) -> list[dict]:
+    """Attach workspace freshness and relevance metadata to gather test runs."""
+    runs = _extract_gather_test_runs(agent, results=results)
+    if not runs:
+        return runs
+    current_fp = _workspace_fingerprint(root)
+    fp = gather_fingerprint if gather_fingerprint else current_fp
+    if gather_fingerprint and current_fp != gather_fingerprint:
+        for run in runs:
+            run["stale_after"] = True
+    for run in runs:
+        parsed = _parse_test_run_observation(run.get("output", ""))
+        run.update({
+            "ok": bool(parsed["ok"]),
+            "reason": parsed["reason"],
+            "command": parsed["command"] or run.get("command", ""),
+            "returncode": parsed["returncode"],
+            "passed": parsed["passed"],
+            "workspace_fingerprint": fp,
+        })
+        relevant, why = _conditional_repair_run_relevant(
+            root, task, run, parsed)
+        run["relevant"] = bool(relevant)
+        run["relevance_reason"] = why
+    return runs
+
+
+def _conditional_repair_miss(root: Path | str | None, task: str, tr) -> str:
+    """Reason a conditional repair task is not yet evidenced as complete, or
+    '' when a fresh, relevant, genuinely passing test run covers it."""
+    if not _is_conditional_repair_task(task):
+        return "not a conditional repair task"
+    tests_infra = str(getattr(tr, "tests_infra", "") or "")
+    if tests_infra:
+        return f"independent tests stopped on infrastructure ({tests_infra})"
+    if getattr(tr, "tests_ok", None) is False \
+            and not getattr(tr, "tests_preexisting_only", False):
+        return "independent test runner reported failures"
+    runs = getattr(tr, "test_runs", None)
+    if not isinstance(runs, list) or not runs:
+        return "no fresh test-run evidence on the current workspace"
+    run = runs[-1]
+    if not isinstance(run, dict):
+        return "malformed test-run evidence"
+    if run.get("stale_after"):
+        return "test evidence predates a later workspace mutation"
+    recorded_fp = str(run.get("workspace_fingerprint") or "")
+    if root is not None and recorded_fp:
+        current_fp = _workspace_fingerprint(root)
+        if current_fp != recorded_fp:
+            return "test evidence is stale for the current workspace"
+    parsed = _parse_test_run_observation(run.get("output", ""))
+    if not parsed["ok"]:
+        return parsed["reason"] or "test run did not pass"
+    relevant, why = _conditional_repair_run_relevant(root, task, run, parsed)
+    if not relevant:
+        return why or "test run is not relevant to this task"
+    return ""
+
+
+def _conditional_repair_satisfied(root: Path | str | None, task: str,
+                                  tr) -> bool:
+    """True when a conditional repair task has fresh, green, relevant test
+    evidence on the current workspace."""
+    return (bool(_is_conditional_repair_task(task))
+            and not _conditional_repair_miss(root, task, tr))
+
+
+# ---------------------------------------------------------------------------
+# Bounded recovery helpers for malformed generated tests / escaped newlines
+# ---------------------------------------------------------------------------
+
+def _decode_literal_escaped_newlines(text: str) -> str:
+    """Decode a one-line source blob whose newlines arrived as literal `\\n`.
+
+    Only a file that DOES NOT already parse and becomes parseable after the
+    decode is changed; a valid file containing a literal `\\n` inside a
+    string literal is left byte-identical."""
+    src = str(text or "")
+    if "\\n" not in src:
+        return src
+    nonempty = [ln for ln in src.splitlines() if ln.strip()]
+    if len(nonempty) > 1:
+        return src
+    try:
+        ast.parse(src)
+        return src
+    except (SyntaxError, ValueError):
+        pass
+    candidate = (src.replace("\\r\\n", "\n").replace("\\n", "\n")
+                 .replace("\\t", "\t"))
+    try:
+        ast.parse(candidate)
+        return candidate
+    except (SyntaxError, ValueError):
+        alt = candidate.replace('\\"', '"').replace("\\'", "'")
+        try:
+            ast.parse(alt)
+        except (SyntaxError, ValueError):
+            # An indented fragment (e.g. a replacement body) cannot parse
+            # standalone; `\n` followed by indentation/newline is still
+            # unmistakably escaped code rather than a string literal.
+            if re.search(r"\\n(?:[ \t]{2,}|\\n)", src):
+                return alt if alt != candidate else candidate
+            return src
+        return alt
+
+
+def _strip_numbered_body(body: str) -> tuple[str, bool]:
+    lines = body.split("\n")
+    nonempty = [ln for ln in lines if ln.strip()]
+    if not nonempty:
+        return body, False
+    out: list[str] = []
+    matched = 0
+    for ln in lines:
+        m = re.match(r"^[ \t]*\d+[ \t]*\|[ \t]?(.*)$", ln)
+        if m:
+            matched += 1
+            out.append(m.group(1))
+        else:
+            out.append(ln)
+    if matched != len(nonempty):
+        return body, False
+    return "\n".join(out), True
+
+
+def _normalize_numbered_edit_reply(reply: str) -> str:
+    """Normalize small-model edit-reply slips before parsing/applying:
+
+    * strip read-style line-number prefixes (`22 | text`) from SEARCH/REPLACE
+      bodies (models copy the numbered SOURCE view; applying it verbatim
+      writes the number as code and breaks the file);
+    * decode a one-line `.py` body whose newlines arrived as literal `\\n`
+      when doing so turns invalid code into parseable code."""
+    text = str(reply or "")
+    if not text:
+        return text
+    if not re.search(r"(?m)^[ \t]*\d+[ \t]*\|", text) \
+            and "\\n" not in text:
+        return text
+    try:
+        from ...edits._common import BLOCK_RE
+    except Exception:
+        return text
+    matches = list(BLOCK_RE.finditer(text))
+    if not matches:
+        return text
+    new_text = text
+    for m in reversed(matches):
+        whole = m.group(0)
+        lines = whole.split("\n")
+        header = lines[0] if lines else ""
+        target = header.split("FILE:", 1)[-1].strip().split()[0] \
+            if "FILE:" in header else ""
+        sep_idx = None
+        close_idx = None
+        for i, ln in enumerate(lines):
+            if sep_idx is None and i >= 2 \
+                    and re.match(r"^[ \t]*={5,}[ \t]*$", ln):
+                sep_idx = i
+            elif sep_idx is not None and i > sep_idx \
+                    and re.match(r"^[ \t]*>{5,}\s*REPLACE", ln):
+                close_idx = i
+                break
+        if sep_idx is None or close_idx is None:
+            continue
+        search = "\n".join(lines[2:sep_idx])
+        replace = "\n".join(lines[sep_idx + 1:close_idx])
+        new_search, c1 = _strip_numbered_body(search)
+        new_replace, c2 = _strip_numbered_body(replace)
+        c3 = c4 = False
+        if target.lower().endswith(".py"):
+            dec_search = _decode_literal_escaped_newlines(new_search)
+            if dec_search != new_search:
+                new_search, c3 = dec_search, True
+            dec_replace = _decode_literal_escaped_newlines(new_replace)
+            if dec_replace != new_replace:
+                new_replace, c4 = dec_replace, True
+        if not (c1 or c2 or c3 or c4):
+            continue
+        rebuilt = lines[:2] + new_search.split("\n") \
+            + lines[sep_idx:sep_idx + 1] + new_replace.split("\n") \
+            + lines[close_idx:]
+        new_text = new_text[:m.start()] + "\n".join(rebuilt) \
+            + new_text[m.end():]
+    return new_text
+
+
+def _has_test_assertion(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, (ast.Assert, ast.Raise)):
+            return True
+        if isinstance(sub, ast.Call):
+            fn = sub.func
+            name = (fn.attr if isinstance(fn, ast.Attribute)
+                    else fn.id if isinstance(fn, ast.Name) else "")
+            if name and (name.startswith("assert") or name in ("fail", "raises")
+                         or name.startswith("assert_")):
+                return True
+    return False
+
+
+def _placeholder_test_functions(node: ast.AST) -> list[str]:
+    out: list[str] = []
+
+    def _visit_func(fn):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return
+        if not str(fn.name).startswith("test_"):
+            return
+        if _has_test_assertion(fn):
+            return
+        body = list(fn.body)
+        if body and isinstance(body[0], ast.Expr) \
+                and isinstance(body[0].value, ast.Constant) \
+                and isinstance(body[0].value.value, str):
+            body = body[1:]
+        if not body:
+            out.append(fn.name)
+            return
+        if any(isinstance(st, ast.Pass) for st in body) \
+                or all(isinstance(st, (ast.Pass, ast.Expr)) for st in body):
+            out.append(fn.name)
+
+    if isinstance(node, (ast.Module, ast.ClassDef)):
+        for st in getattr(node, "body", ()):
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _visit_func(st)
+            elif isinstance(st, ast.ClassDef):
+                for m in st.body:
+                    _visit_func(m)
+    return out
+
+
+def _generated_test_issue(root: Path | str, rel: str) -> str:
+    """A short diagnostic when a generated test file is malformed/incomplete."""
+    if not str(rel).lower().endswith(".py"):
+        return ""
+    path = Path(root) / rel
+    try:
+        text, _style = _read_text(path)
+    except OSError:
+        return ""
+    if not text.strip():
+        return "test file is empty"
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as e:
+        return (f"test file has a syntax error at line {e.lineno}: "
+                f"{e.msg}")
+    except ValueError as e:
+        return f"test file does not parse: {e}"
+    funcs: list[ast.AST] = []
+    for st in tree.body:
+        if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                and str(st.name).startswith("test_"):
+            funcs.append(st)
+        elif isinstance(st, ast.ClassDef):
+            funcs.extend(m for m in st.body
+                         if isinstance(m, (ast.FunctionDef,
+                                           ast.AsyncFunctionDef))
+                         and str(m.name).startswith("test_"))
+    if not funcs:
+        return "test file contains no executable test functions"
+    if not any(_has_test_assertion(fn) for fn in funcs):
+        return "test file contains no real assertions"
+    placeholders = _placeholder_test_functions(tree)
+    if placeholders:
+        return ("incomplete placeholder test(s) without assertions: "
+                + ", ".join(placeholders[:5]))
+    return ""
+
+
+def _read_text(path: Path) -> tuple[str, Any]:
+    from ... import fileio
+    return fileio.read(path, errors="strict")
+
+
 __all__ = [
     "_NOOP_PHRASES", "_is_noop", "_structured_files",
     "_normalized_reply", "_EDIT_REFUSAL_HEAD_RE", "_edit_refusal_head",
@@ -1271,6 +2065,15 @@ __all__ = [
     "_unusable_report", "_prose_collapse",
     "VerificationVerdict", "detect_self_certification", "is_self_certification",
     "classify_check_outcome",
+    "_is_conditional_repair_task", "_parse_test_run_observation",
+    "_workspace_test_files", "_workspace_fingerprint",
+    "_task_named_test_files", "_command_test_coverage",
+    "_conditional_repair_run_relevant", "_extract_gather_test_runs",
+    "_collect_task_test_runs", "_conditional_repair_miss",
+    "_conditional_repair_satisfied", "_decode_literal_escaped_newlines",
+    "_strip_numbered_body", "_normalize_numbered_edit_reply",
+    "_has_test_assertion", "_placeholder_test_functions",
+    "_generated_test_issue",
 ]
 
 
@@ -1282,5 +2085,8 @@ _svc.register("_is_verification_task", _is_verification_task)
 _svc.register("_needs_live_evidence", _needs_live_evidence)
 _svc.register("_needs_visual_evidence", _needs_visual_evidence)
 _svc.register("_used_live_evidence", _used_live_evidence)
+_svc.register("_is_conditional_repair_task", _is_conditional_repair_task)
+_svc.register("_conditional_repair_satisfied", _conditional_repair_satisfied)
+_svc.register("_conditional_repair_miss", _conditional_repair_miss)
 _svc.register("pip_name", pip_name)
 _svc.register("run_verify", run_verify)

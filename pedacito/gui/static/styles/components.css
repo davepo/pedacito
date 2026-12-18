@@ -491,8 +491,7 @@ body.modal-open #shell { opacity: .55; pointer-events: none; user-select: none; 
   #topbar[data-tb-expanded="1"] #topRight { flex-wrap: wrap; }
   #chatPanel { min-height: 0; overflow: hidden; }
   #messages { flex: 1 1 0; min-height: 0; }
-  #composer { flex: 0 1 auto; padding: 6px 8px; max-height: 55vh; }
-  #composer textarea, #input { max-height: 22vh; }
+  #composer textarea { max-height: 22vh; }
   .modal.settings-modal { width: 96vw; min-width: 0; max-width: 96vw; resize: none; max-height: 94vh; }
   .modal.settings-modal .modal-body { min-width: 0; max-width: 100%; overflow-x: hidden; overflow-y: auto; }
   .modal.settings-modal .stabs { flex-wrap: wrap; max-width: 100%; min-width: 0; white-space: normal; }
@@ -548,18 +547,8 @@ body.modal-open #shell { opacity: .55; pointer-events: none; user-select: none; 
   #topbar[data-tb-expanded="0"] #topRight::-webkit-scrollbar { display: none; }
   .session-bar { padding: 2px 6px; }
   #mobileTabs button { padding: 5px 8px; font-size: 12px; }
-  #chatPanel #composer {
-    padding: 4px 8px; gap: 4px; flex: 0 1 auto; min-height: 0;
-    max-height: min(62vh, 100%); overflow-y: auto;
-  }
-  #chatPanel #composer textarea,
-  #chatPanel #input { height: 40px; max-height: 14vh; min-height: 36px; }
   #chatPanel #composerBtns { row-gap: 3px; column-gap: 5px; padding-top: 2px; }
-  /* A tall findings banner leaves too little room for a sticky button row. */
-  #shell:has(#securityNotice .security-list) #composerBtns { position: static; }
-  #chatPanel #composerBtns button { padding: 2px 7px; font-size: 11.5px; min-height: 0; }
   #sendHint { display: none; }
-  #modeHint { font-size: 10.5px; }
 }
 
 /* Telemetry footer internals & Shell alerts (extracted from app.css). */
@@ -611,3 +600,66 @@ body.modal-open #shell { opacity: .55; pointer-events: none; user-select: none; 
 .shell-alert-msg { min-width: 0; overflow-wrap: anywhere; }
 body[data-popout="1"] #shellAlerts { display: none !important; }
 #mobileTabs .tab-badge { color: var(--warning-text, var(--warning)); font-weight: 800; }
+
+/* Compact workspace (16D, WP-9316): disclosure bodies scroll independently of
+   their actions. Moved here from app.css to keep app.css under its 1000-LOC
+   budget; the bare `#composerBtns { flex-wrap: nowrap; }` override stays in
+   app.css because imported stylesheets lose equal-specificity ties to its own
+   base #composerBtns rule. */
+#rightPane { overflow-y: auto; }
+#rightPane .panel-head { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; padding: 4px 7px; }
+#rightPane .panel-head button { white-space: nowrap; flex: none; }
+#rightPane [data-expanded="false"] { flex: none; min-height: 0; }
+#rightPane [data-expanded="true"] { min-height: 136px; }
+#rightPane .pane-summary { flex: none; padding: 4px 8px; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; font-size: 12px; }
+#rightPane #wsPanel:not(.collapsed) { flex: 1 1 var(--term-h); min-height: 150px; }
+#topRight .dropdown button { display: block; text-align: left; width: 100%;
+  height: auto; min-height: 30px; white-space: normal; overflow-wrap: anywhere; }
+#securityNotice > * { flex: none; overflow-wrap: anywhere; }
+#securityNotice .security-row > * { max-width: 100%; overflow-wrap: anywhere; }
+.modal:has(.perm) .modal-foot { flex: none; flex-wrap: wrap; gap: 4px; padding: 6px; }
+.modal:has(.perm) .modal-foot button { min-height: 30px; white-space: normal; }
+.perm { overflow-wrap: anywhere; }
+#telemetryBar .tele-row { width: 100%; background: transparent; border: 0; border-radius: 0;
+  font-size: 12px; min-height: 30px; padding: 4px 8px; gap: 8px; }
+#telemetryBar .tele-row:hover { background: var(--surface-alt); }
+#telemetryBar .tele-profile, #telemetryBar .tele-state { overflow: hidden;
+  text-overflow: ellipsis; text-align: left; }
+#telemetryBar .tele-profile { flex: 1 1 0; min-width: 0; }
+#telemetryBar .tele-state { max-width: 24%; }
+#teleDrawer[hidden] { display: none; }
+#teleDrawer .tele-grid { margin-top: 6px; }
+#composerBtns > button { flex: none; max-width: 33%; text-overflow: ellipsis;
+  white-space: nowrap; overflow: hidden; }
+.composer-tools { display: flex; align-items: center; gap: inherit; flex: 1; min-width: 0;
+  overflow-x: auto; scrollbar-width: thin; }
+.composer-tools > * { flex: none; white-space: nowrap; }
+@media (max-width: 540px) {
+  .tele-label, .tele-bar { display: none; }
+  #telemetryBar .tele-row { gap: 5px; padding-inline: 5px; }
+}
+@media (max-height: 760px), (max-width: 980px) {
+  #shell #securityNotice { max-height: min(12vh, 76px); padding: 4px 8px; }
+  #shell #chatPanel > #composer { max-height: 85%; }
+  #shell #input { max-height: 11vh; min-height: 40px; }
+  #modeHint { max-height: 34px; overflow: auto; overflow-wrap: anywhere; }
+}
+@media (max-height: 540px) {
+  #shell #topbar[data-tb-expanded="1"] { max-height: 16vh; overflow-y: auto; }
+  #shell #chatPanel { overflow-y: auto; }
+  #chatPanel #messages { padding-block: 4px; }
+  #chatPanel #composer > .run-controls { max-height: 10vh; }
+  #shell #securityNotice { max-height: 36px; }
+  #modeHint:not(:has(button)) { display: none; }
+  #chatPanel > .panel-head { flex-wrap: nowrap; overflow-x: auto; padding: 2px 6px; }
+  #chatPanel > .panel-head > * { white-space: nowrap; }
+
+  /* Let the queue scroll within the space left by the mode pill and editor.
+     Shrinking only their parent clips the textarea behind the action row. */
+  #shell #chatPanel > #composer { min-height: 112px; max-height: 100%; padding: 4px; gap: 3px; }
+  #chatPanel .composer-scroll { min-height: 38px; }
+  #chatPanel #promptQueue { flex-shrink: 1; margin-block: 0; padding-block: 2px; }
+  #shell #chatPanel #input { height: 38px; min-height: 38px; }
+  #chatPanel #composerBtns { position: static; }
+}

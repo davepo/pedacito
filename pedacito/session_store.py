@@ -23,6 +23,7 @@ the ``checkpoint_id`` foreign reference on each turn.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import re
@@ -47,11 +48,22 @@ _SESSION_STORE_ERRORS = (
 
 DB_NAME = "sessions.db"
 GLOBAL_SESSIONS_SUBDIR = Path("sessions") / "global"
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 # WP-8102: `PRAGMA user_version` marker, stamped on open so a reopened DB can
 # be told apart from a pre-FTS5 one independently of the table layout
 # (`schema_meta.schema_version`).
 USER_VERSION = 2
+
+# WP02: durable staged-review records (`review.ReviewQueue` persistence). One
+# row per (session, review, revision); the record payload is data only -- a
+# writer/on_discard callback is never stored, so a recovered review re-arms
+# its writer from the host, never from the database.
+STAGED_REVIEW_SCHEMA_VERSION = 1
+# Lifecycle states a staged-review record may carry. `pending` is the only
+# pre-decision state; the rest are terminal (history is never mutated).
+STAGED_REVIEW_STATUSES = ("pending", "applied", "cancelled", "expired",
+                          "stale", "superseded")
+_STAGED_REVIEW_DECIDED = ("applied", "cancelled", "expired", "stale")
 
 # `distill_summary()` never returns more than this many characters, whatever
 # a caller asks for (the moat: a pinned summary must stay small).
@@ -364,6 +376,12 @@ class BranchRecord:
     worktree_path: str
     worktree_branch: str
     created_at: float
+    # WP-9316 (Slice 16B): checkpoint-linked branches / attempts.
+    checkpoint_id: str = ""
+    model: str = ""
+    strategy: str = ""
+    attempt_id: int = 1
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -429,8 +447,1284 @@ class CompactionArchive:
     archived_messages_json: str
     handoff_brief: str
     created_at: float
+    root_task: dict[str, Any] = field(default_factory=dict)
 
 
+# --------------------------------------------------------------------------- #
+# Durable root-task continuity record (WP-9314 / Slice 14A)
+# --------------------------------------------------------------------------- #
+
+ROOT_TASK_SCHEMA_VERSION = 1
+
+_ROOT_TASK_LIST_FIELDS = (
+    "objectives", "decisions", "constraints", "remaining_work",
+    "failing_checks", "pending_approvals", "receipts",
+)
+_ROOT_TASK_ITEM_KEYS = (
+    "id", "event_id", "receipt_id", "approval_id", "decision_id",
+    "check_id", "requirement_id", "key", "name", "sha", "receipt",
+)
+_ROOT_TASK_FAILURE_STATUSES = frozenset({
+    "fail", "failed", "failing", "error", "blocked", "cancelled",
+    "canceled", "timeout", "timed_out", "unverified", "pending", "skipped",
+})
+
+
+def _rt_norm_path(value: Any) -> str:
+    text = str(value or "").strip().replace("\\", "/")
+    if not text:
+        return ""
+    try:
+        return str(Path(text).expanduser().resolve())
+    except (OSError, RuntimeError, ValueError):
+        return text.rstrip("/")
+
+
+def _rt_norm_revision(value: Any) -> Any:
+    if value is None or value == "":
+        return None
+    if hasattr(value, "to_dict") and callable(value.to_dict):
+        try:
+            value = value.to_dict()
+        except Exception:
+            value = str(value)
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, val in value.items():
+            if key in ("index_generation", "mutation_seq"):
+                try:
+                    out[key] = int(val or 0)
+                except (TypeError, ValueError):
+                    out[key] = 0
+            elif key == "git_head":
+                out[key] = str(val or "")
+            else:
+                out[key] = copy.deepcopy(val)
+        return out
+    text = str(value).strip()
+    return text or None
+
+
+def _rt_as_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple, set)):
+        return [copy.deepcopy(v) for v in value]
+    return [copy.deepcopy(value)]
+
+
+def _rt_item_key(item: Any) -> str:
+    if isinstance(item, dict):
+        for key in _ROOT_TASK_ITEM_KEYS:
+            val = item.get(key)
+            if val is not None and str(val).strip():
+                return f"{key}:{val}"
+        try:
+            return "json:" + json.dumps(
+                item, sort_keys=True, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            return "repr:" + repr(item)
+    if isinstance(item, str):
+        return "str:" + item
+    try:
+        return "json:" + json.dumps(
+            item, sort_keys=True, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return "repr:" + repr(item)
+
+
+def _rt_merge_list(existing: list[Any], incoming: list[Any]) -> list[Any]:
+    """Append items without duplicating a replayed id/text; latest wins."""
+    out = [copy.deepcopy(v) for v in existing]
+    index: dict[str, int] = {}
+    for i, item in enumerate(out):
+        index.setdefault(_rt_item_key(item), i)
+    for item in incoming:
+        key = _rt_item_key(item)
+        if key in index:
+            i = index[key]
+            if out[i] != item:
+                out[i] = copy.deepcopy(item)
+            continue
+        index[key] = len(out)
+        out.append(copy.deepcopy(item))
+    return out
+
+
+def _rt_merge_spend(current: Any, incoming: Any) -> Any:
+    """Merge cumulative spend snapshots without double-counting a replay."""
+    if incoming is None:
+        return copy.deepcopy(current)
+    if isinstance(current, dict) and isinstance(incoming, dict):
+        out = copy.deepcopy(current)
+        for key, val in incoming.items():
+            old = out.get(key)
+            if (isinstance(old, (int, float)) and not isinstance(old, bool)
+                    and isinstance(val, (int, float))
+                    and not isinstance(val, bool)):
+                if str(key).startswith("max_") or str(key) in (
+                        "budget", "limit", "max_cost", "max_minutes"):
+                    out[key] = val
+                else:
+                    out[key] = max(old, val)
+            else:
+                out[key] = copy.deepcopy(val)
+        return out
+    if (isinstance(current, (int, float)) and not isinstance(current, bool)
+            and isinstance(incoming, (int, float))
+            and not isinstance(incoming, bool)):
+        return max(current, incoming)
+    if current in (None, {}, 0, 0.0) and incoming is not None:
+        return copy.deepcopy(incoming)
+    return copy.deepcopy(current)
+
+
+def _rt_spend_dict(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return copy.deepcopy(value)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return {"cost_usd": float(value)}
+    return {}
+
+
+class _CallableVersionList(list):
+    def __call__(self):
+        return [copy.deepcopy(v) for v in self]
+
+
+def _version_digest(value: Any) -> str:
+    import hashlib
+    blob = json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+
+
+def _criteria_entry_text(item: Any) -> str:
+    if isinstance(item, dict):
+        return str(item.get("text") or item.get("criterion")
+                   or item.get("description") or item.get("name")
+                   or item.get("requirement") or "").strip()
+    return str(item or "").strip()
+
+
+def _criteria_entry_key(item: Any, idx: int = 0) -> str:
+    if isinstance(item, dict):
+        for key in ("id", "req_id", "requirement_id", "key", "name"):
+            if item.get(key) not in (None, ""):
+                return f"{key}:{item.get(key)}"
+    text = _criteria_entry_text(item)
+    return "text:" + text if text else f"idx:{idx}"
+
+
+def _norm_criteria_items(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, (str, dict)):
+        value = [value]
+    out: list[Any] = []
+    for idx, item in enumerate(value, 1):
+        if isinstance(item, dict):
+            row = copy.deepcopy(item)
+            text = _criteria_entry_text(row)
+            row.setdefault("text", text)
+            row.setdefault("id", row.get("req_id")
+                           or row.get("requirement_id") or f"C{idx}")
+            out.append(row)
+        else:
+            text = str(item or "").strip()
+            if text:
+                out.append(text)
+    return out
+
+
+def diff_criteria_state(old: Any, new: Any) -> dict[str, Any]:
+    import copy as _copy
+    import difflib
+    old_n = _norm_criteria_items(old)
+    new_n = _norm_criteria_items(new)
+    old_map = {_criteria_entry_key(v, i): v for i, v in enumerate(old_n, 1)}
+    new_map = {_criteria_entry_key(v, i): v for i, v in enumerate(new_n, 1)}
+    added = [new_map[k] for k in new_map if k not in old_map]
+    removed = [old_map[k] for k in old_map if k not in new_map]
+    changed: list[dict[str, Any]] = []
+    unchanged: list[Any] = []
+    for key, val in new_map.items():
+        if key not in old_map:
+            continue
+        if old_map[key] != val:
+            changed.append({"id": key, "old": _copy.deepcopy(old_map[key]),
+                            "new": _copy.deepcopy(val),
+                            "old_text": _criteria_entry_text(old_map[key]),
+                            "new_text": _criteria_entry_text(val)})
+        else:
+            unchanged.append(_copy.deepcopy(val))
+    diff = "".join(difflib.unified_diff(
+        [f"- {_criteria_entry_text(old_map[k])}\n" for k in old_map],
+        [f"+ {_criteria_entry_text(new_map[k])}\n" for k in new_map],
+        fromfile="criteria-old", tofile="criteria-new"))
+    return {"added": added, "removed": removed, "changed": changed,
+            "unchanged": unchanged, "diff": diff, "unified_diff": diff,
+            "changed_any": bool(added or removed or changed),
+            "old_digest": _version_digest(old_n),
+            "new_digest": _version_digest(new_n)}
+
+
+@dataclass
+class RootTaskRecord:
+    """Canonical, backward-compatible root-task state for continuity across
+    compaction and process restart.
+
+    Preserves decisions, objectives, constraints, remaining work, failing
+    checks, ownership, pending approvals, receipts and spend, together with the
+    current attempt/workspace/worktree identity used to reject stale evidence.
+    """
+
+    root_task_id: str = ""
+    objective: str = ""
+    objectives: list[Any] = field(default_factory=list)
+    decisions: list[Any] = field(default_factory=list)
+    constraints: list[Any] = field(default_factory=list)
+    remaining_work: list[Any] = field(default_factory=list)
+    failing_checks: list[Any] = field(default_factory=list)
+    ownership: dict[str, Any] = field(default_factory=dict)
+    pending_approvals: list[Any] = field(default_factory=list)
+    receipts: list[Any] = field(default_factory=list)
+    spend: Any = field(default_factory=dict)
+    attempt_id: int = 1
+    workspace_revision: Any = None
+    worktree_path: str = ""
+    worktree_branch: str = ""
+    met_objectives: list[str] = field(default_factory=list)
+    objective_evidence: dict[str, Any] = field(default_factory=dict)
+    applied_events: list[str] = field(default_factory=list)
+    status: str = "active"
+    created_at: float = 0.0
+    updated_at: float = 0.0
+    schema_version: int = ROOT_TASK_SCHEMA_VERSION
+    # WP-9316 (Slice 16B): versioned criteria/plan state lives behind the same
+    # root-task contract; every version is append-only and diffable.
+    criteria: list[Any] = field(default_factory=list)
+    criteria_versions: list[Any] = field(default_factory=list)
+    plan_versions: list[Any] = field(default_factory=list)
+    criteria_version: int = 0
+    plan_version: int = 0
+
+    def __post_init__(self) -> None:
+        self.root_task_id = str(self.root_task_id or "")
+        self.objective = str(self.objective or "")
+        for name in _ROOT_TASK_LIST_FIELDS:
+            value = getattr(self, name)
+            setattr(self, name, _rt_as_list(value))
+        self.criteria = _rt_as_list(self.criteria)
+        self.criteria_versions = _CallableVersionList(
+            _rt_as_list(self.criteria_versions))
+        self.plan_versions = _CallableVersionList(
+            _rt_as_list(self.plan_versions))
+        for _ver_field in ("criteria_version", "plan_version"):
+            try:
+                setattr(self, _ver_field, max(0, int(
+                    getattr(self, _ver_field) or 0)))
+            except (TypeError, ValueError):
+                setattr(self, _ver_field, 0)
+        if not isinstance(self.ownership, dict):
+            self.ownership = (
+                {"owner": self.ownership} if self.ownership else {})
+        else:
+            self.ownership = copy.deepcopy(self.ownership)
+        try:
+            self.attempt_id = max(1, int(self.attempt_id or 1))
+        except (TypeError, ValueError):
+            self.attempt_id = 1
+        self.workspace_revision = _rt_norm_revision(self.workspace_revision)
+        self.worktree_path = str(self.worktree_path or "")
+        self.worktree_branch = str(self.worktree_branch or "")
+        self.met_objectives = [str(v) for v in self.met_objectives if str(v)]
+        if not isinstance(self.objective_evidence, dict):
+            self.objective_evidence = {}
+        else:
+            self.objective_evidence = copy.deepcopy(self.objective_evidence)
+        if not isinstance(self.applied_events, list):
+            self.applied_events = []
+        self.status = str(self.status or "active")
+        try:
+            self.created_at = float(self.created_at or 0.0)
+            self.updated_at = float(self.updated_at or 0.0)
+            self.schema_version = int(
+                self.schema_version or ROOT_TASK_SCHEMA_VERSION)
+        except (TypeError, ValueError):
+            self.created_at = 0.0
+            self.updated_at = 0.0
+            self.schema_version = ROOT_TASK_SCHEMA_VERSION
+
+    # -- mapping conveniences ------------------------------------------------
+    def __getitem__(self, key: str) -> Any:
+        data = self.to_dict()
+        if key in data:
+            return data[key]
+        alias = {"objective_text": "objective", "goal": "objective",
+                 "worktree": "worktree_path"}.get(key)
+        if alias:
+            return data[alias]
+        raise KeyError(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def keys(self):
+        return self.to_dict().keys()
+
+    def items(self):
+        return self.to_dict().items()
+
+    def __iter__(self):
+        return iter(self.to_dict())
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, RootTaskRecord):
+            return self.to_dict() == other.to_dict()
+        if isinstance(other, dict):
+            return self.to_dict() == other
+        return NotImplemented
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": int(self.schema_version),
+            "root_task_id": self.root_task_id,
+            "objective": self.objective,
+            "objectives": copy.deepcopy(self.objectives),
+            "decisions": copy.deepcopy(self.decisions),
+            "constraints": copy.deepcopy(self.constraints),
+            "remaining_work": copy.deepcopy(self.remaining_work),
+            "failing_checks": copy.deepcopy(self.failing_checks),
+            "ownership": copy.deepcopy(self.ownership),
+            "pending_approvals": copy.deepcopy(self.pending_approvals),
+            "receipts": copy.deepcopy(self.receipts),
+            "spend": copy.deepcopy(self.spend),
+            "attempt_id": int(self.attempt_id),
+            "workspace_revision": copy.deepcopy(self.workspace_revision),
+            "worktree_path": self.worktree_path,
+            "worktree_branch": self.worktree_branch,
+            "met_objectives": list(self.met_objectives),
+            "objective_evidence": copy.deepcopy(self.objective_evidence),
+            "applied_events": list(self.applied_events),
+            "status": self.status,
+            "created_at": float(self.created_at),
+            "updated_at": float(self.updated_at),
+            "criteria": copy.deepcopy(self.criteria),
+            "criteria_versions": copy.deepcopy(self.criteria_versions),
+            "plan_versions": copy.deepcopy(self.plan_versions),
+            "criteria_version": int(self.criteria_version),
+            "plan_version": int(self.plan_version),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any = None) -> "RootTaskRecord":
+        if isinstance(data, RootTaskRecord):
+            return copy.deepcopy(data)
+        if hasattr(data, "to_dict") and callable(data.to_dict):
+            try:
+                data = data.to_dict()
+            except Exception:
+                data = None
+        if not isinstance(data, dict):
+            data = {}
+        raw = data
+        # Nested legacy shapes: {"root_task": {...}} or {"state": {...}}.
+        for wrapper in ("root_task", "state"):
+            if isinstance(raw.get(wrapper), dict) and len(raw) <= 4:
+                raw = raw[wrapper]
+                break
+
+        def pick(*keys: str, default: Any = None) -> Any:
+            for key in keys:
+                if key in raw and raw[key] is not None:
+                    return raw[key]
+            return default
+
+        objective = pick("objective", "goal", "user_goal", "task", default="")
+        objectives = _rt_as_list(pick("objectives", "goals", default=[]))
+        if not objectives and "objective_list" in raw:
+            objectives = _rt_as_list(raw.get("objective_list"))
+        ownership = pick("ownership", "owners", default={})
+        if not isinstance(ownership, dict):
+            ownership = {"owner": ownership} if ownership else {}
+        for src_key in ("owner", "worktree", "worktree_dir"):
+            if src_key in raw and src_key not in ownership:
+                if src_key == "owner":
+                    ownership["owner"] = raw[src_key]
+        spend = pick("spend", "cost", "usage", default={})
+        if not isinstance(spend, dict) and not isinstance(
+                spend, (int, float)):
+            spend = {}
+        attempt = pick("attempt_id", "attempt", default=1)
+        try:
+            attempt_id = max(1, int(attempt or 1))
+        except (TypeError, ValueError):
+            attempt_id = 1
+        record = cls(
+            root_task_id=str(pick("root_task_id", "task_id", "id",
+                                  default="") or ""),
+            objective=str(objective or ""),
+            objectives=objectives,
+            decisions=_rt_as_list(pick("decisions", "decided", default=[])),
+            constraints=_rt_as_list(
+                pick("constraints", "rules", "invariants", default=[])),
+            remaining_work=_rt_as_list(
+                pick("remaining_work", "remaining", "work_remaining",
+                     "todos", "todo", default=[])),
+            failing_checks=_rt_as_list(
+                pick("failing_checks", "failed_checks", "failures",
+                     default=[])),
+            ownership=ownership,
+            pending_approvals=_rt_as_list(
+                pick("pending_approvals", "approvals", default=[])),
+            receipts=_rt_as_list(pick("receipts", "receipt", default=[])),
+            spend=spend,
+            attempt_id=attempt_id,
+            workspace_revision=pick(
+                "workspace_revision", "revision", "workspace_rev", default=None),
+            worktree_path=str(
+                pick("worktree_path", "worktree_dir", "worktree", default="")
+                or ""),
+            worktree_branch=str(
+                pick("worktree_branch", "branch", default="") or ""),
+            met_objectives=[
+                str(v) for v in _rt_as_list(
+                    pick("met_objectives", "completed_objectives", default=[]))
+            ],
+            objective_evidence=pick(
+                "objective_evidence", "evidence", default={})
+            if isinstance(pick("objective_evidence", "evidence", default={}),
+                          dict) else {},
+            applied_events=[
+                str(v) for v in _rt_as_list(
+                    pick("applied_events", "replayed_event_ids", default=[]))
+            ],
+            status=str(pick("status", default="active") or "active"),
+            created_at=float(pick("created_at", default=0.0) or 0.0),
+            updated_at=float(pick("updated_at", default=0.0) or 0.0),
+            schema_version=int(
+                pick("schema_version", "version",
+                     default=ROOT_TASK_SCHEMA_VERSION)
+                or ROOT_TASK_SCHEMA_VERSION),
+            criteria=_rt_as_list(pick("criteria", default=[])),
+            criteria_versions=_rt_as_list(
+                pick("criteria_versions", default=[])),
+            plan_versions=_rt_as_list(pick("plan_versions", default=[])),
+            criteria_version=int(
+                pick("criteria_version", default=0) or 0),
+            plan_version=int(pick("plan_version", default=0) or 0),
+        )
+        # Deduplicate replayed entries from older persisted records too.
+        for name in _ROOT_TASK_LIST_FIELDS:
+            setattr(record, name, _rt_merge_list([], getattr(record, name)))
+        return record
+
+    # -- mutation / merge helpers -------------------------------------------
+    def touch(self) -> None:
+        self.updated_at = time.time()
+        if not self.created_at:
+            self.created_at = self.updated_at
+
+    def merge(self, other: Any) -> "RootTaskRecord":
+        """Merge another snapshot/event set into this record idempotently."""
+        incoming = RootTaskRecord.from_dict(other)
+        if incoming.root_task_id:
+            self.root_task_id = incoming.root_task_id
+        if incoming.objective:
+            self.objective = incoming.objective
+        for name in _ROOT_TASK_LIST_FIELDS:
+            setattr(self, name, _rt_merge_list(
+                getattr(self, name), getattr(incoming, name)))
+        if incoming.ownership:
+            self.ownership.update(copy.deepcopy(incoming.ownership))
+        if incoming.spend not in ({}, None):
+            self.spend = _rt_merge_spend(self.spend, incoming.spend)
+        self.attempt_id = max(self.attempt_id, incoming.attempt_id)
+        if incoming.workspace_revision is not None:
+            self.workspace_revision = copy.deepcopy(
+                incoming.workspace_revision)
+        if incoming.worktree_path:
+            self.worktree_path = incoming.worktree_path
+        if incoming.worktree_branch:
+            self.worktree_branch = incoming.worktree_branch
+        self.met_objectives = list(dict.fromkeys(
+            [*self.met_objectives, *incoming.met_objectives]))
+        if incoming.objective_evidence:
+            self.objective_evidence.update(
+                copy.deepcopy(incoming.objective_evidence))
+        self.applied_events = list(dict.fromkeys(
+            [*self.applied_events, *incoming.applied_events]))
+        if incoming.status and incoming.status != "active":
+            self.status = incoming.status
+        self.created_at = min(
+            [v for v in (self.created_at, incoming.created_at) if v] or [0.0])
+        self.updated_at = max(self.updated_at, incoming.updated_at)
+        for name in ("criteria", "criteria_versions", "plan_versions"):
+            current = getattr(self, name)
+            merged = _rt_merge_list(current, getattr(incoming, name))
+            if name != "criteria":
+                merged = _CallableVersionList(merged)
+            setattr(self, name, merged)
+        self.criteria_version = max(self.criteria_version,
+                                    incoming.criteria_version)
+        self.plan_version = max(self.plan_version, incoming.plan_version)
+        return self
+
+    def record_decision(self, item: Any) -> bool:
+        before = len(self.decisions)
+        self.decisions = _rt_merge_list(self.decisions, [item])
+        changed = len(self.decisions) != before or (
+            bool(self.decisions) and self.decisions[-1] != item)
+        self.touch()
+        return changed
+
+    def record_constraint(self, item: Any) -> bool:
+        before = len(self.constraints)
+        self.constraints = _rt_merge_list(self.constraints, [item])
+        self.touch()
+        return len(self.constraints) != before
+
+    def set_remaining_work(self, items: Any) -> None:
+        self.remaining_work = _rt_merge_list([], _rt_as_list(items))
+        self.touch()
+
+    def record_remaining_work(self, item: Any) -> bool:
+        before = len(self.remaining_work)
+        self.remaining_work = _rt_merge_list(self.remaining_work, [item])
+        self.touch()
+        return len(self.remaining_work) != before
+
+    def record_failing_check(self, item: Any) -> bool:
+        before = len(self.failing_checks)
+        self.failing_checks = _rt_merge_list(self.failing_checks, [item])
+        self.touch()
+        return len(self.failing_checks) != before
+
+    def clear_failing_check(self, item_or_id: Any) -> bool:
+        key = _rt_item_key(item_or_id)
+        kept = [v for v in self.failing_checks if _rt_item_key(v) != key]
+        changed = len(kept) != len(self.failing_checks)
+        self.failing_checks = kept
+        if changed:
+            self.touch()
+        return changed
+
+    def set_ownership(self, **fields: Any) -> None:
+        self.ownership.update(copy.deepcopy(fields))
+        self.touch()
+
+    # -- WP-9316 (Slice 16B): versioned criteria / plan state --------------
+    def _record_criteria_snapshot(self, criteria: Any, *, note: str = "",
+                                  actor: str = "",
+                                  version: int | None = None
+                                  ) -> dict[str, Any]:
+        content = _norm_criteria_items(criteria)
+        next_v = (int(version) if version is not None
+                  else int(self.criteria_version or 0) + 1)
+        entry = {
+            "version": next_v,
+            "parent_version": max(0, next_v - 1),
+            "criteria": copy.deepcopy(content),
+            "content": copy.deepcopy(content),
+            "digest": _version_digest(content),
+            "note": str(note or ""),
+            "actor": str(actor or ""),
+            "created_at": time.time(),
+        }
+        for i, existing in enumerate(self.criteria_versions):
+            if isinstance(existing, dict) \
+                    and int(existing.get("version") or 0) == next_v:
+                self.criteria_versions[i] = entry
+                break
+        else:
+            self.criteria_versions.append(entry)
+        self.criteria_version = max(int(self.criteria_version or 0), next_v)
+        self.criteria = copy.deepcopy(content)
+        self.touch()
+        return copy.deepcopy(entry)
+
+    def record_criteria(self, criteria: Any, *, note: str = "",
+                        actor: str = "", version: int | None = None
+                        ) -> dict[str, Any]:
+        return self._record_criteria_snapshot(
+            criteria, note=note, actor=actor, version=version)
+
+    update_criteria = record_criteria
+    set_criteria = record_criteria
+
+    def list_criteria_versions(self) -> list[dict[str, Any]]:
+        return [copy.deepcopy(v) for v in self.criteria_versions]
+
+    criteria_history = list_criteria_versions
+
+    def get_criteria_version_entry(self, version: Any = None
+                                   ) -> dict[str, Any] | None:
+        if version is None:
+            version = self.criteria_version
+        try:
+            want = int(version)
+        except (TypeError, ValueError):
+            want = None
+        for entry in self.criteria_versions:
+            if isinstance(entry, dict) and want is not None \
+                    and int(entry.get("version") or 0) == want:
+                return copy.deepcopy(entry)
+        return None
+
+    def get_criteria_version(self, version: Any = None) -> list[Any]:
+        entry = self.get_criteria_version_entry(version)
+        if entry is None:
+            return []
+        content = entry.get("criteria", entry.get("content"))
+        return copy.deepcopy(content if isinstance(content, list) else [])
+
+    criteria_at_version = get_criteria_version
+
+    def diff_criteria_versions(self, from_version: Any = None,
+                               to_version: Any = None,
+                               **kwargs: Any) -> dict[str, Any]:
+        if "v1" in kwargs:
+            from_version = kwargs["v1"]
+        if "v2" in kwargs:
+            to_version = kwargs["v2"]
+        if from_version is None and to_version is None:
+            if len(self.criteria_versions) >= 2:
+                from_version = self.criteria_versions[-2].get("version")
+                to_version = self.criteria_versions[-1].get("version")
+            else:
+                from_version = to_version = self.criteria_version
+        if to_version is None:
+            to_version = self.criteria_version
+        def _resolve(v):
+            if isinstance(v, list):
+                return v
+            if isinstance(v, dict):
+                return v.get("criteria", v.get("content", []))
+            return self.get_criteria_version(v)
+        out = diff_criteria_state(_resolve(from_version),
+                                  _resolve(to_version))
+        if not isinstance(from_version, (list, dict)):
+            out["from_version"] = from_version
+        if not isinstance(to_version, (list, dict)):
+            out["to_version"] = to_version
+        return out
+
+    diff_criteria = diff_criteria_versions
+
+    def record_plan_version(self, plan: Any, *, note: str = "",
+                            actor: str = "",
+                            version: int | None = None) -> dict[str, Any]:
+        payload = (copy.deepcopy(plan.to_dict())
+                   if hasattr(plan, "to_dict") and callable(plan.to_dict)
+                   else copy.deepcopy(plan) if isinstance(plan, dict)
+                   else {"plan": plan})
+        next_v = (int(version) if version is not None
+                  else int(self.plan_version or 0) + 1)
+        entry = {
+            "version": next_v,
+            "parent_version": max(0, next_v - 1),
+            "plan": payload,
+            "content": copy.deepcopy(payload),
+            "digest": _version_digest(payload),
+            "note": str(note or ""),
+            "actor": str(actor or ""),
+            "created_at": time.time(),
+        }
+        for i, existing in enumerate(self.plan_versions):
+            if isinstance(existing, dict) \
+                    and int(existing.get("version") or 0) == next_v:
+                self.plan_versions[i] = entry
+                break
+        else:
+            self.plan_versions.append(entry)
+        self.plan_version = max(int(self.plan_version or 0), next_v)
+        self.touch()
+        return copy.deepcopy(entry)
+
+    update_plan = record_plan_version
+    set_plan = record_plan_version
+
+    def list_plan_versions(self) -> list[dict[str, Any]]:
+        return [copy.deepcopy(v) for v in self.plan_versions]
+
+    plan_history = list_plan_versions
+
+    def get_plan_version_entry(self, version: Any = None
+                               ) -> dict[str, Any] | None:
+        if version is None:
+            version = self.plan_version
+        try:
+            want = int(version)
+        except (TypeError, ValueError):
+            want = None
+        for entry in self.plan_versions:
+            if isinstance(entry, dict) and want is not None \
+                    and int(entry.get("version") or 0) == want:
+                return copy.deepcopy(entry)
+        return None
+
+    def get_plan_version(self, version: Any = None) -> dict[str, Any]:
+        entry = self.get_plan_version_entry(version)
+        if entry is None:
+            return {}
+        payload = entry.get("plan", entry.get("content"))
+        return copy.deepcopy(payload) if isinstance(payload, dict) else {}
+
+    def diff_plan_versions(self, from_version: Any = None,
+                           to_version: Any = None,
+                           **kwargs: Any) -> dict[str, Any]:
+        if "v1" in kwargs:
+            from_version = kwargs["v1"]
+        if "v2" in kwargs:
+            to_version = kwargs["v2"]
+        if from_version is None and to_version is None:
+            if len(self.plan_versions) >= 2:
+                from_version = self.plan_versions[-2].get("version")
+                to_version = self.plan_versions[-1].get("version")
+            else:
+                from_version = to_version = self.plan_version
+        if to_version is None:
+            to_version = self.plan_version
+        def _resolve(v):
+            if isinstance(v, dict):
+                return v.get("plan", v.get("content", v))
+            if hasattr(v, "to_dict"):
+                return v.to_dict()
+            return self.get_plan_version(v)
+        try:
+            from .campaign_journal import diff_plan_versions as _dpv
+            out = _dpv(_resolve(from_version), _resolve(to_version))
+        except Exception:  # noqa: BLE001
+            out = {"changed": _resolve(from_version) != _resolve(to_version)}
+        if not isinstance(from_version, (list, dict)) \
+                and not hasattr(from_version, "to_dict"):
+            out["from_version"] = from_version
+        if not isinstance(to_version, (list, dict)) \
+                and not hasattr(to_version, "to_dict"):
+            out["to_version"] = to_version
+        return out
+
+    diff_plans = diff_plan_versions
+
+    def request_approval(self, item: Any) -> bool:
+        """Add a pending approval stamped with the current identity snapshot."""
+        value = copy.deepcopy(item)
+        if isinstance(value, dict):
+            value.setdefault("attempt_id", int(self.attempt_id))
+            if self.workspace_revision is not None:
+                value.setdefault("workspace_revision",
+                                 copy.deepcopy(self.workspace_revision))
+            if self.plan_version:
+                value.setdefault("plan_version", int(self.plan_version))
+            if self.criteria_version:
+                value.setdefault("criteria_version",
+                                 int(self.criteria_version))
+            if self.root_task_id:
+                value.setdefault("root_task_id", self.root_task_id)
+        before = len(self.pending_approvals)
+        self.pending_approvals = _rt_merge_list(self.pending_approvals, [value])
+        self.touch()
+        return len(self.pending_approvals) != before
+
+    @staticmethod
+    def _approval_matches(item: Any, item_or_id: Any) -> bool:
+        if _rt_item_key(item) == _rt_item_key(item_or_id):
+            return True
+        if isinstance(item_or_id, str) and isinstance(item, dict):
+            needle = item_or_id.strip()
+            if not needle:
+                return False
+            for key in ("id", "approval_id", "decision_id", "key"):
+                if str(item.get(key) or "") == needle:
+                    return True
+        return False
+
+    def approval_identity_reason(
+        self,
+        item_or_id: Any,
+        *,
+        attempt_id: Any = None,
+        workspace_revision: Any = None,
+        plan_version: Any = None,
+        criteria_version: Any = None,
+    ) -> str:
+        """Return ``""`` when an approval still matches the current identity,
+        otherwise a short stale-reason string."""
+        item = next((v for v in self.pending_approvals
+                     if self._approval_matches(v, item_or_id)), None)
+        if item is None and isinstance(item_or_id, dict):
+            item = item_or_id
+        if item is None:
+            item = {}
+        sources = [item]
+        explicit = {
+            "attempt_id": attempt_id,
+            "workspace_revision": workspace_revision,
+            "plan_version": plan_version,
+            "criteria_version": criteria_version,
+        }
+        sources.append({k: v for k, v in explicit.items() if v is not None})
+        for src in sources:
+            if not isinstance(src, dict):
+                continue
+            raw_task = src.get("root_task_id")
+            if raw_task and self.root_task_id \
+                    and str(raw_task) != str(self.root_task_id):
+                return "stale_approval:wrong_root_task"
+            raw_attempt = src.get("attempt_id", src.get("attempt"))
+            if raw_attempt is not None:
+                try:
+                    ev_attempt = int(raw_attempt)
+                except (TypeError, ValueError):
+                    return "stale_approval:malformed_attempt"
+                if ev_attempt != int(self.attempt_id):
+                    return "stale_approval:attempt_moved_on"
+            raw_pv = src.get("plan_version")
+            if raw_pv is not None and self.plan_version:
+                try:
+                    if int(raw_pv) != int(self.plan_version):
+                        return "stale_approval:plan_changed"
+                except (TypeError, ValueError):
+                    return "stale_approval:malformed_plan_version"
+            raw_cv = src.get("criteria_version")
+            if raw_cv is not None and self.criteria_version:
+                try:
+                    if int(raw_cv) != int(self.criteria_version):
+                        return "stale_approval:criteria_changed"
+                except (TypeError, ValueError):
+                    return "stale_approval:malformed_criteria_version"
+            raw_rev = src.get("workspace_revision",
+                              src.get("revision"))
+            if raw_rev is not None and self.workspace_revision is not None:
+                expected = _rt_norm_revision(self.workspace_revision)
+                supplied = _rt_norm_revision(raw_rev)
+                if supplied != expected:
+                    return "stale_approval:workspace_revision_changed"
+        return ""
+
+    def resolve_approval(self, item_or_id: Any, decision: Any = None,
+                         *, attempt_id: Any = None,
+                         workspace_revision: Any = None,
+                         plan_version: Any = None,
+                         criteria_version: Any = None) -> bool:
+        reason = self.approval_identity_reason(
+            item_or_id, attempt_id=attempt_id,
+            workspace_revision=workspace_revision,
+            plan_version=plan_version, criteria_version=criteria_version)
+        if reason:
+            return False
+        changed = False
+        kept: list[Any] = []
+        for item in self.pending_approvals:
+            if not self._approval_matches(item, item_or_id):
+                kept.append(item)
+                continue
+            changed = True
+            record = copy.deepcopy(item)
+            if isinstance(record, dict):
+                record["decision"] = decision
+                record["status"] = "approved" if decision in (
+                    True, "approved", "approve", "allow") else "resolved"
+                # Keep resolved approvals in decisions/receipts, not pending.
+                self.decisions = _rt_merge_list(self.decisions, [record])
+        self.pending_approvals = kept
+        if changed:
+            self.touch()
+        return changed
+
+    def approve(self, item_or_id: Any, decision: Any = True, **identity: Any
+                ) -> bool:
+        return self.resolve_approval(item_or_id, decision, **identity)
+
+    def add_receipt(self, receipt: Any, *, spend: Any = None) -> bool:
+        key = _rt_item_key(receipt)
+        existing_keys = {_rt_item_key(r) for r in self.receipts}
+        is_new = key not in existing_keys
+        if is_new:
+            self.receipts = _rt_merge_list(self.receipts, [receipt])
+        if spend is not None:
+            if is_new:
+                self.spend = self._add_spend_values(self.spend, spend)
+            elif isinstance(spend, dict):
+                # Replay of an existing receipt must not add its spend twice.
+                pass
+        if is_new:
+            self.touch()
+        return is_new
+
+    @staticmethod
+    def _add_spend_values(current: Any, delta: Any) -> Any:
+        if isinstance(delta, (int, float)) and not isinstance(delta, bool):
+            delta = {"cost_usd": float(delta)}
+        if not isinstance(delta, dict):
+            return current
+        out = _rt_spend_dict(current)
+        for key, val in delta.items():
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                old = out.get(key)
+                if isinstance(old, (int, float)) and not isinstance(old, bool):
+                    if str(key).startswith("max_") or str(key) in (
+                            "budget", "limit", "max_cost", "max_minutes"):
+                        out[key] = val
+                    else:
+                        out[key] = old + val
+                else:
+                    out[key] = val
+            else:
+                out[key] = copy.deepcopy(val)
+        return out
+
+    def add_spend(
+        self,
+        cost_usd: float = 0.0,
+        tokens_in: int = 0,
+        tokens_out: int = 0,
+        cached_tokens: int = 0,
+        elapsed_seconds: float = 0.0,
+        *,
+        receipt: Any = None,
+        receipt_id: str = "",
+        **extra: Any,
+    ) -> bool:
+        """Add a spend increment once; a repeated receipt id/event is ignored."""
+        if receipt is not None or receipt_id:
+            if receipt is None:
+                key = _rt_item_key({"receipt_id": receipt_id})
+            else:
+                key = str(receipt_id or _rt_item_key(receipt))
+            existing = {_rt_item_key(r) for r in self.receipts}
+            if key in existing or (receipt is not None and
+                                   _rt_item_key(receipt) in existing):
+                return False
+            payload = copy.deepcopy(receipt) if isinstance(
+                receipt, dict) else {
+                    "receipt_id": receipt_id if receipt is None else key}
+            if receipt_id and "receipt_id" not in payload and "id" not in payload:
+                payload["receipt_id"] = receipt_id
+            payload.setdefault("cost_usd", float(cost_usd or 0.0))
+            payload.setdefault("tokens_in", int(tokens_in or 0))
+            payload.setdefault("tokens_out", int(tokens_out or 0))
+            self.receipts = _rt_merge_list(self.receipts, [payload])
+        delta = {
+            "cost_usd": float(cost_usd or 0.0),
+            "tokens_in": int(tokens_in or 0),
+            "tokens_out": int(tokens_out or 0),
+            "cached_tokens": int(cached_tokens or 0),
+            "elapsed_seconds": float(elapsed_seconds or 0.0),
+            **extra,
+        }
+        self.spend = self._add_spend_values(self.spend, delta)
+        self.touch()
+        return True
+
+    def apply_event(self, event: Any) -> bool:
+        """Apply one root-task event idempotently (duplicate replay is a no-op)."""
+        if not isinstance(event, dict):
+            return False
+        event_id = str(
+            event.get("event_id") or event.get("id") or "").strip()
+        if event_id and event_id in self.applied_events:
+            return False
+        kind = str(event.get("kind") or event.get("type") or "").strip().lower()
+        value = event.get("value", event.get("item", event.get("payload")))
+        changed = False
+        if kind in ("decision", "decide"):
+            changed = self.record_decision(value)
+        elif kind in ("constraint", "rule"):
+            changed = self.record_constraint(value)
+        elif kind in ("remaining_work", "todo", "work"):
+            changed = self.record_remaining_work(value)
+        elif kind in ("failing_check", "failure", "check"):
+            changed = self.record_failing_check(value)
+        elif kind in ("approval", "pending_approval"):
+            changed = self.request_approval(value)
+        elif kind in ("approval_resolved", "resolve_approval"):
+            ident = {k: event.get(k) for k in (
+                "attempt_id", "workspace_revision", "revision",
+                "plan_version", "criteria_version") if event.get(k) is not None}
+            if isinstance(value, dict):
+                for k in ("attempt_id", "workspace_revision", "revision",
+                          "plan_version", "criteria_version"):
+                    if value.get(k) is not None:
+                        ident.setdefault(k, value.get(k))
+            changed = self.resolve_approval(
+                value, event.get("decision"),
+                attempt_id=ident.get("attempt_id"),
+                workspace_revision=ident.get("workspace_revision",
+                                             ident.get("revision")),
+                plan_version=ident.get("plan_version"),
+                criteria_version=ident.get("criteria_version"))
+        elif kind in ("receipt", "spend"):
+            if kind == "receipt":
+                changed = self.add_receipt(value, spend=event.get("spend"))
+            else:
+                changed = self.add_spend(
+                    receipt=event.get("receipt"),
+                    receipt_id=str(event.get("receipt_id") or ""),
+                    cost_usd=float(event.get("cost_usd") or 0.0),
+                    tokens_in=int(event.get("tokens_in") or 0),
+                    tokens_out=int(event.get("tokens_out") or 0),
+                    cached_tokens=int(event.get("cached_tokens") or 0),
+                    elapsed_seconds=float(event.get("elapsed_seconds") or 0.0))
+        elif kind in ("ownership", "owner"):
+            if isinstance(value, dict):
+                self.set_ownership(**value)
+            elif value is not None:
+                self.set_ownership(owner=value)
+            changed = True
+        elif kind in ("attempt", "attempt_id"):
+            try:
+                new_attempt = max(1, int(value or 1))
+            except (TypeError, ValueError):
+                new_attempt = self.attempt_id
+            changed = new_attempt != self.attempt_id
+            self.attempt_id = new_attempt
+        elif kind in ("workspace_revision", "revision"):
+            rev = _rt_norm_revision(value)
+            changed = rev != self.workspace_revision
+            self.workspace_revision = rev
+        elif kind in ("objective", "objective_met"):
+            obj_id = str(event.get("objective_id") or event.get("requirement_id")
+                         or value or "")
+            evidence = dict(event.get("evidence") or {})
+            if not evidence:
+                for key in ("attempt_id", "worktree_path", "worktree",
+                            "workspace_revision", "verified", "passed",
+                            "status"):
+                    if key in event:
+                        evidence[key] = event[key]
+            changed = self.mark_objective_met(obj_id, evidence)
+        elif kind in ("merge", "snapshot"):
+            before = self.to_dict()
+            self.merge(value if isinstance(value, dict) else event)
+            changed = self.to_dict() != before
+        if event_id and changed:
+            self.applied_events.append(event_id)
+        if changed:
+            self.touch()
+        return changed
+
+    # -- objective evidence gate --------------------------------------------
+    def current_worktree(self) -> tuple[str, str]:
+        own = self.ownership if isinstance(self.ownership, dict) else {}
+        path = (self.worktree_path or own.get("worktree_path")
+                or own.get("worktree") or own.get("worktree_dir") or "")
+        branch = (self.worktree_branch or own.get("worktree_branch")
+                  or own.get("worktree_branch_name") or "")
+        return str(path or ""), str(branch or "")
+
+    def evidence_identity_reason(
+        self,
+        evidence: Any,
+        *,
+        objective_id: str = "",
+    ) -> str:
+        """Return ``""`` when evidence belongs to the current attempt/worktree
+        and is a passing verification; otherwise a short rejection reason."""
+        if not isinstance(evidence, dict):
+            return "malformed_evidence"
+        ev_obj = str(evidence.get("objective_id")
+                     or evidence.get("requirement_id") or "").strip()
+        if ev_obj and objective_id and ev_obj != str(objective_id):
+            return "wrong_objective"
+        ev_task = str(
+            evidence.get("root_task_id") or evidence.get("task_id") or "").strip()
+        if ev_task and self.root_task_id and ev_task != self.root_task_id:
+            return "wrong_root_task"
+
+        raw_attempt = evidence.get("attempt_id", evidence.get("attempt"))
+        if raw_attempt is not None:
+            try:
+                ev_attempt = int(raw_attempt)
+            except (TypeError, ValueError):
+                return "malformed_attempt"
+            if ev_attempt != int(self.attempt_id):
+                return "stale_attempt"
+        elif int(self.attempt_id or 1) > 1:
+            return "missing_attempt"
+
+        cur_path, cur_branch = self.current_worktree()
+        raw_wt = evidence.get("worktree")
+        if isinstance(raw_wt, dict):
+            ev_path = (raw_wt.get("path") or raw_wt.get("worktree_path")
+                       or raw_wt.get("path_text") or "")
+            ev_branch = (raw_wt.get("branch") or raw_wt.get("worktree_branch")
+                         or "")
+        else:
+            ev_path = (evidence.get("worktree_path")
+                       or evidence.get("worktree_dir")
+                       or (raw_wt if isinstance(raw_wt, str) else "") or "")
+            ev_branch = (evidence.get("worktree_branch")
+                         or evidence.get("branch") or "")
+        ev_path = str(ev_path or "").strip()
+        ev_branch = str(ev_branch or "").strip()
+        if cur_path or cur_branch:
+            if not ev_path and not ev_branch:
+                return "missing_worktree"
+            if cur_path and ev_path and _rt_norm_path(cur_path) != _rt_norm_path(ev_path):
+                return "wrong_worktree"
+            if cur_path and not ev_path and ev_branch:
+                return "missing_worktree"
+            if cur_branch and ev_branch and cur_branch != ev_branch:
+                return "wrong_worktree"
+            if cur_branch and not ev_branch and not ev_path:
+                return "missing_worktree"
+        elif ev_path:
+            # A record with no owned worktree cannot claim evidence from one.
+            return "wrong_worktree"
+
+        if "workspace_revision" in evidence and self.workspace_revision is not None:
+            expected = _rt_norm_revision(self.workspace_revision)
+            supplied = _rt_norm_revision(evidence.get("workspace_revision"))
+            if supplied != expected:
+                return "stale_workspace_revision"
+
+        status = str(evidence.get("status") or evidence.get("result") or "").lower()
+        if status in _ROOT_TASK_FAILURE_STATUSES:
+            return "evidence_not_passing"
+        for key in ("verified", "passed", "ok", "tests_ok", "met", "success"):
+            if key in evidence and evidence.get(key) is False:
+                return "evidence_not_passing"
+        rc = evidence.get("returncode")
+        if rc is not None:
+            try:
+                if int(rc) != 0:
+                    return "check_failed"
+            except (TypeError, ValueError):
+                return "check_failed"
+        if evidence.get("blocked") or evidence.get("blocked_reason"):
+            return "evidence_blocked"
+        if evidence.get("check_failed") or evidence.get("cancelled"):
+            return "check_failed"
+        if _rt_as_list(evidence.get("failing_checks")):
+            return "failing_checks"
+        positive = any(evidence.get(k) is True for k in (
+            "verified", "passed", "ok", "tests_ok", "met", "success"))
+        positive = positive or status in (
+            "verified", "passed", "pass", "ok", "met", "success", "complete",
+            "completed", "done")
+        if not positive:
+            return "evidence_not_verified"
+        return ""
+
+    def objective_key(self, objective_id: Any = "") -> str:
+        key = str(objective_id or "").strip()
+        if key:
+            return key
+        if self.objectives:
+            first = self.objectives[0]
+            if isinstance(first, dict):
+                key = str(first.get("id") or first.get("objective_id")
+                          or first.get("text") or "").strip()
+            else:
+                key = str(first).strip()
+        return key or self.objective or "root"
+
+    def is_objective_met(self, objective_id: Any = "") -> bool:
+        key = str(objective_id or "").strip()
+        if not key:
+            return bool(self.met_objectives)
+        if key in self.met_objectives:
+            return True
+        for item in self.objectives:
+            if isinstance(item, dict):
+                ident = str(item.get("id") or item.get("objective_id")
+                            or item.get("text") or "").strip()
+                if ident == key and (item.get("met") is True
+                                     or str(item.get("status") or "").lower()
+                                     in ("met", "complete", "completed", "done")):
+                    return True
+        return False
+
+    def mark_objective_met(self, objective_id: Any, evidence: Any = None,
+                           **fields: Any) -> bool:
+        """Mark an objective met only for current-attempt/current-worktree
+        passing evidence; stale or wrong-worktree evidence is rejected."""
+        if not isinstance(evidence, dict):
+            evidence = {} if evidence is None else {"value": evidence}
+        if fields:
+            evidence = {**evidence, **fields}
+        key = self.objective_key(objective_id)
+        reason = self.evidence_identity_reason(evidence, objective_id=key)
+        if reason:
+            return False
+        if key not in self.met_objectives:
+            self.met_objectives.append(key)
+        self.objective_evidence[key] = copy.deepcopy(evidence)
+        for item in self.objectives:
+            if isinstance(item, dict):
+                ident = str(item.get("id") or item.get("objective_id")
+                            or item.get("text") or "").strip()
+                if ident == key:
+                    item["met"] = True
+                    item["status"] = "met"
+        self.touch()
+        return True
+
+    complete_objective = mark_objective_met
+
+    def validate_evidence(self, evidence: Any, objective_id: Any = "") -> bool:
+        return not self.evidence_identity_reason(
+            evidence, objective_id=str(objective_id or ""))
+
+    def objective_met(self, objective_id: Any = "", evidence: Any = None,
+                      **fields: Any) -> bool:
+        if evidence is None and not fields:
+            return self.is_objective_met(objective_id)
+        return self.mark_objective_met(objective_id, evidence, **fields)
+
+    def evaluate_objective(
+        self, objective_id: Any = "", evidence: Any = None, **fields: Any
+    ) -> dict[str, Any]:
+        if isinstance(evidence, dict) and fields:
+            evidence = {**evidence, **fields}
+        elif evidence is None and fields:
+            evidence = dict(fields)
+        key = self.objective_key(objective_id)
+        reason = self.evidence_identity_reason(evidence, objective_id=key)
+        return {
+            "objective_id": key,
+            "met": not reason and (
+                self.is_objective_met(key) or bool(evidence)),
+            "reason": reason,
+            "already_met": self.is_objective_met(key),
+        }
+
+
+RootTaskState = RootTaskRecord
+RootTask = RootTaskRecord
+
+
+def root_task_from_dict(data: Any = None) -> RootTaskRecord:
+    return RootTaskRecord.from_dict(data)
+
+
+def root_task_to_dict(data: Any = None) -> dict[str, Any]:
+    return RootTaskRecord.from_dict(data).to_dict()
+
+
+def objective_met(record: Any, objective_id: Any = "",
+                  evidence: Any = None, **fields: Any) -> bool:
+    """Module-level objective gate; with evidence it validates before marking."""
+    rec = RootTaskRecord.from_dict(record)
+    if evidence is not None or fields:
+        return rec.mark_objective_met(objective_id, evidence, **fields)
+    return rec.is_objective_met(objective_id)
+
+
+def evaluate_objective_evidence(record: Any, objective_id: Any = "",
+                                evidence: Any = None,
+                                **fields: Any) -> dict[str, Any]:
+    return RootTaskRecord.from_dict(record).evaluate_objective(
+        objective_id, evidence, **fields)
+
+
+# --------------------------------------------------------------------------- #
+# SQL schema
+# --------------------------------------------------------------------------- #
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS schema_meta (
     key TEXT PRIMARY KEY,
@@ -459,6 +1753,11 @@ CREATE TABLE IF NOT EXISTS branches (
     worktree_path TEXT NOT NULL DEFAULT '',
     worktree_branch TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
+    checkpoint_id TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    strategy TEXT NOT NULL DEFAULT '',
+    attempt_id INTEGER NOT NULL DEFAULT 1,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
     PRIMARY KEY (session_id, branch_name),
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
 );
@@ -501,11 +1800,28 @@ CREATE TABLE IF NOT EXISTS compaction_archives (
     prefix_hash TEXT,
     archived_messages_json TEXT NOT NULL,
     handoff_brief TEXT NOT NULL,
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    root_task_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE INDEX IF NOT EXISTS idx_compaction_archives_session
     ON compaction_archives(session_id, branch_name);
+
+CREATE TABLE IF NOT EXISTS hunk_revisions (
+    session_id TEXT NOT NULL DEFAULT '',
+    hunk_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    base_revision INTEGER NOT NULL DEFAULT 0,
+    file TEXT NOT NULL DEFAULT '',
+    before_text TEXT NOT NULL DEFAULT '',
+    after_text TEXT NOT NULL DEFAULT '',
+    requirement_id TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (session_id, hunk_id, revision)
+);
 """
 
 
@@ -601,6 +1917,56 @@ class SessionStore(SQLiteStore):
         cols = {row[1] for row in
                 self._conn.execute("PRAGMA table_info(sessions)").fetchall()}
         self._create_compaction_archives()
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS hunk_revisions ("
+            " session_id TEXT NOT NULL DEFAULT '',"
+            " hunk_id TEXT NOT NULL, revision INTEGER NOT NULL,"
+            " base_revision INTEGER NOT NULL DEFAULT 0,"
+            " file TEXT NOT NULL DEFAULT '',"
+            " before_text TEXT NOT NULL DEFAULT '',"
+            " after_text TEXT NOT NULL DEFAULT '',"
+            " requirement_id TEXT NOT NULL DEFAULT '',"
+            " reason TEXT NOT NULL DEFAULT '',"
+            " status TEXT NOT NULL DEFAULT '',"
+            " created_at REAL NOT NULL,"
+            " metadata_json TEXT NOT NULL DEFAULT '{}',"
+            " PRIMARY KEY (session_id, hunk_id, revision))")
+        # WP02: durable staged-review records. Additive and idempotent like
+        # hunk_revisions: no SCHEMA_VERSION bump, older stores stay readable.
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS staged_reviews ("
+            " session_id TEXT NOT NULL DEFAULT '',"
+            " review_id TEXT NOT NULL,"
+            " revision INTEGER NOT NULL DEFAULT 1,"
+            " status TEXT NOT NULL DEFAULT 'pending',"
+            " record_version INTEGER NOT NULL DEFAULT 1,"
+            " record_json TEXT NOT NULL DEFAULT '{}',"
+            " created_at REAL NOT NULL,"
+            " expires_at REAL NOT NULL DEFAULT 0,"
+            " updated_at REAL NOT NULL,"
+            " decided_at REAL,"
+            " PRIMARY KEY (session_id, review_id, revision))")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_staged_reviews_session"
+            " ON staged_reviews(session_id, status, created_at)")
+        branch_cols = {row[1] for row in self._conn.execute(
+            "PRAGMA table_info(branches)").fetchall()}
+        for name, decl in (
+            ("checkpoint_id", "TEXT NOT NULL DEFAULT ''"),
+            ("model", "TEXT NOT NULL DEFAULT ''"),
+            ("strategy", "TEXT NOT NULL DEFAULT ''"),
+            ("attempt_id", "INTEGER NOT NULL DEFAULT 1"),
+            ("metadata_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ):
+            if name not in branch_cols:
+                self._conn.execute(
+                    f"ALTER TABLE branches ADD COLUMN {name} {decl}")
+        arch_cols = {row[1] for row in self._conn.execute(
+            "PRAGMA table_info(compaction_archives)").fetchall()}
+        if "root_task_json" not in arch_cols:
+            self._conn.execute(
+                "ALTER TABLE compaction_archives ADD COLUMN"
+                " root_task_json TEXT NOT NULL DEFAULT '{}'")
         for name, decl in (
             ("pinned", "INTEGER NOT NULL DEFAULT 0"),
             ("archived", "INTEGER NOT NULL DEFAULT 0"),
@@ -669,7 +2035,8 @@ class SessionStore(SQLiteStore):
             " prefix_hash TEXT,"
             " archived_messages_json TEXT NOT NULL,"
             " handoff_brief TEXT NOT NULL,"
-            " created_at REAL NOT NULL)")
+            " created_at REAL NOT NULL,"
+            " root_task_json TEXT NOT NULL DEFAULT '{}')")
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_compaction_archives_session"
             " ON compaction_archives(session_id, branch_name)")
@@ -805,6 +2172,21 @@ class SessionStore(SQLiteStore):
     def _branch_from_row(row: sqlite3.Row | None) -> BranchRecord | None:
         if row is None:
             return None
+        keys = set(row.keys())
+        meta: dict[str, Any] = {}
+        raw_meta = row["metadata_json"] if "metadata_json" in keys else "{}"
+        if raw_meta:
+            try:
+                parsed = json.loads(raw_meta)
+                if isinstance(parsed, dict):
+                    meta = parsed
+            except (TypeError, ValueError):
+                meta = {}
+        try:
+            attempt_id = max(1, int(row["attempt_id"])) \
+                if "attempt_id" in keys else 1
+        except (TypeError, ValueError):
+            attempt_id = 1
         return BranchRecord(
             session_id=str(row["session_id"]),
             branch_name=str(row["branch_name"]),
@@ -815,6 +2197,13 @@ class SessionStore(SQLiteStore):
             worktree_path=str(row["worktree_path"]),
             worktree_branch=str(row["worktree_branch"]),
             created_at=float(row["created_at"]),
+            checkpoint_id=(str(row["checkpoint_id"] or "")
+                           if "checkpoint_id" in keys else ""),
+            model=str(row["model"] or "") if "model" in keys else "",
+            strategy=(str(row["strategy"] or "")
+                      if "strategy" in keys else ""),
+            attempt_id=attempt_id,
+            metadata=meta,
         )
 
     @staticmethod
@@ -1049,6 +2438,102 @@ class SessionStore(SQLiteStore):
                 "UPDATE sessions SET metadata_json = ? WHERE session_id = ?",
                 (self._redact_json(merged), sid),
             )
+            return bool(cur.rowcount)
+
+    # -- root-task continuity (WP-9314) -----------------------------------
+    def _read_root_task_row(self, session_id: str) -> dict[str, Any] | None:
+        sid = str(session_id or "").strip()
+        if not sid or self._missing:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT metadata_json FROM sessions WHERE session_id = ?",
+                (sid,)).fetchone()
+        if row is None:
+            return None
+        metadata = self._loads(row["metadata_json"])
+        raw = metadata.get("root_task")
+        if isinstance(raw, dict):
+            return raw
+        return None
+
+    def save_root_task(self, session_id: str,
+                       root_task: Any) -> RootTaskRecord:
+        """Persist the durable root-task record on one session atomically.
+
+        Stored inside ``sessions.metadata_json['root_task']`` so older stores
+        and older session records remain fully readable without a destructive
+        schema rewrite.
+        """
+        sid = str(session_id or "").strip()
+        if not sid or self._missing:
+            raise ValueError(f"no such session: {session_id!r}")
+        record = RootTaskRecord.from_dict(root_task)
+        record.touch()
+        payload = self._redact_json(record.to_dict())
+        with self.write_transaction():
+            row = self._conn.execute(
+                "SELECT metadata_json FROM sessions WHERE session_id = ?",
+                (sid,)).fetchone()
+            if row is None:
+                raise ValueError(f"no such session: {session_id!r}")
+            metadata = self._loads(row["metadata_json"])
+            metadata["root_task"] = json.loads(payload)
+            cur = self._conn.execute(
+                "UPDATE sessions SET metadata_json = ?, updated_at = ?"
+                " WHERE session_id = ?",
+                (self._redact_json(metadata), _now(), sid))
+            if not cur.rowcount:
+                raise ValueError(f"no such session: {session_id!r}")
+        return self.get_root_task(sid) or record  # type: ignore[return-value]
+
+    def update_root_task(self, session_id: str, root_task: Any
+                         ) -> RootTaskRecord:
+        """Merge a root-task snapshot/event into the persisted record."""
+        existing = self.get_root_task(session_id)
+        if existing is None:
+            return self.save_root_task(session_id, root_task)
+        existing.merge(root_task)
+        existing.touch()
+        return self.save_root_task(session_id, existing)
+
+    def record_root_task_event(self, session_id: str, event: dict[str, Any]
+                               ) -> tuple[RootTaskRecord, bool]:
+        """Apply one root-task event idempotently and persist it."""
+        existing = self.get_root_task(session_id) or RootTaskRecord()
+        changed = existing.apply_event(event)
+        if changed:
+            self.save_root_task(session_id, existing)
+        return existing, changed
+
+    def get_root_task(self, session_id: str) -> RootTaskRecord | None:
+        raw = self._read_root_task_row(session_id)
+        if raw is None:
+            return None
+        return RootTaskRecord.from_dict(raw)
+
+    def load_root_task(self, session_id: str) -> dict[str, Any]:
+        record = self.get_root_task(session_id)
+        return record.to_dict() if record is not None else {}
+
+    def clear_root_task(self, session_id: str) -> bool:
+        sid = str(session_id or "").strip()
+        if not sid or self._missing:
+            return False
+        with self.write_transaction():
+            row = self._conn.execute(
+                "SELECT metadata_json FROM sessions WHERE session_id = ?",
+                (sid,)).fetchone()
+            if row is None:
+                return False
+            metadata = self._loads(row["metadata_json"])
+            if "root_task" not in metadata:
+                return False
+            metadata.pop("root_task", None)
+            cur = self._conn.execute(
+                "UPDATE sessions SET metadata_json = ?, updated_at = ?"
+                " WHERE session_id = ?",
+                (self._redact_json(metadata), _now(), sid))
             return bool(cur.rowcount)
 
     # -- full-text search --------------------------------------------------
@@ -1473,11 +2958,17 @@ class SessionStore(SQLiteStore):
     # -- branching ---------------------------------------------------------
     def fork_branch(self, session_id: str, new_branch: str, *,
                     from_turn_id: str | None = None, summary: str = "",
-                    create_worktree: bool = False) -> BranchRecord:
+                    create_worktree: bool = False,
+                    checkpoint_id: str = "",
+                    from_checkpoint_id: str = "",
+                    model: str = "", strategy: str = "",
+                    attempt_id: int | None = None,
+                    metadata: dict | None = None) -> BranchRecord:
         sid = str(session_id or "")
         name = self._safe_branch_name(new_branch)
         if not name:
             raise ValueError("branch name is empty")
+        cp_link = str(checkpoint_id or from_checkpoint_id or "").strip()
         # Resolve the fork point under the lock, then create the worktree
         # OUTSIDE it: `worktree.create` runs git subprocesses and must never
         # run while the store lock (or a transaction) is held.
@@ -1491,7 +2982,20 @@ class SessionStore(SQLiteStore):
                 fork_turn = self.get_turn(fork_id)
                 if fork_turn is None or fork_turn.session_id != sid:
                     raise ValueError(f"no such turn {fork_id!r} in session {sid!r}")
-            else:
+            elif cp_link:
+                # A checkpoint-linked branch forks from the turn that recorded
+                # that checkpoint when one exists in this session.
+                with self._lock:
+                    rows = self._conn.execute(
+                        "SELECT * FROM turns WHERE session_id = ?"
+                        " AND checkpoint_id = ? ORDER BY seq DESC LIMIT 1",
+                        (sid, cp_link)).fetchall()
+                if rows:
+                    fork_turn = self._turn_from_row(rows[0])
+            if fork_turn is not None and not cp_link \
+                    and getattr(fork_turn, "checkpoint_id", ""):
+                cp_link = str(fork_turn.checkpoint_id)
+            if fork_turn is None and not cp_link:
                 # `/fork NAME` without a turn id starts at the active branch's
                 # current head (docs/USAGE.md), not at an empty context.
                 branch = self._get_branch(sid, sess.active_branch)
@@ -1501,8 +3005,22 @@ class SessionStore(SQLiteStore):
                     fork_turn = self.get_turn(head_id)
                     if fork_turn is not None and fork_turn.session_id != sid:
                         fork_turn = None
+                if fork_turn is not None and not cp_link \
+                        and getattr(fork_turn, "checkpoint_id", ""):
+                    cp_link = str(fork_turn.checkpoint_id)
             parent_branch = fork_turn.branch_name if fork_turn else sess.active_branch
             head = fork_turn.turn_id if fork_turn else None
+            existing = self.list_branches(sid)
+            next_attempt = max(
+                [int(getattr(b, "attempt_id", 1) or 1) for b in existing]
+                or [1]) + 1
+            if attempt_id is None:
+                chosen_attempt = next_attempt
+            else:
+                try:
+                    chosen_attempt = max(1, int(attempt_id))
+                except (TypeError, ValueError):
+                    chosen_attempt = next_attempt
         now = _now()
         worktree_path = ""
         worktree_branch = ""
@@ -1517,24 +3035,923 @@ class SessionStore(SQLiteStore):
                 logger.debug("Could not create session worktree: %s", exc)
                 worktree_path = ""
                 worktree_branch = ""
+        branch_meta = dict(metadata or {})
+        if cp_link:
+            branch_meta.setdefault("checkpoint_id", cp_link)
         with self.write_transaction():
             self._conn.execute(
                 "INSERT INTO branches(session_id, branch_name, head_turn_id,"
                 " parent_branch, fork_turn_id, summary, worktree_path,"
-                " worktree_branch, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                " worktree_branch, created_at, checkpoint_id, model, strategy,"
+                " attempt_id, metadata_json)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT(session_id, branch_name) DO UPDATE SET"
                 " head_turn_id = excluded.head_turn_id,"
                 " parent_branch = excluded.parent_branch,"
                 " fork_turn_id = excluded.fork_turn_id,"
                 " summary = excluded.summary,"
                 " worktree_path = excluded.worktree_path,"
-                " worktree_branch = excluded.worktree_branch",
+                " worktree_branch = excluded.worktree_branch,"
+                " checkpoint_id = excluded.checkpoint_id,"
+                " model = excluded.model,"
+                " strategy = excluded.strategy,"
+                " attempt_id = excluded.attempt_id,"
+                " metadata_json = excluded.metadata_json",
                 (sid, name, head, parent_branch,
                  fork_turn.turn_id if fork_turn else None,
                  self._redact(str(summary or "")), worktree_path,
-                 worktree_branch, now))
+                 worktree_branch, now, cp_link,
+                 str(model or ""), str(strategy or ""),
+                 int(chosen_attempt),
+                 self._redact_json(branch_meta)))
         return self._get_branch(sid, name)  # type: ignore[return-value]
+
+    def fork_branch_from_checkpoint(self, session_id: str, checkpoint_id: str,
+                                    new_branch: str = "", *,
+                                    from_turn_id: str | None = None,
+                                    summary: str = "", create_worktree: bool = False,
+                                    model: str = "", strategy: str = "",
+                                    attempt_id: int | None = None,
+                                    metadata: dict | None = None) -> BranchRecord:
+        """Create a conversation branch explicitly linked to a checkpoint."""
+        cid = str(checkpoint_id or "").strip()
+        if not cid:
+            raise ValueError("checkpoint_id is required")
+        name = str(new_branch or "").strip()
+        if not name:
+            name = f"checkpoint-{cid}"
+        return self.fork_branch(
+            session_id, name, from_turn_id=from_turn_id, summary=summary,
+            create_worktree=create_worktree, checkpoint_id=cid,
+            model=model, strategy=strategy, attempt_id=attempt_id,
+            metadata=metadata)
+
+    create_branch_from_checkpoint = fork_branch_from_checkpoint
+    fork_from_checkpoint = fork_branch_from_checkpoint
+
+    def get_branch(self, session_id: str, branch_name: str
+                   ) -> BranchRecord | None:
+        return self._get_branch(str(session_id or ""),
+                                str(branch_name or ""))
+
+    def branch_at_checkpoint(self, checkpoint_id: str, session_id: str = ""
+                             ) -> BranchRecord | None:
+        rows = self.branches_for_checkpoint(checkpoint_id,
+                                            session_id=session_id or None)
+        return rows[0] if rows else None
+
+    def link_branch_checkpoint(self, session_id: str, branch_name: str,
+                               checkpoint_id: str, *,
+                               model: str | None = None,
+                               strategy: str | None = None) -> bool:
+        """Attach/replace the checkpoint link on an existing branch row."""
+        sid = str(session_id or "")
+        name = self._safe_branch_name(branch_name)
+        cid = str(checkpoint_id or "").strip()
+        if not sid or not name:
+            return False
+        sets = ["checkpoint_id = ?"]
+        params: list[Any] = [cid]
+        if model is not None:
+            sets.append("model = ?")
+            params.append(str(model or ""))
+        if strategy is not None:
+            sets.append("strategy = ?")
+            params.append(str(strategy or ""))
+        params.extend([sid, name])
+        with self.write_transaction():
+            cur = self._conn.execute(
+                f"UPDATE branches SET {', '.join(sets)}"
+                " WHERE session_id = ? AND branch_name = ?", tuple(params))
+            return bool(cur.rowcount)
+
+    set_branch_checkpoint = link_branch_checkpoint
+
+    def branches_for_checkpoint(self, checkpoint_id: str,
+                                session_id: str | None = None
+                                ) -> list[BranchRecord]:
+        cid = str(checkpoint_id or "").strip()
+        if not cid or self._missing:
+            return []
+        with self._lock:
+            if session_id:
+                rows = self._conn.execute(
+                    "SELECT * FROM branches WHERE checkpoint_id = ?"
+                    " AND session_id = ? ORDER BY created_at ASC, rowid ASC",
+                    (cid, str(session_id))).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM branches WHERE checkpoint_id = ?"
+                    " ORDER BY created_at ASC, rowid ASC", (cid,)).fetchall()
+        return [b for b in (self._branch_from_row(r) for r in rows)
+                if b is not None]
+
+    # -- attempt comparison & explicit model/strategy retry (Slice 16B) ---
+    def _attempt_view(self, session_id: str, target: Any) -> dict[str, Any]:
+        """Normalise a branch / turn / session / checkpoint / dict into one
+        comparable attempt record."""
+        if isinstance(target, BranchRecord):
+            branch = target
+            turns = self.lineage(branch.session_id, branch_name=branch.branch_name)
+            model = branch.model or next(
+                (t.model for t in reversed(turns) if t.model), "")
+            strategy = branch.strategy or next(
+                (str(t.metadata.get("strategy") or "")
+                 for t in reversed(turns)
+                 if t.metadata.get("strategy")), "")
+            profile = next(
+                (t.profile for t in reversed(turns) if t.profile), "")
+            if not profile:
+                profile = str(branch.metadata.get("profile") or "")
+            checkpoint_id = branch.checkpoint_id or next(
+                (t.checkpoint_id for t in reversed(turns) if t.checkpoint_id),
+                "")
+            return self._attempt_view_dict(
+                f"branch:{branch.branch_name}", turns,
+                model=model, strategy=strategy, profile=profile,
+                checkpoint_id=checkpoint_id,
+                attempt_id=branch.attempt_id,
+                branch=branch.branch_name, session_id=branch.session_id,
+                status="forked" if branch.fork_turn_id else "active",
+                metadata=dict(branch.metadata))
+        if isinstance(target, TurnNode):
+            turn = target
+            return self._attempt_view_dict(
+                f"turn:{turn.turn_id}", [turn], model=turn.model,
+                strategy=str(turn.metadata.get("strategy") or ""),
+                profile=turn.profile, checkpoint_id=turn.checkpoint_id,
+                attempt_id=int(turn.metadata.get("attempt_id") or 1),
+                branch=turn.branch_name, session_id=turn.session_id,
+                status=str(turn.metadata.get("status") or ""),
+                metadata=dict(turn.metadata))
+        if isinstance(target, SessionRecord):
+            branch = self._get_branch(target.session_id, target.active_branch)
+            if branch is not None:
+                return self._attempt_view(target.session_id, branch)
+            turns = self.lineage(target.session_id)
+            return self._attempt_view_dict(
+                f"session:{target.session_id}", turns,
+                session_id=target.session_id, branch=target.active_branch,
+                metadata=dict(target.metadata))
+        if isinstance(target, dict):
+            data = dict(target)
+            data.setdefault("id", str(data.get("attempt_id")
+                                       or data.get("branch") or "attempt"))
+            data.setdefault("text", str(data.get("outcome")
+                                        or data.get("content") or ""))
+            data.setdefault("differences", {})
+            return data
+        if target is None:
+            return {"id": "", "text": "", "model": "", "strategy": "",
+                    "checkpoint_id": "", "turn_ids": [], "differences": {}}
+        if isinstance(target, int):
+            matches = [b for b in self.list_branches(session_id)
+                       if int(b.attempt_id) == target]
+            if matches:
+                return self._attempt_view(session_id, matches[-1])
+        text = str(target)
+        for branch in self.list_branches(session_id):
+            if branch.branch_name == text:
+                return self._attempt_view(session_id, branch)
+        turn = self.get_turn(text)
+        if turn is not None and turn.session_id == session_id:
+            return self._attempt_view(session_id, turn)
+        # checkpoint id: prefer a linked branch, then a turn carrying it
+        linked = self.branches_for_checkpoint(text, session_id=session_id)
+        if linked:
+            view = self._attempt_view(session_id, linked[0])
+            view["checkpoint_id"] = text
+            return view
+        for t in self.list_turns(session_id):
+            if t.checkpoint_id == text:
+                view = self._attempt_view(session_id, t)
+                view["checkpoint_id"] = text
+                return view
+        other = self.get_session(text)
+        if other is not None:
+            return self._attempt_view(other.session_id, other)
+        return {"id": text, "branch": "", "session_id": session_id,
+                "checkpoint_id": text, "model": "", "strategy": "",
+                "profile": "", "turn_ids": [], "text": "",
+                "tokens_in": 0, "tokens_out": 0, "cost_usd": 0.0,
+                "metadata": {}, "status": "", "differences": {}}
+
+    @staticmethod
+    def _attempt_view_dict(
+        ident: str, turns: list[TurnNode], *, model: str = "",
+        strategy: str = "", profile: str = "", checkpoint_id: str = "",
+        attempt_id: int = 1, branch: str = "", session_id: str = "",
+        status: str = "", metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        last_text = ""
+        if turns:
+            last_text = str(turns[-1].content or "")
+        return {
+            "id": ident,
+            "attempt_id": int(attempt_id or 1),
+            "session_id": session_id,
+            "branch": branch,
+            "checkpoint_id": str(checkpoint_id or ""),
+            "model": str(model or ""),
+            "strategy": str(strategy or ""),
+            "profile": str(profile or ""),
+            "turn_ids": [t.turn_id for t in turns],
+            "roles": [t.role for t in turns],
+            "text": last_text,
+            "tokens_in": sum(int(t.tokens_in or 0) for t in turns),
+            "tokens_out": sum(int(t.tokens_out or 0) for t in turns),
+            "cost_usd": sum(float(t.cost_usd or 0.0) for t in turns),
+            "status": status,
+            "metadata": dict(metadata or {}),
+        }
+
+    def compare_attempts(self, session_id: str, attempt_a: Any = None,
+                         attempt_b: Any = None) -> dict[str, Any]:
+        """Compare two conversation branches / attempts side by side.
+
+        The result is read-only: no branch, turn or checkpoint is modified.
+        Returns normalised ``attempt_a``/``attempt_b`` views plus per-field
+        differences and a unified-diff of the final texts.  Also accepts the
+        two-argument form ``compare_attempts(branch_a, branch_b)``.
+        """
+        import difflib
+        if attempt_b is None and attempt_a is not None:
+            # called with (attempt_a, attempt_b): infer the session id
+            attempt_b = attempt_a
+            attempt_a = session_id
+            sid = ""
+            for cand in (attempt_a, attempt_b):
+                sid = str(
+                    (cand.get("session_id") if isinstance(cand, dict) else "")
+                    or getattr(cand, "session_id", "") or "")
+                if sid:
+                    break
+        else:
+            sid = str(session_id or "")
+        a = self._attempt_view(sid, attempt_a)
+        b = self._attempt_view(sid, attempt_b)
+        keys = ("model", "strategy", "profile", "checkpoint_id",
+                "status", "tokens_in", "tokens_out", "cost_usd",
+                "turn_ids", "text")
+        differences: dict[str, Any] = {}
+        for key in keys:
+            if a.get(key) != b.get(key):
+                differences[key] = {"a": a.get(key), "b": b.get(key)}
+        if a.get("metadata") != b.get("metadata"):
+            differences["metadata"] = {"a": a.get("metadata"),
+                                       "b": b.get("metadata")}
+        diff_lines = list(difflib.unified_diff(
+            str(a.get("text") or "").splitlines(keepends=True),
+            str(b.get("text") or "").splitlines(keepends=True),
+            fromfile="attempt-a", tofile="attempt-b"))
+        return {
+            "ok": True,
+            "session_id": sid,
+            "attempt_a": a,
+            "attempt_b": b,
+            "a": a,
+            "b": b,
+            "same_model": a.get("model") == b.get("model"),
+            "same_strategy": a.get("strategy") == b.get("strategy"),
+            "same_checkpoint": (
+                a.get("checkpoint_id") == b.get("checkpoint_id")),
+            "same_outcome": a.get("text") == b.get("text"),
+            "changed": bool(differences),
+            "differences": differences,
+            "diff": "".join(diff_lines),
+            "fields": {key: {"a": a.get(key), "b": b.get(key)}
+                       for key in keys},
+        }
+
+    compare_branches = compare_attempts
+
+    def list_attempts(self, session_id: str) -> list[dict[str, Any]]:
+        """Every branch of a session as an attempt view (newest attempt last)."""
+        views = [self._attempt_view(session_id, b)
+                 for b in self.list_branches(session_id)]
+        views.sort(key=lambda v: int(v.get("attempt_id") or 1))
+        return views
+
+    def retry_attempt(self, session_id: str, *, from_turn_id: str | None = None,
+                      from_branch: str | None = None,
+                      checkpoint_id: str = "", model: str = "",
+                      strategy: str = "", profile: str = "",
+                      new_branch: str = "", route: Any = None,
+                      available_routes: Any = None,
+                      authorized_routes: Any = None,
+                      unauthorized_routes: Any = None,
+                      route_available: Any = None,
+                      route_authorized: Any = None,
+                      summary: str = "",
+                      metadata: dict | None = None) -> BranchRecord:
+        """Explicit model/strategy retry that NEVER mutates prior history.
+
+        A new branch row (a new attempt) is appended from the source turn or
+        checkpoint; the source branch's turns and checkpoint links stay
+        byte-for-byte unchanged.  Unavailable or unauthorized routes are
+        rejected with ``ValueError`` before any row is written.
+        """
+        from . import steering as _steering
+        if not model and not strategy and route is None:
+            raise ValueError("explicit retry requires a model or strategy route")
+        ok, reason = _steering.validate_route(
+            route, model=model, strategy=strategy,
+            available_routes=available_routes,
+            authorized_routes=authorized_routes,
+            unauthorized_routes=unauthorized_routes,
+            route_available=route_available,
+            route_authorized=route_authorized)
+        if not ok:
+            raise ValueError(reason)
+        sid = str(session_id or "")
+        sess = self.get_session(sid)
+        if sess is None:
+            raise ValueError(f"no such session: {session_id!r}")
+        source_branch_name = (str(from_branch or "").strip()
+                              or sess.active_branch)
+        source_branch = self._get_branch(sid, source_branch_name)
+        cp_link = str(checkpoint_id or "").strip()
+        if not cp_link and source_branch is not None:
+            cp_link = str(source_branch.checkpoint_id or "")
+        source_turn_id = str(from_turn_id or "").strip()
+        if not source_turn_id and source_branch is not None:
+            if cp_link:
+                for t in reversed(self.lineage(
+                        sid, branch_name=source_branch.branch_name)):
+                    if t.checkpoint_id == cp_link:
+                        source_turn_id = t.turn_id
+                        break
+            if not source_turn_id and source_branch.head_turn_id:
+                source_turn_id = str(source_branch.head_turn_id)
+        if not source_turn_id and source_branch is not None \
+                and source_branch.fork_turn_id:
+            source_turn_id = str(source_branch.fork_turn_id)
+        next_attempt = max(
+            [int(getattr(b, "attempt_id", 1) or 1)
+             for b in self.list_branches(sid)] or [1]) + 1
+        name = str(new_branch or "").strip() or f"attempt-{next_attempt}"
+        attempt_meta = dict(metadata or {})
+        attempt_meta.update({
+            "retry_of": source_branch_name,
+            "parent_attempt_id": (int(source_branch.attempt_id)
+                                  if source_branch is not None else 1),
+            "explicit": True,
+            "history_preserved": True,
+            "route": route if isinstance(route, (dict, str)) else None,
+        })
+        if profile:
+            attempt_meta["profile"] = str(profile)
+        return self.fork_branch(
+            sid, name, from_turn_id=source_turn_id or None,
+            summary=(summary or f"retry of {source_branch_name}"),
+            checkpoint_id=cp_link, model=str(model or ""),
+            strategy=str(strategy or ""), attempt_id=next_attempt,
+            metadata=attempt_meta)
+
+    retry = retry_attempt
+
+    # -- persistent hunk revisions (append-only) ---------------------------
+    def record_hunk(self, hunk_id: str, *, session_id: str = "",
+                    file: str = "", before: str = "", after: str = "",
+                    requirement_id: str = "",
+                    metadata: dict | None = None) -> dict[str, Any]:
+        sid = str(session_id or "")
+        hid = str(hunk_id or "").strip()
+        if not hid:
+            return {"ok": False, "status": "rejected",
+                    "reason": "missing_hunk_id"}
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM hunk_revisions"
+                " WHERE session_id = ? AND hunk_id = ?",
+                (sid, hid)).fetchone()
+            current = int(row[0] or 0) if row else 0
+        if current:
+            return self.revise_hunk(
+                hunk_id, session_id=sid, before=before, after=after,
+                file=file, base_revision=current,
+                requirement_id=requirement_id, metadata=metadata)
+        with self.write_transaction():
+            self._conn.execute(
+                "INSERT INTO hunk_revisions(session_id, hunk_id, revision,"
+                " base_revision, file, before_text, after_text,"
+                " requirement_id, reason, status, created_at, metadata_json)"
+                " VALUES (?, ?, 1, 0, ?, ?, ?, ?, '', 'recorded', ?, ?)",
+                (sid, hid, str(file or ""), str(before or ""),
+                 str(after or ""), str(requirement_id or ""), _now(),
+                 self._redact_json(dict(metadata or {}))))
+        out = self.get_hunk_revision(sid, hid, 1)
+        return {**(out or {}), "ok": True, "status": "recorded"}
+
+    record_hunk_revision = record_hunk
+
+    def revise_hunk(self, hunk_id: str, *, session_id: str = "",
+                    before: str | None = None, after: str | None = None,
+                    original: str | None = None, revised: str | None = None,
+                    file: str = "", base_revision: int | None = None,
+                    reason: str = "", requirement_id: str = "",
+                    metadata: dict | None = None,
+                    strict: bool = False) -> dict[str, Any]:
+        sid = str(session_id or "")
+        hid = str(hunk_id or "").strip()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM hunk_revisions WHERE session_id = ?"
+                " AND hunk_id = ? ORDER BY revision ASC", (sid, hid)).fetchall()
+            current = len(rows)
+        if base_revision is None and current:
+            base_revision = current
+        if base_revision is not None:
+            try:
+                base = int(base_revision)
+            except (TypeError, ValueError):
+                out = {"ok": False, "status": "rejected",
+                       "reason": "malformed_hunk_revision",
+                       "hunk_id": hid, "current_revision": current}
+                if strict:
+                    raise ValueError(str(out["reason"]))
+                return out
+            if base != current:
+                stale = base < current
+                out = {
+                    "ok": False, "status": "rejected",
+                    "reason": ("stale_hunk_revision" if stale
+                               else "unknown_hunk_revision"),
+                    "hunk_id": hid, "base_revision": base,
+                    "revision": current}
+                if strict:
+                    raise ValueError(str(out["reason"]))
+                return out
+        last = rows[-1] if rows else None
+        new_before = (before if before is not None
+                      else original if original is not None
+                      else (str(last["after_text"]) if last else ""))
+        new_after = (after if after is not None
+                     else revised if revised is not None
+                     else (str(last["after_text"]) if last else ""))
+        meta = dict(metadata or {})
+        with self.write_transaction():
+            self._conn.execute(
+                "INSERT INTO hunk_revisions(session_id, hunk_id, revision,"
+                " base_revision, file, before_text, after_text,"
+                " requirement_id, reason, status, created_at, metadata_json)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'revised', ?, ?)",
+                (sid, hid, current + 1, current,
+                 str(file or (str(last["file"]) if last else "")),
+                 str(new_before or ""), str(new_after or ""),
+                 str(requirement_id
+                     or (str(last["requirement_id"]) if last else "")),
+                 str(reason or ""), _now(), self._redact_json(meta)))
+        out = self.get_hunk_revision(sid, hid, current + 1)
+        return {**(out or {}), "ok": True, "status": "revised"}
+
+    def hunk_revisions(self, hunk_id: str = "",
+                       session_id: str | None = None) -> list[dict[str, Any]]:
+        if self._missing:
+            return []
+        clauses = []
+        params: list[Any] = []
+        if session_id is not None:
+            clauses.append("session_id = ?")
+            params.append(str(session_id or ""))
+        if hunk_id:
+            clauses.append("hunk_id = ?")
+            params.append(str(hunk_id))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM hunk_revisions" + where
+                + " ORDER BY created_at ASC, session_id ASC, hunk_id ASC,"
+                  " revision ASC", tuple(params)).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                meta = json.loads(row["metadata_json"] or "{}")
+            except (TypeError, ValueError):
+                meta = {}
+            out.append({
+                "session_id": str(row["session_id"]),
+                "hunk_id": str(row["hunk_id"]),
+                "revision": int(row["revision"]),
+                "base_revision": int(row["base_revision"]),
+                "file": str(row["file"]),
+                "before": str(row["before_text"]),
+                "after": str(row["after_text"]),
+                "original": str(row["before_text"]),
+                "revised": str(row["after_text"]),
+                "requirement_id": str(row["requirement_id"]),
+                "reason": str(row["reason"]),
+                "status": str(row["status"]),
+                "created_at": float(row["created_at"]),
+                "metadata": meta if isinstance(meta, dict) else {},
+            })
+        return out
+
+    def get_hunk_revision(self, session_id: str, hunk_id: str,
+                          revision: Any = None) -> dict[str, Any] | None:
+        rows = self.hunk_revisions(hunk_id=hunk_id, session_id=session_id)
+        if not rows:
+            return None
+        if revision is None:
+            return rows[-1]
+        try:
+            want = int(revision)
+        except (TypeError, ValueError):
+            return None
+        for row in rows:
+            if int(row.get("revision") or 0) == want:
+                return row
+        return None
+
+    def current_hunk_revision(self, hunk_id: str,
+                              session_id: str = "") -> int:
+        return len(self.hunk_revisions(hunk_id=hunk_id, session_id=session_id))
+
+    def diff_hunk_revisions(self, hunk_id: str, rev_a: Any = None,
+                            rev_b: Any = None, *, session_id: str = ""
+                            ) -> dict[str, Any]:
+        import difflib
+        rows = self.hunk_revisions(hunk_id=hunk_id, session_id=session_id)
+        def _pick(rev):
+            if rev is None:
+                return None
+            try:
+                want = int(rev)
+            except (TypeError, ValueError):
+                return None
+            return next((r for r in rows
+                         if int(r.get("revision") or 0) == want), None)
+        a = _pick(rev_a) if rev_a is not None else (
+            rows[-2] if len(rows) >= 2 else None)
+        b = _pick(rev_b) if rev_b is not None else (rows[-1] if rows else None)
+        old_text = str((a or {}).get("after") or "")
+        new_text = str((b or {}).get("after") or "")
+        diff = "".join(difflib.unified_diff(
+            old_text.splitlines(keepends=True),
+            new_text.splitlines(keepends=True),
+            fromfile=f"{hunk_id}@{(a or {}).get('revision', '?')}",
+            tofile=f"{hunk_id}@{(b or {}).get('revision', '?')}"))
+        return {"hunk_id": str(hunk_id), "a": a, "b": b,
+                "revision_a": (a or {}).get("revision"),
+                "revision_b": (b or {}).get("revision"),
+                "diff": diff, "changed": old_text != new_text}
+
+    # -- durable staged reviews (WP02) ---------------------------------------
+    # One data-only record per (session, review, revision): identity, base
+    # hashes, hunk ids, selection state, replacement data and lifecycle. The
+    # payload is the proposal itself and is stored UNREDACTED on purpose --
+    # replacement text must round-trip byte-exactly for a revalidated accept
+    # -- and the database is private project state, exactly like the GUI's
+    # pending-review JSON. Executable callbacks never enter it.
+
+    @staticmethod
+    def _staged_review_content(record: dict[str, Any]) -> str:
+        """Canonical JSON of a record's PROPOSAL content, for idempotency
+        compares. `expires_at` (a refreshed review window) and `revision`
+        (the authoritative row counter) are excluded: neither is a content
+        change, and a replayed revise must not append a duplicate revision
+        because of them."""
+        stable = {k: v for k, v in record.items()
+                  if k not in ("expires_at", "revision")}
+        return json.dumps(stable, sort_keys=True, ensure_ascii=False,
+                          default=str)
+
+    @classmethod
+    def _staged_review_same(cls, record: dict[str, Any],
+                            stored_json: Any) -> bool:
+        """True when a proposed record carries the same proposal content as
+        the stored record JSON (both normalized through `_staged_review_content`)."""
+        try:
+            stored = json.loads(stored_json or "{}")
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(stored, dict):
+            return False
+        return cls._staged_review_content(record) == \
+            cls._staged_review_content(stored)
+
+    @staticmethod
+    def _staged_review_rejection(reason: str, **extra: Any) -> dict[str, Any]:
+        out = {"ok": False, "status": "rejected", "reason": str(reason)}
+        out.update(extra)
+        return out
+
+    def _staged_review_row(self, session_id: str, review_id: str,
+                           revision: Any = None):
+        """One row (or the latest) for (session, review); caller holds the
+        store lock. `revision=None` means the highest revision."""
+        if revision is None:
+            row = self._conn.execute(
+                "SELECT * FROM staged_reviews"
+                " WHERE session_id = ? AND review_id = ?"
+                " ORDER BY revision DESC LIMIT 1",
+                (session_id, review_id)).fetchone()
+        else:
+            try:
+                want = int(revision)
+            except (TypeError, ValueError):
+                return None
+            row = self._conn.execute(
+                "SELECT * FROM staged_reviews"
+                " WHERE session_id = ? AND review_id = ? AND revision = ?",
+                (session_id, review_id, want)).fetchone()
+        return row
+
+    def _staged_review_envelope(self, row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            record = json.loads(row["record_json"] or "{}")
+        except (TypeError, ValueError):
+            record = {}
+        if not isinstance(record, dict):
+            record = {}
+        decided_at = row["decided_at"]
+        return {
+            "ok": True,
+            "session_id": str(row["session_id"]),
+            "review_id": str(row["review_id"]),
+            "revision": int(row["revision"]),
+            "status": str(row["status"]),
+            "version": int(row["record_version"]),
+            "record": record,
+            "created_at": float(row["created_at"]),
+            "expires_at": float(row["expires_at"] or 0.0),
+            "updated_at": float(row["updated_at"]),
+            "decided_at": float(decided_at) if decided_at is not None else None,
+        }
+
+    @staticmethod
+    def _staged_review_record_error(record: Any, session_id: str,
+                                    review_id: str) -> dict[str, Any] | None:
+        """Reject a record that is not a durable WP02 staged-review payload.
+
+        Returns None when the record is acceptable, else the rejection dict.
+        """
+        if not isinstance(record, dict):
+            return {"ok": False, "status": "rejected",
+                    "reason": "record_must_be_an_object"}
+        version = record.get("version")
+        try:
+            version = int(version)
+        except (TypeError, ValueError):
+            version = None
+        if version != STAGED_REVIEW_SCHEMA_VERSION:
+            return {"ok": False, "status": "rejected",
+                    "reason": "unsupported_record_version",
+                    "version": version}
+        if str(record.get("review_id") or "") != str(review_id or ""):
+            return {"ok": False, "status": "rejected",
+                    "reason": "review_identity_mismatch"}
+        if str(record.get("session_id") or "") != str(session_id or ""):
+            return {"ok": False, "status": "rejected",
+                    "reason": "session_identity_mismatch"}
+        return None
+
+    def stage_staged_review(self, session_id: str, review_id: str,
+                            record: dict[str, Any], *,
+                            created_at: float | None = None,
+                            expires_at: float = 0.0) -> dict[str, Any]:
+        """Durably stage one review record (revision 1, status `pending`).
+
+        Idempotent: staging the very same content again returns the existing
+        record unchanged, so a retried process never duplicates or overwrites
+        a staged review. Staging DIFFERENT content under the same
+        (session_id, review_id) is rejected -- a replacement proposal is an
+        explicit :meth:`revise_staged_review`, never a silent re-stage.
+        """
+        sid = str(session_id or "").strip()
+        rid = str(review_id or "").strip()
+        if not sid or not rid:
+            return self._staged_review_rejection(
+                "missing_staged_review_identity")
+        if self._missing:
+            return self._staged_review_rejection("store_unavailable")
+        bad = self._staged_review_record_error(record, sid, rid)
+        if bad is not None:
+            return bad
+        now = _now()
+        stamp = float(created_at) if created_at is not None else now
+        expiry = float(expires_at or 0.0)
+        with self.write_transaction():
+            existing = self._staged_review_row(sid, rid)
+            if existing is not None:
+                if self._staged_review_same(record,
+                                            existing["record_json"]):
+                    out = self._staged_review_envelope(existing)
+                    return {**out, "ok": True, "status": "unchanged"}
+                return self._staged_review_rejection(
+                    "review_already_staged",
+                    review_id=rid, revision=int(existing["revision"]),
+                    status=str(existing["status"]))
+            self._conn.execute(
+                "INSERT INTO staged_reviews(session_id, review_id, revision,"
+                " status, record_version, record_json, created_at,"
+                " expires_at, updated_at, decided_at)"
+                " VALUES (?, ?, 1, 'pending', ?, ?, ?, ?, ?, NULL)",
+                (sid, rid, STAGED_REVIEW_SCHEMA_VERSION,
+                 json.dumps(record, sort_keys=True, ensure_ascii=False,
+                            default=str),
+                 stamp, expiry, now))
+            row = self._staged_review_row(sid, rid, 1)
+        out = self._staged_review_envelope(row)
+        return {**out, "ok": True, "status": "recorded"}
+
+    record_staged_review = stage_staged_review
+
+    def revise_staged_review(self, session_id: str, review_id: str,
+                             record: dict[str, Any], *,
+                             base_revision: int | None = None) -> dict[str, Any]:
+        """Add a new revision of a pending staged review (WP02).
+
+        History is never mutated: the previous revision keeps its record and
+        only flips to `superseded`. Optimistic concurrency mirrors
+        :meth:`revise_hunk` -- an explicit `base_revision` that is no longer
+        current is rejected (`stale_review_revision` /
+        `unknown_review_revision`). Idempotent: revising with content equal
+        to the current revision returns it unchanged instead of appending a
+        duplicate. A decided review is never revised.
+        """
+        sid = str(session_id or "").strip()
+        rid = str(review_id or "").strip()
+        if not sid or not rid:
+            return self._staged_review_rejection(
+                "missing_staged_review_identity")
+        if self._missing:
+            return self._staged_review_rejection("store_unavailable")
+        bad = self._staged_review_record_error(record, sid, rid)
+        if bad is not None:
+            return bad
+        now = _now()
+        with self.write_transaction():
+            rows = self._conn.execute(
+                "SELECT * FROM staged_reviews WHERE session_id = ?"
+                " AND review_id = ? ORDER BY revision ASC",
+                (sid, rid)).fetchall()
+            if not rows:
+                return self._staged_review_rejection("unknown_review",
+                                                     review_id=rid)
+            current = int(rows[-1]["revision"])
+            latest = rows[-1]
+            if str(latest["status"]) not in ("pending", "stale"):
+                return self._staged_review_rejection(
+                    "review_already_decided", review_id=rid,
+                    revision=current, status=str(latest["status"]))
+            if base_revision is not None:
+                try:
+                    base = int(base_revision)
+                except (TypeError, ValueError):
+                    return self._staged_review_rejection(
+                        "malformed_review_revision", review_id=rid,
+                        current_revision=current)
+                if base != current:
+                    return self._staged_review_rejection(
+                        "stale_review_revision" if base < current
+                        else "unknown_review_revision",
+                        review_id=rid, base_revision=base,
+                        revision=current)
+            if self._staged_review_same(record, latest["record_json"]):
+                out = self._staged_review_envelope(latest)
+                return {**out, "ok": True, "status": "unchanged"}
+            revision = current + 1
+            self._conn.execute(
+                "UPDATE staged_reviews SET status = 'superseded',"
+                " updated_at = ? WHERE session_id = ? AND review_id = ?"
+                " AND revision = ?",
+                (now, sid, rid, current))
+            self._conn.execute(
+                "INSERT INTO staged_reviews(session_id, review_id, revision,"
+                " status, record_version, record_json, created_at,"
+                " expires_at, updated_at, decided_at)"
+                " VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?, NULL)",
+                (sid, rid, revision, STAGED_REVIEW_SCHEMA_VERSION,
+                 json.dumps(record, sort_keys=True, ensure_ascii=False,
+                            default=str),
+                 float(latest["created_at"]),
+                 float(latest["expires_at"] or 0.0), now))
+            row = self._staged_review_row(sid, rid, revision)
+        out = self._staged_review_envelope(row)
+        return {**out, "ok": True, "status": "revised"}
+
+    def get_staged_review(self, session_id: str, review_id: str, *,
+                          revision: Any = None) -> dict[str, Any] | None:
+        """One staged-review envelope (latest revision unless `revision`)."""
+        sid = str(session_id or "").strip()
+        rid = str(review_id or "").strip()
+        if self._missing or not sid or not rid:
+            return None
+        with self._lock:
+            row = self._staged_review_row(sid, rid, revision)
+            return self._staged_review_envelope(row) if row is not None \
+                else None
+
+    load_staged_review = get_staged_review
+
+    def list_staged_reviews(self, session_id: str = "", *,
+                            status: str = "",
+                            include_superseded: bool = False
+                            ) -> list[dict[str, Any]]:
+        """Staged-review envelopes, oldest first.
+
+        `session_id=""` lists every session; `status` filters one lifecycle
+        state. Superseded history rows are excluded unless explicitly asked
+        for (recovery only cares about live records).
+        """
+        if self._missing:
+            return []
+        clauses: list[str] = []
+        params: list[Any] = []
+        sid = str(session_id or "").strip()
+        if sid:
+            clauses.append("session_id = ?")
+            params.append(sid)
+        want = str(status or "").strip()
+        if want:
+            if want not in STAGED_REVIEW_STATUSES:
+                return []
+            clauses.append("status = ?")
+            params.append(want)
+        if not include_superseded and not want:
+            clauses.append("status != 'superseded'")
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM staged_reviews" + where
+                + " ORDER BY created_at ASC, session_id ASC, review_id ASC,"
+                  " revision ASC", tuple(params)).fetchall()
+        return [self._staged_review_envelope(row) for row in rows]
+
+    def decide_staged_review(self, session_id: str, review_id: str,
+                             status: str, *, detail: str = "",
+                             revision: Any = None,
+                             record_patch: dict[str, Any] | None = None,
+                             effect: dict[str, Any] | None = None,
+                             decided_at: float | None = None) -> dict[str, Any]:
+        """Move one staged review through its lifecycle (WP02).
+
+        Valid terminal states: `applied`, `cancelled`, `expired`, `stale`.
+        Idempotent: deciding the same terminal state again returns the
+        existing record unchanged, so a replayed accept/reject never
+        re-records or mutates history. A review already decided to a
+        DIFFERENT state is rejected (`review_already_decided`). The record
+        payload is updated in place with `record_patch` (final selection
+        state and replacement data) and the effect receipt identity, so
+        recovery can see exactly what landed without replaying it.
+        """
+        sid = str(session_id or "").strip()
+        rid = str(review_id or "").strip()
+        want = str(status or "").strip().lower()
+        if want not in _STAGED_REVIEW_DECIDED:
+            return self._staged_review_rejection("unknown_staged_review_status",
+                                                 status=status)
+        if not sid or not rid:
+            return self._staged_review_rejection(
+                "missing_staged_review_identity")
+        if self._missing:
+            return self._staged_review_rejection("store_unavailable")
+        now = _now()
+        stamp = float(decided_at) if decided_at is not None else now
+        with self.write_transaction():
+            row = self._staged_review_row(sid, rid, revision)
+            if row is None:
+                return self._staged_review_rejection("unknown_review",
+                                                     review_id=rid)
+            current = str(row["status"])
+            if current == want:
+                out = self._staged_review_envelope(row)
+                return {**out, "ok": True, "status": "unchanged"}
+            if current == "superseded":
+                return self._staged_review_rejection(
+                    "review_superseded", review_id=rid,
+                    revision=int(row["revision"]))
+            if current in _STAGED_REVIEW_DECIDED:
+                return self._staged_review_rejection(
+                    "review_already_decided", review_id=rid,
+                    revision=int(row["revision"]), status=current)
+            try:
+                record = json.loads(row["record_json"] or "{}")
+            except (TypeError, ValueError):
+                record = {}
+            if not isinstance(record, dict):
+                record = {}
+            if isinstance(record_patch, dict):
+                record.update(copy.deepcopy(record_patch))
+            record["status"] = want
+            record["detail"] = str(detail or "")
+            record["decided_at"] = stamp
+            if effect is not None:
+                record["effect"] = copy.deepcopy(effect)
+            self._conn.execute(
+                "UPDATE staged_reviews SET status = ?, record_json = ?,"
+                " updated_at = ?, decided_at = ?"
+                " WHERE session_id = ? AND review_id = ? AND revision = ?",
+                (want,
+                 json.dumps(record, sort_keys=True, ensure_ascii=False,
+                            default=str),
+                 now, stamp, sid, rid, int(row["revision"])))
+            row = self._staged_review_row(sid, rid, int(row["revision"]))
+        out = self._staged_review_envelope(row)
+        return {**out, "ok": True, "status": "decided"}
+
+    resolve_staged_review = decide_staged_review
 
     def switch_branch(self, session_id: str, branch_name: str) -> BranchRecord:
         sid = str(session_id or "")
@@ -1840,6 +4257,7 @@ class SessionStore(SQLiteStore):
         prefix_hash: str = "",
         archived_messages: list[dict] | None = None,
         handoff_brief: str = "",
+        root_task: Any = None,
     ) -> CompactionArchive:
         """Durably archive the messages replaced by an EoCC/SAC compaction, so
         `/rewind` and `/tree` can restore the pre-compaction lineage losslessly.
@@ -1855,6 +4273,14 @@ class SessionStore(SQLiteStore):
         messages = archived_messages if isinstance(archived_messages, list) else []
         payload = json.dumps(self._redact_data(list(messages)),
                              ensure_ascii=False)
+        root_task_data: dict[str, Any] = {}
+        if root_task is not None:
+            root_task_data = RootTaskRecord.from_dict(root_task).to_dict()
+        else:
+            existing_rt = self._read_root_task_row(sid)
+            if existing_rt is not None:
+                root_task_data = RootTaskRecord.from_dict(existing_rt).to_dict()
+        root_task_json = self._redact_json(root_task_data)
         archive_id = _new_id("cmp")
         now = _now()
         with self.write_transaction():
@@ -1862,12 +4288,14 @@ class SessionStore(SQLiteStore):
                 "INSERT INTO compaction_archives"
                 "(archive_id, session_id, branch_name, regime, pre_turn_id,"
                 " tokens_before, tokens_after, prefix_hash,"
-                " archived_messages_json, handoff_brief, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " archived_messages_json, handoff_brief, created_at,"
+                " root_task_json)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (archive_id, sid, branch, regime, str(pre_turn_id or ""),
                  int(tokens_before or 0), int(tokens_after or 0),
                  str(prefix_hash or ""), payload,
-                 self._redact(str(handoff_brief or "")), now))
+                 self._redact(str(handoff_brief or "")), now,
+                 root_task_json))
         return self.get_compaction_archive(archive_id)  # type: ignore[return-value]
 
     def get_compaction_archive(self, archive_id: str) -> CompactionArchive | None:
@@ -1884,6 +4312,13 @@ class SessionStore(SQLiteStore):
     def _archive_from_row(row: sqlite3.Row | None) -> CompactionArchive | None:
         if row is None:
             return None
+        root_task: dict[str, Any] = {}
+        try:
+            keys = set(row.keys())
+        except AttributeError:
+            keys = set()
+        if "root_task_json" in keys:
+            root_task = SessionStore._loads(row["root_task_json"])
         return CompactionArchive(
             archive_id=str(row["archive_id"]),
             session_id=str(row["session_id"]),
@@ -1896,6 +4331,7 @@ class SessionStore(SQLiteStore):
             archived_messages_json=str(row["archived_messages_json"]),
             handoff_brief=str(row["handoff_brief"]),
             created_at=float(row["created_at"]),
+            root_task=root_task,
         )
 
     def list_compaction_archives(self, session_id: str,
@@ -1938,6 +4374,19 @@ class SessionStore(SQLiteStore):
                     "SELECT COUNT(*) FROM compaction_archives"
                     " WHERE session_id = ?", (sid,)).fetchone()
         return int(row[0])
+
+    def restore_root_task_from_archive(
+        self, archive_id: str, *, session_id: str = ""
+    ) -> RootTaskRecord | None:
+        """Rehydrate a root-task snapshot archived with a compaction segment."""
+        archive = self.get_compaction_archive(archive_id)
+        if archive is None or not archive.root_task:
+            return None
+        record = RootTaskRecord.from_dict(archive.root_task)
+        target_sid = str(session_id or archive.session_id or "").strip()
+        if target_sid and self.get_session(target_sid) is not None:
+            record = self.save_root_task(target_sid, record)
+        return record
 
     def delete_session(self, session_id: str) -> bool:
         """Delete a session and everything that belongs to it, atomically.
@@ -2312,3 +4761,15 @@ def discover_stores(root: Path | str | None, *,
         add(None)  # global store
 
     return results
+
+
+# WP-9316 (Slice 16B): module-level convenience wrappers for the
+# checkpoint-linked branch / attempt comparison APIs.
+def compare_attempts(store: SessionStore, session_id: str,
+                     attempt_a: Any, attempt_b: Any) -> dict[str, Any]:
+    return store.compare_attempts(session_id, attempt_a, attempt_b)
+
+
+def compare_branches(store: SessionStore, session_id: str,
+                     branch_a: Any, branch_b: Any) -> dict[str, Any]:
+    return store.compare_attempts(session_id, branch_a, branch_b)

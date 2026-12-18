@@ -43,6 +43,22 @@ def iso_home(tmp_path, monkeypatch):
     return home
 
 
+@pytest.fixture(autouse=True)
+def _restore_sandbox_probe_cache():
+    """Never leak a monkeypatched backend probe into the rest of the suite.
+
+    ``sandbox._linux_backend`` is a process-global cache: a test that patches
+    the availability probes and calls ``backend_name()`` otherwise leaves
+    "landlock" (or "") cached, and every later sandboxed ``tool_run`` in the
+    suite would then be wrapped in ``python -m pedacito.sandbox_linux`` --
+    which cannot import pedacito from a temp cwd in a dev checkout (WP-9319
+    phase-5 integration). Reset the cache after every test in this file.
+    """
+    yield
+    sandbox.reset_linux_probe()
+    sandbox._probe_cache.clear()
+
+
 # --------------------------------------------------------------------------- #
 # effective_sandbox_mode backwards compatibility                              #
 # --------------------------------------------------------------------------- #

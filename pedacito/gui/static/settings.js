@@ -2,7 +2,7 @@
 // file. The server patches the TOML text in place (comments survive), checks
 // it with the loader's own rules, and keeps the old file as <name>.bak.
 import {
-  HC, SCAN,
+  HC, SCAN, currentCalibration, modelError, modelField,
   autotuneTab as renderAutotuneTab, buildHcRender, calChips, calLine, calTitle,
   calibrateAllModal, calibrateModal, checkUpdateNow, checkedAtText,
   credentialsTab as renderCredentialsTab, depsSection as renderDepsSection,
@@ -11,9 +11,8 @@ import {
   routerCard, rowKey, sanitizeName, setPicks, wizard as renderWizard,
 } from './views/settings_providers.js';
 import {
-  MCP, loadMcp, openMcpEditor, renderMcpServers,
+  MCP, loadMcp, openMcpEditor, renderMcpServers, resetMcp,
 } from './views/settings_mcp.js';
-
 (function () {
   'use strict';
   var PDC = window.PDC, h = PDC.h;
@@ -26,7 +25,6 @@ import {
   var picardTitle = function (label, baseTitle) {
     return PDC.picardTitle ? PDC.picardTitle(label, baseTitle) : (baseTitle || '');
   };
-
   var COMMON = ['base_url', 'api_key', 'model', 'tier', 'vram_gb', 'json_mode', 'timeout',
     'allow_write', 'allow_shell', 'allow_browser', 'allow_screenshots', 'semantic_search', 'review',
     'scout_profile', 'specialties', 'enforce_json_schema', 'language', 'llm_reply_language'];
@@ -56,7 +54,6 @@ import {
     '/api/profiles/rename': 1,
     '/api/settings/profiles/order': 1,
   };
-
   function rememberRevisions(d) {
     if (!X || !d) return;
     if (!X.revisions) X.revisions = {};
@@ -73,6 +70,9 @@ import {
   };
   function setSettingsData(d) {
     if (!X) return;
+    if (X.data && ['user', 'project'].some(function (k) {
+      return X.data[k]?.revision !== d[k]?.revision || X.data[k]?.path !== d[k]?.path;
+    })) resetMcp();
     X.data = d;
     rememberRevisions(d);
   }
@@ -99,11 +99,9 @@ import {
   var DEPS = { data: null, loaded: false, busy: false, err: '', installing: '' };
   var liveCalFingerprint = null, liveCalJob = '', liveSettingsBusy = false,
       liveSettingsAgain = false;
-
   var SETTINGS_LOAD_TIMEOUT_MS = 15000;
   var settingsLoadSeq = 0;
   var settingsLoadAbort = null;
-
   function closeExistingSettingsModal() {
     if (X && X.modal && typeof X.modal.close === 'function') {
       try { X.modal.close(); } catch (e) {}
@@ -115,7 +113,6 @@ import {
       else if (stale[i].remove) stale[i].remove();
     }
   }
-
   function fetchSettingsPayload() {
     var ms = (typeof window !== 'undefined' && window.PDC_SETTINGS_LOAD_TIMEOUT_MS)
       || SETTINGS_LOAD_TIMEOUT_MS;
@@ -153,7 +150,6 @@ import {
       if (settingsLoadAbort === ctl) settingsLoadAbort = null;
     });
   }
-
   function showSettingsLoadError(instance, detail) {
     if (!instance || X !== instance || !instance.body) return;
     var msg = detail || t('settings.load_failed', null, 'Could not load settings.');
@@ -167,7 +163,6 @@ import {
       h('div', { class: 'row', style: 'margin-top:8px' }, retry));
     PDC.clear(instance.body).appendChild(box);
   }
-
   function loadSettings(instance) {
     if (!instance || X !== instance || !instance.body) return;
     var seq = ++settingsLoadSeq;
@@ -188,10 +183,10 @@ import {
       showSettingsLoadError(instance, detail);
     });
   }
-
   PDC.openSettings = function (opts) {
     opts = opts || {};
     closeExistingSettingsModal();
+    resetMcp();
     if (settingsLoadAbort) {
       try { settingsLoadAbort.abort(); } catch (e) {}
       settingsLoadAbort = null;
@@ -199,7 +194,7 @@ import {
     settingsLoadSeq++;
     X = { data: null, which: opts.which || 'user',
           tab: opts.tab || 'discovery', profile: opts.profile || '',
-          target: opts.target || '', pending: {}, models: [],
+          target: opts.target || '', pending: {},
           rawDraft: {}, rawConflict: null, revisions: {}, conflict: null,
           search: opts.search || '', focusSearch: !!opts.search };
     liveCalFingerprint = null;
@@ -211,7 +206,6 @@ import {
     X.body = X.modal.body;
     loadSettings(X);
   };
-
   function hasDirtyEdits() {
     if (!X) return false;
     if (X.pending && Object.keys(X.pending).length > 0) return true;
@@ -229,7 +223,6 @@ import {
     }
     return false;
   }
-
   PDC.rerenderSettings = function () {
     if (!X || !X.data || !X.body || !document.body.contains(X.body)) return;
     if (hasDirtyEdits()) return;
@@ -239,20 +232,21 @@ import {
     }
     render();
   };
-
   PDC.syncSettingsFromState = function (status) {
     if (!X || !X.data || !X.body || !document.body.contains(X.body) || !status) return;
     // `/api/state?lite=1` omits `status.calibration` and sends `calibration_hash`
     // instead. Never overwrite `X.data.calibration` with `{}` when the field is
     // absent (doing so strips `is_hosted` from every hosted profile in Settings).
-    var hasCalObj = !!(status.calibration && typeof status.calibration === 'object'
+    // app.js carries the previous full catalog forward on a lite poll.
+    var hasCalObj = !!(!status.calibration_hash && status.calibration && typeof status.calibration === 'object'
       && Object.keys(status.calibration).length);
     var cal = hasCalObj ? status.calibration : (X.data.calibration || {});
     var fingerprint = status.calibration_hash
       ? 'h:' + String(status.calibration_hash)
       : JSON.stringify(Object.keys(cal).sort().map(function (name) {
           var item = cal[name] || {};
-          return [name, item.calibrated_at || '', Number(item.card_score || 0), !!item.calibrated_stale, !!item.is_hosted];
+          return [name, item.calibrated_at || '', Number(item.card_score || 0), !!item.calibrated_stale, !!item.is_hosted,
+            item.calibrated, item.is_image_model, item.image_ok, item.image_invalidated];
         }));
     var job = status.job && status.job.kind === 'calibrate'
       ? String(status.job.id || '') + ':' + String(status.job.title || '') : '';
@@ -266,7 +260,6 @@ import {
     if (changed || finished) refreshSettingsSnapshot();
     else if (jobChanged) PDC.rerenderSettings();
   };
-
   var refreshSettingsSeq = 0;
   function refreshSettingsSnapshot() {
     if (liveSettingsBusy) { liveSettingsAgain = true; return; }
@@ -287,7 +280,6 @@ import {
       }
     });
   }
-
   function file() { return X.data[X.which]; }
   function schemaItem(name) { return X.data.schema.filter(function (s) { return s.name === name; })[0]; }
   function pickDefaults() {
@@ -295,7 +287,6 @@ import {
     if (!X.profile || names.indexOf(X.profile) < 0) X.profile = names.indexOf(X.data.active_profile) >= 0 ? X.data.active_profile : (names[0] || '');
     if (!X.target) X.target = '';
   }
-
   function reloadSettingsAfterConflict() {
     if (!X) return;
     var instance = X;
@@ -320,7 +311,6 @@ import {
       showSettingsLoadError(instance, (err && err.message) || t('settings.load_failed', null, 'Could not load settings.'));
     });
   }
-
   function conflictBanner() {
     var c = X.conflict;
     var revNote = (c.expectedRevision || c.currentRevision)
@@ -338,7 +328,6 @@ import {
           onclick: reloadSettingsAfterConflict,
         })));
   }
-
   var revisionWaiters = [];
   function trackRevisionWrite(promise) {
     if (!promise || typeof promise.then !== 'function') {
@@ -363,7 +352,6 @@ import {
     if (!revisionWaiters.length) return Promise.resolve();
     return Promise.all(revisionWaiters.slice()).then(function () {}, function () {});
   }
-
   function save(payload, url, okMsg) {
     return waitForRevisionWrites().then(function () {
       var req = withExpectedRevision(payload, url);
@@ -429,7 +417,6 @@ import {
       return { ok: false, detail: detail };
     });
   }
-
   function orgFromProfilesMap(profMap, orgObj) {
     var calMap = (X && X.data && X.data.calibration) || {};
     var prefs = (X && X.data && X.data.profile_prefs) || {};
@@ -454,7 +441,6 @@ import {
     });
     return orgFromProfilesMap(merged, X && X.data && X.data.profile_organization);
   }
-
   // ----- typed controls ----------------------------------------------------------
   function control(item, value, onchange, placeholder, inheritLabel) {
     var typ = item.type, el;
@@ -574,12 +560,11 @@ import {
     });
     return el;
   }
-
   function calibratedChoice(name) {
     var prof = (X.tab === 'profiles') ? X.profile : (X.tab === 'all' ? X.target : '');
     if (!prof) return null;
     var cal = ((X.data && X.data.calibration) || {})[prof];
-    if (!cal || !cal.calibrated || cal.is_hosted || cal.is_image_model) return null;
+    if (!currentCalibration(cal) || cal.is_hosted || cal.is_image_model) return null;
     var ch = cal.card_choices || {};
     if (!(name in ch) || ch[name] === undefined || ch[name] === null) return null;
     var overridesGlobal = (name === 'temperature' || name === 'temperature_answer');
@@ -588,7 +573,6 @@ import {
     var fam = ch.arch_family ? ': ' + ch.arch_family : '';
     return { value: ch[name], label: 'calibrated' + fam };
   }
-
   function placeholderFor(item) {
     if (item.secret) {
       var prof = (X.tab === 'profiles') ? X.profile : (X.tab === 'all' ? X.target : '');
@@ -607,12 +591,10 @@ import {
     if (v === '' || v == null) return 'default';
     return (Array.isArray(v) ? v.join(', ') : String(v)) + tag;
   }
-
   function secretSetHere(name, target) {
     if (target) return (((file().profiles || {})[target] || {})._secret_set || []).indexOf(name) >= 0;
     return (file().settings_secret_set || []).indexOf(name) >= 0;
   }
-
   function universalValue(item) {
     var g = (file().settings || {})[item.name];
     if (g !== undefined) return g;
@@ -620,7 +602,6 @@ import {
     if (r && r.value !== undefined && r.value !== null) return r.value;
     return item.default === null ? undefined : item.default;
   }
-
   function inheritLabel(item) {
     var cal = calibratedChoice(item.name);
     if (cal) {
@@ -634,7 +615,6 @@ import {
     var s = Array.isArray(v) ? v.join(', ') : String(v);
     return '(inherit \u2014 universal: ' + (s === '' ? 'unset' : s) + ')';
   }
-
   // ----- render ---------------------------------------------------------------------
   function render() {
     var d = X.data, f = file();
@@ -801,7 +781,6 @@ import {
       h('span', { text: ' \u00b7 Contact: ' }),
       h('a', { href: 'mailto:contact@pedacito.dev', style: 'color:inherit', text: 'contact@pedacito.dev' })));
   }
-
   function radio(which, label, disabled) {
     return h('label', { class: 'chk' }, h('input', {
       type: 'radio', name: 'which', checked: X.which === which, disabled: !!disabled,
@@ -814,7 +793,6 @@ import {
       if (ok) save({ file: 'project' }, '/api/settings/trust', 'Trusted.');
     });
   }
-
   function wizard() {
     return renderWizard({
       render: render,
@@ -824,7 +802,6 @@ import {
       applySavedData: function (j) { setSettingsData(j); X.pending = {}; pickDefaults(); render(); },
     });
   }
-
   function hcRefreshCatalog() {
     if (HC.refreshing) return;
     HC.refreshing = true; hcRender();
@@ -842,7 +819,6 @@ import {
       hcRender();
     });
   }
-
   function hcImport() {
     if (HC.importing) return;
     var sel = hcPicked();
@@ -889,7 +865,6 @@ import {
       hcRenderRows();
     });
   }
-
   function hcRenderRows() {
     if (!HC.rows) return;
     var box = PDC.clear(HC.rows);
@@ -928,7 +903,6 @@ import {
       h('button', { class: 'primary', text: HC.importing ? 'Importing\u2026' : 'Import Selected (' + n + ')', disabled: !n || HC.importing, onclick: hcImport }),
       h('span', { class: 'muted small-text grow', text: 'one profile per model, named after the model (the radio picks the default); an existing name gets \u201c_2\u201d' })));
   }
-
   function hcRender() {
     return buildHcRender({
       hcRender: hcRender,
@@ -936,7 +910,6 @@ import {
       hcRefreshCatalog: hcRefreshCatalog,
     });
   }
-
   function discoveryTab() {
     var f = file();
     var org = fileProfileOrganization(f);
@@ -967,7 +940,7 @@ import {
               hosted ? h('span', { class: 'tag hosted', text: '\u2601 hosted' }) : null),
             h('div', { class: 'prow-sub mono ellip', text: sub, title: sub }),
             h('div', { class: 'prow-chips' }, calChips(cal)),
-            h('div', { class: 'prow-cal small-text ' + (hosted ? 'muted' : cal.calibrated ? (cal.calibrated_stale ? 'stale' : 'ok') : 'muted'),
+            h('div', { class: 'prow-cal small-text ' + (hosted ? 'muted' : currentCalibration(cal) ? 'ok' : cal.calibrated ? 'stale' : 'muted'),
               text: calLine(cal), title: calTitle(cal) })),
           h('span', { class: 'prow-actions' },
             h('button', {
@@ -997,7 +970,6 @@ import {
       h('span', { class: 'muted small-text grow', text: t('settings.profile.calibrate_hint', null, 'Calibrating takes about a minute and streams to the Output tab.') })));
     return box;
   }
-
   function scanner() {
     var box = h('div', {});
     var url = h('input', { type: 'text', class: 'grow mono', placeholder: 'another server URL (optional)', value: SCAN.custom });
@@ -1114,7 +1086,6 @@ import {
       h('span', { class: 'muted small-text grow', text: 'each import becomes an editable profile, so you can tune per-model limits afterwards' })));
     return box;
   }
-
   function calibrate(name, mode) {
     return calibrateModal(name, mode, { data: X.data, file: file });
   }
@@ -1147,7 +1118,6 @@ import {
     });
   }
   function gotoProfile(name) { X.profile = name; X.pending = {}; X.tab = 'profiles'; render(); }
-
   // ----- profiles ----------------------------------------------------------------------
   function scoutSection(f) {
     var org = fileProfileOrganization(f);
@@ -1206,7 +1176,7 @@ import {
       starter.appendChild(h('div', { class: 'form' },
         h('label', { text: t('settings.pair.starter_name', null, 'Scout profile name') }), nm,
         h('label', { text: t('settings.pair.base_url', null, 'Second server base URL') }), base,
-        h('label', { text: t('settings.pair.model_id', null, 'Scout model id') }), model,
+        h('label', { text: t('settings.pair.model_id', null, 'Scout model id') }), modelField(model),
         h('label', { text: t('settings.pair.vram', null, 'VRAM (GB)') }), vram,
         h('label', { text: t('settings.pair.tier', null, 'Tier') }), tier));
       starter.appendChild(h('div', { class: 'muted small-text',
@@ -1225,6 +1195,8 @@ import {
         if (!PAIR.architect || !scout) { PDC.toast(t('settings.pair.pick_error', null, 'Pick an architect and a scout.'), true); return; }
         var payload = { architect: PAIR.architect, scout: scout };
         if (scoutSel.value === '__new__') {
+          var error = modelError(PAIR.model);
+          if (error) { PDC.toast(error, true); return; }
           payload.create_scout = true; payload.scout_base_url = PAIR.base;
           payload.scout_model = PAIR.model; payload.scout_vram_gb = PAIR.vram; payload.scout_tier = PAIR.tier;
         }
@@ -1250,7 +1222,6 @@ import {
       starter, msg));
     return box;
   }
-
   function profilesTab() {
     var f = file(), org = fileProfileOrganization(f), defName = (f.settings || {}).default_profile || '';
     var calMap = (X.data && X.data.calibration) || {}, dragState = { group: '', name: '' };
@@ -1294,7 +1265,7 @@ import {
         var cal = calMap[n] || {}, p = f.profiles[n] || {}, model = p.model ? ' (' + p.model + ')' : '', scoreChip = null;
         if (cal.is_image_model) scoreChip = h('span', { class: 'tag image', text: '\uD83C\uDFA8', title: calTitle(cal) });
         else if (cal.is_hosted) scoreChip = h('span', { class: 'tag hosted', text: '\u2601', title: calTitle(cal) });
-        else if (cal.calibrated) scoreChip = h('span', { class: 'tag ' + (cal.calibrated_stale ? 'warn' : 'act'), text: '\u2713 ' + Number(cal.card_score || 0).toFixed(2), title: calTitle(cal) });
+        else if (cal.calibrated) scoreChip = h('span', { class: 'tag ' + (currentCalibration(cal) ? 'act' : 'warn'), text: currentCalibration(cal) ? '\u2713 ' + Number(cal.card_score || 0).toFixed(2) : 'Stale', title: calTitle(cal) });
         var mvBtn = function (dir, glyph, key, fb) {
           var lbl = t(key, { name: n }, fb);
           return h('button', { type: 'button', class: 'small ghost pmove-btn ' + (dir < 0 ? 'pmove-up' : 'pmove-down'),
@@ -1349,17 +1320,31 @@ import {
     return h('div', {}, scoutSection(f), h('div', { class: 'set-layout' }, side,
       X.profile ? profileForm(f.profiles[X.profile] || {}) : h('div', { class: 'tip', text: 'Create a profile to point pedacito at a model.' })));
   }
-
   function askName(title, initial, then) {
     var inp = h('input', { type: 'text', value: initial || '', class: 'grow', placeholder: 'e.g. qwen-27b' });
     PDC.modal(title, h('div', { class: 'row' }, inp), [{ label: 'Cancel' }, { label: 'OK', primary: true, onclick: function () { then(inp.value.trim()); } }], { narrow: true });
     setTimeout(function () { inp.focus(); }, 30);
   }
   function newProfile() {
-    askName('New profile name', '', function (name) {
-      if (!name) return;
-      save({ file: X.which, action: 'create', name: name, values: { base_url: 'http://localhost:1234/v1', model: 'model-id' } }, '/api/settings/profile', 'Profile created \u2014 fill in its model.').then(function (j) { if (j.ok) { X.profile = name; render(); } });
-    });
+    var profile = h('input', { type: 'text', placeholder: 'Profile name' });
+    var model = h('input', { type: 'text', placeholder: 'Model ID as reported by the server' });
+    var url = h('input', { type: 'text', value: 'http://localhost:1234/v1' });
+    PDC.modal('New profile', h('div', { class: 'form' },
+      h('label', { text: 'Profile name' }), profile,
+      h('label', { text: 'Server URL' }), url,
+      h('label', { text: 'Model' }), model), [
+      { label: 'Cancel' },
+      { label: 'Create profile', primary: true, onclick: function () {
+        var name = profile.value.trim();
+        var error = modelError(model.value);
+        if (!name || !url.value.trim() || error) {
+          PDC.toast(error || 'Enter the profile name and server URL.', true);
+          return false;
+        }
+        save({ file: X.which, action: 'create', name: name, values: { base_url: url.value.trim(), model: model.value.trim() } },
+          '/api/settings/profile', 'Profile created.').then(function (j) { if (j.ok) { X.profile = name; render(); } });
+      } },
+    ], { narrow: true });
   }
   function dupProfile() {
     askName('Duplicate "' + X.profile + '" as', X.profile + '-copy', function (name) {
@@ -1372,7 +1357,6 @@ import {
       if (ok) save({ file: X.which, action: 'delete', name: X.profile }, '/api/settings/profile', 'Profile deleted.').then(function () { X.profile = ''; pickDefaults(); render(); });
     });
   }
-
   function pendingFor(key) { return X.pending[key]; }
   function setPending(key, v, row) {
     if (v === undefined) delete X.pending[key]; else X.pending[key] = v;
@@ -1389,9 +1373,14 @@ import {
   function commit(profile) {
     var changes = {}, removes = [];
     Object.keys(X.pending).forEach(function (k) { if (X.pending[k] === null) removes.push(k); else changes[k] = X.pending[k]; });
+    if ('model' in changes) {
+      var offered = Array.from(X.body.querySelectorAll('#modelOptions option'), function (o) { return o.value; });
+      var error = modelError(changes.model, offered);
+      if (error) { PDC.toast(error, true); return Promise.resolve({ ok: false }); }
+      changes.model = changes.model.trim();
+    }
     return save({ file: X.which, profile: profile || null, changes: changes, removes: removes }, '/api/settings/set');
   }
-
   function profileControl(form, key, body) {
     var item = schemaItem(key); if (!item) return;
     var pend = pendingFor(key);
@@ -1413,7 +1402,7 @@ import {
     if (el && el.setAttribute) el.setAttribute('data-setting-key', key);
     if (key === 'model') el.setAttribute('list', 'modelOptions');
     form.appendChild(h('label', { text: key, title: item.help }));
-    form.appendChild(key === 'model' ? h('div', { class: 'row' }, h('div', { class: 'grow' }, el), h('datalist', { id: 'modelOptions' }, X.models.map(function (m) { return h('option', { value: m }); }))) : el);
+    form.appendChild(key === 'model' ? modelField(el, h('datalist', { id: 'modelOptions' })) : el);
     var helpText = item.help || '';
     if (key === 'thinking_level') {
       var tspec = profileThinkingSpec();
@@ -1421,7 +1410,6 @@ import {
     }
     if (helpText) form.appendChild(h('div', { class: 'help', text: helpText.length > 200 ? helpText.slice(0, 197) + '\u2026' : helpText }));
   }
-
   function profileForm(body) {
     var name = X.profile;
     var ovr = h('div', { class: 'form' });
@@ -1429,6 +1417,14 @@ import {
     var form = h('div', { class: 'form' });
     COMMON.forEach(function (key) { profileControl(form, key, body); });
     var result = h('div', { class: 'muted small-text', style: 'margin-top:8px' });
+    var probeId = 0;
+    var dl = form.querySelector('#modelOptions');
+    form.addEventListener('input', function (e) {
+      if (!['base_url', 'api_key'].includes(e.target.dataset.settingKey)) return;
+      probeId++;
+      if (dl) PDC.clear(dl);
+      result.textContent = '';
+    });
     var extras = Object.keys(body).filter(function (k) {
       return COMMON.indexOf(k) < 0 && REASONING.indexOf(k) < 0 && k.charAt(0) !== '_' && k !== 'sort_order' && k !== 'model_size_bytes';
     });
@@ -1446,7 +1442,7 @@ import {
       save({ file: X.which, profile: null, changes: { default_profile: name } }, '/api/settings/set', '"' + name + '" is now the default profile.');
     } });
     var cal = ((X.data && X.data.calibration) || {})[name] || {};
-    var calCh = (cal.calibrated && !cal.is_hosted && !cal.is_image_model) ? (cal.card_choices || {}) : null;
+    var calCh = (currentCalibration(cal) && !cal.is_hosted && !cal.is_image_model) ? (cal.card_choices || {}) : null;
     var calBanner = null;
     if (calCh && (calCh.temperature !== undefined || calCh.temperature_answer !== undefined)) {
       var parts = [];
@@ -1472,28 +1468,30 @@ import {
         h('button', { text: 'Test connection', onclick: function () {
           var url = X.pending.base_url !== undefined && X.pending.base_url !== null ? X.pending.base_url : (body.base_url || (X.data.resolved.base_url || {}).value || '');
           var key = X.pending.api_key || '';
+          var id = ++probeId;
+          if (dl) PDC.clear(dl);
           result.textContent = 'Testing ' + url + '\u2026';
           PDC.api('/api/settings/models', { base_url: url, api_key: key, file: X.which, profile: name }).then(function (j) {
+            if (id !== probeId || !form.isConnected) return;
             if (!j || !j.ok) { result.textContent = '\u2717 ' + ((j && j.error) || 'probe failed'); return; }
-            X.models = j.models;
-            var dl = document.getElementById('modelOptions'); if (dl) { PDC.clear(dl); j.models.forEach(function (m) { dl.appendChild(h('option', { value: m })); }); }
+            if (dl) j.models.forEach(function (m) { dl.appendChild(h('option', { value: m })); });
             var want = X.pending.model || body.model;
             result.textContent = '\u2713 reachable \u2014 ' + j.models.length + ' model(s) (offered in the model box): ' + j.models.slice(0, 8).join(', ') +
               (want && j.models.indexOf(want) < 0 ? '\n\u26A0 "' + want + '" is not in that list.' : '');
             result.style.whiteSpace = 'pre-wrap';
           }).catch(function () {
+            if (id !== probeId) return;
             result.textContent = '\u2717 Could not reach the GUI server.';
           });
         } }),
         mkDefault));
   }
-
   // ----- named MCP servers -----------------------------------------------------------
   function addMcpRecipe(recipeName) {
     if (!recipeName) return;
     PDC.api('/api/mcp/recipes/add', { name: recipeName, file: 'user' }).then(function (j) {
       if (!j || !j.ok) { PDC.toast((j && j.detail) || 'Could not add MCP recipe.', true); return; }
-      MCP.data = j; MCP.test = {};
+      resetMcp(j);
       var envNote = (j.env_keys && j.env_keys.length) ? (' Set ' + j.env_keys.join(', ') + ' in your environment.') : '';
       PDC.toast('Added MCP recipe "' + recipeName + '" (trusted = false).' + envNote);
       try { localStorage.setItem('pedacito_settings_sync', String(Date.now())); } catch (e) {}
@@ -1509,18 +1507,19 @@ import {
     }, over || {});
   }
   function saveMcp(payload, okMsg) {
+    resetMcp(MCP.data);
+    render();
     return PDC.api('/api/mcp/servers', payload).then(function (j) {
       if (!j.ok) { PDC.toast(j.detail || 'could not save the MCP server', true); return j; }
-      MCP.data = j; MCP.test = {};
+      resetMcp(j);
       PDC.toast(okMsg || ('MCP server "' + (j.saved || payload.name) + '" saved.'));
       try { localStorage.setItem('pedacito_settings_sync', String(Date.now())); } catch (e) {}
       PDC.refreshState(); render();
       return j;
     });
   }
-
   function mcpTab() {
-    if (!MCP.data && !MCP.loading) loadMcp(render);
+    if (!MCP.data && !MCP.loading && !MCP.err) loadMcp(render);
     var box = h('div', {});
     box.appendChild(h('div', { class: 'note-box' },
       h('b', { text: 'Named MCP servers' }),
@@ -1528,7 +1527,8 @@ import {
         text: 'Each [mcp_servers.<name>] table adds one external tool server. Gather injects only the tools that match the current task, and every call goes through the mcp_call action. Servers are written to the user config; a project file needs trust first.' })));
     if (MCP.err) box.appendChild(h('div', { class: 'note-box err', text: MCP.err }));
     if (MCP.loading || !MCP.data) {
-      box.appendChild(h('div', { class: 'tip', text: 'Loading the MCP servers\u2026' }));
+      box.appendChild(MCP.err ? h('button', { text: 'Retry', onclick: function () { loadMcp(render); render(); } })
+        : h('div', { class: 'tip', text: 'Loading the MCP servers\u2026' }));
       return box;
     }
     var servers = MCP.data.servers || [];
@@ -1545,14 +1545,13 @@ import {
     box.appendChild(h('div', { class: 'row', style: 'margin:10px 0;flex-wrap:wrap;gap:6px' },
       h('button', { class: 'primary', text: '+ Add MCP server\u2026', onclick: function () { openMcpEditor(null, saveMcp); } }),
       recipeSel, addRecipeBtn,
-      h('button', { class: 'small', text: 'Refresh tools', onclick: function () { MCP.data = null; MCP.loading = false; loadMcp(render); } }),
+      h('button', { class: 'small', text: 'Refresh tools', onclick: function () { loadMcp(render); render(); } }),
       h('span', { class: 'muted small-text grow',
         text: MCP.data.enabled ? (servers.length + ' server(s) configured') : 'enable_mcp = false: named servers are off' }),
       h('span', { class: 'mono muted small-text', text: MCP.data.user_config || '' })));
     renderMcpServers(box, { mcpPayload: mcpPayload, saveMcp: saveMcp, render: render });
     return box;
   }
-
   function autotuneTab() {
     return renderAutotuneTab({
       data: X.data, file: file, render: render,
@@ -1560,7 +1559,6 @@ import {
       applyPayload: function (p) { setSettingsData(p); X.pending = {}; },
     });
   }
-
   function updatesTab() {
     if (!UPD.loaded && !UPD.busy) loadUpdateState(UPD, render);
     var data = UPD.data || {};
@@ -1617,7 +1615,6 @@ import {
       UPD.err ? h('div', { class: 'note-box err', text: UPD.err }) : null,
       renderDepsSection(DEPS, render));
   }
-
   function allTab() {
     var f = file();
     var targets = [['', 'Global (every profile)']].concat(Object.keys(f.profiles || {}).sort().map(function (n) { return [n, 'Profile: ' + n]; }));
@@ -1675,7 +1672,6 @@ import {
         ? 'A blank box means "not set here" \u2014 the profile inherits the universal value the control names (the badge on the right says where each value comes from). Clearing a box removes the override from the file.'
         : 'Universal settings always show the value that applies (the file\u0027s own value, else the effective one, else the built-in default \u2014 the badge on the right says which). Clearing a box removes the key from the file and restores the default.' }), holder);
   }
-
   // ----- raw ---------------------------------------------------------------------------
   function rawTab() {
     var f = file();
@@ -1773,7 +1769,6 @@ import {
       })),
       resetBox());
   }
-
   function resetBox() {
     var resetTitle = t('settings.reset.title', null, 'Reset to baseline defaults');
     return h('div', { class: 'reset-box' },

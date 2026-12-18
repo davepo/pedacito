@@ -7,6 +7,7 @@
 // open dropdowns survive live updates. Model-written text always becomes
 // vnodes / text, never innerHTML.
 import { html, render, useState, useEffect, useRef, useMemo, useCallback } from './vendor.js';
+import { composerControl } from './views/controls.js';
 
 import { ALLOWED_IMAGE_MIMES, AssistantMsg, Composer, FoldMsg, Hello, MAX_COMPOSE_TEXT_CHARS, MAX_GUI_BODY_BYTES, MAX_IMAGE_ATTACHMENTS, MAX_IMAGE_ATTACH_BYTES, MessageList, MessageView, OptField, QuestionCard, ReviewCard, SystemMsg, UserMsg, askScratchpadProjectChoice, askTruncatedInputDecision, attachFiles, clearContextSuggest, composeTextPreview, confirmAiSummaries, contextMention, ctxSuggestTimer, estimateJsonBytes, handlePromptPaste, hasRedactedPlaceholder, inputEl, insertPinned, looksLikeScratchpadEdit, makeImageThumb, openRulesDialog, profileSupportsVision, refinePrompt, removePinned, requestContextSuggest, restoreRedactedQueueText, stick, toggleCreative, undoRefine, wireAttachmentItem } from './views/chat.js';
 import { ActivityPane, CalibrationBadge, InterleavedFeed, LlmHeartbeat, PlanPane, TelemetryBar, actParts, applyPlanPayload, calChoicesTip, ilvBrief, loadPlan, loadPromptReport, planEdit, savePlan, tuneTip } from './views/plan.js';
@@ -16,7 +17,7 @@ import { HelpDrawer, HowPane } from './views/help.js';
 import { openBenchmarks } from './views/benchmarks.js';
 import { SecurityBanner } from './views/security.js';
 import { decidePermission, syncPermissionModal } from './views/permission.js';
-import { SearchMessageList, SessionTabItem, SessionsSidebar, clearScopedDraft, closeGuiSession, loadRecentSessions, persistSessionDrafts, pruneScopedMap, readScopedDraft, readSessionDrafts, safeJsonMap, scopeKey, threadScopeKey, toggleSessionsSidebar, writeScopedDraft } from './views/sessions.js';
+import { SearchMessageList, SessionTabItem, SessionsSidebar, clearScopedDraft, closeGuiSession, loadRecentSessions, persistSessionDrafts, pruneScopedMap, readScopedDraft, readSessionDrafts, rememberComposerSelection, restoreComposerEditor, safeJsonMap, scopeKey, threadScopeKey, toggleSessionsSidebar, writeScopedDraft } from './views/sessions.js';
 import { openIndexScopeModal } from './views/index_scope.js';
 import { md } from './views/markdown.js';
 import { CommandPalette, closePalette, openPalette } from './views/palette.js';
@@ -25,6 +26,8 @@ import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from '.
 import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, openThemeManagerModal, restoreThemeSnapshot, showThemeConflictDialog, snapshotThemeState, toHighContrast } from './views/themes.js';
 import { Term, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, openSkillsDialog, organizeProfiles, paintImageGenProfiles, promptDialog, renameThread, restoreDialog, securityPreflight, setTitleAttention, stopGuiServer, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
 import { LAYOUT_MINS, LiveStreamDrawer, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer, useForceStopReady } from './views/workspace.js';
+
+import { openDiagnostics } from './views/diagnostics.js';
 
 // ------------------------------------------------------------------ helpers ---
 const $ = (id) => document.getElementById(id);
@@ -256,7 +259,7 @@ function _syncModalChrome() {
 }
 
 function _onModalKeyDown(e) {
-  if (!modalStack.length) return;
+  if (!modalStack.length || e.defaultPrevented) return;
   const top = modalStack[modalStack.length - 1];
   if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
     if (top && !top.opts.locked) {
@@ -317,7 +320,7 @@ PDC.modal = (title, body, buttons, opts) => {
     const idx = modalStack.findIndex((m) => m.id === id);
     if (idx >= 0) modalStack.splice(idx, 1);
     overlay.remove();
-    if (!modalStack.length) document.removeEventListener('keydown', _onModalKeyDown, true);
+    if (!modalStack.length) window.removeEventListener('keydown', _onModalKeyDown, true);
     _syncModalChrome();
     const nextTop = modalStack.length ? modalStack[modalStack.length - 1] : null;
     if (nextTop && nextTop.box && nextTop.box.isConnected) {
@@ -366,7 +369,9 @@ PDC.modal = (title, body, buttons, opts) => {
     const top = modalStack[modalStack.length - 1];
     if (!opts.locked && top && top.id === id) close();
   });
-  if (!modalStack.length) document.addEventListener('keydown', _onModalKeyDown, true);
+  // The top modal gets first refusal, even above a permission dialog whose
+  // own shortcuts listen during document capture.
+  if (!modalStack.length) window.addEventListener('keydown', _onModalKeyDown, true);
   const entry = { id, overlay, box, opts, close, prevFocus, autoSetup: isAutoSetup };
   modalStack.push(entry);
   document.body.appendChild(overlay);
@@ -500,10 +505,25 @@ function currentScope(modeOverride) {
   };
 }
 
-function readDraft() {
+function readDraft(mode) {
   if (typeof RT === 'undefined' || !RT.identityResolved) return '';
-  return readScopedDraft(currentScope());
+  return readScopedDraft(currentScope(mode));
 }
+
+function selectComposerMode(mode) {
+  if (mode === S.mode) return;
+  rememberComposerSelection(inputEl);
+  S.mode = mode;
+  S.drafts[mode] ??= readDraft(mode);
+  restoreComposerEditor(inputEl);
+  writeDraft(S.drafts[mode]);
+}
+
+function openNewProjectComposer() {
+  selectComposerMode('new');
+  startNewProject();
+}
+
 function writeDraft(text) {
   const val = String(text || '');
   if (typeof RT !== 'undefined') {
@@ -513,7 +533,8 @@ function writeDraft(text) {
       RT.dirtyDraftBeforeLoad = true;
       return;
     }
-    writeScopedDraft(currentScope(), val);
+    if (val) writeScopedDraft(currentScope(), val);
+    else clearScopedDraft(currentScope());
     // Legacy key only updated for default scratchpad when storage works;
     // readDraft() NEVER reads bare DRAFT_KEY so drafts cannot leak across projects/windows.
     if (!storageDenied && !((S.status || {}).root) && S.activeSessionId === GUI_DEFAULT_SESSION) {
@@ -630,6 +651,7 @@ const RT = {
   dirtyDraftBeforeLoad: false,
   dirtyOptsBeforeLoad: false,
   switchingSession: false,
+  scopedEditors: Object.create(null),
   scopedAttachments: Object.create(null),
   scopedPinned: Object.create(null),
   pendingAttachReads: new Map(),
@@ -667,8 +689,10 @@ function sanitizeDesktopBody(body) {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) setTitleAttention('');
+  if (document.hidden) rememberComposerSelection(inputEl);
+  else setTitleAttention('');
 });
+window.addEventListener('pagehide', () => rememberComposerSelection(inputEl));
 
 let subs = new Set();
 let emitQueued = false;
@@ -921,14 +945,19 @@ function adoptNewProject(root) {
   RT.lastNewRoot = root;
   const el = document.getElementById('path');
   if (el && document.activeElement !== el) el.value = root;
-  if (S.mode === 'new') {
-    S.mode = 'task';
+  // A stopped build can still publish a project root. Don't switch out from
+  // under a follow-up being composed while that build was running.
+  if (S.mode === 'new' && !S.drafts.new) {
+    selectComposerMode('task');
     try { localStorage.setItem('pedacito_mode', 'task'); } catch (e) { markStorageDenied(); }
   }
   S.ui.optsOpen = false;
   emit();
   refreshState();
-  setTimeout(() => { const ta = $('input'); if (ta) ta.focus(); }, 30);
+  setTimeout(() => {
+    const ta = $('input');
+    if (ta && document.activeElement === document.body) ta.focus();
+  }, 30);
 }
 RT.adoptNewProject = adoptNewProject;
 RT.bindCoreSseHandlers = function bindCoreSseHandlers(on) {
@@ -980,8 +1009,9 @@ function resolveTerminalStatus(s, prevJob) {
 function _saveScopeState(id) {
   if (!id) return;
   const sk = threadScopeKey(id);
-  const draftVal = inputEl ? inputEl.value : (S.drafts[S.mode] || '');
-  writeScopedDraft({ ...id, mode: S.mode }, draftVal);
+  const scope = { ...id, mode: S.mode };
+  rememberComposerSelection(inputEl, scope);
+  writeScopedDraft(scope, S.drafts[S.mode] || '');
   RT.scopedAttachments[sk] = (S.attachments || []).filter((a) => a && !a._pending).map((a) => ({ ...a }));
   RT.scopedPinned[sk] = (S.pinned || []).map((p) => ({ ...p }));
 }
@@ -1005,7 +1035,7 @@ function _hydrateScopeState(id, overrideDraft) {
     ? String(overrideDraft)
     : readScopedDraft({ ...id, mode: S.mode });
   S.drafts = restored ? { [S.mode]: restored } : {};
-  if (inputEl) inputEl.value = restored;
+  restoreComposerEditor(inputEl);
 }
 
 function applyStatus(s) {
@@ -1077,6 +1107,7 @@ function applyStatus(s) {
     if (RT.dirtyDraftBeforeLoad) {
       const typed = inputEl ? inputEl.value : (S.drafts[S.mode] || '');
       S.drafts[S.mode] = typed;
+      rememberComposerSelection(inputEl);
       writeScopedDraft({ ...nextId, mode: S.mode }, typed);
       RT.dirtyDraftBeforeLoad = false;
     } else {
@@ -1090,6 +1121,20 @@ function applyStatus(s) {
     }
     if (!RT.switchingSession && prevId) {
       _saveScopeState(prevId);
+      // New creates its target and moves the running conversation there.
+      // Carry only an unsent follow-up on that turn, never a submitted spec
+      // or a draft from an unrelated project/thread switch.
+      const creating = prev.job && prev.job.kind === 'new' && S.mode === 'new' && s.root
+        && prevId.session === nextId.session && prevId.workspace !== nextId.workspace
+        && (s.job?.id === prev.job.id || s.new_project_root === s.root);
+      if (creating && !pendingSubmit && S.drafts.new && carry == null) {
+        const target = { ...nextId, mode: 'new' };
+        if (!readScopedDraft(target)) {
+          carry = S.drafts.new;
+          rememberComposerSelection(inputEl, target);
+          writeScopedDraft(target, carry);
+        }
+      }
       cancelPendingAttachments(threadScopeKey(prevId));
     }
     RT.switchingSession = false;
@@ -1475,15 +1520,15 @@ function deliverSteer(text) {
   const capturedRev = RT.composerRev;
   S.ui.steeringBusy = true;
   emit();
-  return PDC.api('/api/steer', { text: text }).then((r) => {
+  return (composerControl('steer', { text }) || PDC.api('/api/steer', { text: text })).then((r) => {
     if (r && r.ok) {
-      clearScopedDraft(capturedScope);
       if (RT.sessionEpoch === capturedEpoch && RT.composerRev === capturedRev) {
+        clearScopedDraft(capturedScope);
         S.drafts[S.mode] = '';
         if (inputEl) inputEl.value = '';
       }
       S.ui.steerFailure = null;
-      PDC.toast(PDC.t('gui.composer.steer_delivered', null, 'Steering note delivered.'));
+      PDC.toast(r.detail || PDC.t('gui.composer.steer_delivered', null, 'Steering note delivered.'));
       return true;
     }
     const detail = (r && r.detail) || PDC.t('gui.composer.steer_failed', null, 'Steering note was not delivered.');
@@ -1529,7 +1574,8 @@ function retrySteer() {
 
 async function send(forceAuto) {
   const s = S.status, j = s.job;
-  const text = (S.drafts[S.mode] || '').trim();
+  const submittedDraft = S.drafts[S.mode] || '';
+  const text = submittedDraft.trim();
   if (handleSideCommand(text)) return;
   if (j) {
     if (!text) return;
@@ -1703,9 +1749,14 @@ async function send(forceAuto) {
         saveOpts();
         refreshState();
       }
-      clearScopedDraft(capturedScope);
+      if (scopeKey(currentScope()) !== capturedScopeKey &&
+          readScopedDraft(capturedScope) === submittedDraft) {
+        // New can move to its new workspace before the start reply arrives.
+        clearScopedDraft(capturedScope);
+      }
       if (RT.sessionEpoch === capturedEpoch) {
-        if (RT.composerRev === capturedRev) {
+        if (RT.composerRev === capturedRev && S.mode === effectiveMode) {
+          clearScopedDraft(capturedScope);
           S.drafts[effectiveMode] = '';
           if (inputEl) inputEl.value = '';
           if (!storageDenied && !((S.status || {}).root) && S.activeSessionId === GUI_DEFAULT_SESSION) {
@@ -1731,7 +1782,7 @@ async function send(forceAuto) {
 PDC.startRun = startRun;
 PDC.openWsTab = (t) => setWsTab(t);
 PDC.enterTaskMode = () => {
-  S.mode = 'task';
+  selectComposerMode('task');
   lsSet('pedacito_mode', 'task');
   emit();
 };
@@ -2539,7 +2590,7 @@ function ProfileSelect(props) {
   const profiles = org.ordered;
   const defName = peek ? peek.default : s.default_profile;
   const active = S.ui.pendingProfile !== null ? S.ui.pendingProfile
-    : (s.profile && s.profile !== defName ? s.profile : '');
+    : (s.profile_request || (s.profile && s.profile !== defName ? s.profile : ''));
   const availability = peek ? {} : (S.profile_availability || {});
   const optionFor = (p) => {
     const model = (s.profile_models || {})[p] || '';
@@ -2577,7 +2628,7 @@ function ProfileSelect(props) {
     <select id="profile" ref=${ref} title=${active || defName || PDC.t('gui.profile', null, 'Profile')}
             disabled=${!!props.busy && !!s.root}
             onchange=${(e) => props.onChange(e.target.value)}>
-      <option value="">(default${defName ? ': ' + defName : ''})</option>
+      <option value="">(${PDC.t('gui.profile.default', null, 'default')}${defName ? ': ' + defName : ''})</option>
       ${renderGroup(PDC.t('settings.profiles.group.local', null, 'Local'), org.groups.local)}
       ${renderGroup(PDC.t('settings.profiles.group.hosted', null, 'Hosted'), org.groups.hosted)}
       ${renderGroup(PDC.t('settings.profiles.group.image', null, 'Image Generators'), org.groups.image)}
@@ -2660,12 +2711,10 @@ function TopBar() {
   const activeProf = s.profile || s.default_profile || '';
   const profOffline = ((S.profile_availability || {})[activeProf] === 'offline');
   const lw = s.lease_wait || null;
-  const sessionProfiles = s.profiles || [];
   const activeCal = (s.calibration || {})[activeProf] || {};
   const activeHosted = !!activeCal.is_hosted;
   const activeImage = !!activeCal.is_image_model;
   const eng = s.engine || {};
-  const teleVisible = Boolean((s.root && s.telemetry && s.telemetry.context_tokens) || s.job || (s.llm_call && s.llm_call.started));
   const rawPhase = eng.phase || (j ? 'gather' : 'idle');
   const termStatus = (!j && (rawPhase === 'done' || s.terminal_status || RT.lastEndedJob))
     ? resolveTerminalStatus(s, null)
@@ -2711,9 +2760,9 @@ function TopBar() {
           <//>
           <button class="primary" id="openBtn" disabled=${!!j} onClick=${open}>${PDC.t('gui.open', null, 'Open')}</button>
           <button id="newProjectBtn" title=${PDC.t('gui.new_project_title', null, 'start a new project from a description')}
-                  disabled=${!!j} onClick=${startNewProject}>+ ${PDC.t('gui.new', null, 'New')}</button>
+                  disabled=${!!j} onClick=${openNewProjectComposer}>+ ${PDC.t('gui.new', null, 'New')}</button>
           <${Menu} button=${html`<button id="projMenuBtn" title=${PDC.t('gui.project_menu_title', null, 'calibrate, index, restore and other project actions')}>${PDC.t('gui.project', null, 'Project')} \u25BE</button>`}>
-            <${MenuItem} label=${PDC.t('gui.menu.new_project', null, 'New project\u2026')} disabled=${!!j} action=${startNewProject} />
+            <${MenuItem} label=${PDC.t('gui.menu.new_project', null, 'New project\u2026')} disabled=${!!j} action=${openNewProjectComposer} />
             <${MenuItem} label=${PDC.t('gui.menu.generate_image', null, '\uD83C\uDFA8 Generate image\u2026')}
                        title=${PDC.t('gui.menu.generate_image_title', null, 'Generate an image with a configured image profile')}
                        action=${imageGenDialog} />
@@ -2723,6 +2772,7 @@ function TopBar() {
              <${MenuItem} label=${PDC.t('gui.menu.calibrate_all', null, 'Calibrate Multiple\u2026')} disabled=${!!j}
                         title=${PDC.t('gui.menu.calibrate_all_title', null, 'Choose local profiles to calibrate (hosted models are skipped)')}
                        action=${calibrateAllProfiles} />
+            <${MenuItem} label=${PDC.t('gui.tools.diagnostics')} action=${openDiagnostics} />
             <${MenuItem} label=${PDC.t('gui.menu.check_model', null, 'Check model (loads it)')} disabled=${!!j || !s.root} action=${checkModel} />
             <${MenuItem} label=${PDC.t('gui.menu.quick_index', null, 'Quick index (no summaries)')} disabled=${!!j || !s.root} action=${() => buildIndex(false)} />
             <${MenuItem} label=${PDC.t('gui.menu.index_project', null, 'Index project (with summaries)')} disabled=${!!j || !s.root} action=${() => confirmAiSummaries()} />
@@ -2759,23 +2809,25 @@ function TopBar() {
                   onClick=${openPalette}>\u2318K</button>
           <button id="runnerDrawerBtn" title=${PDC.t('gui.runner.btn_title', null, 'Open streaming Command Runner / Terminal drawer')}
                   disabled=${!s.root} onClick=${openRunnerDrawer}>\u25B6 ${PDC.t('gui.runner.btn', null, 'Runner')}</button>
-          <button id="alertToggleBtn" class=${S.ui.webAlerts ? 'on' : ''}
-                  aria-pressed=${S.ui.webAlerts ? 'true' : 'false'}
-                  title=${PDC.t('gui.alerts.btn_title', null, 'Toggle desktop/tab attention alerts when runs finish or await permission')}
-                  onClick=${toggleWebAlerts}>\uD83D\uDD14</button>
           <button id="gitBtn" title=${PDC.t('gui.git_title', null, 'guided git: stage, secret-scan and commit locally; draft a pull request (Pedacito never pushes)')}
                   disabled=${!s.root} onClick=${openGitDialog}>\u2387 ${PDC.t('gui.git', null, 'Git')}</button>
           <button id="checkpointsBtn" title=${PDC.t('gui.checkpoints_title', null, 'time-travel: inspect, diff, restore or branch from any checkpoint')}
                   disabled=${!s.root} onClick=${openCheckpointsDialog}>\u23F1 ${PDC.t('gui.checkpoints', null, 'Checkpoints / Undo')}</button>
-          <button id="rulesBtn" title=${PDC.t('gui.rules_title', null, 'edit persistent project rules (.pedacito/rules.md) applied to every Task, Auto and Refine call')}
-                  onClick=${openRulesDialog}>\uD83D\uDCDC ${PDC.t('gui.rules', null, 'Rules')}</button>
           <button id="serversBtn" title=${PDC.t('gui.servers_title', null, 'live VRAM/RAM and local model-server lifecycle')}
                   onClick=${() => serversDialog()}>${PDC.t('gui.servers', null, 'Servers')}</button>
           <button id="agentsBtn" title=${PDC.t('gui.agents_title', null, 'live view of background and daemon sessions: attach, steer, cancel, open diff')}
                   onClick=${() => agentsDialog()}>${PDC.t('gui.agents', null, 'Agents')}</button>
-          <button id="benchBtn" title=${PDC.t('gui.benchmarks_title', null, 'run a diagnostic benchmark against a configured profile')} onClick=${() => openBenchmarks()}>\u25A6 ${PDC.t('gui.benchmarks', null, 'Benchmarks')}</button>
-          <button id="arenaBtn" title=${PDC.t('gui.arena_title', null, 'compare two models on one prompt in isolated sandboxes, then apply the winner')}
-                  disabled=${!s.root} onClick=${() => openArena()}>\u2694 ${PDC.t('gui.arena', null, 'Arena')}</button>
+          <${Menu} button=${html`<button id="toolsMenuBtn" aria-haspopup="menu">${PDC.t('gui.more', null, 'More')} ▾</button>`}>
+            <button role="menuitem" id="alertToggleBtn" class=${S.ui.webAlerts ? 'on' : ''}
+                    aria-pressed=${S.ui.webAlerts ? 'true' : 'false'}
+                    title=${PDC.t('gui.alerts.btn_title', null, 'Toggle desktop/tab attention alerts when runs finish or await permission')}
+                    onClick=${toggleWebAlerts}>\uD83D\uDD14 ${PDC.t('gui.alerts.btn_title', null, 'Toggle desktop alerts')}</button>
+            <button role="menuitem" id="rulesBtn" title=${PDC.t('gui.rules_title', null, 'edit persistent project rules (.pedacito/rules.md) applied to every Task, Auto and Refine call')}
+                    onClick=${openRulesDialog}>\uD83D\uDCDC ${PDC.t('gui.rules', null, 'Rules')}</button>
+            <button role="menuitem" id="benchBtn" title=${PDC.t('gui.benchmarks_title', null, 'run a diagnostic benchmark against a configured profile')} onClick=${() => openBenchmarks()}>\u25A6 ${PDC.t('gui.benchmarks', null, 'Benchmarks')}</button>
+            <button role="menuitem" id="arenaBtn" title=${PDC.t('gui.arena_title', null, 'compare two models on one prompt in isolated sandboxes, then apply the winner')}
+                    disabled=${!s.root} onClick=${() => openArena()}>\u2694 ${PDC.t('gui.arena', null, 'Arena')}</button>
+          <//>
           <button id="settingsBtn" title=${PDC.t('gui.settings_title', null, 'profiles and settings')} onClick=${() => callSettings()}>\u2699 ${PDC.t('gui.settings', null, 'Settings')}</button>
           <button id="themeBtn" title=${PDC.t('gui.theme_title', null, 'theme manager and custom color editor')}
                   onClick=${() => openThemeManager()}>\uD83C\uDFA8 ${PDC.t('gui.theme', null, 'Theme')}</button>
@@ -2794,9 +2846,9 @@ function TopBar() {
         </div>
       </div>
       <div class="tb-row" id="tbRow2">
-        <label class="tb-label" for="profile">${PDC.t('gui.profile', null, 'Profile')}</label>
+        <label class="tb-label" for="profile" title=${PDC.t('gui.session.profile_title', null, 'Per-tab profile; the saved default is unchanged.')}>${s.root && !peekOn ? PDC.t('gui.session.tab_profile', null, 'Tab profile') : PDC.t('gui.profile', null, 'Profile')}</label>
         <${ProfileSelect} busy=${j} peek=${peekOn ? S.peek : null}
-                          onChange=${(name) => switchProfile(name)} />
+                          onChange=${(name) => s.root && !peekOn && S.activeSessionId !== GUI_DEFAULT_SESSION ? switchSessionProfile(name) : switchProfile(name)} />
         ${profOffline ? html`<span class="chip warn" id="profileOfflineBadge" title=${PDC.t('gui.profile_offline_title', null, 'The server for this profile is currently unreachable; start it anytime.')}>\u26A0 ${PDC.t('gui.offline', null, 'offline')}</span>` : null}
         <${ThinkingSelect} busy=${j} />
         ${lw ? html`<span class="chip lease-wait" id="leaseWaitPill"
@@ -2804,30 +2856,12 @@ function TopBar() {
           <i class="dot busy"></i>
           <b>Queued: waiting for GPU lease held by ${lw.holder_session_id || lw.holder_model || 'another session'}</b>
         </span>` : null}
-        ${sessionProfiles.length ? (() => {
-          const org = PDC.organizeProfiles(s);
-          const tabGrp = (lbl, list) => (!list.length ? null : html`
-            <optgroup label=${lbl}>${list.map((p) => html`<option key=${p} value=${p}>${p}</option>`)}</optgroup>`);
-          return html`
-          <label class="chip sess-profile" id="sessProfileChip"
-                 title=${PDC.t('gui.session.profile_title', null, 'Per-session profile override: this tab runs its own profile without changing your saved config or other tabs.')}>
-            <span class="muted small-text">Tab</span>
-            <select value=${s.profile || ''} disabled=${!!j}
-                    onchange=${(e) => switchSessionProfile(e.target.value)}>
-              <option value="">(default)</option>
-              ${tabGrp(PDC.t('settings.profiles.group.local', null, 'Local'), org.groups.local)}
-              ${tabGrp(PDC.t('settings.profiles.group.hosted', null, 'Hosted'), org.groups.hosted)}
-              ${tabGrp(PDC.t('settings.profiles.group.image', null, 'Image Generators'), org.groups.image)}
-            </select>
-          </label>`;
-        })() : null}
         <span class="chip" id="modelChip"
               title=${(s.model_status || PDC.t('gui.model_check_title', null, 'click to check the model server')) + (s.base_url ? '\n' + s.base_url : '') + (s.context_tokens ? '\nwindow ' + PDC.fmtInt(s.context_tokens) + ' tokens (' + s.context_origin + ')' : '') + (s.auto_tune ? '\nauto-tune: timeout ' + Number(s.timeout || 0).toFixed(0) + 's, max_concurrency ' + (s.max_concurrency || 0) + '\ncontext: ' + ((s.tuning_sources || {}).context_tokens || s.context_origin || 'default') : '')}
               onClick=${() => { if (s.root && !j) checkModel(); }}>
           <i class=${'dot ' + (j ? 'busy' : s.model_ok === true ? 'ok' : s.model_ok === false ? 'bad' : 'idle')}></i>
           <b>${s.needs_setup ? PDC.t('gui.no_model', null, 'no model selected') : (s.model || (s.root ? '\u2014' : PDC.t('gui.no_model', null, 'no model selected')))}</b>
         </span>
-        <${HardwareBadge} />
         ${!S.statusLoaded ? html`<span class="chip" id="workspaceChip" aria-live="polite">
           <b>${PDC.t('gui.opening_workspace', null, 'Opening workspace\u2026')}</b>
         </span>` : !s.root ? html`<span class="chip" id="workspaceChip"
@@ -2857,19 +2891,6 @@ function TopBar() {
             ${indexed ? html`<span class="muted small-text">${PDC.fmtInt(s.index_files)} ${PDC.t('gui.files_unit', null, 'files')} \u00B7 ${PDC.fmtInt(s.index_chunks)} ${PDC.t('gui.units', null, 'units')}</span>` : null}
             <i class="reidx" aria-hidden="true">\u21BB</i>
           </button>
-          ${(s.cache_ttl && s.cache_ttl.state && s.cache_ttl.state !== 'local') ? html`
-            <span class="chip" id="costTtlChip" title=${'hosted prompt-cache TTL and live session spend'
-              + (s.subagent_cost_usd ? ' (subagents $' + Number(s.subagent_cost_usd).toFixed(4) + ')' : '')}>
-              <b>${'\u23F1 ' + s.cache_ttl.state
-                + (s.cache_ttl.remaining_s > 0 ? ' ' + Math.round(s.cache_ttl.remaining_s) + 's' : '')
-                + ' \u00B7 $' + Number(s.session_cost_usd || 0).toFixed(4)}</b>
-            </span>` : null}
-          ${(!teleVisible && s.usage && s.usage.calls) ? html`
-            <span class="chip" id="usageChip" title=${'model usage this session (' + Math.round(s.usage.seconds) + 's)'}>
-              <b>${s.usage.calls + ' ' + PDC.t('gui.calls', null, 'calls') + ' \u00B7 ' + PDC.fmtTokens(s.usage.tokens_in) + ' in / ' + PDC.fmtTokens(s.usage.tokens_out) + ' out'
-                + (s.usage.cache_hit ? ' \u00B7 cache ' + Math.round(s.usage.cache_hit * 100) + '%' : '')
-                + (s.usage.cost ? ' \u00B7 $' + Number(s.usage.cost).toFixed(4) : '')}</b>
-            </span>` : null}
           <span class=${'phase ' + phase} id="phaseChip"
                 title=${PDC.t('gui.engine_phase', null, 'engine phase')}>${phaseName}</span>
         </div>
@@ -3131,7 +3152,13 @@ function App() {
                    placeholder=${PDC.t('gui.search.placeholder', null, 'Search conversation (Ctrl+F)')}
                    value=${S.search.q}
                    oninput=${(e) => { S.search.q = e.target.value; emit(); }}
-                   onKeyDown=${(e) => { if (e.key === 'Escape') { S.search.q = ''; emit(); e.target.blur(); } }}
+                   onKeyDown=${(e) => {
+                     if (e.key !== 'Escape') return;
+                     e.preventDefault();
+                     e.target.value = S.search.q = '';
+                     emit();
+                     e.target.blur();
+                   }}
                    title=${PDC.t('gui.search.title', null, 'Filter the conversation in place')} />
           </div>
           ${s.review && s.review.pending ? html`
@@ -3151,7 +3178,7 @@ function App() {
             </div>` : null}
           ${S.search.q ? html`<${SearchMessageList} />` : html`<${MessageList} />`}
           ${S.howDrawer.open ? html`<${HelpDrawer} />` : null}
-          <${Composer} />
+          <${Composer} key=${threadScopeKey(currentScope())} />
         </section>
         <div class="splitter" title="drag to resize" onMousedown=${dragChat(appRef)}></div>
         <section class="panel" id="diffPanel">
@@ -3167,7 +3194,7 @@ function App() {
         </aside>
       </div>
       </main>
-      <${TelemetryBar} />
+      <${TelemetryBar}><${HardwareBadge} /><//>
       <nav id="mobileTabs" role="tablist"
            onKeyDown=${(e) => handleTablistKeyDown(e)}>
         <button role="tab" aria-selected=${S.ui.view === 'chat' ? 'true' : 'false'}
@@ -3299,23 +3326,6 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
         return;
       }
     }
-    if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      if (e.defaultPrevented) return;
-      if (S.ui.paletteOpen) {
-        e.preventDefault();
-        closePalette();
-        return;
-      }
-      const j = job();
-      const busyUi = document.querySelector('.overlay, #ctxMenu, #modeMenu, #optsBox');
-      const inSearch = document.activeElement && document.activeElement.id === 'inThreadSearch' && S.search.q;
-      const forceReady = isForceStopReady(j);
-      if (j && (!j.cancelled || forceReady) && !busyUi && !inSearch && !S.ui.suggest && !S.ui.slashSuggest && !S.ui.optsOpen) {
-        e.preventDefault();
-        stop(forceReady);
-        return;
-      }
-    }
     const reloadKey = e.key === 'F5'
       || ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'r' || e.key === 'R'));
     if (!reloadKey) {
@@ -3335,6 +3345,24 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
     e.preventDefault();
     window.location.reload();
   });
+  // Stop is the last resort. Menus and drawers install document listeners
+  // when opened, so only decide after those listeners have seen this key.
+  window.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey ||
+        e.isComposing || e.keyCode === 229 || e.repeat) return;
+    if (S.ui.paletteOpen) {
+      e.preventDefault();
+      closePalette();
+      return;
+    }
+    if (document.querySelector('.overlay, .dropdown, #ctxMenu, #slashMenu, #modeMenu, #optsBox, #helpDrawer, #btwOverlay')) return;
+    const j = job();
+    const forceReady = isForceStopReady(j);
+    if (j && (!j.cancelled || forceReady)) {
+      e.preventDefault();
+      stop(forceReady);
+    }
+  });
   window.addEventListener('storage', (e) => {
     if (!e) return;
     if (e.key === 'pedacito_lang' && e.newValue) PDC.setLang(e.newValue, false);
@@ -3344,4 +3372,4 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
 }
 
 
-export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, resolveTerminalStatus, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft, writeUpdateDismissed };
+export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, rememberComposerSelection, resolveTerminalStatus, restoreComposerEditor, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, selectComposerMode, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft, writeUpdateDismissed };

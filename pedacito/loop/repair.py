@@ -1554,6 +1554,43 @@ def _is_target_test_failure(
     return False
 
 
+def _is_external_effect_target(root, rel: str) -> bool:
+    """True when `rel` is an external edit target outside the project root."""
+    try:
+        from ..edits.validate_targets import is_external_edit_target
+        return bool(is_external_edit_target(Path(root).resolve(), rel))
+    except Exception:
+        return False
+
+
+def _workspace_results(root, results) -> list:
+    """Edit Results whose targets belong to the workspace (not external)."""
+    return [r for r in (results or ())
+            if not _is_external_effect_target(
+                root, getattr(r, "file", "") or "")]
+
+
+def _workspace_files(root, files) -> list[str]:
+    """Workspace-relative paths from `files`, excluding external targets."""
+    out: list[str] = []
+    for name in files or ():
+        if not name or _is_external_effect_target(root, str(name)):
+            continue
+        norm = fileio_norm(str(name))
+        if norm and norm not in out:
+            out.append(norm)
+    return out
+
+
+def _workspace_changed(root, results) -> list[str]:
+    """Sorted workspace-relative changed files from successful Results."""
+    return sorted({
+        fileio_norm(getattr(r, "file", "") or "")
+        for r in _workspace_results(root, results)
+        if getattr(r, "ok", False) and getattr(r, "file", "")
+    })
+
+
 def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                      baseline, edit_files, collect=None, lsp=()):
     """After edits were written, run the impacted tests (`verify_tests`).
@@ -1599,6 +1636,10 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                     or _svc._lang_gates_enabled(cfg))
     if not (tests_wanted or gates_wanted):
         _svc._note_tests_not_run(root, cfg, task)
+        # WP06 (R05): still ground the closing status in the tracker's
+        # accepted requirements -- verification being off means "no evidence
+        # either way", never "green".
+        _emit_two_phase_close(root, cfg, agent, results, None, collect)
         return results, reply, None, False
     from .. import verify as verify_mod
 
@@ -1712,7 +1753,8 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         # Keep the contract paths as a fallback for callers whose result list
         # or snapshot is incomplete.
         rels.extend(spec_mod.contract_error_file(e) for e in errors)
-        rels = [fileio_norm(r) for r in rels if fileio_norm(r)]
+        rels = [fileio_norm(r) for r in rels if fileio_norm(r)
+                and not _is_external_effect_target(root, r)]
         if _v2_on():
             # Preserve external edits on disk (N0-C3 / WP-9312): never roll
             # back a file whose current disk contents differ from our recorded
@@ -1792,15 +1834,16 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                   f"{len(restored)} modified and removed {len(deleted)} "
                   "created file(s) to the pre-task state]", file=sys.stderr)
 
-    changed = sorted({r.file for r in results if r.ok and r.file}) or edit_files
+    changed = (_workspace_changed(root, results)
+               or _workspace_files(root, edit_files))
     if getattr(cfg, "autofix_enabled", False) and changed:
         # §3.4 autofix ladder: try the project's own deterministic fixers on an
         # independent shadow copy BEFORE the model repair rounds. A retained
         # candidate is committed to disk here, so the gates below re-check the
         # fixed content and the model is only asked to repair what remains.
         results, reply = _svc._run_autofix_pass(root, cfg, results, reply, changed)
-        changed = (sorted({fileio_norm(r.file) for r in results if r.ok and r.file})
-                   or edit_files)
+        changed = (_workspace_changed(root, results)
+                   or _workspace_files(root, edit_files))
     base_out = (baseline[1] if baseline is not None and not baseline[0]
                 else "")
     base_failures = _svc.failure_identities(base_out)
@@ -1829,7 +1872,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
     if collect is not None:
         collect.extend(f for f in lsp_pending if f.severity != "error")
     for round_ in range(max_rounds + 1):
-        syntax = verify_mod.check_syntax(results)
+        syntax = verify_mod.check_syntax(_workspace_results(root, results))
         if syntax:
             tests_ok = False
             _svc._note_repair_failure(pending_lesson, "syntax",
@@ -1864,7 +1907,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 break
             results = _svc._merge_repair_results(results, new)
             reply = (reply.rstrip() + "\n\n" + fixed)
-            changed = sorted({fileio_norm(r.file) for r in results if r.ok})
+            changed = _workspace_changed(root, results)
             continue
 
         # Static gate (TECHNIQUES.md #19): a NEW undefined name / bad
@@ -1912,7 +1955,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 break
             results = _svc._merge_repair_results(results, new)
             reply = (reply.rstrip() + "\n\n" + fixed)
-            changed = sorted({fileio_norm(r.file) for r in results if r.ok})
+            changed = _workspace_changed(root, results)
             continue
 
         # DOM contract gate (TECHNIQUES.md #23): a broken <script src>, a
@@ -1993,7 +2036,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 break
             results = _svc._merge_repair_results(results, new)
             reply = (reply.rstrip() + "\n\n" + fixed)
-            changed = sorted({fileio_norm(r.file) for r in results if r.ok})
+            changed = _workspace_changed(root, results)
             continue
 
         # Cross-file contract gate: a changed signature plus a
@@ -2044,7 +2087,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 break
             results = _svc._merge_repair_results(results, new)
             reply = (reply.rstrip() + "\n\n" + fixed)
-            changed = sorted({fileio_norm(r.file) for r in results if r.ok})
+            changed = _workspace_changed(root, results)
             continue
 
         # Non-Python deterministic gates (WP-5105): NEW tsc/biome/eslint,
@@ -2094,7 +2137,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 break
             results = _svc._merge_repair_results(results, new)
             reply = (reply.rstrip() + "\n\n" + fixed)
-            changed = sorted({fileio_norm(r.file) for r in results if r.ok})
+            changed = _workspace_changed(root, results)
             continue
 
         # LSP diagnostics gate (WP-4103C, opt-in): NEW error-level diagnostics
@@ -2135,7 +2178,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                     break
                 results = _svc._merge_repair_results(results, new)
                 reply = (reply.rstrip() + "\n\n" + fixed)
-                changed = sorted({fileio_norm(r.file) for r in results if r.ok})
+                changed = _workspace_changed(root, results)
                 continue
 
         # Headless DOM smoke gate (TECHNIQUES.md #45, opt-in): the static
@@ -2188,7 +2231,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 break
             results = _svc._merge_repair_results(results, new)
             reply = (reply.rstrip() + "\n\n" + fixed)
-            changed = sorted({fileio_norm(r.file) for r in results if r.ok})
+            changed = _workspace_changed(root, results)
             continue
 
         if pending_lesson:
@@ -2406,7 +2449,7 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             break
         results = _svc._merge_repair_results(results, new)
         reply = (reply.rstrip() + "\n\n" + fixed)
-        changed = sorted({fileio_norm(r.file) for r in results if r.ok})
+        changed = _workspace_changed(root, results)
     if tests_ok is False and last_worse and last_out \
             and _SEMANTIC_FAILURE_RE.search(last_out):
         # The patch parses but does not WORK, and the repair rounds could not
@@ -2417,7 +2460,256 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             "failed assertion, or a loop that never ends) after the repair "
             "rounds; the edits apply but the code does not work")
     _svc._note_lesson_run(root, cfg, lesson_kinds, injected)
+    # WP06 (R05): the ladder's closing status is grounded in the tracker's
+    # accepted requirements and the verification verdict -- never in the
+    # reply's own claim of completion. The per-attempt necessary-vs-no-op
+    # distinction is emitted by repair_from_findings as `repair_status`.
+    _emit_two_phase_close(root, cfg, agent, results, tests_ok, collect)
     return results, reply, tests_ok, preexisting_only
+
+# ---------------------------------------------------------------------------
+# WP06 (R05): two-phase result truth -- the completion/repair status of a
+# two-phase run is derived from what actually landed (accepted effects) and
+# what was actually verified (the tracker's accepted requirements and their
+# verification verdict), never from a reply that merely claims the work is
+# done. A repair attempt that produced nothing is judged against the same
+# obligations: a NECESSARY repair that failed is a real failure; an
+# UNNECESSARY no-op after completion is not -- the run stays complete.
+# ---------------------------------------------------------------------------
+
+TWO_PHASE_STATUS_COMPLETE = "complete"
+TWO_PHASE_STATUS_VERIFICATION_FAILED = "verification_failed"
+TWO_PHASE_STATUS_OUTSTANDING = "outstanding"
+TWO_PHASE_STATUS_REPAIR_FAILED = "repair_failed"
+TWO_PHASE_STATUS_NOOP_AFTER_COMPLETION = "no_op_after_completion"
+
+TWO_PHASE_STATUSES = (
+    TWO_PHASE_STATUS_COMPLETE,
+    TWO_PHASE_STATUS_VERIFICATION_FAILED,
+    TWO_PHASE_STATUS_OUTSTANDING,
+    TWO_PHASE_STATUS_REPAIR_FAILED,
+    TWO_PHASE_STATUS_NOOP_AFTER_COMPLETION,
+)
+
+
+def _external_effect_paths(external_effects) -> list[str]:
+    """Normalise external-effect receipts to their intended target paths."""
+    out: list[str] = []
+    for item in external_effects or ():
+        if isinstance(item, str):
+            path = item
+        elif isinstance(item, dict):
+            path = (item.get("path") or item.get("resolved")
+                    or item.get("target") or item.get("file") or "")
+        else:
+            path = (getattr(item, "path", "")
+                    or getattr(item, "file", "") or "")
+        path = str(path or "").strip()
+        if path and path not in out:
+            out.append(path)
+    return out
+
+
+def _accepted_effect_files(results, external_effects=()) -> list[str]:
+    """The files an edit Result or external-effect receipt actually landed."""
+    out: list[str] = []
+    for r in results or ():
+        if not getattr(r, "ok", False):
+            continue
+        rel = fileio_norm(getattr(r, "file", "") or "")
+        if rel and rel not in out:
+            out.append(rel)
+    for path in _external_effect_paths(external_effects):
+        if path not in out:
+            out.append(path)
+    return out
+
+
+def _obligation_matches_external_effect(ob, external_paths: list[str]) -> bool:
+    """Whether one outstanding obligation is scoped to an accepted external
+    target (its named file token(s) all match an accepted external effect)."""
+    if not external_paths:
+        return False
+    if isinstance(ob, dict):
+        text = str(ob.get("text") or "")
+    else:
+        text = str(getattr(ob, "text", "") or ob)
+    if not text:
+        return False
+    try:
+        from .. import verify as verify_mod
+        tokens = [fileio.normalise_rel(m.group(0))
+                  for m in verify_mod._FILE_TOKEN_RE.finditer(text)]
+        if not tokens:
+            return False
+        return all(
+            any(verify_mod._same_file(tok, path) for path in external_paths)
+            for tok in tokens)
+    except Exception:
+        return False
+
+
+def two_phase_result_truth(*, tracker=None, results=(), obligations=None,
+                           repair_attempted: bool = False,
+                           repair_succeeded: bool = False,
+                           tests_ok: bool | None = None,
+                           error_findings=(),
+                           external_effects=()) -> dict:
+    """Ground one two-phase run's completion/repair status (WP06 / R05).
+
+    Success is derived from what actually landed and what was actually
+    verified: the tracker's outstanding obligations (every current-task
+    requirement that has not reached its final verified state, plus any
+    recorded prior-context obligation still open) and the verification
+    verdict -- never from a reply that claims the work is done.
+
+    A repair attempt that produced nothing is judged against those same
+    obligations:
+
+    - obligations outstanding -> the repair was NECESSARY and it FAILED
+      (``repair_failed``, not ok);
+    - nothing outstanding -> the attempt was an UNNECESSARY no-op after
+      completion (``no_op_after_completion``, ok): the run stays complete
+      and the failed attempt is not a task failure.
+
+    ``obligations`` overrides the tracker's ``outstanding_obligations()``
+    (e.g. a carried-over checkpoint list). ``tests_ok`` / ``error_findings``
+    supply the verification dimension: ``None`` / empty means "no
+    verification evidence either way", never "green". The returned dict is
+    JSON-safe for the event stream."""
+    if obligations is None:
+        getter = getattr(tracker, "outstanding_obligations", None)
+        outstanding = list(getter()) if callable(getter) else []
+    else:
+        outstanding = [o for o in (obligations or ()) if o]
+    external_paths = _external_effect_paths(external_effects)
+    if external_paths:
+        outstanding = [
+            ob for ob in outstanding
+            if not _obligation_matches_external_effect(ob, external_paths)
+        ]
+    accepted = _accepted_effect_files(results, external_effects)
+    verification_red = (bool(tests_ok is False)
+                        or any(getattr(f, "severity", "") == "error"
+                               for f in (error_findings or ())))
+    necessary = bool(outstanding)
+    rows: list[dict] = []
+    for ob in outstanding:
+        if isinstance(ob, dict):
+            rows.append({
+                "obligation_id": str(ob.get("obligation_id") or ""),
+                "text": str(ob.get("text") or ""),
+                "source": str(ob.get("source") or ""),
+                "state": str(ob.get("state") or ""),
+            })
+        else:
+            rows.append({"obligation_id": "", "text": str(ob),
+                         "source": "", "state": ""})
+    if repair_attempted and not repair_succeeded:
+        if necessary:
+            status = TWO_PHASE_STATUS_REPAIR_FAILED
+            ok = False
+            reason = (f"necessary repair failed: {len(outstanding)} "
+                      "obligation(s) remain outstanding and the repair "
+                      "attempt produced no accepted fix")
+        else:
+            status = TWO_PHASE_STATUS_NOOP_AFTER_COMPLETION
+            ok = True
+            reason = ("unnecessary no-op after completion: every obligation "
+                      "is already accepted and verified; the failed attempt "
+                      "changed nothing and the run stays complete")
+    elif necessary:
+        status = TWO_PHASE_STATUS_OUTSTANDING
+        ok = False
+        reason = (f"{len(outstanding)} obligation(s) not yet accepted and "
+                  "verified")
+    elif verification_red:
+        status = TWO_PHASE_STATUS_VERIFICATION_FAILED
+        ok = False
+        reason = ("obligations accepted, but verification is red: success "
+                  "requires accepted requirements AND verification")
+    else:
+        status = TWO_PHASE_STATUS_COMPLETE
+        ok = True
+        reason = ("success: every obligation accepted and verified, "
+                  "verification not red")
+    return {
+        "status": status,
+        "ok": ok,
+        "necessary": necessary,
+        "verification_red": verification_red,
+        "accepted_effects": accepted,
+        "external_effects": external_paths,
+        "outstanding_count": len(outstanding),
+        "outstanding_obligations": rows,
+        "reason": reason,
+    }
+
+
+def _emit_repair_status(agent, truth: dict, *,
+                        event: str = "repair_status") -> None:
+    """Best-effort grounded-status event (WP06): telemetry must never sink a
+    run, and an agent without an emit hook simply skips it."""
+    emit = getattr(agent, "_emit", None)
+    if not callable(emit):
+        return
+    try:
+        emit(event, **truth)
+    except Exception:
+        pass
+
+
+def _emit_two_phase_close(root, cfg, agent, results, tests_ok,
+                          collect) -> None:
+    """The two-phase ladder's closing status (WP06 / R05), grounded in the
+    tracker's accepted requirements and the verification verdict -- never in
+    the reply's own claim of completion. Best-effort: telemetry never sinks
+    a run."""
+    try:
+        external_effects = []
+        try:
+            from ..tools import write as write_mod
+            external_effects = write_mod._surviving_external_effects(
+                cfg, root=root)
+        except Exception:
+            external_effects = []
+        truth = two_phase_result_truth(
+            tracker=getattr(agent, "requirements", None),
+            results=results,
+            tests_ok=tests_ok,
+            error_findings=list(collect or ()),
+            external_effects=external_effects,
+        )
+        events_mod.get(root, cfg).emit(
+            "two_phase_status",
+            status=truth["status"], ok=truth["ok"],
+            necessary=truth["necessary"],
+            verification_red=truth["verification_red"],
+            accepted_effects=truth["accepted_effects"],
+            external_effects=truth.get("external_effects", []),
+            outstanding_count=truth["outstanding_count"],
+            reason=truth["reason"])
+    except Exception:
+        pass
+
+
+def _repair_truth(agent, results, *, repair_attempted: bool,
+                  repair_succeeded: bool) -> dict:
+    """The grounded status of one repair attempt against the run's tracker."""
+    external_effects = []
+    try:
+        from ..tools import write as write_mod
+        root = getattr(getattr(agent, "index", None), "root", None)
+        external_effects = write_mod._surviving_external_effects(
+            getattr(agent, "cfg", None), root=root)
+    except Exception:
+        external_effects = []
+    return two_phase_result_truth(
+        tracker=getattr(agent, "requirements", None),
+        results=results, repair_attempted=repair_attempted,
+        repair_succeeded=repair_succeeded,
+        external_effects=external_effects)
+
 
 def collapse_repair_turns(agent, messages: list[dict], prefix_index: int,
                            *, receipt: str = "",
@@ -2469,6 +2761,10 @@ def repair_from_findings(agent, task: str, reply: str, errors,
     the task's own DRAFT, before any test ran) passes False."""
     from .. import verify as verify_mod
     if agent._task_budget_exceeded("gate repair"):
+        # WP06 (R05): the budget skipped the repair; the status is still
+        # grounded in the obligations that remain outstanding.
+        _emit_repair_status(agent, _repair_truth(
+            agent, results, repair_attempted=False, repair_succeeded=False))
         return ""
 
     v2_on = bool(getattr(getattr(agent, "cfg", None), "failure_recovery_v2", False))
@@ -2483,6 +2779,14 @@ def repair_from_findings(agent, task: str, reply: str, errors,
             ),
             cfg=agent.cfg,
         )
+        attempt = should_attempt_repair(cls)
+        if not attempt:
+            # WP06 (R05): ground the fail-closed verdict FIRST -- the repair
+            # status says whether a repair was even necessary -- so
+            # failure_classified stays the last event of the verdict.
+            _emit_repair_status(agent, _repair_truth(
+                agent, results, repair_attempted=False,
+                repair_succeeded=False))
         if hasattr(agent, "_emit"):
             try:
                 agent._emit(
@@ -2495,7 +2799,7 @@ def repair_from_findings(agent, task: str, reply: str, errors,
                 )
             except Exception:
                 pass
-        if not should_attempt_repair(cls):
+        if not attempt:
             print(
                 f"  [repair: fail closed ({cls.failure_class} -> "
                 f"{cls.bounded_action}); {cls.reason}]",
@@ -2568,10 +2872,17 @@ def repair_from_findings(agent, task: str, reply: str, errors,
     except LLMError as e:
         print("  [repair: re-ask failed (%s); failing checks remain]"
               % type(e).__name__, file=sys.stderr)
+        # WP06 (R05): a re-ask that died is a FAILED attempt -- the status
+        # says whether it was necessary (obligations outstanding) or an
+        # unnecessary no-op after completion.
+        _emit_repair_status(agent, _repair_truth(
+            agent, results, repair_attempted=True, repair_succeeded=False))
         return ""
     if not parse_edits(new):
         print("  [repair: re-ask produced no usable fix; failing checks "
               "remain]", file=sys.stderr)
+        _emit_repair_status(agent, _repair_truth(
+            agent, results, repair_attempted=True, repair_succeeded=False))
         return ""
     agent._collapse_repair_turns(msgs, repair_prefix, clean_reply=new,
                                 reason="repair accepted after "
@@ -2584,6 +2895,8 @@ def repair_from_findings(agent, task: str, reply: str, errors,
         # broken are exempt: that is deterministic proof the file
         # contradicts the current code, not a red assertion to game.
         agent._arm_repair_test_lock(task, _svc._gate_flagged_files(errors))
+    _emit_repair_status(agent, _repair_truth(
+        agent, results, repair_attempted=True, repair_succeeded=True))
     return new
 
 def arm_repair_test_lock(agent, task: str, exempt=()) -> None:
@@ -2604,8 +2917,9 @@ def filter_repair_test_edits(agent, edits: list, task: str):
     from .. import testlinks
     if prompts_mod.wants_test_changes(task):
         return edits, []
+    from .. import verify as verify_mod
     tracker = getattr(agent, "requirements", None)
-    if tracker is not None and getattr(tracker, "task", "") == task:
+    if verify_mod.tracker_matches_task(tracker, task):
         if any(r.is_edit and prompts_mod.wants_test_changes(r.text)
                for r in tracker):
             return edits, []

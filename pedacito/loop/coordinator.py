@@ -58,6 +58,8 @@ from .types import (
     _snapshot_stats,
     _transport_outage,
     LoopServices,
+    bind_agent_attempt,
+    resume_task_lineage,
     task_context,
 )
 from .verify import (
@@ -89,11 +91,14 @@ from .phases.repair import (
 from .phases.verify import (
     _build_procedural_retry_note,
     _clip_report,
+    _conditional_repair_miss,
+    _conditional_repair_satisfied,
     _declares_incomplete,
     _environment_blocker_reason,
     _evidence_failure,
     _evidence_hint,
     _evidence_miss_is_procedural,
+    _is_conditional_repair_task,
     _is_noop,
     _is_noop_verify_item,
     _is_verification_task,
@@ -107,6 +112,17 @@ from .phases.execute_step import (
     run_investigation_task,
     run_task,
 )
+
+
+_CONDITIONAL_REPAIR_RETRY_NOTE = (
+    "### RETRY -- CONDITIONAL REPAIR NEEDS FRESH GREEN TEST EVIDENCE\n"
+    "This task is a conditional repair ('fix any failures' / 'until all "
+    "tests pass'). A no-op reply is only accepted when the current workspace "
+    "has a fresh, successful, relevant `run_test` execution covering the "
+    "project's tests. Previous prose or an earlier/failed/empty/unrelated "
+    "test result is not evidence. Run the relevant tests with `run_test` "
+    "now; if they pass, reply exactly `No changes: <reason>` citing that "
+    "green run. If any fail, fix them with edit blocks and re-run the tests.")
 
 
 # TUI-03: a plain task-mode run whose answer was pure prose ("I updated the
@@ -415,6 +431,16 @@ class RunCoordinator:
         partial_tasks: list[tuple[str, int, int]] = []
         red_tasks: list[str] = []   # WP-8104: marked [?] unverified (gate RED / tests not run)
         started_at = time.monotonic()
+        # Resume an interrupted durable root lineage before TaskRunContext can
+        # mint a fresh ownership id for this run (P09 interrupt -> resume).
+        resume_title = ""
+        try:
+            _resume_next = next_task(read_plan(plan_path))
+            if _resume_next is not None:
+                resume_title = _resume_next[1]
+        except Exception:
+            resume_title = ""
+        resume_task_lineage(root, cfg, resume_title)
         # Attach the run's explicit TaskRunContext (ARCH-23) before any model
         # work, so the legacy cfg._* blackboard and its isolated per-run home
         # agree for the whole run.
@@ -1123,6 +1149,7 @@ class RunCoordinator:
                         continue
                 expected_attempt = int(getattr(task_context(cfg), "attempt_id", 1) or 1)
                 agent = Agent(idx, task_client, cfg)
+                bind_agent_attempt(agent, cfg, expected_attempt)
                 if adaptive_on and task in prev_agent_by_task:
                     if hasattr(agent, "carry_evidence_from"):
                         agent.carry_evidence_from(prev_agent_by_task[task])
@@ -1430,42 +1457,85 @@ class RunCoordinator:
                     # "Already complete" is a CLAIM about the code, and prose
                     # alone is not evidence (BUG-202): a broken task title once
                     # let "the function is already correct" tick a step whose
-                    # function was wrong. Demand at least one edit clause the
-                    # run actually READ before ticking it done. Report-only
-                    # tasks have no edit clauses; repairs stay exempt because
+                    # function was wrong. Ordinary tasks demand at least one
+                    # edit clause the run actually READ before ticking it done
+                    # (report-only tasks have no edit clauses). A conditional
+                    # repair task ("fix any failures" / "until all tests pass")
+                    # is instead evidenced by a fresh, successful, relevant
+                    # test execution on the current workspace -- prose, empty
+                    # suites, collection errors, failed/stale/unrelated checks
+                    # never qualify. Explicit repair tasks stay exempt because
                     # the check that retries after them does the observing.
-                    from .. import verify as verify_mod
-                    tracker = getattr(agent, "requirements", None)
-                    edit_reqs = [r for r in (tracker or ()) if r.is_edit]
-                    read_states = (verify_mod.REQ_READ, verify_mod.REQ_EDITED,
-                                   verify_mod.REQ_VERIFIED, verify_mod.REQ_REPORTED)
-                    if (task != _REMEDIATION_TITLE and edit_reqs
-                            and not any(r.state in read_states for r in edit_reqs)):
-                        tries = retried.get(task, 0)
-                        if tries < _MAX_TASK_RETRIES:
-                            retried[task] = tries + 1
-                            retry_note[:] = [_NOOP_EVIDENCE_RETRY_NOTE]
-                            print("  [no-op claim with no read evidence -- "
-                                  "retrying it once]", file=sys.stderr)
+                    conditional = (
+                        task != _REMEDIATION_TITLE
+                        and _svc._is_conditional_repair_task(task))
+                    if conditional:
+                        cond_miss = _conditional_repair_miss(root, task, tr)
+                        if cond_miss:
+                            tries = retried.get(task, 0)
+                            if tries < _MAX_TASK_RETRIES:
+                                retried[task] = tries + 1
+                                retry_note[:] = [_CONDITIONAL_REPAIR_RETRY_NOTE]
+                                print("  [conditional repair no-op lacks fresh "
+                                      f"green test evidence: {cond_miss} -- "
+                                      "retrying it once]", file=sys.stderr)
+                                workspace.log_event(
+                                    root, "conditional repair no-op lacked "
+                                          f"fresh green test evidence ({cond_miss});"
+                                          " retrying once", "WARN")
+                                continue
+                            print(f"  [conditional repair no-op still lacks "
+                                  f"fresh green test evidence: {cond_miss} -- "
+                                  f"marking it failed -- "
+                                  f"{'stopping' if stop_on_fail else 'continuing'}]",
+                                  file=sys.stderr)
                             workspace.log_event(
-                                root, "no-op claim lacked requirement evidence; "
-                                      "retrying once", "WARN")
+                                root, "conditional repair no-op lacked fresh "
+                                      f"green test evidence on retry ({cond_miss});"
+                                      " marking failed", "ERROR")
+                            failed += 1
+                            if stop_on_fail:
+                                break
+                            _svc.mark_failed(plan_path, task, notify=plan_changed)
                             continue
-                        print(f"  [no-op claim with no read evidence twice; "
-                              f"marking it failed -- "
-                              f"{'stopping' if stop_on_fail else 'continuing'}]",
-                              file=sys.stderr)
+                        print("  [conditional repair satisfied by fresh green "
+                              "test evidence; marking it done]", file=sys.stderr)
                         workspace.log_event(
-                            root, "no-op claim lacked requirement evidence on "
-                                  "retry; marking failed", "ERROR")
-                        failed += 1
-                        if stop_on_fail:
-                            break
-                        _svc.mark_failed(plan_path, task, notify=plan_changed)
-                        continue
-                    print("  [model reports the task is already complete; "
-                          "marking it done]", file=sys.stderr)
-                    workspace.log_event(root, "task already complete (no-op)")
+                            root, "conditional repair complete (fresh green "
+                                  "test evidence)")
+                    else:
+                        from .. import verify as verify_mod
+                        tracker = getattr(agent, "requirements", None)
+                        edit_reqs = [r for r in (tracker or ()) if r.is_edit]
+                        read_states = (verify_mod.REQ_READ, verify_mod.REQ_EDITED,
+                                       verify_mod.REQ_VERIFIED, verify_mod.REQ_REPORTED)
+                        if (task != _REMEDIATION_TITLE and edit_reqs
+                                and not any(r.state in read_states for r in edit_reqs)):
+                            tries = retried.get(task, 0)
+                            if tries < _MAX_TASK_RETRIES:
+                                retried[task] = tries + 1
+                                retry_note[:] = [_NOOP_EVIDENCE_RETRY_NOTE]
+                                print("  [no-op claim with no read evidence -- "
+                                      "retrying it once]", file=sys.stderr)
+                                workspace.log_event(
+                                    root, "no-op claim lacked requirement evidence; "
+                                          "retrying once", "WARN")
+                                continue
+                            print(f"  [no-op claim with no read evidence twice; "
+                                  f"marking it failed -- "
+                                  f"{'stopping' if stop_on_fail else 'continuing'}]",
+                                  file=sys.stderr)
+                            workspace.log_event(
+                                root, "no-op claim lacked requirement evidence on "
+                                      "retry; marking failed", "ERROR")
+                            failed += 1
+                            if stop_on_fail:
+                                break
+                            _svc.mark_failed(plan_path, task, notify=plan_changed)
+                            continue
+                        print("  [model reports the task is already complete; "
+                              "marking it done]", file=sys.stderr)
+                        workspace.log_event(root, "task already complete (no-op)")
                     if task == _REMEDIATION_TITLE and pending_check:
                         # The repair refused to edit: remember that for the check
                         # that retries next.
@@ -1725,6 +1795,7 @@ class RunCoordinator:
                             break
                     repair_attempt = _advance_attempt()
                     repair_agent = Agent(idx, client, cfg)
+                    bind_agent_attempt(repair_agent, cfg, repair_attempt)
                     if adaptive_on and hasattr(repair_agent, "carry_evidence_from"):
                         repair_agent.carry_evidence_from(agent)
                     print(f"  [verification failed; asking the model to fix it "
@@ -2194,6 +2265,8 @@ _svc.register("_capture_frontend_baseline", _capture_frontend_baseline)
 _svc.register("_capture_lang_baseline", _capture_lang_baseline)
 _svc.register("_capture_static_baseline", _capture_static_baseline)
 _svc.register("_clip_report", _clip_report)
+_svc.register("_conditional_repair_miss", _conditional_repair_miss)
+_svc.register("_conditional_repair_satisfied", _conditional_repair_satisfied)
 _svc.register("_declares_incomplete", _declares_incomplete)
 _svc.register("_emit_run_cancelled", _emit_run_cancelled)
 _svc.register("_environment_blocker_reason", _environment_blocker_reason)
@@ -2204,6 +2277,7 @@ _svc.register("_failure_score", _failure_score)
 _svc.register("_fire", _fire)
 _svc.register("_frontend_enabled", _frontend_enabled)
 _svc.register("_injected_lessons", _injected_lessons)
+_svc.register("_is_conditional_repair_task", _is_conditional_repair_task)
 _svc.register("_is_investigation_task", _is_investigation_task)
 _svc.register("_is_noop", _is_noop)
 _svc.register("_is_noop_verify_item", _is_noop_verify_item)

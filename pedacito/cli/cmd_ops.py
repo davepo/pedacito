@@ -4,9 +4,13 @@
 from __future__ import annotations
 
 import contextlib
+from importlib import import_module as _import_module
 
-from . import common as _common  # noqa: F401
+# Import the submodule directly (not `from . import common`) so loading
+# cmd_ops first never hits the package __getattr__ lazy-runtime hook while the
+# runtime itself is still importing cmd_ops.
 from .common import *  # noqa: F401, F403
+_common = _import_module(".common", __package__)
 globals().update({key: value for key, value in vars(_common).items()
                   if not (key.startswith("__") and key.endswith("__"))})
 
@@ -1255,6 +1259,17 @@ def _cmd_agents(args) -> int:
     json_out = bool(getattr(args, "json", False))
     state_dir = getattr(args, "state_dir", None)
     checked_dir = daemon_mod.state_dir_path(state_dir)
+
+    def transport_error(payload):
+        error = payload.get("error") or payload.get("detail") or "daemon request failed"
+        if json_out:
+            print(json.dumps({"ok": False, **payload, "error": error}, default=str))
+        elif error == "daemon not running":
+            print(f"daemon not running (state dir: {checked_dir})", file=sys.stderr)
+        else:
+            print(f"{action}: daemon request failed: {error}", file=sys.stderr)
+        return 1
+
     if action == "list":
         info = daemon_mod.read_daemon_info(state_dir)
         if info is None:
@@ -1268,6 +1283,8 @@ def _cmd_agents(args) -> int:
             return 0
         code, body = daemon_mod.daemon_request(
             "GET", "/v1/sessions", state_dir=state_dir, timeout=3.0)
+        if code == 0:
+            return transport_error(body)
         sessions = (body.get("sessions") or []) if code == 200 else []
         # `--channels` narrows the list to sessions using the named relay
         # channels (empty = show every live session).
@@ -1298,40 +1315,75 @@ def _cmd_agents(args) -> int:
             print(f"{ws.get('session_id')}  {ws.get('state')}  "
                   f"{ws.get('root')}{extra}{rinfo}  {task}")
         return 0
+    resolved = None
     if not sid:
-        print(f"usage: pedacito agents {action} SESSION_ID", file=sys.stderr)
-        return 2
+        # WP08: explicit identity OR an unambiguous workspace match.  A
+        # daemon attach never silently falls back to a local session.
+        if action not in ("attach", "status", "diff", "steer", "queue-next",
+                          "pause", "resume", "cancel", "branch", "compare",
+                          "retry", "revise-hunk", "update-criteria"):
+            print(f"usage: pedacito agents {action} SESSION_ID", file=sys.stderr)
+            return 2
+        raw_root = (getattr(args, "root", None)
+                    or getattr(args, "project", None))
+        root_val = (Path(str(raw_root)).expanduser().resolve()
+                    if raw_root else Path.cwd().resolve())
+        code, resolved = daemon_mod.resolve_session(
+            "", root=root_val, state_dir=state_dir,
+            client_id=("cli" if action == "attach" else ""),
+            timeout=3.0)
+        if code == 0:
+            return transport_error(resolved)
+        if code != 200 or not resolved.get("session_id"):
+            err = (resolved.get("error") or resolved.get("detail")
+                   or f"could not resolve workspace {root_val}")
+            if json_out:
+                print(json.dumps(resolved, default=str))
+            else:
+                print(f"{action}: {err}", file=sys.stderr)
+            return 1
+        sid = str(resolved["session_id"])
+        if action == "attach":
+            if json_out:
+                print(json.dumps(resolved, default=str))
+            else:
+                print(_session_summary(resolved))
+            return 0
     code = 0
     body: dict = {}
     if action == "attach":
+        attach_body: dict = {"session_id": sid, "client_id": "cli"}
+        raw_root = (getattr(args, "root", None)
+                    or getattr(args, "project", None))
+        if raw_root:
+            attach_body["root"] = str(Path(str(raw_root)).expanduser().resolve())
         code, body = daemon_mod.daemon_request(
-            "POST", "/v1/sessions",
-            {"session_id": sid, "client_id": "cli"}, state_dir=state_dir,
-            timeout=3.0)
-    elif action == "steer":
-        message = str(getattr(args, "message", "") or "").strip()
-        if not message:
-            print("usage: pedacito agents steer SESSION_ID --message TEXT",
-                  file=sys.stderr)
-            return 2
-        code, body = daemon_mod.daemon_request(
-            "POST", f"/v1/sessions/{sid}/steer",
-            {"message": message}, state_dir=state_dir, timeout=3.0)
-    elif action == "cancel":
-        code, body = daemon_mod.daemon_request(
-            "POST", f"/v1/sessions/{sid}/cancel", {}, state_dir=state_dir,
+            "POST", "/v1/sessions", attach_body, state_dir=state_dir,
             timeout=3.0)
     elif action == "diff":
         code, body = daemon_mod.daemon_request(
             "GET", f"/v1/sessions/{sid}/diff", state_dir=state_dir,
             timeout=3.0)
     else:
-        print(f"unknown agents action: {action}", file=sys.stderr)
-        return 2
+        from .. import control_ui
+        try:
+            if resolved and resolved.get("control"):
+                code, body = 200, resolved
+            else:
+                code, body = control_ui.command_context(
+                    sid, action, state_dir=state_dir)
+            if code == 200 and action != "status":
+                request = control_ui.command(
+                    body["control"], action, getattr(args, "message", "") or "",
+                    command_id=getattr(args, "command_id", ""))
+                if getattr(args, "expected_version", ""):
+                    request["expected_version"] = args.expected_version
+                code, body = control_ui.remote(sid, request, state_dir=state_dir)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
     if code == 0:
-        print(f"daemon not running (state dir: {checked_dir})",
-              file=sys.stderr)
-        return 1
+        return transport_error(body)
     if json_out:
         print(json.dumps(body, default=str))
     elif action == "attach":
@@ -1342,6 +1394,11 @@ def _cmd_agents(args) -> int:
                   file=sys.stderr)
     elif action == "diff":
         print(body.get("diff", "") or "(no diff)")
+    elif action == "status" and body.get("control"):
+        print(control_ui.describe(body["control"]))
+    elif body.get("status"):
+        print(f"{action} {sid}: {body['status']} · {body['detail']} "
+              f"({body['command_id']})")
     elif body.get("ok"):
         print(f"{action} {sid}: ok")
     else:

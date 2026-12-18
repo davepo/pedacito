@@ -378,8 +378,16 @@ def _next_seq() -> int:
 
 
 def _untracked_files(root: Path) -> list[str]:
+    """Untracked files ``carry_over`` copies into a new worktree.
+
+    Pedacito's own bookkeeping never counts as user work (same rule as
+    :func:`dirty_files` / :func:`capture_dirty_baseline`): a previous
+    session's ``.pedacito/worktrees/`` checkout must never be carried into a
+    new staging area -- in the parallel fan-in that is another worker's
+    isolated area, not the user's tree."""
     out = _git(root, ["ls-files", "--others", "--exclude-standard"])
-    return [ln for ln in out.splitlines() if ln.strip()]
+    return [ln for ln in out.splitlines()
+            if ln.strip() and not _is_state_path(ln.strip())]
 
 
 # ---------------------------------------------------------------------------
@@ -731,7 +739,10 @@ def create_session_worktree(
             _apply_patch(dest, carried_diff)
             for rel in carried_untracked:
                 src = repo / rel
-                if not src.exists():
+                if not src.is_file():
+                    # A collapsed nested-repo boundary (git lists it as one
+                    # directory entry): never carryable as a single file, and
+                    # never Pedacito bookkeeping -- skip it, never crash.
                     continue
                 dst = dest / rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
@@ -849,8 +860,10 @@ def remove_recorded_worktree(
     worktree_path: Path | str,
     *,
     force: bool = False,
+    active_session_ids: set[str] | None = None,
+    state_dir: Path | str | None = None,
 ) -> tuple[bool, str]:
-    """Evaluate a recorded worktree for removal (safety checks only).
+    """Safely reclaim a recorded Pedacito-owned worktree when provably orphaned.
 
     Performs the containment and ownership checks any removal MUST satisfy:
 
@@ -859,14 +872,12 @@ def remove_recorded_worktree(
     * the worktree must carry Pedacito's ownership marker
       (``.pedacito/sessions_state/<session_id>/``).
 
-    Removal itself is **refused**: authorising a deletion requires an
-    authoritative cross-process ownership/liveness proof for this precise
-    worktree/session (that every session and OS process was enumerated and
-    none owns it). No such mechanism exists in this release, and a
-    caller-supplied session set is not proof -- so this function never removes
-    anything and never calls a global ``git worktree prune`` (which could touch
-    unrelated registrations). Returns ``(False, reason)``.
-    """
+    Removal requires an authoritative liveness proof for every owning session:
+    a readable ``owner.pid`` record whose process is no longer alive, and a
+    session id that is not in ``active_session_ids``/live daemon/live GUI
+    registries. A worktree with no owner record, a live owner, or a dirty tree
+    (unless ``force=True``) is refused. Never calls a global
+    ``git worktree prune`` for unrelated registrations."""
     from . import security
     try:
         repo = _root(root)
@@ -900,12 +911,56 @@ def remove_recorded_worktree(
     sids = _session_ids_of(resolved)
     if not sids:
         return False, "worktree has no Pedacito ownership marker; refusing"
+    if resolved.parent != resolved_base:
+        return False, ("worktree path is not a direct child of "
+                       ".pedacito/worktrees/; refusing to touch it")
 
-    # No authoritative cross-process ownership/liveness proof is available in
-    # this release to prove this precise worktree is orphaned. Refuse rather
-    # than falsely claim orphan status.
-    return False, ("no authoritative cross-process ownership/liveness proof is "
-                   "available for this worktree/session; refusing cleanup")
+    active = set(str(s) for s in (active_session_ids or ()))
+    active |= _daemon_live_session_ids(state_dir)
+    active |= _gui_live_session_ids()
+    if any(s in active for s in sids):
+        return False, ("authoritative liveness check: session is active; "
+                       "refusing cleanup")
+
+    for sid in sids:
+        owner_file = (resolved / ".pedacito" / "sessions_state" / sid
+                      / "owner.pid")
+        try:
+            payload = json.loads(owner_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False, (
+                "no authoritative cross-process ownership/liveness proof is "
+                "available for this worktree/session (missing owner.pid); "
+                "refusing cleanup")
+        if not isinstance(payload, dict):
+            return False, (
+                "no authoritative cross-process ownership/liveness proof is "
+                "available for this worktree/session (invalid owner.pid); "
+                "refusing cleanup")
+        try:
+            pid = int(payload.get("pid") or 0)
+        except (TypeError, ValueError):
+            pid = 0
+        if pid <= 0:
+            return False, (
+                "no authoritative cross-process ownership/liveness proof is "
+                "available for this worktree/session (invalid pid); "
+                "refusing cleanup")
+        if is_pid_alive(pid):
+            return False, (
+                f"authoritative liveness check: owner process {pid} for "
+                f"{sid} is still alive; refusing cleanup")
+
+    if not force and _dirty_in_worktree(resolved):
+        return False, (f"worktree '{resolved.name}' has uncommitted changes; "
+                       "pass force=True to discard and remove")
+    try:
+        name = resolved.relative_to(resolved_base).as_posix()
+        ok, detail = delete_worktree_safe(repo, name, force=force,
+                                          delete_branch=True)
+        return bool(ok), str(detail)
+    except Exception as exc:
+        return False, f"could not remove worktree: {type(exc).__name__}: {exc}"
 
 
 # ---------------------------------------------------------------------------
@@ -1442,3 +1497,136 @@ def prune_orphaned_worktrees(
 
     return OrphanPruneResult(dry_run, tuple(removed), tuple(skipped_active),
                              tuple(skipped_dirty), tuple(skipped_unsafe))
+
+
+@dataclass(frozen=True)
+class WorktreeRecoveryReport:
+    """Safe startup/recovery reclamation of abandoned Pedacito resources."""
+
+    removed: tuple[str, ...] = ()
+    skipped_active: tuple[str, ...] = ()
+    skipped_dirty: tuple[str, ...] = ()
+    skipped_unsafe: tuple[str, ...] = ()
+    orphaned_sessions: tuple[str, ...] = ()
+    removed_branches: tuple[str, ...] = ()
+
+
+def recover_abandoned_worktrees(
+    root: Path | str,
+    *,
+    active_session_ids: set[str] | None = None,
+    state_dir: Path | str | None = None,
+    dry_run: bool = False,
+    force: bool = False,
+) -> WorktreeRecoveryReport:
+    """Reclaim abandoned Pedacito-owned worktrees on startup/recovery.
+
+    Only worktrees carrying Pedacito's ownership marker are considered. Live
+    sessions (explicit set, live daemon, live in-process GUI), live ``owner.pid``
+    processes, and dirty worktrees (unless ``force``) are preserved. Worktrees
+    without the marker (unrelated/manual worktrees) are never touched. The
+    report also names the orphaned session ids so the caller can reconcile
+    their abandoned model leases."""
+    from . import security
+
+    repo = _root(root)
+    base = repo / ".pedacito" / "worktrees"
+
+    def _empty() -> WorktreeRecoveryReport:
+        return WorktreeRecoveryReport()
+
+    if base.is_symlink() or security.is_junction_or_reparse(base):
+        return WorktreeRecoveryReport(skipped_unsafe=(str(base),))
+    try:
+        resolved_repo = repo.resolve()
+        resolved_base = base.resolve()
+    except OSError:
+        return WorktreeRecoveryReport(skipped_unsafe=(str(base),))
+    if not resolved_base.is_relative_to(resolved_repo):
+        return WorktreeRecoveryReport(skipped_unsafe=(str(base),))
+    if not base.is_dir():
+        return _empty()
+
+    live = set(str(s) for s in (active_session_ids or ()))
+    live |= _daemon_live_session_ids(state_dir)
+    live |= _gui_live_session_ids()
+
+    removed: list[str] = []
+    skipped_active: list[str] = []
+    skipped_dirty: list[str] = []
+    skipped_unsafe: list[str] = []
+    orphaned_sessions: list[str] = []
+    removed_branches: list[str] = []
+
+    for wt_dir in sorted(base.iterdir()):
+        name = wt_dir.name
+        if not wt_dir.is_dir():
+            continue
+        if wt_dir.is_symlink() or security.is_junction_or_reparse(wt_dir):
+            skipped_unsafe.append(name)
+            continue
+        try:
+            resolved = wt_dir.resolve()
+        except OSError:
+            skipped_unsafe.append(name)
+            continue
+        if not resolved.is_relative_to(resolved_base):
+            skipped_unsafe.append(name)
+            continue
+        sids = _session_ids_of(wt_dir)
+        if not sids:
+            skipped_unsafe.append(name)
+            continue
+        active = any(s in live for s in sids) or any(
+            _owner_pid_alive(wt_dir, s) for s in sids)
+        if active:
+            skipped_active.append(name)
+            continue
+        # Safety proof: every owning session needs a readable owner.pid naming
+        # a provably dead process. Missing/corrupt owner metadata is not proof
+        # of abandonment and is left untouched.
+        proven_dead = True
+        for sid in sids:
+            owner_file = (wt_dir / ".pedacito" / "sessions_state" / sid
+                          / "owner.pid")
+            try:
+                payload = json.loads(owner_file.read_text(encoding="utf-8"))
+                pid = int(payload.get("pid") or 0)
+            except (OSError, ValueError, TypeError, AttributeError):
+                proven_dead = False
+                break
+            if pid <= 0 or is_pid_alive(pid):
+                proven_dead = False
+                break
+        if not proven_dead:
+            skipped_unsafe.append(name)
+            continue
+        # All owning sessions are provably inactive. Record them for lease
+        # reconciliation even when a dirty worktree itself is preserved.
+        for sid in sids:
+            if sid not in orphaned_sessions:
+                orphaned_sessions.append(sid)
+        if not force and _dirty_in_worktree(wt_dir):
+            skipped_dirty.append(name)
+            continue
+        if dry_run:
+            removed.append(name)
+            continue
+        branch = _worktree_branch(wt_dir)
+        ok, _ = delete_worktree_safe(repo, name, force=force,
+                                     delete_branch=True)
+        if ok:
+            removed.append(name)
+            if branch:
+                removed_branches.append(branch)
+        else:
+            skipped_dirty.append(name)
+
+    return WorktreeRecoveryReport(
+        tuple(removed), tuple(skipped_active), tuple(skipped_dirty),
+        tuple(skipped_unsafe), tuple(orphaned_sessions),
+        tuple(removed_branches))
+
+
+reclaim_abandoned_worktrees = recover_abandoned_worktrees
+recover_orphaned_worktrees = recover_abandoned_worktrees

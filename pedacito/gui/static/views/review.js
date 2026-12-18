@@ -8,8 +8,40 @@ import { ArtifactsPane } from './artifacts.js';
 import { handleTablistKeyDown } from './workspace.js';
 
 function hselOf(rel) {
+  if (S.sel[rel] === false) return [];
   const v = S.hsel[rel];
   return Array.isArray(v) ? v : null;
+}
+
+function reviewSelection(review, file) {
+  if (!file || file.source || !review.partial_ok) return null;
+  if (review.pending) return hselOf(file.rel);
+  return file.accepted_hunks ?? review.accepted_hunks?.[file.rel] ?? null;
+}
+
+// Mirror review.reconstruct_from_hunks on the packed diff. Folded lines are
+// real rows; only the skip marker is synthetic. Keep the hunk header even
+// when an unchecked insertion contributes no rows, so it can be reselected.
+function selectedDiff(diff, selection) {
+  if (!diff || selection === null) return diff;
+  const selected = new Set(selection);
+  const lines = [];
+  let added = 0, removed = 0;
+  const rows = diff.rows.map((row) => {
+    if (row[0] === 'skip') return row;
+    let [kind, , before, , after] = row;
+    if (!selected.has(row[8])) {
+      if (kind === 'insert') return ['omit', ...row.slice(1)];
+      kind = 'equal';
+      after = before;
+    }
+    if (kind === 'replace' || kind === 'insert') added++;
+    if (kind === 'replace' || kind === 'delete') removed++;
+    if (kind !== 'delete') lines.push(after);
+    return [kind, row[1], before, kind === 'delete' ? null : lines.length, after,
+      row[5], row[6], row[7], row[8]];
+  });
+  return { ...diff, rows, after: lines.join('\n'), added, removed };
 }
 
 
@@ -578,25 +610,23 @@ function loadReview(force) {
 }
 
 
+let diffRequest = 0;
 function loadDiffFile(rel) {
   if (!S.review) return;
+  const request = ++diffRequest;
   const rid = S.review.id;
   S.diffRel = rel; S.diff = null; S.ui.folds = {};
   emit();
   PDC.api('/api/review/file?id=' + rid + '&rel=' + encodeURIComponent(rel)).then((d) => {
+    if (request !== diffRequest || S.review?.id !== rid || S.diffRel !== rel) return;
     S.diff = d._status === 200 ? d : null;
     if (S.diff && S.review && S.review.id === rid) {
       reanchorFileComments(rid, rel, S.diff);
     }
     if (S.editAfterLoad) {                // the \u270E on a file-strip row
       S.editAfterLoad = false;
-      if (S.diff) {
-        S.ui.editDraft = { rid, rel, baseAfter: S.diff.after || '', text: S.diff.after || '' };
-        S.ui.editError = '';
-        S.editing = true;
-      } else {
-        S.editing = false;
-      }
+      S.editing = false;
+      if (S.diff) toggleEdit();
     }
     emit();
   });
@@ -787,13 +817,19 @@ function discardEdit() {
 function toggleEdit() {
   if (!S.review || !S.diff || S.ui.editSaving) return;
   if (!S.editing) {
-    const baseAfter = S.diff.after || '';
+    const selection = hselOf(S.diffRel);
+    const baseAfter = selectedDiff(S.diff, selection).after || '';
+    if (selection !== null && baseAfter.includes('[REDACTED]')) {
+      PDC.toast('Cannot edit a redacted partial preview. Select all hunks to edit the proposal.', true);
+      return;
+    }
     S.ui.editDraft = { rid: S.review.id, rel: S.diffRel, baseAfter, text: baseAfter };
     S.ui.editError = '';
     S.editing = true;
     emit();
     return;
   }
+  if (!hasUnsavedEditDraft()) { discardEdit(); return; }
   saveEdit();
 }
 
@@ -1251,6 +1287,34 @@ function openGitDialog() {
 
 function openCheckpointsDialog() {
   const body = h('div', { class: 'cp-dialog' });
+  const root = S.status.root;
+  const tr = key => PDC.t('gui.tools.' + key);
+  const result = h('div', { role: 'status', style: 'white-space:pre-wrap;overflow-wrap:anywhere' });
+  async function selectiveUndo(rid, head) {
+    const request = { root, head, selective: true, root_task_id: rid };
+    const explain = j => {
+      const conflicts = (j.conflicts || []).map(c => [c.path, c.code, c.detail].filter(Boolean).join(': '));
+      result.textContent = [j.ok ? PDC.t('common.ok') : tr('refused'), j.detail, j.code,
+        ...conflicts, j.hint, ...(j.restored || []), ...(j.deleted || [])].filter(Boolean).join('\n');
+    };
+    try {
+      let prompt = tr('lastRun');
+      if (rid) {
+        const preview = await PDC.api('/api/undo', request);
+        if (!preview.ok) { explain(preview); return; }
+        prompt = [tr('undoTask'), rid, ...(preview.would_change || [])].join('\n');
+      }
+      if (!await PDC.confirm(prompt, PDC.t('gui.cp.revert'), true)) return;
+      const j = await PDC.api('/api/undo', { ...request, apply: true });
+      explain(j);
+      if (j.ok) {
+        refreshState();
+        await fetchCheckpoints();
+        selected = S.cp.head_id;
+        loadDiff();
+      }
+    } catch { result.textContent = PDC.t('errors.connection_failed'); }
+  }
   let selected = S.cp.head_id || '';
   let against = 'parent';
   let diff = null;
@@ -1326,6 +1390,11 @@ function openCheckpointsDialog() {
     if (!selected || !S.cp.items.some((c) => c.id === selected)) {
       selected = S.cp.head_id || S.cp.items[S.cp.items.length - 1].id;
     }
+    const head = S.cp.head_id;
+    body.append(h('div', { class: 'cp-actions', style: 'flex-wrap:wrap' },
+      h('button', { text: tr('lastRun'), onclick: () => selectiveUndo('', head) }),
+      cp?.root_task_id ? h('button', { text: tr('undoTask') + ': ' + cp.root_task_id,
+        onclick: () => selectiveUndo(cp.root_task_id, head) }) : null), result);
     const list = h('div', { class: 'cp-list' });
     S.cp.items.forEach((item) => {
       const node = h('button', {
@@ -1832,7 +1901,10 @@ function DiffPane() {
   const foldSig = Object.keys(S.ui.folds).filter((k) => k.startsWith(S.diffRel + '#')).join('|');
   const pending = !!(R && R.pending);
   const canSelect = !!(pending && R.partial_ok);
-  const hselSig = JSON.stringify(pending ? hselOf(S.diffRel) : (R && R.accepted_hunks && R.accepted_hunks[S.diffRel]));
+  const currentFile = R?.files.find((f) => f.rel === S.diffRel);
+  const hsel = reviewSelection(R, currentFile);
+  const hselSig = JSON.stringify(hsel);
+  const preview = useMemo(() => selectedDiff(D, hsel), [D, hselSig]);
   const openHC = S.ui.openHunkComment || null;
   const fileComments = (R && fileCommentList(R.id, S.diffRel)) || [];
   const commentSig = JSON.stringify([openHC, fileComments.map((c) => [c.id, c.hunkIndex, c.stale, c.text, c.revToken])]);
@@ -1840,14 +1912,8 @@ function DiffPane() {
   const staleComments = allComments.filter((c) => c.stale);
   const { oldRows, newRows, uniRows } = useMemo(() => {
     const oldR = [], newR = [], uniR = [];
-    const rows = (D && D.rows) || [];
+    const rows = preview?.rows || [];
     const hunks = (D && D.hunks) || [];
-    const hsel = pending ? hselOf(S.diffRel) : (() => {
-      const f = (R && R.files || []).find((x) => x.rel === S.diffRel);
-      if (f && Array.isArray(f.accepted_hunks)) return f.accepted_hunks;
-      const ah = (R && R.accepted_hunks) || {};
-      return Array.isArray(ah[S.diffRel]) ? ah[S.diffRel] : null;
-    })();
     let lastHunk = -1;
     rows.forEach((r, i) => {
       const key = 'r' + i;
@@ -1882,7 +1948,7 @@ function DiffPane() {
         const mkH = (off) => html`<div key=${key + off} class=${'hunk-head' + (!hOn ? ' off' : '')}
                                        data-hunk=${h.index} data-pane=${off}>
           ${canSelect ? html`<input type="checkbox" class="hunk-chk" data-hunk=${h.index}
-            checked=${hOn} disabled=${!!S.ui.reviewBusy}
+            checked=${hOn} disabled=${!!S.ui.reviewBusy || S.editing}
             aria-label=${PDC.t('gui.diff.hunk', { n: h.index + 1 }, 'Hunk ' + (h.index + 1))}
             title=${PDC.t('gui.diff.hunk_title', null, 'accept this hunk only')}
             onChange=${(e) => toggleHunk(S.diffRel, h.index, e.target.checked)} />` : null}
@@ -1897,7 +1963,8 @@ function DiffPane() {
                 ? '\uD83D\uDCAC ' + PDC.t('gui.diff.edit_comment', null, 'Comment')
                 : '+ ' + PDC.t('gui.diff.add_comment', null, 'Comment')}
             </button>` : null}
-          <span class="tally"><span class="a">+${h.added}</span> <span class="r">\u2212${h.removed}</span></span>
+          ${hOn ? html`<span class="tally"><span class="a">+${h.added}</span> <span class="r">\u2212${h.removed}</span></span>`
+            : html`<span class="tally">Excluded</span>`}
         </div>`;
         oldR.push(mkH('a')); newR.push(mkH('b')); uniR.push(mkH('u'));
         if (pending && (isEditingCmt || savedCmt.trim())) {
@@ -1922,6 +1989,7 @@ function DiffPane() {
           uniR.push(mkCmtBox('u'));
         }
       }
+      if (r[0] === 'omit') return;
       const kind = r[0], show = !r[7] || S.ui.folds[S.diffRel + '#' + r[7]] === true;
       if (kind === 'equal') {
         oldR.push(codeLine('equal', r[1], r[2], show, key));
@@ -1943,7 +2011,7 @@ function DiffPane() {
       }
     });
     return { oldRows: oldR, newRows: newR, uniRows: uniR };
-  }, [D, S.diffRel, foldSig, hselSig, canSelect, commentSig, S.ui.reviewBusy]);
+  }, [preview, S.diffRel, foldSig, canSelect, commentSig, S.ui.reviewBusy, S.editing]);
 
   if (!R) {
     return html`
@@ -1959,16 +2027,16 @@ function DiffPane() {
     const hs = hselOf(f.rel);
     return hs === null || hs.length > 0;
   }).length : editable.length;
-  const acceptLabel = !R.partial_ok || nSel === editable.length
+  const partial = editable.some((f) => S.sel[f.rel] !== false && hselOf(f.rel) !== null);
+  const acceptLabel = partial ? 'Accept selection' : !R.partial_ok || nSel === editable.length
     ? (editable.length > 1 ? PDC.t('gui.diff.accept_all', null, 'Accept all') : PDC.t('gui.diff.accept', null, 'Accept'))
     : PDC.t('gui.diff.accept_n_of_m', { n: nSel, m: editable.length }, 'Accept ' + nSel + ' of ' + editable.length);
   const partialHunkSummary = (() => {
     let acc = 0, tot = 0, anyPartial = false;
-    const ah = R.accepted_hunks || {};
     editable.forEach((f) => {
       const hs = f.hunks || [];
       if (!hs.length) return;
-      const sel = pending ? hselOf(f.rel) : (Array.isArray(f.accepted_hunks) ? f.accepted_hunks : (Array.isArray(ah[f.rel]) ? ah[f.rel] : null));
+      const sel = reviewSelection(R, f);
       tot += hs.length;
       if (sel !== null) {
         acc += sel.length;
@@ -1981,7 +2049,7 @@ function DiffPane() {
   })();
   const copyTargetText = () => {
     if (!D) return;
-    const txt = S.editing ? (editBox.current ? editBox.current.value : activeDraft) : (D.after || '');
+    const txt = S.editing ? (editBox.current ? editBox.current.value : activeDraft) : preview.after;
     copyText(String(txt || ''));
   };
   return html`
@@ -2005,7 +2073,7 @@ function DiffPane() {
                   title=${PDC.t('gui.popout.diff', null, 'Pop out Diff Review')}
                   onClick=${() => PDC.popout('diff', 'Diff Review')}>\u2B08</button>
           ${pending ? html`
-            <button class="small" id="editBtn" hidden=${!R.partial_ok} disabled=${!!S.ui.reviewBusy || !!S.ui.editSaving}
+            <button class="small" id="editBtn" hidden=${!R.partial_ok || currentFile?.source} disabled=${!!S.ui.reviewBusy || !!S.ui.editSaving}
                     title=${PDC.t('gui.diff.edit_title', null, 'edit the proposed code for the selected file by hand before accepting')}
                     onClick=${toggleEdit}>${S.ui.editSaving
                       ? PDC.t('gui.diff.saving', null, PDC.lang === 'es' ? 'Guardando\u2026' : 'Saving\u2026')
@@ -2092,7 +2160,7 @@ function DiffPane() {
           <div key=${f.rel} class=${'fileitem' + (f.rel === S.diffRel ? ' on' : '') + (f.source ? ' source' : '')}
                title=${f.message || ''} onClick=${() => switchDiffFile(f.rel, false)}>
             ${pending && R.partial_ok && !f.source ? html`
-              <input type="checkbox" checked=${S.sel[f.rel] !== false} disabled=${!!S.ui.reviewBusy} title="include in Accept"
+              <input type="checkbox" checked=${S.sel[f.rel] !== false} disabled=${!!S.ui.reviewBusy || S.editing} title="include in Accept"
                      ref=${(el) => { if (el) { const hs = hselOf(f.rel); el.indeterminate = S.sel[f.rel] !== false && hs !== null && hs.length > 0; } }}
                      onclick=${(e) => e.stopPropagation()}
                      onchange=${(e) => toggleFileSel(f.rel, e.target.checked)} />` : null}
@@ -2102,15 +2170,10 @@ function DiffPane() {
             ${f.edited ? html`<span class="muted">(edited)</span>` : null}
             ${(() => {
               const hs = f.hunks || [];
-              if (!hs.length) return null;
-              const ah = R.accepted_hunks || {};
-              const sel = pending ? hselOf(f.rel) : (Array.isArray(f.accepted_hunks) ? f.accepted_hunks : (Array.isArray(ah[f.rel]) ? ah[f.rel] : null));
-              if (sel !== null && sel.length > 0 && sel.length < hs.length) {
-                return html`<span class="muted small-text">(accepted ${sel.length} of ${hs.length} hunks)</span>`;
-              }
-              return null;
+              const sel = reviewSelection(R, f);
+              if (sel === null) return html`<span class="a">+${f.added}</span><span class="r">\u2212${f.removed}</span>`;
+              return html`<span class="muted small-text">(${pending ? 'selected' : 'accepted'} ${sel.length} of ${hs.length} hunks)</span>`;
             })()}
-            <span class="a">+${f.added}</span><span class="r">\u2212${f.removed}</span>
             ${pending && !f.source && R.partial_ok ? html`
               <button class="fedit" title="edit this file's proposed code" disabled=${!!S.ui.reviewBusy || !!S.ui.editSaving}
                       onClick=${(e) => {
@@ -2125,7 +2188,7 @@ function DiffPane() {
             <div class="pane-head">
               <bdi dir="auto">${S.diffRel}</bdi>
               <span class="row" style="gap:8px;align-items:center">
-                <span>\u2212${D.removed} / +${D.added} lines</span>
+                <span>\u2212${preview.removed} / +${preview.added} lines</span>
                 <button type="button" class="ghost small" id="copyTargetBtn"
                         title=${PDC.t('gui.diff.copy_target_title', null, PDC.lang === 'es' ? 'Copiar texto actualizado del archivo' : 'Copy updated file text')}
                         onClick=${copyTargetText}>${PDC.t('gui.msg.copy', null, 'Copy')}</button>
@@ -2149,14 +2212,14 @@ function DiffPane() {
         </div>` : html`
         <div id="panes">
           <div class="pane">
-            <div class="pane-head"><span>Old code</span><span>\u2212${D.removed} lines</span></div>
+            <div class="pane-head"><span>Old code</span><span>\u2212${preview.removed} lines</span></div>
             <div class="code" ref=${oldRef}>${oldRows}</div>
           </div>
           <div class="pane">
             <div class="pane-head">
               <span>Updated code</span>
               <span class="row" style="gap:8px;align-items:center">
-                <span>+${D.added} lines</span>
+                <span>+${preview.added} lines</span>
                 <button type="button" class="ghost small" id="copyTargetBtn"
                         title=${PDC.t('gui.diff.copy_target_title', null, PDC.lang === 'es' ? 'Copiar texto actualizado del archivo' : 'Copy updated file text')}
                         onClick=${copyTargetText}>${PDC.t('gui.msg.copy', null, 'Copy')}</button>

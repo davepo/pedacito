@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pedacito import campaign_cockpit as cockpit
 from pedacito import campaign_journal as cjournal
-from pedacito import checkpoints, config as config_mod, journal, processes, watcher
+from pedacito import checkpoints, config as config_mod, journal, processes, scheduler, watcher
 from pedacito import worktree as worktree_mod
 from pedacito.config import Config
 from test_gui import gui  # noqa: F401,E402  (shared real HTTP GUI fixture)
@@ -283,6 +283,8 @@ def test_restore_checkpoint_reopens_completed_campaign_for_resume(tmp_path):
 def test_watch_once_carries_newly_edited_dirty_git_tree(tmp_path, monkeypatch):
     root = _repo(tmp_path / "proj")
     monkeypatch.setattr(config_mod, "USER_STATE_DIR", tmp_path / "state")
+    monkeypatch.setattr(scheduler.sandbox, "enforce_unattended_gate",
+                        lambda *a, **k: None)
     cfg = Config()
     cfg.log_events = False
     cfg.log_sessions = False
@@ -350,6 +352,12 @@ def test_cli_serve_survives_exit_under_bwrap_and_stops_cleanly(tmp_path):
             sys.executable, "-u", "-c", code]
     env = dict(os.environ)
     env["PEDACITO_CHECK_FOR_UPDATES"] = "false"
+    # A dev checkout runs without an installed package: make
+    # `python -m pedacito` resolvable from the temp cwd (CI installs the
+    # package, so the extra PYTHONPATH prefix is harmless there).
+    repo = str(Path(__file__).resolve().parents[1])
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in (repo, env.get("PYTHONPATH", "")) if p)
     proc = subprocess.run(argv, cwd=str(tmp_path), env=env,
                           capture_output=True, text=True, encoding="utf-8",
                           timeout=30)

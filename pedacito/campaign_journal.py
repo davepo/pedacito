@@ -61,6 +61,11 @@ __all__ = [
     "BudgetCheck",
     "CampaignJournal",
     "CampaignJournalError",
+    "HunkRevisionError",
+    "RouteRejectedError",
+    "StaleApprovalError",
+    "diff_criteria_versions",
+    "diff_plan_versions",
     "CampaignLedger",
     "HandoffReport",
     "PostCampaignPipeline",
@@ -119,6 +124,18 @@ class SelfHostingGuardError(CampaignJournalError):
 
 class ProtectedBranchError(CampaignJournalError):
     """A post-WP stage attempted to push or merge to ``main``/``master``."""
+
+
+class RouteRejectedError(CampaignJournalError, ValueError):
+    """An explicit retry named an unavailable or unauthorized route."""
+
+
+class StaleApprovalError(CampaignJournalError, ValueError):
+    """An approval was resolved against a superseded identity/version."""
+
+
+class HunkRevisionError(CampaignJournalError, ValueError):
+    """A hunk revision named a stale/unknown base revision."""
 
 
 # --------------------------------------------------------------------------- #
@@ -205,6 +222,14 @@ def _coerce_wp_status(value: Any) -> str:
     from .campaign import WP_STATUSES
 
     return _coerce_status(value, WP_STATUSES, "pending")
+
+
+def _coerce_root_task(value: Any) -> Any:
+    """Lazily normalize a root-task record so campaign_journal stays import-light."""
+    from .session_store import RootTaskRecord
+    if isinstance(value, RootTaskRecord):
+        return value
+    return RootTaskRecord.from_dict(value)
 
 
 def _scrub_obj(value: Any) -> Any:
@@ -468,6 +493,195 @@ def _wp_data(wp: Any, existing: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- #
+# WP-9316 (Slice 16B): versioned state helpers (criteria, plan, hunks)
+# --------------------------------------------------------------------------- #
+
+class _VersionList(list):
+    """A list that is also callable (``journal.plan_versions()``)."""
+
+    def __call__(self):
+        import copy as _copy
+        return [_copy.deepcopy(v) for v in self]
+
+
+class _RevisionResult(dict):
+    @property
+    def ok(self) -> bool:
+        return bool(self.get("ok"))
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
+def _state_digest(value: Any) -> str:
+    import hashlib as _hashlib
+    blob = json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+    return _hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+
+
+def _norm_criteria(value: Any) -> list[Any]:
+    import copy as _copy
+    if value is None:
+        return []
+    if isinstance(value, (str, dict)):
+        value = [value]
+    out: list[Any] = []
+    for idx, item in enumerate(value, 1):
+        if isinstance(item, dict):
+            row = _copy.deepcopy(item)
+            text = (row.get("text") or row.get("criterion")
+                    or row.get("description") or row.get("name")
+                    or row.get("requirement") or "")
+            row.setdefault("text", str(text or ""))
+            row.setdefault("id", row.get("req_id")
+                           or row.get("requirement_id") or f"C{idx}")
+            out.append(row)
+        else:
+            text = str(item or "").strip()
+            if text:
+                out.append(text)
+    return out
+
+
+def _criterion_text(item: Any) -> str:
+    if isinstance(item, dict):
+        return str(item.get("text") or item.get("criterion")
+                   or item.get("description") or item.get("name")
+                   or item.get("requirement") or "").strip()
+    return str(item or "").strip()
+
+
+def _criterion_id(item: Any, idx: int = 0) -> str:
+    if isinstance(item, dict):
+        for key in ("id", "req_id", "requirement_id", "key", "name"):
+            if item.get(key) not in (None, ""):
+                return f"{key}:{item.get(key)}"
+    text = _criterion_text(item)
+    return "text:" + text if text else f"idx:{idx}"
+
+
+def diff_criteria_versions(old: Any, new: Any) -> dict[str, Any]:
+    import copy as _copy
+    import difflib
+    old_n = _norm_criteria(old)
+    new_n = _norm_criteria(new)
+    old_map = {_criterion_id(v, i): v for i, v in enumerate(old_n, 1)}
+    new_map = {_criterion_id(v, i): v for i, v in enumerate(new_n, 1)}
+    added = [new_map[k] for k in new_map if k not in old_map]
+    removed = [old_map[k] for k in old_map if k not in new_map]
+    changed = []
+    unchanged = []
+    for key, val in new_map.items():
+        if key not in old_map:
+            continue
+        if old_map[key] != val:
+            changed.append({"id": key, "old": _copy.deepcopy(old_map[key]),
+                            "new": _copy.deepcopy(val),
+                            "old_text": _criterion_text(old_map[key]),
+                            "new_text": _criterion_text(val)})
+        else:
+            unchanged.append(_copy.deepcopy(val))
+    diff = "".join(difflib.unified_diff(
+        [f"- {_criterion_text(old_map[k])}\n" for k in old_map],
+        [f"+ {_criterion_text(new_map[k])}\n" for k in new_map],
+        fromfile="criteria-old", tofile="criteria-new"))
+    return {
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+        "unchanged": unchanged,
+        "diff": diff,
+        "unified_diff": diff,
+        "changed_any": bool(added or removed or changed),
+        "old_digest": _state_digest(old_n),
+        "new_digest": _state_digest(new_n),
+    }
+
+
+def _plan_payload(plan: Any) -> dict[str, Any]:
+    import copy as _copy
+    if plan is None:
+        return {}
+    if hasattr(plan, "to_dict") and callable(plan.to_dict):
+        return _copy.deepcopy(plan.to_dict())
+    if isinstance(plan, dict):
+        return _copy.deepcopy(plan)
+    return {}
+
+
+def diff_plan_versions(old_plan: Any, new_plan: Any) -> dict[str, Any]:
+    """Structured + unified diff between two plan versions (dict or plan)."""
+    import copy as _copy
+    import difflib
+    old = _plan_payload(old_plan)
+    new = _plan_payload(new_plan)
+    old_wps = {str(w.get("wp_id") or w.get("id") or ""): w
+               for w in (old.get("work_packages") or [])
+               if isinstance(w, dict)}
+    new_wps = {str(w.get("wp_id") or w.get("id") or ""): w
+               for w in (new.get("work_packages") or [])
+               if isinstance(w, dict)}
+    added = [new_wps[k] for k in new_wps if k not in old_wps]
+    removed = [old_wps[k] for k in old_wps if k not in new_wps]
+    changed_wps: dict[str, dict[str, Any]] = {}
+    changes: list[dict[str, Any]] = []
+    for wid, wp_new in new_wps.items():
+        if wid not in old_wps:
+            continue
+        wp_old = old_wps[wid]
+        fields = {}
+        for key in sorted(set(wp_old) | set(wp_new)):
+            if wp_old.get(key) != wp_new.get(key):
+                fields[key] = {"old": _copy.deepcopy(wp_old.get(key)),
+                               "new": _copy.deepcopy(wp_new.get(key))}
+        if fields:
+            changed_wps[wid] = fields
+            changes.append({"kind": "wp_changed", "wp_id": wid,
+                            "fields": fields})
+    for wp in added:
+        changes.append({"kind": "wp_added",
+                        "wp_id": str(wp.get("wp_id") or wp.get("id") or "")})
+    for wp in removed:
+        changes.append({"kind": "wp_removed",
+                        "wp_id": str(wp.get("wp_id") or wp.get("id") or "")})
+    top_changed = {}
+    for key in ("goal", "is_git", "use_worktrees", "approved", "max_cost",
+                "max_minutes", "mutex_locks", "metadata", "thinking_policy"):
+        if old.get(key) != new.get(key):
+            top_changed[key] = {"old": _copy.deepcopy(old.get(key)),
+                                "new": _copy.deepcopy(new.get(key))}
+            changes.append({"kind": "plan_changed", "field": key,
+                            "old": _copy.deepcopy(old.get(key)),
+                            "new": _copy.deepcopy(new.get(key))})
+    old_lines = [ln + "\n" for ln in json.dumps(
+        old, sort_keys=True, ensure_ascii=False, indent=2, default=str
+    ).splitlines()]
+    new_lines = [ln + "\n" for ln in json.dumps(
+        new, sort_keys=True, ensure_ascii=False, indent=2, default=str
+    ).splitlines()]
+    diff = "".join(difflib.unified_diff(
+        old_lines, new_lines, fromfile="plan-old", tofile="plan-new"))
+    return {
+        "added_wps": [str(w.get("wp_id") or w.get("id") or "")
+                      for w in added],
+        "removed_wps": [str(w.get("wp_id") or w.get("id") or "")
+                        for w in removed],
+        "changed_wps": changed_wps,
+        "added": added,
+        "removed": removed,
+        "top_level_changes": top_changed,
+        "changes": changes,
+        "goal_changed": old.get("goal") != new.get("goal"),
+        "changed": bool(changes or old != new),
+        "changed_any": bool(changes or old != new),
+        "diff": diff,
+        "unified_diff": diff,
+        "old_digest": _state_digest(old),
+        "new_digest": _state_digest(new),
+    }
+
+
+# --------------------------------------------------------------------------- #
 # ledger + budget
 # --------------------------------------------------------------------------- #
 
@@ -549,6 +763,15 @@ class CampaignJournal:
         ledger: CampaignLedger | None = None,
         wp_records: dict[str, dict[str, Any]] | None = None,
         takeover_wp_id: str = "",
+        root_task: Any = None,
+        control: dict[str, Any] | None = None,
+        plan_versions: Any = None,
+        criteria: Any = None,
+        criteria_versions: Any = None,
+        criteria_version: int = 0,
+        plan_version: int = 0,
+        attempts: Any = None,
+        hunks: Any = None,
     ) -> None:
         self.project_root = Path(project_root).expanduser().resolve()
         self.campaign_id = _safe_campaign_id(campaign_id)
@@ -560,8 +783,705 @@ class CampaignJournal:
         self.takeover_wp_id = str(takeover_wp_id or "")
         self.wp_records: dict[str, dict[str, Any]] = {
             str(k): dict(v) for k, v in (wp_records or {}).items()}
+        self.root_task = _coerce_root_task(root_task)
+        if not self.root_task.root_task_id:
+            self.root_task.root_task_id = self.campaign_id
+        # WP-9316: durable log of serialized control commands (steer/pause/
+        # resume/cancel/queue_next) and their outcomes, keyed by command_id so a
+        # duplicate ack survives a restart. Stored as plain dicts.
+        self.control: dict[str, dict[str, Any]] = {
+            str(k): dict(v) for k, v in (control or {}).items()
+            if isinstance(v, dict)}
+        # WP-9316 (Slice 16B): versioned plan/criteria state, attempts and
+        # append-only hunk revisions all live behind the same journal contract.
+        self.plan_versions: _VersionList = _VersionList()
+        if criteria is None and self.plan is not None:
+            meta = getattr(self.plan, "metadata", None) or {}
+            criteria = (getattr(self.plan, "criteria", None)
+                        or (meta.get("criteria") if isinstance(meta, dict)
+                            else None)
+                        or (meta.get("acceptance_criteria")
+                            if isinstance(meta, dict) else None))
+        self.criteria: list[Any] = _norm_criteria(criteria)
+        self.criteria_versions: _VersionList = _VersionList()
+        self.criteria_version: int = 0
+        self.plan_version: int = 0
+        self.attempts: list[dict[str, Any]] = []
+        self.hunks: dict[str, list[dict[str, Any]]] = {}
+        if isinstance(plan_versions, (list, tuple)) and plan_versions:
+            for entry in plan_versions:
+                if isinstance(entry, dict):
+                    self.plan_versions.append(dict(entry))
+            if self.plan_versions:
+                self.plan_version = max(
+                    int(v.get("version") or i + 1)
+                    for i, v in enumerate(self.plan_versions))
+                last = self.plan_versions[-1]
+                if self.plan is None and isinstance(
+                        last.get("plan") or last.get("content"), dict):
+                    raw_plan = last.get("plan") or last.get("content")
+                    if raw_plan.get("campaign_id"):
+                        try:
+                            from .campaign import CampaignPlan
+                            self.plan = CampaignPlan.from_dict(raw_plan)
+                        except Exception:  # noqa: BLE001
+                            pass
+        elif self.plan is not None:
+            self._record_plan_version(self.plan, note="initial", version=1)
+        if plan_version:
+            try:
+                self.plan_version = max(self.plan_version, int(plan_version))
+            except (TypeError, ValueError):
+                pass
+        if isinstance(criteria_versions, (list, tuple)) and criteria_versions:
+            for entry in criteria_versions:
+                if isinstance(entry, dict):
+                    self.criteria_versions.append(dict(entry))
+            if self.criteria_versions:
+                self.criteria_version = max(
+                    int(v.get("version") or i + 1)
+                    for i, v in enumerate(self.criteria_versions))
+                last = self.criteria_versions[-1]
+                loaded = last.get("criteria", last.get("content"))
+                if loaded is not None and criteria is None:
+                    self.criteria = _norm_criteria(loaded)
+        elif self.criteria:
+            self._record_criteria_version(
+                self.criteria, note="initial", version=1)
+        if criteria_version:
+            try:
+                self.criteria_version = max(self.criteria_version,
+                                            int(criteria_version))
+            except (TypeError, ValueError):
+                pass
+        if isinstance(attempts, (list, tuple)):
+            self.attempts = [dict(a) for a in attempts
+                             if isinstance(a, dict)]
+        if isinstance(hunks, dict):
+            self.hunks = {
+                str(k): [dict(r) for r in v if isinstance(r, dict)]
+                for k, v in hunks.items() if isinstance(v, list)}
+        self._sync_root_task_versions()
         self._sync_ledger_budget()
         self._rebuild_wp_records()
+
+    def _sync_root_task_versions(self) -> None:
+        if self.root_task is None:
+            return
+        self.root_task.criteria = [
+            __import__("copy").deepcopy(v) for v in self.criteria]
+        self.root_task.criteria_versions = [
+            __import__("copy").deepcopy(v) for v in self.criteria_versions]
+        self.root_task.plan_versions = [
+            __import__("copy").deepcopy(v) for v in self.plan_versions]
+        self.root_task.criteria_version = int(self.criteria_version or 0)
+        self.root_task.plan_version = int(self.plan_version or 0)
+
+    def _record_plan_version(self, plan: Any, *, note: str = "",
+                             actor: str = "", version: int | None = None
+                             ) -> dict[str, Any]:
+        import copy as _copy
+        payload = _plan_payload(plan)
+        next_v = (int(version) if version is not None
+                  else int(self.plan_version or 0) + 1)
+        entry = {
+            "version": next_v,
+            "parent_version": max(0, next_v - 1),
+            "campaign_id": str(payload.get("campaign_id")
+                               or self.campaign_id),
+            "plan": _copy.deepcopy(payload),
+            "content": _copy.deepcopy(payload),
+            "digest": _state_digest(payload),
+            "note": str(note or ""),
+            "actor": str(actor or ""),
+            "created_at": _now_iso(),
+        }
+        for i, existing in enumerate(self.plan_versions):
+            if int(existing.get("version") or 0) == next_v:
+                self.plan_versions[i] = entry
+                break
+        else:
+            self.plan_versions.append(entry)
+        self.plan_version = max(int(self.plan_version or 0), next_v)
+        self._sync_root_task_versions()
+        return _copy.deepcopy(entry)
+
+    def record_plan_version(self, plan: Any = None, *, note: str = "",
+                            actor: str = "") -> dict[str, Any]:
+        if plan is None:
+            plan = self.plan
+        return self._record_plan_version(plan, note=note, actor=actor)
+
+    def update_plan(self, plan: Any, *, note: str = "", actor: str = "",
+                    version: int | None = None) -> dict[str, Any]:
+        """Adopt a changed plan and append a diffable version (history kept)."""
+        self.plan = plan
+        if plan is not None and hasattr(plan, "work_packages"):
+            for wp in getattr(plan, "work_packages", []) or []:
+                self.record_wp(wp)
+            self._sync_ledger_budget()
+        entry = self._record_plan_version(
+            plan, note=note, actor=actor, version=version)
+        self._rebuild_wp_records()
+        return entry
+
+    set_plan = update_plan
+    record_plan_change = update_plan
+    change_plan = update_plan
+
+    def list_plan_versions(self) -> list[dict[str, Any]]:
+        import copy as _copy
+        return [_copy.deepcopy(v) for v in self.plan_versions]
+
+    plan_history = list_plan_versions
+
+    @property
+    def current_plan_version(self) -> int:
+        return int(self.plan_version or 0)
+
+    latest_plan_version = current_plan_version
+
+    def get_plan_version_entry(self, version: Any = None
+                               ) -> dict[str, Any] | None:
+        import copy as _copy
+        if version is None:
+            version = self.plan_version
+        try:
+            want = int(version)
+        except (TypeError, ValueError):
+            want = None
+        for entry in self.plan_versions:
+            if want is not None and int(entry.get("version") or 0) == want:
+                return _copy.deepcopy(entry)
+        return None
+
+    def get_plan_version(self, version: Any = None) -> dict[str, Any]:
+        entry = self.get_plan_version_entry(version)
+        if entry is None:
+            return {}
+        payload = entry.get("plan", entry.get("content"))
+        return dict(payload) if isinstance(payload, dict) else {}
+
+    def plan_at_version(self, version: Any = None):
+        payload = self.get_plan_version(version)
+        if not payload:
+            return None
+        try:
+            from .campaign import CampaignPlan
+            return CampaignPlan.from_dict(payload)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def diff_plan_versions(self, from_version: Any = None,
+                           to_version: Any = None, **kwargs: Any
+                           ) -> dict[str, Any]:
+        if "v1" in kwargs:
+            from_version = kwargs["v1"]
+        if "v2" in kwargs:
+            to_version = kwargs["v2"]
+        if from_version is None and to_version is None:
+            versions = list(self.plan_versions)
+            if len(versions) >= 2:
+                from_version = versions[-2].get("version")
+                to_version = versions[-1].get("version")
+            else:
+                from_version = to_version = self.plan_version
+        if to_version is None:
+            to_version = self.plan_version
+        def _resolve(v: Any) -> Any:
+            if isinstance(v, dict):
+                return v.get("plan", v.get("content", v))
+            if hasattr(v, "to_dict"):
+                return v
+            return self.get_plan_version(v)
+        old = _resolve(from_version)
+        new = _resolve(to_version)
+        out = diff_plan_versions(old, new)
+        if not isinstance(from_version, (dict, list))                 and not hasattr(from_version, "to_dict"):
+            out["from_version"] = from_version
+        if not isinstance(to_version, (dict, list))                 and not hasattr(to_version, "to_dict"):
+            out["to_version"] = to_version
+        return out
+
+    diff_plans = diff_plan_versions
+    plan_diff = diff_plan_versions
+
+    def revert_plan(self, version: Any, *, note: str = "",
+                    actor: str = "") -> dict[str, Any]:
+        payload = self.get_plan_version(version)
+        if not payload:
+            raise CampaignJournalError(
+                f"no plan version {version!r} in campaign {self.campaign_id}")
+        try:
+            from .campaign import CampaignPlan
+            plan = CampaignPlan.from_dict(payload)
+        except Exception as exc:  # noqa: BLE001
+            raise CampaignJournalError(
+                f"plan version {version!r} cannot be loaded: {exc}") from exc
+        return self.update_plan(
+            plan, note=note or f"revert to plan version {version}",
+            actor=actor)
+
+    # -- versioned criteria ------------------------------------------------
+    def _record_criteria_version(self, criteria: Any, *, note: str = "",
+                                 actor: str = "",
+                                 version: int | None = None
+                                 ) -> dict[str, Any]:
+        import copy as _copy
+        content = _norm_criteria(criteria)
+        next_v = (int(version) if version is not None
+                  else int(self.criteria_version or 0) + 1)
+        entry = {
+            "version": next_v,
+            "parent_version": max(0, next_v - 1),
+            "criteria": _copy.deepcopy(content),
+            "content": _copy.deepcopy(content),
+            "digest": _state_digest(content),
+            "note": str(note or ""),
+            "actor": str(actor or ""),
+            "created_at": _now_iso(),
+        }
+        for i, existing in enumerate(self.criteria_versions):
+            if int(existing.get("version") or 0) == next_v:
+                self.criteria_versions[i] = entry
+                break
+        else:
+            self.criteria_versions.append(entry)
+        self.criteria_version = max(int(self.criteria_version or 0), next_v)
+        self.criteria = _copy.deepcopy(content)
+        self._sync_root_task_versions()
+        return _copy.deepcopy(entry)
+
+    def update_criteria(self, criteria: Any, *, note: str = "",
+                        actor: str = "", version: int | None = None
+                        ) -> dict[str, Any]:
+        """Append a new criteria version; earlier versions stay diffable."""
+        entry = self._record_criteria_version(
+            criteria, note=note, actor=actor, version=version)
+        self._sync_root_task_versions()
+        return entry
+
+    record_criteria = update_criteria
+    set_criteria = update_criteria
+    record_criteria_version = update_criteria
+    record_criteria_change = update_criteria
+    change_criteria = update_criteria
+
+    def list_criteria_versions(self) -> list[dict[str, Any]]:
+        import copy as _copy
+        return [_copy.deepcopy(v) for v in self.criteria_versions]
+
+    criteria_history = list_criteria_versions
+
+    @property
+    def current_criteria_version(self) -> int:
+        return int(self.criteria_version or 0)
+
+    latest_criteria_version = current_criteria_version
+
+    def get_criteria_version_entry(self, version: Any = None
+                                   ) -> dict[str, Any] | None:
+        import copy as _copy
+        if version is None:
+            version = self.criteria_version
+        try:
+            want = int(version)
+        except (TypeError, ValueError):
+            want = None
+        for entry in self.criteria_versions:
+            if want is not None and int(entry.get("version") or 0) == want:
+                return _copy.deepcopy(entry)
+        return None
+
+    def get_criteria_version(self, version: Any = None) -> list[Any]:
+        import copy as _copy
+        entry = self.get_criteria_version_entry(version)
+        if entry is None:
+            return []
+        content = entry.get("criteria", entry.get("content"))
+        return _copy.deepcopy(content if isinstance(content, list) else [])
+
+    criteria_at_version = get_criteria_version
+
+    def diff_criteria_versions(self, from_version: Any = None,
+                               to_version: Any = None,
+                               **kwargs: Any) -> dict[str, Any]:
+        if "v1" in kwargs:
+            from_version = kwargs["v1"]
+        if "v2" in kwargs:
+            to_version = kwargs["v2"]
+        if from_version is None and to_version is None:
+            versions = list(self.criteria_versions)
+            if len(versions) >= 2:
+                from_version = versions[-2].get("version")
+                to_version = versions[-1].get("version")
+            else:
+                from_version = to_version = self.criteria_version
+        if to_version is None:
+            to_version = self.criteria_version
+        def _resolve(v: Any) -> Any:
+            if isinstance(v, list):
+                return v
+            if isinstance(v, dict):
+                return v.get("criteria", v.get("content", []))
+            return self.get_criteria_version(v)
+        old = _resolve(from_version)
+        new = _resolve(to_version)
+        out = diff_criteria_versions(old, new)
+        if not isinstance(from_version, (list, dict)):
+            out["from_version"] = from_version
+        if not isinstance(to_version, (list, dict)):
+            out["to_version"] = to_version
+        return out
+
+    diff_criteria = diff_criteria_versions
+    criteria_diff = diff_criteria_versions
+
+    def revert_criteria(self, version: Any, *, note: str = "",
+                        actor: str = "") -> dict[str, Any]:
+        content = self.get_criteria_version(version)
+        return self.update_criteria(
+            content, note=note or f"revert to criteria version {version}",
+            actor=actor)
+
+    # -- explicit retries & attempt comparison -----------------------------
+    def record_attempt(self, wp_id: str, *, attempt_id: Any = None,
+                       model: str = "", strategy: str = "",
+                       checkpoint_id: str = "", revision: Any = None,
+                       status: str = "", outcome: str = "", patch: str = "",
+                       hunk_revisions: Any = None,
+                       metadata: dict | None = None,
+                       **extra: Any) -> dict[str, Any]:
+        import copy as _copy
+        wid = str(wp_id or "")
+        existing_numbers = [
+            int(a.get("attempt_number") or 0)
+            for a in self.attempts if str(a.get("wp_id") or "") == wid]
+        next_number = max(existing_numbers or [0]) + 1
+        aid = attempt_id if attempt_id not in (None, "") else f"{wid}#{next_number}"
+        entry = {
+            "attempt_id": str(aid),
+            "wp_id": wid,
+            "attempt_number": next_number,
+            "model": str(model or ""),
+            "strategy": str(strategy or ""),
+            "checkpoint_id": str(checkpoint_id or ""),
+            "revision": _copy.deepcopy(revision),
+            "plan_version": int(self.plan_version or 0),
+            "criteria_version": int(self.criteria_version or 0),
+            "status": str(status or ""),
+            "outcome": str(outcome or ""),
+            "patch": str(patch or ""),
+            "hunk_revisions": _copy.deepcopy(hunk_revisions or []),
+            "metadata": dict(metadata or {}),
+            "created_at": _now_iso(),
+            "history_preserved": True,
+        }
+        entry.update(_copy.deepcopy(extra))
+        self.attempts.append(entry)
+        return _copy.deepcopy(entry)
+
+    def list_attempts(self, wp_id: str = "") -> list[dict[str, Any]]:
+        import copy as _copy
+        wid = str(wp_id or "")
+        return [_copy.deepcopy(a) for a in self.attempts
+                if not wid or str(a.get("wp_id") or "") == wid]
+
+    def _resolve_attempt(self, attempt: Any) -> dict[str, Any] | None:
+        if isinstance(attempt, dict):
+            return attempt
+        if attempt is None:
+            return None
+        key = str(attempt)
+        for row in self.attempts:
+            if str(row.get("attempt_id") or "") == key:
+                return row
+        try:
+            num = int(attempt)
+        except (TypeError, ValueError):
+            num = None
+        if num is not None:
+            matches = [r for r in self.attempts
+                       if int(r.get("attempt_number") or 0) == num]
+            if len(matches) == 1:
+                return matches[0]
+            if 0 <= num < len(self.attempts):
+                return self.attempts[num]
+        return None
+
+    def get_attempt(self, attempt: Any) -> dict[str, Any] | None:
+        import copy as _copy
+        row = self._resolve_attempt(attempt)
+        return _copy.deepcopy(row) if row is not None else None
+
+    def compare_attempts(self, attempt_a: Any, attempt_b: Any
+                         ) -> dict[str, Any]:
+        import copy as _copy
+        import difflib
+        a = self._resolve_attempt(attempt_a)
+        b = self._resolve_attempt(attempt_b)
+        if a is None or b is None:
+            missing = ("a" if a is None else "b")
+            return {"ok": False, "error": f"unknown attempt {missing}",
+                    "attempt_a": _copy.deepcopy(a or {}),
+                    "attempt_b": _copy.deepcopy(b or {})}
+        a = _copy.deepcopy(a)
+        b = _copy.deepcopy(b)
+        keys = sorted(set(a) | set(b))
+        differences: dict[str, Any] = {}
+        for key in keys:
+            if key in ("created_at",):
+                continue
+            if a.get(key) != b.get(key):
+                differences[key] = {"a": _copy.deepcopy(a.get(key)),
+                                    "b": _copy.deepcopy(b.get(key))}
+        old_text = str(a.get("patch") or a.get("outcome") or "")
+        new_text = str(b.get("patch") or b.get("outcome") or "")
+        diff = "".join(difflib.unified_diff(
+            old_text.splitlines(keepends=True),
+            new_text.splitlines(keepends=True),
+            fromfile=f"attempt-{a.get('attempt_id', 'a')}",
+            tofile=f"attempt-{b.get('attempt_id', 'b')}"))
+        return {
+            "ok": True,
+            "attempt_a": a,
+            "attempt_b": b,
+            "a": a,
+            "b": b,
+            "same_model": a.get("model") == b.get("model"),
+            "same_strategy": a.get("strategy") == b.get("strategy"),
+            "same_checkpoint": (
+                a.get("checkpoint_id") == b.get("checkpoint_id")),
+            "same_outcome": a.get("outcome") == b.get("outcome"),
+            "changed": bool(differences),
+            "differences": differences,
+            "diff": diff,
+            "fields": {key: {"a": a.get(key), "b": b.get(key)}
+                       for key in keys if key != "created_at"},
+        }
+
+    def retry_attempt(self, wp_id: str, *, model: str = "",
+                      strategy: str = "", route: Any = None,
+                      checkpoint_id: str = "", revision: Any = None,
+                      available_routes: Any = None,
+                      authorized_routes: Any = None,
+                      unauthorized_routes: Any = None,
+                      route_available: Any = None,
+                      route_authorized: Any = None,
+                      metadata: dict | None = None,
+                      **extra: Any) -> dict[str, Any]:
+        """Explicit model/strategy retry that appends a new attempt only.
+
+        Prior attempt rows are never modified.  An unavailable or unauthorized
+        route raises :class:`RouteRejectedError` (also a ``ValueError``).
+        """
+        from . import steering
+        if not model and not strategy and route is None:
+            raise RouteRejectedError(
+                "explicit retry requires a model or strategy route")
+        ok, reason = steering.validate_route(
+            route, model=model, strategy=strategy,
+            available_routes=available_routes,
+            authorized_routes=authorized_routes,
+            unauthorized_routes=unauthorized_routes,
+            route_available=route_available,
+            route_authorized=route_authorized)
+        if not ok:
+            raise RouteRejectedError(reason)
+        wid = str(wp_id or "")
+        prior = [a for a in self.attempts
+                 if str(a.get("wp_id") or "") == wid]
+        parent_id = str(prior[-1].get("attempt_id") or "") if prior else ""
+        # build via record_attempt so the new row gets the next number, then
+        # add retry provenance without touching the parent row.
+        entry = self.record_attempt(
+            wid, model=model, strategy=strategy,
+            checkpoint_id=checkpoint_id, revision=revision,
+            status="queued", metadata=metadata, **extra)
+        entry["retry_of"] = parent_id
+        entry["explicit"] = True
+        entry["route"] = (dict(route) if isinstance(route, dict) else route)
+        entry["parent_attempt_id"] = parent_id
+        # update the just-appended copy in place (the only mutable entry is
+        # this brand-new row; existing history was not touched)
+        for i in range(len(self.attempts) - 1, -1, -1):
+            if self.attempts[i].get("attempt_id") == entry["attempt_id"]:
+                self.attempts[i] = entry
+                break
+        return entry
+
+    retry = retry_attempt
+
+    # -- hunk revisions ----------------------------------------------------
+    def record_hunk(self, hunk_id: str, *, file: str = "",
+                    before: str = "", after: str = "",
+                    requirement_id: str = "",
+                    metadata: dict | None = None) -> _RevisionResult:
+        import copy as _copy
+        hid = str(hunk_id or "").strip()
+        if not hid:
+            return _RevisionResult(ok=False, status="rejected",
+                                   reason="missing_hunk_id")
+        rows = self.hunks.setdefault(hid, [])
+        if rows:
+            return self.revise_hunk(
+                hid, before=before, after=after, file=file,
+                base_revision=len(rows), requirement_id=requirement_id,
+                metadata=metadata)
+        entry = {
+            "hunk_id": hid,
+            "revision": 1,
+            "base_revision": 0,
+            "file": str(file or ""),
+            "before": str(before or ""),
+            "after": str(after or ""),
+            "original": str(before or ""),
+            "revised": str(after or ""),
+            "requirement_id": str(requirement_id or ""),
+            "status": "recorded",
+            "created_at": _now_iso(),
+            "metadata": _copy.deepcopy(metadata or {}),
+        }
+        rows.append(entry)
+        out = _RevisionResult(_copy.deepcopy(entry))
+        out.update(ok=True, status="recorded")
+        return out
+
+    def revise_hunk(self, hunk_id: str, *, before: str | None = None,
+                    after: str | None = None, original: str | None = None,
+                    revised: str | None = None, file: str = "",
+                    base_revision: int | None = None,
+                    reason: str = "", requirement_id: str = "",
+                    metadata: dict | None = None,
+                    strict: bool = False) -> _RevisionResult:
+        import copy as _copy
+        hid = str(hunk_id or "").strip()
+        rows = self.hunks.setdefault(hid, [])
+        current = len(rows)
+        if base_revision is None and current:
+            base_revision = current
+        if base_revision is not None:
+            try:
+                base = int(base_revision)
+            except (TypeError, ValueError):
+                out = _RevisionResult(ok=False, status="rejected",
+                                      reason="malformed_hunk_revision",
+                                      hunk_id=hid, current_revision=current)
+                if strict:
+                    raise HunkRevisionError(str(out["reason"]))
+                return out
+            if base != current:
+                stale = base < current
+                out = _RevisionResult(
+                    ok=False, status="rejected",
+                    reason=("stale_hunk_revision" if stale
+                            else "unknown_hunk_revision"),
+                    hunk_id=hid, base_revision=base, revision=current)
+                if strict:
+                    raise HunkRevisionError(str(out["reason"]))
+                return out
+        new_before = (before if before is not None
+                      else original if original is not None
+                      else (rows[-1].get("after", "") if rows else ""))
+        new_after = (after if after is not None
+                     else revised if revised is not None
+                     else (rows[-1].get("after", "") if rows else ""))
+        entry = {
+            "hunk_id": hid,
+            "revision": current + 1,
+            "base_revision": current,
+            "file": str(file or (rows[-1].get("file", "") if rows else "")),
+            "before": str(new_before or ""),
+            "after": str(new_after or ""),
+            "original": str(new_before or ""),
+            "revised": str(new_after or ""),
+            "requirement_id": str(
+                requirement_id or (rows[-1].get("requirement_id", "")
+                                    if rows else "")),
+            "reason": str(reason or ""),
+            "status": "revised",
+            "created_at": _now_iso(),
+            "metadata": _copy.deepcopy(metadata or {}),
+        }
+        rows.append(entry)
+        out = _RevisionResult(_copy.deepcopy(entry))
+        out.update(ok=True, status="revised")
+        return out
+
+    record_hunk_revision = revise_hunk
+
+    def hunk_revisions(self, hunk_id: str = "") -> list[dict[str, Any]]:
+        import copy as _copy
+        if hunk_id:
+            return [_copy.deepcopy(r) for r in self.hunks.get(str(hunk_id), [])]
+        out: list[dict[str, Any]] = []
+        for rows in self.hunks.values():
+            out.extend(_copy.deepcopy(r) for r in rows)
+        return out
+
+    def current_hunk_revision(self, hunk_id: str) -> int:
+        return len(self.hunks.get(str(hunk_id), []))
+
+    def get_hunk_revision(self, hunk_id: str, revision: Any = None
+                          ) -> dict[str, Any] | None:
+        import copy as _copy
+        rows = self.hunks.get(str(hunk_id), [])
+        if not rows:
+            return None
+        if revision is None:
+            return _copy.deepcopy(rows[-1])
+        try:
+            want = int(revision)
+        except (TypeError, ValueError):
+            return None
+        for row in rows:
+            if int(row.get("revision") or 0) == want:
+                return _copy.deepcopy(row)
+        return None
+
+    def diff_hunk_revisions(self, hunk_id: str, rev_a: Any = None,
+                            rev_b: Any = None) -> dict[str, Any]:
+        import copy as _copy
+        import difflib
+        rows = self.hunks.get(str(hunk_id), [])
+        a = self.get_hunk_revision(hunk_id, rev_a) if rev_a is not None else (
+            _copy.deepcopy(rows[-2]) if len(rows) >= 2 else None)
+        b = self.get_hunk_revision(hunk_id, rev_b) if rev_b is not None else (
+            _copy.deepcopy(rows[-1]) if rows else None)
+        old_text = str((a or {}).get("after") or (a or {}).get("revised") or "")
+        new_text = str((b or {}).get("after") or (b or {}).get("revised") or "")
+        diff = "".join(difflib.unified_diff(
+            old_text.splitlines(keepends=True),
+            new_text.splitlines(keepends=True),
+            fromfile=f"{hunk_id}@{(a or {}).get('revision', '?')}",
+            tofile=f"{hunk_id}@{(b or {}).get('revision', '?')}"))
+        return {
+            "hunk_id": str(hunk_id),
+            "a": a,
+            "b": b,
+            "revision_a": (a or {}).get("revision"),
+            "revision_b": (b or {}).get("revision"),
+            "diff": diff,
+            "changed": old_text != new_text,
+        }
+
+    # -- approvals bound to current attempt / revision / versions ----------
+    def request_approval(self, item: Any) -> bool:
+        self._sync_root_task_versions()
+        return self.root_task.request_approval(item)
+
+    def resolve_approval(self, item_or_id: Any, decision: Any = None,
+                         *, attempt_id: Any = None,
+                         workspace_revision: Any = None,
+                         plan_version: Any = None,
+                         criteria_version: Any = None) -> bool:
+        self._sync_root_task_versions()
+        return self.root_task.resolve_approval(
+            item_or_id, decision, attempt_id=attempt_id,
+            workspace_revision=workspace_revision,
+            plan_version=plan_version, criteria_version=criteria_version)
+
+    approve = resolve_approval
 
     # ---------------------------------------------------------------- paths
     @property
@@ -595,11 +1515,18 @@ class CampaignJournal:
         return None
 
     # ------------------------------------------------------------- records
-    def sync_plan(self, plan: "CampaignPlan") -> None:
+    def sync_plan(self, plan: "CampaignPlan", *, note: str = "",
+                  actor: str = "", record_version: bool = True) -> None:
         """Adopt `plan` as the live plan and refresh the per-WP records."""
         self.plan = plan
         self._sync_ledger_budget()
         self._rebuild_wp_records()
+        if record_version and plan is not None:
+            payload = _plan_payload(plan)
+            last_digest = (self.plan_versions[-1].get("digest")
+                           if self.plan_versions else "")
+            if not self.plan_versions or last_digest != _state_digest(payload):
+                self._record_plan_version(plan, note=note, actor=actor)
 
     def record_wp(self, wp: Any, *, event: str = "") -> dict[str, Any]:
         """Record one WP's current state (status, ids, timestamps) in place.
@@ -732,6 +1659,67 @@ class CampaignJournal:
         return BudgetCheck(ok=False, exceeded=True,
                            reason="; ".join(reasons))
 
+    # ------------------------------------------------------------- root task
+    def set_root_task(self, root_task: Any) -> Any:
+        self.root_task = _coerce_root_task(root_task)
+        if not self.root_task.root_task_id:
+            self.root_task.root_task_id = self.campaign_id
+        return self.root_task
+
+    def get_root_task(self) -> Any:
+        return self.root_task
+
+    def update_root_task(self, patch: Any) -> Any:
+        """Merge a root-task snapshot/event idempotently into the journal."""
+        if isinstance(patch, dict) and (
+                "kind" in patch or "type" in patch) and "event_id" in patch:
+            self.root_task.apply_event(patch)
+        else:
+            self.root_task.merge(patch)
+        return self.root_task
+
+    def record_root_task_event(self, event: dict[str, Any]) -> bool:
+        return bool(self.root_task.apply_event(event))
+
+    # ------------------------------------------------- control command log
+    def record_control_command(self, command: Any, result: Any) -> bool:
+        """Persist one control command and its outcome (WP-9316).
+
+        Keyed by ``command_id`` so a repeated command updates the stored
+        outcome (e.g. a pending steer that later becomes applied, or a command
+        marked superseded) instead of duplicating it. Accepts
+        ``ControlCommand``/``ControlResult`` objects or plain dicts. Returns
+        ``False`` when the command carries no id (nothing to key on).
+        """
+        from . import steering as _steering
+        cmd = command if isinstance(command, _steering.ControlCommand) \
+            else _steering.ControlCommand.from_dict(command)
+        res = result if isinstance(result, _steering.ControlResult) \
+            else _steering.ControlResult.from_dict(result)
+        cid = str(cmd.command_id or "").strip()
+        if not cid:
+            return False
+        self.control[cid] = {
+            "command": cmd.to_dict(),
+            "result": res.to_dict(),
+            "seq": int(res.seq or 0),
+        }
+        return True
+
+    def control_log(self) -> list[dict[str, Any]]:
+        """The durable control commands, oldest-first by sequence number."""
+        rows = [dict(v) for v in self.control.values()]
+        rows.sort(key=lambda r: int(r.get("seq") or 0))
+        return rows
+
+    def get_control_result(self, command_id: str) -> dict[str, Any] | None:
+        cid = str(command_id or "").strip()
+        entry = self.control.get(cid)
+        if not isinstance(entry, dict):
+            return None
+        res = entry.get("result")
+        return dict(res) if isinstance(res, dict) else None
+
     # ------------------------------------------------------------- (de)serialise
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -744,6 +1732,15 @@ class CampaignJournal:
             "wp_records": {k: dict(v) for k, v in self.wp_records.items()},
             "ledger": self.ledger.to_dict(),
             "takeover_wp_id": self.takeover_wp_id,
+            "root_task": self.root_task.to_dict(),
+            "control": {k: dict(v) for k, v in self.control.items()},
+            "plan_versions": [dict(v) for v in self.plan_versions],
+            "criteria": list(self.criteria),
+            "criteria_versions": [dict(v) for v in self.criteria_versions],
+            "criteria_version": int(self.criteria_version),
+            "plan_version": int(self.plan_version),
+            "attempts": [dict(a) for a in self.attempts],
+            "hunks": {k: [dict(r) for r in v] for k, v in self.hunks.items()},
         }
 
     def save(self) -> None:
@@ -845,6 +1842,21 @@ def load_campaign_journal(project_root: Path | str,
         wp_records={str(k): dict(v) for k, v in (data.get("wp_records")
                                                   or {}).items()},
         takeover_wp_id=str(data.get("takeover_wp_id") or ""),
+        root_task=data.get("root_task"),
+        control=data.get("control") if isinstance(data.get("control"), dict)
+        else None,
+        plan_versions=(data.get("plan_versions")
+                       if isinstance(data.get("plan_versions"), list) else None),
+        criteria=data.get("criteria"),
+        criteria_versions=(data.get("criteria_versions")
+                           if isinstance(data.get("criteria_versions"), list)
+                           else None),
+        criteria_version=int(data.get("criteria_version") or 0),
+        plan_version=int(data.get("plan_version") or 0),
+        attempts=(data.get("attempts")
+                  if isinstance(data.get("attempts"), list) else None),
+        hunks=(data.get("hunks")
+               if isinstance(data.get("hunks"), dict) else None),
     )
     # B7: a paused campaign must never keep showing a WP as ``running``. A WP
     # that was mid-flight when the pause landed (or a hard kill) is demoted to
@@ -1231,6 +2243,41 @@ def _wp_usage(wp: Any) -> dict[str, Any]:
         micro = getattr(wp, "micro_facts", None) or {}
     usage = micro.get("_usage") if isinstance(micro, dict) else None
     return dict(usage) if isinstance(usage, dict) else {}
+
+
+def control_plane_for_journal(journal: CampaignJournal, **plane_kwargs: Any):
+    """Build a :class:`steering.ControlPlane` bound to a campaign journal.
+
+    The plane serialises and answers control commands (steer/pause/resume/
+    cancel/queue_next) against the journal's root-task identity, and persists
+    every command + outcome durably via ``journal.record_control_command`` so a
+    duplicate ack survives a restart. Any commands already in the journal are
+    re-seeded (without re-applying) so replays are idempotent.
+    """
+    from . import steering
+
+    root = journal.root_task
+    # G1/F3: the plane inherits the journal's current plan/criteria versions
+    # so seeded approvals and version gates stay consistent with the journal
+    # identity after a restart; explicit plane_kwargs still win.
+    plane_kwargs.setdefault(
+        "plan_version", int(getattr(journal, "plan_version", 0) or 1))
+    plane_kwargs.setdefault(
+        "criteria_version", int(getattr(journal, "criteria_version", 0) or 1))
+    plane = steering.ControlPlane(
+        root_task_id=str(getattr(root, "root_task_id", "")
+                         or journal.campaign_id),
+        attempt_id=int(getattr(root, "attempt_id", 1) or 1),
+        revision=getattr(root, "workspace_revision", None),
+        persist=lambda command, result: journal.record_control_command(
+            command, result),
+        **plane_kwargs)
+    for rec in journal.control_log():
+        command = rec.get("command")
+        result = rec.get("result")
+        if isinstance(command, dict) and isinstance(result, dict):
+            plane.seed_history(command, result)
+    return plane
 
 
 def make_journal_hook(journal: CampaignJournal) -> Callable[..., Any]:
@@ -1772,3 +2819,14 @@ class PostCampaignPipeline:
         report.dogfood_results = self._run_dogfood(root)
         self._run_ci(root, report)
         return report
+
+
+def __getattr__(name):
+    if name in (
+        "RootTaskRecord", "RootTaskState", "RootTask",
+        "root_task_from_dict", "root_task_to_dict", "objective_met",
+        "evaluate_objective_evidence",
+    ):
+        from . import session_store
+        return getattr(session_store, name)
+    raise AttributeError(name)

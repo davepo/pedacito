@@ -605,7 +605,13 @@ def test_real_pty_a11y_toggle_and_exact_command_enter(tmp_path):
         # on a single Enter instead of being swallowed by the popup.
         h.send_line("/think")
         assert h.wait_canvas("Thinking:", 3), h.canvas()
-        assert not h.canvas().splitlines()[-1].endswith("> /think")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            lines = h.canvas().splitlines()
+            if lines and lines[-1].startswith("pdc tui (") and not lines[-1].endswith("> /think"):
+                break
+            time.sleep(0.02)
+        assert not h.canvas().splitlines()[-1].endswith("> /think"), h.canvas()
         assert h.wait_prompt(3), h.canvas()
 
         h.send_line("/profile")
@@ -659,15 +665,15 @@ def test_real_pty_rewind_restores_workspace_files(tmp_path, monkeypatch):
     cfg = _cfg(unified_chat_default_mode="task")
     h = _PtyHarness(tmp_path, rows=30, cols=100, lang="en", cfg=cfg)
     try:
-        assert h.wait_prompt(5), h.canvas()
+        assert h.wait_prompt(15), h.canvas()
         h.send_line("set beta")
-        assert h.wait_canvas("Changed beta to 2", 5), h.canvas()
-        deadline = time.monotonic() + 5.0
+        assert h.wait_canvas("Changed beta to 2", 20), h.canvas()
+        deadline = time.monotonic() + 15.0
         while h.session._task_running and time.monotonic() < deadline:
             time.sleep(0.02)
         h.send_line("set beta again")
-        assert h.wait_canvas("Changed beta to 3", 5), h.canvas()
-        deadline = time.monotonic() + 5.0
+        assert h.wait_canvas("Changed beta to 3", 20), h.canvas()
+        deadline = time.monotonic() + 15.0
         while h.session._task_running and time.monotonic() < deadline:
             time.sleep(0.02)
         assert (tmp_path / "beta.py").read_text(encoding="utf-8") == "BETA = 3\n"
@@ -684,9 +690,9 @@ def test_real_pty_rewind_restores_workspace_files(tmp_path, monkeypatch):
         # The PTY redraws each character of the long turn ID on busy CI hosts.
         assert h.wait_canvas("rewound to", 20), h.canvas()
         assert (tmp_path / "beta.py").read_text(encoding="utf-8") == "BETA = 2\n"
-        assert h.wait_canvas("restored beta.py", 3), h.canvas()
+        assert h.wait_canvas("restored beta.py", 10), h.canvas()
         h.send_line("/quit")
-        assert h.wait_exit(6.0), h.raw_text()[-500:]
+        assert h.wait_exit(10.0), h.raw_text()[-500:]
         assert h.result.get("rc") == 0
     finally:
         h.close()

@@ -82,6 +82,68 @@ class CompactionResult:
     cache_breakpoints: tuple[int, ...]
 
 
+def _coerce_root_task(value: Any) -> Any:
+    """Normalize a RootTaskRecord/mapping without importing session_store at
+    module load time."""
+    if value is None:
+        return None
+    from .session_store import RootTaskRecord
+    if isinstance(value, RootTaskRecord):
+        return value
+    return RootTaskRecord.from_dict(value)
+
+
+def _root_task_has_content(value: Any) -> bool:
+    if value is None:
+        return False
+    rec = _coerce_root_task(value)
+    return bool(
+        rec.root_task_id or rec.objective or rec.objectives or rec.decisions
+        or rec.constraints or rec.remaining_work or rec.failing_checks
+        or rec.ownership or rec.pending_approvals or rec.receipts
+        or rec.spend not in ({}, None, 0, 0.0)
+    )
+
+
+def format_root_task_block(value: Any, *, max_chars: int = 0) -> str:
+    """Render a bounded, deterministic durable root-task block preserving
+    decisions, objectives, constraints, remaining work, failing checks,
+    ownership, pending approvals, receipts and spend."""
+    rec = _coerce_root_task(value)
+    if rec is None or not _root_task_has_content(rec):
+        return ""
+    lines = ["ROOT TASK (durable root-task continuity):"]
+    if rec.root_task_id:
+        lines.append(f"- root_task_id: {rec.root_task_id}")
+    if rec.objective:
+        lines.append(f"- objective: {rec.objective}")
+    fields = (
+        ("objectives", rec.objectives),
+        ("decisions", rec.decisions),
+        ("constraints", rec.constraints),
+        ("remaining_work", rec.remaining_work),
+        ("failing_checks", rec.failing_checks),
+        ("ownership", rec.ownership),
+        ("pending_approvals", rec.pending_approvals),
+        ("receipts", rec.receipts),
+        ("spend", rec.spend),
+        ("attempt_id", rec.attempt_id),
+        ("workspace_revision", rec.workspace_revision),
+        ("worktree_path", rec.worktree_path),
+        ("worktree_branch", rec.worktree_branch),
+        ("met_objectives", rec.met_objectives),
+    )
+    for name, val in fields:
+        if val in (None, "", [], {}):
+            continue
+        rendered = json.dumps(val, sort_keys=True, ensure_ascii=False, default=str)
+        lines.append(f"- {name}: {rendered}")
+    body = "\n".join(lines)
+    if max_chars and len(body) > int(max_chars):
+        body = body[:max(120, int(max_chars))].rstrip() + "\u2026"
+    return body
+
+
 class ContextManager:
     """Compact old conversational turns and track cache-use statistics."""
 
@@ -94,6 +156,51 @@ class ContextManager:
         self._cache_write_tokens = 0
         self._diagnostic_store = DiagnosticRefStore()
         self._last_allocation: ContextAllocation | None = None
+        self.root_task: Any = None
+
+    # -- durable root-task state -------------------------------------------
+    def set_root_task(self, root_task: Any) -> Any:
+        """Bind the durable root-task record carried across compaction."""
+        self.root_task = _coerce_root_task(root_task)
+        return self.root_task
+
+    def get_root_task(self) -> Any:
+        return self.root_task
+
+    def restore_root_task(self, root_task: Any) -> Any:
+        return self.set_root_task(root_task)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "root_task": (
+                self.root_task.to_dict() if self.root_task is not None else {}
+            ),
+            "diagnostics": self._diagnostic_store.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None,
+                  cfg: Any = None, *, provider_kind: str = "") -> "ContextManager":
+        data = data if isinstance(data, dict) else {}
+        manager = cls(cfg, provider_kind=provider_kind)
+        root = data.get("root_task")
+        if isinstance(root, dict) and root:
+            manager.root_task = _coerce_root_task(root)
+        diag = data.get("diagnostics")
+        if isinstance(diag, dict):
+            manager._diagnostic_store = DiagnosticRefStore.from_dict(diag)
+        return manager
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), sort_keys=True, ensure_ascii=False)
+
+    @classmethod
+    def from_json(cls, raw: str, cfg: Any = None, *,
+                  provider_kind: str = "") -> "ContextManager":
+        data = json.loads(raw) if raw else {}
+        return cls.from_dict(data if isinstance(data, dict) else {}, cfg,
+                             provider_kind=provider_kind)
 
     def prefix_hash(self, messages: list[dict]) -> str:
         """SHA-256 of canonical JSON for the immutable ``messages[0:2]``."""
@@ -300,7 +407,8 @@ class ContextManager:
     def maybe_context_cliff_compact(
             self, messages: list[dict], prompt_tokens: int = 0, *,
             anchors: dict | None = None,
-            summary_client: Any = None) -> "CompactionResult | None":
+            summary_client: Any = None,
+            root_task: Any = None) -> "CompactionResult | None":
         """Proactively EoCC-compact a hosted prompt before a price cliff.
 
         Returns the compaction result when it fired, else ``None``. The
@@ -316,7 +424,7 @@ class ContextManager:
             return None
         result = self.compact(
             messages, mode="eocc", anchors=anchors,
-            summary_client=summary_client)
+            summary_client=summary_client, root_task=root_task)
         try:
             from . import events
             events.get(getattr(self.cfg, "_root", None), self.cfg).emit(
@@ -414,7 +522,8 @@ class ContextManager:
                 keep_pairs: int | None = None, max_chars: int = 1400,
                 hypotheses: list[tuple[str, str]] | None = None,
                 summary_client: Any = None, anchors: dict | None = None,
-                sac_state: dict | None = None) -> CompactionResult:
+                sac_state: dict | None = None,
+                root_task: Any = None) -> CompactionResult:
         """Fold the older band, write an EoCC handoff brief, or reset to a SAC
         semantic state -- always preserving the stable ``messages[0:2]``
         prefix."""
@@ -424,6 +533,14 @@ class ContextManager:
         if strategy not in ("auto", "fold_middle", "idle_compact",
                             "consolidate", "none", "eocc", "sac"):
             raise ValueError(f"unknown compaction mode {mode!r}")
+        anchors = dict(anchors) if isinstance(anchors, dict) else {}
+        if root_task is not None:
+            self.set_root_task(root_task)
+        if "root_task" in anchors and anchors.get("root_task") is not None:
+            self.set_root_task(anchors.get("root_task"))
+        effective_root = self.root_task
+        if effective_root is not None:
+            anchors["root_task"] = effective_root
         before_count = len(messages)
         before_tokens = self._tokens(messages)
         prefix_before = self.prefix_hash(messages)
@@ -442,9 +559,11 @@ class ContextManager:
         if strategy == "eocc":
             compacted = self._compact_eocc(messages, anchors=anchors,
                                            summary_client=summary_client,
-                                           max_chars=effective_max_chars)
+                                           max_chars=effective_max_chars,
+                                           root_task=effective_root)
         elif strategy == "sac":
-            compacted = self._compact_sac(messages, sac_state=sac_state)
+            compacted = self._compact_sac(
+                messages, sac_state=sac_state, root_task=effective_root)
         elif strategy != "none":
             if keep_pairs is None:
                 keep_pairs = (2 if strategy in ("idle_compact", "consolidate")
@@ -453,6 +572,17 @@ class ContextManager:
                 messages, max(1, int(keep_pairs)), max(120, int(effective_max_chars)),
                 hypotheses=hypotheses,
             )
+            if compacted and _root_task_has_content(effective_root):
+                block = format_root_task_block(
+                    effective_root,
+                    max_chars=max(240, min(int(effective_max_chars), 1600)),
+                )
+                if block:
+                    for msg in messages[2:]:
+                        if (isinstance(msg.get("content"), str)
+                                and msg["content"].startswith(fold_mod.STATE_HEAD)):
+                            msg["content"] = msg["content"].rstrip() + "\n\n" + block
+                            break
         if compacted and summary_client is not None and len(messages) > 3 \
                 and strategy not in ("eocc", "sac"):
             # Optional model-written summary stays within the just-created
@@ -604,7 +734,8 @@ class ContextManager:
         )
 
     def _compact_eocc(self, messages: list[dict], *, anchors: dict | None,
-                      summary_client: Any, max_chars: int) -> bool:
+                      summary_client: Any, max_chars: int,
+                      root_task: Any = None) -> bool:
         """Replace ``messages[2:]`` with a hybrid-deterministic handoff brief.
 
         The static ``messages[0:2]`` prefix is never touched; the brief carries
@@ -622,10 +753,13 @@ class ContextManager:
         if continuation is None and summary_client is not None:
             continuation = _model_continuation(self.cfg, summary_client)
         budget = max(600, int(max_chars or 2400))
+        root_task = _coerce_root_task(
+            root_task if root_task is not None else anchors.get("root_task"))
         has_anchors = any((
             anchors.get("user_goal"), anchors.get("plan_progress"),
             anchors.get("micro_facts"), anchors.get("modified_files"),
             anchors.get("diff_stat"), anchors.get("recent_failures"),
+            _root_task_has_content(root_task),
         ))
         if not has_anchors and continuation is None:
             # No harness anchors and no summary client: never collapse the
@@ -643,6 +777,7 @@ class ContextManager:
                 recent_failures=anchors.get("recent_failures", ()),
                 continuation=continuation,
                 max_chars=budget,
+                root_task=root_task,
             )
         candidate = list(messages[:2]) + [
             {"role": "assistant", "content": fold_mod._FOLDED_ACTION},
@@ -688,7 +823,8 @@ class ContextManager:
             return "(no prior context)"
         return "\n".join(reversed(pieces))
 
-    def _compact_sac(self, messages: list[dict], *, sac_state: dict | None) -> bool:
+    def _compact_sac(self, messages: list[dict], *, sac_state: dict | None,
+                     root_task: Any = None) -> bool:
         """Reset ``messages[2:]`` to a single SAC semantic-state message.
 
         The static ``messages[0:2]`` prefix is never touched.
@@ -696,7 +832,13 @@ class ContextManager:
         from . import fold as fold_mod
         if len(messages) < 3 or messages[0].get("role") != "system":
             return False
-        compactor = SingleActionCompactor(state=sac_state)
+        state = dict(sac_state) if isinstance(sac_state, dict) else {}
+        rec = _coerce_root_task(
+            root_task if root_task is not None
+            else state.get("root_task"))
+        if rec is not None and _root_task_has_content(rec):
+            state["root_task"] = rec.to_dict()
+        compactor = SingleActionCompactor(state=state)
         messages[2:] = [
             {"role": "assistant", "content": fold_mod._FOLDED_ACTION},
             compactor.semantic_state_message(),
@@ -817,6 +959,7 @@ def build_eocc_handoff_brief(
     recent_failures: list[str] | tuple[str, ...] = (),
     continuation: dict | None = None,
     max_chars: int = 2400,
+    root_task: Any = None,
 ) -> str:
     """Deterministic End-of-Conversation handoff brief.
 
@@ -829,6 +972,10 @@ def build_eocc_handoff_brief(
     if user_goal:
         lines.append("GOAL (verbatim):")
         lines.append(str(user_goal).strip())
+    root_block = format_root_task_block(
+        root_task, max_chars=max(240, min(int(max_chars), 1600)))
+    if root_block:
+        lines.append("\n" + root_block)
     if plan_progress:
         lines.append("\nPLAN PROGRESS:")
         lines.append(str(plan_progress).strip())
@@ -872,6 +1019,7 @@ class SingleActionCompactor:
 
     _FIELDS = ("goal", "known_facts", "open_questions", "last_action_outcome",
                "next_step")
+    _OPTIONAL_FIELDS = ("root_task",)
 
     def __init__(self, *, goal: str = "", state: dict | None = None) -> None:
         self._state: dict[str, Any] = {
@@ -884,6 +1032,9 @@ class SingleActionCompactor:
         if isinstance(state, dict):
             for key in self._FIELDS:
                 if key in state:
+                    self._state[key] = state[key]
+            for key in self._OPTIONAL_FIELDS:
+                if key in state and state[key] not in (None, {}, ""):
                     self._state[key] = state[key]
 
     def update(self, *, goal: str | None = None,
@@ -903,9 +1054,13 @@ class SingleActionCompactor:
             self._state["next_step"] = str(next_step)
 
     def state(self) -> dict:
-        return {key: (list(self._state[key]) if isinstance(
+        out = {key: (list(self._state[key]) if isinstance(
             self._state[key], list) else self._state[key])
                 for key in self._FIELDS}
+        for key in self._OPTIONAL_FIELDS:
+            if key in self._state and self._state[key] not in (None, {}, ""):
+                out[key] = self._state[key]
+        return out
 
     def semantic_state_message(self) -> dict:
         from . import fold as fold_mod
@@ -1761,3 +1916,14 @@ class DiagnosticRefStore:
     def from_json(cls, raw: str) -> "DiagnosticRefStore":
         data = json.loads(raw) if raw else {}
         return cls.from_dict(data if isinstance(data, dict) else {})
+
+
+def __getattr__(name):
+    if name in (
+        "RootTaskRecord", "RootTaskState", "RootTask",
+        "root_task_from_dict", "root_task_to_dict", "objective_met",
+        "evaluate_objective_evidence",
+    ):
+        from . import session_store
+        return getattr(session_store, name)
+    raise AttributeError(name)

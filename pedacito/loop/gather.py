@@ -491,6 +491,59 @@ def write_continuation_prompt(prefix: dict) -> str:
         "will be joined to the preserved text and applied then.]")
 
 
+def malformed_write_correction(agent, stepjson: dict, reason: str,
+                               task: str = "") -> str:
+    """Target-specific correction for a write whose representation is absent.
+
+    Small models sometimes emit a `write`/`append` step without a usable
+    `content` payload (missing, null, empty, or prose instead of the file
+    body), or with a placeholder label where the path belongs. Give one
+    concrete, copyable step for the intended target instead of a bare tool
+    error, so the next turn can land the write."""
+    step = stepjson if isinstance(stepjson, dict) else {}
+    action = str(step.get("action") or "write").strip().lower()
+    candidates: list[str] = []
+    raw_file = (step.get("file") or step.get("path")
+                or step.get("filename") or "")
+    try:
+        refusal_probe = str(raw_file or "")
+        if refusal_probe and not malformed_write_path_refusal(
+                refusal_probe, verb=action):
+            candidates.append(refusal_probe.strip())
+    except Exception:
+        pass
+    try:
+        task_text = task or str(getattr(agent.cfg, "_task_text", "") or "")
+        targets = agent._task_file_targets(task_text)
+    except Exception:
+        targets = set()
+    for cand in sorted(t for t in targets if t):
+        if cand not in candidates:
+            candidates.append(cand)
+    try:
+        indexed = list(getattr(getattr(agent, "index", None), "files", None)
+                       or ())[:3]
+    except Exception:
+        indexed = []
+    for cand in indexed:
+        if isinstance(cand, str) and cand not in candidates:
+            candidates.append(cand)
+    if not candidates:
+        candidates = ["path/to/file.py"]
+    target = candidates[0]
+    example = {"action": "write", "file": target,
+               "content": "<complete file text>"}
+    found = (" Exact project target(s) from this task: "
+             + ", ".join(candidates[:4]) + ".") if len(candidates) > 1 else ""
+    if len(candidates) == 1:
+        found = f" Target path: {target}."
+    return (
+        f"ERROR: malformed `{action}` step -- {reason}."
+        f"{found} Emit ONE complete step with an exact project-relative "
+        "`file` path and the full text in `content` (never a placeholder "
+        f"label or prose description), e.g. {json.dumps(example)}.")
+
+
 def _obs_code_fields(obs: str) -> dict:
     """The typed cause of one observation, for the `step` event (empty when
     the observation carries no known harness marker)."""
@@ -2853,7 +2906,9 @@ def run_gather(agent, task: str, verbose: bool = True,
                 else ""
             signature = (str(stepjson.get("action") or ""),
                          str(stepjson.get("file") or ""), cut,
-                         len(partial), hash(partial))
+                         len(partial),
+                         hashlib.sha256(
+                             partial.encode("utf-8", "replace")).hexdigest()[:16])
             identical = signature in payload_cut_signatures
             payload_cut_signatures.add(signature)
             agent._emit("payload_cut", n=step, field=cut,
@@ -3005,17 +3060,34 @@ def run_gather(agent, task: str, verbose: bool = True,
             if not malformed_write and action in ("move", "rename"):
                 malformed_write = malformed_write_path_refusal(
                     stepjson.get("to"), verb=action) or ""
+            if malformed_write:
+                malformed_write = malformed_write_correction(
+                    agent, stepjson, malformed_write, task)
+            elif action not in ("move", "delete", "rename") \
+                    and (action in _WRITE_VERB_ALIASES or action == "append"):
+                content = stepjson.get("content")
+                if not isinstance(content, str) or not content.strip():
+                    why = ("its `content` is missing" if content is None
+                           else "its `content` is empty"
+                           if isinstance(content, str)
+                           else f"its `content` is a {type(content).__name__}, "
+                                "not file text")
+                    malformed_write = malformed_write_correction(
+                        agent, stepjson, why, task)
         if malformed_write:
             reject = malformed_write
         if reject:
             obs = reject
             inverted = reject.startswith("ERROR: inverted line")
             missing_file = reject.startswith("ERROR: `read` needs")
+            malformed_write_step = bool(malformed_write)
             rejected_why = ("inverted range" if inverted
                             else "no file or symbol given" if missing_file
+                            else "malformed write" if malformed_write_step
                             else "malformed path")
             rejected_label = ("(inverted range)" if inverted
                               else "(no file)" if missing_file
+                              else "(malformed write)" if malformed_write_step
                               else "(malformed path)")
             seen_failures.setdefault(
                 sig, (step, agent.index.generation, agent.fold_count,
@@ -3424,6 +3496,33 @@ def run_gather(agent, task: str, verbose: bool = True,
                         agent.validate_read_spans()
                     if hasattr(agent, "valid_active_diagnostics"):
                         agent.valid_active_diagnostics()
+                if action in ("write", "append", "move", "rename", "delete",
+                              "create", "write_file", "create_file"):
+                    try:
+                        from .answer import (task_requests_cli_behavior,
+                                             cli_target_files,
+                                             validate_requested_cli_behavior)
+                        if task_requests_cli_behavior(task):
+                            changed = [str(stepjson.get(k) or "")
+                                       for k in ("file", "to")]
+                            changed = [fileio.normalise_rel(x)
+                                       for x in changed if str(x).strip()]
+                            if cli_target_files(agent.index.root, task,
+                                                changed):
+                                cli_fail = validate_requested_cli_behavior(
+                                    agent.index.root, task, changed,
+                                    cfg=agent.cfg)
+                                if cli_fail:
+                                    obs += (
+                                        "\n[HARNESS CLI BEHAVIOR CHECK "
+                                        "FAILED -- concrete failure feeds "
+                                        "repair:\n"
+                                        + "\n".join(f"- {f}: {m}"
+                                                    for f, m in cli_fail[:3])
+                                        + "\nFix the CLI and re-check it "
+                                          "before `done`.]")
+                    except Exception:
+                        pass
         # The cut almost always lands inside 'reasoning'; tell the model
         # so it stops writing essays.
         if getattr(gclient, "step_truncated", False):

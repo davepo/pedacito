@@ -4,15 +4,31 @@ import { PDC } from '../app.js';
 const h = (...args) => PDC.h(...args);
 
 // Named MCP servers state: server list, curated recipes & test results.
-const MCP = { data: null, recipes: null, loading: false, err: '', test: {}, testing: {} };
+// A server object belongs to one immutable listing. A name can be reused,
+// even with different masked credentials, so never key a probe by name.
+const MCP = { data: null, recipes: null, loading: false, err: '', probes: new WeakMap() };
+let generation = 0;
+let invalidateEditor = null;
+
+function resetMcp(data = null) {
+  generation++;
+  if (invalidateEditor) invalidateEditor();
+  MCP.probes = new WeakMap();
+  MCP.data = data;
+  MCP.loading = false;
+  MCP.err = '';
+}
 
 function loadMcp(render) {
   if (MCP.loading) return;
-  MCP.loading = true; MCP.err = '';
+  resetMcp();
+  const request = generation;
+  MCP.loading = true;
   Promise.all([
     PDC.api('/api/mcp/servers'),
     MCP.recipes ? Promise.resolve({ ok: true, recipes: MCP.recipes }) : PDC.api('/api/mcp/recipes'),
   ]).then((pair) => {
+    if (request !== generation) return;
     const j = pair[0], rj = pair[1];
     MCP.loading = false;
     if (j && j.ok) MCP.data = j;
@@ -20,21 +36,23 @@ function loadMcp(render) {
     if (rj && rj.ok && Array.isArray(rj.recipes)) MCP.recipes = rj.recipes;
     render();
   }, () => {
+    if (request !== generation) return;
     MCP.loading = false; MCP.err = 'The GUI server did not answer.'; render();
   });
 }
 
 function testMcp(s, mcpPayload, render) {
-  MCP.testing[s.name] = true; render();
-  PDC.api('/api/mcp/servers/test', mcpPayload(s)).then((j) => {
-    MCP.testing[s.name] = false;
-    MCP.test[s.name] = j.ok ? j : { error: j.detail || 'test failed', tools: [] };
+  const probe = { testing: true };
+  MCP.probes.set(s, probe);
+  render();
+  function finish(result) {
+    if (MCP.probes.get(s) !== probe) return;
+    MCP.probes.set(s, { result });
     render();
-  }, () => {
-    MCP.testing[s.name] = false;
-    MCP.test[s.name] = { error: 'The GUI server did not answer.', tools: [] };
-    render();
-  });
+  }
+  return PDC.api('/api/mcp/servers/test', mcpPayload(s)).then(
+    (j) => finish(j.ok ? j : { error: j.detail || 'test failed', tools: [] }),
+    () => finish({ error: 'The GUI server did not answer.', tools: [] }));
 }
 
 function deleteMcp(s, render) {
@@ -42,7 +60,7 @@ function deleteMcp(s, render) {
     if (!ok) return;
     PDC.api('/api/mcp/servers/delete', { name: s.name, file: s.source || 'user' }).then((j) => {
       if (!j.ok) { PDC.toast(j.detail || 'could not delete it', true); return; }
-      MCP.data = j; PDC.toast('MCP server "' + s.name + '" deleted.');
+      resetMcp(j); PDC.toast('MCP server "' + s.name + '" deleted.');
       PDC.refreshState(); render();
     });
   });
@@ -93,22 +111,31 @@ function openMcpEditor(existing, saveMcp) {
   function payload() {
     return {
       name: name.value.trim(), transport: transport.value,
-      command: command.value.trim(),
-      args: args.value.split(/\r?\n/).map((a) => a.trim()).filter((a) => a),
-      url: url.value.trim(), env: parseEnv(),
+      command: transport.value === 'stdio' ? command.value.trim() : '',
+      args: transport.value === 'stdio' ? args.value.split(/\r?\n/).map((a) => a.trim()).filter((a) => a) : [],
+      url: transport.value === 'http' ? url.value.trim() : '', env: parseEnv(),
       trusted: trusted.checked, enabled: enabled.checked,
       file: s.source || 'user',
     };
   }
   let modal = null;
+  let probeId = 0;
+  function invalidate() {
+    probeId++;
+    out.className = 'note-box';
+    PDC.clear(out);
+  }
   const footer = [
     { label: 'Cancel' },
     {
       label: 'Test',
       onclick: () => {
+        const id = ++probeId, snapshot = generation;
+        const current = () => id === probeId && snapshot === generation && out.isConnected;
         out.className = 'note-box';
         out.textContent = 'Starting the server and listing tools (5s budget)\u2026';
         PDC.api('/api/mcp/servers/test', payload()).then((j) => {
+          if (!current()) return;
           if (!j.ok) { out.className = 'note-box err'; out.textContent = j.detail || 'test failed'; return; }
           out.className = 'note-box';
           PDC.clear(out);
@@ -121,6 +148,10 @@ function openMcpEditor(existing, saveMcp) {
             out.appendChild(h('div', { class: 'small-text' }, h('code', { text: item.name }), ' \u2014 ' + (item.description || '')));
           });
           if (j.error) out.appendChild(h('div', { class: 'muted small-text', text: j.error }));
+        }, () => {
+          if (!current()) return;
+          out.className = 'note-box err';
+          out.textContent = 'The GUI server did not answer.';
         });
         return false;
       },
@@ -152,7 +183,12 @@ function openMcpEditor(existing, saveMcp) {
       text: 'Security: an MCP server is another program with its own privileges. trusted = false is the safe default \u2014 pedacito parks each tool call in the permission dialog until you allow it. The user config is written for new servers; a project .pedacito.toml is only accepted after you trust it.',
     }),
     out);
-  modal = PDC.modal(isNew ? 'Add MCP Server' : 'Edit MCP Server \u2014 ' + s.name, body, footer, { wide: true });
+  body.addEventListener('input', invalidate);
+  body.addEventListener('change', invalidate);
+  invalidateEditor = invalidate;
+  modal = PDC.modal(isNew ? 'Add MCP Server' : 'Edit MCP Server \u2014 ' + s.name, body, footer, {
+    wide: true, onClose: () => { if (invalidateEditor === invalidate) invalidateEditor = null; },
+  });
   setTimeout(() => { if (isNew) name.focus(); }, 30);
 }
 
@@ -164,7 +200,7 @@ function renderMcpServers(box, ctx) {
   }
   servers.forEach((s) => {
     const tools = s.tools || [];
-    const test = MCP.test[s.name];
+    const { testing, result: test } = MCP.probes.get(s) || {};
     const card = h('div', { class: 'note-box', style: 'margin-bottom:10px' });
     card.appendChild(h('div', { class: 'row' },
       h('b', { text: s.name }),
@@ -173,7 +209,7 @@ function renderMcpServers(box, ctx) {
       h('span', { class: 'tag', text: s.source === 'project' ? 'project config' : 'user config' }),
       h('span', { class: 'grow' }),
       h('button', { class: 'small', text: 'Edit', onclick: () => openMcpEditor(s, ctx.saveMcp) }),
-      h('button', { class: 'small', text: MCP.testing[s.name] ? 'Testing\u2026' : 'Test', disabled: !!MCP.testing[s.name], onclick: () => testMcp(s, ctx.mcpPayload, ctx.render) }),
+      h('button', { class: 'small', text: testing ? 'Testing\u2026' : 'Test', disabled: !!testing, onclick: () => testMcp(s, ctx.mcpPayload, ctx.render) }),
       h('button', { class: 'small danger', text: 'Delete', onclick: () => deleteMcp(s, ctx.render) })));
     card.appendChild(h('div', {
       class: 'mono small-text', style: 'margin-top:4px',
@@ -209,4 +245,4 @@ function renderMcpServers(box, ctx) {
   });
 }
 
-export { MCP, deleteMcp, loadMcp, openMcpEditor, renderMcpServers, testMcp };
+export { MCP, deleteMcp, loadMcp, openMcpEditor, renderMcpServers, resetMcp, testMcp };

@@ -534,9 +534,9 @@ def test_lock_key_zero_inode_fallback(tmp_path):
             return tmp_path / "run.lock"
 
     fake = _FakePath()
-    assert workspace._lock_key(fake) == workspace._norm_path_key(fake)
-    # a real directory still uses the dev:ino identity
     real = tmp_path / "run.lock"
+    assert workspace._lock_key(fake) == workspace._norm_path_key(real)
+    # a real directory still uses the dev:ino identity
     st = tmp_path.stat()
     if st.st_ino:
         assert workspace._lock_key(real) == f"{st.st_dev}:{st.st_ino}"

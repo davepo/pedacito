@@ -19,6 +19,8 @@ HTTP/SSE control surface:
     POST   /v1/sessions/<id>/steer      queue a steering message
     GET    /v1/sessions/<id>/queue      list queued prompts
     POST   /v1/sessions/<id>/queue      enqueue/edit/cancel/clear prompts
+    POST   /v1/sessions/<id>/control    idempotent control command (WP-9316)
+    GET    /v1/sessions/<id>/control    control-plane snapshot
     GET    /v1/sessions/<id>/diff       redacted unified diff
     POST   /v1/sessions/<id>/permission/relay   signed remote permission callback
     POST   /v1/blackboard/publish       publish a scoped message
@@ -55,7 +57,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
-from . import fileio, workspace
+from . import fileio, permission_recovery, workspace
 from .session_ctx import SessionContext, spawn_thread_with_context, use_session
 from .llm.errors import CancelledError, RateLimitPausedError
 
@@ -93,6 +95,19 @@ _BODY_MALFORMED = object()
 MAX_QUEUED_PROMPTS = 20
 
 
+class SessionResolveError(ValueError):
+    """A daemon session could not be resolved unambiguously (WP08)."""
+
+    def __init__(self, status: int, detail: str,
+                 *, sessions: list[dict[str, Any]] | None = None,
+                 session_id: str = "") -> None:
+        super().__init__(detail)
+        self.status = int(status)
+        self.detail = str(detail)
+        self.sessions = list(sessions or [])
+        self.session_id = str(session_id or "")
+
+
 @dataclass
 class QueuedPrompt:
     """One prompt queued for a busy session; raw text lives in memory only.
@@ -105,6 +120,7 @@ class QueuedPrompt:
     mode: str = "task"           # "task" | "ask" | "auto" | "explain"
     pinned: list[str] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
+    held: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -112,8 +128,165 @@ class QueuedPrompt:
             "text": self.text,
             "mode": self.mode,
             "pinned": list(self.pinned),
+            "held": self.held,
             "created_at": self.created_at,
         }
+
+
+_PROMPT_REVIEW_MODES = frozenset({
+    "review", "staged", "stage", "staged_review", "stage_review",
+})
+_PROMPT_DRY_MODES = frozenset({
+    "dry_run", "dryrun", "preview", "preview_only", "ask", "explain", "plan",
+})
+_PROMPT_APPLY_MODES = frozenset({
+    "task", "auto", "apply", "write", "code",
+})
+
+
+def _mode_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "y", "on", "review", "staged"):
+        return True
+    if text in ("0", "false", "no", "n", "off", "dry", "dry_run",
+                "dry-run", "preview", "none", ""):
+        return False
+    return default
+
+
+def resolve_prompt_mode(body: dict[str, Any] | None, *,
+                        default_apply: bool = False) -> tuple[bool, bool, str]:
+    """Resolve the explicit prompt mode into (apply, review, mode_name).
+
+    The three modes stay distinct: ``dry_run`` previews without writing,
+    ``apply`` writes directly, and ``review`` stages the proposal for an
+    explicit sign-off.  A review request never silently becomes a direct
+    apply, and a dry run never stages a review.
+    """
+    data = dict(body or {})
+    raw_mode = data.get("mode")
+    if raw_mode is None:
+        raw_mode = data.get("write")
+    mode = str(raw_mode or "").strip().lower().replace("-", "_")
+    apply = bool(default_apply)
+    review = False
+    dry = False
+    if mode in _PROMPT_REVIEW_MODES:
+        review = True
+    elif mode in _PROMPT_DRY_MODES:
+        dry = True
+    elif mode in _PROMPT_APPLY_MODES:
+        apply = True
+    if any(k in data for k in ("review", "review_mode", "reviewMode",
+                               "staged")):
+        value = data.get("review", data.get("review_mode",
+                        data.get("reviewMode", data.get("staged"))))
+        review = _mode_bool(value, False)
+    if any(k in data for k in ("no_review", "noReview")):
+        if _mode_bool(data.get("no_review", data.get("noReview")), False):
+            review = False
+    if any(k in data for k in ("dry_run", "dryRun", "preview")):
+        value = data.get("dry_run", data.get("dryRun", data.get("preview")))
+        dry = _mode_bool(value, False)
+    if any(k in data for k in ("apply", "apply_")):
+        apply = _mode_bool(data.get("apply", data.get("apply_")), False)
+    if dry:
+        return False, False, "dry_run"
+    if review:
+        return False, True, "review"
+    return bool(apply), False, ("apply" if apply else "dry_run")
+
+
+def _call_daemon_runner(runner: Callable[..., Any], ctx: Any, task: str,
+                        apply_: bool, pins: list[str],
+                        review: bool) -> Any:
+    """Invoke a daemon runner while keeping legacy signatures working.
+
+    The stock runner accepts an explicit ``review`` flag; older custom/test
+    runners may only accept ``(ctx, task, apply_)`` or ``pinned``.  Passing a
+    keyword the callable does not accept used to fall back by dropping
+    arguments, so resolve the accepted signature before the call.
+    """
+    import inspect
+
+    try:
+        sig = inspect.signature(runner)
+    except (TypeError, ValueError):
+        sig = None
+    if sig is None:
+        try:
+            return runner(ctx, task, apply_, pins, review=bool(review))
+        except TypeError:
+            try:
+                return runner(ctx, task, apply_, pins)
+            except TypeError:
+                try:
+                    return runner(ctx, task, apply_)
+                except TypeError:
+                    return runner(ctx, task)
+    params = sig.parameters
+    has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD
+                     for p in params.values())
+    has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL
+                      for p in params.values())
+    pos_params = [p for p in params.values()
+                  if p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                                inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+    kwargs: dict[str, Any] = {}
+    if "review" in params:
+        kwargs["review"] = bool(review)
+    elif "review_" in params:
+        kwargs["review_"] = bool(review)
+    elif "review_mode" in params:
+        kwargs["review_mode"] = bool(review)
+    elif has_var_kw:
+        kwargs["review"] = bool(review)
+    pinned_param = params.get("pinned")
+    if pinned_param is not None and pinned_param.kind is not inspect.Parameter.POSITIONAL_ONLY:
+        kwargs["pinned"] = list(pins)
+    elif has_var_kw:
+        kwargs["pinned"] = list(pins)
+
+    def _binds(args: list[Any], kw: dict[str, Any]) -> bool:
+        try:
+            sig.bind(*args, **kw)
+            return True
+        except TypeError:
+            return False
+
+    args = [ctx, task, apply_]
+    if _binds(args, kwargs):
+        return runner(*args, **kwargs)
+    if not has_var_pos and len(pos_params) >= 4 and "pinned" not in kwargs:
+        cand = [ctx, task, apply_, list(pins)]
+        if _binds(cand, kwargs):
+            return runner(*cand, **kwargs)
+    if not has_var_pos and len(pos_params) < len(args):
+        cand = args[:len(pos_params)]
+        if _binds(cand, kwargs):
+            return runner(*cand, **kwargs)
+    # Last compatibility path: drop the review/pinned extras and trim.
+    for key in ("review", "review_", "pinned"):
+        if key in kwargs:
+            trial = dict(kwargs)
+            trial.pop(key)
+            for cand in ([ctx, task, apply_, list(pins)],
+                         [ctx, task, apply_], [ctx, task]):
+                if _binds(cand, trial):
+                    return runner(*cand, **trial)
+    try:
+        return runner(ctx, task, apply_)
+    except TypeError:
+        try:
+            return runner(ctx, task, apply_, kwargs.get("pinned"))
+        except TypeError:
+            return runner(ctx, task)
 
 
 def _exhausted_budget(ctx: Any) -> str:
@@ -477,6 +650,7 @@ class WorkspaceSession:
     rate_limit_provider: str = ""
     journal_wal_id: str = ""
     rate_limit_apply: bool = True
+    rate_limit_review: bool = False
     # WP-9105 5C (W041/W074): credential-slot identity and hard-quota flag for
     # the paused call, and the in-place resume signal. A worker parked on a
     # cooldown sets `_rate_limit_worker_parked` and waits on `_rate_limit_resume`;
@@ -513,17 +687,42 @@ class WorkspaceSession:
     budget_mode: str = ""
     receipt_path: str = ""
     budget_root_task_id: str = ""
+    # WP-9316: per-session control plane, created lazily by ensure_control().
+    # Serialises idempotent control commands (steer/queue_next/pause/resume/
+    # cancel) against the session's root/attempt/revision and answers each with
+    # a stable accepted/pending_boundary/applied/rejected/superseded result.
+    control: Any = field(default=None, repr=False, compare=False)
+    last_apply: bool = False
+    last_review: bool = False
+    checkpoint_id: str = ""
 
     @property
     def session_id(self) -> str:
         return self.ctx.session_id
+
+    def _stage_hunk_revision(self, context: dict[str, Any]) -> Any:
+        """Validate/stage a hunk revision into this session's real review."""
+        from . import control_ui
+        return control_ui.stage_hunk_revision(
+            getattr(self.ctx, "review_queue", None), context,
+            root=self.ctx.root or self.project_root)
+
+    def ensure_control(self) -> Any:
+        """Return (creating on first use) this session's :class:`ControlPlane`."""
+        if self.control is None:
+            from . import steering
+            self.control = steering.ControlPlane(
+                root_task_id=str(self.budget_root_task_id or self.session_id),
+                budget_ok=lambda: not _exhausted_budget(self.ctx),
+                stage_hunk=self._stage_hunk_revision)
+        return self.control
 
     def metadata(self) -> dict[str, Any]:
         cfg = self.ctx.cfg
         tokens = dict(self.tokens or {})
         tokens.setdefault("total", int(tokens.get("prompt", 0))
                           + int(tokens.get("completion", 0)))
-        return {
+        out = {
             "session_id": self.ctx.session_id,
             "root": str(self.ctx.root or ""),
             "project_root": str(self.project_root or self.ctx.root or ""),
@@ -545,6 +744,9 @@ class WorkspaceSession:
             "rate_limit_provider": self.rate_limit_provider,
             "journal_wal_id": self.journal_wal_id,
             "rate_limit_apply": bool(self.rate_limit_apply),
+            "rate_limit_review": bool(self.rate_limit_review),
+            "last_apply": bool(self.last_apply),
+            "last_review": bool(self.last_review),
             "rate_limit_credential_id": self.rate_limit_credential_id,
             "rate_limit_hard_quota": bool(self.rate_limit_hard_quota),
             "background": bool(self.background),
@@ -557,6 +759,26 @@ class WorkspaceSession:
                 self.budget_mode or _daemon_budget_mode(cfg)),
             "receipt_path": str(self.receipt_path or ""),
         }
+        try:
+            from . import control_ui
+            pending = control_ui.pending_state(
+                permission_broker=getattr(self.ctx, "permission_broker", None),
+                review_queue=getattr(self.ctx, "review_queue", None),
+                root=self.ctx.root or self.project_root,
+            )
+            for key in (
+                "pending_approvals", "pending_permissions",
+                "pending_permission_ids", "pending_permission_count",
+                "permission_ids", "permission_count",
+                "pending_reviews", "pending_review_ids",
+                "pending_review_count", "review_ids", "review_count",
+            ):
+                out[key] = pending.get(key)
+            out["pending_approval_count"] = len(
+                pending.get("pending_approvals") or [])
+        except Exception:
+            pass
+        return out
 
     def _relay_channel_names(self) -> list[str]:
         relay = getattr(self, "relay", None)
@@ -609,6 +831,7 @@ class WorkspaceSession:
             for item in self.prompt_queue:
                 if item.item_id == str(item_id):
                     item.text = text
+                    item.held = False
                     return item
         return None
 
@@ -706,7 +929,7 @@ class WorkspaceSession:
     def pop_next_prompt(self) -> QueuedPrompt | None:
         """Atomically pop the head of the queue, or ``None`` when empty."""
         with self._queue_lock:
-            if not self.prompt_queue:
+            if not self.prompt_queue or self.prompt_queue[0].held:
                 return None
             return self.prompt_queue.pop(0)
 
@@ -742,6 +965,9 @@ class DaemonServer:
         # `_prompt` refuses new admission while a session's root is present, so
         # `quiesce()` cannot be undercut by a freshly-admitted run.
         self._quiescing: set[str] = set()
+        # SH-2 F4: durable parked permission store in the daemon state dir.
+        self._permission_recovery = permission_recovery.PermissionRecoveryStore(
+            _state_path(self.state_dir))
         self._http: Any = None
         self._thread: threading.Thread | None = None
         self._started = False
@@ -805,24 +1031,50 @@ class DaemonServer:
             self._started = True
             self._stopped.clear()
             self._cooldown_stop.clear()
+            # SH-2 F4: recover parked permissions (same state dir, original
+            # ids/deadline) before publishing the discovery file/serving new
+            # clients. Recovery never emits a notification or replays a task.
+            self._recover_parked_permissions()
             self._cooldown_thread = spawn_thread_with_context(
                 self._cooldown_watch, name="pedacito-rate-limit-watcher",
                 daemon=True)
             self._write_discovery()
             return self._info()
 
-    def stop(self, *, drain_timeout_s: float = 10.0) -> None:
-        """Drain workers, close every session and socket, and clean discovery."""
-        with self._stop_guard:
-            self._stop_impl(drain_timeout_s=drain_timeout_s)
+    def stop(self, *, drain_timeout_s: float = 10.0,
+             preserve_pending: bool = True) -> None:
+        """Drain workers, close every session and socket, and clean discovery.
 
-    def _stop_impl(self, *, drain_timeout_s: float = 10.0) -> None:
+        `preserve_pending` (default True) keeps durable parked permission
+        records for the next daemon process; explicit cancellation paths
+        (`/cancel`, DELETE, ordinary close) always clear them.
+        """
+        with self._stop_guard:
+            self._stop_impl(drain_timeout_s=drain_timeout_s,
+                            preserve_pending=preserve_pending)
+
+    def _stop_impl(self, *, drain_timeout_s: float = 10.0,
+                   preserve_pending: bool = True) -> None:
         with self._lock:
             if not self._started and self._http is None:
                 self._remove_discovery()
                 return
             self._started = False
             sessions = list(self._sessions.values())
+        # SH-2 F4: preserve durable parked permission records across a daemon
+        # stop/restart, while still waking and cancelling live workers below.
+        if preserve_pending:
+            for ws in sessions:
+                broker = getattr(ws.ctx, "permission_broker", None)
+                preserve = getattr(
+                    broker, "preserve_pending_for_shutdown", None)
+                if callable(preserve):
+                    try:
+                        preserve(True)
+                    except Exception as exc:
+                        logger.debug(
+                            "Could not mark permissions restart-preserved: %s",
+                            exc)
         self._cooldown_stop.set()
         watcher = self._cooldown_thread
         if watcher is not None and watcher is not threading.current_thread():
@@ -884,7 +1136,9 @@ class DaemonServer:
                 break
             time.sleep(0.02)
         for ws in sessions:
-            self.close_session(ws.session_id, reason="daemon shutdown")
+            self.close_session(
+                ws.session_id, reason="daemon shutdown",
+                preserve_restart=bool(preserve_pending))
             for worker in list(ws.workers):
                 try:
                     worker.join(timeout=max(0.0, deadline - time.monotonic()))
@@ -929,6 +1183,9 @@ class DaemonServer:
         worktree_name: str = "",
         dirty_policy: str = "refuse",
         relay_channels: Any = None,
+        _session_id: str = "",
+        _created_at: float = 0.0,
+        _root_override: Path | str | None = None,
     ) -> WorkspaceSession:
         """Create an isolated session; the index and lease manager stay warm."""
         from . import events as events_mod
@@ -936,6 +1193,9 @@ class DaemonServer:
         from . import security
 
         root_path = Path(root).expanduser().resolve()
+        final_root = (
+            Path(_root_override).expanduser().resolve()
+            if _root_override is not None else root_path)
         cfg = self._load_cfg(root_path, profile)
         if permission_mode:
             cfg.permission_mode = str(permission_mode).strip().lower()
@@ -952,8 +1212,15 @@ class DaemonServer:
             except (TypeError, ValueError):
                 cfg.permission_relay_channels = []
         approval = str(getattr(cfg, "approval_policy", "ask") or "ask").lower()
-        idx = self._index_for(root_path)
-        ctx = SessionContext(root=root_path, cfg=cfg, idx=idx, mode="daemon")
+        idx = self._index_for(final_root)
+        ctx_kwargs: dict[str, Any] = {
+            "root": final_root, "cfg": cfg, "idx": idx, "mode": "daemon",
+        }
+        if _session_id:
+            ctx_kwargs["session_id"] = str(_session_id)
+        if _created_at:
+            ctx_kwargs["created_at"] = float(_created_at)
+        ctx = SessionContext(**ctx_kwargs)
         bus = events_mod.SessionEventBus(
             ctx.session_id, sink=self._root_log(root_path, cfg))
         ctx.event_bus = bus
@@ -1007,12 +1274,22 @@ class DaemonServer:
             # `idx.root`. Re-root a copy onto the worktree so reads and writes
             # land in the isolated checkout, never the primary working tree.
             ctx.idx = self._re_root_index(idx, handle.path)
+        # WP08/WP02: bind the session's review queue to the FINAL workspace
+        # root and durable store before any prompt can stage a review, so
+        # hunk revisions have real, revalidatable review identities.
+        if ctx.review_queue is not None:
+            try:
+                ctx.review_queue.root = Path(ctx.root).expanduser().resolve()
+                ctx.review_queue.durable = True
+            except _DAEMON_BEST_EFFORT_ERRORS as exc:
+                logger.debug("Could not bind review queue root: %s", exc)
         ctx.policy = policy_mod.PolicyEngine(
             cfg, root=ctx.root, event_bus=bus,
             budget_ledger=ctx.budget_ledger)
         if ctx.permission_broker is not None:
             ctx.permission_broker._root = ctx.root
             ctx.permission_broker.revalidate_policy(cfg, ctx.root)
+        self._wire_permission_recovery(ws)
         with self._lock:
             self._sessions[ctx.session_id] = ws
         bus.emit("session_created", root=str(ctx.root),
@@ -1020,21 +1297,312 @@ class DaemonServer:
                  worktree_branch=ws.worktree_branch)
         return ws
 
+    # ------------------------------------------------------------------ #
+    # SH-2 F4: durable parked permission persistence/recovery
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _minimal_session_identity(ws: WorkspaceSession) -> dict[str, Any]:
+        cfg = getattr(ws.ctx, "cfg", None)
+        root = ws.ctx.root or ws.project_root
+        try:
+            root_text = str(Path(root).expanduser().resolve()) if root else ""
+        except (OSError, ValueError):
+            root_text = str(root or "")
+        try:
+            project_text = str(
+                Path(ws.project_root).expanduser().resolve()
+            ) if ws.project_root is not None else root_text
+        except (OSError, ValueError):
+            project_text = str(ws.project_root or root_text)
+        return {
+            "session_id": ws.session_id,
+            "root": root_text,
+            "project_root": project_text,
+            "profile": str(getattr(cfg, "active_profile", "") or ""),
+            "permission_mode": str(
+                getattr(cfg, "permission_mode", "") or ""),
+            "background": bool(ws.background),
+            "worktree_branch": str(ws.worktree_branch or ""),
+            "created_at": float(ws.ctx.created_at or 0.0),
+            "task": str(ws.task or "")[:4000],
+            "attached_clients": sorted(
+                str(c) for c in (ws.attached_clients or ()) if str(c)),
+        }
+
+    def _wire_permission_recovery(self, ws: WorkspaceSession) -> None:
+        broker = getattr(ws.ctx, "permission_broker", None)
+        setter = getattr(broker, "set_persistence_hooks", None)
+        if not callable(setter):
+            return
+
+        def _persist(req: Any) -> None:
+            session = self._minimal_session_identity(ws)
+            self._permission_recovery.save_pending(
+                session, req.to_dict(),
+                deadline=float(getattr(req, "deadline", 0.0) or 0.0))
+
+        def _resolved(request_id: str, decision: str, reason: str) -> None:
+            self._permission_recovery.resolve_pending(
+                ws.session_id, request_id, decision, reason)
+
+        setter(on_pending=_persist, on_resolved=_resolved)
+
+    def _clear_persisted_permissions(self, session_id: str, *,
+                                     reason: str = "closed",
+                                     decision: str = "deny") -> int:
+        store = getattr(self, "_permission_recovery", None)
+        if store is None:
+            return 0
+        try:
+            return int(store.clear_session(
+                str(session_id), decision=decision,
+                reason=str(reason or "closed")) or 0)
+        except Exception as exc:
+            logger.debug("Could not clear persisted permissions: %s", exc)
+            return 0
+
+    def _register_recovered_relay(self, ws: WorkspaceSession,
+                                  req: Any, deadline: float) -> None:
+        """Re-arm the one-time relay callback slot WITHOUT sending a duplicate
+        alert for a recovered prompt."""
+        relay = getattr(ws, "relay", None)
+        if relay is None or not ws.background:
+            return
+        try:
+            from . import safety
+            from .channels import RelayPrompt
+            prompt = RelayPrompt(
+                request_id=str(req.request_id),
+                session_id=ws.session_id,
+                capability=str(req.category or "shell"),
+                target=safety.scrub(str(req.detail or ""))[:240],
+                reason=safety.scrub(
+                    str(req.action_summary or req.reason or ""))[:300],
+                callback_token=secrets.token_urlsafe(16),
+                expires_at=float(deadline or req.deadline or 0.0),
+            )
+            relay.register(prompt)
+        except Exception as exc:
+            logger.debug("Could not re-arm recovered relay prompt: %s", exc)
+
+    def _recover_parked_permissions(self) -> list[WorkspaceSession]:
+        """Rebuild sessions with durable parked permissions from state_dir.
+
+        Original session/request ids and the absolute deadline are preserved.
+        Recovery emits no notification/relay alert and never replays a task.
+        """
+        store = getattr(self, "_permission_recovery", None)
+        if store is None:
+            return []
+        try:
+            records = store.load_pending()
+        except Exception as exc:
+            logger.debug("Could not read durable pending permissions: %s", exc)
+            return []
+        if not records:
+            return []
+        from . import security
+
+        now = time.time()
+        recovered: list[WorkspaceSession] = []
+        for record in records:
+            session = record.get("session") or {}
+            sid = str(session.get("session_id") or "")
+            if not sid or self.get_session(sid) is not None:
+                continue
+            root_text = str(session.get("root") or "")
+            project_text = str(
+                session.get("project_root") or root_text or "")
+            if not root_text or not Path(root_text).is_dir():
+                logger.debug(
+                    "Skipping parked permission recovery: workspace missing "
+                    "for %s", sid)
+                continue
+            pending_items = list(record.get("pending") or [])
+            valid: list[tuple[Any, float]] = []
+            expired: list[Any] = []
+            for item in pending_items:
+                raw_req = item.get("request") if isinstance(item, dict) else None
+                if not isinstance(raw_req, dict):
+                    continue
+                try:
+                    req = security.PermissionRequest.from_dict(raw_req)
+                except (TypeError, ValueError):
+                    continue
+                try:
+                    deadline = float(
+                        item.get("deadline") or req.deadline or 0.0)
+                except (TypeError, ValueError):
+                    deadline = float(req.deadline or 0.0)
+                if deadline <= 0.0:
+                    deadline = float(req.created_at or now)
+                if deadline > 0.0 and now >= deadline:
+                    expired.append(req)
+                    continue
+                valid.append((req, deadline))
+            for req in expired:
+                try:
+                    store.resolve_pending(
+                        sid, req.request_id, "deny", "timeout")
+                except Exception as exc:
+                    logger.debug(
+                        "Could not expire stale parked permission: %s", exc)
+            root_path = Path(root_text)
+            project_path = Path(project_text or root_text)
+            root_override = (
+                root_path if str(root_path) != str(project_path) else None)
+            try:
+                ws = self.create_session(
+                    project_path,
+                    profile=str(session.get("profile") or ""),
+                    permission_mode=str(
+                        session.get("permission_mode") or ""),
+                    _session_id=sid,
+                    _created_at=float(session.get("created_at") or 0.0),
+                    _root_override=root_override,
+                )
+            except Exception as exc:
+                logger.debug(
+                    "Could not restore parked session %s: %s", sid, exc)
+                continue
+            ws.background = bool(session.get("background", False))
+            ws.worktree_branch = str(session.get("worktree_branch") or "")
+            ws.task = str(session.get("task") or "")
+            clients = session.get("attached_clients")
+            if isinstance(clients, list):
+                ws.attached_clients.update(
+                    str(c) for c in clients if str(c))
+            ws.last_activity = now
+            broker = ws.ctx.permission_broker
+            restored_reqs: list[Any] = []
+            for req, deadline in valid:
+                try:
+                    restored = broker.restore_pending(
+                        req, deadline=deadline)
+                except Exception as exc:
+                    logger.debug(
+                        "Could not restore pending permission %s: %s",
+                        getattr(req, "request_id", "?"), exc)
+                    continue
+                restored_reqs.append(restored)
+                self._register_recovered_relay(ws, restored, deadline)
+            if restored_reqs:
+                with self._lock:
+                    ws.state = "waiting_permission"
+                bus = getattr(ws.ctx, "event_bus", None)
+                emit = getattr(bus, "emit", None)
+                if callable(emit):
+                    for req in restored_reqs:
+                        try:
+                            emit("permission_recovered", **req.to_dict())
+                        except Exception:
+                            pass
+            else:
+                with self._lock:
+                    ws.state = "idle"
+            recovered.append(ws)
+        return recovered
+
     def get_session(self, session_id: str) -> WorkspaceSession | None:
         with self._lock:
             return self._sessions.get(str(session_id))
 
-    def close_session(self, session_id: str, *, reason: str = "closed") -> bool:
+    @staticmethod
+    def _workspace_paths(ws: WorkspaceSession) -> list[Path]:
+        out: list[Path] = []
+        for raw in (getattr(ws.ctx, "root", None),
+                    getattr(ws, "project_root", None)):
+            if raw is None or str(raw).strip() == "":
+                continue
+            try:
+                path = Path(raw).expanduser().resolve()
+            except OSError:
+                continue
+            if path not in out:
+                out.append(path)
+        return out
+
+    def _workspace_matches(self, ws: WorkspaceSession, root: Any) -> bool:
+        try:
+            wanted = Path(str(root)).expanduser().resolve()
+        except (OSError, ValueError):
+            return False
+        return wanted in self._workspace_paths(ws)
+
+    def resolve_session(self, session_id: str = "", root: Any = None, *,
+                        include_closed: bool = False) -> WorkspaceSession:
+        """Resolve an active session by explicit id or unambiguous workspace.
+
+        Explicit identity always wins (and a supplied workspace must match it).
+        A workspace-only lookup refuses ambiguity instead of picking one of
+        several sessions on the same root.
+        """
+        sid = str(session_id or "").strip()
+        root_raw = "" if root is None else str(root).strip()
+        if sid:
+            ws = self.get_session(sid)
+            if ws is None or (not include_closed and ws.state == "closed"):
+                raise SessionResolveError(404, f"session not found: {sid}",
+                                          session_id=sid)
+            if root_raw and not self._workspace_matches(ws, root_raw):
+                raise SessionResolveError(
+                    409,
+                    f"session {sid} belongs to a different workspace",
+                    session_id=sid)
+            return ws
+        if not root_raw:
+            raise SessionResolveError(
+                400, "session_id or workspace root is required")
+        try:
+            wanted = Path(root_raw).expanduser().resolve()
+        except (OSError, ValueError) as exc:
+            raise SessionResolveError(
+                400, f"invalid workspace root: {exc}") from exc
+        matches = [
+            ws for ws in self._all_sessions()
+            if ws.state != "closed" and self._workspace_matches(ws, wanted)
+        ]
+        if not matches:
+            raise SessionResolveError(
+                404, f"no active daemon session matches workspace: {wanted}")
+        if len(matches) > 1:
+            raise SessionResolveError(
+                409,
+                f"ambiguous workspace match: {len(matches)} active sessions "
+                f"for {wanted}; pass an explicit session_id",
+                sessions=[ws.metadata() for ws in matches])
+        return matches[0]
+
+    def resolve(self, session_id: str = "", root: Any = None, *,
+                include_closed: bool = False) -> WorkspaceSession:
+        """Alias for :meth:`resolve_session`."""
+        return self.resolve_session(session_id, root,
+                                    include_closed=include_closed)
+
+    def close_session(self, session_id: str, *, reason: str = "closed",
+                      preserve_restart: bool = False) -> bool:
         with self._lock:
             ws = self._sessions.pop(str(session_id), None)
             if ws is None:
                 return False
             ws.state = "closed"
+        broker = getattr(ws.ctx, "permission_broker", None)
+        preserve_fn = getattr(broker, "preserve_pending_for_shutdown", None)
+        if preserve_restart and callable(preserve_fn):
+            try:
+                preserve_fn(True)
+            except Exception as exc:
+                logger.debug("Could not preserve pending permissions: %s", exc)
         try:
             ws.ctx.close(reason=reason)
         except (OSError, RuntimeError, ValueError) as exc:
             logger.debug("Session context close failed: %s", exc)
             pass
+        if not preserve_restart:
+            # Ordinary close/cancel clears any durable parked permission
+            # record so a later daemon restart can never resurrect it.
+            self._clear_persisted_permissions(
+                ws.ctx.session_id, reason=reason, decision="deny")
         bus = getattr(ws.ctx, "event_bus", None)
         emit = getattr(bus, "emit", None)
         if callable(emit):
@@ -1306,10 +1874,10 @@ class DaemonServer:
         except OSError:
             pass
 
-    def _request_stop(self) -> None:
+    def _request_stop(self, *, preserve_pending: bool = True) -> None:
         def _stop() -> None:
             time.sleep(0.05)
-            self.stop()
+            self.stop(preserve_pending=bool(preserve_pending))
 
         spawn_thread_with_context(_stop, name="pedacito-daemon-stop")
 
@@ -1404,6 +1972,9 @@ class DaemonServer:
                 "sessions": len([ws for ws in self._all_sessions()
                                  if ws.state != "closed"]),
             }
+        if path.rstrip("/") == "/v1/sessions/resolve" \
+                and method in ("GET", "POST"):
+            return self._resolve_session_endpoint(method, query, body)
         if path == "/v1/sessions" and method == "GET":
             return 200, {"sessions": [
                 ws.metadata() for ws in self._all_sessions()
@@ -1444,7 +2015,14 @@ class DaemonServer:
                 "state": "ready" if ok else "draining",
             }
         if path == "/v1/shutdown" and method == "POST":
-            self._request_stop()
+            preserve_raw = body.get(
+                "preserve_pending", body.get("preservePending", True))
+            if isinstance(preserve_raw, str):
+                preserve = preserve_raw.strip().lower() not in (
+                    "0", "false", "no", "off")
+            else:
+                preserve = bool(preserve_raw)
+            self._request_stop(preserve_pending=preserve)
             return 202, {"ok": True, "stopping": True}
 
         if path.startswith("/v1/blackboard"):
@@ -1478,6 +2056,8 @@ class DaemonServer:
                     return self._steer(ws, body)
                 if action == "queue":
                     return self._queue(ws, body)
+                if action == "control":
+                    return self._control(ws, body)
             if (len(parts) == 5 and method == "POST" and parts[3] == "permission"
                     and parts[4] == "relay"):
                 return self._permission_relay(ws, body)
@@ -1489,6 +2069,10 @@ class DaemonServer:
                     "session_id": sid,
                     "queue": ws.list_prompt_queue(),
                 }
+            if len(parts) == 4 and method == "GET" and parts[3] == "control":
+                return self._control_snapshot(ws)
+            if len(parts) == 4 and method == "GET" and parts[3] == "snapshot":
+                return 200, self._session_view(ws)
         return 404, {"error": f"not found: {method} {path}"}
 
     # ------------------------------------------------------------------ #
@@ -1680,6 +2264,151 @@ class DaemonServer:
         spawn_thread_with_context(
             _send, name=f"pedacito-relay-{request_id[-6:]}", daemon=True)
 
+    def _control_state(self, ws: WorkspaceSession) -> dict[str, Any]:
+        from . import control_ui
+        with self._lock:
+            ws.last_activity = ws.last_activity
+            return control_ui.snapshot(
+                ws.ensure_control(), cfg=ws.ctx.cfg, tokens=ws.tokens,
+                progress=ws.progress, queued=len(ws.list_prompt_queue()),
+                branch=ws.worktree_branch, checkpoint=ws.checkpoint_id,
+                blockers=[ws.error], approvals=(),
+                permission_broker=getattr(ws.ctx, "permission_broker", None),
+                review_queue=getattr(ws.ctx, "review_queue", None),
+                root=ws.ctx.root or ws.project_root)
+
+    def _diff_payload(self, ws: WorkspaceSession, *,
+                      state: dict[str, Any] | None = None) -> dict[str, Any]:
+        """The session diff plus authoritative staged diff / revision state."""
+        from . import safety
+        root = ws.ctx.root or ws.project_root
+        diff = ""
+        try:
+            if root is not None and (Path(root) / ".git").exists():
+                from . import worktree as worktree_mod
+                diff = worktree_mod._git_raw(
+                    root, ["diff", "HEAD", "--"])
+        except _DAEMON_BEST_EFFORT_ERRORS as exc:
+            logger.debug("Could not read worktree diff: %s", exc)
+            diff = ""
+        if state is None:
+            state = self._control_state(ws)
+        staged = state.get("staged_diff") or {}
+        staged_text = str(staged.get("diff") or "")
+        combined = str(diff or "")
+        if staged_text:
+            combined = (combined.rstrip("\n") + "\n" + staged_text
+                        if combined.strip() else staged_text)
+        changed = [str(f) for f in (ws.changed_files or [])]
+        for item in staged.get("files") or []:
+            rel = str(item.get("rel") or item.get("file") or "")
+            if rel and rel not in changed:
+                changed.append(rel)
+        out = {
+            "ok": True,
+            "session_id": ws.session_id,
+            "changed_files": changed,
+            "diff": safety.scrub(combined),
+            "version": state.get("version"),
+            "snapshot_version": state.get("version"),
+            "control": state,
+            "staged_diff": staged,
+            "staged_reviews": list(state.get("staged_reviews") or []),
+            "revision_targets": list(state.get("revision_targets") or []),
+            "revision_target_map": dict(state.get("revision_target_map") or {}),
+        }
+        self._publish_pending(out, state)
+        return out
+
+    def _session_view(self, ws: WorkspaceSession, *,
+                      extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        meta = ws.metadata()
+        state = self._control_state(ws)
+        diffp = self._diff_payload(ws, state=state)
+        out = {
+            **meta,
+            "ok": True,
+            "session_id": ws.session_id,
+            "session": dict(meta),
+            "control": state,
+            "snapshot": state,
+            "version": state.get("version"),
+            "diff": diffp.get("diff", ""),
+            "changed_files": diffp.get("changed_files", []),
+            "staged_diff": state.get("staged_diff"),
+            "staged_reviews": list(state.get("staged_reviews") or []),
+            "revision_targets": list(state.get("revision_targets") or []),
+            "revision_target_map": dict(state.get("revision_target_map") or {}),
+        }
+        self._publish_pending(out, state)
+        if extra:
+            out.update(extra)
+        return out
+
+    @staticmethod
+    def _publish_pending(out: dict[str, Any], state: dict[str, Any]) -> None:
+        for key in (
+            "pending_approvals", "pending_approval_count",
+            "pending_permissions", "pending_permission_ids",
+            "pending_permission_count", "permission_ids", "permission_count",
+            "pending_reviews", "pending_review_ids",
+            "pending_review_count", "review_ids", "review_count",
+        ):
+            if key in state:
+                out[key] = copy.deepcopy(state[key])
+
+    def _resolve_session_endpoint(self, method: str,
+                                  query: dict[str, list[str]],
+                                  body: dict[str, Any]) -> tuple[int, Any]:
+        src: dict[str, Any] = {}
+        if method == "GET":
+            for key in ("session_id", "sessionId", "id", "sid", "session",
+                        "root", "project", "workspace", "path", "cwd",
+                        "client_id", "clientId", "attach"):
+                vals = query.get(key) or []
+                if vals:
+                    src[key] = vals[0]
+        else:
+            src = dict(body or {})
+        sid = str(src.get("session_id") or src.get("sessionId")
+                  or src.get("id") or src.get("sid")
+                  or src.get("session") or "").strip()
+        root = (src.get("root") or src.get("project")
+                or src.get("workspace") or src.get("path")
+                or src.get("cwd") or "")
+        client = str(src.get("client_id") or src.get("clientId") or "").strip()
+        if sid.lower() == "local":
+            return 400, {
+                "ok": False, "error": "local is not a daemon session; use the "
+                                      "explicit local-session path",
+                "detail": "local is not a daemon session",
+            }
+        try:
+            ws = self.resolve_session(sid, root or None)
+        except SessionResolveError as exc:
+            payload: dict[str, Any] = {
+                "ok": False, "error": exc.detail, "detail": exc.detail,
+                "status": exc.status,
+            }
+            if exc.sessions:
+                payload["sessions"] = exc.sessions
+            if exc.session_id:
+                payload["session_id"] = exc.session_id
+            return exc.status, payload
+        attach_raw = src.get("attach", True)
+        attach = not (isinstance(attach_raw, str)
+                      and attach_raw.strip().lower() in ("0", "false", "no"))
+        if client and attach:
+            ws.attached_clients.add(client)
+            ws.last_activity = time.time()
+        extra = {
+            "resolved": True,
+            "attached": bool(client and attach),
+            "created": False,
+            "mode": "daemon",
+        }
+        return 200, self._session_view(ws, extra=extra)
+
     def _steer(self, ws: WorkspaceSession,
                body: dict[str, Any]) -> tuple[int, Any]:
         """Queue a steering message into the session's steering inbox."""
@@ -1690,6 +2419,57 @@ class DaemonServer:
         ws.last_activity = time.time()
         return 200, {"ok": True, "session_id": ws.session_id,
                      "queued": True}
+
+    def _control(self, ws: WorkspaceSession,
+                 body: dict[str, Any]) -> tuple[int, Any]:
+        from . import control_ui
+
+        def enqueue(data):
+            item = ws.enqueue_prompt(data["text"], mode=data.get("mode") or "task",
+                                     pinned=data.get("pinned"))
+            self._emit_queue_updated(ws)
+            return item.to_dict()
+
+        def retry(strategy):
+            if not ws.task or ws.workers:
+                return "No settled task to retry"
+            task = ws.task + (f"\nRetry strategy: {strategy}" if strategy else "")
+            payload = {"task": task, "apply": ws.last_apply,
+                       "client_id": "retry"}
+            if ws.last_review:
+                payload["review"] = True
+            code, reply = self._prompt(ws, payload)
+            return "" if code == 202 else reply["error"]
+
+        if getattr(ws.ctx.review_queue, "durable", False):
+            self._recover_session_reviews(ws)
+        with self._lock:
+            ws.last_activity = time.time()
+            plane = ws.ensure_control()
+            code, payload = control_ui.submit(
+                plane, ws.session_id, body or {},
+                cfg=ws.ctx.cfg, enqueue=enqueue,
+                cancel=lambda: self._cancel(ws), retry=retry,
+                review_queue=getattr(ws.ctx, "review_queue", None),
+                root=ws.ctx.root or ws.project_root)
+            if code == 200:
+                payload["version"] = plane.snapshot().get("version")
+            return code, payload
+
+    def _control_snapshot(self, ws: WorkspaceSession) -> tuple[int, Any]:
+        """WP-9316: the session's control-plane snapshot (commands + drafts)."""
+        state = self._control_state(ws)
+        out = {
+            "ok": True,
+            "session_id": ws.session_id,
+            "version": state.get("version"),
+            "control": state,
+            "staged_diff": state.get("staged_diff"),
+            "staged_reviews": list(state.get("staged_reviews") or []),
+            "revision_targets": list(state.get("revision_targets") or []),
+        }
+        self._publish_pending(out, state)
+        return 200, out
 
     def _queue(self, ws: WorkspaceSession,
                body: dict[str, Any]) -> tuple[int, Any]:
@@ -1789,35 +2569,60 @@ class DaemonServer:
 
     def _diff(self, ws: WorkspaceSession) -> tuple[int, Any]:
         """A redacted unified diff of the session's worktree / changed files."""
-        from . import safety
-        root = ws.ctx.root or ws.project_root
-        diff = ""
-        try:
-            if root is not None and (Path(root) / ".git").exists():
-                from . import worktree as worktree_mod
-                diff = worktree_mod._git_raw(
-                    root, ["diff", "HEAD", "--"])
-        except _DAEMON_BEST_EFFORT_ERRORS as exc:
-            logger.debug("Could not read worktree diff: %s", exc)
-            diff = ""
-        return 200, {
-            "ok": True,
-            "session_id": ws.session_id,
-            "changed_files": list(ws.changed_files),
-            "diff": safety.scrub(diff),
-        }
+        return 200, self._diff_payload(ws)
 
     def _create_or_attach(self, body: dict[str, Any]) -> tuple[int, Any]:
-        sid = str(body.get("session_id") or body.get("sessionId") or "")
+        sid = str(body.get("session_id") or body.get("sessionId")
+                  or body.get("sid") or "").strip()
         client = str(body.get("client_id") or body.get("clientId") or "http")
+        root = (body.get("root") or body.get("project")
+                or body.get("workspace") or body.get("path")
+                or body.get("cwd") or "")
         if sid:
+            if sid.lower() == "local":
+                return 400, {
+                    "ok": False, "error": "local is not a daemon session; use "
+                                          "the explicit local-session path",
+                    "detail": "local is not a daemon session",
+                }
             ws = self.get_session(sid)
             if ws is None:
                 return 404, {"error": f"session not found: {sid}"}
+            if str(root).strip() and not self._workspace_matches(ws, root):
+                return 409, {
+                    "ok": False,
+                    "error": f"session {sid} belongs to a different workspace",
+                    "detail": f"session {sid} belongs to a different workspace",
+                    "session_id": sid,
+                }
             ws.attached_clients.add(client)
             ws.last_activity = time.time()
-            return 200, {"ok": True, "attached": True, **ws.metadata()}
-        root = body.get("root") or body.get("project") or ""
+            return 200, self._session_view(
+                ws, extra={"attached": True, "resolved": True,
+                           "created": False, "mode": "daemon"})
+        resolve_only = any(bool(body.get(key)) for key in (
+            "attach", "resolve", "resolve_existing", "existing",
+            "existing_only", "attach_existing", "workspace_match"))
+        if body.get("create") is False:
+            resolve_only = True
+        if resolve_only:
+            if not str(root).strip():
+                return 400, {"error": "root is required to resolve a session"}
+            try:
+                ws = self.resolve_session("", root)
+            except SessionResolveError as exc:
+                payload: dict[str, Any] = {
+                    "ok": False, "error": exc.detail, "detail": exc.detail,
+                    "status": exc.status,
+                }
+                if exc.sessions:
+                    payload["sessions"] = exc.sessions
+                return exc.status, payload
+            ws.attached_clients.add(client)
+            ws.last_activity = time.time()
+            return 200, self._session_view(
+                ws, extra={"attached": True, "resolved": True,
+                           "created": False, "mode": "daemon"})
         if not str(root).strip():
             return 400, {"error": "root is required to create a session"}
         try:
@@ -1836,7 +2641,9 @@ class DaemonServer:
             return 400, {"error": f"{type(exc).__name__}: {exc}"}
         ws.background = bool(body.get("background", False))
         ws.attached_clients.add(client)
-        return 201, {"ok": True, "attached": False, **ws.metadata()}
+        return 201, self._session_view(
+            ws, extra={"attached": False, "resolved": False,
+                       "created": True, "mode": "daemon"})
 
     def _max_parallel(self, cfg: Any = None) -> int:
         """The clamped `max_parallel_sessions` ceiling (1..16, default 3)."""
@@ -1860,10 +2667,11 @@ class DaemonServer:
                    or body.get("message") or "").strip()
         if not task:
             return 400, {"error": "task is required"}
-        apply_ = bool(body.get("apply", False))
+        apply_, review_, mode_name = resolve_prompt_mode(
+            body, default_apply=False)
         client = str(body.get("client_id") or body.get("clientId") or "http")
         with self._lock:
-            if ws.state in _ACTIVE_STATES:
+            if ws.state in _ACTIVE_STATES or ws.workers:
                 return 409, {"error": "session is busy"}
             # WP-9009: while the daemon is quiescing (this root or globally),
             # refuse NEW prompts so a concurrent `quiesce()` cannot be undercut
@@ -1884,15 +2692,25 @@ class DaemonServer:
                                  f"session(s) already running; cancel one or "
                                  f"wait for it to finish"}
             ws.attached_clients.add(client)
-            self._spawn_prompt(ws, task, apply_)
+            if review_:
+                self._spawn_prompt(ws, task, apply_, review=True)
+            else:
+                self._spawn_prompt(ws, task, apply_)
             state = ws.state
         return 202, {"ok": True, "session_id": ws.session_id,
-                     "state": state}
+                     "state": state, "mode": mode_name,
+                     "apply": bool(apply_), "review": bool(review_)}
 
     def _spawn_prompt(self, ws: WorkspaceSession, task: str,
-                      apply_: bool, pinned: list[str] | None = None) -> None:
+                      apply_: bool, pinned: list[str] | None = None,
+                      review: bool = False) -> None:
         """Mark `ws` running and start a worker for `task` (no busy/parallel
         checks: the caller owns admission, e.g. the prompt queue auto-drain)."""
+        if ws.control is not None and ws.control.fenced:
+            ws.control = None
+        ws.ensure_control().start_turn()
+        ws.last_apply = bool(apply_)
+        ws.last_review = bool(review)
         ws.task = task
         ws.pinned = [str(p) for p in (pinned or []) if str(p)]
         ws.progress = {"phase": "running", "step": 0,
@@ -1914,7 +2732,8 @@ class DaemonServer:
             # finally-prune (which takes self._lock), so a fast finishing
             # worker can never be appended after it already pruned itself.
             worker = spawn_thread_with_context(
-                self._prompt_worker, args=(ws.session_id, task, apply_, ws.pinned),
+                self._prompt_worker,
+                args=(ws.session_id, task, apply_, ws.pinned, bool(review)),
                 name=f"pedacito-daemon-{ws.session_id[-6:]}", daemon=True)
             ws.workers.append(worker)
 
@@ -1997,8 +2816,15 @@ class DaemonServer:
                             continue
                         else:
                             # Restored session (no live worker): re-dispatch.
-                            self._spawn_prompt(ws, ws.task, ws.rate_limit_apply,
-                                               pinned=getattr(ws, "pinned", None))
+                            if ws.rate_limit_review:
+                                self._spawn_prompt(
+                                    ws, ws.task, ws.rate_limit_apply,
+                                    pinned=getattr(ws, "pinned", None),
+                                    review=True)
+                            else:
+                                self._spawn_prompt(
+                                    ws, ws.task, ws.rate_limit_apply,
+                                    pinned=getattr(ws, "pinned", None))
                             resumed = True
                 if resumed and journal is not None:
                     try:
@@ -2016,6 +2842,26 @@ class DaemonServer:
             return
         if kind == "permission_decision":
             if ws.state == "waiting_permission":
+                # A live worker continues running after its decision; a
+                # recovered (worker-less) parked session returns to a settled
+                # state instead of pretending a task is running/replayed.
+                workers = getattr(ws, "workers", None)
+                if workers is None or workers:
+                    ws.state = "running"
+                else:
+                    decision = str(
+                        payload.get("decision") or "").strip().lower()
+                    if decision in ("deny", "denied"):
+                        ws.state = "cancelled" if ws.background else "idle"
+                    else:
+                        ws.state = "idle"
+            return
+        if kind == "review_staged":
+            if ws.state == "running":
+                ws.state = "waiting_review"
+            return
+        if kind == "review_decision":
+            if ws.state == "waiting_review":
                 ws.state = "running"
             return
         if kind == "permission_request":
@@ -2148,7 +2994,8 @@ class DaemonServer:
 
     def _park_for_rate_limit(self, ws: WorkspaceSession, exc: RateLimitPausedError,
                              task: str, apply_: bool,
-                             parked_worker: bool = False) -> bool:
+                             parked_worker: bool = False,
+                             review: bool = False) -> bool:
         """Record a rate-limit pause and report whether to auto-resume in-place.
 
         W041: stores the pause metadata + journal WAL, clears run-scoped
@@ -2162,6 +3009,7 @@ class DaemonServer:
         ws.rate_limit_provider = exc.provider
         ws.rate_limit_reset_at = exc.reset_at or (time.time() + exc.retry_after_s)
         ws.rate_limit_apply = bool(apply_)
+        ws.rate_limit_review = bool(review)
         ws.rate_limit_credential_id = str(getattr(exc, "credential_id", "") or "")
         ws.rate_limit_hard_quota = bool(getattr(exc, "hard_quota", False))
         ws.auto_resume_rate_limits = bool(
@@ -2182,7 +3030,8 @@ class DaemonServer:
                 str(exc), provider=exc.provider,
                 retry_after_s=exc.retry_after_s,
                 reset_at=ws.rate_limit_reset_at,
-                resume_payload={"task": task, "apply": bool(apply_)})
+                resume_payload={"task": task, "apply": bool(apply_),
+                                "review": bool(review)})
             ws.journal_wal_id = journal.wal_id
         except _DAEMON_BEST_EFFORT_ERRORS as exc2:
             logger.debug("Could not record rate-limit pause: %s", exc2)
@@ -2195,7 +3044,8 @@ class DaemonServer:
         return ws.auto_resume_rate_limits
 
     def _make_rate_limit_pause_hook(self, ws: WorkspaceSession, ctx: Any,
-                                    task: str, apply_: bool) -> Callable[..., bool]:
+                                    task: str, apply_: bool,
+                                    review: bool = False) -> Callable[..., bool]:
         """Return the in-place pause hook the LLM client calls when a long
         cooldown cannot be waited out against a wall-clock budget (W041).
 
@@ -2214,7 +3064,7 @@ class DaemonServer:
             exc.credential_id = str(cred_id or "")
             exc.hard_quota = bool(hard_quota)
             self._park_for_rate_limit(ws, exc, task, apply_,
-                                      parked_worker=True)
+                                      parked_worker=True, review=review)
             if not self._wait_rate_limit_resume(ws, ctx):
                 # Cancelled during the wakeup race: park cleanly and abort.
                 ws.error = "cancelled during the rate-limit wait"
@@ -2233,7 +3083,8 @@ class DaemonServer:
         return hook
 
     def _prompt_worker(self, session_id: str, task: str,
-                       apply_: bool, pinned: list[str] | None = None) -> None:
+                       apply_: bool, pinned: list[str] | None = None,
+                       review: bool = False) -> None:
         ws = self.get_session(session_id)
         if ws is None or ws.state == "closed":
             return
@@ -2241,20 +3092,21 @@ class DaemonServer:
         bus = ctx.event_bus
         cfg = ctx.cfg
         pins = [str(p) for p in (pinned or []) if str(p)]
-        # Steering: deliver queued messages between gather steps (the same
-        # `cfg._steer` wiring the chat/REPL paths use).
-        if getattr(cfg, "allow_steering", True):
-            try:
-                cfg._steer = ws.steering_inbox
-            except (AttributeError, TypeError, ValueError) as exc:
-                logger.debug("Could not attach steering inbox to config: %s", exc)
-                pass
+        from .steering import ControlInbox
+        plane = ws.ensure_control()
+        try:
+            cfg._steer = ControlInbox(plane, ws.steering_inbox, ctx.cancel_event)
+        except (AttributeError, TypeError, ValueError) as exc:
+            logger.debug("Could not attach steering inbox to config: %s", exc)
         # WP-5403b: only a clean, non-cancelled settle may auto-drain the queue.
         drained_cleanly = False
         result = None
         try:
             if bus is not None:
                 bus.emit("prompt_started", task=task[:4000], apply=bool(apply_),
+                         review=bool(review),
+                         mode=("review" if review else
+                               "apply" if apply_ else "dry_run"),
                          pinned=list(pins))
             # W041: install the in-place pause hook so a long cooldown during
             # the task's LLM calls parks + resumes INSIDE the pending call
@@ -2262,32 +3114,32 @@ class DaemonServer:
             # (which would duplicate already-completed edits).
             try:
                 cfg._rate_limit_pause_hook = self._make_rate_limit_pause_hook(
-                    ws, ctx, task, apply_)
+                    ws, ctx, task, apply_, review=review)
             except (AttributeError, TypeError, ValueError) as exc:
                 logger.debug("Could not install rate-limit pause hook: %s", exc)
                 pass
             self._revalidate_session_policy_and_grants(ws)
             with use_session(ctx), _DaemonBudgetScope(ws, ctx) as budget:
                 budget.guard()
+                if plane.paused:
+                    plane.worker_boundary(ctx.cancel_event, finishing=True)
+                    plane.begin_atomic()
                 if self._runner is not None:
-                    try:
-                        result = self._runner(ctx, task, apply_, pins)
-                    except TypeError:
-                        try:
-                            result = self._runner(ctx, task, apply_)
-                        except TypeError:
-                            result = self._runner(ctx, task)
+                    result = _call_daemon_runner(
+                        self._runner, ctx, task, apply_, pins, bool(review))
                 else:
                     result = None
                 detail = budget.check_refusal(result)
                 if detail:
                     from .llm import BudgetExceeded
                     raise BudgetExceeded(detail)
+            plane.worker_boundary(ctx.cancel_event, finishing=True)
             reply = ""
             changed: list[str] = []
             tokens: dict = {"prompt": 0, "completion": 0, "total": 0}
             cost_usd = 0.0
             if isinstance(result, dict):
+                ws.checkpoint_id = str(result.get("checkpoint_id") or ws.checkpoint_id)
                 reply = str(result.get("reply") or result.get("digest") or "")
                 changed = list(result.get("changed_files")
                                or result.get("changed") or [])
@@ -2345,7 +3197,7 @@ class DaemonServer:
                                "max_steps": 0}
                 return
             self._park_for_rate_limit(ws, exc, task, apply_,
-                                      parked_worker=False)
+                                      parked_worker=False, review=review)
             ws.progress = {"phase": "paused", "step": 0, "max_steps": 0}
             if bus is not None:
                 bus.emit("prompt_error", ok=False, error=ws.error[:1000])
@@ -2354,6 +3206,10 @@ class DaemonServer:
             existing = str(getattr(ws, "error", "") or "")
             if "cancel" in existing.lower():
                 ws.error = existing
+            elif ctx.cancel_event.is_set():
+                # A cancelled run must report cancellation rather than a
+                # control-boundary fence message.
+                ws.error = "cancelled"
             else:
                 ws.error = str(exc) or "cancelled"
             ws.state = "cancelled" if ws.background else "idle"
@@ -2382,6 +3238,7 @@ class DaemonServer:
             if ws.background:
                 self._notify(ws, "failed", ws.error)
         finally:
+            plane.end_atomic()
             self._clear_run_grants(ws)
             ws.last_activity = time.time()
             try:
@@ -2411,6 +3268,7 @@ class DaemonServer:
         if drained_cleanly:
             with self._lock:
                 if (not ctx.cancel_event.is_set()
+                        and not plane.fenced and not plane.paused
                         and ws.state not in _ACTIVE_STATES
                         and not self._quiescing_for(ws)):
                     nxt = ws.pop_next_prompt()
@@ -2418,17 +3276,32 @@ class DaemonServer:
                         # WP-9009: honor the queued item's mode and carry its
                         # pinned files instead of forcing apply=True / dropping
                         # the pins on every auto-drained prompt.
-                        apply_nxt = str(nxt.mode or "task").lower() in (
-                            "task", "auto")
-                        self._spawn_prompt(ws, nxt.text, apply_nxt,
-                                           pinned=list(nxt.pinned))
+                        apply_nxt, review_nxt, _mode = resolve_prompt_mode(
+                            {"mode": nxt.mode}, default_apply=False)
+                        if review_nxt:
+                            self._spawn_prompt(
+                                ws, nxt.text, apply_nxt,
+                                pinned=list(nxt.pinned), review=True)
+                        else:
+                            self._spawn_prompt(ws, nxt.text, apply_nxt,
+                                               pinned=list(nxt.pinned))
 
     def _cancel(self, ws: WorkspaceSession) -> tuple[int, Any]:
+        with self._lock:
+            if not ws.ensure_control().fenced:
+                ws.control.submit({"kind": "cancel"})
+            with ws._queue_lock:
+                for prompt in ws.prompt_queue:
+                    prompt.held = True
         try:
             ws.ctx.cancel("cancelled")
         except (AttributeError, OSError, RuntimeError, ValueError) as exc:
             logger.debug("Could not cancel session context: %s", exc)
             pass
+        # Ordinary cancellation always clears durable parked permissions (a
+        # restart preserves them; an explicit cancel must not resurrect them).
+        self._clear_persisted_permissions(
+            ws.session_id, reason="cancelled", decision="deny")
         # W041: wake a parked rate-limit hook immediately; it checks
         # cancel_event and aborts with zero further provider requests. Mark an
         # honest cancelled outcome (never `done` with an empty error).
@@ -2478,6 +3351,8 @@ class DaemonServer:
             return 404, {"error": "no review queue for this session"}
         if not review_id or not action:
             return 400, {"error": "review_id and action are required"}
+        if queue.get(review_id) is None:
+            self._recover_session_reviews(ws)
         files = body.get("files")
         if files is not None and not isinstance(files, list):
             files = None
@@ -2486,8 +3361,51 @@ class DaemonServer:
             hunks = None
         ok, detail = queue.decide(review_id, action, files=files,
                                   accepted_hunks=hunks)
+        if ok:
+            bus = getattr(ws.ctx, "event_bus", None)
+            emit = getattr(bus, "emit", None)
+            if callable(emit):
+                try:
+                    staged = queue.get(review_id)
+                    emit("review_decision", review_id=review_id,
+                         action=str(action or ""),
+                         outcome=str(getattr(staged, "outcome", "") or ""))
+                except _DAEMON_BEST_EFFORT_ERRORS as exc:
+                    logger.debug("Could not emit review decision: %s", exc)
         ws.last_activity = time.time()
         return (200 if ok else 409), {"ok": bool(ok), "detail": detail}
+
+    def _recover_session_reviews(self, ws: WorkspaceSession) -> list[Any]:
+        """Re-attach durable pending reviews with a host writer (best effort)."""
+        queue = getattr(ws.ctx, "review_queue", None)
+        if queue is None:
+            return []
+        recover = getattr(queue, "recover_staged_reviews", None)
+        if not callable(recover):
+            return []
+        root = ws.ctx.root or ws.project_root
+        if root is None:
+            return []
+
+        def _factory(record):
+            rid = str(record.get("review_id") or "")
+            root_path = Path(root)
+
+            def _writer():
+                from . import review as review_mod
+                live = queue.get(rid)
+                if live is not None:
+                    diffs = list(live.diffs)
+                else:
+                    diffs = review_mod.staged_review_from_record(record).diffs
+                return review_mod.write_files(root_path, diffs, None)
+            return _writer
+
+        try:
+            return list(recover(writer_factory=_factory) or [])
+        except _DAEMON_BEST_EFFORT_ERRORS as exc:
+            logger.debug("Could not recover durable reviews: %s", exc)
+            return []
 
     def _stream_events(self, handler: BaseHTTPRequestHandler,
                        query: dict[str, list[str]]) -> None:
@@ -2656,6 +3574,27 @@ def daemon_request(method: str, path: str, body: dict[str, Any] | None = None,
                       method.upper(), path, body, timeout)
 
 
+def resolve_session(session_id: str = "", root: Path | str | None = None,
+                    *, state_dir: Path | str | None = None,
+                    client_id: str = "", timeout: float = 3.0
+                    ) -> tuple[int, dict[str, Any]]:
+    """Resolve an authenticated daemon session by id or workspace match."""
+    body: dict[str, Any] = {}
+    if session_id:
+        body["session_id"] = str(session_id)
+    if root is not None:
+        body["root"] = str(root)
+    if client_id:
+        body["client_id"] = str(client_id)
+    if not body.get("session_id") and "root" not in body:
+        body["root"] = str(Path.cwd())
+    return daemon_request("POST", "/v1/sessions/resolve", body,
+                          state_dir=state_dir, timeout=timeout)
+
+
+resolve = resolve_session
+
+
 def daemon_status(state_dir: Path | str | None = None) -> dict[str, Any]:
     """A JSON-safe status record that is always safe to call offline."""
     info = read_daemon_info(state_dir)
@@ -2672,7 +3611,8 @@ def daemon_status(state_dir: Path | str | None = None) -> dict[str, Any]:
 
 
 def run_task_in_session(ctx, task: str, apply_: bool = True,
-                        pinned: list[str] | None = None) -> dict:
+                        pinned: list[str] | None = None,
+                        review: bool = False) -> dict:
     """The daemon's default worker runner: run `task` in the session's context.
 
     Builds the LLM client and agent from the session's (warm, shared) index and
@@ -2707,7 +3647,7 @@ def run_task_in_session(ctx, task: str, apply_: bool = True,
         pass
     agent = Agent(idx, client, cfg)
     tr = loop_mod.run_task(root, cfg, client, agent, idx, str(task),
-                           apply=bool(apply_),
+                           apply=bool(apply_), review=bool(review),
                            pinned=[str(p) for p in (pinned or []) if str(p)])
     changed: list[str] = []
     diffs: list[str] = []
@@ -2736,6 +3676,7 @@ def run_task_in_session(ctx, task: str, apply_: bool = True,
         completion = 0
     return {
         "reply": str(getattr(tr, "reply", "") or ""),
+        "checkpoint_id": str(getattr(tr, "checkpoint_id", "") or ""),
         "changed_files": changed,
         "diff": "\n".join(diffs),
         "tokens": {"prompt": prompt, "completion": completion,
@@ -2750,9 +3691,12 @@ __all__ = [
     "MAX_QUEUED_PROMPTS",
     "QueuedPrompt",
     "DaemonServer",
+    "SessionResolveError",
     "WorkspaceSession",
     "daemon_request",
     "daemon_status",
     "read_daemon_info",
+    "resolve_prompt_mode",
+    "resolve_session",
     "run_task_in_session",
 ]

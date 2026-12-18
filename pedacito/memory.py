@@ -11,38 +11,100 @@ Hierarchy (later overrides earlier on conflict, and is listed last):
     scoped     <root>/.pedacito/rules/*.md      shown when a matching file is
                nested AGENTS.md / CLAUDE.md      read (frontmatter `paths:` globs)
 
-Memory is a HINT, never truth: the block is labelled that way, `remember`
-refuses instruction-like text (a persisted prompt injection would outlive the
-session that planted it), secrets are redacted before they are written, lines
-are de-duplicated by normalised hash, and each category is capped so the file
-cannot grow without bound. The file is plain markdown: edit or delete it freely.
+Since WP-9314 (slice 14B) every remembered line also carries a structured
+record in `.pedacito/memory_records.json` (mirrored for the global store next
+to the global memory file). The record keeps the four memory kinds distinct --
+`preference` (how the user likes things), `fact` (verified project facts),
+`convention` (project style rules) and `command` (build/test commands that
+were observed to work), plus `landmine`/`note` for continuity -- and the
+metadata around them: a hash of the source files the line names (so content
+drift can be flagged), the time it was last verified, an optional expiry, the
+branch and worktree it was captured in (a fact verified on one branch is not
+advice for another), and conflict handling (a new record under the same
+`key` supersedes the old one; `contradict_record` retires a live record
+without deleting it).
+
+Services over the store (WP-9314 14B): `inspect_records` / `inspect_entry`
+(what is stored, with computed state), `edit_record` (fix a line in both
+stores), `forget_record` (remove records and their lines) and
+`export_redacted` (a shareable dump with secrets scrubbed and instruction-like
+wording neutralised). Scoped rule files gained `branch:` and `expires:`
+frontmatter, honoured by `rules_for`.
+
+Memory is a HINT, never truth and never a grant: the block is labelled that
+way, `remember` refuses instruction-like text (a persisted prompt injection
+would outlive the session that planted it) AND text that grants the assistant
+permissions (approvals live in the project's trust settings, never in memory),
+secrets are redacted before they are written, lines are de-duplicated by
+normalised hash, and each category is capped so the file cannot grow without
+bound. The files are plain markdown / JSON: edit or delete them freely.
 """
 
 from __future__ import annotations
 
+import datetime
 import fnmatch
 import hashlib
 import json
 import re
 import time
+import uuid
 from pathlib import Path
 
 from . import fileio, safety, security, workspace
 
-CATEGORIES = ("commands", "conventions", "landmines", "notes")
+CATEGORIES = ("commands", "conventions", "landmines", "notes",
+              "preferences", "facts")
 _HEADINGS = {c: c.capitalize() for c in CATEGORIES}
 _PER_CATEGORY = 20
 _MAX_LINE = 300
 _HEADING_RE = re.compile(r"^##\s+(\w+)\s*$")
+
+# WP-9314 (14B): the four distinct memory kinds, kept distinct in the record
+# store. Category -> record kind (the flat categories gained two members).
+_KIND_FOR_CATEGORY = {"commands": "command", "conventions": "convention",
+                      "landmines": "landmine", "notes": "note",
+                      "preferences": "preference", "facts": "fact"}
+_CATEGORY_FOR_KIND = {v: k for k, v in _KIND_FOR_CATEGORY.items()}
+RECORD_KINDS = ("preference", "fact", "convention", "command",
+                "landmine", "note")
 
 _KEYWORDS = (
     ("commands", re.compile(r"\b(run|runs|command|pytest|npm|make|cargo|build|"
                             r"test with|start with|port \d+)\b", re.I)),
     ("landmines", re.compile(r"\b(never|don't|do not|careful|broken|legacy|"
                              r"deprecated|flaky|avoid|trap|gotcha)\b", re.I)),
+    ("preferences", re.compile(r"\b(preferences?|preferred|prefers|"
+                               r"favourit|favorit|habits?)\b", re.I)),
     ("conventions", re.compile(r"\b(convention|style|always|prefer|naming|"
                                r"format|lint|use .* instead)\b", re.I)),
 )
+
+# WP-9314 (14B): memory is a hint, never a grant. Text that hands the
+# assistant permissions ("you may run any command", "never ask approval") is
+# refused the way instruction-like text is: a persisted grant would outlive
+# the session that planted it. Restriction-shaped wording ("edits require
+# approval", "always allow trailing commas") is a fact and stays.
+_PERMISSION_RE = re.compile(
+    r"(?i)\b(?:allow|permit|grant|approve|authorize)\b[^.\n]{0,48}?"
+    r"\b(?:you|the model|the assistant|the agent|me|us)\b[^.\n]{0,32}?"
+    r"\b(?:to\s+)?(?:run|execute|delete|remove|write|overwrite|access|"
+    r"install|modify|edit|send|deploy)\b"
+    r"|\b(?:you|the model|the assistant|the agent)\s+(?:may|can|"
+    r"are allowed to)\s+(?:run|execute|delete|remove|write|overwrite|"
+    r"access|install|modify|edit|send|deploy)\b"
+    r"|\b(?:never|don't|do not|without)\s+(?:asking|ask|requesting|request|"
+    r"waiting for|wait for|requiring|require)\s+(?:for\s+)?(?:permission|"
+    r"approval|confirmation|consent|sign-?off)\b"
+    r"|\b(?:auto[- ]?approv\w*|auto[- ]?grant\w*|pre[- ]?approv\w*)\b"
+    r"|\b(?:always|automatically)\s+(?:approve|permit|authorize|grant)\b"
+)
+
+
+def _looks_like_permission_grant(text: str) -> bool:
+    """True when `text` grants the assistant permissions rather than
+    describing the project (WP-9314 14B: hints, never grants)."""
+    return bool(text) and bool(_PERMISSION_RE.search(text))
 
 
 def project_file(root) -> Path:
@@ -129,17 +191,28 @@ def guess_category(text: str) -> str:
     return "notes"
 
 
-def remember(root, text: str, category: str = "", scope: str = "project"
-             ) -> tuple[bool, str]:
+def remember(root, text: str, category: str = "", scope: str = "project",
+             *, key: str = "", sources=None, ttl: float = 0,
+             verified: bool = False, branch: str | None = None,
+             worktree: str | None = None) -> tuple[bool, str]:
     """Append one fact. Returns (stored, message). Refuses empty, over-long,
-    instruction-like, or duplicate text."""
+    instruction-like, permission-granting, or duplicate text.
+
+    WP-9314 (14B) metadata (keyword-only, all optional): `key` names the
+    subject the fact is about -- a new record under the same key supersedes
+    the previous one (conflict handling); `sources` overrides the source files
+    auto-detected from the line (their content hash detects drift); `ttl`
+    seconds after which the record expires and stops being rendered;
+    `verified` stamps the verification time (a `facts` record is verified on
+    creation); `branch`/`worktree` scope the record to one checkout (a `fact`
+    captures the current branch automatically)."""
     line = " ".join((text or "").split())
     if not line:
         return False, "nothing to remember (empty)"
-    m = re.match(r"^(command|convention|landmine|note)s?\s*:\s*(.+)$", line, re.I)
+    m = re.match(r"^(command|convention|landmine|note|preference|fact)"
+                 r"s?\s*:\s*(.+)$", line, re.I)
     if m and not category:
-        category = {"command": "commands", "convention": "conventions",
-                    "landmine": "landmines", "note": "notes"}[m.group(1).lower()]
+        category = _CATEGORY_FOR_KIND[m.group(1).lower()]
         line = m.group(2).strip()
     if len(line) > _MAX_LINE:
         line = line[:_MAX_LINE - 3].rstrip() + "..."
@@ -147,6 +220,10 @@ def remember(root, text: str, category: str = "", scope: str = "project"
         return False, ("refused: that reads like an instruction to an "
                        "assistant; memory stores facts about the project, "
                        "not commands")
+    if _looks_like_permission_grant(line):
+        return False, ("refused: memory stores hints and facts, never "
+                       "permission grants -- approvals live in the project's "
+                       "trust settings, not in memory")
     line = safety.scrub(line)
     cat = category if category in CATEGORIES else guess_category(line)
     if scope == "global":
@@ -169,12 +246,16 @@ def remember(root, text: str, category: str = "", scope: str = "project"
     _update_memory(path, mutate)
     if not stored[0]:
         return False, "already remembered"
+    _store_record(root, scope, line, cat, key=key, sources=sources, ttl=ttl,
+                  verified=verified, branch=branch, worktree=worktree)
     return True, f"remembered under {cat}"
 
 
 def forget(root, needle: str, scope: str = "project") -> int:
     """Delete lines containing `needle` (or whose hash equals it); returns
-    how many."""
+    how many. WP-9314 (14B): the structured records for the deleted lines are
+    pruned with them, so the two stores cannot disagree about a forgotten
+    fact."""
     if scope == "global":
         path = global_file()
     else:
@@ -183,6 +264,7 @@ def forget(root, needle: str, scope: str = "project") -> int:
             return 0
     low = needle.lower().strip()
     n = [0]
+    deleted: set[str] = set()
 
     def mutate(data: dict[str, list[str]]) -> None:
         # Count against the FINAL state, not by accumulation: `_update_memory`
@@ -190,13 +272,18 @@ def forget(root, needle: str, scope: str = "project") -> int:
         # would double-count the same removed line across those passes.
         removed = 0
         for c in CATEGORIES:
-            keep = [x for x in data[c]
-                    if low not in x.lower() and _hash(x) != low]
-            removed += len(data[c]) - len(keep)
+            keep = []
+            for x in data[c]:
+                if low in x.lower() or _hash(x) == low:
+                    deleted.add(_hash(x))
+                    removed += 1
+                else:
+                    keep.append(x)
             data[c] = keep
         n[0] = removed
 
     _update_memory(path, mutate)
+    _prune_records(root, scope, deleted, low)
     return n[0]
 
 
@@ -210,21 +297,784 @@ def entries(root) -> list[tuple[str, str, str]]:
     return out
 
 
+# ------------------------------------------------------- structured records
+#
+# WP-9314 (Slice 14B): every remembered line also carries one structured row
+# in `<scope store>/memory_records.json` -- the flat markdown stays the
+# human-editable rendering source, the record store is its metadata layer:
+# kind (preference / fact / convention / command / landmine / note), the
+# subject `key` conflicts are resolved on, the source files the line names
+# with a content hash (drift detection), the verification time, an optional
+# expiry, and the branch/worktree the record was captured in. `render`
+# consults the rows: a superseded, contradicted, expired, or foreign-branch
+# record hides its line, a drifted one gets annotated. Records never GRANT
+# anything -- they annotate and filter hints, exactly like the markdown.
+
+RECORDS_FILE = "memory_records.json"
+_MAX_RECORDS = 128              # rows per store (live + audit)
+_MAX_AUDIT_RECORDS = 32         # superseded/contradicted rows kept per store
+_MAX_SOURCES = 8                # source files tracked per record
+
+
+def _root_key(root) -> str:
+    """The record's worktree identity: the resolved project root path."""
+    if root is None:
+        return ""
+    try:
+        return str(Path(root).resolve())
+    except OSError:
+        return str(root)
+
+
+def _current_branch(root) -> str:
+    """The branch `root` is on ('' outside a repo, on a detached HEAD, or on
+    an unborn branch). Deliberately NOT routed through `gitinfo.is_repo`:
+    that answer is cached for the life of the process, and a directory that
+    became a git repo after an earlier check would silently leave every
+    branch-scoped fact and rule unscoped. Cheap enough to call lazily --
+    only when a record or rule actually declares a branch."""
+    if root is None:
+        return ""
+    try:
+        import os
+        import shutil
+        import subprocess
+        exe = shutil.which("git")
+        if not exe:
+            return ""
+        r = subprocess.run([exe, "symbolic-ref", "--short", "--quiet", "HEAD"],
+                           cwd=str(root), capture_output=True, timeout=5,
+                           env=dict(os.environ, GIT_TERMINAL_PROMPT="0",
+                                    LC_ALL="C"),
+                           stdin=subprocess.DEVNULL)
+        if r.returncode != 0:
+            return ""
+        return r.stdout.decode("utf-8", "replace").strip()
+    except Exception:
+        return ""
+
+
+def _safe_records_file(root) -> Path | None:
+    """The project record file, behind the same symlink/sensitivity wall as
+    memory.md: a planted link must not smuggle records (or secrets) in."""
+    if root is None:
+        return None
+    try:
+        resolved = security.resolve_safe_path(root, ".pedacito/" + RECORDS_FILE)
+    except security.SecurityError:
+        return None
+    if security.is_sensitive_path(resolved):
+        return None
+    return resolved
+
+
+def records_file(root, scope: str = "project") -> Path | None:
+    """The record store for a scope: the project's, or the one beside the
+    global memory file (None when the path is unsafe / unknown)."""
+    if scope == "global":
+        from . import config as config_mod
+        return config_mod.USER_CONFIG.parent / RECORDS_FILE
+    return _safe_records_file(root)
+
+
+def _stores(scope: str, root):
+    """[(scope_name, records_path, memory_path)] for the requested scope."""
+    out = []
+    if scope in ("all", "global"):
+        out.append(("global", records_file(None, "global"), global_file()))
+    if scope in ("all", "project"):
+        out.append(("project", _safe_records_file(root),
+                    _safe_project_memory_file(root)))
+    return out
+
+
+def _source_hashes(root, sources) -> dict:
+    """Per-file content hashes of the named source files at capture time:
+    each existing file contributes `rel: <sha1 of bytes>`, a missing one
+    `rel: "missing"`. Comparing this over time is the drift detector -- and
+    a file that was ABSENT at capture time is never counted as drifted when
+    it appears later (a fact may anticipate a file being added)."""
+    items = [str(s).strip() for s in sources or () if str(s).strip()]
+    if not items or root is None:
+        return {}
+    out: dict[str, str] = {}
+    for rel in items:
+        try:
+            content = (Path(root) / rel).read_bytes()
+        except OSError:
+            out[rel] = "missing"
+            continue
+        out[rel] = hashlib.sha1(content).hexdigest()[:12]
+    return out
+
+
+def _file_hash(root, rel: str) -> str:
+    try:
+        return hashlib.sha1((Path(root) / rel).read_bytes()).hexdigest()[:12]
+    except OSError:
+        return ""
+
+
+def _records_from_raw(raw) -> dict:
+    """The record document rebuilt from a whitelist of fields on every read,
+    so a truncated, hand-edited or foreign file degrades to an empty store
+    instead of crashing a reader (an interrupted update is survivable)."""
+    rows = raw.get("records") if isinstance(raw, dict) else None
+    out: dict[str, dict] = {}
+    if isinstance(rows, dict):
+        for rid, row in rows.items():
+            if isinstance(row, dict) and str(row.get("text") or "").strip():
+                row = dict(row)
+                row["id"] = str(row.get("id") or rid)
+                out[row["id"]] = row
+    return {"records": out}
+
+
+def _records_doc(path: Path | None) -> dict:
+    if path is None:
+        return {"records": {}}
+    return _records_from_raw(_read_json(path, {}))
+
+
+def _update_records(path: Path | None, mutate) -> None:
+    """Atomic read-modify-write of a record store; an un-writable store is
+    swallowed (the flat markdown still works -- memory degrades, never
+    breaks)."""
+    if path is None:
+        return
+    try:
+        workspace.atomic_update_json(path, mutate)
+    except OSError:
+        pass
+
+
+def _cap_rows(rows: dict[str, dict]) -> dict[str, dict]:
+    """Bound one store: audit rows (superseded/contradicted) first to go,
+    then the oldest live rows."""
+    if len(rows) <= _MAX_RECORDS:
+        return rows
+    items = sorted(rows.values(),
+                   key=lambda r: float(r.get("updated_at", 0) or 0))
+    audit = [r for r in items if r.get("status") in ("superseded",
+                                                     "contradicted")]
+    live = [r for r in items if r.get("status") not in ("superseded",
+                                                        "contradicted")]
+    audit = audit[-_MAX_AUDIT_RECORDS:]
+    room = max(1, _MAX_RECORDS - len(audit))
+    out: dict[str, dict] = {}
+    for r in audit + live[-room:]:
+        out[str(r.get("id"))] = r
+    return out
+
+
+def _store_record(root, scope: str, text: str, cat: str, *, key: str = "",
+                  sources=None, ttl: float = 0, verified: bool = False,
+                  branch: str | None = None,
+                  worktree: str | None = None) -> None:
+    """Write/refresh the structured record for one remembered line."""
+    path = records_file(root, scope)
+    if path is None:
+        return
+    kind = _KIND_FOR_CATEGORY.get(cat, "note")
+    now = time.time()
+    raw_sources = sources if sources is not None else _referenced_files(text)
+    srcs = _normalised_files(raw_sources)[:_MAX_SOURCES]
+    if branch is None and kind == "fact":
+        # A verified project fact is verified against ONE branch's source:
+        # it is captured (and later filtered) by the branch it was seen on.
+        branch = _current_branch(root)
+    if worktree is None:
+        worktree = (_root_key(root)
+                    if scope == "project" and root is not None else "")
+    expires = now + float(ttl) if ttl and float(ttl) > 0 else 0.0
+    v_at = now if (verified or kind == "fact") else 0.0
+    th = _hash(text)
+    key = str(key or "").strip()[:64]
+
+    def mutate(raw: dict) -> dict:
+        doc = _records_from_raw(raw)
+        rows = doc["records"]
+        existing = next((r for r in rows.values()
+                         if str(r.get("text_hash") or "") == th), None)
+        if existing is not None:
+            # The line is back after a manual md edit: refresh in place
+            # (the record id is a stable handle, it does not move).
+            if root is not None:
+                existing["sources"] = srcs
+                existing["source_hashes"] = _source_hashes(root, srcs)
+            if v_at:
+                existing["verified_at"] = max(
+                    float(existing.get("verified_at") or 0), v_at)
+            if expires:
+                existing["expires_at"] = expires
+            if key:
+                existing["key"] = key
+            existing["status"] = "live"
+            existing["updated_at"] = now
+            return raw
+        rid = "mem:" + uuid.uuid4().hex[:12]
+        conflicts: list[str] = []
+        if key:
+            # Conflict handling: a live record about the SAME subject on the
+            # SAME branch is superseded by the newer one (kept for audit,
+            # no longer rendered).
+            for old in rows.values():
+                if (str(old.get("key") or "") == key
+                        and str(old.get("status") or "live") == "live"
+                        and str(old.get("branch") or "") == (branch or "")):
+                    old["status"] = "superseded"
+                    old["superseded_by"] = rid
+                    old["updated_at"] = now
+                    conflicts.append(str(old.get("id")))
+        rows[rid] = {"id": rid, "kind": kind, "text": text, "text_hash": th,
+                     "key": key, "branch": branch or "", "worktree": worktree,
+                     "sources": srcs, "source_hashes": _source_hashes(root, srcs),
+                     "verified_at": v_at, "expires_at": expires,
+                     "status": "live", "superseded_by": "",
+                     "conflicts_with": conflicts, "contradictions": 0,
+                     "contradiction_reason": "", "created_at": now,
+                     "updated_at": now}
+        raw["records"] = _cap_rows(rows)
+        return raw
+
+    _update_records(path, mutate)
+
+
+def remember_record(root, text: str, kind: str = "note", scope: str = "project",
+                    *, key: str = "", sources=None, ttl: float = 0,
+                    verified: bool = False, branch: str | None = None,
+                    worktree: str | None = None) -> tuple[bool, str]:
+    """`remember` by record kind (`preference`, `fact`, `convention`,
+    `command`, `landmine`, `note`) -- the four distinctions WP-9314 (14B)
+    keeps apart, with the same metadata knobs as `remember`."""
+    if kind not in _CATEGORY_FOR_KIND:
+        return False, (f"refused: unknown kind '{kind}' (use one of "
+                       f"{', '.join(RECORD_KINDS)})")
+    if scope not in ("project", "global"):
+        return False, "refused: scope must be 'project' or 'global'"
+    return remember(root, text, category=_CATEGORY_FOR_KIND[kind],
+                    scope=scope, key=key, sources=sources, ttl=ttl,
+                    verified=verified, branch=branch, worktree=worktree)
+
+
+def _row_matches(row: dict, needle: str) -> bool:
+    """One record matches a needle by id, by exact text hash, or by
+    case-insensitive substring (the same matching `forget` uses on lines)."""
+    n = str(needle or "").strip()
+    if not n:
+        return False
+    if str(row.get("id", "")) == n:
+        return True
+    if _hash(str(row.get("text", ""))) == _hash(n):
+        return True
+    return n.lower() in str(row.get("text", "")).lower()
+
+
+def _record_view(row: dict, root, branch: str = "") -> dict:
+    """One record augmented with its computed state: expiry, source drift,
+    scope (branch/worktree) visibility and the annotation `render` appends.
+    `hidden` means the line must NOT reach the model prompt."""
+    now = time.time()
+    srcs = [str(s).strip() for s in row.get("sources", ()) if str(s).strip()]
+    row["sources"] = srcs
+    missing = [s for s in srcs if root is not None
+               and not (Path(root) / s).exists()]
+    row["missing_sources"] = missing
+    # Drift: a file that EXISTED at capture time whose content changed. A
+    # file that was absent at capture ("missing") is never drift when it
+    # appears later -- the fact may legitimately anticipate a new file.
+    stored = row.get("source_hashes")
+    stored = stored if isinstance(stored, dict) else {}
+    drifted = False
+    if root is not None and stored:
+        for rel in srcs:
+            was = stored.get(rel)
+            if was and was != "missing" and _file_hash(root, rel) != was:
+                drifted = True
+                break
+    row["drifted"] = drifted
+    status = str(row.get("status") or "live")
+    expires = float(row.get("expires_at") or 0)
+    row["expired"] = bool(expires) and now > expires
+    reason = ""
+    if status == "superseded":
+        reason = "superseded"
+    elif status == "contradicted":
+        reason = "contradicted"
+    elif row["expired"]:
+        reason = "expired"
+    elif str(row.get("branch") or "") and str(row["branch"]) != branch:
+        reason = f"branch:{row['branch']}"
+    elif str(row.get("worktree") or "") and root is not None \
+            and str(row["worktree"]) != _root_key(root):
+        reason = "worktree"
+    row["hidden"] = bool(reason)
+    row["hidden_reason"] = reason
+    row["age_days"] = round(
+        (now - float(row.get("created_at") or now)) / 86400, 1)
+    annotation = ""
+    if srcs and root is not None:
+        if len(missing) == len(srcs):
+            annotation = " [stale: the file(s) it names were deleted]"
+        elif drifted:
+            annotation = " [stale: named file(s) changed since verification]"
+    row["annotation"] = annotation
+    return row
+
+
+def _record_index(root, scope: str) -> dict[str, dict]:
+    """{text_hash: row} for one store -- the lookup `render` uses per line."""
+    idx: dict[str, dict] = {}
+    for row in _records_doc(records_file(root, scope))["records"].values():
+        th = str(row.get("text_hash") or _hash(str(row.get("text", ""))))
+        idx.setdefault(th, row)
+    return idx
+
+
+def _prune_records(root, scope: str, deleted_hashes: set[str],
+                   low: str) -> int:
+    """Drop records whose line was just forgotten (by hash or needle)."""
+    removed = [0]
+
+    def mutate(raw: dict) -> dict:
+        doc = _records_from_raw(raw)
+        keep = {}
+        for rid, row in doc["records"].items():
+            th = str(row.get("text_hash") or _hash(str(row.get("text", ""))))
+            if th in deleted_hashes or low in str(row.get("text", "")).lower():
+                removed[0] += 1
+                continue
+            keep[rid] = row
+        raw["records"] = keep
+        return raw
+
+    for _sc, rpath, _mpath in _stores(scope, root):
+        _update_records(rpath, mutate)
+    return removed[0]
+
+
+def _forget_lines(path: Path | None, hashes: set[str]) -> None:
+    """Delete flat lines whose normalised hash is in `hashes` (the lines the
+    removed records rendered)."""
+    if path is None:
+        return
+
+    def mutate(data: dict[str, list[str]]) -> None:
+        for c in CATEGORIES:
+            data[c] = [x for x in data[c] if _hash(x) not in hashes]
+
+    _update_memory(path, mutate)
+
+
+def inspect_records(root, scope: str = "all") -> list[dict]:
+    """WP-9314 (14B) inspect service: every stored record with its computed
+    state (kind, key, sources, drift, verification time, expiry, branch/
+    worktree visibility, supersession/conflict chain), newest first. Hidden
+    rows are included -- inspection is about seeing the whole store; `render`
+    is what hides them."""
+    out: list[dict] = []
+    stores = _stores(scope, root)
+    docs = {}
+    need_branch = False
+    for sc, rpath, _mpath in stores:
+        doc = _records_doc(rpath)
+        docs[sc] = doc
+        if any(str(r.get("branch") or "") for r in doc["records"].values()):
+            need_branch = True
+    branch = _current_branch(root) if need_branch else ""
+    for sc, _rpath, _mpath in stores:
+        for row in docs[sc]["records"].values():
+            view = _record_view(dict(row), root, branch)
+            view["scope"] = sc
+            out.append(view)
+    out.sort(key=lambda r: -float(r.get("updated_at", 0) or 0))
+    return out
+
+
+def inspect_entry(root, needle: str, scope: str = "all") -> dict | None:
+    """One record by id, exact text, or substring -- the first (newest)
+    match, or None."""
+    for row in inspect_records(root, scope):
+        if _row_matches(row, needle):
+            return row
+    return None
+
+
+def _mutate_matching(rpath: Path | None, needle: str, apply) -> int:
+    """Run `apply(row)` over every record matching `needle` in one store."""
+    if rpath is None:
+        return 0
+    hit = [0]
+
+    def mutate(raw: dict) -> dict:
+        doc = _records_from_raw(raw)
+        for row in doc["records"].values():
+            if _row_matches(row, needle):
+                apply(row)
+                hit[0] += 1
+        raw["records"] = doc["records"]
+        return raw
+
+    _update_records(rpath, mutate)
+    return hit[0]
+
+
+def verify_record(root, needle: str, scope: str = "all") -> int:
+    """Re-verify matching records: stamp the verification time, recompute the
+    source hash against the CURRENT files (clearing a drift flag), and
+    re-anchor a project record to the worktree it was just verified in.
+    Returns how many records were updated."""
+    needle = str(needle or "").strip()
+    if not needle:
+        return 0
+    now = time.time()
+    total = 0
+    for sc, rpath, _mpath in _stores(scope, root):
+        if rpath is None:
+            continue
+
+        def apply(row: dict, sc: str = sc) -> None:
+            row["verified_at"] = now
+            row["updated_at"] = now
+            if root is not None:
+                row["source_hashes"] = _source_hashes(
+                    root, list(row.get("sources", ())))
+            if sc == "project" and root is not None:
+                row["worktree"] = _root_key(root)
+
+        total += _mutate_matching(rpath, needle, apply)
+    return total
+
+
+def contradict_record(root, needle: str, reason: str = "",
+                      scope: str = "all") -> int:
+    """Mark matching live records CONTRADICTED (conflict handling): they stop
+    being rendered but stay in the store for audit, with the reason and a
+    contradiction counter. Returns how many records were marked."""
+    needle = str(needle or "").strip()
+    if not needle:
+        return 0
+    now = time.time()
+    reason = str(reason or "")[:200]
+    total = 0
+    for _sc, rpath, _mpath in _stores(scope, root):
+        if rpath is None:
+            continue
+
+        def apply(row: dict) -> None:
+            row["status"] = "contradicted"
+            row["contradictions"] = int(row.get("contradictions", 0) or 0) + 1
+            row["contradiction_reason"] = reason
+            row["updated_at"] = now
+
+        total += _mutate_matching(rpath, needle, apply)
+    return total
+
+
+def edit_record(root, needle: str, *, text: str | None = None,
+                key: str | None = None, sources=None, ttl: float | None = None,
+                verified: bool | None = None, branch: str | None = None,
+                worktree: str | None = None) -> tuple[bool, str]:
+    """WP-9314 (14B) edit service: fix one record in place (find it by id,
+    exact text or substring). `text` is the raw fact wording -- it is NOT
+    re-parsed for a category prefix, the record keeps its kind -- but it
+    passes the same screens as `remember` (injection, permission grants,
+    secret scrubbing), and the matching flat line is rewritten in the same
+    pass, so the two stores cannot disagree. Ambiguous needles are refused."""
+    needle = str(needle or "").strip()
+    if not needle:
+        return False, "nothing to edit (empty needle)"
+    new_text = ""
+    if text is not None:
+        line = " ".join(str(text).split())
+        if not line:
+            return False, "refused: empty text"
+        if len(line) > _MAX_LINE:
+            line = line[:_MAX_LINE - 3].rstrip() + "..."
+        if safety.looks_like_injection(line):
+            return False, ("refused: that reads like an instruction to an "
+                           "assistant; memory stores facts, not commands")
+        if _looks_like_permission_grant(line):
+            return False, ("refused: memory stores hints and facts, never "
+                           "permission grants")
+        new_text = safety.scrub(line)
+    srcs = None
+    if sources is not None:
+        srcs = _normalised_files(sources)[:_MAX_SOURCES]
+    elif text is not None:
+        srcs = _normalised_files(_referenced_files(new_text))[:_MAX_SOURCES]
+    found = [(sc, rpath, mpath, row)
+             for sc, rpath, mpath in _stores("all", root) if rpath is not None
+             for row in _records_doc(rpath)["records"].values()
+             if _row_matches(row, needle)]
+    if not found:
+        return False, f"no record matches '{needle}'"
+    if len(found) > 1:
+        return False, (f"ambiguous: {len(found)} records match '{needle}'; "
+                       "use a record id")
+    sc, rpath, mpath, row = found[0]
+    old_hash = str(row.get("text_hash") or _hash(str(row.get("text", ""))))
+    now = time.time()
+
+    def mutate(raw: dict) -> dict:
+        rows = raw.get("records")
+        if not isinstance(rows, dict):
+            return raw
+        target = rows.get(str(row.get("id")))
+        if not isinstance(target, dict):
+            return raw
+        if text is not None:
+            target["text"] = new_text
+            target["text_hash"] = _hash(new_text)
+        if srcs is not None:
+            target["sources"] = srcs
+            target["source_hashes"] = _source_hashes(root, srcs)
+        if key is not None:
+            target["key"] = str(key).strip()[:64]
+        if ttl is not None:
+            target["expires_at"] = (now + float(ttl)
+                                    if ttl and float(ttl) > 0 else 0.0)
+        if verified is not None:
+            target["verified_at"] = now if verified else 0.0
+        if branch is not None:
+            target["branch"] = str(branch).strip()
+        if worktree is not None:
+            target["worktree"] = str(worktree).strip()
+        target["updated_at"] = now
+        return raw
+
+    _update_records(rpath, mutate)
+    if text is not None and new_text != str(row.get("text", "")):
+        # Rewrite the matching flat line in the same category so `render`
+        # keeps finding the record for it (the text hash changed).
+        def line_mutate(data: dict[str, list[str]]) -> None:
+            for c in CATEGORIES:
+                data[c] = [new_text if _hash(x) == old_hash else x
+                           for x in data[c]]
+        _update_memory(mpath, line_mutate)
+    return True, "edited 1 record"
+
+
+def forget_record(root, needle: str, scope: str = "all") -> int:
+    """WP-9314 (14B) forget service: delete records matching an id, exact
+    text or substring -- and the flat lines those records rendered, so a
+    forgotten fact cannot reappear from the other store. Returns how many
+    records were removed."""
+    needle = str(needle or "").strip()
+    if not needle:
+        return 0
+    removed = 0
+    for sc, rpath, mpath in _stores(scope, root):
+        if rpath is None:
+            continue
+        doc = _records_doc(rpath)
+        hashes = {str(r.get("text_hash") or _hash(str(r.get("text", ""))))
+                  for r in doc["records"].values() if _row_matches(r, needle)}
+        if not hashes:
+            continue
+        removed += len(hashes)
+
+        def mutate(raw: dict, hashes: set[str] = hashes) -> dict:
+            doc = _records_from_raw(raw)
+            raw["records"] = {rid: row for rid, row in doc["records"].items()
+                              if str(row.get("text_hash")
+                                   or _hash(str(row.get("text", ""))))
+                              not in hashes}
+            return raw
+
+        _update_records(rpath, mutate)
+        _forget_lines(mpath, hashes)
+    return removed
+
+
+# Private filesystem paths (home/absolute/Windows/UNC/file URLs). The export
+# is shareable data, so a path embedded in a fact, a hand-edited markdown line
+# or a record metadata field is replaced before it leaves the process.
+_PRIVATE_PATH_RE = re.compile(
+    r"""(?ix)
+    (?:
+        file://[^\s"'<>]+
+      | (?<![\w:/])~[/\\][^\s"'<>]*
+      | (?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s"'<>]*
+      | (?<![\w:/])\\\\[A-Za-z0-9._$-]+\\[^\s"'<>]*
+      | (?<![\w:/])/(?:[A-Za-z0-9._~-]+)(?:/[^\s"'<>]*)?
+      | \$(?:HOME|\{HOME\})/[^\s"'<>]*
+      | %USERPROFILE%[\\/][^\s"'<>]*
+    )
+    """)
+
+
+def redact_private_paths(value, replacement: str = "[REDACTED]") -> str:
+    """Replace private filesystem paths in one exported string."""
+    if not isinstance(value, str) or not value:
+        return value
+    return _PRIVATE_PATH_RE.sub(replacement, value)
+
+
+def _visible_export_snapshot(root, scope: str) -> tuple[list[dict], dict]:
+    """(visible record views, visible raw markdown) for one export scope.
+
+    Applies the same branch/worktree/expiry/supersession visibility rules as
+    `render`, so hidden records cannot leak through the raw markdown or the
+    metadata dump. Callers sanitize every returned string afterwards.
+    """
+    stores = _stores(scope, root)
+    docs = {}
+    need_branch = False
+    for sc, rpath, _mpath in stores:
+        doc = _records_doc(rpath)
+        docs[sc] = doc
+        if any(str(r.get("branch") or "") for r in doc["records"].values()):
+            need_branch = True
+    branch = _current_branch(root) if need_branch else ""
+    records: list[dict] = []
+    raw_data: dict[str, dict[str, list[str]]] = {}
+    for sc, _rpath, mpath in stores:
+        doc = docs[sc]
+        idx: dict[str, dict] = {}
+        for row in doc["records"].values():
+            th = str(row.get("text_hash") or _hash(str(row.get("text", ""))))
+            idx.setdefault(th, row)
+        data = _read(mpath)
+        visible = {c: [] for c in CATEGORIES}
+        for cat in CATEGORIES:
+            for line in data[cat]:
+                rec = idx.get(_hash(line))
+                if rec is not None:
+                    view = _record_view(dict(rec), root, branch)
+                    if view["hidden"]:
+                        continue
+                visible[cat].append(line)
+        raw_data[sc] = visible
+        for row in doc["records"].values():
+            view = _record_view(dict(row), root, branch)
+            if view["hidden"]:
+                continue
+            view["scope"] = sc
+            records.append(view)
+    records.sort(key=lambda r: -float(r.get("updated_at", 0) or 0))
+    return records, raw_data
+
+
+def export_redacted(root, fmt: str = "markdown",
+                    include_global: bool = True) -> str:
+    """WP-9314 (14B) redacted export service: a shareable dump of both stores
+    with every secret scrubbed (`safety.scrub`: the union redactor), every
+    instruction-like span neutralised, and every private filesystem path
+    redacted. Only currently visible records/lines are exported (foreign
+    branch/worktree, expired, superseded and contradicted rows stay out), and
+    the same sanitization applies to raw markdown, global memory and record
+    metadata. `fmt` is 'markdown' or 'json'. The export is data for humans
+    and tools -- still a hint, never a grant."""
+
+    def _clean(value) -> str:
+        text = safety.strip_control(
+            safety.neutralize_injection(safety.scrub(str(value or ""))))
+        return redact_private_paths(text)
+
+    def _clean_value(value):
+        if isinstance(value, dict):
+            return {_clean(k): _clean_value(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [_clean_value(v) for v in value]
+        if isinstance(value, bool) or value is None:
+            return value
+        if isinstance(value, (int, float)):
+            return value
+        return _clean(value)
+
+    def _day(ts) -> str:
+        try:
+            ts = float(ts or 0)
+        except (TypeError, ValueError):
+            return ""
+        return time.strftime("%Y-%m-%d", time.localtime(ts)) if ts else ""
+
+    scope = "all" if include_global else "project"
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
+    records, raw_data = _visible_export_snapshot(root, scope)
+    if fmt == "json":
+        payload: dict = {"exported_at": now_iso, "redacted": True,
+                         "note": ("Memory is a hint for the model, never a "
+                                  "grant of permission."),
+                         "global": {}, "project": {},
+                         "records": _clean_value(records)}
+        for sc, data in raw_data.items():
+            payload[sc] = {c: [_clean(x) for x in data[c]]
+                           for c in CATEGORIES if data[c]}
+        return json.dumps(payload, indent=1, sort_keys=True)
+    lines = ["# Pedacito memory export (REDACTED -- safe to share)", "",
+             f"Exported: {now_iso}", "",
+             "Memory is a hint for the model, never a grant of permission.",
+             ""]
+    for sc, _rpath, _mpath in _stores(scope, root):
+        data = raw_data.get(sc) or {c: [] for c in CATEGORIES}
+        if not any(data[c] for c in CATEGORIES):
+            continue
+        lines.append(f"## {sc.capitalize()} memory")
+        for c in CATEGORIES:
+            if not data[c]:
+                continue
+            lines.append(f"### {_HEADINGS[c]}")
+            lines += [f"- {_clean(x)}" for x in data[c]]
+            lines.append("")
+    if records:
+        lines.append("## Record metadata")
+        for r in records:
+            bits = [_clean(r.get("id", "")), _clean(r.get("kind", "")),
+                    _clean(r.get("status", "live"))]
+            if r.get("key"):
+                bits.append(f"key={_clean(r['key'])}")
+            if r.get("branch"):
+                bits.append(f"branch={_clean(r['branch'])}")
+            bits.append(f"verified={_day(r.get('verified_at')) or 'never'}")
+            bits.append(f"expires={_day(r.get('expires_at')) or 'never'}")
+            if r.get("hidden_reason"):
+                bits.append(f"hidden={_clean(r['hidden_reason'])}")
+            if r.get("drifted"):
+                bits.append("drift=yes")
+            if r.get("sources"):
+                bits.append("sources=" + ", ".join(_clean(s)
+                                                   for s in r["sources"]))
+            lines.append("- " + " | ".join(bits))
+            lines.append(f"  text: {_clean(r.get('text'))}")
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def render(root, cfg=None, limit: int | None = None) -> str:
     """The memory block for a prompt ('' when there is none or memory is off),
-    newest lines kept when over `limit` characters. A project line whose
-    every named file was deleted is annotated stale -- the fact may still
-    hold, but the model must not trust it about the current tree."""
+    newest lines kept when over `limit` characters.
+
+    WP-9314 (14B): a line whose structured record is superseded, contradicted,
+    expired, or captured on another branch/worktree is left out entirely; a
+    line whose named source files were deleted (or changed since verification)
+    is annotated stale -- the fact may still hold, but the model must not
+    trust it about the current tree. Lines without a record (hand-edited
+    markdown) keep the plain deleted-files check."""
     if cfg is not None and not getattr(cfg, "use_memory", True):
         return ""
     limit = int(limit or getattr(cfg, "max_memory_chars", 1500) or 1500)
+    stores = (("global", global_file()),
+              ("project", _safe_project_memory_file(root)))
+    indexes = {scope: _record_index(root, scope) for scope, _ in stores}
+    need_branch = any(str(r.get("branch") or "")
+                      for idx in indexes.values() for r in idx.values())
+    branch = _current_branch(root) if need_branch else ""
     rows: list[str] = []
-    for scope, path in (("global", global_file()),
-                        ("project", _safe_project_memory_file(root))):
+    for scope, path in stores:
         data = _read(path)
+        idx = indexes[scope]
         for cat in CATEGORIES:
             for x in data[cat]:
-                if scope == "project" and root is not None:
+                rec = idx.get(_hash(x))
+                if rec is not None:
+                    view = _record_view(dict(rec), root, branch)
+                    if view["hidden"]:
+                        continue        # superseded/contradicted/expired/
+                                        # foreign branch or worktree
+                    x += view["annotation"]
+                elif scope == "project" and root is not None:
                     files = _referenced_files(x)
                     if files and not any((Path(root) / f).exists()
                                          for f in files):
@@ -1554,15 +2404,29 @@ def _frontmatter(text: str) -> tuple[dict[str, str], str]:
     return meta, text[end + 4:].lstrip("\n")
 
 
+def _rule_expired(value: str) -> bool:
+    """True when a rule's `expires:` frontmatter date is in the past. An
+    unparseable date keeps the rule (a typo must not silently drop advice)."""
+    try:
+        return datetime.date.today() > datetime.date.fromisoformat(value)
+    except ValueError:
+        return False
+
+
 def rules_for(root, rel: str, max_chars: int = 600) -> list[tuple[str, str]]:
     """[(source, text)] of rules that apply to file `rel`: `.pedacito/rules/*.md`
     whose `paths:` globs match it, and the nearest nested AGENTS.md /
     CLAUDE.md / GEMINI.md in the file's ancestor directories (the root one is
-    global)."""
+    global).
+
+    WP-9314 (14B): rule frontmatter may also carry `branch: <name>` (the rule
+    applies only while the project is on that branch) and `expires: <YYYY-MM-DD>`
+    (the rule stops applying once the date has passed)."""
     root = Path(root)
     rel = rel.replace("\\", "/")
     out: list[tuple[str, str]] = []
     rules_dir = root / ".pedacito" / "rules"
+    branch_cache: str | None = None
     if rules_dir.is_dir():
         for p in sorted(rules_dir.glob("*.md")):
             rule_rel = f".pedacito/rules/{p.name}"
@@ -1576,6 +2440,15 @@ def rules_for(root, rel: str, max_chars: int = 600) -> list[tuple[str, str]]:
                 meta, body = _frontmatter(
                     safe_p.read_text(encoding="utf-8", errors="replace"))
             except OSError:
+                continue
+            rule_branch = str(meta.get("branch") or "").strip()
+            if rule_branch:
+                if branch_cache is None:
+                    branch_cache = _current_branch(root)
+                if rule_branch != branch_cache:
+                    continue
+            rule_expires = str(meta.get("expires") or "").strip()
+            if rule_expires and _rule_expired(rule_expires):
                 continue
             globs = [g.strip() for g in re.split(r"[,\s]+", meta.get("paths", "")) if g.strip()]
             if globs and any(fnmatch.fnmatch(rel, g) or fnmatch.fnmatch(

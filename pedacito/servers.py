@@ -867,14 +867,24 @@ def _active_provider(config, profiles, active_profile: str) -> str:
     return ""
 
 
-def configured_local_servers(config) -> list[dict]:
-    """Every distinct local endpoint named by the active config or its
-    profiles. One entry per normalized URL; the model ids and profile names
-    that point there ride along."""
+def configured_local_servers(config, *, include_inactive: bool = False
+                            ) -> list[dict]:
+    """Local endpoints that are in scope for passive enumeration.
+
+    By default only the selected profile's endpoint is returned: imported or
+    otherwise unselected profiles stay inert during ordinary ask, startup,
+    settings/listing and background status polling. `include_inactive=True`
+    is the explicit opt-in for discovery/action callers that need to resolve
+    every configured profile (for example an explicit load/unload target).
+    A hand-built config with no selected profile keeps the historical
+    all-profiles enumeration. One entry per normalized URL; the model ids
+    and profile names that point there ride along."""
     if config is None:
         return []
     profiles = _mapping_get(config, "profiles", {}) or {}
-    active_profile = str(_mapping_get(config, "active_profile", "") or "")
+    active_profile = str(_mapping_get(config, "active_profile", "") or "").strip()
+    default_profile = str(_mapping_get(config, "default_profile", "") or "").strip()
+    selected = active_profile or default_profile
     servers: dict[str, dict] = {}
 
     def add(name: str, body, active: bool = False, provider_hint: str = ""):
@@ -939,17 +949,49 @@ def configured_local_servers(config) -> list[dict]:
                 rec["unload_cmd"] = str(
                     _mapping_get(config, "unload_cmd", "") or "")
 
-    add(active_profile or "active", config, active=True,
-        provider_hint=_active_provider(config, profiles, active_profile))
-    for name, body in profiles.items():
-        if isinstance(body, dict):
-            add(str(name), body)
+    if include_inactive or not selected:
+        add(active_profile or "active", config, active=True,
+            provider_hint=_active_provider(config, profiles, active_profile))
+        for name, body in profiles.items():
+            if isinstance(body, dict):
+                add(str(name), body)
+        return list(servers.values())
+
+    body = profiles.get(selected) if isinstance(profiles, dict) else None
+    body = body if isinstance(body, dict) else {}
+    # Effective active body: the config's resolved fields with the selected
+    # profile's explicit values on top. A profile's endpoint is used unless
+    # the config's base_url came from a higher-precedence source (env/CLI).
+    eff = {}
+    for key in ("base_url", "model", "api_key", "api_key_env",
+                "api_key_keyring", "load_cmd", "unload_cmd"):
+        value = _mapping_get(config, key, "")
+        if value not in ("", None):
+            eff[key] = value
+    for key, value in body.items():
+        if key != "base_url" and value not in ("", None):
+            eff[key] = value
+    cfg_base = str(_mapping_get(config, "base_url", "") or "")
+    body_base = str(_mapping_get(body, "base_url", "") or "")
+    sources = _mapping_get(config, "sources", {}) or {}
+    base_source = (str(sources.get("base_url", "") or "")
+                   if isinstance(sources, dict) else "")
+    if body_base and (not cfg_base or not base_source
+                      or base_source == "default"):
+        eff["base_url"] = body_base
+    else:
+        eff["base_url"] = cfg_base or body_base
+    if eff.get("base_url"):
+        add(selected, eff, active=True,
+            provider_hint=_active_provider(config, profiles, selected))
     return list(servers.values())
 
 
 def _resolve_server(target, config=None) -> dict | None:
     """Find one configured server by name, profile, base_url, kind, or provider
-    label. `target` may itself be a state dict."""
+    label. `target` may itself be a state dict. Passive resolution uses the
+    selected endpoint; an explicit target may also resolve an inactive
+    configured profile so the user's direct action reaches it."""
     if isinstance(target, dict) and target.get("base_url"):
         return target
     text = str(target or "").strip()
@@ -964,6 +1006,15 @@ def _resolve_server(target, config=None) -> dict | None:
                  state.get("kind", ""), *state.get("profiles", [])]
         if any(text.lower() == str(n).lower() for n in names if n):
             return state
+    if config is not None:
+        all_states = configured_local_servers(config, include_inactive=True)
+        for state in all_states:
+            if key and normalize_url(state["base_url"]) == key:
+                return state
+            names = [state.get("name", ""), state.get("provider", ""),
+                     state.get("kind", ""), *state.get("profiles", [])]
+            if any(text.lower() == str(n).lower() for n in names if n):
+                return state
     # A URL that is not in the config: still a legitimate explicit target.
     if text.lower().startswith(("http://", "https://")) \
             and is_local_url(text):
@@ -1510,17 +1561,23 @@ def _probe_server(server: dict, timeout: float = PROBE_TIMEOUT) -> dict:
     return out
 
 
-def list_server_states(config, timeout: float = PROBE_TIMEOUT) -> list[dict]:
-    """Probe every configured local server and report its live state.
+def list_server_states(config, timeout: float = PROBE_TIMEOUT, *,
+                       include_inactive: bool = False) -> list[dict]:
+    """Probe the selected configured local server and report its live state.
 
-    Each row carries its name/kind/base_url, `online`, the model ids it
-    advertises, and `loaded_models` (the resident set). Hosted endpoints and
-    duplicate spellings of one server are not listed.
+    Passive polling/default calls only reach the selected profile's endpoint
+    (`configured_local_servers`); inactive imported profiles stay inert.
+    `include_inactive=True` is the explicit opt-in for discovery tools that
+    need every configured endpoint. Each row carries its name/kind/base_url,
+    `online`, the model ids it advertises, and `loaded_models` (the resident
+    set). Hosted endpoints and duplicate spellings of one server are not
+    listed.
 
     With more than one server the probes run concurrently (a small thread
     pool), so an offline or still-loading server never stalls the rest; the
     results keep the configured order either way."""
-    configured = configured_local_servers(config)
+    configured = configured_local_servers(config,
+                                          include_inactive=include_inactive)
     if len(configured) <= 1:
         return [_probe_server(s, timeout=timeout) for s in configured]
     with ContextThreadPoolExecutor(max_workers=min(4, len(configured))) as pool:
@@ -2022,7 +2079,7 @@ def unload_server_model(server, model: str = "", config=None, *,
 def unload_all_local_servers(config, only_loaded: bool = True) -> list[dict]:
     """Unload every resident model on every configured local server."""
     results = []
-    for state in list_server_states(config):
+    for state in list_server_states(config, include_inactive=True):
         if not state.get("online"):
             continue
         if only_loaded and not state.get("loaded_models"):
@@ -2397,7 +2454,7 @@ def evict_other_local_servers(target_provider, config,
         return {"ok": True, "evicted": [], "skipped": [], "waited_s": 0.0,
                 "target": str(target_provider or ""), "disabled": True,
                 "memory": get_hardware_memory()}
-    states = list_server_states(config)
+    states = list_server_states(config, include_inactive=True)
     target = str(target_provider or "")
     if not target:
         active = [s for s in states if s.get("active")]

@@ -407,6 +407,36 @@ class Agent:
         share one cancellation truth."""
         return _cancel_requested(self.cfg, self.client)
 
+    def bind_attempt(self, attempt_id: int | None = None) -> int:
+        """Explicitly bind this agent to the active attempt boundary (N0-C2).
+
+        Only valid task/attempt boundaries call this (a new ``run_task`` for a
+        persistent warm RPC/ACP agent, or a fresh coordinator attempt). The
+        stale-worker fence in :meth:`_attempt_is_current` remains an exact
+        equality check; an old attempt's agent is never implicitly rebound.
+        """
+        if attempt_id is None:
+            try:
+                ctx = task_context(self.cfg)
+                attempt_id = int(getattr(ctx, "attempt_id", 1) or 1)
+            except Exception:
+                attempt_id = int(getattr(self, "_attempt_id", 1) or 1)
+        cur = max(1, int(attempt_id or 1))
+        ctx = getattr(self.cfg, "_task_context", None)
+        if isinstance(ctx, TaskRunContext):
+            try:
+                ctx.attempt_id = cur
+            except Exception:
+                pass
+        try:
+            self.cfg._attempt_id = cur
+        except Exception:
+            pass
+        self._attempt_id = cur
+        return cur
+
+    rebind_attempt = bind_attempt
+
     def _attempt_is_current(self) -> bool:
         """True when this agent's bound attempt_id matches TaskRunContext and
         the run is not cancelled (N0-C2)."""
@@ -447,6 +477,10 @@ class Agent:
         self._workspace_revision = rev
         if isinstance(ctx, TaskRunContext):
             ctx.workspace_revision = rev
+        ev_store = getattr(self, "evidence", None)
+        binder = getattr(ev_store, "bind_revision", None)
+        if callable(binder):
+            binder(rev)
         return rev
 
     def _file_content_hash(self, rel: str) -> str:
@@ -510,6 +544,7 @@ class Agent:
                 return evicted
         filter_keys = {_norm_key(f) for f in files if f} if files is not None else None
         evicted: list[str] = []
+        evicted_files: list[str] = []
         for key in list(self._read_spans.keys()):
             if filter_keys is not None and key not in filter_keys:
                 continue
@@ -524,15 +559,21 @@ class Agent:
                 self._read_spans.pop(key, None)
                 meta_map.pop(key, None)
                 self._evict_diagnostics_key(key)
+                evicted_files.append(rel)
         if evicted:
-            evicted_set = set(evicted)
             ev_store = getattr(self, "evidence", None)
-            ev_spans = getattr(ev_store, "spans", None)
-            if isinstance(ev_spans, list) and ev_spans:
-                ev_store.spans = [
-                    sp for sp in ev_spans
-                    if _norm_key(getattr(sp, "file", "") or "") not in evicted_set
-                ]
+            invalidate = getattr(ev_store, "invalidate_files", None)
+            if callable(invalidate):
+                invalidate(evicted_files or evicted, reason="stale_file",
+                           revision=cur_rev)
+            else:
+                ev_spans = getattr(ev_store, "spans", None)
+                if isinstance(ev_spans, list) and ev_spans:
+                    evicted_set = set(evicted)
+                    ev_store.spans = [
+                        sp for sp in ev_spans
+                        if _norm_key(getattr(sp, "file", "") or "") not in evicted_set
+                    ]
         return evicted
 
     def _evict_diagnostics_key(self, key: str) -> None:
@@ -560,22 +601,26 @@ class Agent:
                 self._read_span_meta.pop(k, None)
         for k in keys:
             self._evict_diagnostics_key(k)
+        self._mutation_seq = int(getattr(self, "_mutation_seq", 0) or 0) + 1
+        new_rev = self.current_workspace_revision()
         if reason != "edit_applied":
             ev_store = getattr(self, "evidence", None)
-            ev_spans = getattr(ev_store, "spans", None)
-            if isinstance(ev_spans, list) and ev_spans:
-                ev_store.spans = [
-                    sp for sp in ev_spans
-                    if _norm_key(getattr(sp, "file", "") or "") not in keys
-                ]
+            invalidate = getattr(ev_store, "invalidate_files", None)
+            if callable(invalidate):
+                invalidate(list(paths), reason=reason, revision=new_rev)
+            else:
+                ev_spans = getattr(ev_store, "spans", None)
+                if isinstance(ev_spans, list) and ev_spans:
+                    ev_store.spans = [
+                        sp for sp in ev_spans
+                        if _norm_key(getattr(sp, "file", "") or "") not in keys
+                    ]
             req_inv = getattr(getattr(self, "requirements", None), "invalidate_files", None)
             if callable(req_inv):
                 try:
                     req_inv(list(paths))
                 except Exception:
                     pass
-        self._mutation_seq = int(getattr(self, "_mutation_seq", 0) or 0) + 1
-        self.current_workspace_revision()
         return evicted
 
     def invalidate_all(self, *, reason: str = "rollback") -> None:
@@ -590,18 +635,22 @@ class Agent:
         if isinstance(getattr(self, "_diagnostics_hashes", None), dict):
             self._diagnostics_hashes.clear()
         self._diagnostics_revision = None
+        self._mutation_seq = int(getattr(self, "_mutation_seq", 0) or 0) + 1
+        new_rev = self.current_workspace_revision()
         ev_store = getattr(self, "evidence", None)
-        ev_spans = getattr(ev_store, "spans", None)
-        if isinstance(ev_spans, list):
-            ev_spans.clear()
+        invalidate = getattr(ev_store, "invalidate_all", None)
+        if callable(invalidate):
+            invalidate(reason=reason, revision=new_rev)
+        else:
+            ev_spans = getattr(ev_store, "spans", None)
+            if isinstance(ev_spans, list):
+                ev_spans.clear()
         req_rb = getattr(getattr(self, "requirements", None), "on_rollback", None)
         if callable(req_rb):
             try:
                 req_rb()
             except Exception:
                 pass
-        self._mutation_seq = int(getattr(self, "_mutation_seq", 0) or 0) + 1
-        self.current_workspace_revision()
 
     def bind_active_diagnostics(self, found: dict | None) -> dict:
         """Bind `active_diagnostics` to the current WorkspaceRevision and file hashes."""
@@ -663,7 +712,8 @@ class Agent:
             disk_text = "\n".join(lines[s - 1:e])
             if sha256_text(disk_text) != span.content_sha:
                 continue
-            self.evidence.record(span.file, s, e, disk_text, span.read_step)
+            self.evidence.record(span.file, s, e, disk_text, span.read_step,
+                                 revision=self.current_workspace_revision())
             self.record_read_span(span.file, s, e)
             carried += 1
         seen_hyp = {(t, e) for t, e in getattr(self, "_failed_hypotheses", ())}

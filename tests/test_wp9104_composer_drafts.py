@@ -470,6 +470,8 @@ def test_item10_draft_ownership_two_windows_reverse_reload_and_stale_response(mo
 
             win1.fill("#input", "Confidential draft for project A")
             win2.fill("#input", "Confidential draft for project B")
+            win1.eval_on_selector("#input", "el => el.setSelectionRange(1, 8, 'backward')")
+            win2.eval_on_selector("#input", "el => el.setSelectionRange(7, 7)")
 
             # Reload in reverse order: win2 first, then win1
             win2.reload(wait_until="domcontentloaded")
@@ -479,6 +481,9 @@ def test_item10_draft_ownership_two_windows_reverse_reload_and_stale_response(mo
 
             assert win2.input_value("#input") == "Confidential draft for project B"
             assert win1.input_value("#input") == "Confidential draft for project A"
+            selection = "el => [el.selectionStart, el.selectionEnd, el.selectionDirection]"
+            assert win1.eval_on_selector("#input", selection) == [1, 8, "backward"]
+            assert win2.eval_on_selector("#input", selection)[:2] == [7, 7]
 
             # Switching win1 to proj-c must not expose A's or B's draft
             win1.fill("#path", "/tmp/proj-c")

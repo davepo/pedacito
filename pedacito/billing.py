@@ -1274,6 +1274,7 @@ class BillingLedger:
         released_n = 0
         ambiguous_n = 0
         refused_n = 0
+        wire_posts = 0
         seen_entries: set[str] = set()
 
         for ent in state.get("entries") or ():
@@ -1309,6 +1310,10 @@ class BillingLedger:
             elif status == "refused":
                 refused_n += 1
 
+            # WP04/R07 audit: every recorded wire dispatch maps onto an
+            # entry; a total above the entry count means a hidden replay.
+            wire_posts += int(ent.get("wire_posts") or 0)
+
             prompt_tok += int(ent.get("prompt_tokens") or 0)
             comp_tok += int(ent.get("completion_tokens") or 0)
             cached_tok += int(ent.get("cached_tokens") or 0)
@@ -1338,6 +1343,7 @@ class BillingLedger:
             "released_unbilled_attempts": released_n,
             "ambiguous_attempts": ambiguous_n,
             "refused_attempts": refused_n,
+            "wire_posts": wire_posts,
             "prompt_tokens": prompt_tok,
             "completion_tokens": comp_tok,
             "cached_tokens": cached_tok,
@@ -1460,6 +1466,7 @@ class BillingLedger:
                     "state": "reserved",
                     "reserved_at": time.time(),
                     "dispatched_at": None,
+                    "wire_posts": 0,
                     "quote": quote.to_dict(),
                 }
                 return res_id
@@ -1474,6 +1481,28 @@ class BillingLedger:
             if isinstance(res, dict):
                 res["state"] = "dispatched"
                 res["dispatched_at"] = time.time()
+
+    def record_wire_post(self, reservation_id: str) -> int:
+        """Count one wire POST against the active reservation (WP04/R07).
+
+        The transport calls this at the socket-level dispatch point of every
+        reserved attempt -- streaming and non-streaming, every provider branch
+        alike -- so a receipt can prove wire dispatches map onto ledger
+        entries: a settled, released or retained entry carries ``wire_posts``,
+        and more than one dispatch on a reservation means a provably
+        unaccepted pre-connect retry. Hidden replay of a potentially accepted
+        POST beneath the billing boundary is prohibited, so recorded wire
+        dispatches can never exceed the ledger entries that account for them.
+
+        Returns the new count, or 0 when the reservation is unknown.
+        """
+        with self._locked_state(mutate=True) as state:
+            res = state["active_reservations"].get(str(reservation_id))
+            if not isinstance(res, dict):
+                return 0
+            n = int(res.get("wire_posts") or 0) + 1
+            res["wire_posts"] = n
+            return n
 
     def release_unbilled(
         self,
@@ -1504,6 +1533,7 @@ class BillingLedger:
                 "reason": str(reason or ""),
                 "status_code": status_code,
                 "reserved_usd": float(res.get("upper_bound_usd") or 0.0),
+                "wire_posts": int(res.get("wire_posts") or 0),
                 "actual_usd": 0.0,
                 "retained_liability_usd": 0.0,
                 "estimated_usd": 0.0,
@@ -1547,6 +1577,7 @@ class BillingLedger:
                 "status": "ambiguous_retained",
                 "reason": str(reason or "ambiguous post-accept disconnect"),
                 "reserved_usd": bound,
+                "wire_posts": int(res.get("wire_posts") or 0),
                 "actual_usd": None,
                 "retained_liability_usd": bound,
                 "estimated_usd": 0.0,
@@ -1593,6 +1624,7 @@ class BillingLedger:
                     "status": "settled",
                     "reason": str(note or "manual reconciliation"),
                     "reserved_usd": float(res.get("upper_bound_usd") or 0.0),
+                    "wire_posts": int(res.get("wire_posts") or 0),
                     "actual_usd": round(usd, 9),
                     "retained_liability_usd": 0.0,
                     "estimated_usd": round(usd, 9),
@@ -1677,6 +1709,7 @@ class BillingLedger:
                         "status": "ambiguous_retained",
                         "reason": "missing_usage_strict",
                         "reserved_usd": bound,
+                        "wire_posts": int(res.get("wire_posts") or 0),
                         "actual_usd": None,
                         "retained_liability_usd": bound,
                         "estimated_usd": cost.estimated_usd,
@@ -1720,6 +1753,7 @@ class BillingLedger:
                         "billing_mode": cost.billing_mode,
                         "status": "settled",
                         "reserved_usd": bound,
+                        "wire_posts": int(res.get("wire_posts") or 0),
                         "actual_usd": cost.actual_usd,
                         "retained_liability_usd": 0.0,
                         "estimated_usd": cost.estimated_usd,

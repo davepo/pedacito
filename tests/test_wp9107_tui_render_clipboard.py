@@ -143,7 +143,8 @@ def test_render_frame_never_calls_hw_or_git_synchronously(tmp_path, monkeypatch)
 
         frame2 = session.render_frame(120, 30)
         assert "feat/bg-poll*" in frame2
-        assert "6.4/16.0G" in frame2
+        assert "6.4/16.0G" not in frame2
+        assert "6.4/16.0G" in session.status_report()
     finally:
         hw_gate.set()
         git_gate.set()

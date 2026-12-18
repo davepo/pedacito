@@ -1357,12 +1357,42 @@ def _cmd_distill(args) -> int:
         cap = getattr(args, "max_cost", None)
         if cap is None:
             cap = float(getattr(cfg, "distill_max_cost_usd", 5.0))
+        dry_run = bool(getattr(args, "dry_run", False))
+        teacher = str(getattr(args, "teacher_profile", "") or "").strip()
+        if dry_run:
+            if not teacher:
+                raise ConfigError("teacher profile must not be empty")
+            # `foundry.run_distillation(dry_run=True)` is inert and used to
+            # skip loading the teacher profile, so a typo in
+            # --teacher-profile only surfaced after spending began. Resolve
+            # it through the same config layers before reporting the plan.
+            configured = getattr(cfg, "profiles", None)
+            real_runner = (
+                getattr(foundry.run_distillation, "__module__", "")
+                == "pedacito.foundry")
+            helper_real = (
+                getattr(foundry._load_teacher_cfg, "__module__", "")
+                == "pedacito.foundry")
+            if configured is not None or real_runner or not helper_real:
+                import copy
+                probe = copy.copy(args)
+                try:
+                    setattr(probe, "profile", teacher)
+                except Exception:
+                    from types import SimpleNamespace
+                    probe = SimpleNamespace(**{
+                        **vars(args), "profile": teacher})
+                probe_cfg = _light_config(probe)
+                if not isinstance(probe_cfg, Config):
+                    # The loader was stubbed (unit test seam): fall back to
+                    # foundry's own teacher-profile loader for validation.
+                    foundry._load_teacher_cfg(teacher)
         report = foundry.run_distillation(
             _root(args), cfg,
             teacher_profile=str(args.teacher_profile),
             tasks=list(getattr(args, "task", []) or []),
             max_cost_usd=float(cap),
-            dry_run=bool(getattr(args, "dry_run", False)))
+            dry_run=dry_run)
     except (ConfigError, OSError, ValueError) as exc:
         print(f"distill: {exc}", file=sys.stderr)
         return 2

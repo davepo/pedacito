@@ -498,6 +498,72 @@ class Requirement:
             "verified_files": list(self.verified_files),
         }
 
+    def to_dict(self) -> dict[str, Any]:
+        """Full JSON-safe snapshot (old records remain loadable via from_dict)."""
+        return {
+            "text": self.text,
+            "terms": list(self.terms),
+            "kind": self.kind,
+            "state": self.state,
+            "anchors": [list(tuple(x)) for x in self.anchors],
+            "read_spans": [list(tuple(x)) for x in self.read_spans],
+            "edit_spans": [list(tuple(x)) for x in self.edit_spans],
+            "req_id": self.req_id,
+            "prose_only": bool(self.prose_only),
+            "literals": list(self.literals),
+            "literal_remove": bool(self.literal_remove),
+            "replace_from": list(self.replace_from),
+            "replace_to": list(self.replace_to),
+            "missing_literals": list(self.missing_literals),
+            "literal_hits": [list(tuple(x)) for x in self.literal_hits],
+            "workspace_revision": copy.deepcopy(self.workspace_revision),
+            "check_cmd": self.check_cmd,
+            "evidence_sha": self.evidence_sha,
+            "tested": bool(self.tested),
+            "blocked_reason": self.blocked_reason,
+            "verified_files": list(self.verified_files),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "Requirement":
+        if isinstance(data, cls):
+            return copy.deepcopy(data)
+        if not isinstance(data, dict):
+            return cls("", [])
+        def _spans(value: Any) -> list[tuple]:
+            out: list[tuple] = []
+            for item in value or ():
+                if isinstance(item, (list, tuple)) and len(item) >= 3:
+                    out.append((str(item[0]), int(item[1] or 0),
+                                int(item[2] or 0)))
+                elif isinstance(item, (list, tuple)) and len(item) == 2:
+                    out.append((str(item[0]), int(item[1] or 0), 0))
+            return out
+        req = cls(
+            str(data.get("text") or ""),
+            list(data.get("terms") or ()),
+            kind=str(data.get("kind") or "edit"),
+            state=str(data.get("state") or REQ_UNLOCATED),
+            req_id=str(data.get("req_id") or ""),
+            prose_only=bool(data.get("prose_only", False)),
+            literals=list(data.get("literals") or ()),
+            literal_remove=bool(data.get("literal_remove", False)),
+            replace_from=list(data.get("replace_from") or ()),
+            replace_to=list(data.get("replace_to") or ()),
+            missing_literals=list(data.get("missing_literals") or ()),
+            workspace_revision=copy.deepcopy(data.get("workspace_revision")),
+            check_cmd=str(data.get("check_cmd") or ""),
+            evidence_sha=str(data.get("evidence_sha") or ""),
+            tested=bool(data.get("tested", False)),
+            blocked_reason=str(data.get("blocked_reason") or ""),
+            verified_files=list(data.get("verified_files") or ()),
+        )
+        req.anchors = _spans(data.get("anchors"))
+        req.read_spans = _spans(data.get("read_spans"))
+        req.edit_spans = _spans(data.get("edit_spans"))
+        req.literal_hits = _spans(data.get("literal_hits"))
+        return req
+
     def add_anchor(self, rel: str, start: int, end: int) -> None:
         span = (fileio.normalise_rel(rel or ""), int(start or 1),
                 int(end or 0))
@@ -1139,6 +1205,100 @@ def strip_handoff_context(text: str) -> str:
     return t
 
 
+# WP06 (R10): the harness prepends HISTORICAL transcript text above the
+# current task -- `checkpoint.render`'s "PRIOR CONVERSATION ..." block (ask
+# --continue / chat --resume / TUI resume), the SessionStore handoff payload
+# behind the same header, and `memory.handoff_prompt`'s "CONSOLIDATED
+# SESSION HANDOFF" compact seed. Mining that text as current user
+# instructions turned a stale prior task into phantom requirements, phantom
+# coverage clauses and follow-ups that did not belong to this task.
+# `checkpoint.render` wraps its block in the explicit markers below so the
+# provenance is machine-readable; the bare-header forms are recognised too.
+# Keep these marker strings in sync with `pedacito.checkpoint`.
+PRIOR_CONTEXT_START = "<!-- pedacito:prior-context:start -->"
+PRIOR_CONTEXT_END = "<!-- pedacito:prior-context:end -->"
+
+_PRIOR_CONTEXT_START_RE = re.compile(
+    r"<!--\s*pedacito:prior-context:start\s*-->", re.IGNORECASE)
+_PRIOR_CONTEXT_END_RE = re.compile(
+    r"<!--\s*pedacito:prior-context:end\s*-->", re.IGNORECASE)
+# A bare prior-context header: the checkpoint/session-store "PRIOR
+# CONVERSATION ..." line and the consolidated-handoff seeds (including the
+# clean-slate "ARCHIVED" variant). Anchored to its own line so user prose
+# that merely mentions the words stays untouched.
+_PRIOR_CONTEXT_HEAD_RE = re.compile(
+    r"(?m)^[ \t]*(?:PRIOR CONVERSATION\b|"
+    r"CONSOLIDATED SESSION HANDOFF(?: ARCHIVED)?\b)[^\n]*",
+    re.IGNORECASE)
+
+
+def _split_prior_regions(text: str) -> tuple[str, list[str]]:
+    """Split `text` into (current text, prior-context regions).
+
+    A delimited block runs from its start marker to its end marker; an
+    unterminated block (a truncation ate the end marker) is cut up to the
+    next NEW/CURRENT/TASK marker or the end. A bare header region runs from
+    the header line up to the next task marker (the current task that
+    follows it) or the end of the text. Every removed region is returned in
+    order so the caller can keep the prior-context source separate."""
+    t = text or ""
+    prior: list[str] = []
+    while True:
+        m = _PRIOR_CONTEXT_START_RE.search(t)
+        if m is None:
+            break
+        em = _PRIOR_CONTEXT_END_RE.search(t, m.end())
+        if em is not None:
+            prior.append(t[m.start():em.end()])
+            t = t[:m.start()] + t[em.end():]
+            continue
+        rest = t[m.end():]
+        marker = _TASK_MARKER_RE.search(rest)
+        cut = m.end() + marker.start() if marker is not None else len(t)
+        prior.append(t[m.start():cut])
+        t = t[:m.start()] + t[cut:]
+    while True:
+        m = _PRIOR_CONTEXT_HEAD_RE.search(t)
+        if m is None:
+            break
+        rest = t[m.end():]
+        marker = _TASK_MARKER_RE.search(rest)
+        cut = m.end() + marker.start() if marker is not None else len(t)
+        prior.append(t[m.start():cut])
+        t = t[:m.start()] + t[cut:]
+    return t, prior
+
+
+def strip_prior_conversation_context(text: str) -> str:
+    """Remove harness-injected prior-context blocks from a task before any
+    requirement/coverage mining (WP06 / R10).
+
+    Removes every delimited ``<!-- pedacito:prior-context:start --> ...
+    <!-- pedacito:prior-context:end -->`` block and every bare
+    ``PRIOR CONVERSATION ...`` / ``CONSOLIDATED SESSION HANDOFF ...`` header
+    region (the header and everything up to the next NEW/CURRENT/TASK marker
+    or the end of the text). The user's own clauses are never touched, and
+    text carrying no prior-context marker comes back byte-identical."""
+    return _split_prior_regions(text or "")[0]
+
+
+def split_task_sources(task: str) -> tuple[str, str]:
+    """The WP06 provenance split: ``(current_task, prior_context)``.
+
+    `current_task` is the only text requirement mining and coverage may read
+    as the user's CURRENT instruction: prior-context blocks/regions removed,
+    and when a NEW/CURRENT/TASK marker separates them, only the segment
+    after the LAST marker -- exactly what `_requirements_from_task` mines.
+    `prior_context` is the historical transcript text the harness injected
+    (delimited blocks and bare-header regions joined in order), or "" when
+    the task carries none. A plain task comes back as ``(task.strip(), "")``."""
+    raw = task or ""
+    cleaned, prior = _split_prior_regions(raw)
+    segments = re.split(r"\n(?:NEW TASK|CURRENT TASK|TASK)\n", cleaned)
+    current = segments[-1].strip() if segments else ""
+    return current, "\n\n".join(part for part in prior if part.strip())
+
+
 # R-102 / F-03c / F-11: the campaign repair loop feeds gate / review-packet /
 # autopsy prose back into the executor's task ("Repair instructions (fix these
 # before anything else):" + the gate's reasons, or a full REVIEW PACKET
@@ -1467,6 +1627,11 @@ def _requirements_from_task(task: str, limit: int = 16) -> list[Requirement]:
     # R1-NEW-05: injected creation guidance and pasted crash tracebacks are
     # scaffolding/tool transcripts, not user-authored requirement clauses.
     task = strip_injected_task_scaffolding(task)
+    # WP06 (R10): the harness-injected prior transcript ("PRIOR CONVERSATION"
+    # resume context, consolidated session handoff) is HISTORY of earlier
+    # sessions, never a current user instruction: strip it before the task
+    # marker split so a stale prior task can never become R1 of this task.
+    task = strip_prior_conversation_context(task)
     text = re.split(r"\n(?:NEW TASK|CURRENT TASK|TASK)\n", task or "")[-1].strip()
     if not text:
         return []
@@ -1776,10 +1941,141 @@ def requirement_ledger(
     evidence_sha`` (using ``tracker`` when provided, else a fresh tracker).
     """
     if include_status:
-        tr = tracker if (tracker is not None and (not task or tracker.task == task)) else RequirementTracker(task, limit)
+        tr = (tracker if (tracker is not None
+                          and (not task or tracker_matches_task(tracker, task)))
+              else RequirementTracker(task, limit))
         return tr.requirement_ledger()
     return [(r.text, r.terms) for r in _requirements_from_task(task, limit)
             if r.kind != "constraint"]
+
+
+class VersionedList(list):
+    """A list that can also be called (``obj.versions()``) for ergonomics."""
+
+    def __call__(self):
+        return [copy.deepcopy(v) for v in self]
+
+
+class RevisionResult(dict):
+    """Dict result whose truthiness follows ``ok`` (rejections are falsy)."""
+
+    @property
+    def ok(self) -> bool:
+        return bool(self.get("ok"))
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
+def _norm_criteria_list(criteria: Any) -> list[Any]:
+    if criteria is None:
+        return []
+    if isinstance(criteria, (str, Requirement)):
+        criteria = [criteria]
+    elif isinstance(criteria, dict):
+        criteria = [criteria]
+    out: list[Any] = []
+    for idx, item in enumerate(criteria, 1):
+        if isinstance(item, Requirement):
+            out.append({
+                "id": item.req_id or f"C{idx}",
+                "text": item.text,
+                "kind": item.kind,
+            })
+        elif isinstance(item, dict):
+            copy_item = copy.deepcopy(item)
+            text = (copy_item.get("text") or copy_item.get("criterion")
+                    or copy_item.get("description") or copy_item.get("name")
+                    or copy_item.get("requirement") or "")
+            copy_item.setdefault("text", str(text or ""))
+            copy_item.setdefault(
+                "id", copy_item.get("req_id")
+                or copy_item.get("requirement_id") or f"C{idx}")
+            out.append(copy_item)
+        else:
+            text = str(item or "").strip()
+            if text:
+                out.append(text)
+    return out
+
+
+def _criterion_text(item: Any) -> str:
+    if isinstance(item, Requirement):
+        return item.text
+    if isinstance(item, dict):
+        return str(item.get("text") or item.get("criterion")
+                   or item.get("description") or item.get("name")
+                   or item.get("requirement") or "").strip()
+    return str(item or "").strip()
+
+
+def _criterion_key(item: Any, idx: int = 0) -> str:
+    if isinstance(item, dict):
+        for key in ("id", "req_id", "requirement_id", "key", "name"):
+            val = item.get(key)
+            if val not in (None, ""):
+                return f"{key}:{val}"
+    text = _criterion_text(item)
+    return "text:" + text if text else f"idx:{idx}"
+
+
+def _criteria_digest(criteria: list[Any]) -> str:
+    import json
+    blob = json.dumps(criteria, sort_keys=True, ensure_ascii=False,
+                      default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:32]
+
+
+def diff_criteria_lists(old: Any, new: Any) -> dict[str, Any]:
+    """Structured + unified diff between two criteria lists (diffable versions)."""
+    import difflib
+    old_n = _norm_criteria_list(old)
+    new_n = _norm_criteria_list(new)
+    old_map = {_criterion_key(v, i): v
+               for i, v in enumerate(old_n, 1)}
+    new_map = {_criterion_key(v, i): v
+               for i, v in enumerate(new_n, 1)}
+    added = [new_map[k] for k in new_map if k not in old_map]
+    removed = [old_map[k] for k in old_map if k not in new_map]
+    changed: list[dict[str, Any]] = []
+    unchanged: list[Any] = []
+    for key, new_val in new_map.items():
+        if key not in old_map:
+            continue
+        old_val = old_map[key]
+        if old_val != new_val:
+            changed.append({
+                "id": key,
+                "old": copy.deepcopy(old_val),
+                "new": copy.deepcopy(new_val),
+                "old_text": _criterion_text(old_val),
+                "new_text": _criterion_text(new_val),
+            })
+        else:
+            unchanged.append(copy.deepcopy(new_val))
+    def _lines(vals: list[Any]) -> list[str]:
+        return [f"- {_criterion_text(v)}\n" for v in vals]
+    diff = "".join(difflib.unified_diff(
+        _lines([old_map[k] for k in old_map]),
+        _lines([new_map[k] for k in new_map]),
+        fromfile="criteria-old", tofile="criteria-new"))
+    return {
+        "added": added,
+        "removed": removed,
+        "changed": changed,
+        "unchanged": unchanged,
+        "diff": diff,
+        "unified_diff": diff,
+        "changed_any": bool(added or removed or changed),
+        "old_digest": _criteria_digest(old_n),
+        "new_digest": _criteria_digest(new_n),
+    }
+
+
+def _iso_now() -> str:
+    from datetime import datetime, timezone
+    return (datetime.now(timezone.utc).isoformat(timespec="seconds")
+            .replace("+00:00", "Z"))
 
 
 class RequirementTracker:
@@ -1791,14 +2087,606 @@ class RequirementTracker:
     requirement) and the answer-phase source packer (pinned located spans).
     """
 
-    def __init__(self, task: str = "", limit: int = 16):
+    def __init__(self, task: str = "", limit: int = 16, *,
+                 root_task_id: str = "", attempt_id: int = 1,
+                 worktree_path: str = "", worktree_branch: str = "",
+                 workspace_revision: Any = None, root_task: Any = None,
+                 criteria: Any = None, criteria_version: int = 0,
+                 criteria_versions: Any = None, prior_context: Any = None):
         self.task = task or ""
+        # WP06 (R10): the provenance split keeps the harness-injected prior
+        # transcript ("PRIOR CONVERSATION" resume context, consolidated
+        # session handoff) OUT of the mined ledger: `current_task` is the
+        # only source the requirements are read from, `prior_context` is
+        # carried separately as background. An explicitly supplied
+        # `prior_context` (e.g. carried over from a checkpoint record) wins
+        # over the one embedded in the task text.
+        self.current_task, self.prior_context = split_task_sources(self.task)
+        if prior_context is not None:
+            self.prior_context = str(prior_context)
         self.items = _requirements_from_task(self.task, limit)
+        # WP06 (R05): explicit outstanding obligations -- obligations
+        # recorded from prior context / checkpoints that the continuation
+        # must still honour, kept separate from the current-task ledger.
+        self._recorded_obligations: list[dict[str, Any]] = []
         # Normalised file tokens named by the task (used to satisfy generic
         # file-read requirements on a successful read, R1-NEW-02).
         self.task_files = {fileio.path_key(t)
                            for t in _FILE_TOKEN_RE.findall(self.task)}
-        self.workspace_revision: dict[str, Any] | str | None = None
+        self.workspace_revision = _norm_workspace_rev(workspace_revision)
+        self.root_task_id = str(root_task_id or "")
+        try:
+            self.attempt_id = max(1, int(attempt_id or 1))
+        except (TypeError, ValueError):
+            self.attempt_id = 1
+        self.worktree_path = str(worktree_path or "")
+        self.worktree_branch = str(worktree_branch or "")
+        self.root_task: Any = None
+        if root_task is not None:
+            self.attach_root_task(root_task)
+        elif self.root_task_id or self.attempt_id > 1 or self.worktree_path:
+            from ..session_store import RootTaskRecord
+            self.root_task = RootTaskRecord(
+                root_task_id=self.root_task_id,
+                objective=self.task,
+                attempt_id=self.attempt_id,
+                workspace_revision=copy.deepcopy(self.workspace_revision),
+                worktree_path=self.worktree_path,
+                worktree_branch=self.worktree_branch,
+            )
+        # WP-9316 (Slice 16B): versioned criteria (append-only, diffable)
+        # behind the existing tracker/root-task state contract.
+        if criteria is None and self.root_task is not None:
+            attached = getattr(self.root_task, "criteria", None)
+            if attached:
+                criteria = attached
+        if criteria_versions is None and self.root_task is not None:
+            attached_versions = getattr(
+                self.root_task, "criteria_versions", None)
+            if attached_versions:
+                criteria_versions = attached_versions
+        self.criteria: list[Any] = _norm_criteria_list(criteria) \
+            if criteria is not None else [
+                r.text for r in self.items if r.kind != "constraint"]
+        self.criteria_versions: VersionedList = VersionedList()
+        self.criteria_version: int = 0
+        self._hunks: dict[str, list[dict[str, Any]]] = {}
+        if isinstance(criteria_versions, (list, tuple)) and criteria_versions:
+            for item in criteria_versions:
+                if isinstance(item, dict):
+                    self.criteria_versions.append(copy.deepcopy(item))
+            if self.criteria_versions:
+                self.criteria_version = max(
+                    int(v.get("version") or i + 1)
+                    for i, v in enumerate(self.criteria_versions))
+                last = self.criteria_versions[-1]
+                loaded = last.get("criteria", last.get("content"))
+                if loaded is not None:
+                    self.criteria = _norm_criteria_list(loaded)
+        else:
+            self._record_criteria_version(
+                self.criteria, note="initial", version=1)
+        if criteria_version:
+            try:
+                self.criteria_version = max(self.criteria_version,
+                                            int(criteria_version))
+            except (TypeError, ValueError):
+                pass
+        self._sync_criteria_root_task()
+
+    def _sync_criteria_root_task(self) -> None:
+        if self.root_task is None:
+            return
+        self.root_task.criteria = copy.deepcopy(self.criteria)
+        self.root_task.criteria_versions = [
+            copy.deepcopy(v) for v in self.criteria_versions]
+        self.root_task.criteria_version = int(self.criteria_version)
+
+    def _record_criteria_version(
+        self, criteria: Any, *, note: str = "", actor: str = "",
+        version: int | None = None, task: str | None = None,
+        items: list[Requirement] | None = None,
+    ) -> dict[str, Any]:
+        content = _norm_criteria_list(criteria)
+        next_v = (int(version) if version is not None
+                  else int(self.criteria_version or 0) + 1)
+        parent = int(self.criteria_version or 0)
+        entry = {
+            "version": next_v,
+            "parent_version": parent if version is None else max(0, next_v - 1),
+            "criteria": copy.deepcopy(content),
+            "content": copy.deepcopy(content),
+            "items": [r.to_dict() for r in (items if items is not None
+                                            else self.items)],
+            "task": str(self.task if task is None else task),
+            "digest": _criteria_digest(content),
+            "note": str(note or ""),
+            "actor": str(actor or ""),
+            "created_at": _iso_now(),
+        }
+        # replace only if same version exists (reload/repair), else append
+        for i, existing in enumerate(self.criteria_versions):
+            if int(existing.get("version") or 0) == next_v:
+                self.criteria_versions[i] = entry
+                break
+        else:
+            self.criteria_versions.append(entry)
+        self.criteria_version = max(int(self.criteria_version or 0), next_v)
+        self.criteria = copy.deepcopy(content)
+        return copy.deepcopy(entry)
+
+    def update_criteria(self, criteria: Any, *, task: str | None = None,
+                        note: str = "", actor: str = "",
+                        version: int | None = None) -> dict[str, Any]:
+        """Append a new criteria version and adopt it (old versions preserved)."""
+        content = _norm_criteria_list(criteria)
+        if task is not None:
+            self.task = str(task or "")
+        # Rebuild requirements preserving state for unchanged criteria.
+        old_items = list(self.items)
+        new_items: list[Requirement] = []
+        for idx, item in enumerate(content, 1):
+            if isinstance(item, Requirement):
+                req = copy.deepcopy(item)
+                new_items.append(req)
+                continue
+            text = _criterion_text(item)
+            if not text:
+                continue
+            wanted_id = ""
+            if isinstance(item, dict):
+                wanted_id = str(item.get("req_id") or item.get("id") or "")
+            match = next((r for r in old_items
+                          if (wanted_id and r.req_id == wanted_id)
+                          or r.text == text), None)
+            if match is not None:
+                req = copy.deepcopy(match)
+                if wanted_id:
+                    req.req_id = wanted_id
+                if text:
+                    req.text = text
+                new_items.append(req)
+                continue
+            derived = _requirements_from_task(text, limit=1)
+            if derived:
+                req = derived[0]
+                req.req_id = wanted_id or f"R{len(new_items) + 1}"
+            else:
+                words = [w for w in _WORD_RE.findall(text)
+                         if w.lower() not in _VERBS]
+                req = Requirement(text, list(dict.fromkeys(words))[:16],
+                                  req_id=wanted_id or f"R{len(new_items) + 1}")
+            new_items.append(req)
+        self.items = new_items
+        entry = self._record_criteria_version(
+            content, note=note, actor=actor, version=version,
+            task=self.task, items=self.items)
+        self._sync_criteria_root_task()
+        return entry
+
+    set_criteria = update_criteria
+    record_criteria = update_criteria
+    update_task = update_criteria
+
+    def list_criteria_versions(self) -> list[dict[str, Any]]:
+        return [copy.deepcopy(v) for v in self.criteria_versions]
+
+    criteria_history = list_criteria_versions
+
+    @property
+    def current_criteria_version(self) -> int:
+        return int(self.criteria_version or 0)
+
+    latest_criteria_version = current_criteria_version
+
+    def get_criteria_version_entry(self, version: Any = None
+                                   ) -> dict[str, Any] | None:
+        if version is None:
+            version = self.criteria_version
+        try:
+            want = int(version)
+        except (TypeError, ValueError):
+            want = None
+        for entry in self.criteria_versions:
+            if want is not None and int(entry.get("version") or 0) == want:
+                return copy.deepcopy(entry)
+        return None
+
+    def get_criteria_version(self, version: Any = None) -> list[Any]:
+        entry = self.get_criteria_version_entry(version)
+        if entry is None:
+            return []
+        content = entry.get("criteria", entry.get("content"))
+        return copy.deepcopy(content if isinstance(content, list) else [])
+
+    criteria_at_version = get_criteria_version
+
+    def diff_criteria(self, from_version: Any = None, to_version: Any = None,
+                      **kwargs: Any) -> dict[str, Any]:
+        if "v1" in kwargs:
+            from_version = kwargs["v1"]
+        if "v2" in kwargs:
+            to_version = kwargs["v2"]
+        if "from_" in kwargs:
+            from_version = kwargs["from_"]
+        if from_version is None and to_version is None:
+            versions = [v for v in self.criteria_versions]
+            if len(versions) >= 2:
+                from_version = versions[-2].get("version")
+                to_version = versions[-1].get("version")
+            else:
+                from_version = to_version = self.criteria_version
+        if to_version is None:
+            to_version = self.criteria_version
+        if isinstance(from_version, list):
+            old = from_version
+        else:
+            old = self.get_criteria_version(from_version)
+        if isinstance(to_version, list):
+            new = to_version
+        else:
+            new = self.get_criteria_version(to_version)
+        out = diff_criteria_lists(old, new)
+        if not isinstance(from_version, list):
+            out["from_version"] = from_version
+        if not isinstance(to_version, list):
+            out["to_version"] = to_version
+        return out
+
+    diff_criteria_versions = diff_criteria
+    diff_versions = diff_criteria
+    criteria_diff = diff_criteria
+
+    def revert_criteria(self, version: Any, *, note: str = "",
+                        actor: str = "") -> dict[str, Any]:
+        content = self.get_criteria_version(version)
+        return self.update_criteria(
+            content, note=note or f"revert to version {version}",
+            actor=actor)
+
+    # ---- hunk revision (append-only; stale base revisions rejected) -------
+    def record_hunk(self, hunk_id: str, *, file: str = "",
+                    before: str = "", after: str = "",
+                    requirement_id: str = "",
+                    metadata: dict | None = None) -> dict[str, Any]:
+        hid = str(hunk_id or "").strip()
+        if not hid:
+            return RevisionResult(ok=False, status="rejected",
+                                  reason="missing_hunk_id")
+        rows = self._hunks.setdefault(hid, [])
+        if rows:
+            return self.revise_hunk(
+                hid, before=before, after=after, file=file,
+                base_revision=len(rows), requirement_id=requirement_id,
+                metadata=metadata)
+        entry = {
+            "hunk_id": hid,
+            "revision": 1,
+            "base_revision": 0,
+            "file": str(file or ""),
+            "before": str(before or ""),
+            "after": str(after or ""),
+            "original": str(before or ""),
+            "revised": str(after or ""),
+            "requirement_id": str(requirement_id or ""),
+            "status": "recorded",
+            "created_at": _iso_now(),
+            "metadata": dict(metadata or {}),
+        }
+        rows.append(entry)
+        out = RevisionResult(copy.deepcopy(entry))
+        out.update(ok=True, status="recorded")
+        return out
+
+    def revise_hunk(self, hunk_id: str, *, before: str | None = None,
+                    after: str | None = None, original: str | None = None,
+                    revised: str | None = None, file: str = "",
+                    base_revision: int | None = None,
+                    reason: str = "", requirement_id: str = "",
+                    metadata: dict | None = None) -> RevisionResult:
+        hid = str(hunk_id or "").strip()
+        rows = self._hunks.setdefault(hid, [])
+        current = len(rows)
+        if base_revision is None and current:
+            # default to the current revision when omitted
+            base_revision = current
+        if base_revision is not None:
+            try:
+                base = int(base_revision)
+            except (TypeError, ValueError):
+                return RevisionResult(
+                    ok=False, status="rejected",
+                    reason="malformed_hunk_revision", hunk_id=hid,
+                    current_revision=current)
+            if base != current:
+                stale = base < current
+                return RevisionResult(
+                    ok=False,
+                    status="rejected",
+                    reason=("stale_hunk_revision" if stale
+                            else "unknown_hunk_revision"),
+                    hunk_id=hid, base_revision=base, revision=current)
+        new_before = (before if before is not None
+                      else original if original is not None
+                      else (rows[-1].get("after", "") if rows else ""))
+        new_after = (after if after is not None
+                     else revised if revised is not None
+                     else (rows[-1].get("after", "") if rows else ""))
+        entry = {
+            "hunk_id": hid,
+            "revision": current + 1,
+            "base_revision": current,
+            "file": str(file or (rows[-1].get("file", "") if rows else "")),
+            "before": str(new_before or ""),
+            "after": str(new_after or ""),
+            "original": str(new_before or ""),
+            "revised": str(new_after or ""),
+            "requirement_id": str(
+                requirement_id or (rows[-1].get("requirement_id", "")
+                                    if rows else "")),
+            "reason": str(reason or ""),
+            "status": "revised",
+            "created_at": _iso_now(),
+            "metadata": dict(metadata or {}),
+        }
+        rows.append(entry)          # append-only: never rewrite old entries
+        out = RevisionResult(copy.deepcopy(entry))
+        out.update(ok=True, status="revised")
+        return out
+
+    def hunk_revisions(self, hunk_id: str = "") -> list[dict[str, Any]]:
+        if hunk_id:
+            return [copy.deepcopy(r) for r in self._hunks.get(str(hunk_id), [])]
+        out: list[dict[str, Any]] = []
+        for rows in self._hunks.values():
+            out.extend(copy.deepcopy(r) for r in rows)
+        return out
+
+    def current_hunk_revision(self, hunk_id: str) -> int:
+        return len(self._hunks.get(str(hunk_id), []))
+
+    def get_hunk_revision(self, hunk_id: str, revision: Any = None
+                          ) -> dict[str, Any] | None:
+        rows = self._hunks.get(str(hunk_id), [])
+        if not rows:
+            return None
+        if revision is None:
+            return copy.deepcopy(rows[-1])
+        try:
+            want = int(revision)
+        except (TypeError, ValueError):
+            return None
+        for row in rows:
+            if int(row.get("revision") or 0) == want:
+                return copy.deepcopy(row)
+        return None
+
+    def diff_hunk_revisions(self, hunk_id: str, rev_a: Any = None,
+                            rev_b: Any = None) -> dict[str, Any]:
+        import difflib
+        rows = self._hunks.get(str(hunk_id), [])
+        a = self.get_hunk_revision(hunk_id, rev_a) if rev_a is not None else (
+            copy.deepcopy(rows[-2]) if len(rows) >= 2 else None)
+        b = self.get_hunk_revision(hunk_id, rev_b) if rev_b is not None else (
+            copy.deepcopy(rows[-1]) if rows else None)
+        old_text = str((a or {}).get("after") or (a or {}).get("revised") or "")
+        new_text = str((b or {}).get("after") or (b or {}).get("revised") or "")
+        diff = "".join(difflib.unified_diff(
+            old_text.splitlines(keepends=True),
+            new_text.splitlines(keepends=True),
+            fromfile=f"{hunk_id}@{(a or {}).get('revision', '?')}",
+            tofile=f"{hunk_id}@{(b or {}).get('revision', '?')}"))
+        return {
+            "hunk_id": str(hunk_id),
+            "a": a,
+            "b": b,
+            "revision_a": (a or {}).get("revision"),
+            "revision_b": (b or {}).get("revision"),
+            "diff": diff,
+            "changed": old_text != new_text,
+        }
+
+    # ---- durable root-task continuity (WP-9314) --------------------------
+    def attach_root_task(self, root_task: Any) -> Any:
+        """Attach a RootTaskRecord (or mapping) to this tracker."""
+        from ..session_store import RootTaskRecord
+        if isinstance(root_task, RootTaskRecord):
+            self.root_task = root_task
+        else:
+            self.root_task = RootTaskRecord.from_dict(root_task)
+        if self.root_task.root_task_id:
+            self.root_task_id = self.root_task.root_task_id
+        if self.root_task.attempt_id:
+            self.attempt_id = max(self.attempt_id, int(self.root_task.attempt_id))
+        path, branch = self.root_task.current_worktree()
+        if path and not self.worktree_path:
+            self.worktree_path = path
+        if branch and not self.worktree_branch:
+            self.worktree_branch = branch
+        if self.root_task.workspace_revision is not None and                 self.workspace_revision is None:
+            self.workspace_revision = copy.deepcopy(
+                self.root_task.workspace_revision)
+        return self.root_task
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serializable snapshot preserving requirement states across restart."""
+        return {
+            "version": 1,
+            "task": self.task,
+            "items": [r.to_dict() for r in self.items],
+            "prior_context": self.prior_context,
+            "outstanding_obligations":
+                copy.deepcopy(self._recorded_obligations),
+            "workspace_revision": copy.deepcopy(self.workspace_revision),
+            "root_task_id": self.root_task_id,
+            "attempt_id": int(self.attempt_id),
+            "worktree_path": self.worktree_path,
+            "worktree_branch": self.worktree_branch,
+            "root_task": (
+                self.root_task.to_dict() if self.root_task is not None else {}
+            ),
+            "criteria": copy.deepcopy(self.criteria),
+            "criteria_version": int(self.criteria_version),
+            "criteria_versions": copy.deepcopy(
+                list(self.criteria_versions)),
+            "hunks": {k: copy.deepcopy(v) for k, v in self._hunks.items()},
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> "RequirementTracker":
+        data = data if isinstance(data, dict) else {}
+        task = str(data.get("task") or "")
+        tracker = cls(
+            task,
+            root_task_id=str(data.get("root_task_id") or ""),
+            attempt_id=int(data.get("attempt_id") or 1),
+            worktree_path=str(data.get("worktree_path") or ""),
+            worktree_branch=str(data.get("worktree_branch") or ""),
+            workspace_revision=copy.deepcopy(data.get("workspace_revision")),
+        )
+        raw_items = data.get("items")
+        if isinstance(raw_items, list):
+            tracker.items = [
+                Requirement.from_dict(item)
+                for item in raw_items if isinstance(item, dict)
+            ]
+        # Backward-compatible legacy single-level record:
+        if isinstance(data.get("requirements"), list):
+            tracker.items = [
+                Requirement.from_dict(item)
+                for item in data.get("requirements") or ()
+                if isinstance(item, dict)
+            ]
+        # WP06: restore the provenance split and the explicit outstanding
+        # obligations recorded from prior context / checkpoints.
+        prior = data.get("prior_context")
+        if isinstance(prior, str) and prior:
+            tracker.prior_context = prior
+        raw_obligations = data.get("outstanding_obligations")
+        if isinstance(raw_obligations, list) and raw_obligations:
+            tracker._recorded_obligations = [
+                copy.deepcopy(row) for row in raw_obligations
+                if isinstance(row, dict)]
+        if data.get("root_task") not in (None, {}, ""):
+            tracker.attach_root_task(data.get("root_task"))
+        if not tracker.task and tracker.root_task is not None:
+            tracker.task = tracker.root_task.objective or ""
+        if not isinstance(raw_items, list) and not isinstance(
+                data.get("requirements"), list) and tracker.task:
+            tracker.items = _requirements_from_task(tracker.task)
+        # WP-9316 (Slice 16B): restore versioned criteria / hunk revisions;
+        # legacy records without them seed version 1 from their items.
+        raw_versions = data.get("criteria_versions")
+        if isinstance(raw_versions, list) and raw_versions:
+            tracker.criteria_versions = VersionedList(
+                copy.deepcopy(v) for v in raw_versions if isinstance(v, dict))
+            tracker.criteria_version = max(
+                [int(v.get("version") or i + 1)
+                 for i, v in enumerate(tracker.criteria_versions)] or [1])
+            last = tracker.criteria_versions[-1] if tracker.criteria_versions else {}
+            loaded = last.get("criteria", last.get("content"))
+            tracker.criteria = _norm_criteria_list(
+                loaded if loaded is not None else data.get("criteria"))
+        else:
+            if "criteria" in data and data.get("criteria") is not None:
+                tracker.criteria = _norm_criteria_list(data.get("criteria"))
+            else:
+                tracker.criteria = [
+                    r.text for r in tracker.items if r.kind != "constraint"]
+            tracker.criteria_versions = VersionedList()
+            tracker.criteria_version = 0
+            tracker._record_criteria_version(
+                tracker.criteria, note="restored", version=1,
+                task=tracker.task, items=tracker.items)
+        raw_cv = data.get("criteria_version")
+        if raw_cv:
+            try:
+                tracker.criteria_version = max(
+                    tracker.criteria_version, int(raw_cv))
+            except (TypeError, ValueError):
+                pass
+        raw_hunks = data.get("hunks", data.get("hunk_revisions"))
+        if isinstance(raw_hunks, dict):
+            tracker._hunks = {
+                str(k): [copy.deepcopy(r) for r in v if isinstance(r, dict)]
+                for k, v in raw_hunks.items() if isinstance(v, list)}
+        elif isinstance(raw_hunks, list):
+            for row in raw_hunks:
+                if not isinstance(row, dict):
+                    continue
+                hid = str(row.get("hunk_id") or row.get("id") or "")
+                if hid:
+                    tracker._hunks.setdefault(hid, []).append(copy.deepcopy(row))
+        tracker._sync_criteria_root_task()
+        return tracker
+
+    def to_json(self) -> str:
+        import json
+        return json.dumps(self.to_dict(), sort_keys=True, ensure_ascii=False,
+                          default=str)
+
+    @classmethod
+    def from_json(cls, raw: str) -> "RequirementTracker":
+        import json
+        data = json.loads(raw) if raw else {}
+        return cls.from_dict(data if isinstance(data, dict) else {})
+
+    def snapshot(self) -> dict[str, Any]:
+        return self.to_dict()
+
+    @classmethod
+    def restore(cls, data: dict[str, Any] | None) -> "RequirementTracker":
+        return cls.from_dict(data)
+
+    def _identity_rejection(
+        self,
+        *,
+        attempt_id: Any = None,
+        worktree: Any = None,
+        worktree_path: Any = None,
+        worktree_branch: Any = None,
+    ) -> str:
+        """Reject evidence tagged for a stale attempt or a different worktree."""
+        if attempt_id is not None:
+            try:
+                ev_attempt = int(attempt_id)
+            except (TypeError, ValueError):
+                return "stale_attempt"
+            if ev_attempt != int(self.attempt_id or 1):
+                return "stale_attempt"
+        root_path, root_branch = ("", "")
+        if self.root_task is not None:
+            root_path, root_branch = self.root_task.current_worktree()
+        cur_path = self.worktree_path or root_path or ""
+        cur_branch = self.worktree_branch or root_branch or ""
+        ev_path = ""
+        ev_branch = ""
+        if isinstance(worktree, dict):
+            ev_path = str(worktree.get("path")
+                          or worktree.get("worktree_path") or "")
+            ev_branch = str(worktree.get("branch")
+                            or worktree.get("worktree_branch") or "")
+        elif isinstance(worktree, str):
+            ev_path = worktree
+        if worktree_path:
+            ev_path = str(worktree_path)
+        if worktree_branch:
+            ev_branch = str(worktree_branch)
+        def _norm(v: Any) -> str:
+            text = str(v or "").strip().replace("\\", "/")
+            if not text:
+                return ""
+            try:
+                return str(Path(text).expanduser().resolve())
+            except (OSError, RuntimeError, ValueError):
+                return text.rstrip("/")
+        if ev_path and cur_path and _norm(ev_path) != _norm(cur_path):
+            return "wrong_worktree"
+        if ev_path and not cur_path:
+            return "wrong_worktree"
+        if ev_branch and cur_branch and ev_branch != cur_branch:
+            return "wrong_worktree"
+        return ""
 
     # ---- container conveniences
     def __iter__(self):
@@ -1830,6 +2718,120 @@ class RequirementTracker:
 
     verification_ledger = requirement_ledger
     status_projection = requirement_ledger
+
+    # ---- WP06 (R05): explicit outstanding obligations ---------------------
+    # The two-phase completion/repair status must be derived from obligations
+    # that actually remain outstanding -- not from a reply that merely claims
+    # the work is done. The tracker keeps them explicit: every current-task
+    # requirement that has not reached its final verified state, plus every
+    # obligation recorded from prior context / checkpoints that is not
+    # resolved.
+
+    def _obligation_rows(self, obligations: Any, *,
+                         source: str) -> list[dict[str, Any]]:
+        """Normalise recorded obligations (dicts or plain strings) into rows."""
+        if isinstance(obligations, (str, dict, Requirement)):
+            obligations = [obligations]
+        rows: list[dict[str, Any]] = []
+        for item in list(obligations or ()):
+            if isinstance(item, Requirement):
+                item = {"text": item.text, "requirement_id": item.req_id,
+                        "state": item.state}
+            if isinstance(item, str):
+                item = {"text": item}
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text") or item.get("requirement")
+                       or item.get("description") or "").strip()
+            if not text:
+                continue
+            oid = str(item.get("obligation_id") or item.get("id")
+                      or item.get("requirement_id") or "").strip()
+            rows.append({
+                "obligation_id": oid or (
+                    "PO%d" % (len(self._recorded_obligations) + len(rows) + 1)),
+                "source": str(item.get("source") or source),
+                "requirement_id": str(item.get("requirement_id") or ""),
+                "text": text,
+                "state": str(item.get("state") or ""),
+                "verification_status":
+                    str(item.get("verification_status") or ""),
+                "resolved": bool(item.get("resolved", False)),
+                "resolution_note": str(item.get("resolution_note") or ""),
+                "resolved_at": str(item.get("resolved_at") or ""),
+            })
+        return rows
+
+    def record_outstanding_obligations(self, obligations: Any, *,
+                                       source: str = "prior_context") \
+            -> list[dict[str, Any]]:
+        """Record explicit outstanding obligations (WP06 / R05): requirement
+        rows carried over from a prior session / checkpoint that the current
+        run must still honour. Accepts dicts, `Requirement` objects or plain
+        strings; rows merge by ``obligation_id`` (a re-record updates the row
+        in place). Returns a snapshot of every recorded row."""
+        for row in self._obligation_rows(obligations, source=source):
+            for existing in self._recorded_obligations:
+                if existing.get("obligation_id") == row["obligation_id"]:
+                    existing.update(copy.deepcopy(row))
+                    break
+            else:
+                self._recorded_obligations.append(copy.deepcopy(row))
+        return copy.deepcopy(self._recorded_obligations)
+
+    record_obligations = record_outstanding_obligations
+
+    def resolve_outstanding_obligation(self, obligation_id: Any, *,
+                                       resolved: bool = True,
+                                       note: str = "") -> bool:
+        """Mark one recorded obligation resolved (accepted/verified by the
+        continuation). Returns True when a row matched."""
+        oid = str(obligation_id or "").strip()
+        if not oid:
+            return False
+        for row in self._recorded_obligations:
+            if str(row.get("obligation_id") or "") == oid:
+                row["resolved"] = bool(resolved)
+                row["resolution_note"] = str(note or "")
+                row["resolved_at"] = _iso_now() if resolved else ""
+                return True
+        return False
+
+    def outstanding_obligations(self) -> list[dict[str, Any]]:
+        """The explicit outstanding obligations of this run (WP06 / R05).
+
+        Every requirement of the CURRENT task that has not reached its final
+        verified state (an obligation the success derivation must still see),
+        followed by every recorded prior-context obligation that is not
+        resolved. Constraint clauses never appear: they are satisfied by not
+        violating them, and are always final. Each row carries its `source`
+        so a caller can tell a current-task gap from a carried-over one."""
+        rows: list[dict[str, Any]] = []
+        for req in self.items:
+            if req.kind == "constraint" or req.final:
+                continue
+            rows.append({
+                "obligation_id": req.req_id or "O%d" % (len(rows) + 1),
+                "source": "current_task",
+                "requirement_id": req.req_id,
+                "text": req.text,
+                "kind": req.kind,
+                "state": req.state,
+                "verification_status": req.verification_status,
+                "implemented": req.implemented,
+                "tested": bool(req.tested),
+                "verified": req.verified,
+                "blocked": req.blocked,
+                "blocked_reason": req.blocked_reason,
+                "resolved": False,
+            })
+        for row in self._recorded_obligations:
+            if row.get("resolved"):
+                continue
+            copied = copy.deepcopy(row)
+            copied.setdefault("source", "prior_context")
+            rows.append(copied)
+        return rows
 
     def unmet(self, states=(REQ_UNLOCATED, REQ_LOCATED)) -> list[Requirement]:
         return [r for r in self.items if r.state in states]
@@ -1929,9 +2931,17 @@ class RequirementTracker:
 
     def observe_edit(self, edits=None, *, file: str = "", search: str = "",
                      replace: str = "", ok: bool = True,
-                     workspace_revision: Any = None) -> list[Requirement]:
+                     workspace_revision: Any = None,
+                     attempt_id: Any = None, worktree: Any = None,
+                     worktree_path: Any = None,
+                     worktree_branch: Any = None) -> list[Requirement]:
         """A clean patch whose file/text touches a requirement advances it to
         EDITED (passing through the earlier states, which the patch proves)."""
+        if self._identity_rejection(
+                attempt_id=attempt_id, worktree=worktree,
+                worktree_path=worktree_path,
+                worktree_branch=worktree_branch):
+            return []
         if edits is None:
             edits = [{"file": file, "search": search,
                       "replace": replace, "ok": ok}]
@@ -2150,6 +3160,8 @@ class RequirementTracker:
         expected_test_hashes: dict[str, str] | None = None,
         current_test_hashes: dict[str, str] | None = None,
         root: Path | str | None = None,
+        attempt_id: Any = None, worktree: Any = None,
+        worktree_path: Any = None, worktree_branch: Any = None,
     ) -> list[Requirement]:
         """Record check/test execution on EDITED requirements without marking
         them VERIFIED yet (projection status ``tested`` vs ``blocked``)."""
@@ -2157,7 +3169,10 @@ class RequirementTracker:
         if norm_rev is not None:
             self.workspace_revision = norm_rev
         eff_tests_ok = tests_ok if tests_ok is not None else (False if not passed else True)
-        rejection = self._rejection_reason(
+        identity_rejection = self._identity_rejection(
+            attempt_id=attempt_id, worktree=worktree,
+            worktree_path=worktree_path, worktree_branch=worktree_branch)
+        rejection = identity_rejection or self._rejection_reason(
             runner_output=runner_output,
             returncode=returncode,
             tests_ok=eff_tests_ok,
@@ -2233,6 +3248,8 @@ class RequirementTracker:
         expected_test_hashes: dict[str, str] | None = None,
         current_test_hashes: dict[str, str] | None = None,
         root: Path | str | None = None,
+        attempt_id: Any = None, worktree: Any = None,
+        worktree_path: Any = None, worktree_branch: Any = None,
     ) -> list[Requirement]:
         """Promote EDITED edit requirements to VERIFIED after the checks and
         tests accept the patch. `files` narrows it to the touched files.
@@ -2248,7 +3265,10 @@ class RequirementTracker:
             {_resolve_rel(f) for f in covered_files if f}
             if covered_files is not None else None
         )
-        rejection = self._rejection_reason(
+        identity_rejection = self._identity_rejection(
+            attempt_id=attempt_id, worktree=worktree,
+            worktree_path=worktree_path, worktree_branch=worktree_branch)
+        rejection = identity_rejection or self._rejection_reason(
             runner_output=runner_output,
             returncode=returncode,
             tests_ok=tests_ok,
@@ -2495,6 +3515,135 @@ class RequirementTracker:
         """clause id -> the clause text, for the review page's legend."""
         return {req.req_id: req.text for req in self.items if req.req_id}
 
+    # ---- root-task objective/evidence continuity (WP-9314) ---------------
+    def all_requirements_met(self) -> bool:
+        """True when every tracked non-constraint clause reached a final,
+        unblocked verified/reported state."""
+        items = [r for r in self.items if r.kind != "constraint"]
+        if not items:
+            return False
+        return all(r.final and r.verified and not r.blocked for r in items)
+
+    def sync_root_task(self, root_task: Any = None) -> Any:
+        """Project remaining work, failing checks and constraints into the
+        attached root-task record while preserving its other fields."""
+        from ..session_store import RootTaskRecord
+        if root_task is not None:
+            self.attach_root_task(root_task)
+        if self.root_task is None:
+            self.root_task = RootTaskRecord(
+                root_task_id=self.root_task_id,
+                objective=self.task,
+                attempt_id=self.attempt_id,
+                workspace_revision=copy.deepcopy(self.workspace_revision),
+                worktree_path=self.worktree_path,
+                worktree_branch=self.worktree_branch,
+            )
+        rt = self.root_task
+        if self.task and not rt.objective:
+            rt.objective = self.task
+        if self.root_task_id and not rt.root_task_id:
+            rt.root_task_id = self.root_task_id
+        remaining = []
+        failing = []
+        for req in self.items:
+            ident = req.req_id or req.text
+            if req.kind == "constraint":
+                rt.record_constraint(req.text)
+                continue
+            if not req.final or not req.verified:
+                remaining.append({
+                    "requirement_id": ident,
+                    "text": req.text,
+                    "state": req.state,
+                    "verification_status": req.verification_status,
+                })
+            if req.blocked:
+                failing.append({
+                    "requirement_id": ident,
+                    "text": req.text,
+                    "reason": req.blocked_reason,
+                    "state": req.state,
+                })
+        rt.remaining_work = remaining
+        rt.failing_checks = failing
+        if self.workspace_revision is not None:
+            rt.workspace_revision = copy.deepcopy(self.workspace_revision)
+        if self.attempt_id and int(self.attempt_id) > int(rt.attempt_id or 1):
+            rt.attempt_id = int(self.attempt_id)
+        path, branch = rt.current_worktree()
+        if not path and self.worktree_path:
+            rt.worktree_path = self.worktree_path
+        if not branch and self.worktree_branch:
+            rt.worktree_branch = self.worktree_branch
+        if self.criteria:
+            rt.criteria = copy.deepcopy(self.criteria)
+        elif not rt.criteria:
+            rt.criteria = copy.deepcopy(self.criteria)
+        if len(self.criteria_versions) > len(rt.criteria_versions):
+            rt.criteria_versions = [
+                copy.deepcopy(v) for v in self.criteria_versions]
+        rt.criteria_version = max(int(rt.criteria_version or 0),
+                                  int(self.criteria_version or 0))
+        return rt
+
+    def to_root_task(self, root_task_id: str = "", root_task: Any = None):
+        """Build/populate a durable RootTaskRecord from this tracker."""
+        if self.root_task is None:
+            from ..session_store import RootTaskRecord
+            self.root_task = RootTaskRecord(
+                root_task_id=root_task_id or self.root_task_id,
+                objective=self.task,
+                attempt_id=self.attempt_id,
+                workspace_revision=copy.deepcopy(self.workspace_revision),
+                worktree_path=self.worktree_path,
+                worktree_branch=self.worktree_branch,
+            )
+        if root_task is not None:
+            self.attach_root_task(root_task)
+            if root_task_id and not self.root_task.root_task_id:
+                self.root_task.root_task_id = root_task_id
+        return self.sync_root_task()
+
+    def objective_met(self, objective_id: str = "",
+                      evidence: dict[str, Any] | None = None) -> bool:
+        """Whether the objective is genuinely met.
+
+        With ``evidence`` the root-task identity gate rejects stale attempts,
+        wrong worktrees and failing checks. Without evidence it derives
+        verified identity evidence from the tracker's finalized requirements.
+        """
+        if evidence is not None:
+            if self.root_task is None:
+                return False
+            return bool(self.root_task.mark_objective_met(objective_id, evidence))
+        if not self.all_requirements_met():
+            return False
+        if self.root_task is not None:
+            if self.root_task.failing_checks:
+                return False
+            if self.root_task.is_objective_met(objective_id):
+                return True
+            root_path, root_branch = self.root_task.current_worktree()
+            ev: dict[str, Any] = {
+                "verified": True,
+                "attempt_id": int(max(
+                    self.attempt_id, int(self.root_task.attempt_id or 1))),
+            }
+            path = self.worktree_path or root_path
+            branch = self.worktree_branch or root_branch
+            if path:
+                ev["worktree_path"] = path
+            if branch:
+                ev["worktree_branch"] = branch
+            if self.workspace_revision is not None:
+                ev["workspace_revision"] = copy.deepcopy(
+                    self.workspace_revision)
+            return bool(self.root_task.mark_objective_met(objective_id, ev))
+        return True
+
+    is_objective_met = objective_met
+
     # ---- gather completion / packing helpers
     def next_action(self, index=None) -> tuple[dict | None, Requirement | None]:
         """The cheapest deterministic action for the oldest requirement that
@@ -2629,9 +3778,18 @@ def clean_task_for_coverage(task: str) -> str:
     # repair loop injected is never a coverage requirement. Strip it before the
     # meta-instruction pass collapses the blank line that anchors its lead-in.
     text = strip_review_packet_context(text)
+    # WP06 (R10): the harness-injected prior transcript (PRIOR CONVERSATION /
+    # consolidated session handoff) is prior context, never the current task.
+    text = strip_prior_conversation_context(text)
     marker = "\nCURRENT TASK\n"
+    new_task_marker = "\nNEW TASK\n"
     if marker in text:
         text = text.split(marker, 1)[1]
+    elif new_task_marker in text:
+        # The ask/chat/TUI resume path prepends the prior context above
+        # "\nNEW TASK\n": the current task is the segment after the LAST
+        # marker, exactly as _requirements_from_task mines it.
+        text = text.rsplit(new_task_marker, 1)[1]
     text = strip_injected_task_scaffolding(text)
     cut = len(text)
     for m in _HARNESS_MARKERS:
@@ -2643,6 +3801,32 @@ def clean_task_for_coverage(task: str) -> str:
     text = _CONTRACT_BLOCK_RE.sub("", text)
     text = strip_meta_instructions(text)
     return text.strip()
+
+
+def tracker_matches_task(tracker, task: str) -> bool:
+    """True when `tracker` belongs to `task` (raw or cleaned for coverage).
+
+    `gather.py` builds `agent.requirements` from
+    `clean_task_for_coverage(task)` so harness wrappers (`ORIGINAL USER GOAL` /
+    `CURRENT TASK`, `CONTEXT FROM PRIOR INVESTIGATION`, `CREATE-NEW-FILE
+    GUIDANCE`, etc.) stay out of the mined requirement ledger, while callers in
+    `execute_step` / `answer` / `repair` still hold the wrapped task prompt. An
+    empty `tracker.task` (e.g. a repair prompt) matches only an empty task.
+    """
+    if tracker is None:
+        return False
+    have = str(getattr(tracker, "task", "") or "")
+    raw = str(task or "")
+    if have == raw:
+        return True
+    if not have or not raw:
+        return False
+    cleaned = clean_task_for_coverage(raw)
+    if not cleaned:
+        return False
+    if have == cleaned:
+        return True
+    return clean_task_for_coverage(have) == cleaned
 
 
 def _clause_candidate_files(root: Path, req: Requirement) -> list[str]:
@@ -2708,7 +3892,7 @@ def _unaddressed(task: str, reply: str, edits,
     as findings) and `coverage_seeds` (which turns the edit ones into
     follow-up intents). Runs for prose-only replies too (P1a), not only when
     edit blocks are present."""
-    if tracker is None or tracker.task != task:
+    if not tracker_matches_task(tracker, task):
         tracker = RequirementTracker(task)
     else:
         # A dry-run or candidate-scoring pass must not advance the run's
@@ -2909,7 +4093,7 @@ def unmet_requirements(root, task: str, edits,
     follow-up can point at the exact line instead of re-guessing. For a
     replace clause only the from-side is re-checked: the to-side is an
     insertion the after-text check already owns (BUG-009)."""
-    if tracker is None or tracker.task != task:
+    if not tracker_matches_task(tracker, task):
         tracker = RequirementTracker(task)
     else:
         tracker = copy.deepcopy(tracker)
@@ -2959,3 +4143,14 @@ def unmet_requirements(root, task: str, edits,
             req.literal_hits = hits[:8]
             out.append(req)
     return out[:16]
+
+
+def __getattr__(name):
+    if name in (
+        "RootTaskRecord", "RootTaskState", "RootTask",
+        "root_task_from_dict", "root_task_to_dict", "objective_met",
+        "evaluate_objective_evidence",
+    ):
+        from .. import session_store
+        return getattr(session_store, name)
+    raise AttributeError(name)

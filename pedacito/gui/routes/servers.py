@@ -191,7 +191,14 @@ def _server_payload(config, memory=None, fresh_memory=False) -> dict:
         profiler.clear_snapshot_cache()
     snap = (memory if memory is not None
             else profiler.snapshot(use_cache=not fresh_memory))
-    out = servers.server_summary(config, memory=snap)
+    # Without a selection the discovery API enumerates every profile for
+    # legacy callers. Passive GUI refreshes must never opt into that fallback.
+    poll_config = config
+    if (getattr(config, "profiles", None)
+            and not any(str(getattr(config, key, "") or "").strip()
+                        for key in ("active_profile", "default_profile"))):
+        poll_config = {"auto_evict_servers": getattr(config, "auto_evict_servers", True)}
+    out = servers.server_summary(poll_config, memory=snap)
     try:
         _reconcile_server_metadata(config, out)
     except Exception:
@@ -225,7 +232,7 @@ def _server_payload(config, memory=None, fresh_memory=False) -> dict:
 
 @get("/api/servers")
 def _servers_get(q, body=None):
-    """Live VRAM/RAM plus every configured local server's online state and
+    """Live VRAM/RAM plus the selected local server's online state and
     resident model(s). Never errors when a server is asleep."""
     try:
         return 200, _server_payload(_servers_config())

@@ -95,8 +95,7 @@ def _state(q, body=None):
 def _voice_status(q, body=None):
     """Inspect local dictation availability without importing an optional model."""
     from ..voice import voice_status
-    with STATE.lock:
-        cfg = STATE.cfg
+    cfg = STATE.global_config()
     return 200, {"ok": True, **dataclasses.asdict(voice_status(cfg))}
 
 @post("/api/voice/transcribe")
@@ -139,8 +138,7 @@ def _voice_transcribe(q, body):
                 wav.setsampwidth(2)
                 wav.setframerate(sample_rate)
                 wav.writeframes(pcm)
-        with STATE.lock:
-            cfg = STATE.cfg
+        cfg = STATE.global_config()
         from ..voice import transcribe_wav
         result = transcribe_wav(
             path, cfg, language=str(body.get("language") or "") or None)
@@ -627,7 +625,6 @@ def _restart_process(argv: list[str], ready=None, outcome=None, *,
         if ready is not None:
             ready.set()
         return result
-    time.sleep(0.5)          # let the HTTP answer reach the page first
     if os.name == "nt":
         problem = _restart_preflight(argv)
         if problem:
@@ -707,10 +704,23 @@ def _update_restart(q, body=None):
                          "detail": outcome.get("detail")
                                    or "Could not restart Pedacito."}
         return 200, {"ok": True, "detail": "Restarting Pedacito…"}
-    # POSIX: execv replaces this process only on success. Attempt it in the
-    # request path WITHOUT tearing down the old listener first, so an OSError
-    # (bad interpreter, restricted exec, simulated failure) is reported as an
-    # honest HTTP 500 with the old GUI still serving on the same port.
+    # The HTTP dispatcher serializes the response *after* this route returns.
+    # Echoing the nonce proves the browser received the complete 200 before
+    # we exec. Keep the original one-shot API for older clients; both it and
+    # the confirmation can still report a real exec failure as HTTP 500.
+    if body and (body.get("prepare") or "confirm" in body):
+        import secrets
+        with STATE.lock:
+            run = STATE.update_run
+            if not run.get("ok") or run.get("running"):
+                return 409, {"ok": False, "detail": "Upgrade no longer ready."}
+            if body.get("prepare"):
+                nonce = secrets.token_hex(16)
+                run["restart_nonce"] = nonce
+                return 200, {"ok": True, "confirm": nonce}
+            if not run.get("restart_nonce") or body["confirm"] != run["restart_nonce"]:
+                return 409, {"ok": False, "detail": "Stale restart confirmation."}
+            del run["restart_nonce"]
     outcome = _restart_process(argv, close_before_exec=False)
     if isinstance(outcome, dict) and outcome.get("ok") is False:
         return 500, {"ok": False,
@@ -853,6 +863,8 @@ def _run_impl(q, body):
     # gets the same 202, while a busy/refused request is not pinned in time.
     if idem_key and result[0] == 202:
         _idempotency_store(sid, idem_key, result)
+    if result[0] == 202:
+        STATE.retry_request = (jobs.queue_context_fingerprint(STATE), dict(body))
     return result
 
 @post("/api/ask")
@@ -1025,6 +1037,70 @@ def _steer(q, body):
     STATE.steer(text)
     return 200, {"ok": True}
 
+@post("/api/control")
+def _control(q, body):
+    from pedacito import control_ui
+    sid, err = gui_core.resolve_post_session(body)
+    if err is not None:
+        return err
+    body = body or {}
+
+    def enqueue(payload):
+        code, reply = _sessions_routes._sessions_queue_post(
+            sid, {**payload, "action": "enqueue"})
+        if code != 200:
+            raise ValueError(reply["detail"])
+        return reply["item"]
+
+    def retry(strategy):
+        if not STATE.retry_request:
+            return "No task to retry"
+        context, request = STATE.retry_request
+        if context != jobs.queue_context_fingerprint(STATE):
+            return "Project, thread or profile changed; submit a new task"
+        request = dict(request)
+        request.pop("idempotency_key", None)
+        if strategy:
+            text = request.get("text") or request.get("prompt") or ""
+            request["text"] = f"{text}\nRetry strategy: {strategy}"
+        code, reply = _run_impl(q, request)
+        return "" if code == 202 else reply.get("detail") or "Retry unavailable"
+
+    def branch(data):
+        store_id, _ = jobs._active_session_store_ref()
+        if not store_id:
+            return "This conversation has no saved turns to branch from"
+        code, reply = _sessions_routes._sessions_fork(store_id, data)
+        return "" if code == 200 else reply["detail"]
+
+    with gui_core.use_session_scope(sid), STATE.lock:
+        return control_ui.submit(
+            STATE.ensure_control(), sid, body, cfg=STATE.cfg or STATE.global_config(),
+            enqueue=enqueue, branch=branch,
+            cancel=lambda: jobs.stop_job(force=bool(body.get("force"))), retry=retry)
+
+@post("/api/control/snapshot")
+def _control_snapshot(q, body=None):
+    """WP-9316: the session's control-plane snapshot (commands + drafts)."""
+    sid, err = gui_core.resolve_post_session(body)
+    if err is not None:
+        return err
+    from pedacito import control_ui
+    with gui_core.use_session_scope(sid), STATE.lock:
+        job = STATE.job
+        _, branch = jobs._active_session_store_ref()
+        review = STATE.review
+        state = control_ui.snapshot(
+            STATE.ensure_control(), cfg=STATE.cfg or STATE.global_config(), branch=branch,
+            progress={"phase": job.stream_phase or job.terminal_status or job.kind,
+                      "steps": len(job.tool_timeline)} if job else {},
+            tokens=getattr(job, "live_tokens", 0), queued=len(STATE.prompt_queue),
+            checkpoint=getattr(job, "checkpoint_id", ""),
+            blockers=[getattr(job, "stop_reason", ""), getattr(STATE, "error", "")],
+            approvals=[STATE.pending_permission,
+                       f"Review {review.id}" if review and not review.outcome else None])
+        return 200, {"ok": True, "session_id": sid, "control": state}
+
 @post("/api/answer")
 def _answer(q, body):
     try:
@@ -1064,6 +1140,21 @@ def _restore(q, body):
     snap_id = str(body.get("snapshot") or body.get("id")
                   or body.get("checkpoint") or "").strip()
     root = _effective_root()
+    if body.get("selective") is True:
+        if not _project_root() or str(root) != body.get("root"):
+            return 409, {"ok": False, "detail": i18n.t("gui.tools.changed")}
+        ok, reason = workspace.check_maintenance_safe(root, action="undo", force=False)
+        if not ok:
+            return 409, {"ok": False, "detail": reason}
+        rid = str(body.get("root_task_id") or "").strip()
+        if rid:
+            result = checkpoints_mod.undo_root_task(
+                root, rid, selective=True, dry_run=body.get("apply") is not True)
+        elif body.get("apply") is True and body.get("head") == checkpoints_mod.head_id(root):
+            result = checkpoints_mod.undo_last_run(root, selective=True)
+        else:
+            return 409, {"ok": False, "detail": i18n.t("gui.tools.changed")}
+        return (200 if result.get("ok") else 409), result
     ok, reason = workspace.check_maintenance_safe(
         root, action="restore", force=bool(body.get("force")))
     if not ok:
@@ -2191,6 +2282,7 @@ def _install_delegation_hooks() -> None:
             if plan_obj is not None and cfg is not STATE.cfg:
                 try:
                     cfg._delegation_plan = plan_obj
+                    cfg._local_schedule_mode = opts.get("_local_schedule_mode", "")
                 except Exception:
                     pass
                 parent_prof = getattr(getattr(plan_obj, "parent", None), "profile_name", "")
@@ -2405,6 +2497,8 @@ def _build_preflight_payload(cfg, root, body: dict, *, lang: str = "en") -> tupl
     payload = {
         "ok": True,
         "plan_id": plan.plan_id,
+        "schedule": plan.hardware_schedule.to_dict() if plan.hardware_schedule else None,
+        "default_policy": delegation_plan.default_delegation_policy().to_dict(),
         "is_delegation": is_delegation,
         "valid": can_launch,
         "plan_valid_without_grants": plan.valid,
@@ -2509,7 +2603,13 @@ def _prepare_delegation_run_opts(body: dict, mode: str) -> tuple[tuple[int, dict
         detail = "; ".join(i.message for i in post_plan.blocking_issues) or "Delegation preflight blocked."
         return (403, {"ok": False, "detail": detail, "blockers": blockers}), {}
 
+    mode = str(body.get("local_schedule_mode") or "")
+    if mode:
+        option = post_plan.hardware_schedule.option(mode) if post_plan.hardware_schedule else None
+        if not option or not option.allowed:
+            return (409, {"ok": False, "detail": i18n.t("gui.tools.changed")}), {}
     extra = {
+        "_local_schedule_mode": mode,
         "_delegation_grants": grants,
         "_delegation_plan": post_plan,
     }

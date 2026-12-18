@@ -505,6 +505,9 @@ def test_broken_pipe_terminates_cleanly_without_traceback(tmp_path, monkeypatch)
     assert p1.stdout is not None
     p1.stdout.readline()
     p1.stdout.close()
+    # Avoid Windows spawning a _readerthread against the closed handle during
+    # communicate().
+    p1.stdout = None
     _, err = p1.communicate(timeout=10)
     if sys.platform == "win32":
         # CPython 3.12 on Windows exits with 120 when interpreter finalization

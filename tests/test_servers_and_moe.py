@@ -607,7 +607,7 @@ def test_evict_other_local_servers_unloads_idle_local_server(monkeypatch):
              "models": ["gemma-3-27b"], "loaded_models": ["gemma-3-27b"],
              "active": False}
     monkeypatch.setattr(servers, "list_server_states",
-                        lambda cfg, timeout=servers.PROBE_TIMEOUT:
+                        lambda cfg, timeout=servers.PROBE_TIMEOUT, **kw:
                         [target, other])
     monkeypatch.setattr(servers, "get_hardware_memory",
                         lambda *a, **k: {"ram": {"used_gb": 1.0, "total_gb": 2.0},
@@ -654,7 +654,7 @@ def test_evict_other_local_servers_skips_pinned_residents(monkeypatch):
                   "models": ["stay"], "loaded_models": ["stay"],
                   "pinned_models": ["stay"], "active": False}
     monkeypatch.setattr(servers, "list_server_states",
-                        lambda cfg, timeout=servers.PROBE_TIMEOUT:
+                        lambda cfg, timeout=servers.PROBE_TIMEOUT, **kw:
                         [target, mixed, all_pinned])
     monkeypatch.setattr(servers, "get_hardware_memory",
                         lambda *a, **k: {"ram": {"used_gb": 1.0, "total_gb": 2.0},
@@ -803,7 +803,7 @@ def test_evict_confirms_idle_when_memory_does_not_drop(monkeypatch):
              "models": ["gemma-3-27b"], "loaded_models": ["gemma-3-27b"],
              "active": False}
     monkeypatch.setattr(servers, "list_server_states",
-                        lambda cfg, timeout=servers.PROBE_TIMEOUT:
+                        lambda cfg, timeout=servers.PROBE_TIMEOUT, **kw:
                         [target, other])
     monkeypatch.setattr(servers, "get_hardware_memory", lambda *a, **k: {
         "ram": {"used_gb": 1.0, "total_gb": 2.0},
@@ -945,7 +945,7 @@ def test_list_server_states_probes_concurrently_and_preserves_order(
                 "models": [], "loaded_models": []}
 
     monkeypatch.setattr(servers, "_probe_server", fake_probe)
-    states = servers.list_server_states(cfg)
+    states = servers.list_server_states(cfg, include_inactive=True)
     # Configured order survives the shuffled completion order (slow finished last).
     assert [s["name"] for s in states] == ["slow", "fast-a", "fast-b"]
     assert finished[-1] == "slow"
@@ -1316,8 +1316,8 @@ def test_gui_refused_action_still_paints_the_server_registry(gui, monkeypatch):
 
 def test_strata_unload_sends_empty_body_with_wait_and_cli_evicts(monkeypatch):
     """Strata's POST /v1/unload accepts `{}` (and `?wait=15`) and returns 404
-    if a mismatched `model` string is sent. And CLI `_evict_other_local_servers`
-    must evict Strata before switching to Lemonade (and vice versa)."""
+    if a mismatched `model` string is sent. Explicit cross-server eviction
+    must reach Strata even when its profile is not the selected one."""
     posted = []
 
     def fake_post(url, headers=None, json=None, timeout=None):
@@ -1337,13 +1337,29 @@ def test_strata_unload_sends_empty_body_with_wait_and_cli_evicts(monkeypatch):
     assert res["ok"] is True
     assert posted[0] == ("http://127.0.0.1:8090/v1/unload?wait=15", {})
 
-    # CLI eviction helper triggers evict_other_local_servers for multi-server cfg
-    from pedacito import cli
-    evicted_targets = []
-    monkeypatch.setattr(
-        servers, "evict_other_local_servers",
-        lambda target, c, **kw: evicted_targets.append(target)
-        or {"ok": True, "evicted": [{"ok": True, "server": "strata"}]})
-    cli._evict_other_local_servers(cfg)
-    assert evicted_targets == ["http://127.0.0.1:11434/v1"]
+    # Explicit eviction probes the inactive Strata profile too, then unloads
+    # its resident model before switching to the selected Lemonade endpoint.
+    def fake_probe(server, timeout=servers.PROBE_TIMEOUT):
+        loaded = (["qwen3.8-flash-next-iq3_s"]
+                  if server["name"] == "strata" else [])
+        return {**server, "online": True, "status": "online",
+                "models": list(loaded), "loaded_models": list(loaded)}
+
+    monkeypatch.setattr(servers, "_probe_server", fake_probe)
+    monkeypatch.setattr(servers, "get_hardware_memory", lambda *a, **k: {
+        "ram": {"used_gb": 0.0, "total_gb": 0.0},
+        "vram": {"used_gb": 0.0, "total_gb": 0.0}})
+    unloaded = []
+
+    def fake_unload(state, model="", config=None, kind=""):
+        unloaded.append((state.get("name"), model))
+        return {"ok": True, "server": state.get("name"),
+                "action": "unload", "detail": "done"}
+
+    monkeypatch.setattr(servers, "unload_server_model", fake_unload)
+    result = servers.evict_other_local_servers(
+        "http://127.0.0.1:11434/v1", cfg, wait_seconds=0, poll=False)
+    assert result["ok"] is True
+    assert unloaded == [("strata", "")]
+    assert [r["server"] for r in result["evicted"]] == ["strata"]
 

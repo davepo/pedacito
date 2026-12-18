@@ -54,6 +54,25 @@ def _os_replace(src: str | os.PathLike, dst: str | os.PathLike) -> None:
     os.replace(src, dst)   # final attempt; a real error propagates
 
 
+def resolve_path(path: Path | str) -> Path:
+    """``Path.resolve()`` with a bounded retry on transient Windows errors.
+
+    On Windows, ``Path.resolve()`` calls ``nt._getfinalpathname``, which can
+    transiently raise ``PermissionError`` (WinError 5 / 32) while another
+    thread or process is atomically replacing the target via ``os.replace``.
+    """
+    # Lock identity also accepts wrappers with resolve() but no __fspath__.
+    p = path if hasattr(path, "resolve") else Path(path)
+    for delay in _OS_REPLACE_DELAYS:
+        try:
+            return p.resolve()
+        except PermissionError as exc:
+            if not _is_transient_replace_error(exc):
+                raise
+            time.sleep(delay)
+    return p.resolve()
+
+
 _BOM_FOR_ENCODING = {
     "utf-8": b"\xef\xbb\xbf",
     "utf-16-le": b"\xff\xfe",
@@ -653,11 +672,10 @@ def norm_abs_path_key(path: Path | str, *,
     applies ``os.path.normcase``, and folds case when the enclosing directory
     is on a case-insensitive filesystem (e.g. Windows NTFS or default macOS
     APFS)."""
-    p = path if hasattr(path, "resolve") else Path(path)
     try:
-        resolved = str(p.resolve())
+        resolved = str(resolve_path(path))
     except OSError:
-        resolved = str(p)
+        resolved = str(Path(path) if isinstance(path, str) else path)
     if resolved.startswith("\\\\?\\"):
         resolved = resolved[4:]
     if case_sensitive is None:

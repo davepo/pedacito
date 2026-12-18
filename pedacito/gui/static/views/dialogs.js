@@ -3,6 +3,7 @@
 // Checks, Prune & Reset (extracted from app.js).
 import { BASE_DOC_TITLE, PDC, S, applyStatus, callSettings, clear, emit, h, job, loadSettingsModule, lsGet, lsSet, refreshState, sanitizeDesktopBody } from '../app.js';
 import { swapTranscript } from './workspace.js';
+import { downloadText } from './diagnostics.js';
 
 function _needRoot() {
   if (!S.status.root) { PDC.toast('Open a project first.', true); return false; }
@@ -266,25 +267,25 @@ function openRenameSymbolDialog() {
 }
 
 function openMemoryDialog() {
+  const tr = key => PDC.t('gui.tools.' + key);
   const body = h('div', {});
   const list = h('div', {});
-  const note = h('div', { class: 'muted small-text' });
+  const note = h('div', { class: 'muted small-text', role: 'status' });
   const text = h('input', {
     type: 'text', class: 'grow', spellcheck: false,
-    placeholder: 'a fact about this repo, e.g. tests run with pytest -q',
+    'aria-label': tr('fact'), placeholder: tr('fact'),
   });
-  const scope = h('select', {}, [
-    h('option', { value: 'project', text: 'this project' }),
-    h('option', { value: 'global', text: 'all projects' }),
+  const scope = h('select', { 'aria-label': tr('scope') }, [
+    h('option', { value: 'project', text: tr('project') }),
+    h('option', { value: 'global', text: tr('global') }),
   ]);
   const add = h('button', {
-    class: 'primary', text: 'Remember',
+    class: 'primary', text: PDC.t('common.save'),
     onclick: () => {
       const t = (text.value || '').trim();
-      if (!t) { PDC.toast('Type a fact first.', true); return; }
+      if (!t) { text.focus(); return; }
       PDC.api('/api/memory', { action: 'add', text: t, scope: scope.value }).then((j) => {
-        if (!j.ok && !j.stored) PDC.toast(j.detail || 'not stored', true);
-        else PDC.toast('Remembered.');
+        if (!j.ok) { note.textContent = j.detail; return; }
         text.value = '';
         paint(j);
       });
@@ -292,18 +293,29 @@ function openMemoryDialog() {
   });
   function facts(rows) {
     const box = h('div', {});
-    if (!rows.length) { box.appendChild(h('div', { class: 'tip', text: 'No remembered facts yet.' })); return box; }
+    if (!rows.length) { box.appendChild(h('div', { class: 'tip', text: tr('empty') })); return box; }
     rows.forEach((e) => {
-      box.appendChild(h('div', { class: 'row small-text', style: 'padding:2px 0' },
-        h('span', { class: 'tag', text: e.scope + '/' + e.category }),
-        h('span', { class: 'grow', text: e.text }),
-        h('button', {
-          class: 'ghost small danger', text: 'Forget',
-          onclick: () => {
-            PDC.api('/api/memory', { action: 'forget', text: e.text, scope: e.scope })
-              .then((j) => { PDC.toast('Forgot ' + (j.forgot || 0) + ' fact(s).'); paint(j); });
-          },
-        })));
+      const editor = h('input', { class: 'grow', value: e.text, 'aria-label': tr('fact') });
+      const update = async (action) => {
+        if (action !== 'edit' && !await PDC.confirm(tr('forget') + ': ' + e.text + '?', tr('forget'), true)) return;
+        try {
+          const j = await PDC.api('/api/memory', { action, scope: e.scope, id: e.id,
+            original: e.text, text: action === 'edit' ? editor.value : e.text });
+          if (!j.ok) { note.textContent = j.detail; return; }
+          paint(j);
+          text.focus();
+        } catch { note.textContent = PDC.t('errors.connection_failed'); }
+      };
+      box.appendChild(h('div', { class: 'note-box' },
+        h('div', { text: [tr(e.scope), e.kind || e.category, e.hidden_reason || e.status,
+          e.annotation, ...(e.sources || [])].filter(Boolean).join(' · ') }),
+        h('div', { class: 'row', style: 'flex-wrap:wrap' },
+          e.id ? editor : e.text,
+          e.id ? h('button', { text: PDC.t('common.save'), onclick: () => update('edit') }) : null,
+          h('button', { class: 'danger', text: tr('forget'),
+            onclick: () => update(e.id ? 'forget_record' : 'forget') })),
+        e.id ? h('details', {}, h('summary', { text: tr('inspect') }),
+          h('pre', { style: 'white-space:pre-wrap;overflow-wrap:anywhere', text: JSON.stringify(e, null, 2) })) : null));
     });
     return box;
   }
@@ -329,8 +341,9 @@ function openMemoryDialog() {
   function paint(j) {
     PDC.clear(list);
     if (!j || !j.ok) { note.textContent = (j && j.detail) || 'Could not load project memory.'; return; }
-    list.appendChild(h('b', { text: 'Remembered facts' }));
-    list.appendChild(facts(j.entries || []));
+    const records = j.records || [];
+    const legacy = (j.entries || []).filter(e => !records.some(r => r.scope === e.scope && r.text === e.text));
+    list.appendChild(facts(records.concat(legacy)));
     list.appendChild(h('b', { text: 'Auto-learned repair lessons', style: 'display:block;margin-top:12px' }));
     list.appendChild(h('div', {
       class: 'muted small-text',
@@ -341,10 +354,20 @@ function openMemoryDialog() {
     list.appendChild(lessons(j.retired || [], 'Retired (zero measured effect)'));
     note.textContent = j.project_file || '';
   }
-  body.appendChild(h('div', { class: 'row', style: 'margin-bottom:10px' }, text, scope, add));
+  const global = h('input', { type: 'checkbox' });
+  body.appendChild(h('div', { class: 'row', style: 'flex-wrap:wrap;margin-bottom:10px' }, text, scope, add));
+  body.appendChild(h('div', { class: 'row', style: 'flex-wrap:wrap' },
+    h('label', {}, global, ' ' + tr('global')),
+    h('button', { text: tr('redacted'), onclick: async () => {
+      try {
+        const result = await PDC.api('/api/memory', { action: 'export', include_global: global.checked });
+        if (result.ok) downloadText('memory.md', result.markdown);
+        else note.textContent = result.detail;
+      } catch { note.textContent = PDC.t('errors.connection_failed'); }
+    } })));
   body.appendChild(note);
   body.appendChild(list);
-  PDC.modal('Project memory & repo lessons', body, [{ label: 'Close' }], { wide: true });
+  PDC.modal(PDC.t('gui.menu.memory'), body, [{ label: PDC.t('common.close') }], { wide: true });
   PDC.api('/api/memory').then(paint, () => {
     note.textContent = 'The GUI server did not answer.';
   });

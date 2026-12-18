@@ -22,6 +22,12 @@ Candidates, in order:
 
 Each candidate is tried with both `/v1` and `/api/v1` prefixes, so a server
 that serves only one of them still shows up.
+
+`scan_servers` is the explainable variant (WP-9317 P1 slice 17B): the same
+probes, but every candidate carries its evidence (which endpoints answered,
+the fingerprint label, the listed models), and candidates that did not answer
+are reported too (`unreachable` / `no-answer`), so a doctor report can
+explain an empty scan and guide offline recovery.
 """
 
 from __future__ import annotations
@@ -152,9 +158,11 @@ def _entries_from(data) -> list[dict] | None:
     return entries or None
 
 
-def _list_entries(url: str, timeout: float, headers=None,
-                  deadline=None) -> list[dict] | None:
+def _list_entries(url: str, timeout: float, headers=None, deadline=None,
+                  evidence: dict | None = None, path: str = "") -> list[dict] | None:
     resp = _get(url, timeout, headers, deadline)
+    if evidence is not None and path:
+        evidence[path] = resp is not None
     return _entries_from(_data(resp)) if resp else None
 
 
@@ -170,16 +178,21 @@ def _is_lemonade(entries: list[dict]) -> bool:
     return any(str(m.get("owned_by", "")).lower() == "lemonade" for m in entries)
 
 
-def _strata_health(root: str, timeout: float, headers=None,
-                   deadline=None) -> dict | None:
+def _strata_health(root: str, timeout: float, headers=None, deadline=None,
+                   evidence: dict | None = None) -> dict | None:
     """The public `/health` body when `root` is a Strata/Avalon server.
 
     Both answer `/health` without credentials and name their service:
     `{"service": "strata", "model": ..., "max_context": ..., "loaded": ...}`.
     Other OpenAI-compatible servers may also answer `/health` with a generic
     `{"status": "ok"}`; only the `service` marker identifies these two.
+
+    `evidence` (WP-9317 P1 slice 17B), when a dict, records whether the
+    endpoint answered, so a scan can explain the fingerprint it assigned.
     """
     resp = _get(root + "/health", timeout, headers, deadline)
+    if evidence is not None:
+        evidence["/health"] = resp is not None
     data = _data(resp) if resp else None
     if isinstance(data, dict) and str(data.get("service") or "").lower() in (
             "strata", "avalon"):
@@ -187,8 +200,8 @@ def _strata_health(root: str, timeout: float, headers=None,
     return None
 
 
-def _strata_entries(root: str, timeout: float, headers=None,
-                    deadline=None) -> list[dict] | None:
+def _strata_entries(root: str, timeout: float, headers=None, deadline=None,
+                    evidence: dict | None = None) -> list[dict] | None:
     """The model listing from Strata/Avalon's public `/health`.
 
     Their OpenAI listing (`/v1/models`) requires the configured API key, but
@@ -197,7 +210,7 @@ def _strata_entries(root: str, timeout: float, headers=None,
     even before a profile carrying its key exists; `describe_models` keeps the
     `max_context` value the listing could not fetch.
     """
-    data = _strata_health(root, timeout, headers, deadline)
+    data = _strata_health(root, timeout, headers, deadline, evidence=evidence)
     mid = data.get("model") if data else None
     if not mid:
         return None
@@ -219,33 +232,43 @@ def _strata_entries(root: str, timeout: float, headers=None,
     return [entry]
 
 
-def _fingerprint(root: str, timeout: float, headers=None, deadline=None) -> str:
+def _fingerprint(root: str, timeout: float, headers=None, deadline=None,
+                 evidence: dict | None = None) -> str:
     """Label a server at `root` from its native endpoints; "" when none of the
-    server-specific endpoints answer (a bare OpenAI-compatible server)."""
+    server-specific endpoints answer (a bare OpenAI-compatible server).
+
+    `evidence` (WP-9317 P1 slice 17B), when a dict, records every probed
+    endpoint as `path -> answered (bool)`, so a scan can explain WHY a server
+    got its label instead of just what it got."""
+    def hit(path: str):
+        resp = _get(root + path, timeout, headers, deadline)
+        if evidence is not None:
+            evidence[path] = resp is not None
+        return resp
+
     # Strata/Avalon name their service on the public /health endpoint; this
     # works even when /v1/models is behind an API key (a 401 probe).
-    strata = _strata_health(root, timeout, headers, deadline)
+    strata = _strata_health(root, timeout, headers, deadline, evidence=evidence)
     if strata:
         return str(strata["service"]).title()
     # Lemonade owns /api/v1/health, so it wins even on a port another server
     # historically used (e.g. Lemonade on 11434 must not read "Ollama").
-    if _get(root + "/api/v1/health", timeout, headers, deadline):
+    if hit("/api/v1/health"):
         return "Lemonade"
-    if _get(root + "/api/v0/models", timeout, headers, deadline):
+    if hit("/api/v0/models"):
         return "LM Studio"
-    if _get(root + "/api/version", timeout, headers, deadline) and \
-            _get(root + "/api/tags", timeout, headers, deadline):
+    if hit("/api/version") and hit("/api/tags"):
         return "Ollama"
-    if _get(root + "/props", timeout, headers, deadline):
+    if hit("/props"):
         return "llama.cpp"
     # Other registry-local runtimes with a cheap public identity endpoint.
     # These checks run only after the long-standing ones, so existing labels
     # keep their exact spelling.
-    if _get(root + "/get_model_info", timeout, headers, deadline):
+    if hit("/get_model_info"):
         return "SGLang"
-    if _get(root + "/api/v1/info", timeout, headers, deadline):
+    if hit("/api/v1/info"):
         return "KoboldCpp"
-    if _get(root + "/v1/model", timeout, headers, deadline):
+    if hit("/v1/model"):
         return "TabbyAPI"
     return ""
 
@@ -261,10 +284,12 @@ def runtime_preset_id(label: str) -> str:
     return runtime.id if runtime is not None else ""
 
 
-def _ollama_entries(root: str, timeout: float, headers=None,
-                    deadline=None) -> list[dict] | None:
+def _ollama_entries(root: str, timeout: float, headers=None, deadline=None,
+                    evidence: dict | None = None) -> list[dict] | None:
     """Ollama's native listing (`/api/tags`) spells models as `name`."""
     resp = _get(root + "/api/tags", timeout, headers, deadline)
+    if evidence is not None:
+        evidence["/api/tags"] = resp is not None
     data = _data(resp) if resp else None
     models = (data or {}).get("models") if isinstance(data, dict) else None
     if not models:
@@ -305,14 +330,19 @@ def _listening(root: str, timeout: float, deadline=None) -> bool:
         return False
 
 
-def _probe_root(root: str, timeout: float, headers=None, deadline=None):
+def _probe_root(root: str, timeout: float, headers=None, deadline=None,
+                evidence: dict | None = None):
     """Identify and list one server at `root`. Returns (label, base_url,
-    [model ids]) or None when the root answers nothing."""
+    [model ids]) or None when the root answers nothing. `evidence` (a dict,
+    WP-9317 P1 slice 17B) records every probed endpoint as
+    `path -> answered`, so a scan can explain the result it reports."""
     if not _listening(root, timeout, deadline):
         return None
-    label = _fingerprint(root, timeout, headers, deadline)
-    v1 = _list_entries(root + "/v1/models", timeout, headers, deadline)
-    api = _list_entries(root + "/api/v1/models", timeout, headers, deadline)
+    label = _fingerprint(root, timeout, headers, deadline, evidence=evidence)
+    v1 = _list_entries(root + "/v1/models", timeout, headers, deadline,
+                       evidence, "/v1/models")
+    api = _list_entries(root + "/api/v1/models", timeout, headers, deadline,
+                        evidence, "/api/v1/models")
     entries = v1 if v1 is not None else api
     base_url = (root + "/v1") if v1 is not None else \
                (root + "/api/v1") if api is not None else ""
@@ -320,17 +350,19 @@ def _probe_root(root: str, timeout: float, headers=None, deadline=None):
     # Native listings when the OpenAI shim is absent.
     if entries is None:
         if label == "Ollama":
-            entries = _ollama_entries(root, timeout, headers, deadline)
+            entries = _ollama_entries(root, timeout, headers, deadline,
+                                      evidence)
             base_url = root + "/v1"
         elif label == "LM Studio":
             entries = _list_entries(root + "/api/v0/models", timeout, headers,
-                                    deadline)
+                                    deadline, evidence, "/api/v0/models")
             base_url = root + "/v1"
         elif label in ("Strata", "Avalon"):
             # The key-protected /v1/models answered 401; /health still names
             # the resident model, so the server is discoverable before its
             # key is imported.
-            entries = _strata_entries(root, timeout, headers, deadline)
+            entries = _strata_entries(root, timeout, headers, deadline,
+                                      evidence)
             base_url = root + "/v1"
 
     if entries is None and label == "":
@@ -413,6 +445,78 @@ def discover_servers(timeout: float = 2.0, urls=(), ports=None,
             seen.add(key)
             found.append(result)
     return found
+
+
+# The explainable scan (WP-9317 P1 slice 17B) reports what it probed, so a
+# doctor report can explain an empty result and guide offline recovery.
+SCAN_VERSION = 1
+
+
+def scan_servers(timeout: float = 2.0, urls=(), ports=None,
+                 profile_urls=(), headers=None, budget=None, deadline=None,
+                 auth=None) -> dict:
+    """The explainable discovery scan: same probes as `discover_servers`, but
+    every candidate carries its evidence.
+
+    Each candidate is one of:
+
+        found       a server answered: `label`, `base_url` and `models` are
+                    the same values `discover_servers` returns, and
+                    `evidence` maps every probed endpoint to whether it
+                    answered (the fingerprint's "why")
+        unreachable nothing was listening on the candidate's port
+        no-answer   something listened, but no known endpoint answered
+
+    The result is plain JSON-serializable data -- deterministic for the same
+    server behavior -- so the doctor can fold it into a reproducible report:
+
+        {"version": SCAN_VERSION, "servers": [...], "candidates": [...],
+         "unreachable": [roots], "no_answer": [roots]}
+
+    `servers` holds the `(label, base_url, [model ids])` tuples
+    `discover_servers` returns, in the same order. Budgets, deadlines and
+    per-server `auth` behave exactly as in `discover_servers`.
+    """
+    if deadline is None and budget is not None:
+        deadline = time.monotonic() + max(0.0, float(budget))
+    roots = _candidate_roots(urls, profile_urls,
+                             DEFAULT_PORTS if ports is None else ports)
+    servers: list[tuple[str, str, list[str]]] = []
+    candidates: list[dict] = []
+    unreachable: list[str] = []
+    no_answer: list[str] = []
+    seen: set[str] = set()
+    for root in roots:
+        if deadline is not None and time.monotonic() >= deadline:
+            break                       # budget spent: keep what we have
+        key = normalize_url(root)
+        if key in seen:
+            continue
+        request_headers = {**(headers or {}), **_auth_headers(root, auth)}
+        if not _listening(root, timeout, deadline):
+            unreachable.append(root)
+            candidates.append({"root": root, "status": "unreachable",
+                               "label": "", "base_url": "", "models": [],
+                               "evidence": {}})
+            continue
+        evidence: dict = {}
+        result = _probe_root(root, timeout, request_headers or None, deadline,
+                             evidence=evidence)
+        if result is None:
+            no_answer.append(root)
+            candidates.append({"root": root, "status": "no-answer",
+                               "label": "", "base_url": "", "models": [],
+                               "evidence": evidence})
+            continue
+        label, base_url, ids = result
+        seen.add(key)
+        servers.append(result)
+        candidates.append({"root": root, "status": "found", "label": label,
+                           "base_url": base_url, "models": ids,
+                           "evidence": evidence})
+    return {"version": SCAN_VERSION, "servers": servers,
+            "candidates": candidates, "unreachable": unreachable,
+            "no_answer": no_answer}
 
 
 def _quant_of(entry: dict) -> str:

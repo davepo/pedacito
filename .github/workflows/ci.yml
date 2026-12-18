@@ -5,22 +5,44 @@ on:
     branches: [main, "v*-dev", "release/*"]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
         python-version: ["3.11", "3.12", "3.13", "3.14"]
         # One job per other supported OS keeps the platform branches honest
-        # without tripling the whole Python matrix.
+        # without tripling the whole Python matrix. Windows unit/E2E tests are
+        # sharded into three parallel jobs; Linux and macOS use shard 0.
+        # macOS uses a single macos-15-intel job (4 CPU / 14 GB) to avoid
+        # GitHub's macOS arm64 runner capacity contention.
         include:
+          - os: ubuntu-latest
+            shard: 0
+            total_shards: 1
           - os: windows-latest
             python-version: "3.12"
-          - os: macos-latest
+            shard: 1
+            total_shards: 3
+          - os: windows-latest
             python-version: "3.12"
+            shard: 2
+            total_shards: 3
+          - os: windows-latest
+            python-version: "3.12"
+            shard: 3
+            total_shards: 3
+          - os: macos-15-intel
+            python-version: "3.12"
+            shard: 0
+            total_shards: 1
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -29,27 +51,68 @@ jobs:
           cache: pip
       - name: Install (with dev extras)
         run: |
-          python -m pip install --upgrade pip
           pip install -e ".[dev]"
       - name: Lint (ruff)
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: ruff check pedacito/ tests/ scripts/
       - name: Scale and subprocess checks (isolated from parallel workers)
+        if: matrix.python-version == '3.12' && matrix.shard <= 1
         run: >-
           python -m pytest -q -n 0 tests/test_wp9101_scale_bench.py
           tests/test_wp9311_index_links.py tests/test_buglog2_validation.py
       - name: Unit + fake-server end-to-end tests
-        run: >-
-          python -m pytest -q -o faulthandler_timeout=120
-          --ignore=tests/test_wp9101_scale_bench.py
-          --ignore=tests/test_wp9311_index_links.py --ignore=tests/test_buglog2_validation.py
-      - name: Prompt-injection redteam (deterministic)
-        run: python -m pedacito redteam --mode deterministic
-      - name: Browser layout checks
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+          TOTAL_SHARDS: ${{ matrix.total_shards }}
         run: |
-          python -m pip install -e ".[browser]"
-          python -m playwright install --with-deps chromium
+          if [ "$SHARD" -gt 0 ]; then
+            TESTS=$(python -c '
+          import glob, os
+          ignored = {
+              "tests/test_wp9101_scale_bench.py",
+              "tests/test_wp9311_index_links.py",
+              "tests/test_buglog2_validation.py",
+          }
+          files = sorted(f for f in glob.glob("tests/test_*.py") if f not in ignored)
+          shard = int(os.environ["SHARD"])
+          total = int(os.environ["TOTAL_SHARDS"])
+          print(" ".join(files[shard - 1::total]))
+          ')
+            python -m pytest -q -o faulthandler_timeout=120 $TESTS
+          else
+            python -m pytest -q -o faulthandler_timeout=120 \
+              --ignore=tests/test_wp9101_scale_bench.py \
+              --ignore=tests/test_wp9311_index_links.py \
+              --ignore=tests/test_buglog2_validation.py
+          fi
+      - name: Prompt-injection redteam (deterministic)
+        if: matrix.python-version == '3.12' && matrix.shard <= 1
+        run: python -m pedacito redteam --mode deterministic
+
+  browser-layout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install (with browser extras)
+        run: pip install -e ".[dev,browser]"
+      - name: Resolve Playwright version
+        id: playwright
+        run: echo "version=$(python -m playwright --version)" >> "$GITHUB_OUTPUT"
+      - name: Cache Playwright browsers
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-${{ runner.arch }}-playwright-${{ steps.playwright.outputs.version }}
+      - name: Install browser dependencies and Chromium
+        run: python -m playwright install --with-deps chromium
+      - name: Browser layout checks
+        run: |
           python -c "from pedacito import domcheck; assert domcheck.available()[0]"
           python -m pytest -q -n 0 tests/test_wp9308_layout_tui.py -k 'desktop_profile or test_gui'
 
@@ -63,7 +126,6 @@ jobs:
           cache: pip
       - name: Install (with dev extras)
         run: |
-          python -m pip install --upgrade pip
           pip install -e ".[dev]"
       - name: Audit dependencies for known vulnerabilities (pip-audit)
         run: |
@@ -80,7 +142,6 @@ jobs:
           cache: pip
       - name: Install (with dev extras)
         run: |
-          python -m pip install --upgrade pip
           pip install -e ".[dev]"
       - name: Run quality gates (dead-code, perf, prompt-bloat)
         run: python scripts/quality_gate.py --all --multiplier 2.0
@@ -96,6 +157,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+          cache: pip
       - name: Build and validate the distributions
         run: |
           python -m pip install --upgrade pip build twine

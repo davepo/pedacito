@@ -219,7 +219,7 @@ Common flags include `--allow-shell`, `--allow-write`, `--permission-mode`,
 | `pedacito rpc [PROJ]` | JSONL-RPC over stdin/stdout for editors and other agents: one request per line, streamed events, steering, permission prompts, cancel -- index, profiles and session warm the whole time. `--events off` keeps only terminal frames; `--describe` prints the protocol and exits |
 | `pedacito acp [PROJ]` | Agent Client Protocol (JSON-RPC 2.0) over stdin/stdout: `initialize` (advertising protocol `0.5.2` and its capabilities), `session/new`, `session/prompt` with text/`@file`/image blocks, streamed `session/update` notifications and `session/request_permission` round-trips; the same warm engine as `rpc` |
 | `pedacito daemon [start\|stop\|status\|sessions] [--channels NAME[,NAME...]]` | Headless loopback-only daemon: a warm index and model leases shared by isolated workspace sessions, with HTTP/SSE control, Blackboard and optional Permission Relay endpoints. Bearer-token authenticated; `--channels` selects configured relay channels |
-| `pedacito agents [list\|attach\|steer\|cancel\|diff] [SESSION_ID] [--message TEXT] [--json]` | Supervise live daemon/background sessions: list them, attach a client, queue a steering message, cancel one, or show its redacted diff. `list` exits 0 with an empty list when no daemon runs |
+| `pedacito agents ACTION [SESSION_ID] [--message TEXT] [--json]` | Supervise live daemon/background sessions. `list` exits 0 with an empty list when no daemon runs. See [Session controls](#session-controls) for steering and retry. |
 | `pedacito sessions [list\|search\|rename\|pin\|unpin\|archive\|unarchive\|gc\|prune-worktrees\|worktree] [TARGET] [VALUE] [--json]` | Find and manage SessionStore sessions: list (default), full-text search, rename, pin, archive, retention `gc`, and worktree merge-back. Bare `pedacito sessions` with no action still lists the live daemon/background sessions, as `pedacito agents list`. See [`sessions`](#sessions-find-pin-archive-and-clean-up) |
 | `pedacito workflow list\|validate\|run\|resume\|status [TARGET\|RUN_ID] [--root DIR] [--json]` | Resumable agent workflow DAGs from `.pedacito/workflows/` (inert TOML or stdlib YAML subset): declarative personas, goal loops, bounded parallel helpers and blackboard handoffs, with one shared cost/time budget and atomic redacted state per node. `run` also takes `--config`, `--profile`, `--max-cost USD` and `--max-minutes N`; `list --personas` adds the personas. See [Agent workflows](#agent-workflows) |
 | `pedacito workspace init [--force]\|list\|status\|index [--root DIR] [--json]` | Multi-repo/monorepo workspace: `list` discovers in-tree members (`pyproject.toml`, `package.json` workspaces, `Cargo.toml`, `go.work`) and trusted external roots from `.pedacito/workspace.toml` or `workspace_roots`; `index` builds each root's index without summaries and prints the counts; `init` writes a starter manifest (`--force` overwrites it). External roots and per-package policies are trust-gated and can only narrow the workspace policy. See [Multi-repo workspaces](#multi-repo-workspaces) |
@@ -1715,6 +1715,31 @@ The same actions are in the TUI (`/worktree`) and the GUI (see the next section)
   the CLI. In the GUI, **Worktrees** lists each worktree with a dirty flag, **Diff**
   shows its changes, **Merge / Cherry-Pick** brings them back, **Delete** removes
   it, and **Prune orphaned** runs the prune.
+
+### Session controls
+
+In desktop or browser, expand the status above the composer for the local
+job, or open **Agents → Session controls** for a daemon session. In the TUI,
+`/control attach ID` selects that same daemon session for supervision;
+`/control local` returns to local controls. `/control status` shows the
+current boundary, pending commands, approvals, context and attempt history.
+The CLI uses `pedacito agents status ID` (`--json` includes `control.version`).
+
+Use `/control ACTION TEXT` or `pedacito agents ACTION ID --message "TEXT"`.
+Omit the message for **pause**, **resume** and **cancel**.
+
+- **steer** adds a note at the next safe step. **queue-next** waits for a
+  clean finish. **pause** waits for an atomic edit to settle; **resume**
+  continues the parked worker. Stop/Cancel holds queued prompts for editing
+  or removal rather than starting them on a later turn.
+- **revise-hunk** takes `HUNK_ID BASE_REVISION REPLACEMENT` (base `0` for
+  the first revision). The next model step receives the targeted revision.
+  **branch** takes `NAME CHECKPOINT`. **update-criteria** takes the new criteria.
+- **retry** takes an explicit strategy and starts a new attempt on the
+  selected model. **compare** takes two attempt numbers; check status for
+  the differences. For scripted commands, pass `--expected-version VERSION`
+  to require the observed state and `--command-id ID` for idempotency.
+  On `superseded`, inspect the current status before issuing a new command.
 
 ### `autopsy` and `tools`: why a run failed, and which tools were offered
 

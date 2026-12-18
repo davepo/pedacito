@@ -334,14 +334,16 @@ function LlmHeartbeat() {
 }
 
 
-function TelemetryBar() {
+function TelemetryBar({ children }) {
   const s = S.status;
   const [open, setOpen] = useState(false);
   const t = s.telemetry || {};
-  // Visible during any live run or in-flight LLM call even before the first
-  // usage lands (a fresh New project has no context window reported yet).
-  const live = !!s.job || !!(s.llm_call && s.llm_call.started);
-  if ((!s.root || !t.context_tokens) && !live) return null;
+  const profile = s.profile || s.default_profile || s.model || '—';
+  const pending = s.pending_permission || s.review?.pending;
+  const phase = pending ? PDC.t('gui.approval', null, 'Approval')
+    : s.job ? (s.engine?.phase || s.job.kind || 'Running')
+    : s.terminal_status || RT.lastEndedJob ? resolveTerminalStatus(s, null)
+    : s.engine?.phase || PDC.t('gui.phase.idle', null, 'Idle');
   const pct = Number(t.context_utilization_pct || 0);
   const heat = pct > 85 ? 'hot' : pct >= 70 ? 'warm' : 'cool';
   const role = t.active_model_role || {};
@@ -357,13 +359,20 @@ function TelemetryBar() {
   const ram = (mem && mem.ram) || {};
   const ttft = Number(t.ttft_s || 0);
   const prefill = Number(t.prefill_tok_per_sec || 0);
-  const decode = Number(t.decode_tok_per_sec || t.last_tok_per_s || 0);
+  const decode = Number(s.job?.live_tok_per_sec || t.decode_tok_per_sec || t.last_tok_per_s || 0);
   const cacheWrite = Number(t.cache_write_tokens != null ? t.cache_write_tokens : (u.cache_write_tokens || 0));
   const fmt1 = (n) => Number(n || 0).toFixed(1);
   const vramText = mem ? `${fmt1(vram.used_gb)} / ${fmt1(vram.total_gb)} GB` : '\u2014';
   const ramText = mem ? `${fmt1(ram.used_gb)} / ${fmt1(ram.total_gb)} GB` : '\u2014';
-  const drawer = open ? html`
-    <div class="tele-drawer" id="teleDrawer">
+  const spend = Number(s.session_cost_usd || u.cost || 0).toFixed(4);
+  const remaining = t.context_tokens ? Math.max(0, 100 - pct).toFixed(1) + '%' : '—';
+  const drawer = html`
+    <div class="tele-drawer" id="teleDrawer" hidden=${!open} tabIndex="0">
+      ${children}
+      <button id="consolidateBtn" class="small ghost" disabled=${!s.root}
+              title=${PDC.t('gui.tele.consolidate_title', null, 'Compact this session into a handoff checkpoint; the next turn starts from it alone')}
+              onClick=${consolidateSession}>${PDC.t('gui.tele.consolidate', null, 'Consolidate Session')}</button>
+      ${s.cache_ttl && s.cache_ttl.state !== 'local' ? html`<span id="costTtlChip">${s.cache_ttl.state} ${Math.round(s.cache_ttl.remaining_s || 0)}s · ${PDC.t('gui.agents', null, 'Agents')} $${Number(s.subagent_cost_usd || 0).toFixed(4)}</span>` : null}
       <div class="tele-grid">
         <div><span class="muted">${PDC.t('gui.tele.last_turn', null, 'Last turn')}</span><b>${PDC.fmtInt(t.last_prompt_tokens)} in / ${PDC.fmtInt(t.last_completion_tokens)} out</b></div>
         <div><span class="muted">${PDC.t('gui.tele.last_turn_total', null, 'Last turn total')}</span><b>${PDC.fmtInt(t.last_total_tokens)} tokens \u00B7 ${PDC.fmtInt(t.last_reasoning_tokens)} reasoning</b></div>
@@ -375,36 +384,28 @@ function TelemetryBar() {
         <div><span class="muted">${PDC.t('gui.tele.kv_cache', null, 'KV cache hit / write')}</span><b>${fmt1(t.cache_hit_pct)}% \u00B7 ${PDC.fmtTokens(cacheWrite)} write</b></div>
         <div><span class="muted">${PDC.t('gui.tele.vram_ram', null, 'GPU VRAM / System RAM')}</span><b>${vramText} \u00B7 ${ramText}</b></div>
         <div><span class="muted">${PDC.t('gui.tele.folds', null, 'Context folds')}</span><b>${s.folds || 0}</b></div>
-        <div><span class="muted">${PDC.t('gui.tele.cost', null, 'Cost')}</span><b>${u.cost ? '$' + Number(u.cost).toFixed(4) : '\u2014'}</b></div>
+        <div><span class="muted">${PDC.t('gui.tele.cost', null, 'Cost')}</span><b>$${spend}</b></div>
         <div><span class="muted">${PDC.t('gui.tele.provider', null, 'Provider')}</span><b>${t.provider || '\u2014'}</b></div>
         <div><span class="muted">${PDC.t('gui.tele.active_model', null, 'Active model')}</span><b>${activeName} (${activeTag})</b></div>
         <div><span class="muted">${PDC.t('gui.tele.orchestrator', null, 'Orchestrator')}</span><b>${s.planner_profile || '\u2014'}</b></div>
         ${s.scout_profile ? html`<div><span class="muted">${PDC.t('gui.tele.scout', null, 'Scout')}</span><b>${s.scout_profile}</b></div>` : null}
         ${multiResident ? html`<div><span class="muted">${PDC.t('gui.tele.resident', null, 'Resident models')}</span><b>${residents.join(', ')}</b></div>` : null}
       </div>
-    </div>` : null;
+    </div>`;
   return html`
     <footer id="telemetryBar" class=${open ? 'open' : ''}>
-      ${drawer}
-      <div class="tele-row" onClick=${() => setOpen(!open)}
-           title=${PDC.t('gui.tele.toggle_title', { action: open ? PDC.t('gui.collapse', null, 'collapse') : PDC.t('gui.expand', null, 'expand') }, 'Live model telemetry \u2014 click to ' + (open ? 'collapse' : 'expand'))}>
+      <button class="tele-row" aria-expanded=${open} aria-controls="teleDrawer" onClick=${() => setOpen(!open)}
+           title=${PDC.t('gui.tele.toggle_title', { action: open ? PDC.t('gui.collapse', null, 'collapse') : PDC.t('gui.expand', null, 'expand') }, 'Live model telemetry')}>
         <span class=${'tele-bar ' + heat} title=${PDC.t('gui.tele.ctx_util', { pct: pct }, 'context utilization ' + pct + '%')}>
           <i style=${'width:' + Math.max(0, Math.min(100, pct)) + '%'}></i>
         </span>
-        <span class="tele-item">${PDC.t('gui.tele.context', null, 'Context')}: <b>${PDC.fmtInt(t.last_prompt_tokens)} / ${PDC.fmtInt(t.context_tokens)}</b> (${pct}%)</span>
-        <span class="tele-item">${PDC.t('gui.tele.turn', null, 'Turn')}: <b>${PDC.fmtInt(t.last_prompt_tokens)} in / ${PDC.fmtInt(t.last_completion_tokens)} out</b></span>
-        <span class="tele-item">${PDC.t('gui.tele.session', null, 'Session')}: <b>${PDC.fmtTokens(t.session_prompt_tokens)} in / ${PDC.fmtTokens(t.session_completion_tokens)} out</b></span>
-        <span class="tele-item">${PDC.t('gui.tele.speed_short', null, 'Decode')}: <b>${fmt1(decode)} tok/s</b>${prefill > 0 ? ' (pre ' + fmt1(prefill) + ')' : ''}${ttft > 0 ? ' \u00B7 TTFT ' + fmt1(ttft) + 's' : ''} \u00B7 ${fmt1(t.last_elapsed_s)}s</span>
-        <span class="tele-item">${PDC.t('gui.tele.kv_cache_short', null, 'KV Hit')}: <b>${Math.round(t.cache_hit_pct || 0)}%</b>${cacheWrite > 0 ? ' \u00B7 W ' + PDC.fmtTokens(cacheWrite) : ''} | ${PDC.t('gui.tele.folds_short', null, 'Folds')}: <b>${s.folds || 0}</b></span>
-        ${mem ? html`<span class="tele-item">${PDC.t('gui.tele.hw_short', null, 'VRAM/RAM')}: <b>${fmt1(vram.used_gb)}/${fmt1(vram.total_gb)}G</b> \u00B7 ${fmt1(ram.used_gb)}/${fmt1(ram.total_gb)}G</span>` : null}
-        <span class="tele-item">${PDC.t('gui.tele.active', null, 'Active')}: <b>${activeName}</b> (${activeTag})</span>
-        ${s.planner_profile ? html`<span class="tele-item">${PDC.t('gui.tele.orchestrator', null, 'Orchestrator')}: <b>${s.planner_profile}</b></span>` : null}
-        ${multiResident ? html`<span class="tele-item">${PDC.t('gui.tele.resident_short', null, 'Resident')}: <b>${residents.length} loaded</b></span>` : null}
-        <button id="consolidateBtn" class="small ghost"
-                title=${PDC.t('gui.tele.consolidate_title', null, 'Compact this session into a handoff checkpoint; the next turn starts from it alone')}
-                onClick=${(e) => { e.stopPropagation(); consolidateSession(); }}>${PDC.t('gui.tele.consolidate', null, 'Consolidate Session')}</button>
-        <i class="tele-caret">${open ? '\u25BE' : '\u25B4'}</i>
-      </div>
+        <span class="tele-item"><span class="tele-label">${PDC.t('gui.tele.context', null, 'Context')} </span><b>${remaining}</b> ${PDC.t('gui.tele.left', null, 'left')}</span>
+        <span class="tele-item tele-profile" title=${profile}>${profile}</span>
+        <span class="tele-item tele-state" title=${phase}>${phase}</span>
+        <span class="tele-item">$${spend}</span>
+        <i class="tele-caret">${open ? '▾' : '▴'}</i>
+      </button>
+      ${drawer}
     </footer>`;
 }
 
@@ -531,9 +532,6 @@ function ActivityPane() {
       const m = S.msgs[i];
       if (m.role === 'activity' && (!j || m.job === j.id)) return m;
     }
-    for (let i = S.msgs.length - 1; i >= 0; i--) {
-      if (S.msgs[i].role === 'activity') return S.msgs[i];
-    }
     return null;
   }, [S.msgTick, j && j.id]);
   const lastStream = useMemo(() => {
@@ -544,8 +542,9 @@ function ActivityPane() {
     return null;
   }, [S.msgTick, j && j.id]);
   const lines = (lastActivity && lastActivity.text ? lastActivity.text.split('\n') : []);
-  const tail = lines.slice(-120);
-  const acts = (eng.actions || []).slice(-12).reverse();
+  const [history, setHistory] = useState(false);
+  const acts = (eng.actions || []).slice().reverse();
+  const next = S.plan.tasks?.find((task) => task.status === 'todo');
   const reqs = eng.requirements || [];
   const rawPhase = eng.phase || (j ? 'gather' : 'idle');
   const termStatus = (!j && (rawPhase === 'done' || s.terminal_status || RT.lastEndedJob))
@@ -555,16 +554,20 @@ function ActivityPane() {
   const stopLabel = stopButtonLabel(j, forceStopReady);
   const stopTitle = stopButtonTitle(j, forceStopReady);
   return html`
-    <section class="panel" id="activityPanel">
+    <section class="panel" id="activityPanel" data-expanded=${!!j || history}>
       <div class="panel-head">
         <h2>${PDC.t('gui.panel.activity', null, 'Activity')}</h2>
+        ${!j ? html`<button class="small" aria-expanded=${history} aria-controls="activityBody" onClick=${() => setHistory(!history)}>${PDC.t('gui.history', null, 'History')} ${history ? '▾' : '▸'}</button>` : null}
         <span class="chip">
           <i class=${'dot ' + (j ? 'busy' : 'idle')}></i><b>${phase}</b></span>
         <span class="muted small-text grow" id="engCount">
           ${PDC.fmtInt(eng.calls || 0)} ${PDC.t('gui.calls', null, 'calls')} \u00B7 ${PDC.fmtInt(eng.steps || 0)} ${PDC.t('gui.steps', null, 'steps')}</span>
         ${j ? html`<button id="activityStopBtn" class=${forceStopReady ? 'small danger' : 'ghost small'} title=${stopTitle || null} disabled=${!!(j.cancelled && !forceStopReady)} onClick=${() => stop(forceStopReady)}>${stopLabel}</button>` : null}
       </div>
-      <div id="activityBody">
+      ${s.pending_permission ? html`<strong class="pane-summary">${s.pending_permission.action_summary}</strong>` : null}
+      ${j ? html`<div class="pane-summary">${acts.length ? html`${acts[0].tool} ${actParts(acts[0])}` : lines.at(-1) || j.kind}</div>` : null}
+      ${next && !S.ui.planEditing ? html`<div class="pane-summary" title=${next.title}>${PDC.t('gui.plan.next', null, 'Next')}: ${next.title}</div>` : null}
+      <div id="activityBody" hidden=${!j && !history}>
         <${LiveStreamDrawer} />
         <div class="eng-bar" title=${PDC.t('gui.activity.engine_title', null, 'Engine V2 state (during and after runs)')}>
           <span class=${'phase ' + phase}>${phase}</span>
@@ -580,7 +583,7 @@ function ActivityPane() {
               + (eng.specialist.specialty || '?') + '\''}>${PDC.t('gui.activity.specialist', null, 'specialist')}
               <b>${eng.specialist.profile}</b></span>` : null}
         </div>
-        <${InterleavedFeed} items=${(eng.interleaved || []).slice(-40)} />
+        <${InterleavedFeed} items=${eng.interleaved || []} />
         ${reqs.length ? html`
           <div class="eng-sec"><b>${PDC.t('gui.activity.req_ledger', null, 'Requirement ledger')}</b><ol class="reqs">
             ${reqs.map((rq, i) => html`
@@ -597,8 +600,8 @@ function ActivityPane() {
                 <span class=${'atool k-' + String(a.tool || 'step').toLowerCase().replace(/[^a-z0-9-]+/g, '')}>${a.tool}</span>
                 ${actParts(a)}</li>`)}
           </ul></div>` : null}
-        ${tail.length ? html`<ol class="steps" hidden=${!!acts.length}>
-            ${tail.map((l, i) => html`<li key=${'l' + (lines.length - tail.length + i)}>
+        ${lines.length ? html`<ol class="steps">
+            ${lines.map((l, i) => html`<li key=${'l' + i}>
               <span class="tx">${l}</span></li>`)}
           </ol>` : (acts.length ? null : html`<div class="tip">${PDC.t('gui.activity.empty', null, 'No lookups yet \u2014 run something.')}</div>`)}
         ${lastStream && lastStream.text ? html`
@@ -659,19 +662,22 @@ function PlanPane() {
       planEdit.current.value = p.text || '';
     }
   }, [S.ui.planEditing]);
+  const [expanded, setExpanded] = useState(false);
+  const showPlan = expanded || S.ui.planGenerating || S.ui.planEditing || !!s.plan_issues?.length;
   let firstTodo = true;
   const es = PDC.lang === 'es';
   const draftNow = planEdit.current ? planEdit.current.value : ((planConflict && planConflict.submittedText) || '');
   return html`
-    <section class="panel" id="planPanel">
+    <section class="panel" id="planPanel" data-expanded=${!!showPlan}>
       <div class="panel-head">
         <h2>${PDC.t('gui.panel.plan', null, 'Plan')}</h2>
+        ${p.exists ? html`<button class="small" aria-label=${PDC.t('gui.panel.plan', null, 'Plan') + ' ' + done + '/' + tasks.length} aria-expanded=${!!showPlan} aria-controls="planBody" onClick=${() => setExpanded(!expanded)}>${done}/${tasks.length} ${showPlan ? '▾' : '▸'}</button>` : null}
         <button class="small" disabled=${running}
                 onClick=${() => togglePlanMode()}>
           ${PDC.t(s.permission_mode === 'plan' ? 'gui.plan.mode_code' : 'gui.plan.mode_plan',
             null, s.permission_mode === 'plan' ? 'Code Mode' : 'Plan Mode')}</button>
         ${S.ui.planGenerating ? html`<span class="badge">${PDC.t('gui.plan.new_plan', null, 'new plan\u2026')}</span>`
-          : tasks.length ? html`<span class="badge">${done}/${tasks.length}</span>` : null}
+          : null}
         ${nonSuccessTerm ? html`<span id="planTermBadge" class=${'phase ' + nonSuccessTerm}>${termLabel}</span>` : null}
         <span class="muted small-text grow mono" id="planPath">${p.exists ? p.path : ''}</span>
         ${p.exists && !S.ui.planGenerating ? html`
@@ -685,7 +691,7 @@ function PlanPane() {
                   onClick=${() => clearPlan()}>${PDC.t('gui.plan.clear', null, 'Clear Plan')}</button>` : null}
         ${j ? html`<button id="planStopBtn" class=${forceStopReady ? 'small danger' : 'ghost small'} title=${stopTitle || null} disabled=${!!(j.cancelled && !forceStopReady)} onClick=${() => stop(forceStopReady)}>${stopLabel}</button>` : null}
       </div>
-      <div id="planBody" hidden=${S.ui.planEditing}>
+      <div id="planBody" hidden=${S.ui.planEditing || !showPlan}>
         ${planDiff ? html`<details class="plan-diff"><summary>${PDC.t('gui.plan.diff', null, 'Plan revision diff')}</summary><pre>${planDiff}</pre></details>` : null}
         ${planIssuesBanner()}
         ${S.ui.planGenerating ? html`

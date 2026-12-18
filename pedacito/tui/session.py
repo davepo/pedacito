@@ -6,6 +6,7 @@ import codecs
 import contextlib
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -40,6 +41,29 @@ DIFF_PANE_REFRESH_S = 2.0
 # F-02: persistent command history lives at <root>/.pedacito/tui_history.
 TUI_HISTORY_PATH = ".pedacito" / Path("tui_history")
 TUI_HISTORY_MAX = 500
+
+
+def _tool_failure(fields, output):
+    """Gather steps can carry a refusal only in the observation preview."""
+    status = str(fields.get("status") or fields.get("decision") or "").lower()
+    code = fields.get("obs_code")
+    if (fields.get("denied") or fields.get("allowed") is False
+            or code in ("permission_denial", "permission_denied")
+            or status in ("deny", "denied", "blocked")
+            or re.match(r"\s*\[?(?:error:\s*)?(?:permission |access |write )?denied\b",
+                        output, re.I)):
+        return "denied"
+    if (fields.get("rejected") or fields.get("accepted") is False
+            or status in ("rejected", "refused")
+            or code in ("schema_rejection", "unread_edit")
+            or re.match(r"\s*\[?(?:error:\s*)?(?:write |edit |tool )?(?:rejected|refused)\b",
+                        output, re.I)):
+        return "rejected"
+    if (fields.get("error") or fields.get("ok") is False
+            or status in ("failed", "error") or code == "edit_failed"
+            or output.lstrip().upper().startswith("ERROR:")):
+        return "failed"
+    return ""
 
 
 class _TuiSignalExit(SystemExit):
@@ -107,7 +131,7 @@ def run_tui(root: Path, cfg: config_mod.Config, *, initial_task: str = "",
             initial_images: list[dict] | None = None,
             headless: bool = False, stdin=None, stdout=None,
             client=None, apply: bool = True, lang: str | None = None,
-            screen_reader: bool | None = None) -> int:
+            screen_reader: bool | None = None, attach_daemon: bool = False) -> int:
     """Entry point for `pedacito tui`; returns the process exit code.
 
     `headless=True`, or any non-TTY stdin, reads commands from `stdin` and
@@ -124,7 +148,7 @@ def run_tui(root: Path, cfg: config_mod.Config, *, initial_task: str = "",
                           headless=headless, stdin=stdin, stdout=stdout,
                           initial_task=initial_task,
                           initial_images=initial_images, lang=lang,
-                          screen_reader=screen_reader)
+                          screen_reader=screen_reader, attach_daemon=attach_daemon)
     return session.run()
 
 
@@ -387,7 +411,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                  lang: str | None = None,
                  screen_reader: bool | None = None,
                  truecolor: bool | None = None,
-                 inherit_background: bool | None = None):
+                 inherit_background: bool | None = None,
+                 attach_daemon: bool = False):
         self.root = Path(str(root)).expanduser().resolve()
         self.cfg = cfg if cfg is not None else config_mod.Config()
         # Unified composer (WP-8007): plain text defaults to auto-route; an
@@ -557,6 +582,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # main loop pumps redraws, steering, and Esc/Ctrl+C cancellation.
         self._task_running = False
         self._task_thread: threading.Thread | None = None
+        self._detached_worker: threading.Thread | None = None
         self._task_holder: dict | None = None
         self._task_on_done = None
         # Mid-run steering queue (cfg._steer) and clarifying questions
@@ -645,6 +671,12 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # Ctrl+K fuzzy session switcher: each session's unsent prompt, cursor
         # and transcript scroll, keyed by session id, plus the overlay state.
         self._active_session_id = TUI_DEFAULT_SESSION_ID
+        self._control_planes = {}
+        self._control_remote = ""
+        self._control_snapshot = None
+        self._control_poll_at = 0.0
+        self._control_polling = False
+        self._attached_editors = {}
         self._session_ui_state: dict[str, dict] = {}
         self._switcher_open = False
         self._switcher_query = ""
@@ -702,6 +734,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self.update_info: dict | None = None
         self._update_thread = update_mod.check_for_update_async(
             self.cfg, on_done=self._note_update)
+        if attach_daemon or getattr(self.cfg, "_attach_daemon", False):
+            self._attach_workspace_daemon()
 
     @property
     def profile(self) -> str:
@@ -1181,7 +1215,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self.tool_cards = []
             self._tool_call_starts.clear()
             self._headless_sent = 0
-            self.scroll_offset = 0
+            self.scroll_to_bottom()
             self._scroll_seen_total = 0
             self._scroll_seen_width = 0
             for t in turns:
@@ -1285,7 +1319,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 return json.dumps(args, sort_keys=True, default=str)
             except (TypeError, ValueError):
                 return repr(args)
-        return str(fields.get("detail") or args or "")
+        return str(fields.get("detail") or fields.get("file") or args or "")
 
     def _tool_args_signature(self, fields: dict) -> str:
         """Full argument signature: distinct line ranges stay distinct."""
@@ -1362,7 +1396,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 self._live_active = True
             label = "thinking..." if phase == "reasoning" else "generating..."
             self._stream_phase = phase
-            self._stream_status = f"[{label} {tokens} tok | {speed:.1f} tok/s]"
+            self._stream_status = (f"[{label} {tokens} tok]" if self.interactive else
+                                   f"[{label} {tokens} tok | {speed:.1f} tok/s]")
             self._dirty = True
             return
         if kind == "llm_start":
@@ -1451,8 +1486,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             if text:
                 self.activity.append(text)
                 self._append(text, "system")
-        elif kind == "step":
-            action = str(fields.get("action") or "step")
+        elif kind in ("step", "step_rejected"):
+            action = str(fields.get("action") or fields.get("name") or "step")
             detail = str(fields.get("detail") or fields.get("file") or "")
             if fields.get("file") and fields.get("file") not in detail:
                 detail = f"{fields['file']} {detail}".strip()
@@ -1462,10 +1497,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             else:
                 dur_ms = 0
             self._last_step_t = now_t
-            ok = not bool(fields.get("error", False))
             output = str(fields.get("output_preview")
                          or fields.get("output") or fields.get("preview")
-                         or fields.get("obs") or "")
+                         or fields.get("obs") or fields.get("reason") or "")
+            failure = ("rejected" if kind == "step_rejected"
+                       else _tool_failure(fields, output))
             if not output and fields.get("obs_chars"):
                 output = f"({int(fields['obs_chars'])} chars observed)"
             turn = self._tool_turn(fields)
@@ -1484,16 +1520,16 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 if card is not None:
                     if dur_ms:
                         card["duration_ms"] = dur_ms
-                    if output and not card.get("output"):
+                    if output and (failure or not card.get("output")):
                         card["output"] = _untrusted_text(output)
-                    if not ok:
-                        card["ok"] = False
+                    if failure or card["ok"] is None:
+                        card.update(ok=not failure, failure=failure)
                 self._tool_dedupe_keys[key] = existing
                 self._dirty = True
                 return
             self.activity.append(f"{action} {detail}".rstrip())
-            card = self.add_tool_card(action, detail, ok=ok, duration_ms=dur_ms,
-                                      output=output)
+            card = self.add_tool_card(action, detail, ok=not failure, duration_ms=dur_ms,
+                                      output=output, failure=failure)
             self._tool_dedupe_keys[key] = int(card["id"])
             self._tool_step_targets[target_key] = (
                 time.monotonic(), int(card["id"]))
@@ -1525,7 +1561,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 self._dirty = True
                 return
             self.activity.append(f"{name} {args}".rstrip())
-            card = self.add_tool_card(name, args, ok=True, duration_ms=0,
+            card = self.add_tool_card(name, args, ok=None, duration_ms=0,
                                       output="")
             self._tool_dedupe_keys[key] = int(card["id"])
             if call_id:
@@ -1535,35 +1571,35 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 time.monotonic(), int(card["id"]))
         elif kind == "tool_result":
             call_id = str(fields.get("id") or "")
-            name = str(fields.get("name") or "tool")
-            ok = bool(fields.get("ok", True))
+            name = str(fields.get("name") or fields.get("action") or "tool")
             preview = str(fields.get("output_preview")
                           or fields.get("preview")
-                          or fields.get("output") or "")
+                          or fields.get("output") or fields.get("obs")
+                          or fields.get("message") or fields.get("reason") or "")
+            failure = _tool_failure(fields, preview)
             dur_ms = _as_int(fields.get("duration_ms"), 0)
             started = self._tool_call_starts.pop(call_id, None)
             if started is not None:
                 t0, cid = started
                 if not dur_ms:
                     dur_ms = max(1, int((time.monotonic() - t0) * 1000))
-                card = self.get_tool_card(cid)
-                if card is not None:
-                    card["ok"] = ok
+            else:
+                cid = self._tool_call_card_ids.get(call_id)
+            card = self.get_tool_card(cid) if cid is not None else None
+            if card is not None:
+                if dur_ms:
                     card["duration_ms"] = dur_ms
+                # A duplicate success must not erase a recorded refusal.
+                if card["ok"] is not False or failure in ("denied", "rejected"):
+                    card.update(ok=not failure, failure=failure)
                     if preview:
                         card["output"] = _untrusted_text(preview)
             else:
-                # A second delivery of the same result must not add a card.
-                cid = self._tool_call_card_ids.get(call_id)
-                card = self.get_tool_card(cid) if cid is not None else None
-                if card is not None:
-                    card["ok"] = ok
-                    if preview:
-                        card["output"] = _untrusted_text(preview)
-                    self._dirty = True
-                    return
-                self.add_tool_card(name, str(fields.get("args") or ""),
-                                   ok=ok, duration_ms=dur_ms, output=preview)
+                card = self.add_tool_card(name, str(fields.get("args") or ""),
+                                          ok=not failure, duration_ms=dur_ms,
+                                          output=preview, failure=failure)
+                if call_id:
+                    self._tool_call_card_ids[call_id] = card["id"]
         elif kind == "tests":
             self._tests_ran_flag = True
         elif kind == "tests_not_run":
@@ -2049,7 +2085,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                              "receipt")
                 self._dirty = True
                 return True, f"Always allowed folder ({label})."
-            self._append("permission: denied", "receipt")
+            self._append("permission: denied", "warn")
             self._dirty = True
             return False, security.DENIED_MESSAGE
 
@@ -2065,7 +2101,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 self._append("permission: allowed for this session", "receipt")
                 self._dirty = True
                 return True, f"Allowed for this session ({label})."
-            self._append("permission: denied", "receipt")
+            self._append("permission: denied", "warn")
             self._dirty = True
             return False, security.DENIED_MESSAGE
 
@@ -2123,7 +2159,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                          "receipt")
             self._dirty = True
             return True, f"Allowed in this project ({pattern})."
-        self._append("permission: denied", "receipt")
+        self._append("permission: denied", "warn")
         self._dirty = True
         return False, security.DENIED_MESSAGE
 
@@ -2482,7 +2518,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # Mid-run steering: lines typed while the task runs are queued and
         # delivered at the next step boundary (loop/steering).
         if self.interactive:
-            self._steer_q = queue.Queue()
+            from ..steering import ControlInbox
+            self._steer_q = ControlInbox(self._local_control(), queue.Queue(), cancel_event)
             try:
                 self.cfg._steer = self._steer_q
             except Exception:
@@ -2493,6 +2530,19 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 pass
         else:
             self._steer_q = None
+
+    def _reject_busy(self, action: str) -> bool:
+        """Stop requests cancellation; only worker exit makes a restore safe."""
+        worker = getattr(self, "_task_thread", None) or getattr(self, "_detached_worker", None)
+        if not (getattr(self, "_task_running", False) or getattr(self, "_busy", False)
+                or (worker is not None and worker.is_alive())):
+            return False
+        self._append(
+            f"{action} not run: a task is already running. "
+            "Stop it (Esc/Ctrl+C) and wait for it to finish, then retry.",
+            "error")
+        self._dirty = True
+        return True
 
     def _run_in_worker(self, work, on_done=None) -> dict:
         """Run `work` on the `pdc-tui-task` worker thread.
@@ -2508,11 +2558,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         # WP-9107: a mid-run worker-spawning slash command must not clobber the
         # active task's thread/holder/cancel event. Refuse cleanly and keep the
         # in-flight task running (its thread and cancel token stay untouched).
-        if self.interactive and getattr(self, "_task_running", False):
-            self._append(
-                "a task is already running; press Esc/Ctrl+C to cancel it, "
-                "or use /queue add ...", "system")
-            self._dirty = True
+        if self._reject_busy("Command"):
             return {"result": None, "error": None, "telemetry": {},
                     "done": True, "cancelled": False}
         holder: dict = {"result": None, "error": None, "telemetry": {},
@@ -2521,6 +2567,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._perm_cancel.clear()
         self._cancel_notice_emitted = False
         self.revalidate_policy_grants()
+        if self._local_control().fenced:
+            self._control_planes.pop(self._active_session_id)
+        plane = self._local_control()
+        plane.start_turn()
         self._install_run_runtime()
         self._start_watcher()
         self._install_stream_capture()
@@ -2536,7 +2586,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 with _TuiBudgetScope(self, holder) as budget:
                     budget.guard()
                     with self._run_session_context():
+                        if plane.paused:
+                            plane.worker_boundary(run_cancel, finishing=True)
+                            plane.begin_atomic()
                         result = work()
+                        plane.worker_boundary(run_cancel, finishing=True)
                     detail = budget.check_refusal(result)
                     if detail:
                         raise llm_mod.BudgetExceeded(detail)
@@ -2553,6 +2607,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             except BaseException as exc:          # shown, never silently lost
                 holder["error"] = exc
             finally:
+                plane.end_atomic()
                 try:
                     if (run_cancel is not None
                             and self._worker_cancel_events.get(worker_tid)
@@ -2764,6 +2819,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         """Cleanly cancel the running task: flag the loop, close the live
         stream, deny pending prompts and terminate child subprocesses —
         never the TUI session itself."""
+        plane = getattr(self._steer_q, "plane", None)
+        if plane and not plane.fenced:
+            plane.submit({"kind": "cancel"})
+        for prompt in self._prompt_queue:
+            prompt["held"] = True
         cancel_event = getattr(self, "_cancel_event", None)
         if cancel_event is not None:
             try:
@@ -2823,7 +2883,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                 still_alive = bool(worker.is_alive())
             except Exception:
                 still_alive = False
-            if not still_alive:
+            if still_alive:
+                self._detached_worker = worker
+            else:
                 events.pop(worker_tid, None)
         self._poll_events(force=True)
         self._stop_watcher()
@@ -2904,52 +2966,191 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
 
     def _steer_line(self, line: str) -> None:
         """Queue one typed line as a mid-run steering note (TUI-01)."""
-        q = getattr(self, "_steer_q", None)
-        if q is None:
-            try:
-                q = getattr(self.cfg, "_steer", None)
-            except Exception:
-                q = None
-        if q is not None:
-            try:
-                q.put(line[:500])
-            except Exception:
-                pass
-        self._append(f"\u00bb steering note queued: {line}", "system")
+        self._control_action("steer", line, local=True)
         self._dirty = True
 
-    def _submit_input(self) -> bool:
-        """WP-9107: a slash command typed mid-run executes live, never as a
-        steering note. `/quit`, `/btw`, `/how`, `/queue`, `/diff`, `/status`
-        (and every other `/` command) go through `handle_line`; only plain
-        text is routed to `_steer_line` (the LLM steering queue)."""
-        line = self.input_buf.strip()
-        if (line.startswith("/")
-                and getattr(self, "_task_running", False)
-                and self.interactive):
-            # Mirror InputMixin._submit_input's editor reset + history, then
-            # dispatch the command live instead of steering it.
-            self.input_buf = ""
-            self.cursor_pos = 0
-            self.picker_open = False
-            self.picker_items = []
-            self.picker_index = 0
-            self._picker_dismissed_at = None
-            self.slash_popup_open = False
-            self.slash_popup_items = []
-            self.slash_popup_index = 0
-            self.scroll_offset = 0
-            self.sidebar_scroll_offset = 0
-            self._history_pos = len(self.command_history)
-            self._history_draft = ""
-            if not self.command_history or self.command_history[-1] != line:
-                self.command_history.append(line)
-            self._history_pos = len(self.command_history)
-            self._last_sent_input = line
-            result = self.handle_line(line)
-            self._dirty = True
-            return result
-        return super()._submit_input()
+    def _local_control(self):
+        from ..steering import ControlPlane
+        sid = self._active_session_id
+        if sid not in self._control_planes:
+            self._control_planes[sid] = ControlPlane(root_task_id=sid)
+        return self._control_planes[sid]
+
+    def _local_snapshot(self):
+        from ..control_ui import snapshot
+        return snapshot(
+            self._local_control(), cfg=self.cfg, queued=len(self._prompt_queue),
+            branch=self._store_branch, checkpoint=getattr(self, "_last_checkpoint", ""),
+            progress={"phase": self._session_attention(local=True), "step": self._event_active},
+            tokens=self.last_telemetry, blockers=[self.last_run_failure],
+            approvals=["permission" if self._perm_waiting or self._modal_ready.is_set()
+                       else None])
+
+    def _attach_workspace_daemon(self):
+        from .. import control_ui
+        try:
+            code, reply = control_ui.resolve_attachment(root=self.root)
+            sid = reply.get("session_id")
+            if code != 200 or not sid or not isinstance(reply.get("control"), dict):
+                raise ValueError(reply.get("error") or "Daemon session unavailable")
+            state = self._daemon_state(sid, reply["control"], reply)
+            self._set_attachment(sid, state)
+            self._append(self._control_report(state), "system")
+        except (OSError, ValueError) as exc:
+            self._append(f"Could not attach to daemon: {exc}", "error")
+
+    @staticmethod
+    def _daemon_snapshot(sid):
+        from .. import control_ui, daemon
+        code, reply = control_ui.remote(sid)
+        if code != 200 or not isinstance(reply.get("control"), dict):
+            raise ValueError(reply.get("error") or "Daemon controls unavailable")
+        if reply.get("session_id", sid) != sid:
+            raise ValueError("Daemon returned controls for a different session")
+        code, meta = daemon.daemon_request("GET", f"/v1/sessions/{sid}", timeout=3.0)
+        if code != 200 or meta.get("session_id") != sid:
+            raise ValueError(meta.get("error") or "Daemon session unavailable")
+        return TuiSession._daemon_state(sid, reply["control"], meta)
+
+    @staticmethod
+    def _daemon_state(sid, control, meta):
+        """Join the control version to the daemon-owned session metadata."""
+        state = dict(control, session_id=sid, task=meta.get("task", ""),
+                     session_state=meta.get("state"), root=meta.get("root"),
+                     changed_files=meta.get("changed_files", []))
+        context = dict(state.get("context") or {})
+        context["tokens"] = meta.get("tokens") or context.get("tokens", {})
+        state["context"] = context
+        if meta.get("state") in ("waiting_permission", "waiting_review"):
+            state["pending_approvals"] = state.get("pending_approvals") or [meta["state"]]
+        return state
+
+    def _poll_attachment(self):
+        """Refresh without blocking keys or overwriting a newer attachment."""
+        sid, previous = self._control_remote, self._control_snapshot
+        if not sid or self._control_polling or time.monotonic() < self._control_poll_at:
+            return
+        self._control_polling = True
+        self._control_poll_at = time.monotonic() + 1
+
+        def poll():
+            try:
+                try:
+                    state = self._daemon_snapshot(sid)
+                except (OSError, ValueError) as exc:
+                    state = dict(previous or {}, stale=str(exc))
+                with self._write_lock:
+                    if (not self._closed and sid == self._control_remote
+                            and previous is self._control_snapshot and state != previous):
+                        self._control_snapshot = state
+                        self._dirty = True
+            finally:
+                self._control_polling = False
+
+        threading.Thread(target=poll, name="pdc-tui-controls", daemon=True).start()
+
+    def _set_attachment(self, sid, state):
+        with self._write_lock:
+            if sid != self._control_remote:
+                # Keep the unsent editor on first attach; restore each visited
+                # editor exactly when returning, without rebinding local work.
+                self._attached_editors[self._control_remote] = (self.input_buf, self.cursor_pos)
+                if sid in self._attached_editors:
+                    self.input_buf, self.cursor_pos = self._attached_editors[sid]
+                    self._sync_picker()
+            self._control_remote = sid
+            self._control_snapshot = state
+            self._control_poll_at = time.monotonic() + 1
+
+    def _control_blocked(self, state):
+        if self._perm_waiting or self._modal_ready.is_set() or (
+                state and state.get("pending_approvals")):
+            self._append("Blocked: pending approval. Decide before steering.", "warn")
+            return True
+        if state and state.get("stale"):
+            self._append("Blocked: stale daemon state. Refresh with /control status.", "warn")
+            return True
+        return False
+
+    def _control_action(self, action, text="", *, local=False, explicit_control=False):
+        """Attach for supervision only; ordinary task input stays local."""
+        from .. import control_ui
+        remote = "" if local else self._control_remote
+        try:
+            if action in ("attach", "local"):
+                remote = text.strip() if action == "attach" else ""
+                if action == "attach" and not remote:
+                    raise ValueError("Usage: /control attach SESSION_ID")
+                action = "status"
+            list_hunks = action == "hunks" or (action == "revise-hunk" and not text)
+            if remote:
+                state = self._control_snapshot
+                if action == "status" or list_hunks or state is None or state.get("stale"):
+                    state = self._daemon_snapshot(remote)
+                    self._set_attachment(remote, state)
+            else:
+                state = self._local_snapshot()
+                if not local:
+                    self._set_attachment("", None)
+            if action == "status":
+                self._append(self._control_report(state), "system")
+                return
+            if action in ("steer", "queue-next", "queue_next"):
+                if self._control_blocked(state):
+                    return
+                if remote:
+                    # Permission requests need not advance the control version.
+                    # Check for a newly parked worker without rebasing the command.
+                    latest = self._daemon_snapshot(remote)
+                    if self._control_blocked(latest):
+                        self._set_attachment(remote, latest)
+                        return
+            if list_hunks:
+                self._show_staged_hunks(state)
+                return
+            request = control_ui.command(state, action, text)
+            if request["kind"] == "revise_hunk":
+                self._bind_staged_hunk(state, request["payload"],
+                                       explicit_control=explicit_control)
+            if remote:
+                code, reply = control_ui.remote(remote, request)
+            else:
+                def branch(data):
+                    if self._task_running:
+                        return "Wait for the current task before branching"
+                    previous = self._active_session_id
+                    if not self._fork(data["branch"], checkpoint_id=data["checkpoint_id"]):
+                        return "Could not fork this conversation"
+                    if previous != self._active_session_id:
+                        self._control_planes[self._active_session_id] = (
+                            self._control_planes.pop(previous))
+                    return ""
+
+                def retry(strategy):
+                    if not getattr(self, "_retry_task", "") or self._task_running:
+                        return "No settled task to retry"
+                    return ""
+
+                code, reply = control_ui.submit(
+                    self._local_control(), self._active_session_id, request,
+                    cfg=self.cfg, enqueue=lambda data: self.queue_add(data["text"]),
+                    cancel=self._cancel_task, retry=retry, branch=branch)
+                if code == 200 and action == "retry":
+                    self.run_task(f"{self._retry_task}\nRetry strategy: {text}")
+            if not remote and action == "steer" and code == 200:
+                # 'applied' means the control plane accepted a note, not that
+                # the model has seen it or acted on it.
+                self._append(f"Steering queued for the next model step: {text}", "system")
+                return
+            self._append(f"{remote or 'local'} · {action} · {reply.get('status', code)}"
+                         f" · {reply.get('detail') or reply.get('error', '')}",
+                         "system" if code == 200 else "error")
+            if remote and code in (200, 409):
+                self._control_action("status")
+        except (ValueError, OSError) as exc:
+            if remote and remote == self._control_remote and action == "status":
+                self._control_snapshot = dict(self._control_snapshot or {}, stale=str(exc))
+            self._append(str(exc), "error")
 
     def _ask_user_in_tui(self, text: str) -> str:
         """`cfg._ask_user`, called from the worker thread: signal the main loop
@@ -3028,7 +3229,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             time.sleep(0.01)
         return self._modal_answer
 
-    def _handle_modal(self) -> bool:
+    def _handle_modal(self, first_key=None) -> bool:
         """Main-loop tick: answer a pending worker-thread question (permission
         or clarifying question) without the worker touching stdin."""
         if not self._modal_ready.is_set():
@@ -3037,7 +3238,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         choices = self._modal_choices
         self._perm_waiting = True
         try:
-            answer = self._read_modal_answer(single=single, choices=choices)
+            answer = self._read_modal_answer(single=single, choices=choices,
+                                             first_key=first_key)
         finally:
             self._perm_waiting = False
         self._modal_answer = answer
@@ -3046,7 +3248,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._dirty = True
         return True
 
-    def _read_modal_answer(self, *, single: bool, choices: tuple) -> str:
+    def _read_modal_answer(self, *, single: bool, choices: tuple, first_key=None) -> str:
         """Collect a permission/answer while the modal banner is up, in the
         main loop: single-key responses, Enter to submit a word, Esc/Ctrl+C to
         deny, and PgUp/PgDn/Wheel/Up/Down to scroll the transcript/diff.
@@ -3058,7 +3260,8 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             while True:
                 if self._perm_cancel.is_set():
                     return ""
-                key = self.read_key_event(0.05)
+                key = first_key if first_key is not None else self.read_key_event(0.05)
+                first_key = None
                 if key is None:
                     self._poll_events()
                     if self._dirty:
@@ -3099,7 +3302,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                         self.scroll_transcript(-1)
                     self._redraw(force=True)
                     continue
-                elif single and choices and key in choices:
+                elif single and not buf and choices and key in choices:
                     return key
                 elif len(key) == 1 and key >= " ":
                     buf += key
@@ -3209,6 +3412,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self._append(f"No queued prompt at #{index}.", "error")
             return
         self._prompt_queue[i]["text"] = text
+        self._prompt_queue[i].pop("held", None)
         self._append(f"queued #{index} updated: {text}", "system")
         self._dirty = True
 
@@ -3235,6 +3439,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         the chain, so a Stop/Cancel simply leaves the remaining items intact.
         """
         if not self._prompt_queue:
+            return
+        if self._prompt_queue[0].get("held"):
+            self._append("Queue held after Stop. Use /queue edit 1 TEXT to requeue.", "system")
+            return
+        if self._local_control().paused or self._local_control().fenced:
             return
         nxt = self._prompt_queue.pop(0)
         mode = str(nxt.get("mode") or "task")
@@ -3397,9 +3606,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self._write(_MOUSE_SGR_ON)
 
     def _restore_terminal(self) -> None:
-        if self._terminal_ready:
-            self._terminal_ready = False
-            self._write(_ALT_SCREEN_OFF)
+        try:
+            if self._terminal_ready:
+                self._terminal_ready = False
+                self._write(_ALT_SCREEN_OFF)
+        finally:
             self._restore_raw_mode()
         # Signal handlers are restored even when setup failed part-way, so an
         # exception during _prepare_terminal never leaves SIGINT rerouted.
@@ -3476,6 +3687,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
     # --- run loop ----------------------------------------------------------
     def _idle_tick(self) -> None:
         """Poll events/telemetry and repaint while no key is available."""
+        self._poll_attachment()
         self._poll_events()
         snapshot = self.telemetry()
         key = (snapshot["last_prompt_tokens"],
@@ -3498,9 +3710,16 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self._redraw()
 
     # --- fuzzy session switcher (Ctrl+K) -------------------------------------
-    def _session_attention(self) -> str:
-        if self._perm_waiting:
+    def _session_attention(self, *, local=False) -> str:
+        if self._perm_waiting or self._modal_ready.is_set():
             return "waiting_permission"
+        if not local and self._control_remote:
+            return self._control_phase(self._control_snapshot or {})
+        plane = self._control_planes.get(self._active_session_id)
+        if plane and plane.pending_approvals():
+            return "waiting_permission"
+        if plane and plane.paused:
+            return "paused"
         # TUI-04: a task is "running" only while the worker thread is active
         # (`_task_running`), never for the whole session lifetime (`_running`).
         if self._task_running:
@@ -3512,9 +3731,16 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
     def _save_session_ui(self) -> None:
         """Keep the active session's unsent prompt, cursor, scroll and
         attention, so a switch away and back restores them exactly."""
+        if self._control_remote:
+            self._attached_editors[self._control_remote] = (self.input_buf, self.cursor_pos)
+            return
         entry = self._session_ui_state.setdefault(self._active_session_id, {})
         entry.update({"draft": self.input_buf, "cursor": self.cursor_pos,
                       "scroll": self.scroll_offset,
+                      "anchor": self._scroll_anchor,
+                      "retry_task": getattr(self, "_retry_task", ""),
+                      "checkpoint": getattr(self, "_last_checkpoint", ""),
+                      "queue": self._prompt_queue,
                       "attention": self._session_attention(),
                       "store_sid": self._store_sid,
                       "store_title": self._store_title,
@@ -3526,6 +3752,10 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self.cursor_pos = max(0, min(int(entry.get("cursor", len(self.input_buf))),
                                      len(self.input_buf)))
         self.scroll_offset = max(0, int(entry.get("scroll", 0)))
+        self._scroll_anchor = entry.get("anchor")
+        self._retry_task = entry.get("retry_task", "")
+        self._last_checkpoint = entry.get("checkpoint", "")
+        self._prompt_queue = entry.get("queue", [])
         self._sync_picker()
 
     def _hot_swap_session(self, sid: str, title: str) -> None:
@@ -3578,7 +3808,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
 
     def _switcher_row(self, sid: str, title: str, **extra) -> dict:
         if sid == self._active_session_id:
-            attention = self._session_attention()
+            attention = self._session_attention(local=True)
         else:
             attention = str(self._session_ui_state.get(sid, {}).get("attention", "idle"))
         row = {"session_id": sid, "title": title or sid, "git_branch": "",
@@ -3591,7 +3821,14 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         """Live tabs first, then SessionStore sessions; with a query, the
         FTS5 transcript hits are added too (their snippet is the preview)."""
         active = self._active_session_id
-        rows: dict[str, dict] = {active: self._switcher_row(active, self._live_title(active))}
+        rows: dict[str, dict] = {}
+        if self._control_remote:
+            state = self._control_snapshot or {}
+            rows[self._control_remote] = self._switcher_row(
+                self._control_remote, f"{self._control_remote} · {state.get('task') or '—'}",
+                attention=self._control_phase(state), git_branch=state.get("active_branch"),
+                remote=True)
+        rows.setdefault(active, self._switcher_row(active, self._live_title(active)))
         for sid in self._session_ui_state:
             if sid not in rows:
                 rows[sid] = self._switcher_row(sid, self._live_title(sid))
@@ -3680,7 +3917,9 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         row = (self._switcher_items[self._switcher_index]
                if self._switcher_items else None)
         self._close_session_switcher()
-        if row is not None:
+        if row is not None and not row.get("remote"):
+            if self._control_remote:
+                self._set_attachment("", None)
             self._hot_swap_session(row["session_id"], row["title"])
 
     def _switcher_handle_key(self, key: str) -> bool:
@@ -3791,6 +4030,12 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                     self._redraw(force=True)
                 continue
             key = self.read_key_event(0.05)
+            # A worker may have parked between the pre-read check and this
+            # key. Give the modal first refusal, including Esc and Ctrl+C.
+            if key is not None and self._modal_ready.is_set():
+                self._handle_modal(first_key=key)
+                self._redraw(force=True)
+                continue
             if key is None:
                 if self._task_running:
                     self._poll_task()

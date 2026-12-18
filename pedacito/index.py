@@ -955,15 +955,22 @@ class Index:
                                 del self._edges_in[rel]
                                 break
             # Add incoming caller edges from already-loaded callers for newly defined symbols.
+            old_def_names: set[str] = set()
+            for c in old_chunks:
+                base_q, names = self._chunk_def_names(c)
+                if base_q:
+                    old_def_names.add(base_q)
+                    old_def_names.update(names)
             new_def_names: set[str] = set()
             for c in new_chunks:
                 base_q, names = self._chunk_def_names(c)
                 if base_q:
                     new_def_names.add(base_q)
                     new_def_names.update(names)
-            if new_def_names:
+            added_def_names = new_def_names - old_def_names
+            if added_def_names:
                 caller_files: set[str] = set()
-                for nm in new_def_names:
+                for nm in added_def_names:
                     for caller_chunk in self._by_call.get(nm, ()):
                         if caller_chunk.file != rel:
                             caller_files.add(caller_chunk.file)

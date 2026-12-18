@@ -621,6 +621,7 @@ def test_pw_profiles_grouping_sorting_reorder_and_pickers_consistency(gui, tmp_p
             }, topbar_groups
 
             # Benchmarks picker
+            page.click("#toolsMenuBtn")
             page.click("#benchBtn")
             page.wait_for_selector("#benchProfile optgroup", state="attached", timeout=5000)
             bench_groups = read_optgroups("#benchProfile")
@@ -632,6 +633,7 @@ def test_pw_profiles_grouping_sorting_reorder_and_pickers_consistency(gui, tmp_p
             page.wait_for_selector("#benchProfile", state="detached", timeout=5000)
 
             # Arena pickers
+            page.click("#toolsMenuBtn")
             page.click("#arenaBtn")
             page.wait_for_selector("#arenaA optgroup", state="attached", timeout=5000)
             arena_a = read_optgroups("#arenaA")

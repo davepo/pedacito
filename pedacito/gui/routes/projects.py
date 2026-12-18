@@ -246,6 +246,7 @@ def _memory_payload(root) -> dict:
     return {
         "ok": True,
         "entries": entries,
+        "records": memory.inspect_records(root),
         "facts": memory.load_micro_facts(root),
         "lessons": memory.load_anti_patterns(root, prune=False),
         "promoted": memory.load_promoted_lessons(root),
@@ -271,10 +272,36 @@ def _memory_post(q, body):
         out.update(stored=stored, detail=msg)
         if not stored:
             out["ok"] = False
+    elif action == "export":
+        return 200, {"ok": True, "markdown": memory.export_redacted(
+            root, include_global=body.get("include_global") is True)}
+    elif action in ("edit", "forget_record"):
+        rid = str(body.get("id") or "").strip()
+        # The service also accepts substring searches. A UI selection must
+        # identify exactly one record, including when the dialog is stale.
+        matches = [r for r in memory.inspect_records(root)
+                   if memory._row_matches(r, rid)]
+        if (len(matches) != 1 or matches[0]["id"] != rid
+                or matches[0]["scope"] != body.get("scope")
+                or matches[0]["text"] != body.get("original")):
+            return 409, {"ok": False, "detail": i18n.t("gui.tools.changed")}
+        if action == "edit":
+            ok, detail = memory.edit_record(root, rid, text=str(body.get("text") or ""))
+            if not ok:
+                return 400, {"ok": False, "detail": detail}
+        else:
+            out["forgot"] = memory.forget_record(root, rid, scope=body["scope"])
     elif action == "forget":
         needle = str(body.get("text") or body.get("needle") or "").strip()
         if not needle:
             return 400, {"ok": False, "detail": "Say which fact to forget."}
+        if "original" in body:
+            # A legacy markdown line has no record id. Never let a UI
+            # selection delete other lines containing the same words.
+            matches = [text for sc, _, text in memory.entries(root)
+                       if sc == body.get("scope") and needle.lower() in text.lower()]
+            if matches != [needle]:
+                return 409, {"ok": False, "detail": i18n.t("gui.tools.changed")}
         out["forgot"] = memory.forget(root, needle,
                                       scope=str(body.get("scope")
                                                 or "project"))

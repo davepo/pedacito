@@ -28,6 +28,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pedacito import config as config_mod
 from pedacito import llm as llm_mod
 
+if os.name == "nt":
+    import site
+
+    _user_site = site.getusersitepackages()
+    _USER_SITE = _user_site if _user_site and Path(_user_site).is_dir() else None
+else:
+    _USER_SITE = None
+
 
 @pytest.fixture(autouse=True)
 def _isolate_live_probes(monkeypatch, request):
@@ -39,7 +47,7 @@ def _isolate_live_probes(monkeypatch, request):
 
 
 @pytest.fixture(autouse=True)
-def _isolate_environment(tmp_path, tmp_path_factory, monkeypatch):
+def _isolate_environment(tmp_path_factory, monkeypatch):
     # Everything redirected here must stay OUT of tmp_path: that directory is
     # the test's own project/workspace, and assertions like "a dry run wrote
     # nothing" or a folder listing count every entry there.
@@ -84,13 +92,11 @@ def _isolate_environment(tmp_path, tmp_path_factory, monkeypatch):
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     monkeypatch.delenv("XDG_STATE_HOME", raising=False)
     if os.name == "nt":
-        import site
-        user_site = site.getusersitepackages()
-        if user_site and Path(user_site).is_dir():
+        if _USER_SITE is not None:
             cur_pp = os.environ.get("PYTHONPATH", "")
             parts = [p for p in cur_pp.split(os.pathsep) if p]
-            if user_site not in parts:
-                parts.append(user_site)
+            if _USER_SITE not in parts:
+                parts.append(_USER_SITE)
                 monkeypatch.setenv("PYTHONPATH", os.pathsep.join(parts))
         appdata = iso / "appdata"
         (appdata / "pedacito").mkdir(parents=True)
@@ -98,11 +104,15 @@ def _isolate_environment(tmp_path, tmp_path_factory, monkeypatch):
         localappdata = iso / "localappdata"
         (localappdata / "pedacito").mkdir(parents=True)
         monkeypatch.setenv("LOCALAPPDATA", str(localappdata))
-    # Clear thread-local auto-classifier taint between tests so xdist workers
-    # never leak injection taint into subsequent unrelated tests.
+    # Clear thread-local auto-classifier taint and process-wide default lease
+    # manager between tests so xdist workers never leak injection taint, held
+    # in-memory leases, or a stale CrossProcessDeviceLease lock dir into
+    # subsequent unrelated tests.
     from pedacito import auto_classifier
+    from pedacito import leases as leases_mod
     from pedacito import security as security_mod
     auto_classifier.clear_session_taint()
+    leases_mod.reset_default_lease_manager()
     # The permission broker is a process-wide global installed by the TUI, the
     # GUI and RPC. Snapshot and restore it so one test's (possibly unclosed)
     # session can never make later tests in the same xdist worker see a live
@@ -114,3 +124,4 @@ def _isolate_environment(tmp_path, tmp_path_factory, monkeypatch):
     finally:
         security_mod.install_permission_hook(previous_permission_hook)
         auto_classifier.clear_session_taint()
+        leases_mod.reset_default_lease_manager()

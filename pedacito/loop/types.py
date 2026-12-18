@@ -125,7 +125,12 @@ _DEFAULT_SERVICES = LoopServices()
 
 @dataclass(frozen=True)
 class WorkspaceRevision:
-    """Canonical workspace revision shared across both execution engines (N0-C3)."""
+    """Canonical workspace revision shared across both execution engines (N0-C3).
+
+    The value compares equal both to another :class:`WorkspaceRevision` and to
+    its canonical dict projection, so durable JSON records and in-memory
+    evidence bindings can be compared directly without losing type safety.
+    """
 
     index_generation: int = 0
     git_head: str = ""
@@ -141,6 +146,90 @@ class WorkspaceRevision:
     def short(self) -> str:
         head = (self.git_head or "").strip()[:8] or "nogit"
         return f"idx{int(self.index_generation or 0)}:{head}:m{int(self.mutation_seq or 0)}"
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, WorkspaceRevision):
+            return (int(self.index_generation or 0) == int(other.index_generation or 0)
+                    and str(self.git_head or "") == str(other.git_head or "")
+                    and int(self.mutation_seq or 0) == int(other.mutation_seq or 0))
+        if isinstance(other, dict):
+            try:
+                return self.to_dict() == {
+                    "index_generation": int(other.get("index_generation") or 0),
+                    "git_head": str(other.get("git_head") or ""),
+                    "mutation_seq": int(other.get("mutation_seq") or 0),
+                }
+            except (TypeError, ValueError):
+                return False
+        if hasattr(other, "to_dict") and callable(other.to_dict):
+            try:
+                return self.to_dict() == other.to_dict()
+            except Exception:
+                return False
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash((int(self.index_generation or 0),
+                     str(self.git_head or ""),
+                     int(self.mutation_seq or 0)))
+
+    def __getitem__(self, key: str) -> Any:
+        return self.to_dict()[key]
+
+    def get(self, key: str, default: Any = None) -> Any:
+        return self.to_dict().get(key, default)
+
+    def keys(self):
+        return self.to_dict().keys()
+
+    def items(self):
+        return self.to_dict().items()
+
+    def __iter__(self):
+        return iter(self.to_dict())
+
+
+def coerce_workspace_revision(value: Any) -> Any:
+    """Normalise a revision value to :class:`WorkspaceRevision` when possible."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, WorkspaceRevision):
+        return value
+    if isinstance(value, dict):
+        try:
+            return WorkspaceRevision(
+                index_generation=int(value.get("index_generation") or 0),
+                git_head=str(value.get("git_head") or ""),
+                mutation_seq=int(value.get("mutation_seq") or 0),
+            )
+        except (TypeError, ValueError):
+            return value
+    if hasattr(value, "to_dict") and callable(value.to_dict):
+        try:
+            return coerce_workspace_revision(value.to_dict())
+        except Exception:
+            return value
+    if all(hasattr(value, attr) for attr in (
+            "index_generation", "git_head", "mutation_seq")):
+        return WorkspaceRevision(
+            index_generation=int(getattr(value, "index_generation", 0) or 0),
+            git_head=str(getattr(value, "git_head", "") or ""),
+            mutation_seq=int(getattr(value, "mutation_seq", 0) or 0),
+        )
+    return value
+
+
+def _revision_dict(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, WorkspaceRevision):
+        return value.to_dict()
+    if hasattr(value, "to_dict") and callable(value.to_dict):
+        try:
+            return value.to_dict()
+        except Exception:
+            return value
+    return value
 
 
 @dataclass
@@ -213,6 +302,197 @@ def task_context(cfg) -> TaskRunContext:
     return ctx
 
 
+def current_root_task_id(cfg: Any, root: Any = None, *, mint: bool = False,
+                         include_active: bool = True) -> str:
+    """Resolve the active root-task lineage for `cfg` without losing ownership.
+
+    Prefer the bound :class:`TaskRunContext` (then the legacy ``_root_task_id``
+    mirror) and optionally the active accepted-effect run for `root`. Only
+    mint a fresh id when `mint` is true and no durable/active lineage exists.
+    """
+    ctx = getattr(cfg, "_task_context", None)
+    rid = ""
+    if isinstance(ctx, TaskRunContext):
+        rid = str(ctx.root_task_id or "").strip()
+    if not rid:
+        rid = str(getattr(cfg, "_root_task_id", "") or "").strip()
+    if not rid and include_active and root is not None:
+        try:
+            active = checkpoints_mod._peek_active_effect_run(root)
+        except Exception:
+            active = None
+        if isinstance(active, dict):
+            rid = str(active.get("root_task_id") or "").strip()
+    if not rid and mint:
+        try:
+            rid = str(task_context(cfg).root_task_id or "").strip()
+        except Exception:
+            rid = ""
+    if rid:
+        try:
+            if isinstance(ctx, TaskRunContext):
+                if not str(ctx.root_task_id or "").strip():
+                    ctx.root_task_id = rid
+                if not str(ctx.task_id or "").strip():
+                    ctx.task_id = (
+                        str(getattr(cfg, "_task_id", "") or "").strip()
+                        or rid)
+                cfg._root_task_id = ctx.root_task_id
+                cfg._task_id = ctx.task_id
+            else:
+                cfg._root_task_id = rid
+                if not str(getattr(cfg, "_task_id", "") or "").strip():
+                    cfg._task_id = rid
+                if mint:
+                    ctx2 = task_context(cfg)
+                    rid = str(ctx2.root_task_id or rid)
+        except Exception:
+            pass
+    return rid
+
+
+def resume_task_lineage(root: Any, cfg: Any, task: str = "") -> str:
+    """Resume the intended durable root-task lineage for an interrupted run.
+
+    A fresh process/config normally mints a new root_task_id. When the active
+    checkpoint head is an interrupted run (a pre-run baseline or a cancelled
+    partial checkpoint) with matching task title, adopt its root_task_id so the
+    interrupted partial edits and the resumed edits share one ownership lineage
+    for root-task undo. An explicit existing lineage and a completed head are
+    never overridden.
+    """
+    existing = current_root_task_id(
+        cfg, root, mint=False, include_active=False)
+    if existing:
+        return current_root_task_id(
+            cfg, root, mint=True, include_active=False)
+    entries = []
+    if root is not None:
+        try:
+            entries = checkpoints_mod.list_checkpoints(root)
+        except Exception:
+            entries = []
+    head = None
+    if entries:
+        try:
+            head_id = str(getattr(entries, "head_id", "") or "")
+            if head_id:
+                head = next(
+                    (c for c in entries
+                     if str(c.get("id") or "") == head_id), None)
+            if head is None:
+                head = entries[-1]
+        except Exception:
+            head = None
+    if not isinstance(head, dict):
+        return current_root_task_id(
+            cfg, root, mint=True, include_active=False)
+    mode = str(head.get("mode") or "")
+    interrupted = mode == "cancelled" or bool(head.get("pre_run"))
+    if not interrupted:
+        return current_root_task_id(
+            cfg, root, mint=True, include_active=False)
+    root_id = checkpoints_mod._checkpoint_root_task_id(head)
+    labels = [str(head.get("label") or "")]
+    parent_id = str(head.get("parent_id") or "")
+    if parent_id:
+        try:
+            parent = next(
+                (c for c in entries
+                 if str(c.get("id") or "") == parent_id), None)
+        except Exception:
+            parent = None
+        if isinstance(parent, dict):
+            labels.append(str(parent.get("label") or ""))
+            if not root_id:
+                root_id = checkpoints_mod._checkpoint_root_task_id(parent)
+    if not root_id:
+        return current_root_task_id(
+            cfg, root, mint=True, include_active=False)
+    if task:
+        try:
+            title = _task_title(task).strip()
+        except Exception:
+            title = str(task or "").strip().split("\n", 1)[0]
+        if title:
+            probe = " ".join(title.split())[:60]
+            normalized = [" ".join(label.split()) for label in labels if label]
+            if not any(probe and probe in label for label in normalized):
+                return current_root_task_id(
+                    cfg, root, mint=True, include_active=False)
+    # Adopt the interrupted root id before any new checkpoint or task_context
+    # call can mint a different ownership identity.
+    try:
+        ctx = getattr(cfg, "_task_context", None)
+        if isinstance(ctx, TaskRunContext):
+            if not str(ctx.root_task_id or "").strip():
+                ctx.root_task_id = root_id
+            if not str(ctx.task_id or "").strip():
+                ctx.task_id = (
+                    str(getattr(cfg, "_task_id", "") or "").strip()
+                    or root_id)
+            cfg._root_task_id = ctx.root_task_id
+            cfg._task_id = ctx.task_id
+        else:
+            cfg._root_task_id = root_id
+            if not str(getattr(cfg, "_task_id", "") or "").strip():
+                cfg._task_id = root_id
+    except Exception:
+        pass
+    return current_root_task_id(
+        cfg, root, mint=True, include_active=False)
+
+
+def ensure_active_effect_root(root: Any, root_task_id: str) -> None:
+    """Bind the in-memory accepted-effect run for `root` to root lineage."""
+    rid = str(root_task_id or "").strip()
+    if not rid or root is None:
+        return
+    try:
+        active = checkpoints_mod._peek_active_effect_run(root)
+    except Exception:
+        active = None
+    if isinstance(active, dict):
+        active["root_task_id"] = rid
+
+
+def bind_agent_attempt(agent: Any, cfg: Any,
+                       attempt_id: int | None = None) -> int:
+    """Explicitly bind `agent` to the active attempt at a valid boundary.
+
+    Called only when the orchestrator starts a new task/attempt (fresh
+    run_task, coordinator task/repair creation) so a persistent warm-session
+    agent follows a same-model retry's advanced attempt id. ``_attempt_is_current``
+    itself stays strict, keeping stale-worker fences intact.
+    """
+    try:
+        ctx = task_context(cfg)
+        cur = int(attempt_id if attempt_id is not None
+                  else getattr(ctx, "attempt_id", 1) or 1)
+        cur = max(1, cur)
+        if int(getattr(ctx, "attempt_id", 1) or 1) != cur:
+            ctx.attempt_id = cur
+        try:
+            cfg._attempt_id = cur
+        except Exception:
+            pass
+    except Exception:
+        cur = max(1, int(attempt_id or 1))
+    if agent is not None:
+        binder = getattr(agent, "bind_attempt", None)
+        if callable(binder):
+            try:
+                return int(binder(cur))
+            except Exception:
+                pass
+        try:
+            if hasattr(agent, "_attempt_id"):
+                agent._attempt_id = cur
+        except Exception:
+            pass
+    return cur
+
+
 def detach_task_context(cfg) -> TaskRunContext:
     """A FRESH, isolated :class:`TaskRunContext` for a child ``copy.copy(cfg)``.
 
@@ -276,7 +556,14 @@ class EvidenceSpan:
     number during the lookup loop, or `_READ_STEP_REFETCH` (-1) when the
     harness re-read the range for a NEED rehydration or a repair hint. The
     hash is what makes the span *addressable*: a `NEED` line or a repair
-    re-fetch can prove the text now on disk is still the text the model read."""
+    re-fetch can prove the text now on disk is still the text the model read.
+
+    `revision` binds the span to the :class:`WorkspaceRevision` it was read
+    under. When a later revision invalidates it, the span moves out of the
+    active store but keeps its original attribution, with `stale=True`,
+    `stale_reason`, and `invalidated_revision` recording why/when it stopped
+    being valid. This preserves the historical audit trail without ever
+    serving stale evidence as current."""
 
     file: str
     start: int
@@ -284,6 +571,33 @@ class EvidenceSpan:
     content_sha: str
     exact_text: str
     read_step: int
+    revision: Any = None
+    stale: bool = False
+    stale_reason: str = ""
+    invalidated_revision: Any = None
+
+    @property
+    def workspace_revision(self) -> Any:
+        return self.revision
+
+    @property
+    def origin_revision(self) -> Any:
+        return self.revision
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "file": self.file,
+            "start": int(self.start),
+            "end": int(self.end),
+            "content_sha": self.content_sha,
+            "exact_text": self.exact_text,
+            "read_step": int(self.read_step),
+            "revision": _revision_dict(self.revision),
+            "workspace_revision": _revision_dict(self.revision),
+            "stale": bool(self.stale),
+            "stale_reason": str(self.stale_reason or ""),
+            "invalidated_revision": _revision_dict(self.invalidated_revision),
+        }
 
 
 def sha256_text(text: str) -> str:
@@ -320,20 +634,74 @@ class EvidenceStore:
     *was* shown; it is never a promise about what is on disk now, so every
     rehydration reads afresh and compares hashes instead of serving the
     stored text back. `record_displayed` is how the gather loop feeds this
-    store from a post-clip observation."""
+    store from a post-clip observation.
+
+    Every span is bound to the active :class:`WorkspaceRevision`. Invalidation
+    removes stale spans from `spans` (so they can never be served as current
+    evidence) while archiving a stale copy in `history` with the original
+    revision intact -- keeping historical attribution for audits and repair
+    explanations."""
 
     spans: list[EvidenceSpan] = field(default_factory=list)
+    history: list[EvidenceSpan] = field(default_factory=list)
+    revision: Any = None
+
+    def bind_revision(self, revision: Any) -> Any:
+        """Set the default revision new spans bind to; returns the normalised
+        revision. Any still-unbound active spans are bound to it too."""
+        rev = coerce_workspace_revision(revision)
+        self.revision = rev
+        if rev is not None and self.spans:
+            self.spans = [
+                span if span.revision is not None else EvidenceSpan(
+                    span.file, span.start, span.end, span.content_sha,
+                    span.exact_text, span.read_step, revision=rev)
+                for span in self.spans
+            ]
+        return self.revision
+
+    set_revision = bind_revision
+    set_workspace_revision = bind_revision
+    bind_workspace_revision = bind_revision
+
+    @property
+    def workspace_revision(self) -> Any:
+        return self.revision
+
+    @property
+    def stale_spans(self) -> list[EvidenceSpan]:
+        return self.history
+
+    @property
+    def attribution_history(self) -> list[EvidenceSpan]:
+        return self.history
+
+    def _visible_span(self, span: EvidenceSpan) -> EvidenceSpan:
+        """A defensive copy with any current staleness flag cleared."""
+        if not span.stale:
+            return span
+        return EvidenceSpan(
+            span.file, span.start, span.end, span.content_sha,
+            span.exact_text, span.read_step, revision=span.revision,
+            stale=False, stale_reason="", invalidated_revision=None)
 
     def record(self, file: str, start: int, end: int, exact_text: str,
-               read_step: int) -> EvidenceSpan:
-        """Append one displayed span; returns what was recorded."""
+               read_step: int, revision: Any = None,
+               workspace_revision: Any = None) -> EvidenceSpan:
+        """Append one displayed span bound to `revision`; returns what was
+        recorded."""
+        selected = revision if revision is not None else workspace_revision
+        rev = coerce_workspace_revision(
+            selected if selected is not None else self.revision)
         span = EvidenceSpan(fileio.normalise_rel(file), int(start), int(end),
                             sha256_text(exact_text), exact_text,
-                            int(read_step))
+                            int(read_step), revision=rev)
         self.spans.append(span)
         return span
 
-    def record_displayed(self, obs: str, read_step: int) -> EvidenceSpan | None:
+    def record_displayed(self, obs: str, read_step: int,
+                         revision: Any = None,
+                         workspace_revision: Any = None) -> EvidenceSpan | None:
         """Record the numbered source lines a delivered `read`/`context`
         observation actually shows, stripping the `NNN | ` prefixes.
 
@@ -376,14 +744,148 @@ class EvidenceStore:
             return None
         start, end = lo, lo + len(shown) - 1
         return self.record(m.group(1).strip(), start, end,
-                           "\n".join(shown), read_step)
+                           "\n".join(shown), read_step, revision=revision,
+                           workspace_revision=workspace_revision)
 
     def _match(self, want: str) -> list[EvidenceSpan]:
         key = _norm_key(want)
-        return [s for s in self.spans
-                if _norm_key(s.file) == key
-                or _norm_key(s.file).endswith("/" + key)
-                or key.endswith("/" + _norm_key(s.file))]
+        return [self._visible_span(s) for s in self.spans
+                if not s.stale and (
+                    _norm_key(s.file) == key
+                    or _norm_key(s.file).endswith("/" + key)
+                    or key.endswith("/" + _norm_key(s.file)))]
+
+    def _key_matches(self, file: str, wanted_key: str) -> bool:
+        key = _norm_key(file)
+        return (key == wanted_key or key.endswith("/" + wanted_key)
+                or wanted_key.endswith("/" + key))
+
+    def _archive(self, span: EvidenceSpan, reason: str,
+                 revision: Any = None) -> EvidenceSpan:
+        inv = coerce_workspace_revision(
+            revision if revision is not None else self.revision)
+        archived = EvidenceSpan(
+            span.file, span.start, span.end, span.content_sha,
+            span.exact_text, span.read_step, revision=span.revision,
+            stale=True, stale_reason=str(reason or "stale"),
+            invalidated_revision=inv)
+        self.history.append(archived)
+        return archived
+
+    def invalidate_files(self, files, *, reason: str = "mutation",
+                         revision: Any = None) -> list[EvidenceSpan]:
+        """Move active spans for `files` into history with stale attribution.
+
+        Returns the archived stale spans. Files may be a single path or an
+        iterable of paths; matching follows the same tolerant path-key rule as
+        `_match`."""
+        if isinstance(files, (str, Path)):
+            files = [files]
+        keys = {_norm_key(str(f)) for f in (files or ()) if str(f or "").strip()}
+        if not keys:
+            return []
+        keep: list[EvidenceSpan] = []
+        archived: list[EvidenceSpan] = []
+        for span in self.spans:
+            if any(self._key_matches(span.file, key) for key in keys):
+                archived.append(self._archive(span, reason, revision))
+            else:
+                keep.append(span)
+        self.spans = keep
+        return archived
+
+    def invalidate_all(self, *, reason: str = "rollback",
+                       revision: Any = None) -> list[EvidenceSpan]:
+        """Archive every active span as stale, clearing the active store."""
+        archived = [self._archive(span, reason, revision)
+                    for span in self.spans]
+        self.spans = []
+        return archived
+
+    def invalidate_stale(self, revision: Any = None, *,
+                         reason: str = "stale_revision",
+                         files=None) -> list[EvidenceSpan]:
+        """Evict active spans whose bound revision no longer matches
+        `revision` (defaults to the store's bound revision), preserving their
+        historical attribution in `history`."""
+        cur = coerce_workspace_revision(
+            revision if revision is not None else self.revision)
+        if cur is None:
+            return []
+        file_keys = None
+        if files is not None:
+            if isinstance(files, (str, Path)):
+                files = [files]
+            file_keys = {_norm_key(str(f)) for f in files
+                         if str(f or "").strip()}
+        keep: list[EvidenceSpan] = []
+        archived: list[EvidenceSpan] = []
+        for span in self.spans:
+            if file_keys is not None and not any(
+                    self._key_matches(span.file, k) for k in file_keys):
+                keep.append(span)
+                continue
+            if span.revision is not None and coerce_workspace_revision(
+                    span.revision) == cur:
+                keep.append(span)
+                continue
+            archived.append(self._archive(span, reason, cur))
+        self.spans = keep
+        return archived
+
+    validate_revision = invalidate_stale
+    prune_stale = invalidate_stale
+    invalidate_for_revision = invalidate_stale
+    prune_for_revision = invalidate_stale
+
+    @property
+    def archived_spans(self) -> list[EvidenceSpan]:
+        return self.history
+
+    def spans_for_revision(self, revision: Any) -> list[EvidenceSpan]:
+        cur = coerce_workspace_revision(revision)
+        return [self._visible_span(s) for s in self.spans
+                if not s.stale and s.revision is not None
+                and coerce_workspace_revision(s.revision) == cur]
+
+    def stale_spans_for_revision(self, revision: Any) -> list[EvidenceSpan]:
+        cur = coerce_workspace_revision(revision)
+        return [s for s in self.history
+                if s.revision is not None
+                and coerce_workspace_revision(s.revision) == cur]
+
+    def history_for_file(self, file: str) -> list[EvidenceSpan]:
+        key = _norm_key(file)
+        return [s for s in self.history if self._key_matches(s.file, key)]
+
+    def attribution_by_revision(self) -> dict[str, list[EvidenceSpan]]:
+        out: dict[str, list[EvidenceSpan]] = {}
+        for span in (*self.spans, *self.history):
+            rev = _revision_dict(span.revision)
+            if isinstance(rev, dict):
+                key = f"idx{rev.get('index_generation', 0)}:" \
+                      f"{str(rev.get('git_head', ''))[:12]}:" \
+                      f"m{rev.get('mutation_seq', 0)}"
+            else:
+                key = str(rev or "unbound")
+            out.setdefault(key, []).append(span)
+        return out
+
+    revision_attribution = attribution_by_revision
+
+    def attribution(self) -> list[dict[str, Any]]:
+        """Full attribution view: active spans plus archived stale spans, each
+        carrying its bound revision and validity status."""
+        out: list[dict[str, Any]] = []
+        for span, status in (
+                [(s, "valid") for s in self.spans]
+                + [(s, "stale") for s in self.history]):
+            rec = span.to_dict()
+            rec["status"] = "stale" if span.stale else status
+            if span.stale:
+                rec["reason"] = span.stale_reason
+            out.append(rec)
+        return out
 
     def for_file(self, file: str) -> list[EvidenceSpan]:
         return self._match(file)
@@ -407,14 +909,26 @@ class EvidenceStore:
                 if (s.start, s.end) == (int(start), int(end))]
         return hits[-1] if hits else None
 
-    def digest(self) -> str:
+    def digest(self, *, include_history: bool = False) -> str:
         """One line per recorded span: `rel a-b sha=…`. A cheap durable
         record of what was displayed, hash-pinned so a later `NEED` or a
         repair can address exactly the text the model saw -- even after the
-        conversation itself has been folded or evicted."""
-        return "\n".join(
+        conversation itself has been folded or evicted. With
+        `include_history=True`, stale spans follow with their reason and
+        original revision attribution."""
+        lines = [
             f"{s.file} {s.start}-{s.end} sha={s.content_sha[:12]}"
-            for s in self.spans)[:2000]
+            for s in self.spans]
+        if include_history:
+            for s in self.history:
+                rev = _revision_dict(s.revision)
+                rev_txt = (f"{rev.get('git_head', '')[:8]}:"
+                           f"m{rev.get('mutation_seq', 0)}"
+                           if isinstance(rev, dict) else str(rev or ""))
+                lines.append(
+                    f"{s.file} {s.start}-{s.end} sha={s.content_sha[:12]} "
+                    f"[stale:{s.stale_reason or 'stale'} rev={rev_txt}]")
+        return "\n".join(lines)[:2000]
 
 @dataclass
 class _PackItem:
@@ -863,6 +1377,11 @@ def _checkpoint_task(root: Path, cfg, task: str, phase: str, *,
     if journal is not None:
         wal_id = str(getattr(journal, "wal_id", "") or "")
     enabled = bool(getattr(cfg, "checkpoints", True))
+    try:
+        root_task_id = current_root_task_id(cfg, root, mint=True)
+    except Exception:
+        root_task_id = str(getattr(cfg, "_root_task_id", "") or "")
+    ensure_active_effect_root(root, root_task_id)
 
     def _on_error(message: str) -> None:
         try:
@@ -873,11 +1392,13 @@ def _checkpoint_task(root: Path, cfg, task: str, phase: str, *,
     if phase == "pre":
         entry = checkpoints_mod.acquire_pre_run_checkpoint(
             root, f"baseline before {title}", mode=mode, wal_id=wal_id,
-            enabled=enabled, require=required, on_error=_on_error)
+            enabled=enabled, require=required, on_error=_on_error,
+            root_task_id=root_task_id)
     else:
         entry = checkpoints_mod.record_checkpoint(
             root, title, mode=mode, wal_id=wal_id, enabled=enabled,
-            prefix="checkpoint", on_error=_on_error)
+            prefix="checkpoint", on_error=_on_error,
+            root_task_id=root_task_id)
     if isinstance(entry, dict) and entry.get("id"):
         _loop_attr("_journal_append", _journal_append)(
             cfg, "checkpoint", checkpoint_id=str(entry["id"]),

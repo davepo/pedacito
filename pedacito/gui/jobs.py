@@ -893,9 +893,14 @@ def spawn(kind: str, title: str, fn, *, echo=None,
     target_state = (_target_state or
                     (STATE._resolve() if hasattr(STATE, "_resolve") else STATE))
     cancel_parked_rate_limit(str(getattr(target_state, "session_id", "")))
-    job = target_state.begin_job(kind, title)
-    if job is None:
-        return None
+    with target_state.lock:
+        job = target_state.begin_job(kind, title)
+        if job is None:
+            return None
+        if target_state.control is not None and target_state.control.fenced:
+            target_state.control = None
+        job.control = target_state.ensure_control()
+        job.control.start_turn()
     try:
         job._state = target_state
         job._rate_limit_wake = threading.Event()
@@ -955,7 +960,11 @@ def spawn(kind: str, title: str, fn, *, echo=None,
         events_mod.begin_run()
         try:
             try:
+                if job.control.paused:
+                    job.control.worker_boundary(job.cancel_event, finishing=True)
+                    job.control.begin_atomic()
                 fn(job)
+                job.control.worker_boundary(job.cancel_event, finishing=True)
             except KeyboardInterrupt:
                 job.terminal_status = "cancelled"
                 if _owns_state(target_state, job) and job.kind not in ("check", "check_model"):
@@ -1049,6 +1058,7 @@ def spawn(kind: str, title: str, fn, *, echo=None,
         except KeyboardInterrupt:
             pass            # a Stop that arrived after the job body finished
         finally:
+            job.control.end_atomic()
             job.telemetry = _uninterruptible(events_mod.end_run)
             # One canonical terminal outcome (W089): a nonzero Auto exit was
             # already stored on `job.terminal_status` by run_auto; here the
@@ -1058,8 +1068,9 @@ def spawn(kind: str, title: str, fn, *, echo=None,
                 job.terminal_status = (
                     "cancelled" if job.cancelled else
                     "failed" if err else "success")
-            _uninterruptible(_notify_job, job, err, run_cfg,
-                             Path(str(root or "")).name, sid)
+            if job.terminal_status != "success" or not _pending_review_open(target_state):
+                _uninterruptible(_notify_job, job, err, run_cfg,
+                                 Path(str(root or "")).name, sid)
             # H4: fold the per-job client's usage/cache telemetry back into the
             # session's shared client so /api/state reflects real calls, tokens,
             # cost and a warm cache TTL the moment the run settles. A detached
@@ -1226,6 +1237,9 @@ def _drain_queue(target_state, job: Job) -> None:
     if not _owns_state(target_state, job):
         return
     if job.terminal_status != "success":
+        return
+    plane = getattr(job, "control", None)
+    if plane and (plane.fenced or plane.paused):
         return
     nxt = target_state.pop_next_prompt()
     if nxt is not None:
@@ -1611,6 +1625,9 @@ def stop_job(force: bool = False) -> bool:
     with STATE.lock:
         job = STATE.job
         rl = getattr(STATE, "rate_limit", None)
+        if (job and job.active) or (STATE.control and STATE.control.fenced):
+            for prompt in STATE.prompt_queue:
+                prompt["held"] = True
         if isinstance(rl, dict):
             rate_provider = str(rl.get("provider") or "")
         clear_rate = rl is not None
@@ -1624,6 +1641,8 @@ def stop_job(force: bool = False) -> bool:
                         pass
             job = None
         else:
+            if not STATE.ensure_control().fenced:
+                STATE.control.submit({"kind": "cancel"})
             if job.cancelled:
                 cancelled_at = float(getattr(job, "cancelled_at", 0.0) or 0.0)
                 if not force and (not cancelled_at or (now - cancelled_at) < _MANUAL_FORCE_CANCEL_S):
@@ -2346,9 +2365,11 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
     if interactive:
         cfg._interactive = True
         cfg._ask_user = STATE.ask_user
-        if cfg.allow_steering:
-            steering.drain(STATE.steer_queue)
-            cfg._steer = STATE.steer_queue
+    if hasattr(job, "control"):
+        cfg._steer = steering.ControlInbox(
+            job.control, STATE.steer_queue, job.cancel_event)
+    elif interactive and cfg.allow_steering:
+        cfg._steer = STATE.steer_queue
     try:
         if lock:
             try:
@@ -2969,7 +2990,9 @@ def open_project(path: str, profile: str, announce: bool = True,
             STATE.thinking_override = None
             STATE.index_gen += 1
             STATE.model_checked, STATE.model_status, STATE.model_ok = False, "", None
-            STATE.review = None
+            # set_root attached this thread's pending review, if any.
+            if STATE.review is not None and STATE.review.outcome:
+                STATE.review = None
             STATE.plan_path = None
             STATE.last_auto = {}
             STATE.last_resolved_route = ""
@@ -4377,24 +4400,24 @@ def run_task(job: Job, opts: dict) -> None:
     from .. import leases as leases_mod
     # LH2: reserve the cross-process GPU lease BEFORE any eviction — never
     # evict before acquiring, or a sibling process can steal the GPU mid-race.
-    lease = leases_mod.default_lease_manager().acquire(
-        sid, cfg.base_url, cfg.model, cfg=cfg,
-        priority=leases_mod.LeasePriority.NORMAL,
-        cancel_event=job.cancel_event)
-    prev_lease = getattr(sess, "model_lease", None) if sess is not None else None
-    if sess is not None:
-        sess.model_lease = lease
-    _evict_other_servers(cfg)
     saved_steps = cfg.max_steps
     saved_creative = cfg.creative_mode
     saved_hybrid = (cfg.hybrid_routing, cfg.architect_provider,
                     cfg.architect_model)
-    _apply_hybrid_opts(cfg, opts)
-    if steps > 0:
-        cfg.max_steps = steps
-    if "creative" in opts:
-        cfg.creative_mode = bool(opts.get("creative"))
+    prev_lease = getattr(sess, "model_lease", None) if sess is not None else None
+    lease = leases_mod.default_lease_manager().acquire(
+        sid, cfg.base_url, cfg.model, cfg=cfg,
+        priority=leases_mod.LeasePriority.NORMAL,
+        cancel_event=job.cancel_event)
     try:
+        if sess is not None:
+            sess.model_lease = lease
+        _evict_other_servers(cfg)
+        _apply_hybrid_opts(cfg, opts)
+        if steps > 0:
+            cfg.max_steps = steps
+        if "creative" in opts:
+            cfg.creative_mode = bool(opts.get("creative"))
         with session(p, job, interactive=True, lock=apply) as feed, \
                 _JobBudgetScope(job, cfg, root) as budget:
             budget.guard()
@@ -4442,6 +4465,7 @@ def run_task(job: Job, opts: dict) -> None:
             tr = loop.run_task(root, cfg, client, p.agent, idx, task,
                                apply=apply, review=reviewing,
                                images=images or None)
+            job.checkpoint_id = str(getattr(tr, "checkpoint_id", "") or "")
             # Check Stop right after the commit window (R1 cooperative Stop):
             # an atomic batch already in flight finishes safely (never
             # interrupted mid-transaction), but the outcome must be reported
@@ -4659,60 +4683,63 @@ def run_explain(job: Job, opts: dict) -> None:
         sid, p.cfg.base_url, p.cfg.model, cfg=p.cfg,
         priority=leases_mod.LeasePriority.NORMAL,
         cancel_event=job.cancel_event)
-    _evict_other_servers(p.cfg)
-    with session(p, job, interactive=False, lock=False) as feed, lease, \
-            _JobBudgetScope(job, p.cfg, p.root) as budget:
-        budget.guard()
-        if not _budget_active(p.cfg):
-            p.client.warmup()
-        if p.agent is not None:
-            answer = explain_mod.answer(
-                p.agent, question, verbose=True, stream=True,
-                images=images or None,
-                conversation_context=getattr(
-                    p.cfg, "_conversation_context", ""))
-        else:
-            p.client.site = "answer"
-            # LH1: build a single bounded active-branch context BEFORE the
-            # current submission, deduplicated strictly by turn ID (never by
-            # text), and append the new multimodal user turn ONCE.
-            sid, branch = _active_session_store_ref()
-            sid = str(opts.get("session_store_id") or sid or "").strip()
-            branch = str(opts.get("branch_name") or branch or "").strip()
-            prior_snap = STATE.messages_snapshot()
-            messages = None
-            if sid:
-                try:
-                    with session_store_mod.SessionStore(None, read_only=True) as store:
-                        messages, _ctx = conv_ctx_mod.build_scratchpad_messages(
-                            SCRATCH_SYSTEM, question,
-                            images=images,
-                            prior_messages=prior_snap,
-                            store=store,
-                            session_id=sid,
-                            branch_name=branch,
-                            current_turn_id=current_turn_id,
-                            cfg=p.cfg,
-                            client=p.client,
-                        )
-                except Exception:
-                    messages = None
-            if messages is None:
-                messages, _ctx = conv_ctx_mod.build_scratchpad_messages(
-                    SCRATCH_SYSTEM, question,
-                    images=images,
-                    prior_messages=prior_snap,
-                    branch_name=branch,
-                    current_turn_id=current_turn_id,
-                    cfg=p.cfg,
-                    client=p.client,
-                )
-            answer = p.client.chat(
-                messages,
-                max_tokens=p.cfg.max_tokens_answer, stream=True)
-        detail = budget.check_refusal(answer)
-        if detail:
-            raise BudgetExceeded(detail)
+    try:
+        _evict_other_servers(p.cfg)
+        with session(p, job, interactive=False, lock=False) as feed, \
+                _JobBudgetScope(job, p.cfg, p.root) as budget:
+            budget.guard()
+            if not _budget_active(p.cfg):
+                p.client.warmup()
+            if p.agent is not None:
+                answer = explain_mod.answer(
+                    p.agent, question, verbose=True, stream=True,
+                    images=images or None,
+                    conversation_context=getattr(
+                        p.cfg, "_conversation_context", ""))
+            else:
+                p.client.site = "answer"
+                # LH1: build a single bounded active-branch context BEFORE the
+                # current submission, deduplicated strictly by turn ID (never by
+                # text), and append the new multimodal user turn ONCE.
+                sid, branch = _active_session_store_ref()
+                sid = str(opts.get("session_store_id") or sid or "").strip()
+                branch = str(opts.get("branch_name") or branch or "").strip()
+                prior_snap = STATE.messages_snapshot()
+                messages = None
+                if sid:
+                    try:
+                        with session_store_mod.SessionStore(None, read_only=True) as store:
+                            messages, _ctx = conv_ctx_mod.build_scratchpad_messages(
+                                SCRATCH_SYSTEM, question,
+                                images=images,
+                                prior_messages=prior_snap,
+                                store=store,
+                                session_id=sid,
+                                branch_name=branch,
+                                current_turn_id=current_turn_id,
+                                cfg=p.cfg,
+                                client=p.client,
+                            )
+                    except Exception:
+                        messages = None
+                if messages is None:
+                    messages, _ctx = conv_ctx_mod.build_scratchpad_messages(
+                        SCRATCH_SYSTEM, question,
+                        images=images,
+                        prior_messages=prior_snap,
+                        branch_name=branch,
+                        current_turn_id=current_turn_id,
+                        cfg=p.cfg,
+                        client=p.client,
+                    )
+                answer = p.client.chat(
+                    messages,
+                    max_tokens=p.cfg.max_tokens_answer, stream=True)
+            detail = budget.check_refusal(answer)
+            if detail:
+                raise BudgetExceeded(detail)
+    finally:
+        lease.release()
     text = (answer or "").strip()
     if not text and feed.stream_mid:
         text = STATE.message_text(feed.stream_mid).strip()
@@ -4884,32 +4911,8 @@ def run_auto(job: Job, opts: dict) -> None:
     from .. import leases as leases_mod
     sess = session_ctx.current_session()
     sid = sess.session_id if sess is not None else "gui-default"
-    lease = leases_mod.default_lease_manager().acquire(
-        sid, cfg.base_url, cfg.model, cfg=cfg,
-        priority=leases_mod.LeasePriority.NORMAL,
-        cancel_event=job.cancel_event)
-    prev_lease = getattr(sess, "model_lease", None) if sess is not None else None
-    if sess is not None:
-        sess.model_lease = lease
-    _evict_other_servers(cfg)
-    # Snapshot the backup names before the run so the files this run writes
-    # can be reported afterwards. Forcing cfg.backup on while applying makes
-    # the loop take its usual pre-edit snapshot of every file it touches,
-    # even if the user normally turns backups off -- otherwise Restore would
-    # have nothing to roll back to.
-    before_backups = set(workspace.list_backups(root)) if apply else set()
-    # B-03: snapshot git status BEFORE the run so a gate-blocked run (0 tasks,
-    # 0 backups) never blames pre-existing dirty files.
-    before_git = gitinfo.status(root) if apply else {}
     saved_backup = getattr(cfg, "backup", True)
     saved_creative = cfg.creative_mode
-    if "creative" in opts:
-        cfg.creative_mode = bool(opts.get("creative"))
-    # An applying Auto run without explicit preflight grant / read-only posture
-    # accepts the legacy tool trust boundary for the run; when a
-    # DelegationRunPlan / preflight grant or read-only/plan/safe_mode posture
-    # is active, preserve the isolated preflight grants instead of forcing
-    # allow_write=True / allow_shell=True (WP-9110 item 1.5).
     auto_optins = ("allow_write", "allow_shell")
     saved_optins = {name: cfg.__dict__.get(name, _MISSING)
                     for name in auto_optins}
@@ -4930,15 +4933,39 @@ def run_auto(job: Job, opts: dict) -> None:
         or pol_mode in ("plan", "read_only", "readonly")
         or pol_sandbox == "read-only"
     )
+    # An applying Auto run without explicit preflight grant / read-only posture
+    # accepts the legacy tool trust boundary for the run; when a
+    # DelegationRunPlan / preflight grant or read-only/plan/safe_mode posture
+    # is active, preserve the isolated preflight grants instead of forcing
+    # allow_write=True / allow_shell=True (WP-9110 item 1.5).
     force_auto_optins = apply and not has_delegation_grants and not read_only_posture
-    if apply:
-        cfg.backup = True
-        if force_auto_optins:
-            for name in auto_optins:
-                setattr(cfg, name, True)
-    if images:
-        cfg._task_images = list(images)
+    prev_lease = getattr(sess, "model_lease", None) if sess is not None else None
+    lease = leases_mod.default_lease_manager().acquire(
+        sid, cfg.base_url, cfg.model, cfg=cfg,
+        priority=leases_mod.LeasePriority.NORMAL,
+        cancel_event=job.cancel_event)
     try:
+        if sess is not None:
+            sess.model_lease = lease
+        _evict_other_servers(cfg)
+        # Snapshot the backup names before the run so the files this run writes
+        # can be reported afterwards. Forcing cfg.backup on while applying makes
+        # the loop take its usual pre-edit snapshot of every file it touches,
+        # even if the user normally turns backups off -- otherwise Restore would
+        # have nothing to roll back to.
+        before_backups = set(workspace.list_backups(root)) if apply else set()
+        # B-03: snapshot git status BEFORE the run so a gate-blocked run (0 tasks,
+        # 0 backups) never blames pre-existing dirty files.
+        before_git = gitinfo.status(root) if apply else {}
+        if "creative" in opts:
+            cfg.creative_mode = bool(opts.get("creative"))
+        if apply:
+            cfg.backup = True
+            if force_auto_optins:
+                for name in auto_optins:
+                    setattr(cfg, name, True)
+        if images:
+            cfg._task_images = list(images)
         with session(p, job, interactive=False, lock=apply) as feed, \
                 _JobBudgetScope(job, cfg, root) as budget:
             budget.guard()

@@ -89,7 +89,27 @@
         "pedacito/workspace.py::create_writable_copy": "public_api / copy a read-only checkout to a writable sibling without touching source (tests/test_wp9206a_p2_wargames.py)",
         "pedacito/config_editor.py::backup_config_file": "public_api / 0o600-enforced config backup helper (tests/test_wp92_rep4_backend_mcp_restart.py)",
         "pedacito/llm/cooldowns.py::register": "public_api / per-ticket shared cooldown registration (tests/test_wp92_rep2_runtime_billing_tui.py)",
-        "pedacito/llm/cooldowns.py::join": "public_api / join active shared cooldown slot with pause-hook awareness (tests/test_wp92_rep2_runtime_billing_tui.py)"
+        "pedacito/llm/cooldowns.py::join": "public_api / join active shared cooldown slot with pause-hook awareness (tests/test_wp92_rep2_runtime_billing_tui.py)",
+        "pedacito/calibration.py::report_json": "public_api / deterministic JSON calibration-report serializer for cross-run diffing (WP-9317 17B; tests/test_wp9317_17b_services.py)",
+        "pedacito/campaign_journal.py::control_plane_for_journal": "public_api / journal-bound steering.ControlPlane factory with durable command replay (WP-9316 16C; tests/test_wp9316_control_steering.py)",
+        "pedacito/checkpoints.py::diff_hunk_revisions": "public_api / module-level hunk-revision diff completing the WP-9316 16B hunk API family; its RequirementTracker twin is covered by tests/test_wp9316_slice16b.py",
+        "pedacito/checkpoints.py::hunk_revisions": "public_api / checkpoint-index hunk revision reader (WP-9316 16B; tests/test_wp9316_slice16b.py)",
+        "pedacito/checkpoints.py::record_hunk": "public_api / first-revision recorder for checkpoint-linked review hunks (WP-9316 16B; tests/test_wp9316_slice16b.py)",
+        "pedacito/doctor.py::report_json": "public_api / deterministic JSON doctor-report serializer for cross-run diffing (WP-9317 17B; tests/test_wp9317_17b_services.py)",
+        "pedacito/memory.py::contradict_record": "public_api / contradiction-retirement record service named in the module docstring (WP-9314 14B; tests/test_wp9314_memory_scoped_rules.py)",
+        "pedacito/memory.py::inspect_entry": "public_api / single-record inspection service named in the module docstring (WP-9314 14B; tests/test_wp9314_memory_scoped_rules.py)",
+        "pedacito/memory.py::remember_record": "public_api / remember-by-record-kind service with scoped-rule metadata (WP-9314 14B; tests/test_wp9314_memory_scoped_rules.py)",
+        "pedacito/memory.py::verify_record": "public_api / record re-verification service re-stamping verification and source hashes (WP-9314 14B; tests/test_wp9314_memory_scoped_rules.py)",
+        "pedacito/session_store.py::compare_branches": "public_api / module-level convenience wrapper for branch comparison (WP-9316 16B), mirroring the SessionStore.compare_branches alias and the reachable compare_attempts wrapper",
+        "pedacito/session_store.py::evaluate_objective_evidence": "public_api / revision-bound objective-evidence gate (WP-9314 14C; tests/test_wp9314_root_task_continuity.py), also forwarded by the __getattr__ compat shims in campaign_journal, context_manager, recovery_store and verify/requirements",
+        "pedacito/session_store.py::root_task_from_dict": "public_api / compat re-export target forwarded by the __getattr__ shims in campaign_journal, context_manager, recovery_store and verify/requirements",
+        "pedacito/session_store.py::root_task_to_dict": "public_api / compat re-export target forwarded by the __getattr__ shims in campaign_journal, context_manager, recovery_store and verify/requirements",
+        "pedacito/checkpoints.py::list_accepted_effects": "public_api / WP-00 durable accepted-effect listing entrypoint (tests/test_v094_effect_owned_undo.py, test_v094_gui_review_recovery.py, test_v094_durable_staged_review.py, test_v094_attempt_and_cancel_lineage.py)",
+        "pedacito/checkpoints.py::get_accepted_effect": "public_api / WP-00 durable accepted-effect lookup by id, completing the module-level accepted-effect API family (mirrors RecoveryStore.get_accepted_effect)",
+        "pedacito/checkpoints.py::_plan_refusal": "public_api / WP-00 reversal-plan conflict refusal payload helper retained with the public reversal/dry-run response contract",
+        "pedacito/diagnostics.py::classify_first_edit_outcome": "public_api / WP-15 first-edit setup-vs-edit attribution helper (tests/test_v094_first_edit_reliability.py)",
+        "pedacito/profiles.py::redact_private_paths": "public_api / WP-07 private-path redaction helper for profile exports, parallel to the memory-module helper (pedacito/memory.py::redact_private_paths)",
+        "pedacito/runner.py::execution_contract": "public_api / WP-15 interpreter/project-root execution contract (tests/test_v094_first_edit_reliability.py)"
       }
     },
     "dynamic_cli_entrypoint": {

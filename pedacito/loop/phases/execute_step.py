@@ -16,6 +16,7 @@ import sys
 import time
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from ... import checkpoints as checkpoints_mod
 from ... import diagnostics
@@ -37,6 +38,8 @@ from ..planner import (
     hybrid_active,
 )
 from ..repair import (
+    _emit_two_phase_close,
+    _external_effect_paths,
     _note_baseline_lesson_run,
     _post_edit_tests,
 )
@@ -54,7 +57,11 @@ from ..types import (
     _suggest_escalation,
     _task_stats,
     _task_title,
+    bind_agent_attempt,
+    current_root_task_id,
+    ensure_active_effect_root,
     fileio_norm,
+    resume_task_lineage,
     safe_text,
     task_context,
     LoopServices,
@@ -82,13 +89,21 @@ from .prepare import (
     _rollback_attempt,
 )
 from .verify import (
+    _collect_task_test_runs,
+    _conditional_repair_miss,
+    _decode_literal_escaped_newlines,
     _edit_refusal_head,
+    _generated_test_issue,
+    _is_conditional_repair_task,
     _is_noop,
     _is_verification_task,
     _live_kinds_of,
+    _normalize_numbered_edit_reply,
     _prose_collapse,
     _structured_files,
     _unusable_report,
+    _workspace_fingerprint,
+    _workspace_test_files,
     INVESTIGATE_SYSTEM,
     _VERDICT_BRIEF,
 )
@@ -357,6 +372,8 @@ def _review(root: Path, results, task: str, cfg, backup_dir, stamp: str,
     finally stand (the page writes on Apply, so this re-stamps each result).
     `clauses` (file -> clause ids) and `clause_texts` come from the requirement
     tracker so each file shows the task clause it serves (R8)."""
+    review_root_id = current_root_task_id(cfg, root, mint=True)
+    ensure_active_effect_root(root, review_root_id)
     diffs = review_mod.diffs_from_results(results, root, clauses=clauses,
                                           clause_texts=clause_texts)
     if not diffs:
@@ -387,6 +404,7 @@ def _review(root: Path, results, task: str, cfg, backup_dir, stamp: str,
             root, f"review: {task[:180]}", mode="task",
             enabled=bool(getattr(cfg, "checkpoints", True)),
             prefix="review checkpoint",
+            root_task_id=review_root_id,
             on_error=lambda message: workspace.log_event(
                 root, f"review checkpoint skipped: {message}", "WARN"))
         # A reviewer may sign off on only some files (the GUI can), dropping
@@ -479,6 +497,8 @@ def run_investigation_task(root: Path, cfg, agent, idx, task: str, *,
     and then replaced by a stand-in built from the steps log and gathered
     evidence."""
     when = workspace.stamp()
+    resume_task_lineage(root, cfg, task)
+    bind_agent_attempt(agent, cfg)
     workspace.log_event(root, f"investigate: {_svc.safe_text(task, cfg)}")
     todo_mod.clear(root)
     client = getattr(agent, "client", None)
@@ -908,6 +928,7 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
             workspace.log_event(
                 root, f"NOTHING APPLIED: all {len(results)} edit target(s) "
                       "failed", "ERROR")
+    external_effects = _surviving_task_external_effects(root, cfg, results)
     changed: list[str] = []
     if applied:
         reindex: list[str] = []
@@ -919,6 +940,8 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
                     idx.forget(r.file)
                 except Exception:
                     pass
+                continue
+            if _is_external_target(root, r.file):
                 continue
             reindex.append(r.file)
             changed.append(r.file)
@@ -938,12 +961,26 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
         print(f"[session: {session.relative_to(root)}]", file=sys.stderr)
     stats = _task_stats(client, usage0, t_started)
     ok_n = sum(1 for r in results if r.ok)
+    external_paths = _external_effect_paths(external_effects)
+    external_receipts = [
+        {key: effect.get(key) for key in (
+            "target", "path", "operation", "sha256", "after_sha",
+            "existed", "verified", "backup_id")
+         if key in effect}
+        for effect in external_effects
+    ]
+    settled_now = bool(getattr(res, "changed_files", None) or applied
+                       or external_effects)
     events_mod.get(root, cfg).emit(
         "task", task=task[:200], steps=len(steps_log), applied=applied,
         edits_ok=ok_n, edits_failed=len(results) - ok_n, changed=changed,
+        settled=settled_now, external_effects=external_paths,
+        external_effect_receipts=external_receipts,
         findings=[], answer_mode="interleaved", folds=res.folds, **stats)
     events_mod.get(root, cfg).emit(
         "result", _full=True, task=task[:200], reply=reply, applied=applied,
+        settled=settled_now, external_effects=external_paths,
+        external_effect_receipts=external_receipts,
         edits=[{"file": r.file, "ok": r.ok, "message": r.message,
                 "diff": r.diff, "clauses": []} for r in results],
         clause_texts={}, unaccepted=[])
@@ -966,24 +1003,32 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
     # campaign.py / goal_loop.py. `settled` = real changes landed;
     # `no_change_needed` = a clean finish that honestly concluded no change.
     res_ok = bool(getattr(res, "ok", False))
-    settled = bool(getattr(res, "changed_files", None) or applied)
+    settled = bool(getattr(res, "changed_files", None) or applied
+                   or external_effects)
     no_change_needed = bool(res_ok and not settled)
-    return _stamp_attempt(
-        TaskResult(results, reply, applied, changed, idx, session,
-                   steps_log, backup_dir=backup_dir,
-                   live_ok=bool(live_kinds) if live_kinds else None,
-                   live_kinds=tuple(live_kinds) if live_kinds else None,
-                   stats=stats, tests_ok=res.tests_green,
-                   budget_hit=bool(getattr(res, "stop_reason", "") in (
-                       "max_task_seconds", "max_task_completion_tokens",
-                       "max_total_model_calls")),
-                   budget_reason=str(getattr(res, "stop_reason", "") or ""),
-                   schema_rejections=list(
-                       getattr(agent, "schema_rejections", None) or []),
-                   ok=res_ok, settled=settled,
-                   no_change_needed=no_change_needed,
-                   findings=[]),
-        cfg)
+    tr = TaskResult(results, reply, applied, changed, idx, session,
+                    steps_log, backup_dir=backup_dir,
+                    live_ok=bool(live_kinds) if live_kinds else None,
+                    live_kinds=tuple(live_kinds) if live_kinds else None,
+                    stats=stats, tests_ok=res.tests_green,
+                    budget_hit=bool(getattr(res, "stop_reason", "") in (
+                        "max_task_seconds", "max_task_completion_tokens",
+                        "max_total_model_calls")),
+                    budget_reason=str(getattr(res, "stop_reason", "") or ""),
+                    schema_rejections=list(
+                        getattr(agent, "schema_rejections", None) or []),
+                    ok=res_ok, settled=settled,
+                    no_change_needed=no_change_needed,
+                    findings=[])
+    for attr, value in (
+            ("external_effects", external_paths),
+            ("accepted_external_effects", external_paths),
+            ("external_effect_receipts", external_receipts)):
+        try:
+            setattr(tr, attr, value)
+        except Exception:
+            pass
+    return _stamp_attempt(tr, cfg)
 
 
 def _baseline_index(idx, root: Path):
@@ -1035,6 +1080,11 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
         previous_route=str(getattr(cfg, "_last_intent_route", "") or ""))
     if blocked is not None:
         return blocked
+    # Resume an interrupted root lineage before any checkpoint/context can
+    # mint a fresh ownership id, and explicitly bind the worker agent to the
+    # active attempt at this valid task boundary (warm RPC/ACP reuse).
+    resume_task_lineage(root, cfg, task)
+    bind_agent_attempt(agent, cfg)
     from ... import memory as memory_mod
     has_saved_pinned = hasattr(cfg, "_pinned_refs")
     saved_pinned = getattr(cfg, "_pinned_refs", None)
@@ -1045,6 +1095,7 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
     saved_images = getattr(cfg, "_task_images", None)
     if images is not None:
         cfg._task_images = list(images)
+    pre_entry = None
     try:
         journal = None
         if bool(apply) and not review:
@@ -1060,7 +1111,6 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
             _svc._emit_run_cancelled(root, cfg, "task", task=(task or "")[:200])
             raise CancelledError("Stopped by user; no further work was done.")
         writes = bool(apply) and not review
-        pre_entry = None
         if apply or review:
             # A review task writes only after a human sign-off, but the state
             # before the proposal is exactly what an undo must restore, so the
@@ -1253,6 +1303,7 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
                 post_entry = _svc._checkpoint_task(
                     root, cfg, task, "post")
                 _bind_task_checkpoints(tr, pre_entry, post_entry)
+            bind_agent_attempt(agent, cfg)
             _finish_capture(tr)
             return tr
         try:
@@ -1295,6 +1346,7 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
             post_entry = _svc._checkpoint_task(
                 root, cfg, task, "post")
             _bind_task_checkpoints(tr, pre_entry, post_entry)
+        bind_agent_attempt(agent, cfg)
         _finish_capture(tr)
         return tr
     finally:
@@ -1313,8 +1365,23 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
             if pre_entry is not None and getattr(cfg, "checkpoints", True):
                 try:
                     from ... import checkpoints as _ckpts
+                    cancel_root_id = ""
+                    if isinstance(pre_entry, dict):
+                        cancel_root_id = str(
+                            pre_entry.get("root_task_id") or "").strip()
+                    if not cancel_root_id:
+                        cancel_root_id = current_root_task_id(
+                            cfg, root, mint=True)
+                    ensure_active_effect_root(root, cancel_root_id)
+                    cancel_wal_id = ""
+                    cancel_journal = getattr(cfg, "_task_journal", None)
+                    if cancel_journal is not None:
+                        cancel_wal_id = str(
+                            getattr(cancel_journal, "wal_id", "") or "")
                     _ckpts.record_cancelled_checkpoint(
                         root, f"cancelled: {task[:60]}", mode="cancelled",
+                        wal_id=cancel_wal_id,
+                        root_task_id=cancel_root_id,
                     )
                 except Exception:
                     pass
@@ -1402,6 +1469,7 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
         cfg._attempt_id = ctx.attempt_id
     except Exception:
         pass
+    bind_agent_attempt(agent, cfg, int(getattr(ctx, "attempt_id", 1) or 1))
 
     _has_sec = hasattr(cfg, "max_task_seconds")
     _has_tok = hasattr(cfg, "max_task_completion_tokens")
@@ -1477,7 +1545,7 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
 
     _snap(client)
     try:
-        cfg._task_mutations = []      # a fresh gather-mutation ledger per task
+        _reset_task_evidence(cfg)     # a fresh task mutation/effect ledger
         # Files that exist BEFORE this task's gather: the repair test-lock (#46)
         # protects exactly these test files, never ones the task itself creates.
         _files = getattr(idx, "files", None)
@@ -1503,7 +1571,7 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
                 workspace.log_event(root, f"proactive escalation to the escalate "
                                           f"role: {reason}", "WARN")
                 import pedacito.agent as _agent_mod; Agent = _agent_mod.Agent
-                cfg._task_mutations = []
+                _reset_task_evidence(cfg)
                 _snap(esc)
                 try:
                     return _stamp_attempt(
@@ -1570,7 +1638,7 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
             base_idx = tr.idx
             if apply and wrote1 and getattr(tr, "tests_ok", None) is not True:
                 base_idx = _svc._rollback_attempt(root, cfg, tr, base_idx)
-            cfg._task_mutations = []
+            _reset_task_evidence(cfg)
             tr2 = _svc._run_task_once(root, cfg, esc, Agent(base_idx, esc, cfg),
                                  base_idx, task, **kw)
             landed2 = any(r.ok for r in tr2.results) or bool(getattr(tr2, "changed", None))
@@ -1616,7 +1684,7 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
             base_idx = tr.idx
             if apply and wrote1:
                 base_idx = _svc._rollback_attempt(root, cfg, tr, base_idx)
-            cfg._task_mutations = []
+            _reset_task_evidence(cfg)
             cfg.edit_style = flipped
             try:
                 tr2 = _svc._run_task_once(root, cfg, client, Agent(base_idx, client, cfg),
@@ -1655,7 +1723,7 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
         base_idx = tr.idx
         if apply and wrote1:
             base_idx = _svc._rollback_attempt(root, cfg, tr, base_idx)
-        cfg._task_mutations = []
+        _reset_task_evidence(cfg)
         tr2 = _svc._run_task_once(root, cfg, esc, Agent(base_idx, esc, cfg), base_idx,
                              task, **kw)
         landed2 = any(r.ok for r in tr2.results) or (
@@ -1727,6 +1795,7 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
             cfg)
     print("\n--- looking things up ---", file=sys.stderr)
     cfg._task_refusals = []       # guard refusals of THIS attempt (BUG-03)
+    cfg._task_external_effects = []
     _prev_review_mode = getattr(cfg, "_review_mode", False)
     _prev_dry_run_mode = getattr(cfg, "_dry_run_mode", False)
     _prev_review_staged = getattr(cfg, "_review_staged_edits", None)
@@ -1787,34 +1856,498 @@ def _is_gather_verification_clause(req, verify_mod) -> bool:
         r"ensure|check|make\s+sure)\b", low))
 
 
+def _reset_task_evidence(cfg) -> None:
+    """Start a fresh task/attempt with empty mutation/refusal/effect ledgers."""
+    try:
+        cfg._task_mutations = []
+    except Exception:
+        pass
+    try:
+        cfg._task_refusals = []
+    except Exception:
+        pass
+    try:
+        cfg._task_external_effects = []
+    except Exception:
+        pass
+
+
+def _is_external_target(root: Path, rel: str) -> bool:
+    try:
+        from ...edits.validate_targets import is_external_edit_target
+        return bool(is_external_edit_target(Path(root).resolve(), rel))
+    except Exception:
+        return False
+
+
+def _workspace_task_files(root: Path, files) -> list[str]:
+    """Workspace-relative names from `files`, excluding external targets."""
+    out: list[str] = []
+    for name in files or ():
+        text = str(name or "").strip()
+        if not text or _is_external_target(root, text):
+            continue
+        if text not in out:
+            out.append(text)
+    return out
+
+
+def _surviving_task_external_effects(root: Path, cfg, results=()) -> list[dict]:
+    """Surviving external-effect receipts for this task.
+
+    The approved-commit receipt ledger is authoritative.  A successful
+    external Result without a receipt (e.g. a programmatic caller) is only
+    accepted when its target still matches the Result's resulting content;
+    a path with a stale receipt is never resurrected from the Result."""
+    from ...tools import write as write_mod
+    root_resolved = Path(root).resolve()
+    effects = list(write_mod._surviving_external_effects(cfg,
+                                                         root=root_resolved))
+    seen = {
+        str(effect.get("path") or effect.get("resolved")
+            or effect.get("target") or "")
+        for effect in effects if isinstance(effect, dict)
+    }
+    recorded_paths = set()
+    for effect in (getattr(cfg, "_task_external_effects", None) or ()):
+        if not isinstance(effect, dict):
+            continue
+        path = str(effect.get("path") or effect.get("resolved")
+                   or effect.get("target") or "")
+        if path:
+            recorded_paths.add(path)
+    for r in results or ():
+        if not getattr(r, "ok", False):
+            continue
+        rel = str(getattr(r, "file", "") or "")
+        if not rel or not _is_external_target(root_resolved, rel):
+            continue
+        try:
+            resolved = str(Path(rel).expanduser().resolve())
+        except (OSError, ValueError):
+            resolved = rel
+        if resolved in seen or resolved in recorded_paths:
+            continue
+        try:
+            path = Path(resolved)
+            if not path.is_file():
+                continue
+            data = path.read_bytes()
+        except OSError:
+            continue
+        after = getattr(r, "after", None)
+        if isinstance(after, str) and after:
+            if data != after.encode("utf-8"):
+                continue
+        import hashlib
+        sha = hashlib.sha256(data).hexdigest()
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = ""
+        effects.append({
+            "ok": True,
+            "status": "accepted",
+            "kind": "external_write",
+            "target": rel,
+            "path": resolved,
+            "resolved": resolved,
+            "operation": "write",
+            "content": text,
+            "after": text,
+            "sha256": sha,
+            "after_sha": sha,
+            "verified": True,
+        })
+        seen.add(resolved)
+    return effects
+
+
+def _is_workspace_test_path(rel: str) -> bool:
+    """True for a Python/JS test file path by conventional naming."""
+    from ... import ratchet as ratchet_mod
+    name = str(rel or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if ratchet_mod.is_test_file(rel):
+        return True
+    return name.endswith((
+        ".test.js", ".test.jsx", ".test.mjs", ".test.cjs",
+        ".test.ts", ".test.tsx", ".test.mts", ".test.cts",
+        ".spec.js", ".spec.jsx", ".spec.mjs", ".spec.cjs",
+        ".spec.ts", ".spec.tsx", ".spec.mts", ".spec.cts",
+    ))
+
+
+def _heal_generated_module_imports(root: Path, rel: str) -> list[str]:
+    """Insert unambiguous `import <module>` for a test that calls a sibling
+    module's symbols as attributes (e.g. `cfgcheck.valid`) without importing
+    it. The auto-heal helper handles bare symbols; this closes the module
+    form an incomplete generated test commonly misses."""
+    import ast
+    from ... import spec as spec_mod
+    if not str(rel).lower().endswith(".py"):
+        return []
+    path = Path(root) / rel
+    try:
+        text, style = fileio.read(path, errors="strict")
+    except (OSError, UnicodeDecodeError):
+        return []
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
+        return []
+    try:
+        bound = spec_mod._bound_names(tree)
+    except Exception:
+        bound = set()
+    import builtins
+    builtin_names = set(dir(builtins))
+    used = {
+        node.id for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+        and node.id not in bound and node.id not in builtin_names
+        and node.id.isidentifier() and not node.id.startswith("_")
+    }
+    stem = Path(rel).stem
+    inserts: list[str] = []
+    for name in sorted(used):
+        if name == stem:
+            continue
+        exists = (Path(root) / f"{name}.py").is_file() \
+            or (Path(root) / name / "__init__.py").is_file()
+        if not exists or name in bound:
+            continue
+        stmt = f"import {name}"
+        if stmt in text:
+            continue
+        inserts.append(stmt)
+    if not inserts:
+        return []
+    try:
+        index = spec_mod._insert_after_headers(text, tree)
+    except Exception:
+        index = 0
+    lines = text.split("\n")
+    for offset, stmt in enumerate(inserts):
+        lines.insert(min(index + offset, len(lines)), stmt)
+    candidate = "\n".join(lines)
+    try:
+        ast.parse(candidate)
+    except (SyntaxError, ValueError):
+        return []
+    try:
+        fileio.write(path, candidate, style)
+    except OSError:
+        return []
+    return [f"[recovered: added '{stmt}' in {rel}]" for stmt in inserts]
+
+
+def _recover_test_file_deterministic(root: Path, cfg, agent, idx,
+                                     rel: str) -> tuple[Any, list[str]]:
+    """Deterministically recover literal-escaped newlines and missing imports
+    in a generated test file. Returns (idx, receipts)."""
+    if not _is_workspace_test_path(rel):
+        return idx, []
+    path = Path(root) / rel
+    if not path.is_file():
+        return idx, []
+    receipts: list[str] = []
+    changed = False
+    try:
+        text, style = fileio.read(path, errors="replace")
+    except OSError:
+        return idx, []
+    if str(rel).lower().endswith(".py"):
+        decoded = _decode_literal_escaped_newlines(text)
+        if decoded != text:
+            try:
+                fileio.write(path, decoded, style)
+                changed = True
+                receipts.append(
+                    f"[recovered: decoded literal escaped newlines in {rel}]")
+                text = decoded
+            except OSError:
+                pass
+        try:
+            from ... import spec as spec_mod
+            healed = spec_mod.auto_heal_file(root, rel, cfg)
+            if healed:
+                changed = True
+                receipts.extend(healed)
+                try:
+                    text, style = fileio.read(path, errors="replace")
+                except OSError:
+                    pass
+        except Exception:
+            pass
+        try:
+            mod_healed = _heal_generated_module_imports(root, rel)
+            if mod_healed:
+                changed = True
+                receipts.extend(mod_healed)
+        except Exception:
+            pass
+    if changed:
+        try:
+            idx = index_mod.reindex_file(idx, rel, cfg, save=False)
+            agent.index = idx
+        except Exception:
+            pass
+    return idx, receipts
+
+
+def _merge_recovery_results(results: list, new_results: list) -> list:
+    """Merge repaired edit Results, replacing stale entries for same files."""
+    new_ok = {
+        fileio.path_key(getattr(r, "file", ""))
+        for r in new_results if getattr(r, "ok", False) and getattr(r, "file", "")
+    }
+    kept = [
+        r for r in (results or ())
+        if fileio.path_key(getattr(r, "file", "")) not in new_ok
+    ]
+    return kept + list(new_results or ())
+
+
+def _recover_generated_test_files(root: Path, cfg, agent, idx, task: str,
+                                  gather_mut, results, reply: str, *,
+                                  backup_dir=None, findings=None):
+    """Bounded recovery for malformed/incomplete generated test files.
+
+    Deterministic repair runs first (literal escaped newlines, missing
+    imports); then at most `repair_rounds` (capped at 2) targeted model
+    repair rounds are spent on any remaining syntax/incomplete-test issue.
+    Returns (results, reply, idx, receipts)."""
+    if findings is None:
+        findings = []
+    candidates: list[str] = []
+    for rel in list(gather_mut or ()):
+        name = fileio.normalise_rel(str(rel or ""))
+        if name and _is_workspace_test_path(name) and name not in candidates:
+            candidates.append(name)
+    for r in results or ():
+        if not getattr(r, "ok", False):
+            continue
+        name = fileio.normalise_rel(getattr(r, "file", "") or "")
+        if name and _is_workspace_test_path(name) and name not in candidates:
+            candidates.append(name)
+    if not candidates:
+        return results, reply, idx, []
+
+    receipts: list[str] = []
+    for rel in candidates:
+        idx, got = _recover_test_file_deterministic(
+            root, cfg, agent, idx, rel)
+        if got:
+            receipts.extend(got)
+            path = Path(root) / rel
+            try:
+                text, _style = fileio.read(path, errors="replace")
+            except OSError:
+                text = ""
+            for r in results or ():
+                if fileio.path_key(getattr(r, "file", "")) == \
+                        fileio.path_key(rel) and getattr(r, "ok", False):
+                    r.after = text
+                    r.message = (str(getattr(r, "message", "") or "").rstrip()
+                                 + " " + " ".join(got))[:500]
+
+    issues: dict[str, str] = {}
+    for rel in candidates:
+        if not _is_workspace_test_path(rel):
+            continue
+        issue = _generated_test_issue(root, rel)
+        if issue:
+            issues[rel] = issue
+    if not issues:
+        return results, reply, idx, receipts
+
+    from ... import verify as verify_mod
+    max_rounds = max(1, min(2, int(getattr(cfg, "repair_rounds", 2) or 2)))
+    for _round in range(max_rounds):
+        if not issues:
+            break
+        finding_list = [
+            verify_mod.Finding(
+                "tests", "error", rel,
+                f"generated test file {rel} is malformed or incomplete: "
+                f"{issue}. Rewrite {rel} completely with valid syntax, all "
+                "required test cases and real assertions; use one complete "
+                "edit block for the file (an empty SEARCH creates/overwrites "
+                "when the file is new, or LINES 1-EOF for the whole file).")
+            for rel, issue in sorted(issues.items())
+        ]
+        try:
+            fixed = agent._repair_from_findings(
+                task, reply or "", finding_list, results,
+                findings=finding_list, test_lock=False)
+        except Exception:
+            fixed = ""
+        if not fixed:
+            break
+        fixed = _normalize_numbered_edit_reply(fixed)
+        try:
+            new_results = agent._apply_once(
+                fixed, False, backup_dir, allow_whole_file=True)
+        except Exception:
+            new_results = []
+        if not any(getattr(r, "ok", False) for r in new_results):
+            break
+        results = _merge_recovery_results(results, new_results)
+        reply = (reply.rstrip() + "\n\n" + fixed) if (reply or "").strip() \
+            else fixed
+        receipts.append(
+            f"[recovered: regenerated {', '.join(sorted(issues))}]")
+        changed_rels = [
+            fileio.normalise_rel(getattr(r, "file", "") or "")
+            for r in new_results if getattr(r, "ok", False)
+        ]
+        for rel in changed_rels:
+            if not rel:
+                continue
+            idx, got = _recover_test_file_deterministic(
+                root, cfg, agent, idx, rel)
+            receipts.extend(got)
+        try:
+            idx = index_mod.reindex_files(
+                idx, [r for r in changed_rels if r], cfg)
+            agent.index = idx
+        except Exception:
+            pass
+        issues = {}
+        for rel in candidates:
+            issue = _generated_test_issue(root, rel)
+            if issue:
+                issues[rel] = issue
+    for rel, issue in sorted(issues.items()):
+        findings.append(verify_mod.Finding(
+            "tests", "error", rel,
+            f"generated test file {rel} remains malformed/incomplete: {issue}"))
+    return results, reply, idx, receipts
+
+
+def _fresh_green_test_run(root: Path | str | None, test_runs) -> dict | None:
+    """Latest gather test run when it is fresh, non-stale, green and relevant."""
+    if not isinstance(test_runs, list) or not test_runs:
+        return None
+    run = test_runs[-1]
+    if not isinstance(run, dict) or not run.get("ok") or run.get("stale_after"):
+        return None
+    if not run.get("relevant"):
+        return None
+    recorded_fp = str(run.get("workspace_fingerprint") or "")
+    if root is not None and recorded_fp:
+        try:
+            if _workspace_fingerprint(root) != recorded_fp:
+                return None
+        except Exception:
+            return None
+    return run
+
+
+def _credit_conditional_repair_clauses(root: Path, tracker, task: str,
+                                       test_runs) -> bool:
+    """Mark a conditional repair task's requirements accepted + verified when
+    fresh green test evidence exists on the current workspace. Only clauses
+    whose file targets (if any) are not contradicted are credited; other
+    requirement states are restored unchanged."""
+    from ... import verify as verify_mod
+    if not verify_mod.tracker_matches_task(tracker, task):
+        return False
+    if not test_runs or not isinstance(test_runs, list):
+        return False
+    run = test_runs[-1]
+    if not isinstance(run, dict) or not run.get("ok"):
+        return False
+    tests = _workspace_test_files(Path(root))
+    run_target = str(run.get("target") or "")
+    default_target = ""
+    if run_target:
+        token = run_target.split("::", 1)[0].replace("\\", "/").lstrip("./")
+        if token in tests:
+            default_target = token
+    if not default_target:
+        default_target = tests[0] if tests else "tests"
+    for req in list(tracker.items):
+        if not req.is_edit or req.final:
+            continue
+        target = default_target
+        tokens = [fileio.normalise_rel(m.group(0))
+                  for m in verify_mod._FILE_TOKEN_RE.finditer(req.text or "")]
+        if tokens and not all((Path(root) / tok).exists() for tok in tokens):
+            continue
+        for tok in tokens:
+            if (Path(root) / tok).exists():
+                target = tok
+                break
+        snaps = [(other, _snapshot_requirement(other))
+                 for other in tracker.items if other is not req]
+        try:
+            tracker.observe_edit(file=target, search="",
+                                 replace=req.text, ok=True)
+            if (req.state not in (verify_mod.REQ_EDITED,
+                                  verify_mod.REQ_VERIFIED)
+                    and not verify_mod._specific_terms(req.terms)):
+                req.add_edit(target)
+                tracker._advance(req, verify_mod.REQ_EDITED)
+            tracker.observe_verified(
+                {target}, tests_ok=True,
+                runner_output=str(run.get("output") or ""),
+                check_cmd=str(run.get("command") or ""))
+        except Exception:
+            pass
+        for other, snap in snaps:
+            _restore_requirement(other, snap)
+    return all(not r.is_edit or r.final for r in tracker.items
+               if r.kind != "constraint")
+
+
 def _credit_gather_mutation_clauses(root: Path, tracker, gather_mut,
-                                    tests_ok) -> None:
-    """Credit a gather-only task's requirement clauses from disk/test
-    evidence. Only clauses whose named files ALL survived in `gather_mut`
-    (or file-less clauses matching the written body) are credited; a clause
-    targeting a different, unedited file is never auto-accepted."""
+                                    tests_ok, external_effects=(),
+                                    test_runs=()) -> bool:
+    """Credit a gather/materialized task's requirement clauses from disk/test
+    evidence. Only clauses whose named files ALL survived in the accepted
+    workspace mutations or external effects (or file-less clauses matching the
+    written body) are credited; a clause targeting a different, unedited file
+    is never auto-accepted."""
     from ... import verify as verify_mod
     root_path = Path(root)
-    surviving = [rel for rel in gather_mut if (root_path / rel).exists()]
-    if not surviving:
-        return
-    contents: dict[str, str] = {}
-    for rel in surviving:
-        try:
-            text, _sty = fileio.read(root_path / rel, errors="replace")
-        except OSError:
-            text = ""
-        contents[rel] = text or ""
+    targets: list[tuple[str, str, bool]] = []
+    for rel in gather_mut or ():
+        if (root_path / rel).exists():
+            try:
+                text, _sty = fileio.read(root_path / rel, errors="replace")
+            except OSError:
+                text = ""
+            targets.append((str(rel), text or "", False))
+    for effect in external_effects or ():
+        if not isinstance(effect, dict):
+            continue
+        target = str(effect.get("path") or effect.get("resolved")
+                     or effect.get("target") or "")
+        if not target:
+            continue
+        content = str(effect.get("content") or effect.get("after") or "")
+        targets.append((target, content, True))
+    if not targets:
+        return False
+
+    green_run = (_fresh_green_test_run(root_path, test_runs)
+                 if tests_ok is None else None)
+    verified_tests = bool(tests_ok is True or green_run is not None)
+    runner_output = str(green_run.get("output") or "") if green_run else ""
+    check_cmd = str(green_run.get("command") or "") if green_run else ""
+    verified_any = False
 
     def _tokens(text: str) -> list[str]:
         return [fileio.normalise_rel(m.group(0))
                 for m in verify_mod._FILE_TOKEN_RE.finditer(text or "")]
 
     def _all_targets_gathered(tokens: list[str]) -> bool:
-        return all(any(verify_mod._same_file(tok, rel) for rel in surviving)
+        return all(any(verify_mod._same_file(tok, target)
+                       for target, _content, _ext in targets)
                    for tok in tokens)
 
-    for rel in surviving:
+    for target, content, is_external in targets:
         allowed: list = []
         for req in tracker.items:
             if not req.is_edit or req.final:
@@ -1825,19 +2358,30 @@ def _credit_gather_mutation_clauses(root: Path, tracker, gather_mut,
             if tokens:
                 if not _all_targets_gathered(tokens):
                     continue
-                if not any(verify_mod._same_file(tok, rel) for tok in tokens):
+                if not any(verify_mod._same_file(tok, target)
+                           for tok in tokens):
                     continue
             allowed.append(req)
         allowed_ids = {id(r) for r in allowed}
         snaps = [(req, _snapshot_requirement(req))
                  for req in tracker.items if id(req) not in allowed_ids]
-        tracker.observe_edit(file=rel, search="",
-                             replace=contents.get(rel, ""), ok=True)
+        tracker.observe_edit(file=target, search="",
+                             replace=content, ok=True)
+        if is_external:
+            if tracker.observe_verified({target}):
+                verified_any = True
+        elif verified_tests:
+            if tracker.observe_verified(
+                {target}, tests_ok=True,
+                runner_output=runner_output,
+                check_cmd=check_cmd,
+            ):
+                verified_any = True
         for req, snap in snaps:
             _restore_requirement(req, snap)
 
-    if tests_ok is True:
-        rel_for_edit = surviving[0]
+    if verified_tests:
+        target = targets[0][0]
         for req in list(tracker.items):
             if not req.is_edit or req.final:
                 continue
@@ -1845,10 +2389,22 @@ def _credit_gather_mutation_clauses(root: Path, tracker, gather_mut,
                 continue
             snaps = [(other, _snapshot_requirement(other))
                      for other in tracker.items if other is not req]
-            tracker.observe_edit(file=rel_for_edit, search="",
+            tracker.observe_edit(file=target, search="",
                                  replace=req.text, ok=True)
+            if (req.state not in (verify_mod.REQ_EDITED,
+                                  verify_mod.REQ_VERIFIED)
+                    and not verify_mod._specific_terms(req.terms)):
+                req.add_edit(target)
+                tracker._advance(req, verify_mod.REQ_EDITED)
+            if tracker.observe_verified(
+                {target}, tests_ok=True,
+                runner_output=runner_output,
+                check_cmd=check_cmd,
+            ):
+                verified_any = True
             for other, snap in snaps:
                 _restore_requirement(other, snap)
+    return verified_any
 
 
 def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
@@ -1857,6 +2413,10 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                         when: str, wants_write: bool, backup_dir,
                         t_started: float, usage0) -> TaskResult:
     gathered = agent.gather(task, backup_dir=backup_dir, is_repair=is_repair)
+    try:
+        _gather_fingerprint = _workspace_fingerprint(root)
+    except Exception:
+        _gather_fingerprint = ""
     blueprint = str(getattr(cfg, "_hybrid_blueprint", "") or "")
     if blueprint:
         # Hybrid Stage 2: the architect's plan rides ahead of everything the
@@ -1912,6 +2472,19 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
             cfg._backup_dir = backup_dir
         gather_mut = []
         cfg._task_mutations = []
+    if apply and not review and gather_mut:
+        # Deterministic recovery for generated test files before the answer
+        # phase: a one-line literal-escaped blob or a missing sibling import
+        # is repaired in place (bounded, no model call).
+        for _rel in list(dict.fromkeys(gather_mut)):
+            if not _is_workspace_test_path(_rel):
+                continue
+            idx, _got = _recover_test_file_deterministic(
+                root, cfg, agent, idx, _rel)
+            for _line in _got:
+                print("  " + _line, file=sys.stderr)
+                workspace.log_event(root, _line)
+        agent.index = idx
     gather_refused = list(getattr(cfg, "_task_refusals", None) or ())
     gather_gate = (_svc._lsp_gate_begin(root, cfg, gather_mut, written=True)
                    if gather_mut else None)
@@ -1985,6 +2558,13 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                 gathered=gathered, backup_dir=None if review else backup_dir)
             if apply and not review and (
                     any(r.ok for r in results) or gather_mut):
+                results, reply, idx, _rec = _recover_generated_test_files(
+                    root, cfg, agent, idx, task, gather_mut, results, reply,
+                    backup_dir=backup_dir, findings=findings)
+                for _line in _rec:
+                    print("  " + _line, file=sys.stderr)
+                    workspace.log_event(root, _line)
+                agent.index = idx
                 _post = _svc._fire(cfg, root, "post_edit",
                       files=sorted({r.file for r in results if r.ok}
                                    | set(gather_mut)))
@@ -1992,7 +2572,8 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                     _svc._post_edit_tests(
                         root, cfg, agent, idx, task, results, reply,
                         backup_dir, baseline_tests,
-                        sorted(set(edit_files) | set(gather_mut)),
+                        sorted(set(_workspace_task_files(root, edit_files))
+                               | set(gather_mut)),
                         collect=findings,
                         lsp=_svc._lsp_gate_settle(
                             root, cfg,
@@ -2016,7 +2597,8 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
         lint_baseline: dict = {}
         if getattr(cfg, "post_edit_check", True):
             try:
-                lint_baseline = diagnostics.quick_findings(root, edit_files)
+                lint_baseline = diagnostics.quick_findings(
+                    root, _workspace_task_files(root, edit_files))
             except Exception:
                 lint_baseline = {}
         lsp_gate = None
@@ -2051,20 +2633,39 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                 workspace.log_event(root, f"verify: {f.render()}",
                                     "WARN" if f.severity == "warn" else "ERROR")
             if any(r.ok for r in results) or gather_mut:
+                results, reply, idx, _rec = _recover_generated_test_files(
+                    root, cfg, agent, idx, task, gather_mut, results, reply,
+                    backup_dir=backup_dir, findings=findings)
+                for _line in _rec:
+                    print("  " + _line, file=sys.stderr)
+                    workspace.log_event(root, _line)
+                agent.index = idx
                 _post = _svc._fire(cfg, root, "post_edit",
                       files=sorted({r.file for r in results if r.ok}
                                    | set(gather_mut)))
                 results, reply, tests_ok, tests_preexisting_only = _svc._post_edit_tests(
                     root, cfg, agent, idx, task, results, reply,
                     backup_dir, baseline_tests,
-                    sorted(set(edit_files) | set(gather_mut)),
+                    sorted(set(_workspace_task_files(root, edit_files))
+                           | set(gather_mut)),
                     collect=findings, lsp=lsp_items)
+                ws_results = [
+                    r for r in results
+                    if not _is_external_target(root, getattr(r, "file", ""))
+                ]
+                ext_results = [
+                    r for r in results
+                    if _is_external_target(root, getattr(r, "file", ""))
+                ]
                 results, reply = _svc._post_edit_lint_incremental(
-                    root, cfg, agent, task, results, reply, backup_dir,
+                    root, cfg, agent, task, ws_results, reply, backup_dir,
                     lint_baseline)
+                if ext_results:
+                    results = list(results) + ext_results
                 reply = _attach_post_edit_context(reply, _post)
     else:
         raw_reply = agent.answer(task, gathered, system=answer_system)
+        raw_reply = _normalize_numbered_edit_reply(raw_reply)
         if answer_system is None and parse_edits(raw_reply) \
                 and not _edit_refusal_head(raw_reply):
             # Several candidates, scored by the free deterministic checks (opt-in).
@@ -2164,13 +2765,21 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                         set(edit_files) | {r.file for r in results if r.file})
                 if apply and not review and (
                         any(r.ok for r in results) or gather_mut):
+                    results, reply, idx, _rec = _recover_generated_test_files(
+                        root, cfg, agent, idx, task, gather_mut, results,
+                        reply, backup_dir=backup_dir, findings=findings)
+                    for _line in _rec:
+                        print("  " + _line, file=sys.stderr)
+                        workspace.log_event(root, _line)
+                    agent.index = idx
                     _post = _svc._fire(cfg, root, "post_edit",
                           files=sorted({r.file for r in results if r.ok}
                                        | set(gather_mut)))
                     results, reply, tests_ok, tests_preexisting_only = _svc._post_edit_tests(
                         root, cfg, agent, idx, task, results, reply,
                         backup_dir, baseline_tests,
-                        sorted(set(edit_files) | set(gather_mut)),
+                        sorted(set(_workspace_task_files(root, edit_files))
+                               | set(gather_mut)),
                         collect=findings,
                         lsp=_svc._lsp_gate_settle(
                             root, cfg,
@@ -2188,9 +2797,11 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                                           f"refusal to edit", "WARN")
                 reply = _mark_fabricated(reply)
     staged_map = getattr(cfg, "_review_staged_edits", None) or {}
+    external_effects = _surviving_task_external_effects(root, cfg, results)
     if not incremental and not structured and not results \
             and not _svc._is_noop(reply) \
-            and not contradicted and not gather_mut and not staged_map:
+            and not contradicted and not gather_mut and not staged_map \
+            and not external_effects:
         # Zero edit blocks: one bounded recovery (honour read tool-calls or
         # re-ask with the edit protocol). Skipped for no-op replies ("already
         # complete") and refusals, which are coherent about doing nothing,
@@ -2210,12 +2821,20 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                 if apply and not review:
                     # The recovered reply applied edits on its own path; run
                     # the same post-edit test evidence the main apply gets.
+                    results, reply, idx, _rec = _recover_generated_test_files(
+                        root, cfg, agent, idx, task, gather_mut, results,
+                        reply, backup_dir=backup_dir, findings=findings)
+                    for _line in _rec:
+                        print("  " + _line, file=sys.stderr)
+                        workspace.log_event(root, _line)
+                    agent.index = idx
                     _post = _svc._fire(cfg, root, "post_edit",
                           files=sorted({r.file for r in results if r.ok}))
                     results, reply, tests_ok, tests_preexisting_only = _svc._post_edit_tests(
                         root, cfg, agent, idx, task, results, reply,
                         backup_dir, None,
-                        sorted({e.file for e in parse_edits(reply)}),
+                        _workspace_task_files(
+                            root, {e.file for e in parse_edits(reply)}),
                         collect=findings)
                     reply = _attach_post_edit_context(reply, _post)
             else:
@@ -2231,10 +2850,45 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                                       f"block(s) ({files}); treated as a "
                                       f"refusal to edit", "WARN")
             reply = _mark_fabricated(reply)
+    if (apply and not review and results
+            and not any(r.ok for r in results) and reply):
+        # A failed answer reply can be a formatting slip (line-numbered
+        # SEARCH/REPLACE bodies copied from the numbered SOURCE). Normalize
+        # and re-apply once, bounded to this single attempt, before calling
+        # the task failed.
+        _norm_reply = _normalize_numbered_edit_reply(reply)
+        if _norm_reply != reply and parse_edits(_norm_reply):
+            _rec_results = agent._apply_once(
+                _norm_reply, False, backup_dir)
+            if any(r.ok for r in _rec_results):
+                results = _merge_recovery_results(results, _rec_results)
+                reply = _norm_reply
+                print("  [recovered: stripped line-number prefixes from the "
+                      "failed edit reply and re-applied it]", file=sys.stderr)
+                workspace.log_event(
+                    root, "recovered failed edit reply after stripping "
+                          "line-number prefixes", "INFO")
+                results, reply, idx, _rec = _recover_generated_test_files(
+                    root, cfg, agent, idx, task, gather_mut, results, reply,
+                    backup_dir=backup_dir, findings=findings)
+                for _line in _rec:
+                    print("  " + _line, file=sys.stderr)
+                    workspace.log_event(root, _line)
+                agent.index = idx
+                _post = _svc._fire(cfg, root, "post_edit",
+                      files=sorted({r.file for r in results if r.ok}))
+                results, reply, tests_ok, tests_preexisting_only = _svc._post_edit_tests(
+                    root, cfg, agent, idx, task, results, reply,
+                    backup_dir, None,
+                    _workspace_task_files(
+                        root, {r.file for r in results if r.ok}),
+                    collect=findings)
+                reply = _attach_post_edit_context(reply, _post)
+    external_effects = _surviving_task_external_effects(root, cfg, results)
     if (not incremental and not structured and not results
             and not contradicted and not fabricated
             and not _svc._is_noop(reply) and not gather_mut
-            and not staged_map):
+            and not staged_map and not external_effects):
         # A "no changes" declaration is a decision, not a parse failure, and
         # a gather-only run wrote its changes with tool actions instead of
         # blocks -- neither belongs in the log as an ERROR.
@@ -2244,16 +2898,48 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
             workspace.log_event(
                 root, f"{'applied' if r.ok else 'FAILED'} {r.file}: {r.message}",
                 "ERROR" if not r.ok else "INFO")
+    try:
+        _task_test_runs = _collect_task_test_runs(
+            root, agent, task, results=results,
+            gather_fingerprint=_gather_fingerprint)
+    except Exception:
+        _task_test_runs = []
     # R8 provenance for the result frame (BUG-215): the tracker's clause map
     # used to reach only the review page; JSONL/RPC clients got bare edits.
     tracker = getattr(agent, "requirements", None)
     clauses: dict = {}
     clause_texts: dict = {}
     unaccepted: list = []
-    if (apply and not review and gather_mut and tracker is not None
-            and getattr(tracker, "task", "") == task):
-        _credit_gather_mutation_clauses(root, tracker, gather_mut, tests_ok)
-    if tracker is not None and getattr(tracker, "task", "") == task:
+    if apply and not review and _is_conditional_repair_task(task):
+        _cond_probe = type("_CondProbe", (), {})()
+        _cond_probe.test_runs = _task_test_runs
+        _cond_probe.tests_ok = tests_ok
+        _cond_probe.tests_infra = str(
+            getattr(cfg, "_tests_infra_kind", "") or "")
+        _cond_probe.tests_preexisting_only = tests_preexisting_only
+        if not _conditional_repair_miss(root, task, _cond_probe):
+            if verify_mod.tracker_matches_task(tracker, task):
+                _credit_conditional_repair_clauses(
+                    root, tracker, task, _task_test_runs)
+            if tests_ok is None:
+                tests_ok = True
+            _emit_two_phase_close(root, cfg, agent, results, True, findings)
+    _gather_verified = False
+    if (apply and not review and (gather_mut or external_effects)
+            and verify_mod.tracker_matches_task(tracker, task)):
+        _gather_verified = bool(_credit_gather_mutation_clauses(
+            root, tracker, gather_mut, tests_ok,
+            external_effects=external_effects,
+            test_runs=_task_test_runs))
+        if tests_ok is None and _gather_verified:
+            tests_ok = True
+    if (apply and not review and not gather_refused
+            and (external_effects or _gather_verified)):
+        # The earlier post-edit close (if any) ran before external-effect or
+        # gather-mutation credit; emit the settled status now so the terminal
+        # event is truthful.
+        _emit_two_phase_close(root, cfg, agent, results, tests_ok, findings)
+    if verify_mod.tracker_matches_task(tracker, task):
         clauses = tracker.clause_map()
         clause_texts = tracker.clause_texts()
         unaccepted = [req.req_id or req.text for req in tracker
@@ -2324,7 +3010,8 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
         # into `settled` (and `changed`, below) so they are not lost from
         # task accounting.
         applied = bool(apply and any(r.ok for r in results))
-        settled = bool(apply and (any(r.ok for r in results) or gather_mut))
+        settled = bool(apply and (any(r.ok for r in results)
+                                  or gather_mut or external_effects))
         no_change_needed = bool(
             apply and not settled
             and _svc._is_noop(reply))
@@ -2352,7 +3039,8 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                     pass
                 continue
             if is_external_edit_target(root_resolved, r.file):
-                changed.append(r.file)
+                # External effects stay in their own receipt ledger: never
+                # workspace-relative `changed`, linting or repo diff inputs.
                 continue
             reindex.append(r.file)
             changed.append(r.file)
@@ -2390,14 +3078,26 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
         print(f"[session: {session.relative_to(root)}]", file=sys.stderr)
     stats = _task_stats(client, usage0, t_started)
     ok_n = sum(1 for r in results if r.ok)
+    external_paths = _external_effect_paths(external_effects)
+    external_receipts = [
+        {key: effect.get(key) for key in (
+            "target", "path", "operation", "sha256", "after_sha",
+            "existed", "verified", "backup_id")
+         if key in effect}
+        for effect in external_effects
+    ]
     events_mod.get(root, cfg).emit(
         "task", task=task[:200], steps=len(steps_log), applied=applied,
         edits_ok=ok_n, edits_failed=len(results) - ok_n, changed=changed,
+        settled=settled, external_effects=external_paths,
+        external_effect_receipts=external_receipts,
         findings=[f.kind for f in findings],
         answer_mode=getattr(agent, "answer_mode_used", ""),
         folds=getattr(agent, "fold_count", 0), **stats)
     events_mod.get(root, cfg).emit(
         "result", _full=True, task=task[:200], reply=reply, applied=applied,
+        settled=settled, external_effects=external_paths,
+        external_effect_receipts=external_receipts,
         edits=[{"file": r.file, "ok": r.ok, "message": r.message,
                 "diff": r.diff,
                 "clauses": list(clauses.get(fileio_norm(r.file), ()))}
@@ -2425,23 +3125,56 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
     if changed:
         _svc._journal_append(cfg, "edit", files=changed[:200])
     _svc._journal_append(cfg, "model_call", calls=int(stats.get("calls") or 0))
-    return TaskResult(results, reply, applied, changed, idx, session,
-                      steps_log, fabricated=fabricated_only,
-                      backup_dir=backup_dir,
-                      live_ok=getattr(agent, "live_evidence_ok", None),
-                      live_kinds=_live_kinds_of(agent),
-                      findings=findings, stats=stats, tests_ok=tests_ok,
-                      tests_preexisting_only=tests_preexisting_only,
-                      tests_infra=str(getattr(cfg, "_tests_infra_kind", "")
+    if (apply and not review and external_effects
+            and getattr(cfg, "_auto_step", 0)
+            and not any(r.ok for r in results) and not gather_mut):
+        # The outer loop's plan tick/done gate asks for an ok edit Result or a
+        # workspace-relative change; keep `changed` workspace-only and expose
+        # the accepted external effect as an ok Result for that accounting.
+        for effect in external_effects:
+            path = str(effect.get("path") or effect.get("resolved")
+                       or effect.get("target") or "")
+            if not path:
+                continue
+            results.append(Result(
+                True, path,
+                "approved external write committed and verified",
+                after=str(effect.get("content")
+                          or effect.get("after") or ""),
+                sha=str(effect.get("sha256")
+                        or effect.get("after_sha") or "")))
+    tr = TaskResult(results, reply, applied, changed, idx, session,
+                    steps_log, fabricated=fabricated_only,
+                    backup_dir=backup_dir,
+                    live_ok=getattr(agent, "live_evidence_ok", None),
+                    live_kinds=_live_kinds_of(agent),
+                    findings=findings, stats=stats, tests_ok=tests_ok,
+                    tests_preexisting_only=tests_preexisting_only,
+                    tests_infra=str(getattr(cfg, "_tests_infra_kind", "")
+                                    or ""),
+                    budget_hit=bool(getattr(agent, "_task_budget_hit", False)),
+                    budget_reason=str(getattr(agent, "_task_budget_hit", "")
                                       or ""),
-                      budget_hit=bool(getattr(agent, "_task_budget_hit", False)),
-                      budget_reason=str(getattr(agent, "_task_budget_hit", "")
-                                        or ""),
-                      clauses=clauses, clause_texts=clause_texts,
-                      unaccepted=unaccepted, ok=task_ok,
-                      settled=settled, no_change_needed=no_change_needed,
-                      schema_rejections=list(
-                          getattr(agent, "schema_rejections", None) or []))
+                    clauses=clauses, clause_texts=clause_texts,
+                    unaccepted=unaccepted, ok=task_ok,
+                    settled=settled, no_change_needed=no_change_needed,
+                    schema_rejections=list(
+                        getattr(agent, "schema_rejections", None) or []))
+    try:
+        tr.test_runs = _task_test_runs
+    except Exception:
+        tr.test_runs = _collect_task_test_runs(
+            root, agent, task, results=results,
+            gather_fingerprint=_gather_fingerprint)
+    for attr, value in (
+            ("external_effects", external_paths),
+            ("accepted_external_effects", external_paths),
+            ("external_effect_receipts", external_receipts)):
+        try:
+            setattr(tr, attr, value)
+        except Exception:
+            pass
+    return tr
 
 
 __all__ = [

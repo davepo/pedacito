@@ -121,6 +121,8 @@ __all__ = [
     "permission_broker_active",
     "permission_handler",
     "post_origin_allowed",
+    "protected_host_target",
+    "protected_host_write_refusal",
     "redact_messages",
     "redact_secrets_in_text",
     "request_permission",
@@ -174,7 +176,7 @@ def resolve_safe_path(root, target) -> Path:
     collapse back inside the root -- because a model-supplied path should
     never need the parent directory to say where a project file is."""
     try:
-        resolved_root = Path(str(root)).expanduser().resolve()
+        resolved_root = fileio.resolve_path(Path(str(root)).expanduser())
     except OSError as exc:
         raise SecurityError(f"project root could not be resolved: {root} ({exc})")
     if not resolved_root.is_dir():
@@ -188,7 +190,7 @@ def resolve_safe_path(root, target) -> Path:
     if not cand.is_absolute():
         cand = resolved_root / cand
     try:
-        resolved = cand.resolve()
+        resolved = fileio.resolve_path(cand)
     except OSError as exc:
         raise SecurityError(f"path could not be resolved: {target} ({exc})")
     if not resolved.is_relative_to(resolved_root):
@@ -818,6 +820,10 @@ class PermissionRequest:
     suggested_pattern: str
     project_root: str
     created_at: float
+    # SH-2 F4: the absolute wall-clock deadline of this request. It is persisted
+    # with the pending request and restored unchanged on daemon restart, so a
+    # restarted daemon neither refreshes nor extends the original timeout.
+    deadline: float = 0.0
     # Diff-gated approval payload for `CAT_EXTERNAL_WRITE` (WP-8501). Defaulted
     # so every existing caller stays 100% compatible.
     diff_preview: str = ""
@@ -831,6 +837,7 @@ class PermissionRequest:
     service_cli: str = ""
 
     def to_dict(self) -> dict[str, Any]:
+        deadline = float(self.deadline or 0.0)
         return {
             "id": self.request_id,
             "request_id": self.request_id,
@@ -845,6 +852,8 @@ class PermissionRequest:
             "suggested_pattern": self.suggested_pattern,
             "project_root": self.project_root,
             "created_at": self.created_at,
+            "deadline": deadline,
+            "expires_at": deadline,
             "diff_preview": self.diff_preview,
             "target_path": self.target_path,
             "always_allow_blocked": self.always_allow_blocked,
@@ -852,6 +861,55 @@ class PermissionRequest:
             "service_ports": list(self.service_ports),
             "service_cli": self.service_cli,
         }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "PermissionRequest":
+        """Rebuild a request from its durable JSON representation."""
+        data = dict(raw or {})
+        request_id = str(
+            data.get("request_id") or data.get("id") or "").strip()
+        session_id = str(data.get("session_id") or "").strip()
+        if not request_id or not session_id:
+            raise ValueError("permission request needs session_id and id")
+        try:
+            created_at = float(data.get("created_at") or time.time())
+        except (TypeError, ValueError):
+            created_at = time.time()
+        try:
+            deadline = float(
+                data.get("deadline") or data.get("expires_at") or 0.0)
+        except (TypeError, ValueError):
+            deadline = 0.0
+        ports_raw = data.get("service_ports")
+        if isinstance(ports_raw, int) and not isinstance(ports_raw, bool):
+            ports_raw = (ports_raw,)
+        ports: list[int] = []
+        for port in ports_raw or ():
+            if isinstance(port, int) and not isinstance(port, bool) \
+                    and 1 <= port <= 65535 and port not in ports:
+                ports.append(port)
+        return cls(
+            session_id=session_id,
+            request_id=request_id,
+            category=str(data.get("category") or CAT_SHELL),
+            action_summary=str(data.get("action_summary") or ""),
+            detail=str(data.get("detail") or "")[:4000],
+            risk_level=str(data.get("risk_level") or "medium"),
+            reason=str(data.get("reason") or ""),
+            key=str(data.get("key") or ""),
+            setting_key=str(data.get("setting_key") or ""),
+            suggested_pattern=str(data.get("suggested_pattern") or ""),
+            project_root=str(data.get("project_root") or ""),
+            created_at=created_at,
+            deadline=deadline,
+            diff_preview=str(data.get("diff_preview") or "")[:4000],
+            target_path=str(data.get("target_path") or ""),
+            always_allow_blocked=bool(data.get("always_allow_blocked")),
+            always_allow_block_reason=str(
+                data.get("always_allow_block_reason") or ""),
+            service_ports=tuple(ports),
+            service_cli=str(data.get("service_cli") or ""),
+        )
 
 
 def _broker_key(key: str) -> str:
@@ -915,6 +973,8 @@ class SessionPermissionBroker:
         interactive: bool = False,
         cfg: Any = None,
         root: Path | str | None = None,
+        on_pending: Callable[[PermissionRequest], None] | None = None,
+        on_resolved: Callable[[str, str, str], None] | None = None,
     ) -> None:
         self.session_id = str(session_id)
         self._responder = responder
@@ -930,6 +990,16 @@ class SessionPermissionBroker:
         self._lock = threading.RLock()
         self._slots: dict[tuple[str, str], dict[str, Any]] = {}
         self._seq = 0
+        # SH-2 F4: durable parked-permission hooks. `on_pending` runs before
+        # the permission_request event (and therefore before any notification
+        # or relay alert) and must persist atomically; `on_resolved` removes
+        # the durable record once a real decision/timeout/cancel settles it.
+        # `_preserve_pending` is set only for daemon restart preservation: it
+        # keeps the durable record while still waking parked workers on
+        # shutdown. Explicit user decisions always clear it.
+        self._on_pending = on_pending
+        self._on_resolved = on_resolved
+        self._preserve_pending = False
         self._run_grants: set[tuple[str, str]] = set()
         self._session_grants: set[tuple[str, str]] = set()
         # External-write folder grants are tracked separately (not in
@@ -958,6 +1028,148 @@ class SessionPermissionBroker:
                     emit_fn(kind, **fields)
                 except Exception:
                     pass
+
+    def set_persistence_hooks(
+        self,
+        *,
+        on_pending: Callable[[PermissionRequest], None] | None = None,
+        on_resolved: Callable[[str, str, str], None] | None = None,
+    ) -> None:
+        """Install durable persistence hooks (SH-2 F4)."""
+        with self._lock:
+            self._on_pending = on_pending
+            self._on_resolved = on_resolved
+
+    def preserve_pending_for_shutdown(self, preserve: bool = True) -> None:
+        """Keep pending durable records across a daemon restart/shutdown.
+
+        The live slots are still released (workers wake and stop), but the
+        implicit shutdown denial must not erase the durable record that the
+        next daemon process recovers. Explicit user decisions still clear it.
+        """
+        with self._lock:
+            self._preserve_pending = bool(preserve)
+
+    def _persist_pending(self, req: PermissionRequest) -> None:
+        hook = self._on_pending
+        if callable(hook):
+            hook(req)
+
+    def _resolve_durable(self, request_id: str, decision: str, reason: str,
+                         *, explicit: bool = False) -> None:
+        with self._lock:
+            preserve = self._preserve_pending and not explicit
+            hook = self._on_resolved
+        if preserve or not callable(hook):
+            return
+        try:
+            hook(str(request_id), str(decision or ""), str(reason or ""))
+        except Exception:
+            pass
+
+    def _apply_grant_for_decision(self, req: PermissionRequest,
+                                  decision: str) -> None:
+        """Record the standing authorization an explicit decision carries.
+
+        Shared by the live waiter path and recovered (worker-less) slots so an
+        explicit `allow_run` / `allow_session` / `allow_always` on a parked
+        permission is preserved rather than silently dropped.
+        """
+        category = req.category
+        key = req.key
+        if decision in ("allow", "allow_once", "once"):
+            self._record_local_service_ports(req.service_ports)
+            return
+        if decision in ("allow_run", "run"):
+            if category == CAT_EXTERNAL_WRITE:
+                self._cache_external_write_grant(key, "run")
+            else:
+                with self._lock:
+                    self._run_grants.add((category, key))
+            self._record_local_service_ports(req.service_ports)
+            return
+        if decision in ("allow_session", "session"):
+            if category == CAT_EXTERNAL_WRITE:
+                self._cache_external_write_grant(key, "session")
+            else:
+                with self._lock:
+                    self._session_grants.add((category, key))
+            self._record_local_service_ports(req.service_ports)
+            return
+        if decision in ("allow_always", "allow_project", "always"):
+            if category == CAT_EXTERNAL_WRITE:
+                self._cache_external_write_grant(key, "session")
+                try:
+                    blocked, _reason = is_external_always_allow_blocked(
+                        Path(str(key or "")))
+                    if not blocked:
+                        save_trusted_external_write_root(
+                            req.project_root, Path(str(key or "")))
+                except (OSError, ValueError):
+                    pass
+            else:
+                with self._lock:
+                    self._session_grants.add((category, key))
+                if category == CAT_EXTERNAL_READ:
+                    try:
+                        save_trusted_external_root(
+                            req.project_root, Path(key))
+                    except (OSError, ValueError):
+                        pass
+            self._record_local_service_ports(req.service_ports)
+
+    def restore_pending(
+        self,
+        request: PermissionRequest | dict[str, Any],
+        *,
+        deadline: float | None = None,
+    ) -> PermissionRequest:
+        """Re-arm a persisted pending request with its original id/deadline.
+
+        No worker is waiting after a restart, no notification/relay alert is
+        re-emitted, and no operation is replayed. The slot stays actionable
+        through `decide()` until its saved deadline.
+        """
+        if isinstance(request, PermissionRequest):
+            req = request
+        else:
+            req = PermissionRequest.from_dict(dict(request or {}))
+        if req.session_id and str(req.session_id) != self.session_id:
+            raise ValueError("session mismatch")
+        req.session_id = self.session_id
+        if deadline is not None:
+            try:
+                req.deadline = float(deadline)
+            except (TypeError, ValueError):
+                pass
+        if not req.deadline or req.deadline <= 0.0:
+            req.deadline = max(
+                0.0, float(req.created_at or time.time())
+                + max(0.0, float(self.timeout_s)))
+        slot_key = (self.session_id, req.request_id)
+        with self._lock:
+            existing = self._slots.get(slot_key)
+            if existing is not None:
+                return existing["req"]
+            self._slots[slot_key] = {
+                "event": threading.Event(),
+                "decision": "",
+                "message": "",
+                "req": req,
+                "recovered": True,
+                "deadline": float(req.deadline),
+            }
+            suffix = str(req.request_id)
+            if suffix.startswith("perm-"):
+                try:
+                    self._seq = max(self._seq, int(suffix[5:]))
+                except ValueError:
+                    pass
+        return req
+
+    def has_recovered_pending(self) -> bool:
+        with self._lock:
+            return any(s.get("recovered") for s in self._slots.values())
 
     def _is_cancelled(self) -> bool:
         if self._cancel_event is not None and self._cancel_event.is_set():
@@ -1104,6 +1316,25 @@ class SessionPermissionBroker:
                               if isinstance(p, int) and not isinstance(p, bool)
                               and 1 <= int(p) <= 65535)
 
+        # Protected-host policy is decided BEFORE any cached grant is
+        # consulted or any interactive prompt is emitted. A protected target
+        # (e.g. ~/.bashrc or a shell startup profile) is refused outright for
+        # every approval tier, including one-time approval.
+        if category == CAT_EXTERNAL_WRITE:
+            refusal = protected_host_write_refusal(
+                target_path, key, verb="write")
+            if refusal:
+                self._emit(
+                    "permission_decision",
+                    session_id=self.session_id,
+                    request_id="",
+                    category=category,
+                    key=key,
+                    decision="deny",
+                    reason="protected_host_path",
+                )
+                return False, refusal
+
         self.revalidate_policy(root=project_root or None)
 
         # `approval_policy == "never"` (or a headless broker) refuses BEFORE any
@@ -1202,6 +1433,8 @@ class SessionPermissionBroker:
         with self._lock:
             self._seq += 1
             request_id = f"perm-{self._seq}"
+            created_at = time.time()
+            deadline = created_at + max(0.0, self.timeout_s)
             req = PermissionRequest(
                 session_id=self.session_id,
                 request_id=request_id,
@@ -1214,7 +1447,8 @@ class SessionPermissionBroker:
                 setting_key=setting_key,
                 suggested_pattern=suggested_pattern,
                 project_root=project_root,
-                created_at=time.time(),
+                created_at=created_at,
+                deadline=deadline,
                 diff_preview=diff_preview,
                 target_path=target_path,
                 always_allow_blocked=always_allow_blocked,
@@ -1228,8 +1462,29 @@ class SessionPermissionBroker:
                 "decision": "",
                 "message": "",
                 "req": req,
+                "recovered": False,
+                "deadline": deadline,
             }
             self._slots[slot_key] = slot
+
+        # SH-2 F4: persist the pending request + session identity atomically
+        # BEFORE emitting permission_request (which triggers notifications and
+        # relay alerts). Fail closed: no alert without a durable record.
+        try:
+            self._persist_pending(req)
+        except Exception:
+            with self._lock:
+                self._slots.pop(slot_key, None)
+            self._emit(
+                "permission_decision",
+                session_id=self.session_id,
+                request_id=request_id,
+                category=category,
+                key=key,
+                decision="deny",
+                reason="persistence_error",
+            )
+            return False, DENIED_MESSAGE
 
         self._emit("permission_request", **req.to_dict())
 
@@ -1239,6 +1494,8 @@ class SessionPermissionBroker:
             except Exception:
                 with self._lock:
                     self._slots.pop(slot_key, None)
+                self._resolve_durable(
+                    request_id, "deny", "responder_error")
                 self._emit(
                     "permission_decision",
                     session_id=self.session_id,
@@ -1257,6 +1514,8 @@ class SessionPermissionBroker:
                     message = DENIED_MESSAGE
                 if allowed:
                     self._record_local_service_ports(service_ports)
+                self._resolve_durable(
+                    request_id, "allow" if allowed else "deny", "responder")
                 self._emit(
                     "permission_decision",
                     session_id=self.session_id,
@@ -1268,9 +1527,10 @@ class SessionPermissionBroker:
                 )
                 return allowed, message
 
-        deadline = time.monotonic() + max(0.0, self.timeout_s)
+        deadline_mono = time.monotonic() + max(
+            0.0, float(req.deadline or 0.0) - time.time())
         while not slot["event"].wait(0.05):
-            if self._is_cancelled() or time.monotonic() >= deadline:
+            if self._is_cancelled() or time.monotonic() >= deadline_mono:
                 break
 
         with self._lock:
@@ -1279,7 +1539,8 @@ class SessionPermissionBroker:
             message = str(slot.get("message") or "")
 
         if decision in ("allow", "allow_once", "once"):
-            self._record_local_service_ports(service_ports)
+            self._apply_grant_for_decision(req, decision)
+            self._resolve_durable(request_id, decision, "user")
             self._emit(
                 "permission_decision",
                 session_id=self.session_id,
@@ -1291,14 +1552,8 @@ class SessionPermissionBroker:
             )
             return True, message
         if decision in ("allow_run", "run"):
-            if category == CAT_EXTERNAL_WRITE:
-                # Directory-scoped run grant, downgraded to single-file when
-                # the key is overly broad or host-denylisted (never a prefix).
-                self._cache_external_write_grant(key, "run")
-            else:
-                with self._lock:
-                    self._run_grants.add((category, key))
-            self._record_local_service_ports(service_ports)
+            self._apply_grant_for_decision(req, decision)
+            self._resolve_durable(request_id, decision, "user")
             self._emit(
                 "permission_decision",
                 session_id=self.session_id,
@@ -1310,14 +1565,8 @@ class SessionPermissionBroker:
             )
             return True, message
         if decision in ("allow_session", "session"):
-            if category == CAT_EXTERNAL_WRITE:
-                # Directory-scoped session grant, downgraded to single-file when
-                # the key is overly broad or host-denylisted (never a prefix).
-                self._cache_external_write_grant(key, "session")
-            else:
-                with self._lock:
-                    self._session_grants.add((category, key))
-            self._record_local_service_ports(service_ports)
+            self._apply_grant_for_decision(req, decision)
+            self._resolve_durable(request_id, decision, "user")
             self._emit(
                 "permission_decision",
                 session_id=self.session_id,
@@ -1329,31 +1578,8 @@ class SessionPermissionBroker:
             )
             return True, message
         if decision in ("allow_always", "allow_project", "always"):
-            if category == CAT_EXTERNAL_WRITE:
-                # Persist an Always-Allow external write root only when it is
-                # not overly broad and not on the hard-blocked host denylist.
-                self._cache_external_write_grant(key, "session")
-                try:
-                    blocked, _reason = is_external_always_allow_blocked(
-                        Path(str(key or "")))
-                    if not blocked:
-                        save_trusted_external_write_root(
-                            project_root, Path(str(key or "")))
-                except (OSError, ValueError):
-                    pass
-            else:
-                with self._lock:
-                    self._session_grants.add((category, key))
-                if category == CAT_EXTERNAL_READ:
-                    # Persist the resolved external directory root as an
-                    # Always-Allow for this project (overly broad roots are
-                    # refused by save_trusted_external_root). The live session
-                    # grant above is recorded either way, so this run proceeds.
-                    try:
-                        save_trusted_external_root(project_root, Path(key))
-                    except (OSError, ValueError):
-                        pass
-            self._record_local_service_ports(service_ports)
+            self._apply_grant_for_decision(req, decision)
+            self._resolve_durable(request_id, decision, "user")
             self._emit(
                 "permission_decision",
                 session_id=self.session_id,
@@ -1370,6 +1596,7 @@ class SessionPermissionBroker:
             if (not decision and self._is_cancelled())
             else ("timeout" if not decision else "denied")
         )
+        self._resolve_durable(request_id, "deny", deny_reason)
         self._emit(
             "permission_decision",
             session_id=self.session_id,
@@ -1381,39 +1608,131 @@ class SessionPermissionBroker:
         )
         return False, message or DENIED_MESSAGE
 
+    _VALID_DECISIONS = frozenset({
+        "allow", "allow_once", "once",
+        "allow_run", "run",
+        "allow_session", "session",
+        "allow_always", "allow_project", "always",
+        "deny",
+    })
+
     def decide(
         self, session_id: str, request_id: str, decision: str
     ) -> tuple[bool, str]:
         """Resolve a pending permission slot strictly matching `(session_id, request_id)`."""
         if str(session_id) != self.session_id:
             return False, "session mismatch"
+        normalized = str(decision or "deny").strip().lower()
+        if normalized not in self._VALID_DECISIONS:
+            return False, f"unknown decision: {decision}"
         slot_key = (self.session_id, str(request_id))
+        expired = False
+        recovered = False
+        req = None
+        now = time.time()
         with self._lock:
             slot = self._slots.get(slot_key)
             if slot is None:
                 return False, "This permission request is no longer pending."
-            slot["decision"] = str(decision or "deny")
-            self._slots.pop(slot_key, None)
+            req = slot["req"]
+            deadline = float(
+                getattr(req, "deadline", 0.0) or slot.get("deadline") or 0.0)
+            if deadline > 0.0 and now >= deadline:
+                self._slots.pop(slot_key, None)
+                slot["decision"] = "deny"
+                slot["message"] = DENIED_MESSAGE
+                expired = True
+            else:
+                slot["decision"] = normalized
+                self._slots.pop(slot_key, None)
+                recovered = bool(slot.get("recovered"))
+        if expired:
+            self._resolve_durable(
+                req.request_id, "deny", "timeout", explicit=True)
+            self._emit(
+                "permission_decision",
+                session_id=self.session_id,
+                request_id=req.request_id,
+                category=req.category,
+                key=req.key,
+                decision="deny",
+                reason="timeout",
+            )
+            return False, "This permission request has expired."
+        # Explicit decisions always clear the durable pending record so a
+        # duplicate or post-restart decision can never resurrect it.
+        self._resolve_durable(
+            req.request_id, normalized, "user", explicit=True)
+        if recovered:
+            # A recovered slot has no surviving worker: preserve the explicit
+            # authorization (standing grants) and report the decision, but
+            # never replay the parked operation.
+            self._apply_grant_for_decision(req, normalized)
+            self._emit(
+                "permission_decision",
+                session_id=self.session_id,
+                request_id=req.request_id,
+                category=req.category,
+                key=req.key,
+                decision=normalized,
+                reason="user",
+            )
         slot["event"].set()
         return True, ""
 
     def pending(self) -> list[dict[str, Any]]:
         """Return currently pending requests for this session, oldest first."""
+        expired: list[dict[str, Any]] = []
+        now = time.time()
         with self._lock:
+            for key, slot in list(self._slots.items()):
+                if not slot.get("recovered"):
+                    continue
+                req = slot["req"]
+                deadline = float(
+                    getattr(req, "deadline", 0.0)
+                    or slot.get("deadline") or 0.0)
+                if deadline > 0.0 and now >= deadline:
+                    self._slots.pop(key, None)
+                    slot["decision"] = "deny"
+                    slot["message"] = DENIED_MESSAGE
+                    expired.append(slot)
             ordered = sorted(
                 self._slots.values(), key=lambda s: s["req"].created_at
             )
-            return [s["req"].to_dict() for s in ordered]
+            out = [s["req"].to_dict() for s in ordered]
+        for slot in expired:
+            req = slot["req"]
+            self._resolve_durable(
+                req.request_id, "deny", "timeout", explicit=True)
+            self._emit(
+                "permission_decision",
+                session_id=self.session_id,
+                request_id=req.request_id,
+                category=req.category,
+                key=req.key,
+                decision="deny",
+                reason="timeout",
+            )
+        return out
 
     def deny_all(self, reason: str = "session closed") -> int:
         """Deny and release every pending request in this session."""
         with self._lock:
-            slots = list(self._slots.values())
+            preserve = self._preserve_pending
+            items = list(self._slots.items())
             self._slots.clear()
-        for slot in slots:
+        slots = [slot for _key, slot in items]
+        for _key, slot in items:
             slot["decision"] = "deny"
             slot["message"] = DENIED_MESSAGE
             slot["event"].set()
+            if not preserve:
+                req = slot.get("req")
+                if req is not None:
+                    self._resolve_durable(
+                        req.request_id, "deny",
+                        str(reason or "session closed"))
         if slots:
             self._emit(
                 "permission_decision",
@@ -1690,6 +2009,14 @@ def request_permission(category: str, action_summary: str, detail: str = "",
             "always_allow_block_reason": str(always_allow_block_reason or ""),
             "service_ports": _ports,
             "service_cli": str(service_cli or "")}
+    # Central protected-target decision: refuse protected host paths outright
+    # before dispatching to a session broker or the legacy interactive hook,
+    # so no approval tier (once/session/always) can ever prompt for them.
+    if cat == CAT_EXTERNAL_WRITE:
+        refusal = protected_host_write_refusal(
+            info.get("target_path"), info.get("key"), verb="write")
+        if refusal:
+            return False, refusal
     sess = session_ctx.current_session()
     if sess is not None and sess.permission_broker is not None:
         try:
@@ -2071,6 +2398,54 @@ def is_host_denylisted(path) -> tuple[bool, str]:
                 if prefix in dirs:
                     return True, "credential / keychain / critical system directory"
     return False, ""
+
+
+def protected_host_target(path) -> tuple[bool, str]:
+    """Centralized protected-target decision for host writes.
+
+    Returns ``(blocked, reason)`` for a target the model may never write
+    (shell startup profiles like ``~/.bashrc``, credential/keychain stores,
+    critical system paths, and overly broad roots). This is the single
+    decision used before prompting, granting, or persisting any write
+    authorization, so a protected host target is refused outright rather than
+    being eligible for a one-time, session, or Always-Allow approval.
+    """
+    raw = str(path or "").strip().strip("`\"'")
+    if not raw:
+        return False, ""
+    blocked, reason = is_host_denylisted(raw)
+    if blocked:
+        return True, reason
+    # `is_host_denylisted` covers the usual broad roots; keep the broad-root
+    # decision inside the same centralized helper for defense in depth.
+    try:
+        if is_overly_broad_root(Path(raw).expanduser()):
+            return True, "overly broad target"
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return False, ""
+
+
+def protected_host_write_refusal(
+    target, *extra_targets, verb: str = "write",
+) -> str:
+    """Canonical outright refusal for a protected host write target, or ``""``.
+
+    Checks every supplied spelling (for example a resolved target plus the raw
+    user/model spelling, or a request's ``target_path`` plus its grant key).
+    The decision is made BEFORE any interactive prompt, cached grant, or new
+    grant is considered: protected host paths can never be approved.
+    """
+    for candidate in (target, *extra_targets):
+        blocked, reason = protected_host_target(candidate)
+        if blocked:
+            return (
+                f"ERROR: refusing {verb} to a protected system path "
+                f"({reason or 'protected host path'}). Protected host paths "
+                "are refused outright and can never be approved, granted, or "
+                "Always-Allowed."
+            )
+    return ""
 
 
 def is_external_always_allow_blocked(path) -> tuple[bool, str]:

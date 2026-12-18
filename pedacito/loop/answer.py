@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 import sys
@@ -785,6 +786,323 @@ def answer_inner(agent, task: str, gathered: str, stream: bool,
 
 # ------------------------------------------------- verify before applying
 # ----------------------------------------- incremental edit microloop
+_CLI_TASK_RE = re.compile(
+    r"\b(?:cli|command[- ]line|argv|argparse|subcommand|"
+    r"console[- ]?script)\b|"
+    r"\bexecutable\s+(?:cli|command|script|program|tool)\b", re.IGNORECASE)
+_CLI_ACTION_RE = re.compile(
+    r"\b(?:run|invoke|execute|prints?|outputs?|displays?|accepts?|flag|"
+    r"option|help|usage|exits?|returns?)\b", re.IGNORECASE)
+_CLI_FLAG_RE = re.compile(r"(?<![\w-])--[A-Za-z][A-Za-z0-9_-]*")
+_CLI_LITERAL_RE = re.compile(
+    r"(?:prints?|outputs?|displays?|writes?|echoes?)\s+"
+    r"(?:exactly\s+|the\s+text\s+|the\s+line\s+)?"
+    r"[`'\"]([^`'\"\n]{1,120})[`'\"]", re.IGNORECASE)
+_CLI_MARKER_RE = re.compile(
+    r"if\s+__name__\s*==\s*['\"]__main__['\"]|ArgumentParser|"
+    r"\bargparse\b|\bclick\.|\btyper\.|sys\.argv|def\s+main\s*\(",
+    re.IGNORECASE)
+
+
+def task_requests_cli_behavior(task: str) -> bool:
+    """True when the task explicitly asks for executable CLI behavior."""
+    text = str(task or "")
+    if not text.strip():
+        return False
+    if _CLI_TASK_RE.search(text):
+        return True
+    if _CLI_FLAG_RE.search(text) and _CLI_ACTION_RE.search(text):
+        return True
+    return bool(re.search(
+        r"\b(?:python(?:\d+(?:\.\d+)?)?|node)\s+[\w./\\-]+\.[A-Za-z0-9]+",
+        text))
+
+
+def _cli_parse_command(raw: str):
+    """(argv, script_token) for one command string, or None."""
+    text = str(raw or "").strip().strip("`'\"")
+    text = re.sub(r"^\s*(?:\$|>|Command\s*:|Run\s*:)\s*", "", text,
+                  flags=re.IGNORECASE)
+    text = text.strip().rstrip(".,;:")
+    if not text or any(tok in text for tok in ("<", ">", "{", "}", "...",
+                                               "…")):
+        return None
+    try:
+        from .. import proc as proc_mod
+        argv = proc_mod.split_command(text)
+    except Exception:
+        return None
+    if not argv:
+        return None
+    # Strip sentence punctuation that clung to the final argument.
+    while argv and argv[-1].endswith((".", ",", ";")):
+        argv[-1] = argv[-1].rstrip(".,;")
+        if not argv[-1]:
+            argv.pop()
+    if not argv:
+        return None
+    first = Path(argv[0]).name.lower()
+    is_python = bool(re.fullmatch(r"python(?:\d+(?:\.\d+)?)?(?:\.exe)?",
+                                  first))
+    if is_python:
+        if len(argv) < 2 or argv[1].startswith("-"):
+            return None
+        script = argv[1]
+        if not re.search(r"\.[A-Za-z0-9]{1,8}$", script):
+            return None
+        argv = [sys.executable, *argv[1:]]
+    elif first in ("node", "nodejs"):
+        if len(argv) < 2 or argv[1].startswith("-"):
+            return None
+        script = argv[1]
+        if not re.search(r"\.[A-Za-z0-9]{1,8}$", script):
+            return None
+    elif re.search(r"\.(?:py|pyw|js|mjs|cjs|sh)$", argv[0], re.IGNORECASE):
+        script = argv[0]
+        if script.lower().endswith((".py", ".pyw")):
+            argv = [sys.executable, *argv]
+        elif script.lower().endswith((".js", ".mjs", ".cjs")):
+            argv = ["node", *argv]
+        elif script.lower().endswith(".sh"):
+            argv = ["bash", *argv]
+    else:
+        return None
+    # A shell metacharacter or a prose word glued into the command means
+    # this was an illustrative phrase, not a runnable invocation.
+    if any(tok in ("&&", "||", "|", ";", ">", "<") for tok in argv):
+        return None
+    return argv, script
+
+
+def _cli_commands_from_task(task: str) -> list[tuple[list[str], str]]:
+    """Explicit CLI invocations named in the task, deduplicated in order."""
+    text = str(task or "")
+    if not text:
+        return []
+    raw_candidates: list[str] = []
+    for m in re.finditer(r"`([^`\n]{1,240})`", text):
+        raw_candidates.append(m.group(1))
+    for m in re.finditer(
+            r"(?im)^\s*(?:Command|Run|Invoke|Executable)\s*:\s*([^\n]{1,240})$",
+            text):
+        raw_candidates.append(m.group(1))
+    for m in re.finditer(
+            r"(?<![\w./-])((?:python(?:\d+(?:\.\d+)?)?|node)\s+"
+            r"[^\s`\"']+\.[A-Za-z0-9]+[^\n`'\"]*)", text):
+        raw = m.group(1)
+        raw = re.split(
+            r"\s+(?=(?:prints?|outputs?|displays?|returns?|should|must|so|"
+            r"and|with|when|from|to)\b)", raw, maxsplit=1,
+            flags=re.IGNORECASE)[0]
+        raw_candidates.append(raw)
+    out: list[tuple[list[str], str]] = []
+    seen: set[tuple[str, ...]] = set()
+    for raw in raw_candidates:
+        parsed = _cli_parse_command(raw)
+        if parsed is None:
+            continue
+        argv, script = parsed
+        key = tuple(argv)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((argv, script))
+        if len(out) >= 4:
+            break
+    return out
+
+
+def _cli_expected_literals(task: str) -> list[str]:
+    out: list[str] = []
+    for m in _CLI_LITERAL_RE.finditer(str(task or "")):
+        lit = m.group(1).strip()
+        if not lit or lit in out:
+            continue
+        if re.search(r"\.(?:py|js|mjs|cjs)\b", lit):
+            continue
+        out.append(lit)
+        if len(out) >= 3:
+            break
+    return out
+
+
+def _read_cli_text(root: Path, rel: str, after_by_file: dict | None) -> str:
+    if after_by_file:
+        for key, text in after_by_file.items():
+            if _same_rel(str(key), rel):
+                return str(text or "")
+    try:
+        path = Path(root) / rel
+        if path.is_file():
+            return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        pass
+    return ""
+
+
+def _cli_script_rel(root: Path, script: str) -> str:
+    raw = str(script or "").strip().strip("`'\"")
+    if not raw:
+        return ""
+    try:
+        p = Path(raw).expanduser()
+        if p.is_absolute():
+            p = p.resolve()
+            try:
+                return p.relative_to(Path(root).resolve()).as_posix()
+            except ValueError:
+                return ""
+        return fileio.normalise_rel(raw)
+    except (OSError, ValueError):
+        return ""
+
+
+def cli_target_files(root: Path, task: str, files,
+                     after_by_file: dict | None = None) -> list[str]:
+    """Project files that carry the CLI behavior the task requested."""
+    if not task_requests_cli_behavior(task):
+        return []
+    wanted = {fileio.path_key(str(f)) for f in (files or ()) if str(f)}
+    explicit = {_cli_script_rel(root, s)
+                for _argv, s in _cli_commands_from_task(task)}
+    explicit = {r for r in explicit if r}
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in list(files or ()) + sorted(explicit):
+        rel = fileio.normalise_rel(str(raw or ""))
+        if not rel or fileio.path_key(rel) in seen:
+            continue
+        try:
+            if not _same_rel(rel, raw):
+                continue
+        except Exception:
+            pass
+        in_files = fileio.path_key(rel) in wanted
+        is_explicit = any(_same_rel(rel, e) for e in explicit)
+        if is_explicit and not in_files:
+            continue
+        text = _read_cli_text(root, rel, after_by_file)
+        if not text:
+            continue
+        if is_explicit or _CLI_MARKER_RE.search(text):
+            out.append(rel)
+            seen.add(fileio.path_key(rel))
+        if len(out) >= 4:
+            break
+    return out
+
+
+def validate_requested_cli_behavior(root, task: str, files,
+                                    *, cfg=None,
+                                    after_by_file: dict | None = None,
+                                    run_root=None) -> list[tuple[str, str]]:
+    """Execute the CLI behavior a task explicitly requests; concrete
+    failures feed the repair loop. Returns [(file, problem), ...]."""
+    if not task_requests_cli_behavior(task):
+        return []
+    if bool(getattr(cfg, "safe_mode", False)):
+        return []
+    root = Path(root)
+    run_base = Path(run_root or root)
+    files_set = {fileio.normalise_rel(str(f or "")) for f in (files or ())
+                 if str(f or "")}
+    if after_by_file:
+        for key in after_by_file:
+            rel = fileio.normalise_rel(str(key or ""))
+            if rel:
+                files_set.add(rel)
+    if not files_set:
+        return []
+    raw_commands = _cli_commands_from_task(task)
+    commands: list[tuple[list[str], str, bool]] = []
+    for argv, script in raw_commands:
+        rel = _cli_script_rel(root, script)
+        if not rel or not any(_same_rel(rel, f) for f in files_set):
+            continue
+        if not (run_base / rel).is_file():
+            return [(rel, f"requested CLI behavior failed: CLI script "
+                          f"`{rel}` does not exist after the edit")]
+        commands.append((argv, rel, False))
+        if len(commands) >= 2:
+            break
+    target_files = cli_target_files(root, task, sorted(files_set),
+                                    after_by_file=after_by_file)
+    fallback_help = False
+    if not commands:
+        fallback_help = True
+        for rel in target_files[:2]:
+            if not (run_base / rel).is_file():
+                continue
+            low = rel.lower()
+            if low.endswith((".py", ".pyw")):
+                commands.append(([sys.executable, rel, "--help"], rel, True))
+            elif low.endswith((".js", ".mjs", ".cjs")):
+                commands.append((["node", rel, "--help"], rel, True))
+            elif low.endswith(".sh"):
+                commands.append((["bash", rel, "--help"], rel, True))
+    if not commands:
+        return []
+    literals = _cli_expected_literals(task) if not fallback_help else []
+    requested_flags = sorted(set(_CLI_FLAG_RE.findall(str(task or ""))))
+    try:
+        from .. import runner
+        from .. import safety
+    except Exception:
+        return []
+    findings: list[tuple[str, str]] = []
+    for argv, rel, is_help in commands:
+        try:
+            res = runner.run_project_command(run_base, argv, timeout=8)
+        except Exception as exc:
+            findings.append((
+                rel, f"requested CLI behavior failed for `{rel}`: "
+                     f"{type(exc).__name__}: {str(exc)[:240]}"))
+            continue
+        out = "\n".join(str(res.get(k) or "")
+                        for k in ("stdout", "stderr")).strip()
+        display = str(res.get("command") or " ".join(argv))
+        reasons: list[str] = []
+        if not res.get("ok"):
+            code = res.get("exit_code", "?")
+            reasons.append(f"command `{display}` exited {code}")
+            tb = str(res.get("traceback_summary") or "").strip()
+            if tb:
+                reasons.append(tb[:900])
+            concrete: list[str] = []
+            for ln in out.splitlines():
+                if re.search(
+                        r"(?i)\b(?:traceback|nameerror|f821|unreachable|"
+                        r"undefined name|attributeerror|typeerror|importerror|"
+                        r"modulenotfounderror|error:|failed|invalid choice|"
+                        r"unrecognized arguments|usage:)\b", ln):
+                    if ln.strip() and ln.strip() not in concrete:
+                        concrete.append(ln.strip()[:240])
+            tail = [ln for ln in out.splitlines() if ln.strip()][-10:]
+            for ln in tail:
+                if ln.strip() not in concrete:
+                    concrete.append(ln.strip()[:240])
+            if concrete:
+                reasons.append("concrete output:\n" + "\n".join(
+                    concrete[:16]))
+        else:
+            for lit in literals:
+                if lit not in out:
+                    reasons.append(
+                        f"output did not contain the requested text {lit!r}")
+            if is_help and fallback_help and requested_flags:
+                missing = [f for f in requested_flags if f not in out]
+                if missing:
+                    reasons.append(
+                        "`--help` output does not mention requested "
+                        "option(s): " + ", ".join(missing[:8]))
+        if reasons:
+            msg = (f"requested CLI behavior failed for `{rel}`: "
+                   + "; ".join(reasons))
+            msg = safety.redact(msg)[:1800]
+            findings.append((rel, msg))
+    return findings
+
+
 def incremental_eligible(agent, task: str) -> bool:
     """True when this task is multi-hunk/multi-file enough to use the
     symbol-anchored microloop. Single-target edits keep the ordinary
@@ -1058,6 +1376,211 @@ def top_level_names(agent, rel: str) -> set:
             names.add(q.rsplit(".", 1)[-1])
     return names
 
+def _incremental_reply_problem(agent, reply: str, rel: str,
+                               symbol: str) -> tuple[str, str]:
+    """Deterministic classification of a missing/malformed edit reply.
+
+    Returns ``("ok", "")`` when the reply carries a block for ``rel``;
+    otherwise ``(kind, detail)`` with kind one of ``prose_only``,
+    ``malformed``, ``wrong_target`` or ``empty``. Sorting malformed reports
+    keeps a replayed transcript's diagnostic identical across runs."""
+    check_reply = _without_generated_asset_blocks(agent, reply)
+    parsed = _svc.parse_edits(check_reply)
+    mine = [b for b in parsed if _same_rel(b.file, rel)]
+    others = [b for b in parsed if not _same_rel(b.file, rel)]
+    malformed = sorted(
+        dict.fromkeys(malformed_blocks(check_reply, len(parsed))))
+    if mine:
+        if malformed:
+            bad = [m for m in malformed if _same_rel(m[0], rel)] or malformed
+            return "malformed", f"{bad[0][0]}: {bad[0][1]}"
+        return "ok", ""
+    if malformed:
+        bad = [m for m in malformed if _same_rel(m[0], rel)] or malformed
+        return "malformed", f"{bad[0][0]}: {bad[0][1]}"
+    if others:
+        got = ", ".join(sorted({b.file for b in others}))
+        return "wrong_target", got
+    if str(reply or "").strip():
+        snippet = " ".join(str(reply).split())[:180]
+        return "prose_only", snippet
+    return "empty", ""
+
+
+def _incremental_diagnostic_findings(agent, results,
+                                     existing=()) -> list:
+    """Concrete post-edit diagnostics over dry-applied Python buffers.
+
+    This adds the static findings verify.check does not produce: unreachable
+    statements (e.g. a duplicate return left after the fixed return) and,
+    when the configured static gate is off or missed it, undefined-name
+    (F821 / runtime NameError) lines. Each is a real error finding fed into
+    the bounded correction prompt, never a silent accept."""
+    from ..verify import Finding
+    out: list = []
+    existing_low = "\n".join(
+        str(getattr(f, "message", "") or f) for f in (existing or ())).lower()
+    for r in results or ():
+        if not getattr(r, "ok", False) or not getattr(r, "file", ""):
+            continue
+        rel = str(r.file)
+        if not rel.lower().endswith((".py", ".pyw")):
+            continue
+        after = getattr(r, "after", None)
+        if after is None:
+            continue
+        before = getattr(r, "before", None) or ""
+        try:
+            tree_after = ast.parse(after)
+            tree_before = ast.parse(before)
+        except (SyntaxError, ValueError):
+            continue
+        new_msgs: list[str] = []
+        try:
+            r_u = diagnostics_mod.unreachable_statements(tree_after, rel)
+            b_u = diagnostics_mod.unreachable_statements(tree_before, rel)
+            new_msgs.extend(
+                diagnostics_mod.new_findings({rel: b_u},
+                                              {rel: r_u}).get(rel, []))
+        except Exception:
+            pass
+        undef_fn = getattr(diagnostics_mod, "_undefined_names", None)
+        if callable(undef_fn):
+            try:
+                r_d = undef_fn(tree_after, rel)
+                b_d = undef_fn(tree_before, rel)
+                undef_new = diagnostics_mod.new_findings(
+                    {rel: b_d}, {rel: r_d}).get(rel, [])
+                if undef_new and not (
+                        "f821" in existing_low
+                        or "undefined name" in existing_low):
+                    new_msgs.extend(undef_new)
+            except Exception:
+                pass
+        if not new_msgs:
+            continue
+        uniq: list[str] = []
+        for msg in new_msgs:
+            if msg not in uniq:
+                uniq.append(msg)
+        m = re.search(r":(\d+):", uniq[0])
+        line = int(m.group(1)) if m else 0
+        has_unreachable = any("unreachable" in x.lower() for x in uniq)
+        has_undef = any("undefined name" in x.lower() or "f821" in x.lower()
+                        for x in uniq)
+        intro = []
+        if has_undef:
+            intro.append(
+                "undefined name(s) -- an F821 static error that becomes a "
+                "runtime NameError; import or define every name at the "
+                "point it is used")
+        if has_unreachable:
+            intro.append(
+                "unreachable statement after return/raise (for example a "
+                "leftover duplicate return); remove the unreachable code")
+        out.append(Finding(
+            "static", "error", rel,
+            ("this edit introduces concrete verification failures: "
+             + "; ".join(intro) + ":\n"
+             + "\n".join(f"- {x}" for x in uniq[:12])),
+            line=line))
+    return out
+
+
+def incremental_correction_prompt(rel: str, symbol: str, *, task: str = "",
+                                  intended_change: str = "",
+                                  problems: str = "",
+                                  findings_text: str = "",
+                                  source: str = "",
+                                  fresh_source: bool = True) -> str:
+    """Bounded, target-specific correction prompt for a rejected hunk."""
+    name = f"{rel}:{symbol or '(file)'}"
+    header = f"--- FILE: {rel}"
+    if symbol:
+        header += f" SYMBOL {symbol}"
+    if symbol:
+        example = (
+            f"{header}\n<<<<<<< SEARCH\n=======\n"
+            f"...the complete new {symbol}...\n>>>>>>> REPLACE")
+    else:
+        example = (
+            f"{header}\n<<<<<<< SEARCH\n"
+            f"...exact current lines from {rel}...\n=======\n"
+            f"...the replacement lines...\n>>>>>>> REPLACE")
+    detail = "\n".join(x for x in (
+        str(problems or "").strip(),
+        str(findings_text or "").strip()) if x).strip()
+    notes: list[str] = []
+    low = detail.lower()
+    if ("f821" in low or "undefined name" in low
+            or "nameerror" in low or "name '{" in low):
+        notes.append(
+            "Undefined names are runtime NameErrors too: import or define "
+            "the missing name at the point it is used.")
+    if "unreachable" in low or "duplicate return" in low:
+        notes.append(
+            "Remove the unreachable duplicate return/statement after the "
+            "earlier return.")
+    src_block = ""
+    if str(source or "").strip():
+        label = ("CURRENT TARGET CONTENT (re-read from disk before this "
+                 "retry; quote exactly from here):"
+                 if fresh_source else
+                 "CURRENT TARGET CONTENT (from disk; quote exactly from "
+                 "here):")
+        src_block = f"\n\n{label}\n{source}"
+    missing = detail or ("the reply did not contain a usable edit block "
+                         "for this target")
+    text = (
+        f"THE HUNK FOR {name} WAS REJECTED before writing:\n"
+        f"{missing}\n\n"
+        f"TARGET: file={rel} symbol={symbol or '(whole file)'}\n"
+        f"intended change: {intended_change or task}\n"
+        "Expected edit representation: EXACTLY ONE search/replace block for "
+        "THIS target only (no prose-only reply and no other file). Emit it "
+        f"like this:\n{example}\n"
+        + ("\n".join(notes) + "\n" if notes else "")
+        + "Copy SEARCH text exactly from the current source below, or use "
+          "the SYMBOL anchor with an EMPTY SEARCH and the full new "
+          "definition. No other text."
+        + src_block)
+    return text[:12000]
+
+
+def _refresh_incremental_target(agent, intent: dict, rel: str, symbol: str,
+                                start: int, end: int) -> tuple[str, str, int, int]:
+    """Re-resolve and re-read the target from disk before a retry.
+
+    An earlier mutation (a gather write, another target in the batch, or a
+    hunk that already landed) can move lines or change the target's bytes.
+    Reading the current bytes again keeps the correction prompt grounded in
+    the real file instead of the stale first snapshot."""
+    try:
+        from .. import index as index_mod
+        path = agent.index.root / rel
+        if path.is_file():
+            index_mod.reindex_file(agent.index, rel, agent.cfg, save=False)
+    except Exception:
+        pass
+    try:
+        fresh, failure = agent._resolve_edit_intent(intent)
+        if fresh is not None and _same_rel(fresh.get("file", ""), rel):
+            start = fresh.get("start", start)
+            end = fresh.get("end", end)
+            symbol = fresh.get("symbol", symbol) or symbol
+    except Exception:
+        pass
+    try:
+        source = (agent._fetch_exact_span(rel, start, end)
+                  if end >= start else "")
+    except Exception:
+        source = ""
+    if not source:
+        source = (f"{rel} lines {start}-{end}: (this file does not "
+                  "exist yet; the REPLACE body is its full contents)")
+    return source, symbol, start, end
+
+
 def check_incremental_hunk(agent, task: str, gathered: str, rel: str,
                             symbol: str, reply: str):
     """Dry-apply ONE target's hunks, then run verify.py and the AST gate.
@@ -1071,15 +1594,28 @@ def check_incremental_hunk(agent, task: str, gathered: str, rel: str,
     # B8: a confirmation block for an image this run already generated is not
     # part of this hunk's edit set (it would otherwise read as another file).
     check_reply = _without_generated_asset_blocks(agent, reply)
+    shape, shape_detail = _incremental_reply_problem(
+        agent, reply, rel, symbol)
+    if shape == "malformed":
+        return [Result(
+            False, rel,
+            f"incremental edit for {rel}:{symbol or '(file)'} contained a "
+            f"malformed edit block: {shape_detail}")], []
     parsed = _svc.parse_edits(check_reply)
     mine = [b for b in parsed if _same_rel(b.file, rel)]
     others = [b for b in parsed if not _same_rel(b.file, rel)]
     if not mine:
+        if shape == "prose_only":
+            return [Result(
+                False, rel,
+                f"incremental edit for {rel}:{symbol or '(file)'} contained "
+                f"no edit block (prose-only reply: {shape_detail!r}); expected "
+                "exactly one search/replace block for this target")], []
         got = ", ".join(sorted({b.file for b in parsed})) or "none"
         return [Result(
             False, rel,
-            f"incremental edit must contain at least one block for "
-            f"{rel}:{symbol or '(file)'}; got blocks for: {got}")], []
+            f"incremental edit for {rel}:{symbol or '(file)'} must contain "
+            f"at least one search/replace block; got blocks for: {got}")], []
     if others:
         return [Result(
             False, rel,
@@ -1132,6 +1668,9 @@ def check_incremental_hunk(agent, task: str, gathered: str, rel: str,
     findings = syntax + [
         f for f in verify_mod.check(agent, task, check_reply, results, gathered)
         if getattr(f, "kind", "") not in ("syntax", "coverage")]
+    findings += _incremental_diagnostic_findings(
+        agent, results, existing=findings)
+    findings = verify_mod.dedupe_findings(findings)
     return results, findings
 
 def incremental_receipt(rel: str, symbol: str, ok: bool,
@@ -1403,6 +1942,7 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
     full_answer = max(512, int(getattr(agent.cfg, "max_tokens_answer",
                                        40000) or 40000))
     total = len(intents)
+    cli_requested = task_requests_cli_behavior(task)
     # BUG-007 / WP-8512: negative file constraints from the task forbid editing
     # pre-existing files (a blanket rule) or named deny paths. Refused before
     # any hunk is prompted for or written; `created_keys` grows with each file
@@ -1571,8 +2111,10 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                 from .. import index as index_mod
                 rel_key = fileio.path_key(rel, root=agent.index.root)
                 pre_names = agent._top_level_names(rel)
+                target_path = agent.index.root / rel
+                existed_before = target_path.is_file()
                 try:
-                    pre_bytes = (agent.index.root / rel).read_bytes()
+                    pre_bytes = target_path.read_bytes()
                 except OSError:
                     pre_bytes = None
                 applied = agent._apply_once(reply, False, backup_dir,
@@ -1585,14 +2127,14 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                         pass
                     post_names = agent._top_level_names(rel)
                     lost = appended.get(rel_key, set()) - post_names
+                    cli_failed = False
                     if lost:
                         # This hunk removed definitions an earlier whole-
                         # file hunk appended. Restore the pre-hunk file and
                         # reject so the retry keeps them intact.
                         if pre_bytes is not None:
                             try:
-                                fileio.write_bytes(agent.index.root / rel,
-                                                   pre_bytes)
+                                fileio.write_bytes(target_path, pre_bytes)
                                 index_mod.reindex_file(agent.index, rel,
                                                        agent.cfg, save=False)
                             except Exception:
@@ -1606,13 +2148,53 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                         hunk_findings = []
                         errors = []
                     else:
-                        if not symbol:
-                            added = post_names - pre_names
-                            if added:
-                                appended[rel_key] = \
-                                    appended.get(rel_key, set()) | added
-                        accepted = (applied, hunk_findings, reply, attempt)
-                        break
+                        if cli_requested:
+                            rel_cli = cli_target_files(
+                                agent.index.root, task, [rel])
+                            should_check = bool(rel_cli) or n == total
+                            if should_check:
+                                changed = sorted({
+                                    r.file for r in (*results_all, *applied)
+                                    if getattr(r, "ok", False)
+                                    and getattr(r, "file", "")} | {rel})
+                                cli_problems = validate_requested_cli_behavior(
+                                    agent.index.root, task, changed,
+                                    cfg=agent.cfg)
+                                if cli_problems:
+                                    cli_failed = True
+                                    if existed_before and pre_bytes is not None:
+                                        try:
+                                            fileio.write_bytes(target_path,
+                                                               pre_bytes)
+                                            index_mod.reindex_file(
+                                                agent.index, rel,
+                                                agent.cfg, save=False)
+                                        except Exception:
+                                            pass
+                                    elif not existed_before:
+                                        try:
+                                            if target_path.exists():
+                                                target_path.unlink()
+                                            agent.index.forget(rel)
+                                        except Exception:
+                                            pass
+                                    msg = "\n".join(
+                                        f"{f}: {m}"
+                                        for f, m in cli_problems)
+                                    hunk_results = [Result(False, rel, msg)]
+                                    hunk_findings = [
+                                        verify_mod.Finding("cli", "error",
+                                                           f, m)
+                                        for f, m in cli_problems]
+                                    errors = hunk_findings
+                        if not cli_failed:
+                            if not symbol:
+                                added = post_names - pre_names
+                                if added:
+                                    appended[rel_key] = \
+                                        appended.get(rel_key, set()) | added
+                            accepted = (applied, hunk_findings, reply, attempt)
+                            break
                 else:
                     hunk_results = applied or hunk_results
                     errors = []
@@ -1639,18 +2221,24 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
             last_noop_sig = noop_sig
             if attempt + 1 >= attempts:
                 break
-            problems = verify_mod.render(errors) or "\n".join(
+            result_problems = "\n".join(
                 f"- {r.file}: {r.message}" for r in hunk_results
                 if not getattr(r, "ok", False))
+            rendered = verify_mod.render(errors)
+            problems = "\n".join(
+                x for x in (result_problems, rendered) if x).strip()
             last_reason = (problems or "").strip().split("\n")[0][:180]
+            # Re-read the current target before the retry: an earlier
+            # mutation may already have landed or shifted the lines the
+            # next block must quote.
+            source, symbol, start, end = _refresh_incremental_target(
+                agent, intent, rel, symbol, start, end)
+            correction = incremental_correction_prompt(
+                rel, symbol, task=task,
+                intended_change=target.get("intended_change") or "",
+                problems=problems, source=source, fresh_source=True)
             msgs.append({"role": "assistant", "content": reply})
-            msgs.append({"role": "user", "content":
-                f"THE HUNK FOR {rel}:{symbol or '(file)'} WAS REJECTED "
-                f"before writing:\n{problems}\n\n"
-                "Re-emit EXACTLY ONE corrected search/replace block for "
-                "this same target. Copy SEARCH text exactly from the "
-                "source shown above, or use the SYMBOL anchor with an "
-                "EMPTY SEARCH and the full new definition. No other text."})
+            msgs.append({"role": "user", "content": correction})
         if accepted:
             applied, hunk_findings, _reply, attempt = accepted
             results_all.extend(applied)
@@ -1701,8 +2289,9 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                 print(f"  [incremental {n}/{total}: {rel}:{symbol or '(file)'}"
                       f" not applied -- {(reason or 'rejected')[:120]}]",
                       file=sys.stderr)
+    from .. import verify as verify_mod
     tracker = getattr(agent, "requirements", None)
-    if tracker is not None and getattr(tracker, "task", "") == task:
+    if verify_mod.tracker_matches_task(tracker, task):
         tracker.observe_edit(results_all)
         if results_all and all(getattr(r, "ok", False)
                                for r in results_all):
@@ -2086,6 +2675,9 @@ def preflight(agent, task: str, reply: str, gathered: str = "",
                       "already satisfied]", file=sys.stderr)
         results = agent._apply_once(check_reply, dry_run=True)
         findings = verify_mod.check(agent, task, check_reply, results, gathered)
+        findings += _incremental_diagnostic_findings(
+            agent, results, existing=findings)
+        findings = verify_mod.dedupe_findings(findings)
         if mode == "full" and round_ == 0 and not any(
                 f.severity == "error" for f in findings):
             findings += agent._model_verify(task, check_reply, gathered)
@@ -2131,7 +2723,7 @@ def preflight(agent, task: str, reply: str, gathered: str = "",
                       "after retry; the stub will NOT be written]",
                       file=sys.stderr)
     tracker = getattr(agent, "requirements", None)
-    if tracker is not None and getattr(tracker, "task", "") == task:
+    if verify_mod.tracker_matches_task(tracker, task):
         tracker.observe_edit(results)
     if verbose:
         for f in findings:
@@ -3292,7 +3884,8 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
     # against their pre-edit baseline, so only problems the edits
     # introduced are fed back. Runs last: the loops above are about
     # applying blocks at all, this one is about what they did.
-    if post_check:
+    cli_requested = task_requests_cli_behavior(task)
+    if post_check or (cli_requested and not dry_run):
         for _round in range(max(0, int(repair_rounds or 0))):
             if agent._task_budget_exceeded("post-edit check"):
                 break
@@ -3300,12 +3893,21 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                               for r in results if r.ok and r.file})
             if not changed:
                 break
-            try:
-                current = diagnostics_mod.quick_findings(agent.index.root,
-                                                         changed)
-            except Exception:
-                break
-            found = diagnostics_mod.new_findings(baseline, current)
+            found: dict[str, list[str]] = {}
+            if post_check:
+                try:
+                    current = diagnostics_mod.quick_findings(
+                        agent.index.root, changed)
+                except Exception:
+                    current = {}
+                found = diagnostics_mod.new_findings(baseline, current)
+            if cli_requested and not dry_run:
+                for rel_f, msg_f in validate_requested_cli_behavior(
+                        agent.index.root, task, changed, cfg=agent.cfg):
+                    rel_f = fileio.normalise_rel(rel_f) or changed[0]
+                    bucket = found.setdefault(rel_f, [])
+                    if msg_f not in bucket:
+                        bucket.append(msg_f)
             if hasattr(agent, "bind_active_diagnostics"):
                 agent.bind_active_diagnostics(found or {})
             else:
@@ -3323,9 +3925,9 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                 {"role": "system", "content": agent._answer_sys()},
                 {"role": "user", "content":
                     f"TASK\n{task}\n\n"
-                    "Your edits applied, but a quick lint of the "
-                    "changed files reports NEW problems they "
-                    "introduced:\n"
+                    "Your edits applied, but a quick lint / executable "
+                    "behavior check of the changed files reports NEW "
+                    "problems they introduced:\n"
                     f"{diagnostics_mod.render_findings(found)}\n\n"
                     + (f"{ledger}\n\n" if ledger else "")
                     + "SOURCE (current contents around each finding)\n\n"
@@ -3389,8 +3991,9 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                                            save=False)
                 except Exception:
                     pass
+    from .. import verify as verify_mod
     tracker = getattr(agent, "requirements", None)
-    if tracker is not None and task and getattr(tracker, "task", "") == task:
+    if task and verify_mod.tracker_matches_task(tracker, task):
         tracker.observe_edit(results)
         if not dry_run and not any(not r.ok for r in results):
             tracker.observe_verified(

@@ -566,6 +566,7 @@ def test_workflows_use_node24_native_github_actions():
     minimum = {
         "actions/checkout": 5,
         "actions/setup-python": 6,
+        "actions/cache": 5,
         "actions/attest-build-provenance": 4,
     }
     found = set()
@@ -573,6 +574,7 @@ def test_workflows_use_node24_native_github_actions():
         text = wf.read_text(encoding="utf-8")
         assert "actions/checkout@v4" not in text
         assert "actions/setup-python@v5" not in text
+        assert "actions/cache@v4" not in text
         assert "actions/attest-build-provenance@v2" not in text
         for action, major in re.findall(
                 r"uses:\s*(actions/[A-Za-z0-9_.-]+)@v(\d+)", text):

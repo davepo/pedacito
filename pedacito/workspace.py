@@ -27,7 +27,7 @@ import threading
 import time
 import uuid
 import weakref
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -543,6 +543,15 @@ def _is_inside(path: Path, root: Path) -> bool:
         return False
 
 
+def _suppress_undo_effect_capture():
+    """A backup restore/delete-created is a reversal, not a new accepted edit."""
+    try:
+        from .checkpoints import _suppress_effect_capture
+        return _suppress_effect_capture()
+    except Exception:
+        return nullcontext()
+
+
 def delete_created(root: Path, snapshot: Path, dry_run: bool = False) -> list[str]:
     """Remove the files the snapshot's run created (and directories left
     empty by that). Returns the relative paths removed (or that would be)."""
@@ -550,29 +559,28 @@ def delete_created(root: Path, snapshot: Path, dry_run: bool = False) -> list[st
     gone = created_files(root, snapshot)
     if dry_run:
         return gone
-    for rel in gone:
-        p = root / rel
-        try:
-            p.unlink()
-        except OSError:
-            continue
-        parent = p.parent
-        while parent != root and _is_inside(parent, root):
+    with _suppress_undo_effect_capture():
+        for rel in gone:
+            p = root / rel
             try:
-                parent.rmdir()            # only succeeds when empty
+                p.unlink()
             except OSError:
-                break
-            parent = parent.parent
+                continue
+            parent = p.parent
+            while parent != root and _is_inside(parent, root):
+                try:
+                    parent.rmdir()            # only succeeds when empty
+                except OSError:
+                    break
+                parent = parent.parent
     return gone
 
 
-def restore(root: Path, snapshot: Path, dry_run: bool = False) -> list[str]:
-    """Copy every file in a backup snapshot back over the working tree
-    byte-for-byte. Returns the relative paths restored (or that would be, if
-    `dry_run`). Files created since the snapshot have no copy in it and are
-    left in place unless the caller also runs `delete_created`."""
+def _restore_candidates(root: Path, snapshot: Path) -> list[tuple[str, Path, Path]]:
+    """Non-mutating list of (rel, source, destination) a backup restore would
+    write, applying the same symlink/containment gates as :func:`restore`."""
     root = Path(root).resolve()
-    restored: list[str] = []
+    out: list[tuple[str, Path, Path]] = []
     for src in sorted(snapshot.rglob("*")):
         if not src.is_file() or src.is_symlink():
             # A hand-edited snapshot must not smuggle a link to outside data
@@ -587,9 +595,31 @@ def restore(root: Path, snapshot: Path, dry_run: bool = False) -> list[str]:
             security.resolve_safe_path(root, rel)
         except (security.SecurityError, OSError, ValueError, RuntimeError):
             continue
-        dest = root / rel
-        restored.append(rel)
-        if not dry_run:
+        out.append((rel, src, root / rel))
+    return out
+
+
+def plan_restore(root: Path, snapshot: Path) -> list[str]:
+    """The relative paths :func:`restore` would write, without touching disk."""
+    return [rel for rel, _src, _dest in _restore_candidates(root, snapshot)]
+
+
+def restore(root: Path, snapshot: Path, dry_run: bool = False) -> list[str]:
+    """Copy every file in a backup snapshot back over the working tree
+    byte-for-byte. Returns the relative paths restored (or that would be, if
+    `dry_run`). Files created since the snapshot have no copy in it and are
+    left in place unless the caller also runs `delete_created`.
+
+    ``dry_run=True`` traverses the same candidate list and refuses unsafe
+    paths exactly like the real restore, but writes nothing, creates no
+    directory and performs no cleanup mutation.
+    """
+    candidates = _restore_candidates(root, snapshot)
+    restored = [rel for rel, _src, _dest in candidates]
+    if dry_run:
+        return restored
+    with _suppress_undo_effect_capture():
+        for rel, src, dest in candidates:
             # Atomic replacement, never a write into the current inode: a
             # project file may be hardlinked to a ratchet checkpoint or an
             # older backup, and an in-place restore would rewrite both.
@@ -691,12 +721,10 @@ def prune(root: Path, keep_sessions: int = 0, keep_backups: int = 0,
                 except OSError:
                     pass
     if keep_events > 0:
-        d = state_dir(root, "events")
-        files = sorted(d.glob("*.jsonl"), reverse=True) if d.is_dir() else []
-        for p in files[keep_events:]:
-            removed["events"] += 1
-            if not dry_run:
-                p.unlink(missing_ok=True)
+        from . import events
+        removed["events"] = events.prune(
+            root, keep_events, current=events.active_path(root),
+            dry_run=dry_run)
     if log_max_bytes > 0:
         lp = run_log_path(root)
         try:

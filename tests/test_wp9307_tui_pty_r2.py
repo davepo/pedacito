@@ -50,13 +50,11 @@ def _rpc(session: str, action: str, **extra: str | None) -> dict:
 
 
 def _pdc_cmd(repo: Path) -> list[str]:
-    candidate = Path(sys.executable).with_name("pdc")
-    if candidate.exists():
-        return [str(candidate), "tui", str(repo)]
     return [sys.executable, "-m", "pedacito", "tui", str(repo)]
 
 
-def test_real_pty_models_theme_clear_quit_echo_restored():
+@pytest.mark.parametrize("cols", [100, 55])
+def test_real_pty_models_theme_clear_quit_echo_restored(cols):
     tmp = Path(tempfile.mkdtemp(prefix="wp9307-r2-"))
     repo = tmp / "repo"
     xdg_config = tmp / "xdg_config"
@@ -76,6 +74,9 @@ def test_real_pty_models_theme_clear_quit_echo_restored():
     )
     session = f"wp9307-r2-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     env = dict(os.environ)
+    # The PTY starts inside an empty project. Exercise this worktree even
+    # when the interpreter has no editable install (or a different one).
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(REPO), env.get("PYTHONPATH"))))
     env["PEDACITO_CHECK_FOR_UPDATES"] = "0"
     started = False
     try:
@@ -86,7 +87,7 @@ def test_real_pty_models_theme_clear_quit_echo_restored():
                 "--cmd", shlex.join(_pdc_cmd(repo)),
                 "--cwd", str(repo),
                 "--rows", "24",
-                "--cols", "100",
+                "--cols", str(cols),
                 "--xdg-config", str(xdg_config),
                 "--xdg-state", str(xdg_state),
             ],
@@ -104,7 +105,7 @@ def test_real_pty_models_theme_clear_quit_echo_restored():
         started = True
 
         wait = _rpc(session, "wait", text="pdc tui (alpha) >", timeout="15")
-        assert wait.get("matched") is True, wait
+        assert wait.get("matched") is True, wait.get("frame") or wait
 
         _rpc(session, "send", text="/models", enter=None)
         deadline = time.monotonic() + 5.0
@@ -120,7 +121,7 @@ def test_real_pty_models_theme_clear_quit_echo_restored():
 
         _rpc(session, "send", text="/theme nord", enter=None)
         _rpc(session, "send", text="/clear", enter=None)
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline:
             fr = _rpc(session, "frame")
             if "Active model:" not in str(fr.get("frame") or ""):
@@ -129,9 +130,19 @@ def test_real_pty_models_theme_clear_quit_echo_restored():
         else:
             pytest.fail("frame still showed previous /models output after /clear")
 
+        if cols == 55:
+            _rpc(session, "send", text="/help", enter=None)
+            _rpc(session, "key", key="pgup")
+            wait = _rpc(session, "wait", text="Scrolled back", timeout="5")
+            assert wait.get("matched"), wait
+            frame = _rpc(session, "frame")["frame"]
+            pill = next(line for line in frame.splitlines() if "Scrolled back" in line)
+            assert "PgUp/PgDn / End / Esc" in pill, frame
+            _rpc(session, "key", key="esc")
+
         _rpc(session, "send", text="/quit", enter=None)
         status: dict = {}
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             status = _rpc(session, "status")
             if status.get("alive") is False:

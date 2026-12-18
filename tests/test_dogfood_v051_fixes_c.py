@@ -183,6 +183,7 @@ def test_tui_telemetry_translates_in_out_but_preserves_english():
             self._event_cost = 0.0
             self._event_active = ""
             self._context_override = None
+            self._control_remote = ""
             self.folds = 0
 
         def _size(self):

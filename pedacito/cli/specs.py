@@ -338,6 +338,12 @@ COMMAND_SPECS = [
         arg(("--selective",), action="store_true",
             help="revert only the files the last run touched, preserving "
                  "unrelated external edits"),
+        arg(("--root-task", "--root-task-id", "--task-root"),
+            dest="root_task_id", default="", metavar="ID",
+            help="undo every completed run belonging to root task ID "
+                 "(selectively preserves outside edits)"),
+        arg(("--dry-run",), action="store_true",
+            help="preview what undo would restore/delete without writing"),
     ]},
     {"name": "checkpoints", "help": t_("cli.cmd.checkpoints"), "args": [
         arg(("paths",), nargs="*", default=["."],
@@ -1007,12 +1013,20 @@ COMMAND_SPECS = [
     ], "defaults": _defaults()},
     {"name": "agents", "help": t_("cli.cmd.agents"), "args": [
         arg(("action",), nargs="?", default="list",
-            choices=("list", "attach", "steer", "cancel", "diff"),
-            help="list (default), attach, steer, cancel or diff"),
+            choices=("list", "attach", "status", "steer", "queue-next", "pause",
+                     "resume", "cancel", "diff", "branch", "compare", "retry",
+                     "revise-hunk", "update-criteria"),
+            help="inspect or control a live daemon session"),
         arg(("session_id",), nargs="?", default="",
             help="the daemon session id (attach/steer/cancel/diff)"),
         arg(("--message",), metavar="TEXT", default="",
-            help="steering message (with steer)"),
+            help="note, prompt, retry strategy, branch [checkpoint], two attempt "
+                 "ids or HUNK_ID BASE_REVISION REPLACEMENT"),
+        arg(("--root",), default=None,
+            help="workspace root used to resolve a session when SESSION_ID is "
+                 "omitted (default: current directory)"),
+        arg(("--command-id",), default="", help="stable id for duplicate acknowledgments"),
+        arg(("--expected-version",), default="", help="require this status snapshot version"),
         arg(("--json",), action="store_true", help="print one JSON object"),
         arg(("--state-dir",), default=None,
             help="daemon state directory to read (default: the "
@@ -1497,6 +1511,9 @@ COMMAND_SPECS = [
         arg(("paths",), nargs="*", default=["."]),
         arg(("--keep-sessions",), type=int, default=None, metavar="N"),
         arg(("--keep-backups",), type=int, default=None, metavar="N"),
+        arg(("--keep-events",), dest="keep_events", type=int, default=None,
+            metavar="N",
+            help="keep the newest N event files (0 keeps every event file)"),
         arg(("--dry-run",), action="store_true"),
         arg(("--root",), default=None),
         arg(("--config",), metavar="FILE"),

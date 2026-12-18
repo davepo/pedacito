@@ -1,6 +1,7 @@
 """Header, sidebar, transcript, telemetry and scrollbar painting."""
 from __future__ import annotations
 
+from bisect import bisect_right
 import re
 import threading
 import time
@@ -228,6 +229,27 @@ def _responsive_hint_bar(hint: str, width: int) -> str:
             break
         selected.pop(drop_i)
     return _ellipsis_cell(joined(selected), width)
+
+
+def _control_pending(state):
+    """Prefer separate queues: the compatibility approvals list includes reviews."""
+    permissions = state.get("pending_permissions")
+    reviews = state.get("pending_reviews")
+    if permissions is None or reviews is None:
+        gates, staged = [], []
+        for item in state.get("pending_approvals", []):
+            if item == "waiting_review" or (
+                    isinstance(item, dict) and item.get("kind") == "review"):
+                staged.append(item)
+            else:
+                gates.append(item)
+        if permissions is None:
+            permissions = state.get("pending_permission_ids", gates)
+        if reviews is None:
+            reviews = state.get("pending_review_ids", staged)
+    return (permissions, reviews,
+            state.get("pending_permission_count", len(permissions)),
+            state.get("pending_review_count", len(reviews)))
 
 
 class RenderMixin:
@@ -504,12 +526,8 @@ class RenderMixin:
 
     def _footer_row_count(self, height: int | None = None) -> int:
         h = height if height is not None else self._size()[1]
-        if int(h) < 15:
+        if int(h) < 15 or getattr(self, "interactive", False):
             return 1
-        if (getattr(self, "interactive", False)
-                and not getattr(self, "screen_reader", False)
-                and int(h) >= 20):
-            return 3
         return 2
 
     def telemetry_lines(self, width: int | None = None,
@@ -519,6 +537,16 @@ class RenderMixin:
         width = width or def_w
         height = height or def_h
         footer_rows = self._footer_row_count(height)
+        if self._control_remote:
+            state = self._control_snapshot or {}
+            info = self._control_lines(state)
+            footer = [info[2]]
+            _, _, permissions, reviews = _control_pending(state)
+            if permissions or reviews:
+                footer[0] = f"Permissions {permissions} · reviews {reviews} · {footer[0]}"
+            if footer_rows > 1:
+                footer.append(info[3])
+            return [_ellipsis_cell(line, width) for line in footer]
         t = self.telemetry()
         pct = t["context_utilization_pct"]
         bar, _color, state = _meter(pct, 16)
@@ -534,7 +562,7 @@ class RenderMixin:
         folds = t["folds"]
         active = _active_label(t["active_model_role"])
         cost = t["cost"]
-        if cost:
+        if cost and not getattr(self, "interactive", False):
             active += f" (${cost:.4f})"
         state_note = (self._style(" !HIGH", "danger", bold=True)
                       if state == "high" else
@@ -553,6 +581,24 @@ class RenderMixin:
         kv_short = label(self._tt("tui.footer.kv_short", "KV:"))
         folds_label = label(self._tt("tui.footer.folds", "Folds:"))
         active_label_t = label(self._tt("tui.footer.active", "Active:"))
+
+        if getattr(self, "interactive", False):
+            self._hardware_snapshot()  # Keep /status warm without blocking paint.
+            status = self._session_attention().upper()
+            if status == "WAITING_PERMISSION":
+                status = "APPROVAL"
+            left = self._tt("gui.tele.left", "left")
+            remaining = f"{100 - pct:.1f}% {left}" if context else "—"
+            fixed = f"{ctx_label} {remaining}{state_note} | ${cost:.4f} | {status} | "
+            if width - _display_width(fixed) < 17:
+                fixed = f"{remaining}{state_note} ${cost:.4f} {status} "
+            more = "  /status"
+            room = width - _display_width(fixed + more)
+            identity = self.profile
+            if active and _display_width(f"{identity} · {active}") <= room:
+                identity += f" · {active}"
+            profile = _ellipsis_cell(identity, max(1, room))
+            return [fixed + self._style(profile, "accent") + more]
 
         if footer_rows == 1:
             line1 = (f"{ctx_label} {pct:.1f}%{state_note} | "
@@ -584,10 +630,7 @@ class RenderMixin:
                      f"{_compact_tokens(t['session_prompt_tokens'])}/"
                      f"{_compact_tokens(t['session_completion_tokens'])} | "
                      f"{kv_short} {cache:.0f}% | {active_text}")
-        lines = [line1, line2]
-        if footer_rows >= 3:
-            lines.append(self._hardware_perf_line(t, width))
-        return lines
+        return [line1, line2]
 
     def _hardware_snapshot(self) -> dict:
         """Return cached VRAM/RAM from `servers.get_hardware_memory`, refreshing
@@ -797,8 +840,89 @@ class RenderMixin:
         line = sep.join(item["text"] for item in segs)
         return _ellipsis_cell(line, width)
 
+    @staticmethod
+    def _control_phase(state):
+        if state.get("stale"):
+            return "stale"
+        if state.get("fenced"):
+            return "cancelled"
+        _, _, permissions, reviews = _control_pending(state)
+        if permissions:
+            return "waiting_permission"
+        if reviews:
+            return "waiting_review"
+        if state.get("paused"):
+            return "paused"
+        if state.get("blockers"):
+            return "blocked"
+        return (state.get("session_state") or state.get("progress", {}).get("phase")
+                or ("running" if state.get("in_flight") else "ready"))
+
+    def _control_lines(self, state):
+        """A compact return summary shared by /status and the attached frame."""
+        phase = self._control_phase(state)
+        approvals, reviews, permission_count, review_count = _control_pending(state)
+        if phase == "waiting_permission" or self._perm_waiting:
+            phase = "APPROVAL"
+        elif phase == "waiting_review":
+            phase = "REVIEW"
+        paused = " paused" if state.get("paused") and phase != "paused" else ""
+        tokens = state.get("context", {}).get("tokens", {})
+        total = tokens.get("total")
+        if total is None:
+            total = (_as_int(tokens.get("prompt", tokens.get("session_prompt_tokens")))
+                     + _as_int(tokens.get("completion", tokens.get("session_completion_tokens"))))
+        sid = state.get("session_id") or self._store_sid or self._active_session_id
+        task = state.get("task", self._current_task_text) or "—"
+        diff = state.get("criteria_diff") or {}
+        criteria = state.get("criteria") or [
+            *diff.get("added", []), *diff.get("unchanged", []),
+            *(row["new"] for row in diff.get("changed", []))]
+        items = [str(c.get("text", c) if isinstance(c, dict) else c) for c in criteria]
+        lines = [
+            f"[{phase}]{paused} {sid} · {state.get('boundary', '—')}",
+            f"Task: {task}",
+            f"{total} tokens · Branch {state.get('active_branch', '—')} · "
+            f"criteria v{state.get('criteria_version', '—')}",
+            f"Pending {len(state.get('pending', []))} · queued {state.get('queued', 0)}"
+            f" · permissions {permission_count} · reviews {review_count}",
+        ]
+        if state.get("stale"):
+            lines.append(f"Blocked: {state['stale']}")
+        for approval in approvals:
+            if isinstance(approval, dict):
+                approval = (f"{approval.get('id', '')} "
+                            f"{approval.get('action_summary') or approval.get('action') or ''}")
+            lines.append(f"Pending permission: {approval}")
+        for review in reviews:
+            if isinstance(review, dict):
+                review = review.get("review_id") or review.get("id")
+            lines.append(f"Pending review: {review}")
+        lines.extend(f"Blocked: {b}" for b in state.get("blockers", []))
+        if items:
+            lines.append("Criteria: " + "; ".join(items))
+        return [" ".join(_untrusted_text(line).split()) for line in lines]
+
+    def _control_report(self, state):
+        lines = self._control_lines(state)
+        lines.append(f"Checkpoint {state.get('checkpoint_id') or '—'} · "
+                     f"attempt {state.get('attempt_id')} · version {state.get('version')}")
+        context = state.get("context", {})
+        if context.get("model") or context.get("profile"):
+            lines.append(f"Profile {context.get('profile')} · model {context.get('model')}")
+        for key in ("progress", "attempts", "comparison", "changed_files"):
+            if state.get(key):
+                lines.append(f"{key.replace('_', ' ').capitalize()}: {state[key]}")
+        for row in state.get("commands", [])[-5:]:
+            lines.append(f"{row['kind']} · {row['status']} · {row['detail']}")
+        lines.append("/hunks: list staged changes · /revise-hunk ID BASE REPLACEMENT")
+        return "\n".join(lines)
+
     def header_lines(self, width: int | None = None) -> list[str]:
         width = width or self._size()[0]
+        if self._control_remote:
+            return [_ellipsis_cell(line, width)
+                    for line in self._control_lines(self._control_snapshot or {})[:2]]
         layout = self._layout_metrics(width=width)
         profile = self.profile
         model = str(getattr(self.cfg, "model", "") or "?")
@@ -941,6 +1065,10 @@ class RenderMixin:
             })
         lease_badge = self._lease_wait_badge()
         queue_badge = self._queue_badge()
+        plane = getattr(self, "_control_planes", {}).get(self._active_session_id)
+        if plane and plane.paused:
+            line2_parts.append({"id": "controls", "text": "Paused · /control resume",
+                                "priority": 98})
         btw_badge = ""
         if self.btw_unread and not self.btw_open:
             btw_tag = "[btw \u2022]"
@@ -1015,8 +1143,12 @@ class RenderMixin:
                             match.group(2).strip()))
         return out
 
-    def _all_sidebar_rows(self, width: int) -> list[str]:
-        width = max(20, width)
+    def _sidebar_sections(self) -> tuple[list[str], list[str]]:
+        if self._control_remote:
+            state = self._control_snapshot or {}
+            return (["Daemon · /control status", *self._control_lines(state)[3:]],
+                    [" ".join(_untrusted_text(path).splitlines())
+                     for path in state.get("changed_files", [])])
         tab = str(getattr(self, "sidebar_tab", "all") or "all").lower()
         title = i18n.t("tui.sidebar.title", lang=self.lang)
         rows: list[str] = [title]
@@ -1024,6 +1156,18 @@ class RenderMixin:
         show_plan = tab in ("all", "plan")
         show_activity = tab in ("all", "activity")
         show_files = tab in ("all", "files", "modified")
+        if tab == "all":
+            if self._perm_waiting:
+                rows.append("[APPROVAL]")
+            if self.activity:
+                rows.append(f"› {self.activity[-1]}")
+            next_step = next((text for box, text in items if box == " "), None)
+            if next_step:
+                rows.append(f"{self._tt('gui.plan.next', 'Next')}: {next_step}")
+            show_plan = bool(items)
+            show_activity = bool(self.activity)
+            show_files = bool(self.modified)
+        summary, rows = rows, []
         if show_plan:
             rows.append(f"PLAN: {self._plan_path().name}")
             if items:
@@ -1032,7 +1176,7 @@ class RenderMixin:
             else:
                 rows.append(i18n.t("tui.sidebar.no_plan", lang=self.lang))
         if show_activity:
-            if len(rows) > 1:
+            if rows:
                 rows.append("")
             rows.append(i18n.t("tui.sidebar.activity", lang=self.lang))
             activity = list(getattr(self, "activity", ()) or ())
@@ -1042,7 +1186,7 @@ class RenderMixin:
             else:
                 rows.append(i18n.t("tui.sidebar.waiting", lang=self.lang))
         if show_files:
-            if len(rows) > 1:
+            if rows:
                 rows.append("")
             rows.append(i18n.t("tui.sidebar.modified", lang=self.lang))
             modified = list(getattr(self, "modified", ()) or ())
@@ -1051,26 +1195,25 @@ class RenderMixin:
                     rows.append(f"~ {rel}")
             else:
                 rows.append(i18n.t("tui.sidebar.none_yet", lang=self.lang))
-        return rows
+        return summary, rows
+
+    def _sidebar_row_count(self) -> int:
+        summary, rows = self._sidebar_sections()
+        return len(summary) + len(rows)
 
     def _sidebar_lines(self, width: int, height: int) -> list[str]:
-        rows = self._all_sidebar_rows(width)
-        viewport = max(1, height)
-        total = len(rows)
-        limit = max(0, total - viewport)
-        self.sidebar_scroll_offset = max(
-            0, min(int(self.sidebar_scroll_offset), limit))
-        offset = int(self.sidebar_scroll_offset)
-        end = max(0, total - offset)
-        start = max(0, end - viewport)
-        visible = rows[start:end]
-        if offset > 0:
-            pill = f"[ \u2191 sidebar {offset} lines \u2014 Alt+PgDn ]"
-            if visible:
-                visible[-1] = pill
-            else:
-                visible = [pill]
-        return visible
+        summary, rows = self._sidebar_sections()
+        # Reserve at least one row for scrollable history, even on short PTYs.
+        pinned = min(len(summary), max(0, height - 1))
+        rows = summary[pinned:] + rows
+        viewport = max(1, height - pinned)
+        limit = max(0, len(rows) - viewport)
+        self.sidebar_scroll_offset = max(0, min(int(self.sidebar_scroll_offset), limit))
+        end = len(rows) - self.sidebar_scroll_offset
+        heading = summary[:pinned]
+        if self.sidebar_scroll_offset and heading:
+            heading[0] = f"[ ↑ sidebar {self.sidebar_scroll_offset} lines — Alt+PgDn ]"
+        return heading + rows[max(0, end - viewport):end]
 
     # --- geometry (unified single calculation) -----------------------------
     def _layout_metrics(self, width: int | None = None,
@@ -1157,11 +1300,13 @@ class RenderMixin:
     # --- tool cards --------------------------------------------------------
     def _format_tool_card_summary(self, card: dict) -> str:
         cid = int(card.get("id", 0))
-        mark = "\u2713" if card.get("ok", True) else "\u2717"
+        mark = "…" if card.get("ok") is None else "✓" if card["ok"] else "✗"
         action = str(card.get("action") or "tool")
         detail = str(card.get("detail") or "").strip()
         dur = int(card.get("duration_ms", 0) or 0)
         head = f"[{cid}] {mark} {action}"
+        if card.get("failure") in ("denied", "rejected"):
+            head += f" ({card['failure']})"
         if detail:
             head += f" {detail}"
         head += f" \u00b7 {dur}ms"
@@ -1180,7 +1325,7 @@ class RenderMixin:
         return "\n".join([summary] + body_lines)
 
     def add_tool_card(self, action: str, detail: str = "", *,
-                      ok: bool = True, duration_ms: int = 0,
+                      ok: bool | None = True, failure: str = "", duration_ms: int = 0,
                       output: str = "", expanded: bool = False) -> dict:
         """Record a collapsible tool-call card in the transcript and return it."""
         with self._write_lock:
@@ -1189,7 +1334,8 @@ class RenderMixin:
                 "id": cid,
                 "action": _untrusted_text(action).strip() or "tool",
                 "detail": _untrusted_text(detail).strip(),
-                "ok": bool(ok),
+                "ok": ok,
+                "failure": failure,
                 "duration_ms": max(0, int(duration_ms or 0)),
                 "output": _untrusted_text(output),
                 "expanded": bool(expanded),
@@ -1243,7 +1389,8 @@ class RenderMixin:
             card = self.get_tool_card(int(m.group(1))) if m else None
             if card is not None:
                 rendered = self._render_tool_card_text(card)
-                tone = "success" if card.get("ok", True) else "danger"
+                tone = ("muted" if card.get("ok") is None else
+                        "success" if card["ok"] else "danger")
                 lines = rendered.splitlines() or [rendered]
                 chunks: list[str] = []
                 for idx_l, raw_ln in enumerate(lines):
@@ -1451,6 +1598,16 @@ class RenderMixin:
             source = transcript
         rows: list[str] = []
         owners: list[tuple[int, int]] = []
+
+        def add_block(entry, block, offset=0):
+            # Track a position in the message, not its width-dependent row
+            # number. Wrapping adds indentation and drops spaces at breaks.
+            for row in block:
+                owners.append((entry, offset))
+                rows.append(row)
+                offset += max(1, len("".join(_ANSI_TOKEN_RE.sub("", row).split())))
+            return offset
+
         prev_kind: str | None = None
         for entry_idx, (kind, text) in enumerate(source):
             block = self._wrap_transcript_line(kind, text, width)
@@ -1462,10 +1619,8 @@ class RenderMixin:
             )
             if need_sep and rows and rows[-1].strip():
                 rows.append("")
-                owners.append((entry_idx, 0))
-            for sub_idx, b_row in enumerate(block):
-                rows.append(b_row)
-                owners.append((entry_idx, sub_idx))
+                owners.append((entry_idx, -1))
+            add_block(entry_idx, block)
             prev_kind = kind
         # TUI-03: live streaming — delta_content renders into the active
         # assistant entry and delta_reasoning into a collapsible block.
@@ -1477,7 +1632,7 @@ class RenderMixin:
             content = getattr(self, "_live_content", "")
             if rows and rows[-1].strip():
                 rows.append("")
-                owners.append((live_idx, 0))
+                owners.append((live_idx, -1))
             sub_cursor = 0
             if reasoning:
                 if getattr(self, "_live_reasoning_expanded", False):
@@ -1487,16 +1642,10 @@ class RenderMixin:
                     r_block = [self._style(
                         f"  [thinking\u2026 {len(reasoning):,} chars \u2014 "
                         "Ctrl+O to expand]", "muted")]
-                for r_row in r_block:
-                    rows.append(r_row)
-                    owners.append((live_idx, sub_cursor))
-                    sub_cursor += 1
+                sub_cursor = add_block(live_idx, r_block)
             if content:
-                for c_row in self._wrap_transcript_line(
-                        "assistant", content, width):
-                    rows.append(c_row)
-                    owners.append((live_idx, sub_cursor))
-                    sub_cursor += 1
+                add_block(live_idx, self._wrap_transcript_line(
+                    "assistant", content, width), sub_cursor)
         return rows, owners
 
     def _all_transcript_rows(self, width: int | None = None) -> list[str]:
@@ -1513,88 +1662,14 @@ class RenderMixin:
         m = self._layout_metrics()
         if not m["show_sidebar"]:
             return 0
-        total = len(self._all_sidebar_rows(max(20, m["side_inner_width"])))
+        total = self._sidebar_row_count()
         return max(0, total - m["body_height"])
-
-    def _sync_scroll_baseline(self) -> int:
-        """Record the current wrapped-line total before changing the offset."""
-        m = self._layout_metrics()
-        width = m["transcript_width"]
-        rows, owners = self._all_transcript_rows_indexed(width)
-        total = len(rows)
-        self._scroll_seen_width = width
-        self._scroll_seen_total = total
-        if int(self.scroll_offset) > 0 and owners:
-            vh = m["transcript_viewport_height"]
-            end = max(0, total - int(self.scroll_offset))
-            top_idx = max(0, min(len(owners) - 1, end - vh))
-            self._scroll_anchor = owners[top_idx]
-        else:
-            self._scroll_anchor = None
-        return total
-
-    def _clamp_scroll(self, width: int | None = None,
-                      height: int | None = None,
-                      sidebar: bool | None = None) -> None:
-        m = self._layout_metrics(width=width, height=height, sidebar=sidebar)
-        t_width = m["transcript_width"]
-        t_vh = m["transcript_viewport_height"]
-        write_lock = getattr(self, "_write_lock", None)
-        if write_lock is not None:
-            write_lock.acquire()
-        try:
-            rows, owners = self._all_transcript_rows_indexed(t_width)
-            total = len(rows)
-            anchor = getattr(self, "_scroll_anchor", None)
-            if (self.scroll_offset > 0 and self._scroll_seen_width
-                    and self._scroll_seen_width != t_width
-                    and anchor is not None and owners):
-                anchor_entry, anchor_sub = anchor
-                matching = [
-                    idx for idx, (e_idx, _s_idx) in enumerate(owners)
-                    if e_idx == anchor_entry
-                ]
-                if matching:
-                    sub_pos = min(max(0, int(anchor_sub)), len(matching) - 1)
-                    new_top = matching[sub_pos]
-                else:
-                    later = [
-                        idx for idx, (e_idx, _s_idx) in enumerate(owners)
-                        if e_idx >= anchor_entry
-                    ]
-                    new_top = later[0] if later else max(0, total - t_vh)
-                new_end = min(total, new_top + t_vh)
-                self.scroll_offset = max(0, total - new_end)
-            elif self._scroll_seen_width == t_width:
-                if self.scroll_offset > 0 and total > self._scroll_seen_total:
-                    self.scroll_offset += total - self._scroll_seen_total
-            self._scroll_seen_width = t_width
-            self._scroll_seen_total = total
-            limit = max(0, total - t_vh)
-            self.scroll_offset = max(0, min(int(self.scroll_offset), limit))
-            if self.scroll_offset > 0 and owners:
-                end = max(0, total - self.scroll_offset)
-                top_idx = max(0, min(len(owners) - 1, end - t_vh))
-                self._scroll_anchor = owners[top_idx]
-            else:
-                self._scroll_anchor = None
-        finally:
-            if write_lock is not None:
-                write_lock.release()
-        if m["show_sidebar"]:
-            side_total = len(self._all_sidebar_rows(
-                max(20, m["side_inner_width"])))
-            side_limit = max(0, side_total - m["body_height"])
-            self.sidebar_scroll_offset = max(
-                0, min(int(self.sidebar_scroll_offset), side_limit))
-        else:
-            self.sidebar_scroll_offset = 0
 
     def scroll_transcript(self, delta: int) -> int:
         """Positive = up/back, negative = down/toward live. Returns offset."""
-        self._sync_scroll_baseline()
-        self.scroll_offset = max(
-            0, min(self.max_scroll(), int(self.scroll_offset) + int(delta)))
+        m = self._layout_metrics()
+        self._transcript_rows(m["transcript_width"], m["transcript_viewport_height"],
+                              delta=int(delta))
         self._dirty = True
         return self.scroll_offset
 
@@ -1606,29 +1681,42 @@ class RenderMixin:
         return self.sidebar_scroll_offset
 
     def scroll_to_top(self) -> int:
-        self._sync_scroll_baseline()
-        self.scroll_offset = self.max_scroll()
-        self._dirty = True
-        return self.scroll_offset
+        return self.scroll_transcript(self.max_scroll())
 
     def scroll_to_bottom(self) -> int:
+        self._scroll_anchor = None
         self.scroll_offset = 0
         self._dirty = True
         return self.scroll_offset
 
-    def _transcript_rows(self, width: int, height: int) -> list[str]:
-        rows = self._all_transcript_rows(width)
-        viewport = max(1, height)
-        total = len(rows)
-        limit = max(0, total - viewport)
-        self.scroll_offset = max(0, min(int(self.scroll_offset), limit))
-        offset = int(self.scroll_offset)
-        end = max(0, total - offset)
-        start = max(0, end - viewport)
-        visible = rows[start:end]
+    def _transcript_rows(self, width: int, height: int, *,
+                         delta: int | None = None) -> list[str]:
+        """Restore, move and paint from the same wrapped snapshot and bounds."""
+        with self._write_lock:
+            rows, owners = self._all_transcript_rows_indexed(width)
+            total = len(rows)
+            self._scroll_seen_width = width
+            self._scroll_seen_total = total
+            limit = max(0, total - height)
+            anchor = self._scroll_anchor
+            offset = self.scroll_offset
+            if anchor is not None:
+                top = max(0, bisect_right(owners, anchor) - 1)
+                offset = max(0, limit - top)
+            offset = max(0, min(limit, offset + (delta or 0)))
+            start = limit - offset
+            self.scroll_offset = offset
+            # Never quantize the anchor to the new wrap boundary on resize.
+            # Even when the whole transcript fits temporarily, remember it.
+            if delta is not None or anchor is None:
+                self._scroll_anchor = owners[start] if offset else None
+            visible = rows[start:start + height]
         if offset > 0:
-            pill = (f"[ \u2191 Scrolled back {offset} lines \u2014 press "
-                    "PgDn / End / Esc to jump to live bottom ]")
+            pill = f"[ ↑ Scrolled back {offset} lines — PgUp/PgDn / End / Esc ]"
+            if _display_width(pill) > width:
+                pill = f"↑ Scrolled back {offset} · PgUp/PgDn / End / Esc"
+            if _display_width(pill) > width:
+                pill = f"PgUp/PgDn · End/Esc live · ↑ {offset}"
             if visible:
                 visible[-1] = pill
             else:
@@ -1801,6 +1889,17 @@ class RenderMixin:
                 base = f"{banner} | {dec_hint} | {base}"
             else:
                 base = f"{dec_hint} | {base}"
+        elif self._control_remote:
+            state = self._control_snapshot or {}
+            _, _, permissions, reviews = _control_pending(state)
+            if state.get("stale"):
+                base = "Disconnected · /control status to refresh"
+            elif permissions:
+                base = "Blocked: pending permission · /control status"
+            elif reviews:
+                base = "Pending review · /hunks · /control status"
+            else:
+                base = f"{self._control_lines(state)[3]} · /hunks · /control local"
         elif getattr(self, "_task_running", False):
             cancel_hint = self._tt("tui.hint.cancel", "Esc/Ctrl+C: cancel")
             base = f"{cancel_hint} | {base}"
@@ -1813,9 +1912,10 @@ class RenderMixin:
         """Render one complete frame. The result has exactly `height` lines."""
         m = self._layout_metrics(width=width, height=height, sidebar=sidebar)
         width, height = m["width"], m["height"]
-        self._clamp_scroll(width, height, sidebar=sidebar)
         show_sidebar = m["show_sidebar"]
         show_diff = m["show_diff"]
+        if not show_sidebar:
+            self.sidebar_scroll_offset = 0
 
         header = [self._compose_header_line(
             [{"text": ln, "priority": 100, "fixed": True}], width)
@@ -1829,16 +1929,16 @@ class RenderMixin:
         prompt_rows, _cursor_row, _cursor_col = self._prompt_lines(
             width, max_rows=m["max_prompt_rows"])
         body_height = m["body_height"]
+        avail_t = m["transcript_viewport_height"]
+        left = [transcript_heading] + self._transcript_rows(
+            m["transcript_width"], avail_t)
 
         if show_sidebar or show_diff:
             side_width = m["side_width"]
             left_width = m["left_width"]
-            left = [transcript_heading] + self._transcript_rows(
-                m["transcript_width"], body_height - 1)
             right = (self._diff_pane_rows(m["side_inner_width"], body_height)
                      if show_diff
                      else self._sidebar_lines(m["side_inner_width"], body_height))
-            avail_t = max(1, body_height - 1)
             popup = self._overlay_popup_lines(
                 m["transcript_width"], max_rows=avail_t)
             if popup:
@@ -1857,13 +1957,10 @@ class RenderMixin:
                     + "\u2502"
                     + self._paint_surface(rt, side_width, bg_token="surface"))
         else:
-            body = [transcript_heading] + self._transcript_rows(
-                m["transcript_width"], body_height - 1)
             body = [self._paint_surface(row, width, bg_token="bg")
-                    for row in body[:body_height]]
+                    for row in left[:body_height]]
             while len(body) < body_height:
                 body.append(self._paint_surface("", width, bg_token="bg"))
-            avail_t = max(1, body_height - 1)
             popup = self._overlay_popup_lines(
                 m["transcript_width"], max_rows=avail_t)
             if popup:
@@ -2095,23 +2192,10 @@ class RenderMixin:
             body = _untrusted_text(text)
             if len(body) > 12000:
                 body = body[:12000] + "\n[truncated in the transcript view]"
-            width = self._transcript_width()
             # TUI-06: keep a multi-line message as ONE entry so `_wrap_...`
             # puts the role marker (◆ / ») only on the first line and keeps a
             # ```diff fence spanning the whole block.
-            added = len(self._wrap_transcript_line(kind, body, width))
-            if self.scroll_offset > 0:
-                # Keep the line the user is reading stationary: the viewport
-                # grew by exactly this many wrapped rows, so offset grows with
-                # it.
-                self.scroll_offset += max(0, added)
-            same_width = self._scroll_seen_width == width
             self.transcript.append((kind, body))
-            if same_width:
-                self._scroll_seen_total += max(0, added)
-            else:
-                self._scroll_seen_width = width
-                self._scroll_seen_total = len(self._all_transcript_rows(width))
             self._dirty = True
 
     def append(self, text: str, kind: str = "system") -> None:
@@ -2130,6 +2214,8 @@ class RenderMixin:
     # --- session switcher and picker overlays -------------------------------
     def _overlay_popup_lines(self, width: int,
                              max_rows: int | None = None) -> list[str]:
+        if self._perm_waiting or self._modal_ready.is_set():
+            return []
         if self._switcher_open:
             return self._switcher_popup_lines(width, max_rows=max_rows)
         if self.picker_open and self.picker_items:
@@ -2297,6 +2383,7 @@ class RenderMixin:
 
     def _attention_badge(self, state: str) -> str:
         return {"running": "[running]", "waiting_permission": "[perm]",
+                "paused": "[paused]", "blocked": "[blocked]", "stale": "[stale]",
                 "done": "[done]", "failed": "[failed]"}.get(str(state or ""), "")
 
     def _switcher_popup_lines(self, width: int,
@@ -2339,7 +2426,7 @@ class RenderMixin:
                 raw += f" {badge}"
             if row.get("preview"):
                 raw += f"  {row['preview']}"
-            cut = _clip_cell(raw, max(10, width - 1))
+            cut = _clip_cell(" ".join(_untrusted_text(raw).splitlines()), max(10, width - 1))
             lines.append(self._style(cut, "accent" if selected else "muted",
                                      bold=selected))
         return lines
