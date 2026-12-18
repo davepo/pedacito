@@ -487,6 +487,103 @@ print("RESULT=" + json.dumps(out))
 '''
 
 
+def test_enforce_isolated_recognizes_seatbelt_child(monkeypatch):
+    from types import SimpleNamespace
+    iso = SimpleNamespace(backend="seatbelt", project_roots=())
+    monkeypatch.setattr(isolation, "verify_owner_only_paths", lambda env: None)
+    monkeypatch.setattr(
+        isolation, "select_backend",
+        lambda *a, **k: SimpleNamespace(
+            native=True, backend="seatbelt", supports=lambda m: True))
+    info = isolation.enforce_isolated(
+        iso, env={isolation.ENV_ISOLATION_CHILD: "1",
+                  isolation.ENV_ISOLATION_BACKEND: "seatbelt"})
+    assert info == {"isolated": True, "backend": "seatbelt",
+                    "os_enforced": True, "reexec": False}
+    assert isolation.isolation_enforced() is True
+
+
+def test_enforce_after_parse_applies_protect_config_when_isolated(
+        tmp_path):
+    if not (sys.platform.startswith("linux")
+            and isolation._landlock_abi() >= 4):
+        pytest.skip("Linux Landlock ABI v4+ required for combined test")
+    probe = r'''
+import json, os, subprocess, sys
+from pathlib import Path
+from types import SimpleNamespace
+from pedacito import fileio, instances, isolation
+proj = Path(sys.argv[1])
+iso = isolation.create_isolated_environment(
+    project_roots=[proj], env=os.environ.copy(), backend="landlock")
+isolation.apply_isolated_environment(iso)
+instances.reset_instance_identity()
+instances.freeze_for_cli()
+args = SimpleNamespace(cmd="config", root=None, paths=None, project=None,
+                       config=None)
+out = {}
+try:
+    info = isolation.enforce_after_parse(
+        args, [], isolated_env=iso, protect_config=True, env=os.environ)
+    out["protect_config"] = info.get("protect_config")
+    out["os_enforced"] = info.get("protection", {}).get("os_enforced")
+    cfg = iso.config_dir / "config.toml"
+    try:
+        cfg.write_text("agent\n"); out["direct"] = "FAIL"
+    except Exception as exc:
+        out["direct"] = type(exc).__name__
+    try:
+        (proj / "ok.txt").write_text("ok"); out["project_write"] = "ok"
+    except Exception as exc:
+        out["project_write"] = type(exc).__name__
+    try:
+        (iso.home / "h.txt").write_text("ok"); out["home_write"] = "ok"
+    except Exception as exc:
+        out["home_write"] = type(exc).__name__
+    try:
+        (iso.tmp_dir / "t.txt").write_text("ok"); out["tmp_write"] = "ok"
+    except Exception as exc:
+        out["tmp_write"] = type(exc).__name__
+    child = subprocess.run(
+        [sys.executable, "-c",
+         "import sys\nfrom pathlib import Path\n"
+         "try:\n Path(sys.argv[1]).write_text('child')\n print('WROTE')\n"
+         "except Exception as e:\n print('DENIED', type(e).__name__)",
+         str(cfg)], capture_output=True, text=True)
+    out["child"] = child.stdout.strip()
+    with isolation.owner_config_change():
+        fileio.write_bytes(cfg, b"owner\n")
+    out["owner"] = cfg.read_text().strip()
+finally:
+    out["cleanup"] = isolation.cleanup_isolated_environment(iso)
+    isolation.reset_isolation_state(cleanup=False)
+print("RESULT=" + json.dumps(out))
+'''
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    home = tmp_path / "home"
+    home.mkdir()
+    env = _clean_env({
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_STATE_HOME": str(home / ".local" / "state"),
+    })
+    done = subprocess.run(
+        [sys.executable, "-c", probe, str(proj)],
+        env=env, capture_output=True, text=True, timeout=40)
+    assert done.returncode == 0, done.stderr
+    line = [l for l in done.stdout.splitlines() if l.startswith("RESULT=")][-1]
+    out = json.loads(line.split("=", 1)[1])
+    assert out["protect_config"] is True
+    assert out["os_enforced"] is True
+    assert out["direct"] == "PermissionError"
+    assert out["project_write"] == "ok"
+    assert out["home_write"] == "ok"
+    assert out["tmp_write"] == "ok"
+    assert out["child"].startswith("DENIED")
+    assert out["owner"] == "owner"
+
+
 def test_os_enforced_isolated_denies_reads_writes_children_and_egress(tmp_path):
     if not (sys.platform.startswith("linux")
             and isolation._landlock_abi() >= 4):
@@ -628,6 +725,56 @@ def test_os_enforced_protect_config_parent_broker_and_child(tmp_path):
         assert stat.S_IMODE(cfg.stat().st_mode) == 0o600
 
 
+def test_owner_broker_rejects_symlink_escape_and_writes_canonical(tmp_path):
+    allowed = tmp_path / "config"
+    allowed.mkdir(mode=0o700)
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o700)
+    escape = allowed / "escape"
+    try:
+        escape.symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink unavailable")
+    inner = allowed / "inner"
+    inner.mkdir(mode=0o700)
+    link = allowed / "canon"
+    try:
+        link.symlink_to(inner, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlink unavailable")
+    broker = isolation._OwnerBroker((allowed.resolve(),))
+    try:
+        with pytest.raises(isolation.ProtectedConfigError):
+            broker.request(escape / "escape.toml", b"escaped")
+        assert not (outside / "escape.toml").exists()
+        broker.request(link / "ok.toml", b"ok")
+        assert (inner / "ok.toml").read_bytes() == b"ok"
+    finally:
+        broker.close()
+
+
+def test_sandbox_wrap_adds_named_instance_tmp_for_protected_config(
+        tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    root = tmp_path / "instances"
+    instances.create_instance("one", instances_dir=root)
+    ident = instances.freeze_instance("one", instances_dir=root, env={})
+    isolation.configure_protect_config([ident.config_dir])
+    captured = {}
+
+    def fake_wrap(argv, **kwargs):
+        captured.update(kwargs)
+        return list(argv), "fake"
+
+    monkeypatch.setattr(isolation, "wrap_child_argv", fake_wrap)
+    cfg = SimpleNamespace(sandbox_writable=[])
+    argv, note = sandbox.wrap([sys.executable, "-c", "pass"], cfg, tmp_path)
+    assert note == "fake"
+    assert argv == [sys.executable, "-c", "pass"]
+    extra = [Path(p).resolve() for p in captured["extra_rw"]]
+    assert ident.tmp_dir.resolve() in extra
+
+
 # ---------------------------------------------------------------------------
 # CLI fail-closed behavior / no leftovers
 # ---------------------------------------------------------------------------
@@ -667,6 +814,22 @@ def test_cli_isolated_refuses_unsupported_backend_and_cleans_up(tmp_path):
         after2 = {p.name for p in Path("/tmp").glob("pedacito-isolated-*")} \
             if Path("/tmp").is_dir() else set()
         assert after2 == before
+
+
+def test_cli_env_isolated_flag_normalizes_whitespace_and_case(tmp_path):
+    env = _clean_env({
+        "HOME": str(tmp_path / "home"),
+        "XDG_CONFIG_HOME": str(tmp_path / "home" / ".config"),
+        isolation.ENV_ISOLATED: "  TRUE  ",
+        "PEDACITO_ISOLATION_BACKEND": "win_restricted",
+    })
+    done = subprocess.run(
+        [sys.executable, "-m", "pedacito", "--version"],
+        env=env, cwd=str(REPO_ROOT), capture_output=True, text=True,
+        timeout=20)
+    assert done.returncode == 2
+    assert "ERROR:" in done.stderr
+    assert "win_restricted" in done.stderr
 
 
 def test_cli_protect_config_owner_upgrade_persists_and_is_owner_only(tmp_path):

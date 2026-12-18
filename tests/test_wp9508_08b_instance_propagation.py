@@ -28,6 +28,7 @@ from pedacito import (
     instance_paths,
     instances,
     journal,
+    mcp_oauth,
     policy,
     rpc,
     safety,
@@ -165,6 +166,12 @@ def test_keyring_namespaces_isolated_and_cross_instance_fails_closed(
     with pytest.raises(secrets_store.SecretStoreError):
         secrets_store.parse_keyring_ref(
             "keyring:pedacito.instance.two/acct")
+    # Non-instance pedacito services are outside this instance's namespace.
+    with pytest.raises(secrets_store.SecretStoreError):
+        secrets_store.parse_keyring_ref("keyring:pedacito-mcp-oauth/tok")
+    assert secrets_store.parse_keyring_ref(
+        "keyring:pedacito.instance.one-mcp-oauth/tok") == (
+            "pedacito.instance.one-mcp-oauth", "tok")
 
     _freeze(root, "two")
     assert secrets_store.active_keyring_service() == "pedacito.instance.two"
@@ -182,6 +189,27 @@ def test_keyring_namespaces_isolated_and_cross_instance_fails_closed(
     assert store[("pedacito", "credential:cred")] == "secret-personal"
     with pytest.raises(secrets_store.SecretStoreError):
         secrets_store.parse_keyring_ref("keyring:pedacito.instance.one/cred")
+
+
+def test_mcp_oauth_tokens_use_active_instance_namespace(
+        tmp_path, monkeypatch):
+    root = tmp_path / "instances"
+    instances.create_instance("one", instances_dir=root)
+    store = _install_fake_keyring(monkeypatch)
+    _freeze(root, "one")
+    assert mcp_oauth.active_service() == "pedacito.instance.one-mcp-oauth"
+    tokens = mcp_oauth.TokenStore()
+    tok = mcp_oauth.OAuthToken(access_token="one-token",
+                               expires_at=9999999999.0)
+    tokens.save("server", tok)
+    assert ("pedacito.instance.one-mcp-oauth", "server") in store
+    loaded = tokens.load("server")
+    assert loaded is not None and loaded.access_token == "one-token"
+    tokens.delete("server")
+    assert ("pedacito.instance.one-mcp-oauth", "server") not in store
+
+    instances.reset_instance_identity()
+    assert mcp_oauth.active_service() == "pedacito-mcp-oauth"
 
 
 # ----------------------------------------------------- grants isolation

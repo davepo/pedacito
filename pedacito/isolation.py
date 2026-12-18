@@ -2169,17 +2169,9 @@ def _broker_loop(sock: socket.socket, token: str,
                 resolved = _real(target)
             except Exception:
                 resolved = target
-            # Match either spelling against the protected allowlist, but only
-            # inside the protected configuration path(s).
-            explicit_allowed = tuple(
-                p for base in allowed if base.is_file()
-                for p in (base,))
-            if not (_broker_allowed(target, allowed)
-                    or _broker_allowed(resolved, allowed)
-                    or any(_path_key(target) == _path_key(p)
-                           for p in explicit_allowed)
-                    or any(_path_key(resolved) == _path_key(p)
-                           for p in explicit_allowed)):
+            # Validate and write strictly against the canonical path inside
+            # the protected configuration allowlist.
+            if not _broker_allowed(resolved, allowed):
                 writer.write(b'{"ok": false, "error": "path is not protected config"}\n')
                 writer.flush()
                 continue
@@ -2192,20 +2184,20 @@ def _broker_loop(sock: socket.socket, token: str,
                 mode_raw = msg.get("mode")
                 if mode_raw is not None:
                     perm = int(mode_raw)
-                elif target.exists():
-                    perm = stat.S_IMODE(target.stat().st_mode)
+                elif resolved.exists():
+                    perm = stat.S_IMODE(resolved.stat().st_mode)
                 else:
                     perm = 0o600
-                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                fd, tmp = tempfile.mkstemp(prefix=target.name + ".",
+                resolved.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                fd, tmp = tempfile.mkstemp(prefix=resolved.name + ".",
                                            suffix=".broker-tmp",
-                                           dir=str(target.parent))
+                                           dir=str(resolved.parent))
                 try:
                     with os.fdopen(fd, "wb") as fh:
                         fh.write(data)
                     if os.name != "nt":
                         os.chmod(tmp, perm)
-                    os.replace(tmp, target)
+                    os.replace(tmp, resolved)
                 except BaseException:
                     try:
                         os.unlink(tmp)
@@ -2448,16 +2440,19 @@ def enforce_isolated(iso: IsolatedEnvironment, *, project_roots=(),
         raise IsolationUnsupportedError(
             f"isolation backend {caps.backend!r} is not native")
     verify_owner_only_paths(iso)
-    # If a bwrap child already has the namespace, mark active without applying
-    # a second boundary.
-    child = str((env if env is not None else os.environ).get(
-        ENV_ISOLATION_CHILD, "")) in ("1", "true", "yes", "on")
-    if child and os.environ.get(ENV_ISOLATION_BACKEND) == "bwrap":
+    env_map = env if env is not None else os.environ
+    # If a bwrap/seatbelt child already has the namespace, mark active without
+    # applying a second boundary.
+    child = str(env_map.get(ENV_ISOLATION_CHILD, "")).strip().lower() in (
+        "1", "true", "yes", "on")
+    child_backend = str(
+        env_map.get(ENV_ISOLATION_BACKEND, "")).strip().lower()
+    if child and child_backend in ("bwrap", "seatbelt"):
         _ACTIVE_ISO = iso
-        _ACTIVE_BACKEND = "bwrap"
+        _ACTIVE_BACKEND = child_backend
         _ISOLATED_ENFORCED = True
-        return {"isolated": True, "backend": "bwrap", "os_enforced": True,
-                "reexec": False}
+        return {"isolated": True, "backend": child_backend,
+                "os_enforced": True, "reexec": False}
     if caps.backend == "landlock":
         _apply_landlock_isolated(iso)
         _ACTIVE_ISO = iso
@@ -2575,25 +2570,42 @@ def enforce_after_parse(args, raw_argv, *, isolated_env=None,
             paths = configure_protect_config(extra)
             result["protect_config"] = True
             result["protected_paths"] = [str(p) for p in paths]
-            if iso is None:
-                # OS-enforced parent write denial + owner broker.  Keep a
-                # writable root for the project/state, never the config dir.
-                project_roots = _project_roots_from_args(args)
-                cwd = _real(os.getcwd())
-                if not project_roots and not _looks_like_pedacito_source(cwd):
-                    project_roots = (cwd,)
-                write_roots = [
-                    *project_roots,
-                    ident.state_dir, ident.cache_dir, ident.logs_dir,
-                    ident.locks_dir, ident.sockets_dir, ident.workers_dir,
-                    ident.tmp_dir,
-                ]
-                roots = _filter_write_roots(write_roots, paths)
-                if not roots:
-                    roots = _filter_write_roots((cwd,), paths)
-                info = activate_protect_config(
-                    paths, apply_os=True, write_roots=roots)
-                result["protection"] = info
+            # OS-enforced parent write denial + owner broker.  Keep writable
+            # roots for the project/state, never the config dir.  This also
+            # applies when --isolated is active: the isolated private tree and
+            # its mounted root must not leave protected config writable.
+            project_roots = _project_roots_from_args(args)
+            cwd = _real(os.getcwd())
+            if not project_roots and not _looks_like_pedacito_source(cwd):
+                project_roots = (cwd,)
+            write_roots = [
+                *project_roots,
+                ident.state_dir, ident.cache_dir, ident.logs_dir,
+                ident.locks_dir, ident.sockets_dir, ident.workers_dir,
+                ident.tmp_dir,
+            ]
+            if iso is not None:
+                write_roots.extend([
+                    *iso.project_roots, *iso.allowed_paths,
+                    iso.home, iso.state_dir, iso.cache_dir, iso.data_dir,
+                    iso.tmp_dir, iso.logs_dir, iso.instances_dir,
+                ])
+            roots = _filter_write_roots(write_roots, paths)
+            if not roots:
+                roots = _filter_write_roots((cwd,), paths)
+            protect_backend = None
+            if iso is not None:
+                # In an isolated child ENV_ISOLATION_BACKEND records the
+                # isolation backend (e.g. bwrap), which need not support
+                # protect-config; select the parent-boundary backend normally.
+                protect_backend = select_backend(
+                    MODE_PROTECT_CONFIG,
+                    env={k: v for k, v in env_map.items()
+                         if k != ENV_ISOLATION_BACKEND}).backend
+            info = activate_protect_config(
+                paths, apply_os=True, write_roots=roots,
+                backend=protect_backend)
+            result["protection"] = info
         except IsolationError:
             raise
     return result

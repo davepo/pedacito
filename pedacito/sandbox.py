@@ -849,7 +849,7 @@ def wrap(
                      for p in (getattr(cfg, "sandbox_writable", ()) or ())
                      if Path(p).expanduser().exists()]
             try:
-                from .. import instances as _instances
+                from . import instances as _instances
                 _ident = _instances.frozen_identity()
                 if _ident is not None and not _ident.is_personal:
                     extra.append(_ident.tmp_dir)

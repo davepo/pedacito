@@ -82,8 +82,9 @@ def _require_active_service(service: str) -> None:
     svc = str(service or "").strip().lower()
     act = str(active or "").strip().lower()
     if act != DEFAULT_SERVICE:
-        if svc == DEFAULT_SERVICE or (
-                svc.startswith("pedacito.instance.") and svc != act):
+        allowed = (svc == act or svc.startswith(f"{act}.")
+                   or svc.startswith(f"{act}-"))
+        if not allowed:
             raise SecretStoreError(
                 f"keyring service {service!r} is outside this instance's "
                 f"namespace {active!r}")

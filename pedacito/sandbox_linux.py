@@ -716,7 +716,7 @@ def main(argv: list[str] | None = None) -> None:
             try:
                 apply_landlock(root_path, mode, extra_rw, network, allowed_ports,
                                private_tmp=private_tmp,
-                               read_roots=parsed.read_roots,
+                               read_roots=(parsed.read_roots or None),
                                shared_tmp=parsed.shared_tmp)
                 os.execvp(target[0], target)
             except OSError:
@@ -734,7 +734,7 @@ def main(argv: list[str] | None = None) -> None:
 
     apply_landlock(root_path, mode, extra_rw, network, allowed_ports,
                    private_tmp=parsed.private_tmp,
-                   read_roots=parsed.read_roots,
+                   read_roots=(parsed.read_roots or None),
                    shared_tmp=parsed.shared_tmp)
     os.execvp(target[0], target)
 

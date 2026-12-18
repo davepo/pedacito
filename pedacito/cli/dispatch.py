@@ -1168,8 +1168,7 @@ def _dispatch_main(argv=None) -> int:
             raw_argv)
         raw_argv, isolated, protect_config = (
             _isolation.extract_isolation_flags(raw_argv))
-        env_iso = str(os.environ.get(_isolation.ENV_ISOLATED, "")) in (
-            "1", "true", "yes", "on")
+        env_iso = env_iso_flag(_isolation.ENV_ISOLATED)
         if isolated or env_iso:
             isolated_env = _isolation.begin_isolated_cli(
                 raw_argv, instance_name=explicit_instance)
