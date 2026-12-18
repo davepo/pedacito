@@ -38,7 +38,8 @@ def _cmd_instance(args) -> int:
             record["cleanup_protected"] = info.live or record["active"]
             return record
 
-        result = {"active": {**active.to_dict(), "cleanup_protected": True}}
+        runtime = instance_ui.runtime_status()
+        result = {"active": {**active.to_dict(), "cleanup_protected": True, **runtime}}
         if action == "list":
             result["instances"] = [public(i) for i in instances.list_instances(
                 instances_dir=directory)]
@@ -72,6 +73,7 @@ def _cmd_instance(args) -> int:
         print(json.dumps(result))
         return 0
     print(f"Active: {active.name} ({active.kind}) · protected from cleanup here")
+    print(f"Runtime: {instance_ui.runtime_label(runtime)}")
     if action == "status":
         print(f"Config: {active.user_config}\nState: {active.state_dir}")
     records = [result["instance"]] if "instance" in result else result.get("instances", [])

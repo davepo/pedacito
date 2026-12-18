@@ -503,10 +503,13 @@ def select_backend(mode: str = MODE_ISOLATED, *, requested: str | None = None,
         f"{platform or _platform_name()}: {detail}")
 
 
-def isolation_status() -> dict:
-    """Structured status for the current process (used by CLI/UI/tests)."""
+def isolation_status(*, runtime_only: bool = False) -> dict:
+    """Return active flags only for UI refreshes, otherwise include diagnostics."""
     iso = _ACTIVE_ISO
     active_protected = bool(_PROTECT_STATE.active)
+    flags = {"isolated": iso is not None, "protect_config": active_protected}
+    if runtime_only:
+        return flags
     caps = None
     try:
         mode = MODE_ISOLATED if iso is not None else MODE_PROTECT_CONFIG
@@ -521,8 +524,7 @@ def isolation_status() -> dict:
     return {
         "mode": (MODE_ISOLATED if iso is not None else
                  MODE_PROTECT_CONFIG if active_protected else ""),
-        "isolated": iso is not None,
-        "protect_config": active_protected,
+        **flags,
         "backend": (iso.backend if iso is not None else
                     (caps.backend if caps is not None and active_protected else "")),
         "native": bool(caps.native) if caps is not None else False,

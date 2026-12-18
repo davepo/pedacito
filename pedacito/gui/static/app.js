@@ -2737,7 +2737,7 @@ function TopBar() {
       <div class="tb-row" id="tbRow1">
         <div class="brand"><img class="brand-icon" src="/static/icons/pedacito.svg" alt="" width="20" height="20" /><span class="brand-word">pe<span>da</span>cito</span></div>
         <small title=${document.body.dataset.instance}
-               style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:22ch">
+               style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:32ch">
           ${document.body.dataset.instance}
         </small>
         <button id="mobileTopbarToggle" type="button" class="ghost small"

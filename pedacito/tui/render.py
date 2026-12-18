@@ -1018,7 +1018,7 @@ class RenderMixin:
         from ..instance_ui import label
         line2_parts = [
             {"id": "instance", "text": self._style(label(compact=True), "accent"),
-             "priority": 100, "flex": True, "min_width": min(32, width // 3)},
+             "priority": 100, "flex": True, "min_width": min(44, width // 2)},
             {"id": "auto", "text": (f"{self._style(line2_auto_route + ':', 'muted')} "
                                     f"{self._style(routing, 'success' if routing.startswith('ON') else 'muted')}"),
              "priority": 55},

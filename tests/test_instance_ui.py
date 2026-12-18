@@ -3,10 +3,11 @@
 import json
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
-from pedacito import instance_ui, instances
+from pedacito import instance_ui, instances, isolation
 
 
 @pytest.fixture(autouse=True)
@@ -80,5 +81,45 @@ def test_local_surfaces_use_frozen_identity(kind, monkeypatch, tmp_path):
         line = session.header_lines(80)[1]
         assert expected in line
         assert _display_width(line) <= 80
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("isolated,protected,expected", [
+    (False, False, "isolation off"),
+    (True, False, "--isolated"),
+    (False, True, "--protect-config"),
+    (True, True, "--isolated --protect-config"),
+])
+def test_runtime_modes(isolated, protected, expected, monkeypatch, capsys, tmp_path):
+    from pedacito.cli.cmd_ops import _cmd_instance
+    from pedacito.config import Config
+    from pedacito.gui import server
+    from pedacito.tui import TuiSession
+
+    instances.freeze_instance()
+    monkeypatch.setattr(isolation, "_ACTIVE_ISO", object() if isolated else None)
+    monkeypatch.setattr(isolation, "_PROTECT_STATE", SimpleNamespace(active=protected))
+    args = SimpleNamespace(action="status", name=None, temporary=False, json=True)
+    assert _cmd_instance(args) == 0
+    active = json.loads(capsys.readouterr().out)["active"]
+    assert active["isolated"] is isolated
+    assert active["protect_config"] is protected
+    assert active["cleanup_protected"]
+    args.json = False
+    assert _cmd_instance(args) == 0
+    assert f"Runtime: {expected}\n" in capsys.readouterr().out
+
+    badge = f"{expected} · personal" if isolated or protected else f"personal · {expected}"
+    assert instance_ui.window_title("Pedacito") == f"Pedacito — {badge}"
+    page = server.index_html((server.STATIC / "index.html").read_bytes()).decode()
+    assert f'data-instance="{badge}"' in page
+    session = TuiSession(tmp_path, Config(check_for_updates=False), client=None,
+                         headless=True, width=80, height=24)
+    try:
+        line = session.header_lines(80)[1]
+        assert (badge if isolated or protected else "personal") in line
+        assert ("--isolated" in line) is isolated
+        assert ("--protect-config" in line) is protected
     finally:
         session.close()

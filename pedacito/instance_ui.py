@@ -1,6 +1,6 @@
 """Public instance labels shared by local clients."""
 
-from . import instances
+from . import instances, isolation
 
 
 def current() -> instances.InstanceIdentity:
@@ -8,11 +8,23 @@ def current() -> instances.InstanceIdentity:
     return instances.frozen_identity() or instances.resolve_instance()
 
 
+def runtime_status() -> dict[str, bool]:
+    return isolation.isolation_status(runtime_only=True)
+
+
+def runtime_label(status: dict[str, bool]) -> str:
+    flags = [f"--{key.replace('_', '-')}" for key, active in status.items() if active]
+    return " ".join(flags) or "isolation off"
+
+
 def label(*, compact: bool = False) -> str:
     identity = current()
-    if identity.is_personal:
-        return "personal [guard]" if compact else "personal · cleanup protected"
-    return f"{identity.kind}: {identity.name} · isolated state"
+    name = "personal" if identity.is_personal else f"{identity.kind}: {identity.name}"
+    status = runtime_status()
+    mode = runtime_label(status)
+    if any(status.values()):
+        return f"{mode} · {name}"
+    return name if compact else f"{name} · {mode}"
 
 
 def window_title(title: str) -> str:
