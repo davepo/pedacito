@@ -1314,7 +1314,13 @@ def _dispatch_main(argv=None) -> int:
             project = next((str(p) for p in project if p), None)
         if not project:
             project = str(root_path) if root_path is not None else "."
-        elif root_path is not None and not Path(str(project)).is_absolute():
+        elif root_path is None:
+            # An explicit TUI directory (even ".") is the workspace. Pin it
+            # before _config so an ancestor's .pedacito cannot claim the run.
+            target = Path(project).expanduser().resolve()
+            if target.is_dir():
+                args.root = project = str(target)
+        elif not Path(str(project)).is_absolute():
             project = str((root_path / str(project)).resolve())
         args.project = str(project)
         args.paths = [args.project]
