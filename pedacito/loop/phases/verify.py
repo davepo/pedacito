@@ -1288,7 +1288,9 @@ def _is_conditional_repair_task(task: str) -> bool:
     Such a task is satisfied by evidence that the current suite is green, not
     by editing a particular file: a clean no-op is a legitimate completion
     when a fresh, relevant test run passed on the current workspace."""
-    text = " ".join(str(task or "").split())
+    from ... import verify as verify_mod
+    cleaned = verify_mod.clean_task_for_coverage(str(task or ""))
+    text = " ".join(cleaned.split())
     if not text:
         return False
     if any(rx.search(text) for rx in _CONDITIONAL_REPAIR_RES):

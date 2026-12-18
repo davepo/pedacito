@@ -1941,7 +1941,9 @@ def requirement_ledger(
     evidence_sha`` (using ``tracker`` when provided, else a fresh tracker).
     """
     if include_status:
-        tr = tracker if (tracker is not None and (not task or tracker.task == task)) else RequirementTracker(task, limit)
+        tr = (tracker if (tracker is not None
+                          and (not task or tracker_matches_task(tracker, task)))
+              else RequirementTracker(task, limit))
         return tr.requirement_ledger()
     return [(r.text, r.terms) for r in _requirements_from_task(task, limit)
             if r.kind != "constraint"]
@@ -3801,6 +3803,32 @@ def clean_task_for_coverage(task: str) -> str:
     return text.strip()
 
 
+def tracker_matches_task(tracker, task: str) -> bool:
+    """True when `tracker` belongs to `task` (raw or cleaned for coverage).
+
+    `gather.py` builds `agent.requirements` from
+    `clean_task_for_coverage(task)` so harness wrappers (`ORIGINAL USER GOAL` /
+    `CURRENT TASK`, `CONTEXT FROM PRIOR INVESTIGATION`, `CREATE-NEW-FILE
+    GUIDANCE`, etc.) stay out of the mined requirement ledger, while callers in
+    `execute_step` / `answer` / `repair` still hold the wrapped task prompt. An
+    empty `tracker.task` (e.g. a repair prompt) matches only an empty task.
+    """
+    if tracker is None:
+        return False
+    have = str(getattr(tracker, "task", "") or "")
+    raw = str(task or "")
+    if have == raw:
+        return True
+    if not have or not raw:
+        return False
+    cleaned = clean_task_for_coverage(raw)
+    if not cleaned:
+        return False
+    if have == cleaned:
+        return True
+    return clean_task_for_coverage(have) == cleaned
+
+
 def _clause_candidate_files(root: Path, req: Requirement) -> list[str]:
     """Existing on-disk files a clause names or anchors (BUG-002): its located
     anchors/read/edit spans plus any file token in its text that exists."""
@@ -3864,7 +3892,7 @@ def _unaddressed(task: str, reply: str, edits,
     as findings) and `coverage_seeds` (which turns the edit ones into
     follow-up intents). Runs for prose-only replies too (P1a), not only when
     edit blocks are present."""
-    if tracker is None or tracker.task != task:
+    if not tracker_matches_task(tracker, task):
         tracker = RequirementTracker(task)
     else:
         # A dry-run or candidate-scoring pass must not advance the run's
@@ -4065,7 +4093,7 @@ def unmet_requirements(root, task: str, edits,
     follow-up can point at the exact line instead of re-guessing. For a
     replace clause only the from-side is re-checked: the to-side is an
     insertion the after-text check already owns (BUG-009)."""
-    if tracker is None or tracker.task != task:
+    if not tracker_matches_task(tracker, task):
         tracker = RequirementTracker(task)
     else:
         tracker = copy.deepcopy(tracker)
