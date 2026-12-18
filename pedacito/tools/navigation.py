@@ -787,6 +787,13 @@ def _authorize_external_read(index, cfg, target: str) -> tuple[Path | None, str]
             index.root, target, approved_roots=approved)
     except security.SecurityError as exc:
         return None, f"ERROR: {exc}"
+    try:
+        from .. import isolation as _isolation
+        refusal = _isolation.protected_read_refusal(resolved)
+        if refusal:
+            return None, refusal
+    except Exception:
+        pass
     if matched is not None:
         return resolved, ""
     if security.permission_broker_active():
@@ -1037,6 +1044,17 @@ def tool_read(index, cfg, file: str, start: int, end: int,
     giant class -- `read_skeleton = false` restores plain truncation."""
     file = _as_text(file)
     symbol = _as_text(symbol).strip()
+    if file.strip():
+        try:
+            from .. import isolation as _isolation
+            raw_target = Path(file.strip().strip("`\"'"))
+            if not raw_target.is_absolute():
+                raw_target = Path(index.root) / raw_target
+            refusal = _isolation.protected_read_refusal(raw_target)
+            if refusal:
+                return refusal
+        except Exception:
+            pass
     raw_start = _as_int(start, 1)
     raw_end = _as_int(end, 0)
     # BUG-012a: `read src/main.js` with start=226, end=223 used to be clamped
@@ -1334,6 +1352,17 @@ def tool_grep(index, pattern: str, scope: str = "", cfg=None,
             or scope.strip().rstrip("/").lower().startswith(".pedacito/scratch"):
         # The harness's spilled tool output is read-only and never indexed.
         return grep_scratch(index.root, pattern)
+    if scope.strip():
+        try:
+            from .. import isolation as _isolation
+            raw_scope = Path(scope.strip().strip("`\"'"))
+            if not raw_scope.is_absolute():
+                raw_scope = Path(index.root) / raw_scope
+            refusal = _isolation.protected_read_refusal(raw_scope)
+            if refusal:
+                return refusal
+        except Exception:
+            pass
     # An explicit external absolute/`..` scope is served read-only (and gated)
     # from disk -- never adopted into the index.
     if scope and _is_external_read_candidate(scope):

@@ -21,6 +21,7 @@ from .. import config_editor
 from .. import fileio
 from .. import i18n
 from .. import imagegen
+from .. import isolation as _isolation
 from .. import modelcard
 from .. import providers
 from .. import themes as themes_mod
@@ -104,6 +105,7 @@ def read_profile_prefs() -> dict:
     return out
 
 
+@_isolation.owner_action
 def _write_profile_prefs(prefs: dict) -> None:
     path = _profile_prefs_path()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -339,6 +341,7 @@ def _harden_user_paths() -> None:
             pass
 
 
+@_isolation.owner_action
 def _write_config_locked(path: Path, text: str) -> None:
     """Write one validated config file while the caller holds
     ``_CONFIG_WRITE_LOCK`` (backup + atomic replace + permission floor)."""
@@ -974,6 +977,7 @@ def rename_profile(which: str, old_name: str, new_name: str,
     return out
 
 
+@_isolation.owner_action
 def save_raw(
     which: str,
     text: str,
@@ -1557,6 +1561,7 @@ def baseline_text() -> str:
     return "\n".join(lines)
 
 
+@_isolation.owner_action
 def reset_to_baseline() -> dict:
     """Back the user config up with a timestamp, wipe all profiles and role
     assignments, and restore the recommended baseline defaults."""
@@ -1581,6 +1586,7 @@ def reset_to_baseline() -> dict:
 
 # --- GUI theme ------------------------------------------------------------------
 
+@_isolation.owner_action
 def save_theme(name: str,
                expected_revision: str | None = None) -> dict:
     """Persist `gui_theme` in the user config and reflect it in the live

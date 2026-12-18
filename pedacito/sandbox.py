@@ -550,7 +550,8 @@ def _win_scope_note(scope: DynamicSandboxScope) -> str:
 
 
 def _bwrap_args(root: Path, network: bool, extra_rw: list[Path], *,
-                mode: str = "workspace-write") -> list[str]:
+                mode: str = "workspace-write",
+                protected_paths: tuple[Path, ...] = ()) -> list[str]:
     args = ["bwrap", "--die-with-parent", "--new-session", "--unshare-pid",
             "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
             "--tmpfs", "/tmp"]
@@ -582,6 +583,16 @@ def _bwrap_args(root: Path, network: bool, extra_rw: list[Path], *,
         args += ["--tmpfs", str(d)]
     for f in files:
         args += ["--ro-bind", "/dev/null", str(f)]
+    # Protected configuration (--protect-config) is hidden/read-only for the
+    # child and any descendant, regardless of dynamic writable grants.
+    for p in protected_paths:
+        try:
+            if p.is_dir() and not p.is_symlink():
+                args += ["--tmpfs", str(p)]
+            elif p.is_file() and not p.is_symlink():
+                args += ["--ro-bind", "/dev/null", str(p)]
+        except OSError:
+            continue
     return args + ["--chdir", str(root), "--"]
 
 
@@ -610,7 +621,8 @@ def _seatbelt_canonical(p: Path) -> str:
 def seatbelt_profile(root: Path, network: bool, extra_rw: list[Path], *,
                      mode: str = "workspace-write",
                      allowed_loopback_ports: tuple[int, ...] = (),
-                     allow_loopback_bind: bool = False) -> str:
+                     allow_loopback_bind: bool = False,
+                     protected_paths: tuple[Path, ...] = ()) -> str:
     """The Seatbelt profile (last matching rule wins)."""
     # `/private/tmp` and `/private/var/folders` are always writable; in
     # `read-only` mode they are the ONLY writable trees (the project and
@@ -655,21 +667,30 @@ def seatbelt_profile(root: Path, network: bool, extra_rw: list[Path], *,
         lines.append(f"(deny file-read* (subpath {_sbpl(str(p))}))")
     for p in files:
         lines.append(f"(deny file-read* (literal {_sbpl(str(p))}))")
+    for p in protected_paths:
+        canon = _sbpl(str(p))
+        if p.is_dir():
+            lines.append(f"(deny file-read* file-write* (subpath {canon}))")
+        else:
+            lines.append(f"(deny file-read* file-write* (literal {canon}))")
     return "\n".join(lines)
 
 
 def _prefix(backend: str, root: Path, network: bool, extra_rw: list[Path],
             mode: str = "workspace-write",
             allowed_loopback_ports: tuple[int, ...] = (),
-            allow_loopback_bind: bool = False) -> list[str]:
+            allow_loopback_bind: bool = False,
+            protected_paths: tuple[Path, ...] = ()) -> list[str]:
     if backend == "bwrap":
-        return _bwrap_args(root, network, extra_rw, mode=mode)
+        return _bwrap_args(root, network, extra_rw, mode=mode,
+                           protected_paths=protected_paths)
     # `--` ends sandbox-exec's own options, so an argv[0] starting with `-`
     # can never be read as a Seatbelt flag.
     return ["sandbox-exec", "-p",
             seatbelt_profile(root, network, extra_rw, mode=mode,
                              allowed_loopback_ports=allowed_loopback_ports,
-                             allow_loopback_bind=allow_loopback_bind),
+                             allow_loopback_bind=allow_loopback_bind,
+                             protected_paths=protected_paths),
             "--"]
 
 
@@ -816,6 +837,39 @@ def wrap(
     validated (overly broad / denylisted paths and invalid ports raise
     `SandboxRefused`); in `read-only` mode `extra_rw_paths` never grants
     writes (it is omitted, mirroring `sandbox_writable`)."""
+    # OS-enforced isolation / protected configuration applies even when the
+    # normal agent sandbox config is off or read-only.
+    try:
+        from . import isolation as _isolation
+        if _isolation.isolation_enforced():
+            return list(argv), "isolated OS boundary active (inherited)"
+        protected = _isolation.protected_config_paths()
+        if protected:
+            extra = [Path(p).expanduser().resolve()
+                     for p in (getattr(cfg, "sandbox_writable", ()) or ())
+                     if Path(p).expanduser().exists()]
+            try:
+                from .. import instances as _instances
+                _ident = _instances.frozen_identity()
+                if _ident is not None and not _ident.is_personal:
+                    extra.append(_ident.tmp_dir)
+            except Exception:
+                pass
+            extra_rw = [*extra, *[Path(p).expanduser().resolve()
+                                  for p in extra_rw_paths or ()
+                                  if Path(p).expanduser().exists()]]
+            root_path = Path(root).expanduser().resolve()
+            try:
+                return _isolation.wrap_child_argv(
+                    list(argv), root=root_path, protected_paths=protected,
+                    network=bool(getattr(cfg, "sandbox_network", False)),
+                    extra_rw=extra_rw,
+                    allowed_ports=allowed_loopback_ports,
+                    cwd=root_path)
+            except _isolation.IsolationUnsupportedError as exc:
+                raise SandboxRefused(str(exc)) from exc
+    except ImportError:
+        pass
     mode = effective_sandbox_mode(cfg, root=root)
     if mode in ("off", "danger-full-access"):
         return list(argv), ""
