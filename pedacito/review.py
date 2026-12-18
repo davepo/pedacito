@@ -28,8 +28,9 @@ import threading
 import time
 import webbrowser
 from bisect import bisect_right
-from contextlib import nullcontext
-from dataclasses import asdict, dataclass, field
+from contextlib import contextmanager, nullcontext
+from copy import copy
+from dataclasses import asdict, dataclass, field, replace
 from difflib import SequenceMatcher
 from http.server import BaseHTTPRequestHandler
 from itertools import accumulate
@@ -488,7 +489,11 @@ class ReviewQueue:
             clean = clean[3:]
         self._short = (clean[-8:] or "default")
         self.default_ttl_s = float(default_ttl_s or 1800.0)
+        # Serialize writers through effect recording, but let control readers
+        # observe the last staged proposal while a writer is working on it.
+        self._decision_lock = threading.RLock()
         self._lock = threading.RLock()
+        self._deciding: StagedReview | None = None
         self._reviews: dict[str, StagedReview] = {}
         self._seq = 0
         # A non-GUI host (TUI/RPC/daemon) sets this to be notified when a
@@ -694,12 +699,12 @@ class ReviewQueue:
 
     # -- lookup ------------------------------------------------------------
     def get(self, review_id: str) -> StagedReview | None:
-        with self._lock:
+        with self._decision_lock, self._lock:
             return self._reviews.get(str(review_id or ""))
 
     def list_pending(self) -> list[dict]:
         """JSON-safe summaries of every undecided review."""
-        with self._lock:
+        with self._decision_lock, self._lock:
             return [{
                 "review_id": r.review_id,
                 "session_id": r.session_id,
@@ -712,11 +717,45 @@ class ReviewQueue:
 
     def pending_reviews(self) -> list[StagedReview]:
         """The live StagedReview objects, oldest first (GUI convenience)."""
-        with self._lock:
+        with self._decision_lock, self._lock:
             return sorted((r for r in self._reviews.values() if not r.outcome),
                           key=lambda r: r.created_at)
 
+    @staticmethod
+    def _proposal_view(review: StagedReview) -> StagedReview:
+        # Selection and hand edits mutate the writer's FileDiffs. Keep their
+        # pre-selection fields, sharing the rows, hunks and image strings.
+        return replace(review, diffs=[copy(d) for d in review.diffs])
+
+    def control_reviews(self) -> dict[str, StagedReview]:
+        """Snapshot proposals without waiting for a sign-off write.
+
+        Include terminal identities so merging durable records never needs
+        a second, potentially blocking, live lookup.
+        """
+        with self._lock:
+            reviews = {}
+            for rid, review in self._reviews.items():
+                if self._deciding is not None and rid == self._deciding.review_id:
+                    reviews[rid] = self._deciding
+                else:
+                    reviews[rid] = review if review.outcome else self._proposal_view(review)
+            return reviews
+
     # -- decisions ---------------------------------------------------------
+    @contextmanager
+    def _decision(self, review_id):
+        with self._decision_lock:
+            with self._lock:
+                review = self._reviews.get(str(review_id or ""))
+                if review is not None and not review.outcome:
+                    self._deciding = self._proposal_view(review)
+            try:
+                yield review
+            finally:
+                with self._lock:
+                    self._deciding = None
+
     def decide(self, review_id: str, action: str, *,
                files: list[str] | None = None,
                accepted_hunks: dict[str, list[int]] | None = None
@@ -731,8 +770,7 @@ class ReviewQueue:
         recovered after a restart (or a file edited underneath it) is
         refused with a recoverable explanation instead of silently applied.
         """
-        with self._lock:
-            review = self._reviews.get(str(review_id or ""))
+        with self._decision(review_id) as review:
             if review is None:
                 return False, f"unknown review {review_id!r}"
             if review.outcome:
@@ -873,7 +911,7 @@ class ReviewQueue:
     def expire_stale(self, now: float | None = None) -> int:
         """Expire every undecided review whose TTL has elapsed."""
         moment = time.time() if now is None else float(now)
-        with self._lock:
+        with self._decision_lock, self._lock:
             stale = [r for r in self._reviews.values()
                      if not r.outcome and r.expires_at
                      and moment >= r.expires_at]
@@ -883,7 +921,7 @@ class ReviewQueue:
 
     def cancel_all(self, reason: str = "session cancelled") -> int:
         """Cancel every undecided review (a session teardown unblocks waiters)."""
-        with self._lock:
+        with self._decision_lock, self._lock:
             pending = [r for r in self._reviews.values() if not r.outcome]
             for review in pending:
                 self._discard_locked(
@@ -907,6 +945,8 @@ class ReviewQueue:
         durable store the revision stays in memory only. Returns (ok, detail).
         """
         with self._lock:
+            if self._deciding is not None:
+                return False, "review decision in progress; refresh before revising"
             review = self._reviews.get(str(review_id or ""))
             if review is None:
                 return False, f"unknown review {review_id!r}"
@@ -999,6 +1039,11 @@ class ReviewQueue:
 
         Returns the re-attached (decidable) reviews, oldest first.
         """
+        # Daemon control admission also probes recovery. Defer that best-effort
+        # work rather than revalidating against a partially written tree.
+        with self._lock:
+            if self._deciding is not None:
+                return []
         store = self._durable_store()
         if store is None:
             return []
@@ -1012,6 +1057,8 @@ class ReviewQueue:
             return []
         recovered: list[StagedReview] = []
         with self._lock:
+            if self._deciding is not None:
+                return []
             for row in rows:
                 rid = str(row.get("review_id") or "")
                 if not rid or rid in self._reviews:
@@ -1092,7 +1139,7 @@ class ReviewQueue:
     def close(self) -> None:
         """Close the durable store this queue opened itself (an injected
         store stays the caller's to close)."""
-        with self._lock:
+        with self._decision_lock, self._lock:
             store = self._store if self._owns_store else None
             if store is not None:
                 self._store = None

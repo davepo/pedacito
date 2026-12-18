@@ -186,8 +186,14 @@ def _pending_reviews(review_queue, *, root=None) -> list:
         return []
     out: list = []
     seen: set[str] = set()
+    registry = review_queue
     try:
-        pending = review_queue.pending_reviews()
+        read_registry = getattr(review_queue, "control_reviews", None)
+        if callable(read_registry):
+            registry = read_registry()
+            pending = list(registry.values())
+        else:
+            pending = review_queue.pending_reviews()
         if isinstance(pending, list):
             for item in pending:
                 if getattr(item, "outcome", ""):
@@ -237,7 +243,7 @@ def _pending_reviews(review_queue, *, root=None) -> list:
         if not rid or rid in seen:
             continue
         try:
-            if review_queue.get(rid) is not None:
+            if registry.get(rid) is not None:
                 continue
         except Exception:
             pass
@@ -663,7 +669,9 @@ def stage_hunk_revision(review_queue, context: dict, *, root=None) -> dict:
     else:
         review.diffs[:] = new_diffs
         review.revision = int(getattr(review, "revision", 1) or 1) + 1
-    staged = getattr(review_queue, "get", lambda _rid: None)(review.review_id)
+    read_registry = getattr(review_queue, "control_reviews", None)
+    registry = read_registry() if callable(read_registry) else review_queue
+    staged = getattr(registry, "get", lambda _rid: None)(review.review_id)
     return {
         "ok": True,
         "file": str(fd.rel),
@@ -938,6 +946,14 @@ def submit(plane, sid, body, *, cfg, enqueue, cancel, retry, branch=None,
            review_queue=None, root=None):
     """Called with the session slot locked. Queue admission can fail, in
     which case we must store a rejection, not a successful phantom enqueue."""
+    if body == {"query": "command_context"}:
+        # Observe the same fences as a full snapshot without rendering staged
+        # diffs. The subsequent command still has to pass plane.submit().
+        state = plane.snapshot()
+        return 200, {"ok": True, "session_id": sid, "control": {
+            key: state[key] for key in (
+                "version", "attempt_id", "root_task_id", "revision")}}
+
     cmd = ControlCommand.from_dict(body)
     if cmd.kind not in CONTROL_EXTENDED_KINDS:
         return 400, {"ok": False, "detail": "Unknown control command",
@@ -1061,6 +1077,16 @@ def remote(sid, body=None, *, state_dir=None):
     return daemon_request("GET" if body is None else "POST",
                           f"/v1/sessions/{sid}/control", body,
                           state_dir=state_dir, timeout=3.0)
+
+
+def command_context(sid, action, *, state_dir=None):
+    """Fetch only the state needed to compose a version-bound CLI command."""
+    if action not in ("status", "revise-hunk", "retry"):
+        code, body = remote(sid, {"query": "command_context"}, state_dir=state_dir)
+        # Older owners only understand the full snapshot.
+        if code != 400 or body.get("detail") != "Unknown control command":
+            return code, body
+    return remote(sid, state_dir=state_dir)
 
 
 def resolve_session(session_id="", root=None, *, state_dir=None,
