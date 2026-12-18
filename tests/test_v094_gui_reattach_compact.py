@@ -94,9 +94,44 @@ def test_compact_expanded_toolbar_keeps_prompt_and_controls_reachable(page, serv
     server.set_session(SID, prompt_queue=[{"id": str(i), "text": "queued"} for i in range(4)])
     page.evaluate("PDC.refreshState()")
     page.wait_for_selector("#promptQueue .queue-item")
-    page.locator("#input").scroll_into_view_if_needed()
-    assert page.locator(".composer-scroll").evaluate("el => el.scrollTop > 0")
+    assert page.locator("#input").evaluate(hit)
+    page.hover("#promptQueue")
+    page.mouse.wheel(0, 100)
+    page.wait_for_function("document.querySelector('#promptQueue').scrollTop > 0")
     assert page.locator("#input").evaluate(hit)
     page.click("#input")
     assert page.locator("#input:focus").count() == 1
     assert page.locator("#queueBtn").evaluate(hit)
+
+
+def test_compact_stopped_queue_keeps_next_task_editor_clickable(page, server):  # noqa: F811
+    page.set_viewport_size({"width": 720, "height": 480})
+    _open(page, server)
+    with page.expect_request("**/api/stop"):
+        page.click("#sendBtn")
+    page.wait_for_selector("#input:disabled")
+    server.set_session(SID, job=None, prompt_queue=[
+        {"id": "held", "mode": "task", "text": "Previous follow-up", "held": True},
+    ])
+    page.evaluate("PDC.refreshState()")
+    page.wait_for_selector('#promptQueue .queue-item:has-text("Stopped")')
+
+    server.set_session(SID, job={"id": 13, "kind": "task", "title": "Next", "cancelled": False})
+    page.evaluate("PDC.refreshState()")
+    page.wait_for_selector("#queueBtn:enabled")
+    page.click("#mobileTopbarToggle")
+    page.wait_for_selector('#topbar[data-tb-expanded="1"]')
+    page.wait_for_selector('.run-controls button:text-is("Pause")')
+
+    # Locator.click() would scroll a clipped editor into view before clicking.
+    editor = page.locator("#input")
+    for fraction, text in ((0.1, "left"), (0.5, "center"), (0.9, "right")):
+        editor.blur()
+        box = editor.bounding_box()
+        x, y = box["x"] + fraction * box["width"], box["y"] + box["height"] / 2
+        assert page.evaluate("([x, y]) => document.elementFromPoint(x, y)?.id", [x, y]) == "input"
+        page.mouse.click(x, y)
+        assert page.locator("#input:focus").count() == 1
+        page.keyboard.press("Control+a")
+        page.keyboard.type(text)
+        assert editor.input_value() == text
