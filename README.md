@@ -62,6 +62,19 @@ Machine clients can drive one warm session over stdio: `pedacito rpc` speaks
 newline-delimited JSONL-RPC, and `pedacito acp` speaks JSON-RPC 2.0 Agent
 Client Protocol for editors and agent hosts.
 
+## What's new in 0.9.4
+
+- **Root-task continuity & scoped memory:** Long tasks keep their root objective across compaction and restart, with scoped memory records (`inspect_entry`, `verify_record`, `contradict_record`), revision-bound evidence, and multi-run root-task undo wired into the desktop workspace.
+- **Hardware-aware scheduling & delegation:** Scheduling telemetry and dispatch adapt to local hardware, subagent patch-back fan-in detects conflicts with parent verification, and delegation-vs-baseline tracking runs under a default policy.
+- **Shared control, steering & compact layouts:** Versioned criteria with checkpoint-linked branches, append-only hunk revisions, and explicit retry work across GUI, TUI, and CLI, paired with compact desktop and terminal layouts that prioritize live actions and context.
+- **Diagnostics services:** Versioned compatibility fingerprints, profile `chat_template` metadata preservation (inspected as text, never rendered), and deterministic JSON reports for discovery, doctor, and calibration — wired into a new GUI diagnostics view across all 7 UI locales.
+- **Compatibility:** No new opt-in flags or user-facing config fields; the five v0.9.3 optimization switches stay `false` by default, and existing v0.9.3 SQLite stores, logs, and traces load cleanly.
+
+See the [changelog](CHANGELOG.md) for the full list of work packages and compatibility notes.
+
+<details>
+<summary>Previous releases (v0.3.0 – v0.9.3)</summary>
+
 ## What's new in 0.9.3
 
 - **Large workspaces:** The file tree and viewer render only the visible portion of large lists and files. Pedacito can discover pnpm, Nx and Turborepo workspaces without running project scripts.
@@ -71,9 +84,6 @@ Client Protocol for editors and agent hosts.
 - **License change:** v0.9.3 uses [AGPL-3.0-only](#license). Earlier MIT releases retain their original terms.
 
 See the [changelog](CHANGELOG.md) for compatibility notes and benchmark changes.
-
-<details>
-<summary>Previous releases (v0.3.0 – v0.9.2)</summary>
 
 ## What's new in 0.9.2
 

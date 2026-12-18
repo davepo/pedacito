@@ -59,6 +59,19 @@ Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp) 
 
 Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para la ayuda integrada.
 
+## Novedades en 0.9.4
+
+- **Continuidad de tarea raíz y memoria con alcance:** Las tareas largas conservan su objetivo raíz tras compactaciones y reinicios, con registros de memoria con alcance (`inspect_entry`, `verify_record`, `contradict_record`), evidencia ligada a revisiones y deshacer multi-ejecución integrados en el escritorio.
+- **Planificación consciente del hardware y delegación:** La telemetría y el despacho de planificación se adaptan al hardware local, la integración de parches de subagentes detecta conflictos con verificación del padre y la comparación de delegación frente a línea base opera bajo una política predeterminada.
+- **Control compartido, dirección y diseños compactos:** Criterios versionados con ramas vinculadas a checkpoints, revisiones de hunks de solo adición y reintento explícito en GUI, TUI y CLI, junto con diseños compactos en escritorio y terminal que priorizan acciones en vivo y contexto.
+- **Servicios de diagnóstico:** Huellas de compatibilidad versionadas, preservación de metadatos `chat_template` del perfil (inspeccionados como texto, nunca renderizados) e informes JSON deterministas para descubrimiento, doctor y calibración — integrados en una nueva vista de diagnósticos en la GUI en los 7 idiomas de interfaz.
+- **Compatibilidad:** Sin nuevas banderas opcionales ni ajustes de usuario; los cinco interruptores de optimización de v0.9.3 siguen en `false` por defecto, y los almacenes SQLite, registros y trazas de v0.9.3 se cargan sin problemas.
+
+Consulta el [registro de cambios](CHANGELOG.md) para ver la lista completa de paquetes de trabajo y notas de compatibilidad.
+
+<details>
+<summary>Versiones anteriores (v0.3.0 – v0.9.3)</summary>
+
 ## Novedades en 0.9.3
 
 - **Proyectos grandes:** El árbol de archivos y el visor solo muestran la parte visible de listas y archivos grandes. Pedacito detecta espacios de trabajo de pnpm, Nx y Turborepo sin ejecutar scripts del proyecto.
@@ -68,9 +81,6 @@ Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para
 - **Cambio de licencia:** La versión 0.9.3 usa [AGPL-3.0-only](#licencia). Las versiones anteriores publicadas bajo MIT conservan sus condiciones originales.
 
 Consulta el [registro de cambios](CHANGELOG.md) para ver las notas de compatibilidad y los cambios en las pruebas de rendimiento.
-
-<details>
-<summary>Versiones anteriores (v0.3.0 – v0.9.2)</summary>
 
 ## Novedades en 0.9.2
 
