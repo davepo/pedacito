@@ -299,6 +299,7 @@ def list_profiles(cfg) -> list[dict]:
         # saved role recommendation can be re-validated later with
         # `inference_opt.recommendation_status` -- a model or template change
         # behind the same endpoint flips the digest and invalidates it.
+        row_probe = None
         try:
             from types import SimpleNamespace
             from . import inference_opt
@@ -307,15 +308,25 @@ def list_profiles(cfg) -> list[dict]:
                 model=model,
                 model_quant=body.get(
                     "model_quant", getattr(cfg, "model_quant", "") or ""),
+                model_digest=body.get(
+                    "model_digest", getattr(cfg, "model_digest", "") or ""),
+                model_size_bytes=size_bytes,
                 server_kind=body.get(
                     "server_kind", getattr(cfg, "server_kind", "") or ""),
+                server_build=body.get(
+                    "server_build", getattr(cfg, "server_build", "") or ""),
+                server_version=body.get(
+                    "server_version", getattr(cfg, "server_version", "") or ""),
+                runtime_version=body.get(
+                    "runtime_version", getattr(cfg, "runtime_version", "") or ""),
                 chat_template=body.get(
                     "chat_template", getattr(cfg, "chat_template", "") or ""),
                 template=body.get("template", "") or "",
                 context_tokens=body.get(
                     "context_tokens", getattr(cfg, "context_tokens", 0) or 0),
                 vram_gb=vram,
-                model_size_bytes=size_bytes,
+                hardware_id=body.get(
+                    "hardware_id", getattr(cfg, "hardware_id", "") or ""),
                 k_cache_quant=body.get(
                     "k_cache_quant", getattr(cfg, "k_cache_quant", "") or ""),
                 v_cache_quant=body.get(
@@ -323,14 +334,87 @@ def list_profiles(cfg) -> list[dict]:
                 kv_cache_bytes_per_token=body.get(
                     "kv_cache_bytes_per_token",
                     getattr(cfg, "kv_cache_bytes_per_token", 0) or 0),
+                reserve_tokens=body.get(
+                    "reserve_tokens", getattr(cfg, "reserve_tokens", 0) or 0),
             )
             rec["compat"] = inference_opt.compatibility_diagnostics(
                 row_probe,
-                card=card if isinstance(card, dict) else None)
+                card=card if isinstance(card, dict) else None,
+                thinking=card if isinstance(card, dict) else None)
         except Exception:
             rec["compat"] = {}
+        # WP-9503 03a: stale invalidation when the saved compatibility
+        # fingerprint no longer matches current metadata, and the bounded
+        # capability evidence (with manual profile overrides honoured).
+        compat_state: dict = {}
+        if isinstance(card, dict):
+            try:
+                compat_state = modelcard.compat_invalidation(card, row_probe)
+            except Exception:
+                compat_state = {}
+        rec["compat_status"] = compat_state
+        if compat_state.get("stale"):
+            rec["status"] = "stale"
+            rec["stale_reason"] = str(compat_state.get("reason") or "")
+            rec["stale_changed"] = list(compat_state.get("changed") or ())
+        try:
+            from . import calibration
+            overrides = {}
+            direct = getattr(cfg, "capability_overrides", None)
+            if isinstance(direct, dict):
+                overrides.update(direct)
+            for okey in ("capability_overrides", "calibration_overrides"):
+                if isinstance(body.get(okey), dict):
+                    overrides.update(body[okey])
+            compat = rec.get("compat") if isinstance(rec.get("compat"),
+                                                     dict) else {}
+            metadata_incomplete = bool(
+                compat.get("required_missing")
+                or (compat_state.get("stale")
+                    and "incomplete" in str(
+                        compat_state.get("reason") or "").lower()))
+            caps = calibration.bounded_initial_checks(
+                row_probe, card=card if isinstance(card, dict) else None,
+                overrides=overrides,
+                stale=(rec.get("status") == "stale"),
+                stale_reason=str(rec.get("stale_reason") or
+                                 "card is stale"),
+                metadata_incomplete=metadata_incomplete)
+            rec["capabilities"] = caps
+            rec["capability_status"] = _capability_status(caps)
+            rec["fallback"] = caps.get("fallback") or {}
+            rec["manual_overrides"] = list(caps.get("manual_overrides") or ())
+            uc = ((caps.get("domains") or {}).get("usable_context") or {})
+            ucv = uc.get("value") if isinstance(uc.get("value"), dict) else {}
+            rec["usable_context_tokens"] = ucv.get("usable_tokens")
+        except Exception:
+            rec["capabilities"] = {}
+            rec["capability_status"] = "unavailable"
+            rec["fallback"] = {}
+            rec["manual_overrides"] = []
+            rec["usable_context_tokens"] = None
         out.append(rec)
     return out
+
+
+def _capability_status(capabilities: dict) -> str:
+    """One compact row status: measured/estimated/degraded/stale/failed."""
+    caps = capabilities if isinstance(capabilities, dict) else {}
+    if caps.get("stale"):
+        return "stale"
+    domains = caps.get("domains") if isinstance(caps.get("domains"),
+                                                 dict) else {}
+    statuses = [str((d or {}).get("status") or "unavailable")
+                for d in domains.values() if isinstance(d, dict)]
+    if "failed" in statuses:
+        return "failed"
+    if any(s in ("stale", "deferred", "unavailable") for s in statuses):
+        return "degraded"
+    if any(s == "overridden" for s in statuses):
+        return "overridden"
+    if any(s == "estimated" for s in statuses):
+        return "estimated"
+    return "measured" if statuses else "unavailable"
 
 
 def _is_local(rec: dict) -> bool:
@@ -368,8 +452,13 @@ def recommend(profiles: list[dict]) -> dict:
                   "planner": None, "summarizer": None}
 
     # Worker: highest score among local profiles with context that fits
-    # >= 16k and a generation speed above the floor.
-    local = [p for p in profiles if _is_local(p) and _score(p) is not None]
+    # >= 16k and a generation speed above the floor. A stale or
+    # re-calibrate card is not trusted until re-measured (WP-9503 03a).
+    eligible_profiles = [p for p in profiles
+                         if str(p.get("status") or "ok")
+                         not in ("stale", "re-calibrate")]
+    local = [p for p in eligible_profiles
+             if _is_local(p) and _score(p) is not None]
     worker = None
     for p in local:
         if (p.get("context_fits") or 0) < _WORKER_MIN_CONTEXT:
@@ -395,7 +484,7 @@ def recommend(profiles: list[dict]) -> dict:
     # (Qwen worker + Gemma/Mistral verifier) is preferred over a same-family
     # one, reducing correlated failure modes. The same profile is picked for
     # escalate/verifier/planner.
-    scored = [p for p in profiles if _score(p) is not None
+    scored = [p for p in eligible_profiles if _score(p) is not None
               and (worker is None or p["name"] != worker["name"])]
     eligible = ([p for p in scored
                  if _score(p) + 1e-9 >= _score(worker) + _ESCALATE_MIN_GAIN]
@@ -428,7 +517,7 @@ def recommend(profiles: list[dict]) -> dict:
                           "gated, like items 1.1 and P1b)"}
 
     # Summarizer: fastest profile with score >= 0.55.
-    fast = [p for p in profiles
+    fast = [p for p in eligible_profiles
             if (_score(p) or 0.0) >= _SUMMARIZER_MIN_FIT
             and p.get("tok_per_s") is not None]
     if fast:
