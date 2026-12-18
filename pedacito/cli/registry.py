@@ -30,6 +30,7 @@ COMMAND_HANDLERS = {
     "recover": ("cmd_state", "_cmd_recover"),
     "import": ("cmd_tools", "_cmd_import"),
     "daemon": ("cmd_ops", "_cmd_daemon"),
+    "instance": ("cmd_ops", "_cmd_instance"),
     "agents": ("cmd_ops", "_cmd_agents"),
     "sessions": ("cmd_ops", "_cmd_sessions"),
     "worktree": ("cmd_ops", "_cmd_worktree"),
@@ -129,7 +130,7 @@ COMMAND_HANDLERS = {
 # Early plain dispatch order (before any config load). The command sets are
 # disjoint, so this only documents the historical sequence.
 EARLY_COMMANDS = (
-    "recover", "import", "daemon", "sessions", "agents", "worktree",
+    "recover", "import", "daemon", "instance", "sessions", "agents", "worktree",
     "update", "deps", "dataset", "train", "distill", "bundle", "setup",
     "init", "profile",
 )

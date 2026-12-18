@@ -2736,6 +2736,10 @@ function TopBar() {
     <header id="topbar" data-tb-expanded=${S.ui.mobileTopbarExpanded ? '1' : '0'}>
       <div class="tb-row" id="tbRow1">
         <div class="brand"><img class="brand-icon" src="/static/icons/pedacito.svg" alt="" width="20" height="20" /><span class="brand-word">pe<span>da</span>cito</span></div>
+        <small title=${document.body.dataset.instance}
+               style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:22ch">
+          ${document.body.dataset.instance}
+        </small>
         <button id="mobileTopbarToggle" type="button" class="ghost small"
                 aria-expanded=${S.ui.mobileTopbarExpanded ? 'true' : 'false'}
                 title=${PDC.t('gui.topbar.toggle', null, 'Show/hide toolbar controls')}

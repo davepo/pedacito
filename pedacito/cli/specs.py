@@ -155,7 +155,7 @@ COMMAND_GROUPS = (
         "export", "new")),
     ("Models & Config", (
         "models", "config", "profile", "profiles", "calibrate", "mcp",
-        "memory", "trust", "connect", "serve", "daemon", "procs", "lsp",
+        "memory", "trust", "connect", "serve", "daemon", "instance", "procs", "lsp",
         "tests", "parsers")),
     ("Advanced & Power Tools", (
         "commit", "pr", "issue", "review", "fix-ci", "diagnose", "files",
@@ -996,6 +996,17 @@ COMMAND_SPECS = [
                  "session/request_permission answer before being "
                  "denied (default 120.0)"),
         grp("execution_mode"),
+    ], "defaults": _defaults()},
+    {"name": "instance", "help": "inspect and manage runtime instances", "args": [
+        arg(("action",), nargs="?", default="status",
+            choices=("status", "list", "inspect", "create", "restart", "cleanup"),
+            help="status shows the active identity; cleanup deletes the instance root"),
+        arg(("name",), nargs="?", help="explicit target for inspect/create/restart/cleanup"),
+        arg(("--temporary",), action="store_true",
+            help="create a process-owned instance (stale when this command exits)"),
+        arg(("--yes",), action="store_true",
+            help="confirm cleanup or recreation of a stale temporary instance"),
+        arg(("--json",), action="store_true", help="print one JSON object"),
     ], "defaults": _defaults()},
     {"name": "daemon", "help": t_("cli.cmd.daemon"), "args": [
         arg(("action",), nargs="?", default="status",
