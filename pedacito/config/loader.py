@@ -175,6 +175,11 @@ def _coerce(name: str, value, path: Path | None = None):
                 return str(value)
             raise ConfigError(
                 f"{where}{name} must be a string, got {value!r}")
+        if expected_type is dict:
+            if isinstance(value, dict):
+                return dict(value)
+            raise ConfigError(
+                f"{where}{name} must be a table, got {value!r}")
         raise ConfigError(
             f"{where}{name} must be a whole number of bytes, "
             f"got {value!r}")

@@ -744,21 +744,39 @@ def probe_server_capabilities(server_kind: str, *, probe_response=None) -> dict:
 # or ``unavailable`` (unknown). Everything here is pure data: no rendering,
 # no file writes, no network -- every probe is an input, never started here.
 
-COMPAT_VERSION = 1
+COMPAT_VERSION = 2
 
 # The provenance statuses of a fingerprint dimension.
 MEASURED = "measured"
 ESTIMATED = "estimated"
 UNAVAILABLE = "unavailable"
 
-# The fingerprint dimensions, in canonical order.
+# The fingerprint dimensions, in canonical order. WP-9503 03a adds explicit
+# weight/file identity, server build and hardware dimensions beside the
+# original model/quantization/template/endpoint/reasoning/KV/context set, so
+# a saved capability profile is invalidated when any of those change behind
+# the same endpoint.
 COMPAT_DIMENSIONS = (
     "model",
+    "weights",
     "quantization",
-    "endpoint_runtime",
     "template",
+    "endpoint_runtime",
+    "server_build",
+    "hardware",
     "reasoning_parser",
     "kv_cache_headroom",
+    "context",
+)
+
+# The dimensions a capability profile must be able to compare; used by the
+# conservative fallback to name missing evidence instead of guessing.
+REQUIRED_COMPAT_DIMENSIONS = (
+    "weights",
+    "quantization",
+    "template",
+    "server_build",
+    "hardware",
     "context",
 )
 
@@ -839,6 +857,166 @@ def _compat_quantization(cfg, info: dict) -> dict:
                                  "model-id quantization suffix")
     return _compat_field("", UNAVAILABLE,
                          "no quantization reported or configured")
+
+
+def _compat_weights(cfg, info: dict, card=None) -> dict:
+    """The served weight/file identity: digest and size. Server metadata is
+    measured; configured/profile/card evidence is estimated; neither is
+    unavailable. This catches a re-quantized or replaced GGUF behind the same
+    alias even when the model name did not change."""
+    value: dict = {}
+    digest = str(
+        info.get("weights_digest") or info.get("weights_sha256")
+        or info.get("model_digest") or info.get("digest") or ""
+    ).strip()
+    size = _compat_int(
+        info.get("size_bytes") or info.get("model_size_bytes") or 0)
+    measured = bool(digest or size)
+    if not digest:
+        cfg_digest = str(
+            getattr(cfg, "model_digest", "")
+            or getattr(cfg, "weights_digest", "") or ""
+        ).strip()
+        if cfg_digest:
+            digest = cfg_digest
+            measured = False
+    if size <= 0:
+        cfg_size = _compat_int(getattr(cfg, "model_size_bytes", 0))
+        if cfg_size > 0:
+            size = cfg_size
+            measured = False
+    if (not digest or size <= 0) and isinstance(card, dict):
+        fp = card.get("fingerprint") if isinstance(card.get("fingerprint"),
+                                                   dict) else {}
+        measured_card = card.get("measured") if isinstance(
+            card.get("measured"), dict) else {}
+        if not digest:
+            card_digest = str(
+                fp.get("model_digest") or fp.get("digest")
+                or measured_card.get("model_digest") or ""
+            ).strip()
+            if card_digest:
+                digest = card_digest
+                measured = False
+        if size <= 0:
+            card_size = _compat_int(
+                fp.get("size_bytes") or measured_card.get("size_bytes") or 0)
+            if card_size > 0:
+                size = card_size
+                measured = False
+    if digest:
+        value["digest"] = digest
+    if size > 0:
+        value["size_bytes"] = size
+    if value:
+        return _compat_field(
+            value, MEASURED if measured else ESTIMATED,
+            ("server model_info weight digest/size" if measured else
+             "configured or saved card weight digest/size"))
+    return _compat_field({}, UNAVAILABLE,
+                         "no weight digest or size reported or configured")
+
+
+def _compat_server_build(cfg, info: dict, label: str = "") -> dict:
+    """The serving runtime build/version. A server-reported or discovery
+    build is measured; a configured profile build is estimated; neither is
+    unavailable. Kept separate from ``endpoint_runtime`` so a runtime upgrade
+    behind the same host flips the digest."""
+    value: dict = {}
+    build = str(
+        info.get("server_build") or info.get("build")
+        or info.get("runtime_version") or info.get("server_version")
+        or ""
+    ).strip()
+    source = "server model_info build/version"
+    measured = bool(build)
+    if not build and label:
+        build = str(label).strip()
+        source = f"discovery fingerprint probe ({label})"
+        measured = bool(build)
+    if not build:
+        build = str(
+            getattr(cfg, "server_build", "")
+            or getattr(cfg, "server_version", "")
+            or getattr(cfg, "runtime_version", "") or ""
+        ).strip()
+        source = "configured server_build/server_version"
+        measured = False
+    if not build:
+        return _compat_field({}, UNAVAILABLE,
+                             "no server build/version reported or configured")
+    runtime = ""
+    served = str(info.get("runtime") or info.get("source") or "").strip()
+    if served:
+        runtime = _canonical_server_kind(served)
+    else:
+        configured = str(getattr(cfg, "server_kind", "") or "").strip()
+        if configured:
+            runtime = _canonical_server_kind(configured)
+    value["build"] = build
+    if runtime:
+        value["runtime"] = runtime
+    return _compat_field(value, MEASURED if measured else ESTIMATED, source)
+
+
+def _compat_hardware(cfg, info: dict, hardware=None) -> dict:
+    """The serving hardware identity: VRAM/RAM and optional hardware id. A
+    supplied snapshot/probe is measured; configured VRAM/RAM and a profile
+    hardware id are estimated; nothing known is unavailable."""
+    value: dict = {}
+    measured = False
+    if isinstance(hardware, dict) and hardware:
+        vram = hardware.get("vram") if isinstance(hardware.get("vram"),
+                                                  dict) else {}
+        ram = hardware.get("ram") if isinstance(hardware.get("ram"), dict) else {}
+        vram_gb = _compat_int(hardware.get("vram_total_gb")
+                              or vram.get("total_gb") or 0)
+        ram_gb = _compat_int(hardware.get("ram_total_gb")
+                             or ram.get("total_gb") or 0)
+        hardware_id = str(hardware.get("hardware_id")
+                          or hardware.get("gpu") or "").strip()
+        platform = str(hardware.get("platform") or "").strip()
+        if vram_gb > 0:
+            value["vram_gb"] = vram_gb
+        if ram_gb > 0:
+            value["ram_gb"] = ram_gb
+        if hardware_id:
+            value["hardware_id"] = hardware_id
+        if platform:
+            value["platform"] = platform
+        measured = bool(value)
+    if not value:
+        server_vram = _compat_int(info.get("vram_gb") or 0)
+        if server_vram > 0:
+            value["vram_gb"] = server_vram
+            measured = True
+        server_hw = str(info.get("hardware_id") or "").strip()
+        if server_hw:
+            value["hardware_id"] = server_hw
+            measured = True
+    if not value:
+        vram_gb = _compat_int(getattr(cfg, "vram_gb", 0))
+        ram_gb = _compat_int(getattr(cfg, "ram_gb", 0))
+        hardware_id = str(
+            getattr(cfg, "hardware_id", "")
+            or getattr(cfg, "gpu", "") or ""
+        ).strip()
+        platform = str(getattr(cfg, "platform", "") or "").strip()
+        if vram_gb > 0:
+            value["vram_gb"] = vram_gb
+        if ram_gb > 0:
+            value["ram_gb"] = ram_gb
+        if hardware_id:
+            value["hardware_id"] = hardware_id
+        if platform:
+            value["platform"] = platform
+    if not value:
+        return _compat_field({}, UNAVAILABLE,
+                             "no VRAM/RAM or hardware id reported or configured")
+    return _compat_field(
+        value, MEASURED if measured else ESTIMATED,
+        ("hardware probe snapshot" if measured else
+         "configured VRAM/hardware identity"))
 
 
 def _compat_endpoint_runtime(cfg, info: dict, label: str) -> dict:
@@ -926,7 +1104,7 @@ def _compat_reasoning_parser(cfg, card, thinking) -> dict:
                          "no reasoning/thinking signal on the model or card")
 
 
-def _compat_kv_headroom(cfg) -> dict:
+def _compat_kv_headroom(cfg, card=None) -> dict:
     """The KV-cache cost per token: the explicit measured
     ``kv_cache_bytes_per_token`` is authoritative; the size/quantization
     heuristic is an estimate; nothing known is unavailable."""
@@ -935,6 +1113,13 @@ def _compat_kv_headroom(cfg) -> dict:
         return _compat_field(explicit, MEASURED,
                              "measured kv_cache_bytes_per_token (authoritative)")
     size = _compat_int(getattr(cfg, "model_size_bytes", 0))
+    if size <= 0 and isinstance(card, dict):
+        fp = card.get("fingerprint") if isinstance(card.get("fingerprint"),
+                                                   dict) else {}
+        measured_card = card.get("measured") if isinstance(
+            card.get("measured"), dict) else {}
+        size = _compat_int(
+            fp.get("size_bytes") or measured_card.get("size_bytes") or 0)
     if size <= 0:
         return _compat_field(0, UNAVAILABLE,
                              "no model size and no measured KV cost")
@@ -990,27 +1175,31 @@ def _compat_digest(fields: dict, version: int = COMPAT_VERSION) -> str:
 
 
 def compatibility_fingerprint(cfg, *, info=None, label: str = "",
-                              card=None, thinking=None) -> dict:
+                              card=None, thinking=None, hardware=None) -> dict:
     """The versioned compatibility fingerprint for one profile's evidence.
 
-    Seven dimensions (``COMPAT_DIMENSIONS``), each ``{"value", "status",
+    Ten dimensions (``COMPAT_DIMENSIONS``), each ``{"value", "status",
     "provenance"}`` with ``status`` one of ``measured`` / ``estimated`` /
     ``unavailable``. ``info`` is live ``client.model_info()`` metadata,
     ``label`` a discovery fingerprint label, ``card`` a saved model card,
-    ``thinking`` the ``probe_thinking_control`` output -- every probe is an
-    input; nothing is contacted or written here. The ``digest`` covers the
-    version and all valued dimensions, so changing the model or the template
-    behind the SAME endpoint changes it and invalidates a saved recommendation
-    (see :func:`recommendation_status`).
+    ``thinking`` the ``probe_thinking_control`` output, ``hardware`` an
+    optional snapshot/identity -- every probe is an input; nothing is
+    contacted or written here. The ``digest`` covers the version and all
+    valued dimensions, so changing weights, quantization, template, server
+    build, hardware or context behind the SAME endpoint changes it and
+    invalidates a saved recommendation (see :func:`recommendation_status`).
     """
     info = info if isinstance(info, dict) else {}
     fields = {
         "model": _compat_model(cfg, info),
+        "weights": _compat_weights(cfg, info, card),
         "quantization": _compat_quantization(cfg, info),
-        "endpoint_runtime": _compat_endpoint_runtime(cfg, info, label),
         "template": _compat_template(cfg, info),
+        "endpoint_runtime": _compat_endpoint_runtime(cfg, info, label),
+        "server_build": _compat_server_build(cfg, info, label),
+        "hardware": _compat_hardware(cfg, info, hardware),
         "reasoning_parser": _compat_reasoning_parser(cfg, card, thinking),
-        "kv_cache_headroom": _compat_kv_headroom(cfg),
+        "kv_cache_headroom": _compat_kv_headroom(cfg, card),
         "context": _compat_context(cfg, info, card),
     }
     return {"version": COMPAT_VERSION, "fields": fields,
@@ -1049,14 +1238,16 @@ def _compat_context_fit(cfg, info: dict) -> dict:
 
 
 def compatibility_diagnostics(cfg, *, info=None, label: str = "",
-                              card=None, thinking=None) -> dict:
+                              card=None, thinking=None,
+                              hardware=None) -> dict:
     """Data-only diagnostics for one profile (WP-9317 P1): the versioned
     fingerprint, the KV/cache headroom estimates and compact warnings --
     plain JSON-serializable data, no rendering, no file writes, no network
     (every probe is an input, deterministic for the same inputs)."""
     info = info if isinstance(info, dict) else {}
     fingerprint = compatibility_fingerprint(cfg, info=info, label=label,
-                                            card=card, thinking=thinking)
+                                            card=card, thinking=thinking,
+                                            hardware=hardware)
     fields = fingerprint["fields"]
     headroom = {
         "kv_bytes_per_token": dict(fields["kv_cache_headroom"]),
@@ -1076,12 +1267,25 @@ def compatibility_diagnostics(cfg, *, info=None, label: str = "",
     if fields["endpoint_runtime"]["status"] != MEASURED:
         warnings.append("runtime identity is configured, not probed; run a "
                         "discovery scan to measure it")
+    missing = [name for name in COMPAT_DIMENSIONS
+               if not _compat_has_value(
+                   (fields.get(name) or {}).get("value"))]
+    required_missing = [name for name in REQUIRED_COMPAT_DIMENSIONS
+                        if name in missing]
+    if required_missing:
+        warnings.append("incomplete compatibility metadata ("
+                        + ", ".join(required_missing)
+                        + "); an unchanged digest cannot be trusted until "
+                        "the missing evidence is measured")
     return {
         "version": COMPAT_VERSION,
         "digest": fingerprint["digest"],
         "fingerprint": fingerprint,
         "headroom": headroom,
         "warnings": warnings,
+        "missing_dimensions": missing,
+        "required_missing": required_missing,
+        "complete": not required_missing,
     }
 
 
@@ -1131,6 +1335,21 @@ def _compat_digest_of(payload) -> str:
     return ""
 
 
+def _compat_missing_dimensions(payload) -> list[str]:
+    """Dimension names whose value is absent/unavailable in a fingerprint
+    payload (empty when fields are not carried -- a bare digest record)."""
+    fields = _compat_fields_of(payload)
+    if not fields:
+        return []
+    missing: list[str] = []
+    for name in COMPAT_DIMENSIONS:
+        field = fields.get(name)
+        value = field.get("value") if isinstance(field, dict) else None
+        if not _compat_has_value(value):
+            missing.append(name)
+    return missing
+
+
 def recommendation_status(saved, current) -> dict:
     """The WP-9317 P1 negative-control gate for a saved recommendation.
 
@@ -1145,13 +1364,17 @@ def recommendation_status(saved, current) -> dict:
     if not isinstance(saved, dict) or not saved:
         return {"valid": False,
                 "reason": "No recorded recommendation fingerprint.",
-                "changed": []}
+                "changed": [], "incomplete": [],
+                "saved_incomplete": []}
     saved_fields = _compat_fields_of(saved)
     current_fields = _compat_fields_of(current)
     if not current_fields:
         return {"valid": False,
                 "reason": "No current compatibility fingerprint to compare.",
-                "changed": []}
+                "changed": [], "incomplete": [],
+                "saved_incomplete": _compat_missing_dimensions(saved)}
+    incomplete = _compat_missing_dimensions(current)
+    saved_incomplete = _compat_missing_dimensions(saved)
     current_version = _compat_version_of(current)
     if current_version is None:
         current_version = COMPAT_VERSION
@@ -1161,7 +1384,9 @@ def recommendation_status(saved, current) -> dict:
                 "reason": (f"Fingerprint version mismatch (saved v"
                            f"{saved_version}, current v{current_version}); "
                            "re-measure compatibility."),
-                "changed": list(COMPAT_DIMENSIONS)}
+                "changed": list(COMPAT_DIMENSIONS),
+                "incomplete": incomplete,
+                "saved_incomplete": saved_incomplete}
     saved_digest = _compat_digest_of(saved) \
         or _compat_digest(saved_fields, saved_version or current_version)
     current_digest = _compat_digest_of(current) \
@@ -1169,7 +1394,8 @@ def recommendation_status(saved, current) -> dict:
     if saved_digest and saved_digest == current_digest:
         return {"valid": True,
                 "reason": "Compatibility fingerprint unchanged.",
-                "changed": []}
+                "changed": [], "incomplete": incomplete,
+                "saved_incomplete": saved_incomplete}
     changed: list[str] = []
     if saved_fields:
         for name in COMPAT_DIMENSIONS:
@@ -1187,7 +1413,8 @@ def recommendation_status(saved, current) -> dict:
     return {"valid": False,
             "reason": f"Recommendation invalidated: compatibility fingerprint "
                       f"changed{detail}.",
-            "changed": changed}
+            "changed": changed, "incomplete": incomplete,
+            "saved_incomplete": saved_incomplete}
 
 
 @dataclass(frozen=True)
@@ -1507,7 +1734,7 @@ __all__ = [
     "select_prefix_affinity_server", "advise_server_flags",
     "server_flag_advice", "total_active_params", "extract_inference_telemetry",
     "runtime_fingerprint", "probe_server_capabilities",
-    "COMPAT_VERSION", "COMPAT_DIMENSIONS", "MEASURED", "ESTIMATED",
-    "UNAVAILABLE", "compatibility_fingerprint", "compatibility_diagnostics",
-    "recommendation_status",
+    "COMPAT_VERSION", "COMPAT_DIMENSIONS", "REQUIRED_COMPAT_DIMENSIONS",
+    "MEASURED", "ESTIMATED", "UNAVAILABLE", "compatibility_fingerprint",
+    "compatibility_diagnostics", "recommendation_status",
 ]

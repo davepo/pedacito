@@ -1581,7 +1581,11 @@ _FIELDS = {f.name: f for f in fields(Config)
 # fingerprint and doctor. They are inspected as text, never rendered here.
 PROFILE_EXTRA_FIELDS = {"model_size_bytes": int, "sort_order": int,
                          "labels": list, "recipe": str,
-                         "chat_template": str, "template": str}
+                         "chat_template": str, "template": str,
+                         "model_digest": str, "server_build": str,
+                         "server_version": str, "runtime_version": str,
+                         "hardware_id": str, "capability_overrides": dict,
+                         "calibration_overrides": dict}
 
 PROFILE_SORT_MODES = (
     "manual",
