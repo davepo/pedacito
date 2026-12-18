@@ -14,6 +14,7 @@ import ast
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,7 +30,6 @@ from pedacito import (  # noqa: E402
     diagnostics,
     edits,
     fileio,
-    index,
     proc,
     processes,
     ratchet,
@@ -42,12 +42,6 @@ from pedacito.config import Config  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCAN_DIRS = (REPO_ROOT / "pedacito", REPO_ROOT / "tests")
-
-# The concrete path class of the REAL filesystem, captured before any test
-# patches os.name. The Windows fakes force this class so registry records land
-# in tmp_path: PosixPath on Linux, WindowsPath on a real nt host. Hardcoding
-# PosixPath would raise NotImplementedError under Wine/Windows.
-_REAL_PATH = Path(".").__class__
 
 
 # ---------------------------------------------------------------------------
@@ -791,7 +785,8 @@ class _FakeKernel32:
 
 
 def _pretend_windows(monkeypatch, k32):
-    monkeypatch.setattr(processes.os, "name", "nt")
+    # Keep pathlib and the rest of the interpreter on the host filesystem.
+    monkeypatch.setattr(processes, "os", SimpleNamespace(**{**vars(os), "name": "nt"}))
     monkeypatch.setattr(processes, "_kernel32", lambda: k32)
     # ctypes' get/set_last_error exist only on Windows; the fake carries the
     # error code instead, so the diagnostics are testable on every platform.
@@ -800,15 +795,6 @@ def _pretend_windows(monkeypatch, k32):
     # A fresh job-handle registry per test: `_job_wrap` now RETAINS the job
     # handle it created, and that state must not leak between tests.
     monkeypatch.setattr(processes, "_JOB_HANDLES", {})
-    # pathlib chooses WindowsPath from os.name; keep the REAL filesystem's
-    # path class so registry records still land in tmp_path. `state_dir`
-    # re-wraps its root with index's own Path, and fileio re-wraps the final
-    # path again for its atomic write, so patch those namespaces too.
-    from pedacito import security
-    monkeypatch.setattr(processes, "Path", _REAL_PATH)
-    monkeypatch.setattr(index, "Path", _REAL_PATH)
-    monkeypatch.setattr(fileio, "Path", _REAL_PATH)
-    monkeypatch.setattr(security, "Path", _REAL_PATH)
     runs: list[list[str]] = []
 
     def fake_run(argv, **_kw):

@@ -84,6 +84,8 @@ def test_cold_setup_budget_returns_structured_setup_failure(monkeypatch):
         return _fake_hw()
 
     monkeypatch.setattr(setup_wizard, "probe_hardware", never_reached)
+    # Expire the budget before the first probe even on coarse system clocks.
+    monkeypatch.setattr(setup_wizard._SetupTimer, "elapsed", lambda self: 0.000002)
 
     res = setup_wizard.run_setup(dry_run=True, max_seconds=0.000001)
 

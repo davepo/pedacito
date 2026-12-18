@@ -89,7 +89,7 @@ def test_review_owned_undo_preserves_external_files_and_git_index(tmp_path):
     root = tmp_path / "proj"
     root.mkdir()
     _init_git(root)
-    (root / "owned.py").write_text("owned v0\n", encoding="utf-8")
+    (root / "owned.py").write_bytes(b"owned v0\n")
     (root / "shared.py").write_text("shared v0\n", encoding="utf-8")
     (root / "unrelated.txt").write_text("unrelated v0\n", encoding="utf-8")
     _git(root, "add", ".")
@@ -147,13 +147,13 @@ def test_explicit_accepted_effect_supersedes_legacy_checkpoint_delta(tmp_path):
     files, authoritative accepted-effect records restore only proven paths."""
     root = tmp_path / "proj"
     root.mkdir()
-    (root / "owned.py").write_text("v0\n", encoding="utf-8")
+    (root / "owned.py").write_bytes(b"v0\n")
     (root / "shared.py").write_text("s0\n", encoding="utf-8")
     (root / "unrelated.txt").write_text("u0\n", encoding="utf-8")
     base = checkpoints.create_checkpoint(root, "baseline")
 
     # Legacy-style edits on disk: owned by Pedacito + B's external files.
-    (root / "owned.py").write_text("v1\n", encoding="utf-8")
+    (root / "owned.py").write_bytes(b"v1\n")
     (root / "shared.py").write_text("s-B\n", encoding="utf-8")
     (root / "unrelated.txt").write_text("u-B\n", encoding="utf-8")
     post = checkpoints.create_checkpoint(root, "run")
@@ -243,6 +243,7 @@ def test_overlap_and_staged_overlap_refuse_without_side_effects(tmp_path):
     _git(root, "commit", "-qm", "init")
     checkpoints.ensure_baseline(root, "baseline")
     fileio.write(root / "a.py", "a1\n")
+    accepted = (root / "a.py").read_bytes()
     post = checkpoints.create_checkpoint(root, "run")
 
     # Outside edit overlaps the owned path -> refuse, nothing changed.
@@ -259,7 +260,7 @@ def test_overlap_and_staged_overlap_refuse_without_side_effects(tmp_path):
 
     # A staged edit overlapping the target refuses with staged_overlap and
     # leaves the Git index and working tree byte-for-byte intact.
-    (root / "a.py").write_text("a1\n", encoding="utf-8")
+    (root / "a.py").write_bytes(accepted)
     _git(root, "add", "a.py")
     index_before = (root / ".git" / "index").read_bytes()
     before = _tree(root)
