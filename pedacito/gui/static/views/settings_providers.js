@@ -634,6 +634,10 @@ function currentCalibration(cal) {
     && (!cal.is_image_model || cal.image_ok === true);
 }
 
+function scoreText(cal) {
+  return cal.score_measured === false ? 'not measured' : Number(cal.card_score || 0).toFixed(2);
+}
+
 function calLine(cal) {
   if (cal.is_image_model) {
     if (currentCalibration(cal)) {
@@ -644,7 +648,8 @@ function calLine(cal) {
   }
   if (cal.is_hosted) return '\u2601 Hosted API \u2014 uses provider-table defaults automatically';
   if (!cal.calibrated) return 'Not calibrated yet';
-  let line = 'Calibrated on ' + cal.calibrated_at + ' (score: ' + Number(cal.card_score || 0).toFixed(2);
+  let line = (cal.calibration_partial ? 'Partial calibration on ' : 'Calibrated on ')
+    + cal.calibrated_at + ' (score: ' + scoreText(cal);
   const tags = cal.specialties || [];
   if (tags.length) line += ', specialties: ' + tags.join(', ');
   line += ')';
@@ -663,8 +668,13 @@ function calTitle(cal) {
   if (cal.is_hosted) return 'Calibration disabled for hosted models';
   if (!cal.calibrated) return 'Run Calibrate to measure this model and tune its defaults';
   if (!currentCalibration(cal)) return 'Stale calibration — re-calibrate this model.';
-  const bits = ['score ' + Number(cal.card_score || 0).toFixed(2),
+  const bits = ['score ' + scoreText(cal),
                 'measured ' + cal.calibrated_at + ' (' + cal.calibrated_age_days + 'd ago)'];
+  if (cal.calibration_partial) {
+    const counts = cal.calibration_counts || {};
+    bits.push(`${counts.measured || 0} measured, ${counts.deferred || 0} deferred, ${counts.unavailable || 0} unavailable`,
+      'Run full calibration to retry missing measurements.');
+  }
   const ch = cal.card_choices || {};
   Object.keys(ch).forEach((k) => {
     const v = ch[k];
@@ -680,8 +690,8 @@ function calChips(cal) {
   if (cal.is_image_model) { chips.push(h('span', { class: 'chip', text: '\uD83C\uDFA8 Image' })); return chips; }
   if (!cal.calibrated) { chips.push(h('span', { class: 'chip muted', text: 'Uncalibrated' })); return chips; }
   chips.push(h('span', {
-    class: 'chip ' + (currentCalibration(cal) ? 'ok' : 'warn'),
-    text: currentCalibration(cal) ? 'Fresh' : 'Stale',
+    class: 'chip ' + (currentCalibration(cal) && !cal.calibration_partial ? 'ok' : 'warn'),
+    text: !currentCalibration(cal) ? 'Stale' : cal.calibration_partial ? 'Partial' : 'Fresh',
   }));
   if (cal.tok_per_s) chips.push(h('span', { class: 'chip', text: Number(cal.tok_per_s).toFixed(1) + ' tok/s' }));
   if (cal.edit_format) chips.push(h('span', { class: 'chip', text: Math.round(Number(cal.edit_format) * 100) + '% edit-clean' }));

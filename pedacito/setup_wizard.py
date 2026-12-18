@@ -2415,14 +2415,18 @@ def _calibrate_and_smoke(
         else {"ok": False, "skipped": True, "reason": "server not reachable"}
     )
 
+    stage = "check"
     try:
         client = LLMClient(cfg)
         client.check(warn=False)
+        stage = "warmup"
         client.warmup()
     except (LLMError, OSError, ValueError) as exc:
-        reason = f"server not reachable: {str(exc)[:160]}"
+        label = "server not reachable" if stage == "check" else "model warmup failed"
+        reason = f"{label}: {str(exc)[:160]}"
         if "budget_exhausted" in str(exc).lower() or "deadline" in str(exc).lower():
-            reason = f"setup budget exhausted during warmup: {str(exc)[:160]}"
+            reason = f"setup budget exhausted during {stage}: {str(exc)[:160]}"
+        cal_info["failed_stage"] = stage
         cal_info["reason"] = reason
         if not skip_smoke:
             smoke_info["reason"] = reason
@@ -2504,10 +2508,13 @@ def _calibrate_and_smoke(
                 )
                 reply_text = str(reply or "").strip()
                 smoke_info = {
-                    "ok": bool(reply_text),
+                    "ok": reply_text.casefold() in ("ok", "ok.", "ok!"),
                     "skipped": False,
                     "reply_preview": reply_text[:80],
                 }
+                if not smoke_info["ok"]:
+                    smoke_info["error"] = ("Expected OK; received a different reply."
+                                           if reply_text else "Model returned no answer.")
             except Exception as exc:
                 smoke_info = {
                     "ok": False,
@@ -3158,7 +3165,7 @@ def _run_setup_impl(
     else:
         cfg_err = "user declined config write"
 
-    if cfg_err and not cfg_written and yes:
+    if not cfg_written and cfg_err != "user declined config write":
         return {
             "ok": False,
             "dry_run": False,
@@ -3169,7 +3176,8 @@ def _run_setup_impl(
             "pull": pull_result,
             "serve": serve_result,
             "config": {"written": False, "path": target_cfg.as_posix(), "error": cfg_err},
-            "error": cfg_err,
+            "error": cfg_err or "Could not write the configuration.",
+            "recovery": "Check the config path and write permissions, then retry `pdc setup`.",
             "next_action": "Fix the config path/write error and re-run setup.",
             **onboarding_fields,
         }
@@ -3247,8 +3255,29 @@ def _run_setup_impl(
     setup_deadline = timer.deadline()
     if setup_deadline is not None:
         cal_kwargs["setup_deadline"] = setup_deadline
-    cal_info, smoke_info = timer.run(
-        "calibration", _calibrate_and_smoke, **cal_kwargs)
+    try:
+        cal_info, smoke_info = timer.run(
+            "calibration", _calibrate_and_smoke, **cal_kwargs)
+    except _SetupBudgetExceeded:
+        # The profile is already on disk. Preserve its location on timeout.
+        timer.record("calibration", 0.0, status="timeout")
+        cal_info = {"ok": False, "skipped": True, "reason": "setup budget exhausted"}
+        smoke_info = {"ok": skip_smoke, "skipped": True,
+                      "reason": "--skip-smoke" if skip_smoke else cal_info["reason"]}
+    failure = {}
+    if not cal_info.get("ok") or not smoke_info.get("ok"):
+        failed = cal_info if not cal_info.get("ok") else smoke_info
+        stage = (cal_info.get("failed_stage", "calibration")
+                 if failed is cal_info else "smoke")
+        failure = {
+            "failed_stage": stage,
+            "error": failed.get("error") or failed.get("reason") or f"{stage} failed",
+            "recovery": ("Check the model and card directory, then retry `pdc calibrate --recalibrate`."
+                         if stage == "calibration" else
+                         "Check the selected server and model with `pdc doctor`, then retry `pdc setup`."),
+        }
+        if "budget exhausted" not in str(failure["error"]):
+            timer.record("calibration", 0.0, status="error")
 
     practice_info: dict = {
         "ok": True, "skipped": True, "disposable": True,
@@ -3298,15 +3327,23 @@ def _run_setup_impl(
                 p_kwargs["timeout"] = max(1.0, practice_remaining)
             practice_info = timer.run(
                 "practice", run_disposable_practice, **p_kwargs)
-    router_info = timer.run("router", router_cache_status)
     next_action = (
         practice_info.get("next_action")
         if isinstance(practice_info, dict) and practice_info.get("next_action")
         else onboarding.get("next_action", "")
     )
+    try:
+        router_info = timer.run("router", router_cache_status)
+    except _SetupBudgetExceeded:
+        timer.record("router", 0.0, status="timeout")
+        router_info = {}
+        if not failure:
+            failure = {"failed_stage": "router", "error": "Setup budget exhausted before router check.",
+                       "recovery": "Check the saved configuration with `pdc doctor`."}
 
     return {
-        "ok": True,
+        "ok": not failure,
+        **failure,
         "dry_run": False,
         "hardware": _hardware_dict(hw),
         "recommendations": [asdict(r) for r in recs],
@@ -3427,7 +3464,7 @@ def format_setup_report(result: dict) -> str:
                      f"[{router.get('model') or '?'}]")
         if router.get("pre_cache_argv"):
             lines.append("  pre-cache: " + " ".join(router["pre_cache_argv"]))
-    if result.get("dry_run"):
+    if result.get("dry_run") and not result.get("error"):
         lines.append("\nDry run (nothing executed or written):")
         for key in ("pull", "serve"):
             step = result.get(key) or {}
@@ -3435,20 +3472,19 @@ def format_setup_report(result: dict) -> str:
                 lines.append(f"  {key}: {' '.join(step['argv'])}  ({step.get('endpoint', '')})")
     elif result.get("declined"):
         lines.append("\nSetup declined: no configuration was written.")
-    elif result.get("error"):
-        stage = result.get("failed_stage") or ""
-        kind = result.get("failure_kind") or ""
-        label = ""
-        if kind or stage:
-            label = " (" + " ".join(x for x in (kind, f"stage={stage}" if stage else "") if x) + ")"
-        lines.append(f"\nError{label}: {result['error']}")
     else:
         cfg = result.get("config") or {}
         if cfg.get("written"):
             lines.append(f"\nConfig written: {cfg.get('path')} (profile: {cfg.get('profile')})")
         cal = result.get("calibration") or {}
         if cal.get("ok") and not cal.get("skipped"):
-            lines.append(f"Calibrated: {cal.get('path')}")
+            if cal.get("partial"):
+                lines.append(f"Partial calibration: {cal.get('path')} "
+                             f"({len(cal['measured'])} measured, {len(cal['deferred'])} deferred, "
+                             f"{len(cal['unavailable'])} unavailable).")
+                lines.append("For a full measurement, run `pdc calibrate --recalibrate`.")
+            else:
+                lines.append(f"Calibrated: {cal.get('path')}")
         elif cal.get("skipped"):
             lines.append(f"Calibration skipped: {cal.get('reason')}")
         smoke = result.get("smoke") or {}
@@ -3456,6 +3492,15 @@ def format_setup_report(result: dict) -> str:
             lines.append(f"Smoke task passed: {smoke.get('reply_preview', 'OK')}")
         elif smoke.get("skipped"):
             lines.append(f"Smoke task skipped: {smoke.get('reason')}")
+        if result.get("error"):
+            stage = result.get("failed_stage") or ""
+            kind = result.get("failure_kind") or ""
+            label = ""
+            if kind or stage:
+                label = " (" + " ".join(x for x in (kind, f"stage={stage}" if stage else "") if x) + ")"
+            lines.append(f"\nError{label}: {result['error']}")
+            if result.get("recovery"):
+                lines.append(result["recovery"])
     timings = result.get("timings") or {}
     if isinstance(timings, dict) and timings:
         parts = [f"{k}={v}s" for k, v in timings.items()
