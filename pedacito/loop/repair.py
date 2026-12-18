@@ -2917,8 +2917,9 @@ def filter_repair_test_edits(agent, edits: list, task: str):
     from .. import testlinks
     if prompts_mod.wants_test_changes(task):
         return edits, []
+    from .. import verify as verify_mod
     tracker = getattr(agent, "requirements", None)
-    if tracker is not None and getattr(tracker, "task", "") == task:
+    if verify_mod.tracker_matches_task(tracker, task):
         if any(r.is_edit and prompts_mod.wants_test_changes(r.text)
                for r in tracker):
             return edits, []

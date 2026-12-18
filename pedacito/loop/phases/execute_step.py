@@ -2225,20 +2225,39 @@ def _recover_generated_test_files(root: Path, cfg, agent, idx, task: str,
     return results, reply, idx, receipts
 
 
+def _fresh_green_test_run(root: Path | str | None, test_runs) -> dict | None:
+    """Latest gather test run when it is fresh, non-stale, green and relevant."""
+    if not isinstance(test_runs, list) or not test_runs:
+        return None
+    run = test_runs[-1]
+    if not isinstance(run, dict) or not run.get("ok") or run.get("stale_after"):
+        return None
+    if not run.get("relevant"):
+        return None
+    recorded_fp = str(run.get("workspace_fingerprint") or "")
+    if root is not None and recorded_fp:
+        try:
+            if _workspace_fingerprint(root) != recorded_fp:
+                return None
+        except Exception:
+            return None
+    return run
+
+
 def _credit_conditional_repair_clauses(root: Path, tracker, task: str,
                                        test_runs) -> bool:
     """Mark a conditional repair task's requirements accepted + verified when
     fresh green test evidence exists on the current workspace. Only clauses
     whose file targets (if any) are not contradicted are credited; other
     requirement states are restored unchanged."""
-    if tracker is None or getattr(tracker, "task", "") != task:
+    from ... import verify as verify_mod
+    if not verify_mod.tracker_matches_task(tracker, task):
         return False
     if not test_runs or not isinstance(test_runs, list):
         return False
     run = test_runs[-1]
     if not isinstance(run, dict) or not run.get("ok"):
         return False
-    from ... import verify as verify_mod
     tests = _workspace_test_files(Path(root))
     run_target = str(run.get("target") or "")
     default_target = ""
@@ -2254,6 +2273,8 @@ def _credit_conditional_repair_clauses(root: Path, tracker, task: str,
         target = default_target
         tokens = [fileio.normalise_rel(m.group(0))
                   for m in verify_mod._FILE_TOKEN_RE.finditer(req.text or "")]
+        if tokens and not all((Path(root) / tok).exists() for tok in tokens):
+            continue
         for tok in tokens:
             if (Path(root) / tok).exists():
                 target = tok
@@ -2263,6 +2284,11 @@ def _credit_conditional_repair_clauses(root: Path, tracker, task: str,
         try:
             tracker.observe_edit(file=target, search="",
                                  replace=req.text, ok=True)
+            if (req.state not in (verify_mod.REQ_EDITED,
+                                  verify_mod.REQ_VERIFIED)
+                    and not verify_mod._specific_terms(req.terms)):
+                req.add_edit(target)
+                tracker._advance(req, verify_mod.REQ_EDITED)
             tracker.observe_verified(
                 {target}, tests_ok=True,
                 runner_output=str(run.get("output") or ""),
@@ -2276,7 +2302,8 @@ def _credit_conditional_repair_clauses(root: Path, tracker, task: str,
 
 
 def _credit_gather_mutation_clauses(root: Path, tracker, gather_mut,
-                                    tests_ok, external_effects=()) -> None:
+                                    tests_ok, external_effects=(),
+                                    test_runs=()) -> bool:
     """Credit a gather/materialized task's requirement clauses from disk/test
     evidence. Only clauses whose named files ALL survived in the accepted
     workspace mutations or external effects (or file-less clauses matching the
@@ -2302,7 +2329,14 @@ def _credit_gather_mutation_clauses(root: Path, tracker, gather_mut,
         content = str(effect.get("content") or effect.get("after") or "")
         targets.append((target, content, True))
     if not targets:
-        return
+        return False
+
+    green_run = (_fresh_green_test_run(root_path, test_runs)
+                 if tests_ok is None else None)
+    verified_tests = bool(tests_ok is True or green_run is not None)
+    runner_output = str(green_run.get("output") or "") if green_run else ""
+    check_cmd = str(green_run.get("command") or "") if green_run else ""
+    verified_any = False
 
     def _tokens(text: str) -> list[str]:
         return [fileio.normalise_rel(m.group(0))
@@ -2334,11 +2368,19 @@ def _credit_gather_mutation_clauses(root: Path, tracker, gather_mut,
         tracker.observe_edit(file=target, search="",
                              replace=content, ok=True)
         if is_external:
-            tracker.observe_verified({target})
+            if tracker.observe_verified({target}):
+                verified_any = True
+        elif verified_tests:
+            if tracker.observe_verified(
+                {target}, tests_ok=True,
+                runner_output=runner_output,
+                check_cmd=check_cmd,
+            ):
+                verified_any = True
         for req, snap in snaps:
             _restore_requirement(req, snap)
 
-    if tests_ok is True:
+    if verified_tests:
         target = targets[0][0]
         for req in list(tracker.items):
             if not req.is_edit or req.final:
@@ -2349,10 +2391,20 @@ def _credit_gather_mutation_clauses(root: Path, tracker, gather_mut,
                      for other in tracker.items if other is not req]
             tracker.observe_edit(file=target, search="",
                                  replace=req.text, ok=True)
-            if targets[0][2]:
-                tracker.observe_verified({target})
+            if (req.state not in (verify_mod.REQ_EDITED,
+                                  verify_mod.REQ_VERIFIED)
+                    and not verify_mod._specific_terms(req.terms)):
+                req.add_edit(target)
+                tracker._advance(req, verify_mod.REQ_EDITED)
+            if tracker.observe_verified(
+                {target}, tests_ok=True,
+                runner_output=runner_output,
+                check_cmd=check_cmd,
+            ):
+                verified_any = True
             for other, snap in snaps:
                 _restore_requirement(other, snap)
+    return verified_any
 
 
 def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
@@ -2866,22 +2918,28 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
             getattr(cfg, "_tests_infra_kind", "") or "")
         _cond_probe.tests_preexisting_only = tests_preexisting_only
         if not _conditional_repair_miss(root, task, _cond_probe):
-            if tracker is not None and getattr(tracker, "task", "") == task:
+            if verify_mod.tracker_matches_task(tracker, task):
                 _credit_conditional_repair_clauses(
                     root, tracker, task, _task_test_runs)
             if tests_ok is None:
                 tests_ok = True
             _emit_two_phase_close(root, cfg, agent, results, True, findings)
+    _gather_verified = False
     if (apply and not review and (gather_mut or external_effects)
-            and tracker is not None
-            and getattr(tracker, "task", "") == task):
-        _credit_gather_mutation_clauses(root, tracker, gather_mut, tests_ok,
-                                        external_effects=external_effects)
-    if apply and not review and external_effects and not gather_refused:
-        # The earlier post-edit close (if any) ran before external-effect
-        # credit; emit the settled status now so the terminal event is truthful.
+            and verify_mod.tracker_matches_task(tracker, task)):
+        _gather_verified = bool(_credit_gather_mutation_clauses(
+            root, tracker, gather_mut, tests_ok,
+            external_effects=external_effects,
+            test_runs=_task_test_runs))
+        if tests_ok is None and _gather_verified:
+            tests_ok = True
+    if (apply and not review and not gather_refused
+            and (external_effects or _gather_verified)):
+        # The earlier post-edit close (if any) ran before external-effect or
+        # gather-mutation credit; emit the settled status now so the terminal
+        # event is truthful.
         _emit_two_phase_close(root, cfg, agent, results, tests_ok, findings)
-    if tracker is not None and getattr(tracker, "task", "") == task:
+    if verify_mod.tracker_matches_task(tracker, task):
         clauses = tracker.clause_map()
         clause_texts = tracker.clause_texts()
         unaccepted = [req.req_id or req.text for req in tracker

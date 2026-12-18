@@ -233,6 +233,7 @@ from .requirements import (
     strip_handoff_context,
     strip_meta_instructions,
     strip_review_packet_context,
+    tracker_matches_task,
     unmet_requirements,
 )
 
@@ -797,6 +798,7 @@ __all__ = [
     'strip_meta_instructions',
     'strip_review_packet_context',
     'syntax_findings',
+    'tracker_matches_task',
     'unmet_requirements',
     'unrequested_build_creations',
     'validate_structured_reply',

@@ -2289,8 +2289,9 @@ def apply_edit_intents(agent, task: str, gathered: str, intents: list[dict],
                 print(f"  [incremental {n}/{total}: {rel}:{symbol or '(file)'}"
                       f" not applied -- {(reason or 'rejected')[:120]}]",
                       file=sys.stderr)
+    from .. import verify as verify_mod
     tracker = getattr(agent, "requirements", None)
-    if tracker is not None and getattr(tracker, "task", "") == task:
+    if verify_mod.tracker_matches_task(tracker, task):
         tracker.observe_edit(results_all)
         if results_all and all(getattr(r, "ok", False)
                                for r in results_all):
@@ -2722,7 +2723,7 @@ def preflight(agent, task: str, reply: str, gathered: str = "",
                       "after retry; the stub will NOT be written]",
                       file=sys.stderr)
     tracker = getattr(agent, "requirements", None)
-    if tracker is not None and getattr(tracker, "task", "") == task:
+    if verify_mod.tracker_matches_task(tracker, task):
         tracker.observe_edit(results)
     if verbose:
         for f in findings:
@@ -3990,8 +3991,9 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                                            save=False)
                 except Exception:
                     pass
+    from .. import verify as verify_mod
     tracker = getattr(agent, "requirements", None)
-    if tracker is not None and task and getattr(tracker, "task", "") == task:
+    if task and verify_mod.tracker_matches_task(tracker, task):
         tracker.observe_edit(results)
         if not dry_run and not any(not r.ok for r in results):
             tracker.observe_verified(
