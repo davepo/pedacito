@@ -1,5 +1,6 @@
 """WP-9502: cold setup, completion truth and compact calibration display."""
 import json
+import shlex
 from types import SimpleNamespace
 
 import pytest
@@ -38,7 +39,7 @@ def test_failed_local_setup_preserves_config_and_reports_recovery(
     client, args = local
 
     def fail(*a, **kw):
-        raise OSError("load failed")
+        raise OSError("disk full" if stage == "calibration" else "load failed")
 
     if stage == "warmup":
         client.warmup = fail
@@ -53,17 +54,28 @@ def test_failed_local_setup_preserves_config_and_reports_recovery(
     assert config.is_file() and result["config"]["written"]
     report = setup.format_setup_report(result)
     assert str(config) in report
-    assert result["recovery"] in report and "pdc" in result["recovery"]
+    recovery = result["recovery"]
+    assert result["next_action"] == recovery
+    assert f"Next: {recovery}" in report
+    if stage == "calibration":
+        assert "disk full" in report and "Smoke task passed" in report
+        assert "Start the local server" not in result["next_action"]
+        assert result["practice"]["next_action"] == recovery
+        assert f"`pdc calibrate --recalibrate --config {shlex.quote(str(config))}`" in recovery
+    else:
+        for command in ("doctor", "setup"):
+            assert f"`pdc {command} --config {shlex.quote(str(config))}`" in recovery
     assert "Smoke task passed" not in report or stage == "calibration"
 
 
-def test_partial_setup_reports_coverage_and_accepts_4b_ack(local, monkeypatch, capsys):
+def test_partial_setup_reports_coverage_and_accepts_4b_ack(local, monkeypatch, capsys, tmp_path):
     _, args = local
+    args[-1] = str(tmp_path / "custom config.toml")
     monkeypatch.setattr(setup, "one_shot_completion", lambda *a, **kw: " ok.\n")
     assert cli.main(args) == 0
     report = capsys.readouterr().out
     assert "1 measured, 1 deferred, 1 unavailable" in report
-    assert "pdc calibrate --recalibrate" in report
+    assert f"`pdc calibrate --recalibrate --config {shlex.quote(args[-1])}`" in report
     assert "Smoke task passed" in report
 
 

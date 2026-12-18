@@ -13,6 +13,7 @@ import hashlib
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -2643,6 +2644,12 @@ def router_cache_status() -> dict:
     }
 
 
+def _config_option(path: Path | str | None) -> str:
+    if not path or Path(path) == Path(config.USER_CONFIG):
+        return ""
+    return f" --config {shlex.quote(Path(path).as_posix())}"
+
+
 def run_setup(
     *,
     non_interactive: bool = False,
@@ -2776,6 +2783,7 @@ def _run_setup_impl(
 
     target_cfg = (Path(config_path) if config_path is not None
                   else Path(config.USER_CONFIG))
+    config_option = _config_option(target_cfg)
     is_interactive = (
         offline_dir is None
         and not non_interactive
@@ -3177,7 +3185,7 @@ def _run_setup_impl(
             "serve": serve_result,
             "config": {"written": False, "path": target_cfg.as_posix(), "error": cfg_err},
             "error": cfg_err or "Could not write the configuration.",
-            "recovery": "Check the config path and write permissions, then retry `pdc setup`.",
+            "recovery": f"Check the config path and write permissions, then retry `pdc setup{config_option}`.",
             "next_action": "Fix the config path/write error and re-run setup.",
             **onboarding_fields,
         }
@@ -3272,9 +3280,11 @@ def _run_setup_impl(
         failure = {
             "failed_stage": stage,
             "error": failed.get("error") or failed.get("reason") or f"{stage} failed",
-            "recovery": ("Check the model and card directory, then retry `pdc calibrate --recalibrate`."
+            "recovery": ("Check the model and card directory, then retry "
+                         f"`pdc calibrate --recalibrate{config_option}`."
                          if stage == "calibration" else
-                         "Check the selected server and model with `pdc doctor`, then retry `pdc setup`."),
+                         f"Check the selected server and model with `pdc doctor{config_option}`, "
+                         f"then retry `pdc setup{config_option}`."),
         }
         if "budget exhausted" not in str(failure["error"]):
             timer.record("calibration", 0.0, status="error")
@@ -3292,9 +3302,8 @@ def _run_setup_impl(
     elif not cal_info.get("ok"):
         practice_info = {
             "ok": False, "skipped": True, "disposable": True,
-            "reason": "server not reachable / calibration failed",
-            "next_action": ("Start the local server and run `pdc config "
-                            "--check`, then re-run `pdc setup`."),
+            "reason": failure["error"],
+            "next_action": failure["recovery"],
         }
     elif manual:
         practice_info = {
@@ -3310,7 +3319,7 @@ def _run_setup_impl(
                 "ok": False, "skipped": True, "blocked": True,
                 "disposable": True,
                 "reason": "setup budget exhausted before practice task",
-                "next_action": ("Run `pdc setup` again without a tight "
+                "next_action": (f"Run `pdc setup{config_option}` again without a tight "
                                 "`--max-seconds` budget to verify the first "
                                 "edit, test and undo."),
             }
@@ -3339,7 +3348,7 @@ def _run_setup_impl(
         router_info = {}
         if not failure:
             failure = {"failed_stage": "router", "error": "Setup budget exhausted before router check.",
-                       "recovery": "Check the saved configuration with `pdc doctor`."}
+                       "recovery": f"Check the saved configuration with `pdc doctor{config_option}`."}
 
     return {
         "ok": not failure,
@@ -3360,7 +3369,7 @@ def _run_setup_impl(
         "smoke": smoke_info,
         "practice": practice_info,
         "first_edit": practice_info,
-        "next_action": next_action,
+        "next_action": failure.get("recovery", next_action),
         "router": router_info,
         **onboarding_fields,
     }
@@ -3482,7 +3491,8 @@ def format_setup_report(result: dict) -> str:
                 lines.append(f"Partial calibration: {cal.get('path')} "
                              f"({len(cal['measured'])} measured, {len(cal['deferred'])} deferred, "
                              f"{len(cal['unavailable'])} unavailable).")
-                lines.append("For a full measurement, run `pdc calibrate --recalibrate`.")
+                option = _config_option(cfg.get("path"))
+                lines.append(f"For a full measurement, run `pdc calibrate --recalibrate{option}`.")
             else:
                 lines.append(f"Calibrated: {cal.get('path')}")
         elif cal.get("skipped"):
@@ -3499,7 +3509,7 @@ def format_setup_report(result: dict) -> str:
             if kind or stage:
                 label = " (" + " ".join(x for x in (kind, f"stage={stage}" if stage else "") if x) + ")"
             lines.append(f"\nError{label}: {result['error']}")
-            if result.get("recovery"):
+            if result.get("recovery") and result["recovery"] != result.get("next_action"):
                 lines.append(result["recovery"])
     timings = result.get("timings") or {}
     if isinstance(timings, dict) and timings:
