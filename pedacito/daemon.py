@@ -57,7 +57,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
-from . import fileio, workspace
+from . import fileio, permission_recovery, workspace
 from .session_ctx import SessionContext, spawn_thread_with_context, use_session
 from .llm.errors import CancelledError, RateLimitPausedError
 
@@ -965,6 +965,9 @@ class DaemonServer:
         # `_prompt` refuses new admission while a session's root is present, so
         # `quiesce()` cannot be undercut by a freshly-admitted run.
         self._quiescing: set[str] = set()
+        # SH-2 F4: durable parked permission store in the daemon state dir.
+        self._permission_recovery = permission_recovery.PermissionRecoveryStore(
+            _state_path(self.state_dir))
         self._http: Any = None
         self._thread: threading.Thread | None = None
         self._started = False
@@ -1028,24 +1031,50 @@ class DaemonServer:
             self._started = True
             self._stopped.clear()
             self._cooldown_stop.clear()
+            # SH-2 F4: recover parked permissions (same state dir, original
+            # ids/deadline) before publishing the discovery file/serving new
+            # clients. Recovery never emits a notification or replays a task.
+            self._recover_parked_permissions()
             self._cooldown_thread = spawn_thread_with_context(
                 self._cooldown_watch, name="pedacito-rate-limit-watcher",
                 daemon=True)
             self._write_discovery()
             return self._info()
 
-    def stop(self, *, drain_timeout_s: float = 10.0) -> None:
-        """Drain workers, close every session and socket, and clean discovery."""
-        with self._stop_guard:
-            self._stop_impl(drain_timeout_s=drain_timeout_s)
+    def stop(self, *, drain_timeout_s: float = 10.0,
+             preserve_pending: bool = True) -> None:
+        """Drain workers, close every session and socket, and clean discovery.
 
-    def _stop_impl(self, *, drain_timeout_s: float = 10.0) -> None:
+        `preserve_pending` (default True) keeps durable parked permission
+        records for the next daemon process; explicit cancellation paths
+        (`/cancel`, DELETE, ordinary close) always clear them.
+        """
+        with self._stop_guard:
+            self._stop_impl(drain_timeout_s=drain_timeout_s,
+                            preserve_pending=preserve_pending)
+
+    def _stop_impl(self, *, drain_timeout_s: float = 10.0,
+                   preserve_pending: bool = True) -> None:
         with self._lock:
             if not self._started and self._http is None:
                 self._remove_discovery()
                 return
             self._started = False
             sessions = list(self._sessions.values())
+        # SH-2 F4: preserve durable parked permission records across a daemon
+        # stop/restart, while still waking and cancelling live workers below.
+        if preserve_pending:
+            for ws in sessions:
+                broker = getattr(ws.ctx, "permission_broker", None)
+                preserve = getattr(
+                    broker, "preserve_pending_for_shutdown", None)
+                if callable(preserve):
+                    try:
+                        preserve(True)
+                    except Exception as exc:
+                        logger.debug(
+                            "Could not mark permissions restart-preserved: %s",
+                            exc)
         self._cooldown_stop.set()
         watcher = self._cooldown_thread
         if watcher is not None and watcher is not threading.current_thread():
@@ -1107,7 +1136,9 @@ class DaemonServer:
                 break
             time.sleep(0.02)
         for ws in sessions:
-            self.close_session(ws.session_id, reason="daemon shutdown")
+            self.close_session(
+                ws.session_id, reason="daemon shutdown",
+                preserve_restart=bool(preserve_pending))
             for worker in list(ws.workers):
                 try:
                     worker.join(timeout=max(0.0, deadline - time.monotonic()))
@@ -1152,6 +1183,9 @@ class DaemonServer:
         worktree_name: str = "",
         dirty_policy: str = "refuse",
         relay_channels: Any = None,
+        _session_id: str = "",
+        _created_at: float = 0.0,
+        _root_override: Path | str | None = None,
     ) -> WorkspaceSession:
         """Create an isolated session; the index and lease manager stay warm."""
         from . import events as events_mod
@@ -1159,6 +1193,9 @@ class DaemonServer:
         from . import security
 
         root_path = Path(root).expanduser().resolve()
+        final_root = (
+            Path(_root_override).expanduser().resolve()
+            if _root_override is not None else root_path)
         cfg = self._load_cfg(root_path, profile)
         if permission_mode:
             cfg.permission_mode = str(permission_mode).strip().lower()
@@ -1175,8 +1212,15 @@ class DaemonServer:
             except (TypeError, ValueError):
                 cfg.permission_relay_channels = []
         approval = str(getattr(cfg, "approval_policy", "ask") or "ask").lower()
-        idx = self._index_for(root_path)
-        ctx = SessionContext(root=root_path, cfg=cfg, idx=idx, mode="daemon")
+        idx = self._index_for(final_root)
+        ctx_kwargs: dict[str, Any] = {
+            "root": final_root, "cfg": cfg, "idx": idx, "mode": "daemon",
+        }
+        if _session_id:
+            ctx_kwargs["session_id"] = str(_session_id)
+        if _created_at:
+            ctx_kwargs["created_at"] = float(_created_at)
+        ctx = SessionContext(**ctx_kwargs)
         bus = events_mod.SessionEventBus(
             ctx.session_id, sink=self._root_log(root_path, cfg))
         ctx.event_bus = bus
@@ -1245,12 +1289,219 @@ class DaemonServer:
         if ctx.permission_broker is not None:
             ctx.permission_broker._root = ctx.root
             ctx.permission_broker.revalidate_policy(cfg, ctx.root)
+        self._wire_permission_recovery(ws)
         with self._lock:
             self._sessions[ctx.session_id] = ws
         bus.emit("session_created", root=str(ctx.root),
                  project_root=str(root_path),
                  worktree_branch=ws.worktree_branch)
         return ws
+
+    # ------------------------------------------------------------------ #
+    # SH-2 F4: durable parked permission persistence/recovery
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _minimal_session_identity(ws: WorkspaceSession) -> dict[str, Any]:
+        cfg = getattr(ws.ctx, "cfg", None)
+        root = ws.ctx.root or ws.project_root
+        try:
+            root_text = str(Path(root).expanduser().resolve()) if root else ""
+        except (OSError, ValueError):
+            root_text = str(root or "")
+        try:
+            project_text = str(
+                Path(ws.project_root).expanduser().resolve()
+            ) if ws.project_root is not None else root_text
+        except (OSError, ValueError):
+            project_text = str(ws.project_root or root_text)
+        return {
+            "session_id": ws.session_id,
+            "root": root_text,
+            "project_root": project_text,
+            "profile": str(getattr(cfg, "active_profile", "") or ""),
+            "permission_mode": str(
+                getattr(cfg, "permission_mode", "") or ""),
+            "background": bool(ws.background),
+            "worktree_branch": str(ws.worktree_branch or ""),
+            "created_at": float(ws.ctx.created_at or 0.0),
+            "task": str(ws.task or "")[:4000],
+            "attached_clients": sorted(
+                str(c) for c in (ws.attached_clients or ()) if str(c)),
+        }
+
+    def _wire_permission_recovery(self, ws: WorkspaceSession) -> None:
+        broker = getattr(ws.ctx, "permission_broker", None)
+        setter = getattr(broker, "set_persistence_hooks", None)
+        if not callable(setter):
+            return
+
+        def _persist(req: Any) -> None:
+            session = self._minimal_session_identity(ws)
+            self._permission_recovery.save_pending(
+                session, req.to_dict(),
+                deadline=float(getattr(req, "deadline", 0.0) or 0.0))
+
+        def _resolved(request_id: str, decision: str, reason: str) -> None:
+            self._permission_recovery.resolve_pending(
+                ws.session_id, request_id, decision, reason)
+
+        setter(on_pending=_persist, on_resolved=_resolved)
+
+    def _clear_persisted_permissions(self, session_id: str, *,
+                                     reason: str = "closed",
+                                     decision: str = "deny") -> int:
+        store = getattr(self, "_permission_recovery", None)
+        if store is None:
+            return 0
+        try:
+            return int(store.clear_session(
+                str(session_id), decision=decision,
+                reason=str(reason or "closed")) or 0)
+        except Exception as exc:
+            logger.debug("Could not clear persisted permissions: %s", exc)
+            return 0
+
+    def _register_recovered_relay(self, ws: WorkspaceSession,
+                                  req: Any, deadline: float) -> None:
+        """Re-arm the one-time relay callback slot WITHOUT sending a duplicate
+        alert for a recovered prompt."""
+        relay = getattr(ws, "relay", None)
+        if relay is None or not ws.background:
+            return
+        try:
+            from . import safety
+            from .channels import RelayPrompt
+            prompt = RelayPrompt(
+                request_id=str(req.request_id),
+                session_id=ws.session_id,
+                capability=str(req.category or "shell"),
+                target=safety.scrub(str(req.detail or ""))[:240],
+                reason=safety.scrub(
+                    str(req.action_summary or req.reason or ""))[:300],
+                callback_token=secrets.token_urlsafe(16),
+                expires_at=float(deadline or req.deadline or 0.0),
+            )
+            relay.register(prompt)
+        except Exception as exc:
+            logger.debug("Could not re-arm recovered relay prompt: %s", exc)
+
+    def _recover_parked_permissions(self) -> list[WorkspaceSession]:
+        """Rebuild sessions with durable parked permissions from state_dir.
+
+        Original session/request ids and the absolute deadline are preserved.
+        Recovery emits no notification/relay alert and never replays a task.
+        """
+        store = getattr(self, "_permission_recovery", None)
+        if store is None:
+            return []
+        try:
+            records = store.load_pending()
+        except Exception as exc:
+            logger.debug("Could not read durable pending permissions: %s", exc)
+            return []
+        if not records:
+            return []
+        from . import security
+
+        now = time.time()
+        recovered: list[WorkspaceSession] = []
+        for record in records:
+            session = record.get("session") or {}
+            sid = str(session.get("session_id") or "")
+            if not sid or self.get_session(sid) is not None:
+                continue
+            root_text = str(session.get("root") or "")
+            project_text = str(
+                session.get("project_root") or root_text or "")
+            if not root_text or not Path(root_text).is_dir():
+                logger.debug(
+                    "Skipping parked permission recovery: workspace missing "
+                    "for %s", sid)
+                continue
+            pending_items = list(record.get("pending") or [])
+            valid: list[tuple[Any, float]] = []
+            expired: list[Any] = []
+            for item in pending_items:
+                raw_req = item.get("request") if isinstance(item, dict) else None
+                if not isinstance(raw_req, dict):
+                    continue
+                try:
+                    req = security.PermissionRequest.from_dict(raw_req)
+                except (TypeError, ValueError):
+                    continue
+                try:
+                    deadline = float(
+                        item.get("deadline") or req.deadline or 0.0)
+                except (TypeError, ValueError):
+                    deadline = float(req.deadline or 0.0)
+                if deadline <= 0.0:
+                    deadline = float(req.created_at or now)
+                if deadline > 0.0 and now >= deadline:
+                    expired.append(req)
+                    continue
+                valid.append((req, deadline))
+            for req in expired:
+                try:
+                    store.resolve_pending(
+                        sid, req.request_id, "deny", "timeout")
+                except Exception as exc:
+                    logger.debug(
+                        "Could not expire stale parked permission: %s", exc)
+            root_path = Path(root_text)
+            project_path = Path(project_text or root_text)
+            root_override = (
+                root_path if str(root_path) != str(project_path) else None)
+            try:
+                ws = self.create_session(
+                    project_path,
+                    profile=str(session.get("profile") or ""),
+                    permission_mode=str(
+                        session.get("permission_mode") or ""),
+                    _session_id=sid,
+                    _created_at=float(session.get("created_at") or 0.0),
+                    _root_override=root_override,
+                )
+            except Exception as exc:
+                logger.debug(
+                    "Could not restore parked session %s: %s", sid, exc)
+                continue
+            ws.background = bool(session.get("background", False))
+            ws.worktree_branch = str(session.get("worktree_branch") or "")
+            ws.task = str(session.get("task") or "")
+            clients = session.get("attached_clients")
+            if isinstance(clients, list):
+                ws.attached_clients.update(
+                    str(c) for c in clients if str(c))
+            ws.last_activity = now
+            broker = ws.ctx.permission_broker
+            restored_reqs: list[Any] = []
+            for req, deadline in valid:
+                try:
+                    restored = broker.restore_pending(
+                        req, deadline=deadline)
+                except Exception as exc:
+                    logger.debug(
+                        "Could not restore pending permission %s: %s",
+                        getattr(req, "request_id", "?"), exc)
+                    continue
+                restored_reqs.append(restored)
+                self._register_recovered_relay(ws, restored, deadline)
+            if restored_reqs:
+                with self._lock:
+                    ws.state = "waiting_permission"
+                bus = getattr(ws.ctx, "event_bus", None)
+                emit = getattr(bus, "emit", None)
+                if callable(emit):
+                    for req in restored_reqs:
+                        try:
+                            emit("permission_recovered", **req.to_dict())
+                        except Exception:
+                            pass
+            else:
+                with self._lock:
+                    ws.state = "idle"
+            recovered.append(ws)
+        return recovered
 
     def get_session(self, session_id: str) -> WorkspaceSession | None:
         with self._lock:
@@ -1328,17 +1579,30 @@ class DaemonServer:
         return self.resolve_session(session_id, root,
                                     include_closed=include_closed)
 
-    def close_session(self, session_id: str, *, reason: str = "closed") -> bool:
+    def close_session(self, session_id: str, *, reason: str = "closed",
+                      preserve_restart: bool = False) -> bool:
         with self._lock:
             ws = self._sessions.pop(str(session_id), None)
             if ws is None:
                 return False
             ws.state = "closed"
+        broker = getattr(ws.ctx, "permission_broker", None)
+        preserve_fn = getattr(broker, "preserve_pending_for_shutdown", None)
+        if preserve_restart and callable(preserve_fn):
+            try:
+                preserve_fn(True)
+            except Exception as exc:
+                logger.debug("Could not preserve pending permissions: %s", exc)
         try:
             ws.ctx.close(reason=reason)
         except (OSError, RuntimeError, ValueError) as exc:
             logger.debug("Session context close failed: %s", exc)
             pass
+        if not preserve_restart:
+            # Ordinary close/cancel clears any durable parked permission
+            # record so a later daemon restart can never resurrect it.
+            self._clear_persisted_permissions(
+                ws.ctx.session_id, reason=reason, decision="deny")
         bus = getattr(ws.ctx, "event_bus", None)
         emit = getattr(bus, "emit", None)
         if callable(emit):
@@ -1610,10 +1874,10 @@ class DaemonServer:
         except OSError:
             pass
 
-    def _request_stop(self) -> None:
+    def _request_stop(self, *, preserve_pending: bool = True) -> None:
         def _stop() -> None:
             time.sleep(0.05)
-            self.stop()
+            self.stop(preserve_pending=bool(preserve_pending))
 
         spawn_thread_with_context(_stop, name="pedacito-daemon-stop")
 
@@ -1751,7 +2015,14 @@ class DaemonServer:
                 "state": "ready" if ok else "draining",
             }
         if path == "/v1/shutdown" and method == "POST":
-            self._request_stop()
+            preserve_raw = body.get(
+                "preserve_pending", body.get("preservePending", True))
+            if isinstance(preserve_raw, str):
+                preserve = preserve_raw.strip().lower() not in (
+                    "0", "false", "no", "off")
+            else:
+                preserve = bool(preserve_raw)
+            self._request_stop(preserve_pending=preserve)
             return 202, {"ok": True, "stopping": True}
 
         if path.startswith("/v1/blackboard"):
@@ -2571,7 +2842,19 @@ class DaemonServer:
             return
         if kind == "permission_decision":
             if ws.state == "waiting_permission":
-                ws.state = "running"
+                # A live worker continues running after its decision; a
+                # recovered (worker-less) parked session returns to a settled
+                # state instead of pretending a task is running/replayed.
+                workers = getattr(ws, "workers", None)
+                if workers is None or workers:
+                    ws.state = "running"
+                else:
+                    decision = str(
+                        payload.get("decision") or "").strip().lower()
+                    if decision in ("deny", "denied"):
+                        ws.state = "cancelled" if ws.background else "idle"
+                    else:
+                        ws.state = "idle"
             return
         if kind == "review_staged":
             if ws.state == "running":
@@ -3011,6 +3294,10 @@ class DaemonServer:
         except (AttributeError, OSError, RuntimeError, ValueError) as exc:
             logger.debug("Could not cancel session context: %s", exc)
             pass
+        # Ordinary cancellation always clears durable parked permissions (a
+        # restart preserves them; an explicit cancel must not resurrect them).
+        self._clear_persisted_permissions(
+            ws.session_id, reason="cancelled", decision="deny")
         # W041: wake a parked rate-limit hook immediately; it checks
         # cancel_event and aborts with zero further provider requests. Mark an
         # honest cancelled outcome (never `done` with an empty error).
