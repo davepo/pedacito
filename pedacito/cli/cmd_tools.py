@@ -536,6 +536,11 @@ def _cmd_setup(args) -> int:
               if getattr(args, "root", None) else None),
         offline=(Path(args.offline).expanduser()
                  if getattr(args, "offline", None) else None),
+        lan_consent=bool(getattr(args, "lan", False)),
+        lan_hosts=tuple(getattr(args, "lan_host", None) or ()),
+        lan_urls=tuple(getattr(args, "lan_url", None) or ()),
+        manual=bool(getattr(args, "manual", False)),
+        practice=not bool(getattr(args, "no_practice", False)),
     )
     if getattr(args, "json", False):
         print(json.dumps(res, indent=1, default=str))

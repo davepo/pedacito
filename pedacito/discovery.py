@@ -23,6 +23,13 @@ Candidates, in order:
 Each candidate is tried with both `/v1` and `/api/v1` prefixes, so a server
 that serves only one of them still shows up.
 
+LAN consent (WP-9502): probing a private/LAN endpoint from an ad-hoc URL or
+host list requires explicit consent (`lan_consent=True`). Existing profile
+URLs are already explicit configuration and stay probeable. With consent,
+this pass also tries the local machine's LAN addresses and any `lan_hosts`
+(or `PEDACITO_LAN_HOSTS`) on the default ports; without it those candidates
+are reported as `lan-consent-required` in `scan_servers` and never contacted.
+
 `scan_servers` is the explainable variant (WP-9317 P1 slice 17B): the same
 probes, but every candidate carries its evidence (which endpoints answered,
 the fingerprint label, the listed models), and candidates that did not answer
@@ -32,6 +39,7 @@ explain an empty scan and guide offline recovery.
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import socket
@@ -380,33 +388,151 @@ def _probe_root(root: str, timeout: float, headers=None, deadline=None,
     return (label or "OpenAI-compatible", base_url or (root + "/v1"), ids)
 
 
-def _candidate_roots(urls, profile_urls, ports) -> list[str]:
-    """The deduplicated server roots to probe, in the documented order.
+_LAN_V4_NETS = tuple(ipaddress.ip_network(n) for n in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
+    "169.254.0.0/16"))
+_LAN_V6_NETS = (ipaddress.ip_network("fc00::/7"),
+                ipaddress.ip_network("fe80::/10"))
+_LAN_SUFFIXES = (".local", ".lan", ".internal", ".home.arpa", ".ts.net")
 
-    Every candidate goes through `normalize_url` first, so `localhost` and
-    `127.0.0.1` spellings (and trailing slashes or `/v1` suffixes) of one
-    server collapse into a single root that is probed exactly once."""
+
+def url_scope(url: str) -> str:
+    """Classify a model-server URL as ``loopback``, ``lan`` or ``public``.
+
+    A private LAN address (RFC 1918, CGNAT/Tailscale 100.64/10, IPv6 ULA or
+    link-local, or a local mDNS/dot-local name) is ``lan``: reaching it is
+    subject to explicit LAN consent. Loopback is always local; everything
+    else is an explicitly addressed remote/hosted endpoint."""
+    try:
+        host = (urlparse(str(url or "")).hostname or "").strip().lower()
+    except ValueError:
+        host = ""
+    host = host.strip("[]").partition("%")[0]
+    if not host:
+        return "loopback"
+    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0") \
+            or host.endswith(".localhost"):
+        return "loopback"
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        addr = None
+    if addr is not None:
+        if addr.is_loopback:
+            return "loopback"
+        nets = _LAN_V4_NETS if addr.version == 4 else _LAN_V6_NETS
+        if addr.is_link_local or any(addr in net for net in nets):
+            return "lan"
+        return "public"
+    if host.endswith(_LAN_SUFFIXES):
+        return "lan"
+    return "public"
+
+
+def is_lan_url(url: str) -> bool:
+    """True when `url` targets a private-LAN (non-loopback) endpoint."""
+    return url_scope(url) == "lan"
+
+
+def local_lan_addresses() -> list[str]:
+    """Best-effort, offline-safe LAN addresses of this machine.
+
+    Used only after explicit LAN consent. Resolves the hostname through the
+    OS resolver (no external traffic); a failure yields an empty list."""
+    out: list[str] = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None,
+                                       socket.AF_INET):
+            addr = str(info[4][0] or "")
+            if addr and url_scope("http://" + addr) == "lan" \
+                    and addr not in out:
+                out.append(addr)
+    except OSError:
+        pass
+    return sorted(out)
+
+
+def _lan_host_list(lan_hosts=()) -> list[str]:
+    hosts: list[str] = []
+    for raw in list(lan_hosts or ()) + \
+            os.environ.get("PEDACITO_LAN_HOSTS", "").split():
+        host = str(raw or "").strip()
+        if not host:
+            continue
+        if "://" in host:
+            try:
+                host = (urlparse(host).hostname or "").strip()
+            except ValueError:
+                continue
+        host = host.strip("[]")
+        if host and host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
+def _candidate_plan(urls, profile_urls, ports, *, lan_consent: bool = False,
+                    lan_hosts=(), lan_urls=()) -> tuple[list[str], list[str],
+                                                        list[str]]:
+    """(roots to probe, LAN roots skipped without consent, consented LAN roots)."""
     roots: list[str] = []
+    skipped_lan: list[str] = []
+    scanned_lan: list[str] = []
 
-    def add(url: str) -> None:
+    def add(url: str, *, source: str = "") -> None:
         root = normalize_url(url)
-        if root and root not in roots:
-            roots.append(root)
+        if not root or root in roots or root in skipped_lan:
+            return
+        scope = url_scope(url)
+        if scope == "lan" and source != "profile" and not lan_consent:
+            skipped_lan.append(root)
+            return
+        roots.append(root)
+        if scope == "lan":
+            scanned_lan.append(root)
 
     for url in urls:
         add(url)
     for url in profile_urls:
-        add(url)
+        add(url, source="profile")
     for port in ports:
         add(f"http://localhost:{port}")
     for url in os.environ.get("PEDACITO_DISCOVERY_URLS", "").split():
         add(url)
+    for url in lan_urls:
+        add(url)
+    if lan_consent:
+        hosts = _lan_host_list(lan_hosts)
+        for host in local_lan_addresses():
+            if host not in hosts:
+                hosts.append(host)
+        for host in hosts:
+            bare = host.strip("[]")
+            if ":" in bare and not bare.startswith("["):
+                bare = f"[{bare}]"
+            for port in ports:
+                add(f"http://{bare}:{port}")
+    return roots, skipped_lan, scanned_lan
+
+
+def _candidate_roots(urls, profile_urls, ports, *, lan_consent: bool = False,
+                     lan_hosts=(), lan_urls=()) -> list[str]:
+    """The deduplicated server roots to probe, in the documented order.
+
+    Every candidate goes through `normalize_url` first, so `localhost` and
+    `127.0.0.1` spellings (and trailing slashes or `/v1` suffixes) of one
+    server collapse into a single root that is probed exactly once. Ad-hoc LAN
+    URLs/hosts are skipped unless `lan_consent=True`; existing profile URLs are
+    explicit configuration and always probed."""
+    roots, _skipped, _scanned = _candidate_plan(
+        urls, profile_urls, ports, lan_consent=lan_consent,
+        lan_hosts=lan_hosts, lan_urls=lan_urls)
     return roots
 
 
 def discover_servers(timeout: float = 2.0, urls=(), ports=None,
                      profile_urls=(), headers=None, budget=None,
-                     deadline=None, auth=None) -> list[tuple[str, str, list[str]]]:
+                     deadline=None, auth=None, lan_consent: bool = False,
+                     lan_hosts=(), lan_urls=()) -> list[tuple[str, str, list[str]]]:
     """Probe candidates for local model servers.
 
     Returns `[(label, base_url, [model ids])]` for each server that answers,
@@ -426,11 +552,17 @@ def discover_servers(timeout: float = 2.0, urls=(), ports=None,
     credentials: a configured profile's own key is sent only to that profile's
     endpoint, so a scan can list an API-key-protected local server (Strata)
     without leaking one server's key to another. Merge order is `headers`
-    first, then `auth` for the matching root."""
+    first, then `auth` for the matching root.
+
+    `lan_consent=True` explicitly allows probing private-LAN URLs, `lan_urls`,
+    `lan_hosts` (and `PEDACITO_LAN_HOSTS`) plus this machine's LAN addresses;
+    without it ad-hoc LAN candidates are not contacted."""
     if deadline is None and budget is not None:
         deadline = time.monotonic() + max(0.0, float(budget))
     roots = _candidate_roots(urls, profile_urls,
-                             DEFAULT_PORTS if ports is None else ports)
+                             DEFAULT_PORTS if ports is None else ports,
+                             lan_consent=lan_consent, lan_hosts=lan_hosts,
+                             lan_urls=lan_urls)
     found: list[tuple[str, str, list[str]]] = []
     seen: set[str] = set()
     for root in roots:
@@ -454,7 +586,8 @@ SCAN_VERSION = 1
 
 def scan_servers(timeout: float = 2.0, urls=(), ports=None,
                  profile_urls=(), headers=None, budget=None, deadline=None,
-                 auth=None) -> dict:
+                 auth=None, lan_consent: bool = False, lan_hosts=(),
+                 lan_urls=()) -> dict:
     """The explainable discovery scan: same probes as `discover_servers`, but
     every candidate carries its evidence.
 
@@ -475,16 +608,25 @@ def scan_servers(timeout: float = 2.0, urls=(), ports=None,
 
     `servers` holds the `(label, base_url, [model ids])` tuples
     `discover_servers` returns, in the same order. Budgets, deadlines and
-    per-server `auth` behave exactly as in `discover_servers`.
+    per-server `auth` behave exactly as in `discover_servers`. A LAN candidate
+    skipped without `lan_consent` appears as `lan-consent-required` under
+    `candidates` and `lan.skipped`, never as unreachable/no-answer.
     """
     if deadline is None and budget is not None:
         deadline = time.monotonic() + max(0.0, float(budget))
-    roots = _candidate_roots(urls, profile_urls,
-                             DEFAULT_PORTS if ports is None else ports)
+    roots, skipped_lan, scanned_lan = _candidate_plan(
+        urls, profile_urls, DEFAULT_PORTS if ports is None else ports,
+        lan_consent=lan_consent, lan_hosts=lan_hosts, lan_urls=lan_urls)
     servers: list[tuple[str, str, list[str]]] = []
     candidates: list[dict] = []
     unreachable: list[str] = []
     no_answer: list[str] = []
+    skipped_candidates: list[dict] = []
+    for root in skipped_lan:
+        skipped_candidates.append({
+            "root": root, "status": "lan-consent-required", "label": "",
+            "base_url": "", "models": [],
+            "evidence": {"consent_required": True}})
     seen: set[str] = set()
     for root in roots:
         if deadline is not None and time.monotonic() >= deadline:
@@ -515,8 +657,13 @@ def scan_servers(timeout: float = 2.0, urls=(), ports=None,
                            "base_url": base_url, "models": ids,
                            "evidence": evidence})
     return {"version": SCAN_VERSION, "servers": servers,
-            "candidates": candidates, "unreachable": unreachable,
-            "no_answer": no_answer}
+            "candidates": candidates + skipped_candidates,
+            "unreachable": unreachable, "no_answer": no_answer,
+            "lan": {"consent": bool(lan_consent),
+                    "scanned": list(scanned_lan),
+                    "skipped": list(skipped_lan),
+                    "hosts": _lan_host_list(lan_hosts)
+                    if lan_consent else []}}
 
 
 def _quant_of(entry: dict) -> str:

@@ -9,12 +9,16 @@ cloud dependency, no network call at import time.
 from __future__ import annotations
 
 import getpass
+import hashlib
+import os
 import platform
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields as dataclass_fields
 from pathlib import Path
 
 from . import config, config_editor, discovery, fileio, i18n, modelcard, profiler, servers
@@ -23,10 +27,15 @@ from .llm import LLMClient, LLMError, one_shot_completion
 __all__ = [
     "HardwareProbe",
     "ModelRecommendation",
+    "detect_installed_models",
     "format_setup_report",
+    "installation_guidance",
+    "manual_setup_path",
     "probe_hardware",
+    "recommend_configuration",
     "recommend_models",
     "router_cache_status",
+    "run_disposable_practice",
     "run_setup",
 ]
 
@@ -103,6 +112,10 @@ _TIER_SPECS: tuple[dict, ...] = (
         "license": "Apache-2.0",
         "min_vram_gb": 2.5,
         "min_ram_gb": 4.0,
+        "download_mb": 2100,
+        "disk_mb": 3500,
+        "runtime_download_mb": 1200,
+        "runtime_disk_mb": 2000,
         "gpu_tok_s": "45-90 tok/s",
         "cpu_tok_s": "10-25 tok/s (CPU/unknown VRAM)",
         "models": {
@@ -119,6 +132,10 @@ _TIER_SPECS: tuple[dict, ...] = (
         "license": "Apache-2.0",
         "min_vram_gb": 6.0,
         "min_ram_gb": 12.0,
+        "download_mb": 4700,
+        "disk_mb": 6400,
+        "runtime_download_mb": 1200,
+        "runtime_disk_mb": 2000,
         "gpu_tok_s": "25-60 tok/s",
         "cpu_tok_s": "5-15 tok/s (CPU/unknown VRAM)",
         "models": {
@@ -135,6 +152,10 @@ _TIER_SPECS: tuple[dict, ...] = (
         "license": "Apache-2.0",
         "min_vram_gb": 10.0,
         "min_ram_gb": 24.0,
+        "download_mb": 9000,
+        "disk_mb": 11500,
+        "runtime_download_mb": 1200,
+        "runtime_disk_mb": 2000,
         "gpu_tok_s": "15-35 tok/s",
         "cpu_tok_s": "2-8 tok/s (CPU/unknown VRAM)",
         "models": {
@@ -154,6 +175,10 @@ _TIER_SPECS: tuple[dict, ...] = (
         "license": "Apache-2.0",
         "min_vram_gb": 18.0,
         "min_ram_gb": 32.0,
+        "download_mb": 18000,
+        "disk_mb": 22000,
+        "runtime_download_mb": 1200,
+        "runtime_disk_mb": 2000,
         "gpu_tok_s": "8-20 tok/s",
         "cpu_tok_s": "1-4 tok/s (CPU/unknown VRAM)",
         "total_params_b": 30.0,
@@ -175,6 +200,10 @@ _TIER_SPECS: tuple[dict, ...] = (
         "license": "Apache-2.0",
         "min_vram_gb": 24.0,
         "min_ram_gb": 48.0,
+        "download_mb": 43000,
+        "disk_mb": 50000,
+        "runtime_download_mb": 1200,
+        "runtime_disk_mb": 2000,
         "gpu_tok_s": "4-12 tok/s (multi-GPU)",
         "cpu_tok_s": "1-3 tok/s (CPU/unknown VRAM)",
         "total_params_b": 72.0,
@@ -206,6 +235,7 @@ SETUP_STAGE_BUDGETS: dict[str, float] = {
     "serve": 60.0,
     "config_write": 5.0,
     "calibration": 120.0,
+    "practice": 120.0,
     "router": 2.0,
 }
 DEFAULT_SETUP_STAGE_BUDGET = 300.0
@@ -336,7 +366,26 @@ def _attach_setup_timings(result: dict, timer: _SetupTimer) -> dict:
     timings = {"total": snap["total_seconds"]}
     for name, info in snap["stages"].items():
         timings[name] = info["bounded_seconds"]
+    practice = out.get("practice") if isinstance(out.get("practice"), dict) \
+        else {}
+    coding = 0.0
+    if isinstance(practice.get("timings"), dict):
+        try:
+            coding = float(practice["timings"].get("coding") or 0.0)
+        except (TypeError, ValueError):
+            coding = 0.0
+    timings.setdefault("download", timings.get("pull", 0.0))
+    timings.setdefault("loading", timings.get("serve", 0.0))
+    timings.setdefault("calibration", timings.get("calibration", 0.0))
+    timings["coding"] = round(coding, 6)
     out["timings"] = timings
+    out["duration_breakdown"] = {
+        "download": timings["download"],
+        "loading": timings["loading"],
+        "calibration": timings["calibration"],
+        "coding": timings["coding"],
+        "total": timings["total"],
+    }
     out["stage_timings"] = snap
     out["total_seconds"] = snap["total_seconds"]
     if out.get("ok"):
@@ -402,13 +451,36 @@ def _disk_free_gb() -> float:
     return 0.0
 
 
-def probe_hardware(*, discover: bool = True) -> HardwareProbe:
+def probe_hardware(*, discover: bool = True, lan_consent: bool = False,
+                   lan_hosts=(), lan_urls=(), urls=(),
+                   profile_urls=(), auth=None) -> HardwareProbe:
     """Probe OS, CPU arch, RAM, VRAM (never 0 when unknown), disk, runtimes,
-    and optionally running local model servers."""
+    and optionally running local model servers.
+
+    ``lan_consent=True`` explicitly allows probing private-LAN candidates;
+    without it LAN URLs/hosts are skipped rather than contacted. Existing
+    profile URLs stay probeable because they are explicit configuration."""
     try:
         snap = profiler.snapshot()
     except Exception:
         snap = {}
+    _LAST_HARDWARE_DETAILS.clear()
+    try:
+        ram_info = snap.get("ram") if isinstance(snap, dict) else {}
+        ram_avail = None
+        if isinstance(ram_info, dict):
+            ram_avail = ram_info.get("available_gb")
+        if ram_avail is None and isinstance(snap, dict):
+            ram_avail = snap.get("ram_available_gb")
+        if ram_avail is not None:
+            _LAST_HARDWARE_DETAILS["ram_available_gb"] = round(
+                max(0.0, float(ram_avail)), 2)
+        vram_info = snap.get("vram") if isinstance(snap, dict) else {}
+        if isinstance(vram_info, dict) and vram_info.get("free_gb") is not None:
+            _LAST_HARDWARE_DETAILS["vram_free_gb"] = round(
+                max(0.0, float(vram_info.get("free_gb") or 0.0)), 2)
+    except (TypeError, ValueError):
+        pass
 
     os_name = str(
         snap.get("platform")
@@ -458,11 +530,31 @@ def probe_hardware(*, discover: bool = True) -> HardwareProbe:
 
     running_servers: list[dict] = []
     if discover:
+        if not profile_urls:
+            profile_urls, auto_auth = _configured_endpoints(
+                Path(config.USER_CONFIG))
+            if auth is None:
+                auth = auto_auth
+        scan_kwargs = {"timeout": 1.5, "budget": 3.0}
+        if urls or lan_urls:
+            scan_kwargs["urls"] = list(urls) + list(lan_urls)
+        if lan_consent:
+            scan_kwargs["lan_consent"] = True
+        if lan_hosts:
+            scan_kwargs["lan_hosts"] = list(lan_hosts)
+        if profile_urls:
+            scan_kwargs["profile_urls"] = list(profile_urls)
+        if auth:
+            scan_kwargs["auth"] = auth
         try:
             try:
-                discovered = discovery.discover_servers(timeout=1.5, budget=3.0)
+                discovered = discovery.discover_servers(**scan_kwargs)
             except TypeError:
-                discovered = discovery.discover_servers()
+                try:
+                    discovered = discovery.discover_servers(
+                        timeout=1.5, budget=3.0)
+                except TypeError:
+                    discovered = discovery.discover_servers()
         except Exception:
             discovered = ()
         for item in discovered or ():
@@ -585,6 +677,934 @@ def recommend_models(hw: HardwareProbe, *, runtime: str = "") -> tuple[ModelReco
     return tuple(recs)
 
 
+
+# --------------------------------------------------------------- onboarding
+# WP-9502: one explained configuration recommendation, speed/quality
+# alternatives, per-OS installation guidance with download/disk estimates,
+# installed-model detection, and an offline/manual path.  Everything here is
+# deterministic and offline: no network call, no download, no write.
+
+_LAST_HARDWARE_DETAILS: dict = {}
+
+_RUNTIME_FIXED_URLS = _RUNTIME_DEFAULT_URLS
+
+_RUNTIME_INSTALL_ESTIMATES: dict[str, tuple[int, int]] = {
+    "ollama": (1200, 2000),
+    "llama.cpp": (350, 700),
+    "lemonade": (450, 900),
+    "lmstudio": (900, 1800),
+}
+
+_TIER_DEFAULT_ESTIMATES: dict[str, tuple[int, int]] = {
+    "tiny": (2100, 3500),
+    "small": (4700, 6400),
+    "medium": (9000, 11500),
+    "large": (18000, 22000),
+    "hosted": (0, 0),
+}
+
+_SPEED_QUALITY = {
+    "tiny": "fastest; lowest memory and download; best for small single-file edits",
+    "small": "balanced speed and quality; good default for everyday local edits",
+    "medium": "higher quality for multi-file work; slower and needs more memory",
+    "large": "highest quality; slowest and needs the most memory and disk",
+}
+
+
+def _normalize_os_name(os_name) -> str:
+    raw = str(os_name or "").strip().lower()
+    if not raw:
+        try:
+            raw = platform.system().lower()
+        except Exception:
+            raw = sys.platform.lower()
+    if raw.startswith("win"):
+        return "windows"
+    if raw.startswith(("darwin", "mac", "osx")):
+        return "macos"
+    if "linux" in raw:
+        return "linux"
+    return raw.split()[0] if raw.split() else "unknown"
+
+
+def _hw_value(hw, name, default=None):
+    if isinstance(hw, dict):
+        return hw.get(name, default)
+    return getattr(hw, name, default)
+
+
+def _hw_as_dict(hw) -> dict:
+    if isinstance(hw, dict):
+        return dict(hw)
+    out = {}
+    for f in dataclass_fields(HardwareProbe):
+        out[f.name] = getattr(hw, f.name, None)
+    out["ram_available_gb"] = getattr(hw, "ram_available_gb", None)
+    return out
+
+
+def _spec_for(tier: str, model_id: str = "", runtime: str = "") -> dict:
+    candidates = [s for s in _TIER_SPECS if s.get("tier") == tier]
+    for spec in candidates:
+        if runtime and spec.get("models", {}).get(runtime) == model_id:
+            return spec
+    if model_id:
+        for spec in _TIER_SPECS:
+            if model_id in (spec.get("models") or {}).values():
+                return spec
+    if candidates:
+        return candidates[-1]
+    return _TIER_SPECS[0]
+
+
+def _rec_estimates(tier: str, model_id: str = "", runtime: str = "") -> dict:
+    spec = _spec_for(tier, model_id, runtime)
+    model_download = int(spec.get("download_mb")
+                         or _TIER_DEFAULT_ESTIMATES.get(tier, (2100, 3500))[0])
+    model_disk = int(spec.get("disk_mb")
+                     or _TIER_DEFAULT_ESTIMATES.get(tier, (2100, 3500))[1])
+    rt = _normalize_runtime(runtime) or "ollama"
+    rt_download, rt_disk = _RUNTIME_INSTALL_ESTIMATES.get(rt, (1200, 2000))
+    return {
+        "model_download_mb": model_download,
+        "model_disk_mb": model_disk,
+        "runtime_download_mb": rt_download,
+        "runtime_disk_mb": rt_disk,
+        "download_mb": model_download + rt_download,
+        "disk_mb": model_disk + rt_disk,
+        "download_gb": round((model_download + rt_download) / 1024.0, 2),
+        "disk_gb": round((model_disk + rt_disk) / 1024.0, 2),
+        "estimated": True,
+    }
+
+
+def detect_installed_models(*, extra_dirs=(), limit: int = 50) -> tuple[dict, ...]:
+    """Detect local model files in common runtime directories, offline.
+
+    Scans only known, bounded locations (never the whole home tree):
+    Ollama's manifest store (`OLLAMA_MODELS` or ``~/.ollama/models``), LM
+    Studio's model folders, and `.gguf` files under `PEDACITO_MODEL_DIRS` /
+    `LLAMA_MODEL_DIRS` and common local-model caches. Returns deterministic
+    dicts `{id, runtime, source, path, size_bytes}`."""
+    found: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    entries = 0
+
+    def add(item: dict) -> None:
+        nonlocal entries
+        key = (str(item.get("id") or ""), str(item.get("runtime") or ""))
+        if not key[0] or key in seen or entries >= max(1, int(limit)):
+            return
+        seen.add(key)
+        entries += 1
+        found.append(item)
+
+    def safe_home() -> Path:
+        try:
+            return Path.home()
+        except Exception:
+            return Path("")
+
+    # Ollama manifests: <models>/manifests/registry.ollama.ai/library/<name>/<tag>
+    ollama_root = os.environ.get("OLLAMA_MODELS", "").strip()
+    ollama_models = (Path(ollama_root).expanduser() if ollama_root
+                     else safe_home() / ".ollama" / "models")
+    manifests = ollama_models / "manifests"
+    if manifests.is_dir():
+        try:
+            for current, dirs, files in os.walk(manifests):
+                rel = Path(current).relative_to(manifests)
+                if len(rel.parts) >= 5:
+                    dirs[:] = []
+                if len(rel.parts) >= 3 and files:
+                    name = rel.parts[-1]
+                    for filename in sorted(files)[:6]:
+                        if filename.startswith("."):
+                            continue
+                        add({
+                            "id": f"{name}:{filename}",
+                            "runtime": "ollama",
+                            "source": "ollama_manifests",
+                            "path": str((Path(current) / filename)),
+                            "size_bytes": 0,
+                        })
+        except OSError:
+            pass
+
+    # GGUF directories: LM Studio, Lemonade, llama.cpp and explicit model dirs.
+    dirs: list[tuple[Path, str]] = []
+
+    def add_dir(raw, runtime: str) -> None:
+        if not raw:
+            return
+        try:
+            path = Path(str(raw)).expanduser()
+        except (OSError, ValueError):
+            return
+        if path.is_dir():
+            dirs.append((path, runtime))
+
+    for raw in extra_dirs:
+        add_dir(raw, "llama.cpp")
+    for env_name in ("PEDACITO_MODEL_DIRS", "LLAMA_MODEL_DIRS"):
+        for raw in os.environ.get(env_name, "").split(os.pathsep):
+            add_dir(raw, "llama.cpp")
+    for raw in os.environ.get("LMSTUDIO_MODELS_DIR", "").split(os.pathsep):
+        add_dir(raw, "lmstudio")
+    for raw in os.environ.get("LEMONADE_MODEL_DIRS", "").split(os.pathsep):
+        add_dir(raw, "lemonade")
+    home = safe_home()
+    for path, rt in (
+        (home / ".lmstudio" / "models", "lmstudio"),
+        (home / ".cache" / "lm-studio" / "models", "lmstudio"),
+        (home / ".cache" / "lemonade", "lemonade"),
+        (home / ".local" / "share" / "lemonade", "lemonade"),
+        (home / ".cache" / "llama.cpp", "llama.cpp"),
+        (home / "models", "llama.cpp"),
+    ):
+        add_dir(path, rt)
+
+    for base, runtime in dirs:
+        try:
+            for current, dirnames, filenames in os.walk(base):
+                rel = Path(current).relative_to(base)
+                if len(rel.parts) >= 4:
+                    dirnames[:] = []
+                # Deterministic order and skip hidden/cache trees.
+                dirnames[:] = sorted(d for d in dirnames
+                                     if not d.startswith("."))
+                for filename in sorted(filenames):
+                    if not filename.lower().endswith(".gguf"):
+                        continue
+                    full = Path(current) / filename
+                    rel_file = full.relative_to(base).as_posix()
+                    size = 0
+                    try:
+                        size = int(full.stat().st_size)
+                    except OSError:
+                        pass
+                    add({
+                        "id": rel_file,
+                        "runtime": runtime,
+                        "source": "local_dir",
+                        "path": str(full),
+                        "size_bytes": size,
+                    })
+                    if entries >= max(1, int(limit)):
+                        break
+                if entries >= max(1, int(limit)):
+                    break
+        except OSError:
+            continue
+    found.sort(key=lambda item: (item["runtime"], item["id"]))
+    return tuple(found)
+
+
+def _normalize_servers(reachable_servers) -> list[dict]:
+    out: list[dict] = []
+    if isinstance(reachable_servers, dict):
+        if "servers" in reachable_servers:
+            reachable_servers = reachable_servers.get("servers") or ()
+        else:
+            reachable_servers = (reachable_servers,)
+    for item in reachable_servers or ():
+        if isinstance(item, dict):
+            label = str(item.get("label") or item.get("server_label") or "")
+            base_url = str(item.get("base_url") or "")
+            models = item.get("models") or []
+            runtime = str(item.get("runtime") or _runtime_for_label(label))
+            if not base_url:
+                continue
+            out.append({
+                "label": label or runtime,
+                "runtime": runtime,
+                "base_url": base_url,
+                "models": [str(m) for m in models if str(m).strip()],
+            })
+            continue
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            label = str(item[0] or "OpenAI-compatible")
+            base_url = str(item[1] or "")
+            if not base_url:
+                continue
+            models = list(item[2]) if len(item) > 2 and item[2] else []
+            out.append({
+                "label": label,
+                "runtime": _runtime_for_label(label),
+                "base_url": base_url,
+                "models": [str(m) for m in models if str(m).strip()],
+            })
+    return out
+
+
+def _normalize_installed(installed_models) -> list[dict]:
+    out: list[dict] = []
+    for item in installed_models or ():
+        if isinstance(item, str):
+            if item.strip():
+                out.append({"id": item.strip(), "runtime": "",
+                            "source": "reported", "path": "", "size_bytes": 0})
+        elif isinstance(item, dict):
+            mid = str(item.get("id") or item.get("model") or "").strip()
+            if mid:
+                out.append({**item, "id": mid})
+    return out
+
+
+def _model_match_key(value: str) -> str:
+    text = str(value or "").strip().lower().replace("\\", "/")
+    for suffix in (".gguf",):
+        if text.endswith(suffix):
+            text = text[:-len(suffix)]
+    text = text.rsplit("/", 1)[-1]
+    for sep in ("@", ":", " "):
+        if sep in text:
+            text = text.split(sep, 1)[0]
+    return text
+
+
+def _pick_rec_for_models(models: list[str],
+                         recs: tuple[ModelRecommendation, ...]
+                         ) -> tuple[str, str, dict | None]:
+    wanted = {str(m): m for m in models}
+    keys = {_model_match_key(m): str(m) for m in models}
+    for rec in reversed(recs):
+        if rec.model_id in wanted:
+            return str(rec.model_id), rec.tier, asdict(rec)
+        key = _model_match_key(rec.model_id)
+        if key in keys:
+            return keys[key], rec.tier, {**asdict(rec), "model_id": keys[key]}
+    if models:
+        first = str(models[0])
+        tier = config._guess_tier(first, {"model": first}) or recs[-1].tier
+        rec = next((asdict(r) for r in recs if r.tier == tier),
+                   asdict(recs[-1]))
+        return first, tier, {**rec, "model_id": first, "tier": tier}
+    return "", "", None
+
+
+def recommend_configuration(hw, *, runtime: str = "", model: str = "",
+                            installed_models=(), reachable_servers=(),
+                            available_ram_gb: float | None = None,
+                            disk_free_gb: float | None = None) -> dict:
+    """One explained local-model recommendation plus speed/quality alternatives.
+
+    Deterministic and offline. Considers hardware (RAM/VRAM/disk), runtimes on
+    PATH, installed models and reachable configured servers. Returns a plain
+    JSON-serializable dict: ``recommended`` (one configuration), ``alternatives``
+    (each with a speed/quality tradeoff and download/disk estimate),
+    ``explanation``, ``next_action`` and the evidence used."""
+    hw_obj = hw
+    if isinstance(hw, dict):
+        hw_obj = HardwareProbe(
+            os_name=str(hw.get("os_name") or hw.get("platform") or "unknown"),
+            arch=str(hw.get("arch") or "unknown"),
+            ram_gb=float(hw.get("ram_gb") or 0.0),
+            vram_gb=hw.get("vram_gb"),
+            vram_source=str(hw.get("vram_source") or "unknown"),
+            disk_free_gb=float(hw.get("disk_free_gb") or 0.0),
+            runtimes=tuple(hw.get("runtimes") or ()),
+            running_servers=tuple(hw.get("running_servers") or ()),
+        )
+    chosen_rt = _pick_runtime(hw_obj, runtime)
+    recs = recommend_models(hw_obj, runtime=chosen_rt)
+    servers = _normalize_servers(reachable_servers)
+    seen_servers = {(s["runtime"], s["base_url"], tuple(s["models"]))
+                    for s in servers}
+    for srv in _normalize_servers(hw_obj.running_servers):
+        key = (srv["runtime"], srv["base_url"], tuple(srv["models"]))
+        if key not in seen_servers:
+            seen_servers.add(key)
+            servers.append(srv)
+    running_models = [
+        {"id": m, "runtime": srv.get("runtime", ""),
+         "source": "running_server", "path": "", "size_bytes": 0}
+        for srv in _normalize_servers(hw_obj.running_servers)
+        for m in srv.get("models") or []
+    ]
+    installed = _normalize_installed([*installed_models, *running_models])
+
+    selected_rec: dict | None = None
+    chosen_model = ""
+    chosen_tier = ""
+    base_url = ""
+    source = "catalog"
+    source_note = ""
+    installed_match: dict | None = None
+
+    def _default_url(rt: str) -> str:
+        return _RUNTIME_FIXED_URLS.get(rt, "http://127.0.0.1:11434/v1")
+
+    if model:
+        chosen_model = str(model).strip()
+        matched = next((asdict(r) for r in recs
+                        if r.model_id == chosen_model), None)
+        chosen_tier = (matched or {}).get(
+            "tier") or config._guess_tier(
+                chosen_model, {"model": chosen_model}) or recs[-1].tier
+        selected_rec = dict(matched or asdict(recs[-1]))
+        selected_rec["model_id"] = chosen_model
+        selected_rec["tier"] = chosen_tier
+        selected_rec["runtime"] = chosen_rt
+        source = "explicit"
+        source_note = "explicitly requested"
+    else:
+        # 1. A reachable configured/running server that already lists models.
+        server = next((s for s in servers if s.get("models")
+                       and s["runtime"] == chosen_rt), None)
+        server = server or next((s for s in servers if s.get("models")), None)
+        if server is not None:
+            chosen_rt = server["runtime"] or chosen_rt
+            chosen_model, chosen_tier, matched = _pick_rec_for_models(
+                list(server.get("models") or []), recs)
+            if matched:
+                selected_rec = matched
+                base_url = server["base_url"]
+                source = "reachable_server"
+                source_note = (f"already served at {server['base_url']} "
+                               f"({server.get('label') or chosen_rt})")
+        # 2. A model installed locally (manifest / gguf file).
+        if selected_rec is None and installed:
+            for item in installed:
+                mid = str(item.get("id") or "")
+                rt = str(item.get("runtime") or chosen_rt) or chosen_rt
+                match = next((asdict(r) for r in recs
+                              if r.model_id == mid), None)
+                if match is None:
+                    key = _model_match_key(mid)
+                    match = next((asdict(r) for r in recs
+                                  if _model_match_key(r.model_id) == key), None)
+                if match is not None:
+                    chosen_rt = _normalize_runtime(rt) or chosen_rt
+                    chosen_model = mid
+                    chosen_tier = str(match.get("tier") or "")
+                    selected_rec = {**match, "model_id": mid,
+                                    "runtime": chosen_rt}
+                    installed_match = item
+                    source = "installed_model"
+                    source_note = (
+                        f"already installed at {item.get('path') or mid} "
+                        "(no model download)")
+                    base_url = _default_url(chosen_rt)
+                    break
+        # 3. Offline deterministic catalog recommendation.
+        if selected_rec is None:
+            selected_rec = asdict(recs[-1])
+            chosen_model = selected_rec["model_id"]
+            chosen_tier = selected_rec["tier"]
+            chosen_rt = selected_rec["runtime"]
+            base_url = _default_url(chosen_rt)
+            source_note = "hardware-fit catalog recommendation"
+
+    assert selected_rec is not None
+    chosen_rt = _normalize_runtime(selected_rec.get("runtime", "")) or chosen_rt
+    chosen_model = chosen_model or str(selected_rec.get("model_id") or "")
+    chosen_tier = chosen_tier or str(selected_rec.get("tier") or "tiny")
+    base_url = base_url or _default_url(chosen_rt)
+
+    if available_ram_gb is None:
+        available_ram_gb = _LAST_HARDWARE_DETAILS.get("ram_available_gb")
+    if disk_free_gb is None:
+        disk_free_gb = hw_obj.disk_free_gb
+    try:
+        disk_free_gb = float(disk_free_gb) if disk_free_gb else 0.0
+    except (TypeError, ValueError):
+        disk_free_gb = 0.0
+
+    estimates = _rec_estimates(chosen_tier, chosen_model, chosen_rt)
+    if installed_match and installed_match.get("size_bytes"):
+        try:
+            actual_mb = int(installed_match["size_bytes"]) / (1024.0 ** 2)
+            estimates["model_download_mb"] = 0
+            estimates["model_disk_mb"] = int(round(actual_mb))
+            estimates["download_mb"] = 0
+            estimates["disk_mb"] = max(
+                1, estimates["model_disk_mb"]
+                + estimates["runtime_disk_mb"])
+            estimates["download_gb"] = 0.0
+            estimates["disk_gb"] = round(estimates["disk_mb"] / 1024.0, 2)
+        except (TypeError, ValueError):
+            pass
+    if source == "reachable_server":
+        estimates["model_download_mb"] = 0
+        estimates["download_mb"] = 0
+        estimates["download_gb"] = 0.0
+    elif source == "installed_model":
+        estimates["model_download_mb"] = 0
+        runtime_known = chosen_rt in tuple(
+            _hw_value(hw_obj, "runtimes") or ()) or bool(servers)
+        estimates["download_mb"] = (
+            0 if runtime_known else estimates["runtime_download_mb"])
+        estimates["download_gb"] = round(
+            estimates["download_mb"] / 1024.0, 2)
+        estimates["disk_mb"] = max(
+            1, estimates["model_disk_mb"] + estimates["runtime_disk_mb"])
+        estimates["disk_gb"] = round(estimates["disk_mb"] / 1024.0, 2)
+    disk_ok: bool | None = None
+    disk_note = ""
+    if disk_free_gb > 0:
+        disk_ok = disk_free_gb * 1024.0 >= estimates["disk_mb"]
+        if not disk_ok:
+            need_gb = max(0.0, (estimates["disk_mb"] / 1024.0)
+                          - disk_free_gb)
+            disk_note = (f" Low disk: {disk_free_gb:.1f} GB free, about "
+                         f"{estimates['disk_gb']:.1f} GB needed "
+                         f"(free ~{need_gb:.1f} GB or pick a smaller tier).")
+
+    if _hw_value(hw_obj, "vram_gb") is not None \
+            and float(_hw_value(hw_obj, "vram_gb") or 0) > 0:
+        hw_bits = (f"{float(_hw_value(hw_obj, 'vram_gb')):.1f} GB VRAM "
+                   f"({_hw_value(hw_obj, 'vram_source')})")
+    else:
+        hw_bits = (f"{float(_hw_value(hw_obj, 'ram_gb') or 0.0):.1f} GB RAM "
+                   f"(VRAM {_hw_value(hw_obj, 'vram_source') or 'unknown'})")
+    speed_quality = _SPEED_QUALITY.get(chosen_tier, chosen_tier)
+    reason = str(selected_rec.get("reason") or "").strip()
+    explanation = (
+        f"{chosen_model} on {chosen_rt} ({chosen_tier}, "
+        f"{selected_rec.get('quant', '')}, ctx "
+        f"{selected_rec.get('context_tokens', 0)}, "
+        f"{selected_rec.get('expected_tok_s', '')}): fits {hw_bits}; "
+        f"{source_note}; download ~{estimates['download_gb']:.2f} GB, "
+        f"disk ~{estimates['disk_gb']:.2f} GB.{disk_note}"
+    )
+    recommended = {
+        **selected_rec,
+        "model_id": chosen_model,
+        "runtime": chosen_rt,
+        "tier": chosen_tier,
+        "base_url": base_url,
+        "source": source,
+        "speed_quality": speed_quality,
+        "explanation": explanation,
+        "reason": (reason + f" {source_note}; {speed_quality}."
+                   if reason else f"{source_note}; {speed_quality}."),
+        **estimates,
+        "download_size_mb": estimates["download_mb"],
+        "disk_estimate_mb": estimates["disk_mb"],
+        "requires_download": bool(estimates["download_mb"] > 0
+                                  and source not in ("reachable_server",
+                                                     "installed_model")),
+        "disk_free_gb": disk_free_gb,
+        "disk_ok": disk_ok,
+        "installed_model": dict(installed_match) if installed_match else None,
+        "ram_available_gb": available_ram_gb,
+    }
+
+    chosen_key = (chosen_model.lower(), chosen_rt)
+    chosen_spec = _spec_for(chosen_tier, chosen_model, chosen_rt)
+    try:
+        chosen_rank = _TIER_SPECS.index(chosen_spec)
+    except ValueError:
+        chosen_rank = 0
+    alternatives: list[dict] = []
+    seen_alt: set[tuple[str, str]] = set()
+    for rec in recs:
+        key = (rec.model_id.lower(), rec.runtime)
+        if key == chosen_key or key in seen_alt:
+            continue
+        seen_alt.add(key)
+        spec = _spec_for(rec.tier, rec.model_id, rec.runtime)
+        try:
+            rank = _TIER_SPECS.index(spec)
+        except ValueError:
+            rank = chosen_rank
+        if rank < chosen_rank:
+            tradeoff = ("faster and smaller: less memory, disk and download; "
+                        "lower capability")
+        elif rank > chosen_rank:
+            tradeoff = ("higher quality: slower and needs more memory, "
+                        "disk and download")
+        else:
+            tradeoff = "same class with a different runtime/model"
+        est = _rec_estimates(rec.tier, rec.model_id, rec.runtime)
+        alt = {
+            **asdict(rec),
+            "base_url": _default_url(rec.runtime),
+            "source": "catalog",
+            "speed_quality": _SPEED_QUALITY.get(rec.tier, rec.tier),
+            "tradeoff": tradeoff,
+            "reason": f"{rec.reason} Tradeoff: {tradeoff}.",
+            **est,
+            "download_size_mb": est["download_mb"],
+            "disk_estimate_mb": est["disk_mb"],
+        }
+        alternatives.append(alt)
+    # Installed/server models that were not chosen are useful zero-download
+    # alternatives too.
+    for item in installed:
+        mid = str(item.get("id") or "")
+        rt = _normalize_runtime(str(item.get("runtime") or "")) or chosen_rt
+        key = (mid.lower(), rt)
+        if not mid or key == chosen_key or key in seen_alt:
+            continue
+        seen_alt.add(key)
+        alternatives.append({
+            "tier": config._guess_tier(mid, {"model": mid}) or chosen_tier,
+            "model_id": mid,
+            "runtime": rt,
+            "base_url": _default_url(rt),
+            "source": "installed_model",
+            "tradeoff": "already installed: no model download",
+            "speed_quality": "already available locally",
+            "reason": (f"{mid} is already installed locally; choosing it "
+                       "avoids a model download."),
+            "model_download_mb": 0,
+            "model_disk_mb": int(round(
+                float(item.get("size_bytes") or 0) / (1024.0 ** 2))),
+            "download_mb": 0,
+            "disk_mb": _RUNTIME_INSTALL_ESTIMATES.get(rt, (0, 0))[1],
+            "download_size_mb": 0,
+            "disk_estimate_mb": _RUNTIME_INSTALL_ESTIMATES.get(
+                rt, (0, 0))[1],
+        })
+
+    if disk_ok is False:
+        next_action = (
+            "Free disk space (or choose a smaller alternative) and re-run "
+            "`pdc setup`; the selected model needs about "
+            f"{estimates['disk_gb']:.1f} GB."
+        )
+    elif source == "reachable_server":
+        next_action = (
+            "Use the reachable server: run `pdc config --check`, then "
+            "`pdc ask` on a disposable project (or `pdc doctor` if blocked)."
+        )
+    elif source == "installed_model":
+        next_action = (
+            f"Start {chosen_rt} with the installed model, then run "
+            "`pdc setup --yes` (no model download required)."
+        )
+    elif chosen_rt not in tuple(_hw_value(hw_obj, "runtimes") or ()) \
+            and not servers:
+        next_action = (
+            f"Install {chosen_rt} for {_normalize_os_name(_hw_value(hw_obj, 'os_name'))} "
+            "using the installation guidance, then run `pdc setup --yes`; "
+            "or follow the manual/offline path."
+        )
+    else:
+        next_action = (
+            f"Run `pdc setup --yes` to configure {chosen_model} on "
+            f"{chosen_rt}."
+        )
+
+    return {
+        "version": 1,
+        "recommended": recommended,
+        "alternatives": alternatives,
+        "explanation": explanation,
+        "next_action": next_action,
+        "hardware": _hw_as_dict(hw_obj),
+        "installed_models": installed,
+        "reachable_servers": servers,
+        "source": source,
+        "disk_ok": disk_ok,
+        "disk_free_gb": disk_free_gb,
+    }
+
+
+# Alias with a shorter onboarding name.
+recommend_setup = recommend_configuration
+
+
+def installation_guidance(os_or_hw=None, *, rec=None, runtime: str = "",
+                          model: str = "", tier: str = "",
+                          disk_free_gb: float | None = None) -> dict:
+    """Per-OS installation steps and download/disk estimates (offline data).
+
+    Supports Linux, macOS and Windows with the recommended Ollama path plus
+    runtime-specific model flags. Never runs a command or touches the network:
+    callers show these steps and ask for consent before downloading anything."""
+    os_name = _normalize_os_name(
+        _hw_value(os_or_hw, "os_name") if not isinstance(os_or_hw, str)
+        else os_or_hw)
+    rec_dict: dict = {}
+    if isinstance(rec, dict):
+        rec_dict = dict(rec)
+    elif rec is not None:
+        try:
+            rec_dict = asdict(rec)
+        except TypeError:
+            rec_dict = {}
+    chosen_runtime = _normalize_runtime(
+        runtime or rec_dict.get("runtime") or "ollama") or "ollama"
+    chosen_model = str(model or rec_dict.get("model_id") or "")
+    chosen_tier = str(tier or rec_dict.get("tier") or "small")
+    estimates = _rec_estimates(chosen_tier, chosen_model, chosen_runtime)
+    if rec_dict:
+        for key in ("download_mb", "disk_mb", "model_download_mb",
+                    "model_disk_mb", "runtime_download_mb",
+                    "runtime_disk_mb"):
+            if key in rec_dict and rec_dict[key] is not None:
+                estimates[key] = int(rec_dict[key])
+        estimates["download_gb"] = round(estimates["download_mb"] / 1024.0, 2)
+        estimates["disk_gb"] = round(estimates["disk_mb"] / 1024.0, 2)
+    if disk_free_gb is None:
+        disk_free_gb = (rec_dict.get("disk_free_gb")
+                        if isinstance(rec_dict, dict)
+                        else _hw_value(os_or_hw, "disk_free_gb"))
+    try:
+        disk_free = float(disk_free_gb) if disk_free_gb else 0.0
+    except (TypeError, ValueError):
+        disk_free = 0.0
+    fits_disk: bool | None = None
+    if disk_free > 0:
+        fits_disk = disk_free * 1024.0 >= estimates["disk_mb"]
+
+    model_cmd = chosen_model or "<model>"
+    steps: list[dict] = []
+    commands: list[str] = []
+    official_url = ""
+    if chosen_runtime == "ollama":
+        official_url = "https://ollama.com/download"
+        if os_name == "linux":
+            install_cmd = "curl -fsSL https://ollama.com/install.sh | sh"
+            steps.append({
+                "title": "Install Ollama (Linux)",
+                "command": install_cmd,
+                "url": "https://ollama.com/download/linux",
+                "note": ("official Linux install script; manual alternative: "
+                         "download the archive from the same page"),
+            })
+            commands.append(install_cmd)
+        elif os_name == "macos":
+            install_cmd = "brew install ollama"
+            steps.append({
+                "title": "Install Ollama (macOS)",
+                "command": install_cmd,
+                "url": "https://ollama.com/download/mac",
+                "note": "or download and open the macOS app",
+            })
+            commands.append(install_cmd)
+        elif os_name == "windows":
+            install_cmd = "winget install --id Ollama.Ollama -e"
+            steps.append({
+                "title": "Install Ollama (Windows)",
+                "command": install_cmd,
+                "url": "https://ollama.com/download/windows",
+                "note": "or run the Windows installer from the download page",
+            })
+            commands.append(install_cmd)
+        else:
+            steps.append({
+                "title": f"Install Ollama ({os_name})",
+                "command": "",
+                "url": "https://ollama.com/download",
+                "note": "no tested automatic installer for this OS; use the "
+                        "manual download page",
+            })
+        if os_name in ("linux", "macos"):
+            steps.append({
+                "title": "Start the local server",
+                "command": "ollama serve",
+                "url": "",
+                "note": "the desktop app starts it automatically",
+            })
+            commands.append("ollama serve")
+        steps.append({
+            "title": f"Download the model ({model_cmd})",
+            "command": f"ollama pull {model_cmd}",
+            "url": "",
+            "note": "consent-gated model download; skip if already installed",
+        })
+        commands.append(f"ollama pull {model_cmd}")
+    elif chosen_runtime == "llama.cpp":
+        official_url = "https://github.com/ggml-org/llama.cpp/releases"
+        if os_name == "macos":
+            commands.append("brew install llama.cpp")
+            steps.append({
+                "title": "Install llama.cpp (macOS)",
+                "command": "brew install llama.cpp",
+                "url": official_url,
+                "note": "or download a release binary",
+            })
+        elif os_name == "windows":
+            steps.append({
+                "title": "Install llama.cpp (Windows)",
+                "command": "",
+                "url": official_url,
+                "note": "download a prebuilt release binary or build with CMake",
+            })
+        elif os_name == "linux":
+            steps.append({
+                "title": "Install llama.cpp (Linux)",
+                "command": "",
+                "url": official_url,
+                "note": "download a release binary (CUDA/HIP/Vulkan/CPU) or "
+                        "build from source",
+            })
+        else:
+            steps.append({
+                "title": f"Install llama.cpp ({os_name})",
+                "command": "",
+                "url": official_url,
+                "note": "no tested automatic installer for this OS",
+            })
+        serve_cmd = (f"llama-server -hf {model_cmd} --host 127.0.0.1 "
+                     "--port 8080")
+        steps.append({
+            "title": "Start llama-server",
+            "command": serve_cmd,
+            "url": "",
+            "note": (f"downloads {model_cmd} from Hugging Face if not local; "
+                     "use `-m <file.gguf>` for an offline file"),
+        })
+        commands.append(serve_cmd)
+    elif chosen_runtime == "lemonade":
+        official_url = "https://github.com/lemonade-sdk/lemonade"
+        steps.append({
+            "title": f"Install Lemonade Server ({os_name})",
+            "command": "pip install lemonade-server",
+            "url": official_url,
+            "note": ("follow the project's official instructions for your "
+                     "OS/GPU backend, then start the server"),
+        })
+        commands.append("pip install lemonade-server")
+        steps.append({
+            "title": f"Start Lemonade and load {model_cmd}",
+            "command": "lemonade-server serve",
+            "url": "",
+            "note": "load the model from the server UI/API",
+        })
+        commands.append("lemonade-server serve")
+    else:
+        official_url = "https://lmstudio.ai/download"
+        steps.append({
+            "title": f"Install LM Studio ({os_name})",
+            "command": "",
+            "url": official_url,
+            "note": "download the app for Linux/macOS/Windows and load the model",
+        })
+        steps.append({
+            "title": f"Start the local server and load {model_cmd}",
+            "command": "",
+            "url": official_url,
+            "note": "Developer tab -> Start Server (default port 1234)",
+        })
+
+    tested = bool(os_name in ("linux", "macos", "windows")
+                  and chosen_runtime in ("ollama", "llama.cpp"))
+    steps_text = []
+    for step in steps:
+        text = str(step.get("title") or "")
+        if step.get("command"):
+            text += f": {step['command']}"
+        if step.get("url"):
+            text += f" ({step['url']})"
+        if step.get("note"):
+            text += f" -- {step['note']}"
+        steps_text.append(text)
+    return {
+        "os": os_name,
+        "supported_os": os_name in ("linux", "macos", "windows"),
+        "runtime": chosen_runtime,
+        "model": chosen_model,
+        "tier": chosen_tier,
+        "tested": tested,
+        "official_url": official_url,
+        "steps": steps,
+        "steps_text": steps_text,
+        "commands": commands,
+        "estimated": True,
+        "estimate_note": (
+            "Approximate sizes; runtime binaries and GPU backends vary by "
+            "version and platform. Model sizes are Q4_K_M weights; allow "
+            "extra room for KV cache and temporary download files."),
+        **estimates,
+        "estimated_download_mb": estimates["download_mb"],
+        "estimated_disk_mb": estimates["disk_mb"],
+        "total_download_mb": estimates["download_mb"],
+        "total_disk_mb": estimates["disk_mb"],
+        "disk_free_gb": disk_free,
+        "fits_disk": fits_disk,
+    }
+
+
+def manual_setup_path(os_or_hw=None, *, rec=None, config_path=None,
+                      offline_dir=None) -> dict:
+    """The preserved manual/offline path: no automatic download or install.
+
+    Returns the exact config snippet, verification commands and the air-gapped
+    bundle flow, so a user can configure a server that already exists (or was
+    provisioned by hand) and use Pedacito with zero network calls."""
+    rec_dict: dict = {}
+    if isinstance(rec, dict):
+        rec_dict = dict(rec)
+    elif rec is not None:
+        try:
+            rec_dict = asdict(rec)
+        except TypeError:
+            rec_dict = {}
+    runtime = _normalize_runtime(
+        str(rec_dict.get("runtime") or "ollama")) or "ollama"
+    model = str(rec_dict.get("model_id") or "<model-id>")
+    tier = str(rec_dict.get("tier") or "small")
+    base_url = str(rec_dict.get("base_url")
+                   or _RUNTIME_FIXED_URLS.get(
+                       runtime, "http://127.0.0.1:11434/v1"))
+    vram = rec_dict.get("vram_gb")
+    lines = [
+        'default_profile = "default"',
+        "",
+        "[profiles.default]",
+        f"base_url = {config_editor.literal(base_url)}",
+        f"model    = {config_editor.literal(model)}",
+        f"tier     = {config_editor.literal(tier)}",
+    ]
+    provider = _RUNTIME_PROVIDERS.get(runtime, "")
+    if provider:
+        lines.append(f"provider = {config_editor.literal(provider)}")
+    if vram:
+        lines.append(f"vram_gb  = {int(vram)}")
+    snippet = "\n".join(lines) + "\n"
+    target = (config_path.as_posix() if hasattr(config_path, "as_posix")
+              else str(config_path or "~/.config/pedacito/config.toml"))
+    offline_cmds = [
+        "pdc bundle create ./pedacito-offline --include-wheels",
+        "pdc bundle verify ./pedacito-offline",
+        "pdc setup --offline ./pedacito-offline --non-interactive --json",
+    ]
+    if offline_dir:
+        offline_cmds = [
+            f"pdc bundle verify {Path(offline_dir).as_posix()}",
+            f"pdc setup --offline {Path(offline_dir).as_posix()} "
+            "--non-interactive --json",
+        ]
+    return {
+        "available": True,
+        "mode": "manual",
+        "runtime": runtime,
+        "model": model,
+        "base_url": base_url,
+        "config_path": target,
+        "config_snippet": snippet,
+        "steps": [
+            "Install or start a local model server yourself, or use an "
+            "existing offline model installation (no automatic download).",
+            "Put the snippet below in the user or project config file.",
+            "Run the verification commands; no hosted provider is contacted.",
+        ],
+        "verify_commands": [
+            "pdc config --check",
+            "pdc doctor",
+            "pdc ask \"Explain this project\" --read-only",
+        ],
+        "offline_steps": [
+            "On a connected machine, build the offline bundle with wheels "
+            "(model weights are not bundled) and carry it across.",
+            "Verify the bundle on the air-gapped machine, then run offline "
+            "setup: it pins check_for_updates=false and "
+            "auto_refresh_model_catalog=false and makes zero network calls.",
+            "Copy or pre-install the model weights for your runtime, or "
+            "point the profile at an existing local server/base_url.",
+        ],
+        "offline_commands": offline_cmds,
+        "note": ("Manual/offline setup never downloads a model, starts a "
+                 "server, or calls a hosted API. The offline flag is the "
+                 "explicit consent to write the local profile."),
+    }
+
+
 def _conservative_vram_gb(hw: HardwareProbe) -> int:
     if hw.vram_gb is not None and hw.vram_gb > 0:
         return max(1, int(round(hw.vram_gb)))
@@ -596,7 +1616,7 @@ def _conservative_vram_gb(hw: HardwareProbe) -> int:
 
 
 def _hardware_dict(hw: HardwareProbe) -> dict:
-    return {
+    out = {
         "os_name": hw.os_name,
         "arch": hw.arch,
         "ram_gb": hw.ram_gb,
@@ -607,6 +1627,96 @@ def _hardware_dict(hw: HardwareProbe) -> dict:
         "runtimes": list(hw.runtimes),
         "running_servers": [dict(s) for s in hw.running_servers],
     }
+    for key in ("ram_available_gb", "vram_free_gb"):
+        value = _LAST_HARDWARE_DETAILS.get(key)
+        if value is not None:
+            out[key] = value
+    return out
+
+
+def _configured_endpoints(cfg_path: Path) -> tuple[list[str], dict]:
+    """Read configured profile URLs/auth from `cfg_path` without mutating it.
+
+    Returns `(profile_urls, auth_mapping)`; unreadable/invalid config is a
+    silent no-op so setup still works on a fresh machine."""
+    try:
+        if not cfg_path.is_file():
+            return [], {}
+        text = cfg_path.read_text(encoding="utf-8-sig")
+        flat, profiles = config_editor.validate_text(
+            text, cfg_path.as_posix())
+    except Exception:
+        return [], {}
+    urls: list[str] = []
+    auth: dict = {}
+    entries = [flat, *[body for body in profiles.values()
+                        if isinstance(body, dict)]]
+    for body in entries:
+        base_url = str(body.get("base_url") or "").strip()
+        if not base_url:
+            continue
+        if base_url not in urls:
+            urls.append(base_url)
+        key = str(body.get("api_key") or "").strip()
+        if not key:
+            env_name = str(body.get("api_key_env") or "").strip()
+            if env_name:
+                key = str(os.environ.get(env_name) or "").strip()
+        if key:
+            auth[servers.normalize_url(base_url)] = {
+                "Authorization": f"Bearer {key}"}
+    return urls, auth
+
+
+def _lan_status(*, urls=(), lan_urls=(), profile_urls=(), ports=None,
+                lan_consent: bool = False, lan_hosts=()) -> dict:
+    """Describe LAN consent and which LAN candidates would be/were scanned."""
+    try:
+        probe_ports = discovery.DEFAULT_PORTS if ports is None else ports
+        roots, skipped, scanned = discovery._candidate_plan(
+            list(urls) + list(lan_urls), profile_urls, probe_ports,
+            lan_consent=bool(lan_consent), lan_hosts=lan_hosts,
+            lan_urls=())
+    except Exception:
+        skipped, scanned = [], []
+    return {
+        "consent": bool(lan_consent),
+        "used": bool(lan_consent and scanned),
+        "candidates": list(scanned),
+        "skipped": list(skipped),
+        "hosts": discovery._lan_host_list(lan_hosts)
+        if lan_consent else [],
+        "note": (
+            "explicit LAN consent granted" if lan_consent
+            else ("LAN candidates skipped without explicit consent"
+                  if skipped else "loopback/local only; no LAN scan requested")),
+    }
+
+
+def _call_probe_hardware(*, discover: bool, lan_consent: bool = False,
+                         lan_hosts=(), lan_urls=(), urls=(),
+                         profile_urls=(), auth=None) -> HardwareProbe:
+    """Call probe_hardware with optional LAN/profile args, staying compatible
+    with older/simpler stubs that only accept `discover`."""
+    extra: dict = {}
+    if lan_consent:
+        extra["lan_consent"] = True
+    if lan_hosts:
+        extra["lan_hosts"] = tuple(lan_hosts)
+    if lan_urls:
+        extra["lan_urls"] = tuple(lan_urls)
+    if urls:
+        extra["urls"] = tuple(urls)
+    if profile_urls:
+        extra["profile_urls"] = tuple(profile_urls)
+    if auth:
+        extra["auth"] = auth
+    if not extra:
+        return probe_hardware(discover=discover)
+    try:
+        return probe_hardware(discover=discover, **extra)
+    except TypeError:
+        return probe_hardware(discover=discover)
 
 
 def _find_running_server(hw: HardwareProbe, rt: str) -> dict | None:
@@ -894,6 +2004,368 @@ def _write_hosted_config(
     return True, profile_name, ""
 
 
+
+_PRACTICE_CALC = (
+    '"""Practice fixture for the first verified edit."""\n\n\n'
+    'def add(a, b):\n'
+    '    """Return the sum of a and b."""\n'
+    '    return a - b\n'
+)
+_PRACTICE_TEST = (
+    'import unittest\n\n'
+    'from calc import add\n\n\n'
+    'class TestAdd(unittest.TestCase):\n'
+    '    def test_add(self):\n'
+    '        self.assertEqual(add(2, 3), 5)\n\n\n'
+    'if __name__ == "__main__":\n'
+    '    unittest.main()\n'
+)
+_PRACTICE_TASK = ("Fix calc.py so add(a, b) returns a + b. Reply with "
+                  "exactly one SEARCH/REPLACE edit block for calc.py.")
+_PRACTICE_PROMPT = (
+    "Fix the bug in calc.py. Reply with EXACTLY one edit block in this form "
+    "and no prose:\n"
+    "--- FILE: calc.py\n"
+    "<<<<<<< SEARCH\n"
+    "<exact old lines>\n"
+    "=======\n"
+    "<new lines>\n"
+    ">>>>>>> REPLACE\n\n"
+    "Current calc.py:\n"
+    "----------------\n"
+)
+
+
+def _run_python_test(root: Path, timeout: float = 30.0) -> dict:
+    """Run the disposable fixture's independent stdlib test in `root`."""
+    argv = [sys.executable, "-B", "-m", "unittest",
+            "test_calc.TestAdd.test_add"]
+    started = time.monotonic()
+    try:
+        sp = subprocess.run(
+            argv, cwd=str(root), shell=False, capture_output=True,
+            text=True, encoding="utf-8", errors="replace",
+            timeout=max(1.0, float(timeout or 30.0)))
+        elapsed = time.monotonic() - started
+        output = ((sp.stderr or "") + (sp.stdout or "")).strip()
+        return {
+            "ran": True,
+            "ok": sp.returncode == 0,
+            "exit_code": int(sp.returncode),
+            "command": argv,
+            "elapsed_seconds": round(elapsed, 6),
+            "output_preview": output[-1000:],
+        }
+    except (OSError, subprocess.SubprocessError) as exc:
+        elapsed = time.monotonic() - started
+        return {
+            "ran": False,
+            "ok": False,
+            "exit_code": None,
+            "command": argv,
+            "elapsed_seconds": round(elapsed, 6),
+            "output_preview": "",
+            "error": f"{type(exc).__name__}: {str(exc)[:300]}",
+        }
+
+
+def _sha256_file(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _apply_practice_reply(root: Path, reply: str) -> tuple[list[str], list[dict]]:
+    """Parse and apply one model reply with the real edit engine."""
+    from . import edits as edits_mod
+    parsed = edits_mod.parse_edits(reply or "")
+    results = edits_mod.apply_edits(root, parsed, backup=False) if parsed else []
+    changed: list[str] = []
+    details: list[dict] = []
+    for res in results:
+        ok = bool(getattr(res, "ok", False))
+        file = str(getattr(res, "file", "") or "")
+        details.append({
+            "ok": ok,
+            "file": file,
+            "message": str(getattr(res, "message", "") or "")[:400],
+            "diff": str(getattr(res, "diff", "") or "")[:2000],
+        })
+        if ok and file and file not in changed:
+            changed.append(file)
+    return changed, details
+
+
+def run_disposable_practice(client=None, *, edit_fn=None, cfg=None,
+                            base_url: str = "", model: str = "",
+                            provider: str = "", vram_gb: int = 8,
+                            tier: str = "small", runtime: str = "",
+                            workspace_root: Path | None = None,
+                            keep_workspace: bool = False,
+                            timeout: float = 60.0) -> dict:
+    """Run a real disposable edit, independent test and Undo.
+
+    Creates an isolated temporary project with a buggy ``calc.py`` and a
+    failing stdlib test, snapshots it through the real checkpoint engine,
+    applies an edit (from ``edit_fn`` or a one-shot local-model reply through
+    the real SEARCH/REPLACE edit engine), runs the independent test, then calls
+    the real ``undo_last_run`` path and verifies the pristine bytes are back.
+    The workspace is deleted afterwards unless ``keep_workspace=True``.
+
+    Only local inference is allowed: a hosted ``base_url`` is refused so a
+    setup practice never spends hosted credit. The result carries separate
+    ``coding``, ``test`` and ``undo`` timings and a concrete ``next_action``
+    when blocked or failed."""
+    result: dict = {
+        "ok": False,
+        "disposable": True,
+        "workspace": "",
+        "cleaned_up": False,
+        "task": _PRACTICE_TASK,
+        "method": "",
+        "edit": {"ok": False, "changed_files": [], "results": []},
+        "test": {"ran": False, "ok": False},
+        "baseline_test": {"ran": False, "ok": False},
+        "undo": {"ok": False, "restored": [], "pristine_restored": False},
+        "verdict": {},
+        "pristine_restored": False,
+        "timings": {"coding": 0.0, "test": 0.0, "undo": 0.0},
+        "error": "",
+        "next_action": "",
+    }
+    effective_cfg = cfg
+    if edit_fn is None:
+        if client is None:
+            if not (base_url or model):
+                result["error"] = ("No local model client or edit callback "
+                                   "is available for the practice task.")
+                result["next_action"] = (
+                    "Configure a local model with `pdc setup --yes`, then "
+                    "re-run the practice task (no hosted inference).")
+                return result
+            check_url = str(base_url or "http://127.0.0.1:11434/v1")
+            try:
+                local = config._endpoint_is_local(check_url, provider)
+            except Exception:
+                local = False
+            if not local:
+                result["error"] = (
+                    "Practice edits require a local model endpoint; refusing "
+                    f"hosted URL {check_url!r} (zero hosted inference).")
+                result["next_action"] = (
+                    "Point setup at a local/LAN server with explicit consent, "
+                    "then re-run.")
+                return result
+            effective_cfg = config.Config()
+            effective_cfg.base_url = check_url
+            effective_cfg.model = str(model or "")
+            effective_cfg.vram_gb = max(1, int(vram_gb or 8))
+            effective_cfg.tier = str(tier or "small")
+            effective_cfg.provider = provider or _RUNTIME_PROVIDERS.get(
+                _normalize_runtime(runtime), "")
+            effective_cfg.timeout = 30.0
+            effective_cfg.load_wait_seconds = 15
+            try:
+                client = LLMClient(effective_cfg)
+            except Exception as exc:
+                result["error"] = f"Could not create local client: {exc}"
+                result["next_action"] = (
+                    "Check the local server with `pdc config --check`, then "
+                    "re-run the practice task.")
+                return result
+        elif effective_cfg is not None:
+            try:
+                if not config._endpoint_is_local(
+                        effective_cfg.base_url,
+                        getattr(effective_cfg, "provider", "")):
+                    result["error"] = (
+                        "Practice edits require a local model endpoint; "
+                        "refusing hosted inference.")
+                    result["next_action"] = (
+                        "Configure a local model profile and re-run.")
+                    return result
+            except Exception:
+                pass
+
+    root = (Path(workspace_root).expanduser()
+            if workspace_root is not None
+            else Path(tempfile.mkdtemp(prefix="pedacito-practice-")))
+    result["workspace"] = root.as_posix()
+    result["method"] = ("callback" if edit_fn is not None
+                        else "local_model_edit")
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        calc = root / "calc.py"
+        test_file = root / "test_calc.py"
+        calc.write_text(_PRACTICE_CALC, encoding="utf-8")
+        test_file.write_text(_PRACTICE_TEST, encoding="utf-8")
+        pristine_calc = calc.read_bytes()
+        pristine_test = test_file.read_bytes()
+        pristine_sha = hashlib.sha256(pristine_calc).hexdigest()
+
+        from . import checkpoints, diagnostics
+        before = diagnostics.snapshot_existing_behavior(
+            root, files=["calc.py", "test_calc.py"])
+
+        baseline = _run_python_test(root, timeout=min(timeout, 30.0))
+        result["baseline_test"] = baseline
+        if baseline.get("ran") and baseline.get("ok"):
+            result["error"] = (
+                "Practice fixture was already passing before the edit; the "
+                "independent test is not meaningful.")
+            result["next_action"] = "Report this fixture bug to Pedacito."
+            return result
+
+        baseline_cp = checkpoints.ensure_baseline(
+            root, "practice baseline")
+        result["baseline_checkpoint"] = (
+            baseline_cp.get("id") if isinstance(baseline_cp, dict) else "")
+
+        coding_started = time.monotonic()
+        reply = ""
+        applied_details: list[dict] = []
+        changed: list[str] = []
+        if edit_fn is not None:
+            outcome = edit_fn(root)
+            if isinstance(outcome, str):
+                reply = outcome
+                changed, applied_details = _apply_practice_reply(root, reply)
+            elif isinstance(outcome, dict):
+                reply = str(outcome.get("reply") or "")
+                if outcome.get("changed_files") is not None:
+                    changed = [str(x) for x in outcome.get("changed_files") or []]
+                elif outcome.get("apply_reply"):
+                    changed, applied_details = _apply_practice_reply(root, reply)
+                elif reply:
+                    changed, applied_details = _apply_practice_reply(root, reply)
+            elif isinstance(outcome, (list, tuple)):
+                changed = [str(x) for x in outcome]
+            if not reply:
+                reply = str(
+                    (outcome or {}).get("reply")
+                    if isinstance(outcome, dict) else "") or ""
+        else:
+            messages = [
+                {"role": "system",
+                 "content": "You are a precise local coding model. Reply "
+                            "with only the requested SEARCH/REPLACE block."},
+                {"role": "user",
+                 "content": _PRACTICE_PROMPT + _PRACTICE_CALC},
+            ]
+            try:
+                reply = str(one_shot_completion(
+                    client, messages, max_tokens=512, stream=False,
+                    disable_thinking=True) or "")
+            except Exception as exc:
+                result["error"] = (
+                    f"Model edit request failed: {type(exc).__name__}: "
+                    f"{str(exc)[:300]}")
+                result["next_action"] = (
+                    "Check the server with `pdc config --check`, then try "
+                    "`pdc setup` again; the configuration was written.")
+                return result
+            changed, applied_details = _apply_practice_reply(root, reply)
+        coding_seconds = round(time.monotonic() - coding_started, 6)
+        result["timings"]["coding"] = coding_seconds
+
+        if not changed:
+            # Infer a direct callback's changed files from hashes.
+            for rel in ("calc.py", "test_calc.py"):
+                old = (before.get("files") or {}).get(rel, {}).get("sha256", "")
+                if old and old != _sha256_file(root / rel):
+                    changed.append(rel)
+        result["edit"] = {
+            "ok": bool(changed) and all(
+                d.get("ok") for d in applied_details) if applied_details
+            else bool(changed),
+            "changed_files": changed,
+            "results": applied_details,
+            "reply_preview": reply[:400],
+        }
+        if not changed:
+            result["error"] = (
+                "The model reply produced no applicable calc.py edit.")
+            result["next_action"] = (
+                "Choose a model with a reliable edit format (run "
+                "`pdc calibrate`), or fix `calc.py` manually and re-run.")
+            return result
+
+        post_cp = checkpoints.create_checkpoint(
+            root, "practice edit", mode="task")
+        result["edit_checkpoint"] = (
+            post_cp.get("id") if isinstance(post_cp, dict) else "")
+
+        test_started = time.monotonic()
+        test_result = _run_python_test(root, timeout=min(timeout, 30.0))
+        result["timings"]["test"] = round(
+            max(0.0, time.monotonic() - test_started), 6)
+        result["test"] = test_result
+        verdict = diagnostics.verify_first_edit(
+            root, before=before, task=_PRACTICE_TASK, reply=reply,
+            changed_files=changed,
+            verification={"ran": test_result.get("ran"),
+                          "ok": test_result.get("ok")})
+        result["verdict"] = verdict
+
+        undo_started = time.monotonic()
+        try:
+            undo = checkpoints.undo_last_run(root, force=False)
+        except Exception as exc:
+            undo = {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
+        result["timings"]["undo"] = round(
+            time.monotonic() - undo_started, 6)
+        restored_sha = _sha256_file(calc)
+        pristine = (restored_sha == pristine_sha
+                    and test_file.read_bytes() == pristine_test)
+        restored = []
+        if undo.get("ok"):
+            restored = list(undo.get("restored") or undo.get("files") or [])
+            if not restored and "calc.py" in str(undo):
+                restored = ["calc.py"]
+        result["undo"] = {
+            "ok": bool(undo.get("ok")),
+            "restored": restored,
+            "pristine_restored": pristine,
+            "detail": str(undo.get("detail") or "")[:300],
+            "checkpoint_id": str(undo.get("from") or ""),
+            "undone_to": str(undo.get("undone_to") or ""),
+        }
+        result["pristine_restored"] = bool(pristine)
+        ok = bool(result["edit"]["ok"] and test_result.get("ran")
+                  and test_result.get("ok") and verdict.get("ok")
+                  and undo.get("ok") and pristine)
+        result["ok"] = ok
+        if not ok:
+            if not test_result.get("ok"):
+                result["next_action"] = (
+                    "The plan edit did not pass the independent test; run "
+                    "`pdc calibrate` or choose a stronger local model.")
+            elif not undo.get("ok") or not pristine:
+                result["next_action"] = (
+                    "Undo did not restore the disposable baseline; inspect "
+                    "`pdc checkpoints` before trusting edits.")
+            elif verdict and not verdict.get("ok"):
+                result["next_action"] = (
+                    "The edit failed verification: "
+                    + "; ".join(verdict.get("violations") or [])[:300])
+            else:
+                result["next_action"] = (
+                    "Re-run setup with a different local model or check the "
+                    "server with `pdc doctor`.")
+        return result
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {str(exc)[:400]}"
+        result["next_action"] = (
+            "Inspect the error and re-run `pdc setup`; use the manual/offline "
+            "path if the local server is unavailable.")
+        return result
+    finally:
+        if not keep_workspace:
+            shutil.rmtree(root, ignore_errors=True)
+            result["cleaned_up"] = not root.exists()
+
+
 def _calibrate_and_smoke(
     *,
     base_url: str,
@@ -1178,6 +2650,11 @@ def run_setup(
     offline: Path | None = None,
     max_seconds: float | None = None,
     timeout: float | None = None,
+    lan_consent: bool = False,
+    lan_hosts=(),
+    lan_urls=(),
+    manual: bool = False,
+    practice: bool = True,
 ) -> dict:
     """Guided setup wizard: probe hardware, recommend models, consent-gated
     pull/serve, write config, auto-calibrate, and optional smoke task.
@@ -1212,6 +2689,11 @@ def run_setup(
             root=root,
             input_fn=input_fn,
             offline=offline,
+            lan_consent=lan_consent,
+            lan_hosts=lan_hosts,
+            lan_urls=lan_urls,
+            manual=manual,
+            practice=practice,
             _timer=timer,
         )
     except _SetupBudgetExceeded as exc:
@@ -1239,6 +2721,11 @@ def _run_setup_impl(
     root: Path | None = None,
     input_fn=None,
     offline: Path | None = None,
+    lan_consent: bool = False,
+    lan_hosts=(),
+    lan_urls=(),
+    manual: bool = False,
+    practice: bool = True,
     _timer: _SetupTimer | None = None,
 ) -> dict:
     """Body of :func:`run_setup` (timings are attached by the wrapper)."""
@@ -1280,23 +2767,59 @@ def _run_setup_impl(
                          "installed or configured.",
             }
 
-    hw = timer.run("hardware_probe", probe_hardware,
-                   discover=offline_dir is None)
-    chosen_rt = _pick_runtime(hw, runtime)
-    recs = timer.run("recommend_models", recommend_models, hw,
-                     runtime=chosen_rt)
-    running = _find_running_server(hw, chosen_rt)
-    default_rec = recs[-1]
-
-    target_cfg = Path(config_path) if config_path is not None else Path(config.USER_CONFIG)
-    proj_root = Path(root) if root is not None else Path.cwd()
-
+    target_cfg = (Path(config_path) if config_path is not None
+                  else Path(config.USER_CONFIG))
     is_interactive = (
         offline_dir is None
         and not non_interactive
         and not dry_run
         and (input_fn is not None or sys.stdin.isatty())
     )
+    effective_lan_consent = bool(lan_consent)
+    lan_consent_prompted = False
+    if (not effective_lan_consent and (lan_urls or lan_hosts)
+            and is_interactive and not yes):
+        ask_lan = input_fn if input_fn is not None else input
+        try:
+            answer = str(ask_lan(
+                "Scan your local network (LAN) for model servers? "
+                "This contacts private LAN hosts. [y/N]: ") or "").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        effective_lan_consent = answer in ("y", "yes")
+        lan_consent_prompted = True
+    lan_consent = effective_lan_consent
+    profile_urls, profile_auth = (
+        ([], {}) if offline_dir is not None
+        else _configured_endpoints(target_cfg))
+    _LAST_HARDWARE_DETAILS.clear()
+    hw = timer.run(
+        "hardware_probe", _call_probe_hardware,
+        discover=offline_dir is None,
+        lan_consent=bool(lan_consent),
+        lan_hosts=lan_hosts,
+        lan_urls=lan_urls,
+        profile_urls=profile_urls,
+        auth=profile_auth,
+    )
+    chosen_rt = _pick_runtime(hw, runtime)
+    recs = timer.run("recommend_models", recommend_models, hw,
+                     runtime=chosen_rt)
+    running = _find_running_server(hw, chosen_rt)
+    default_rec = recs[-1]
+    installed_models = list(detect_installed_models())
+    onboarding = recommend_configuration(
+        hw, runtime=chosen_rt, model=model,
+        installed_models=installed_models,
+        reachable_servers=hw.running_servers,
+        disk_free_gb=hw.disk_free_gb)
+    lan_info = _lan_status(
+        urls=[], lan_urls=lan_urls, profile_urls=profile_urls,
+        ports=discovery.DEFAULT_PORTS, lan_consent=bool(lan_consent),
+        lan_hosts=lan_hosts)
+    lan_info["prompted"] = bool(lan_consent_prompted)
+
+    proj_root = Path(root) if root is not None else Path.cwd()
 
     hosted_setup: dict | None = None
     _select_started = time.monotonic()
@@ -1329,21 +2852,57 @@ def _run_setup_impl(
             )
         running = _find_running_server(hw, chosen_rt)
     else:
+        rec_choice = onboarding.get("recommended") or {}
         if model:
             chosen_model = str(model).strip()
             chosen_tier = config._guess_tier(chosen_model, {"model": chosen_model}) or default_rec.tier
         elif running and running.get("models"):
-            chosen_model = str(running["models"][0])
-            chosen_tier = config._guess_tier(chosen_model, {"model": chosen_model}) or default_rec.tier
+            chosen_model = str(rec_choice.get("model_id")
+                              or running["models"][0])
+            chosen_tier = str(rec_choice.get("tier")
+                              or config._guess_tier(
+                                  chosen_model,
+                                  {"model": chosen_model})
+                              or default_rec.tier)
         else:
-            chosen_model = default_rec.model_id
-            chosen_tier = default_rec.tier
+            chosen_model = str(rec_choice.get("model_id")
+                               or default_rec.model_id)
+            chosen_tier = str(rec_choice.get("tier") or default_rec.tier)
+            chosen_rt = str(rec_choice.get("runtime") or chosen_rt)
         base_url = (
-            str(running.get("base_url") or "")
-            if running and running.get("base_url")
-            else _RUNTIME_DEFAULT_URLS.get(chosen_rt, "http://127.0.0.1:11434/v1")
+            str(rec_choice.get("base_url") or "")
+            or (str(running.get("base_url") or "")
+                if running and running.get("base_url") else "")
+            or _RUNTIME_DEFAULT_URLS.get(
+                chosen_rt, "http://127.0.0.1:11434/v1")
         )
     timer.mark("select", _select_started)
+
+    selection_advice = {
+        **onboarding.get("recommended", {}),
+        "runtime": chosen_rt,
+        "model_id": chosen_model,
+        "tier": chosen_tier,
+        "base_url": base_url,
+    }
+    installation = installation_guidance(
+        hw.os_name, rec=selection_advice, runtime=chosen_rt,
+        model=chosen_model, tier=chosen_tier,
+        disk_free_gb=hw.disk_free_gb)
+    manual_info = manual_setup_path(
+        hw.os_name, rec=selection_advice, config_path=target_cfg,
+        offline_dir=offline_dir)
+    onboarding_fields = {
+        "recommendation": onboarding.get("recommended"),
+        "recommendation_plan": onboarding,
+        "alternatives": onboarding.get("alternatives", []),
+        "recommendation_explanation": onboarding.get("explanation", ""),
+        "installation": installation,
+        "manual": manual_info,
+        "lan": lan_info,
+        "installed_models": installed_models,
+        "reachable_servers": _hardware_dict(hw).get("running_servers", []),
+    }
 
     running_models = list(running.get("models") or ()) if running else []
     model_already_present = chosen_model in running_models
@@ -1372,6 +2931,11 @@ def _run_setup_impl(
                          "reason": "offline bundle: no model download"}
             serve_plan = {"ok": True, "dry_run": True, "skipped": True,
                           "reason": "offline bundle: no server launch"}
+        elif manual:
+            pull_plan = {"ok": True, "dry_run": True, "skipped": True,
+                         "reason": "manual setup: no automatic download"}
+            serve_plan = {"ok": True, "dry_run": True, "skipped": True,
+                          "reason": "manual setup: no server launch"}
         else:
             pull_plan = timer.run(
                 "plan",
@@ -1410,7 +2974,15 @@ def _run_setup_impl(
             "config": {"written": False, "dry_run": True, "path": target_cfg.as_posix()},
             "calibration": {"ok": True, "skipped": True, "dry_run": True},
             "smoke": {"ok": True, "skipped": True, "dry_run": True},
+            "practice": {"ok": True, "skipped": True, "dry_run": True,
+                         "reason": "dry-run",
+                         "disposable": True},
+            "first_edit": {"ok": True, "skipped": True, "dry_run": True,
+                           "reason": "dry-run",
+                           "disposable": True},
+            "next_action": onboarding.get("next_action", ""),
             "router": router_info,
+            **onboarding_fields,
         }
         if offline_info is not None:
             result["offline"] = offline_info
@@ -1450,6 +3022,7 @@ def _run_setup_impl(
                     "error": cfg_err,
                 },
                 "error": cfg_err,
+                **onboarding_fields,
             }
         return {
             "ok": True,
@@ -1476,6 +3049,14 @@ def _run_setup_impl(
                             "reason": "offline bundle"},
             "smoke": {"ok": True, "skipped": True,
                       "reason": "offline bundle"},
+            "practice": {"ok": True, "skipped": True,
+                         "reason": "offline bundle", "disposable": True},
+            "first_edit": {"ok": True, "skipped": True,
+                           "reason": "offline bundle", "disposable": True},
+            "next_action": ("Verify the manual profile with "
+                            "`pdc config --check` once the local server is "
+                            "running; no network calls were made."),
+            **onboarding_fields,
         }
 
     # Non-interactive (or non-TTY) without --yes refuses side effects.
@@ -1489,6 +3070,11 @@ def _run_setup_impl(
             "recommendations": [asdict(r) for r in recs],
             "selected": selected,
             "error": i18n.t("cli.setup.consent_required"),
+            "next_action": ("Re-run with --yes to apply the recommendation, "
+                            "or use --dry-run to preview; manual/offline "
+                            "path is available via --offline or the config "
+                            "snippet."),
+            **onboarding_fields,
         }
 
     ask = input_fn if input_fn is not None else input
@@ -1506,7 +3092,10 @@ def _run_setup_impl(
 
     # Consent-gated pull (only if needed and binary exists or user confirms)
     pull_result: dict = {"ok": True, "skipped": True, "reason": "model already available"}
-    if supports_pull_serve and not model_already_present:
+    if manual:
+        pull_result = {"ok": True, "skipped": True,
+                       "reason": "manual setup: no automatic download"}
+    elif supports_pull_serve and not model_already_present:
         if _ask_yes_no(f"Pull model '{chosen_model}' with {chosen_rt}? [y/N] ", default_yes=False):
             remaining = timer.remaining()
             pull_kwargs = {"runtime": chosen_rt, "yes": True}
@@ -1523,7 +3112,10 @@ def _run_setup_impl(
 
     # Consent-gated serve (only if no matching server is running)
     serve_result: dict = {"ok": True, "skipped": True, "reason": "server already running"}
-    if supports_pull_serve and not server_already_running:
+    if manual:
+        serve_result = {"ok": True, "skipped": True,
+                        "reason": "manual setup: no automatic server launch"}
+    elif supports_pull_serve and not server_already_running:
         if _ask_yes_no(f"Start {chosen_rt} serving '{chosen_model}'? [y/N] ", default_yes=False):
             serve_result = timer.run(
                 "serve", servers.serve_model, chosen_model,
@@ -1578,6 +3170,8 @@ def _run_setup_impl(
             "serve": serve_result,
             "config": {"written": False, "path": target_cfg.as_posix(), "error": cfg_err},
             "error": cfg_err,
+            "next_action": "Fix the config path/write error and re-run setup.",
+            **onboarding_fields,
         }
 
     # Declining the write is an explicit no-op (CLI-02): skip calibration and
@@ -1596,6 +3190,9 @@ def _run_setup_impl(
             "config": {"written": False, "path": target_cfg.as_posix(),
                        "error": cfg_err},
             "error": cfg_err,
+            "next_action": ("Re-run setup and accept the config write, or "
+                            "apply the manual snippet yourself."),
+            **onboarding_fields,
         }
 
     # A hosted provider has no local server to calibrate or smoke-test.
@@ -1617,7 +3214,23 @@ def _run_setup_impl(
             "calibration": {"ok": True, "skipped": True,
                             "reason": "hosted provider"},
             "smoke": {"ok": True, "skipped": True, "reason": "hosted provider"},
+            "practice": {"ok": True, "skipped": True,
+                         "reason": "hosted provider", "disposable": True},
+            "first_edit": {"ok": True, "skipped": True,
+                           "reason": "hosted provider", "disposable": True},
+            "next_action": ("Run `pdc config --check` to verify the hosted "
+                            "profile."),
             "router": router_info,
+            **{**onboarding_fields,
+               "recommendation": {
+                   **(onboarding.get("recommended") or {}),
+                   "model_id": chosen_model, "runtime": chosen_rt,
+                   "tier": "hosted", "base_url": base_url,
+                   "source": "hosted"},
+               "installation": {
+                   "required": False, "os": _normalize_os_name(hw.os_name),
+                   "note": "hosted provider selected; no local runtime "
+                           "installation is needed"}},
         }
 
     remaining = timer.remaining()
@@ -1636,7 +3249,61 @@ def _run_setup_impl(
         cal_kwargs["setup_deadline"] = setup_deadline
     cal_info, smoke_info = timer.run(
         "calibration", _calibrate_and_smoke, **cal_kwargs)
+
+    practice_info: dict = {
+        "ok": True, "skipped": True, "disposable": True,
+        "reason": "skipped",
+    }
+    if not practice:
+        practice_info = {"ok": True, "skipped": True, "disposable": True,
+                         "reason": "disabled"}
+    elif skip_smoke:
+        practice_info = {"ok": True, "skipped": True, "disposable": True,
+                         "reason": "--skip-smoke"}
+    elif not cal_info.get("ok"):
+        practice_info = {
+            "ok": False, "skipped": True, "disposable": True,
+            "reason": "server not reachable / calibration failed",
+            "next_action": ("Start the local server and run `pdc config "
+                            "--check`, then re-run `pdc setup`."),
+        }
+    elif manual:
+        practice_info = {
+            "ok": True, "skipped": True, "disposable": True,
+            "reason": "manual setup",
+            "next_action": ("Run `pdc config --check`, then `pdc ask` on a "
+                            "disposable project."),
+        }
+    else:
+        practice_remaining = timer.remaining()
+        if practice_remaining is not None and practice_remaining <= 0.05:
+            practice_info = {
+                "ok": False, "skipped": True, "blocked": True,
+                "disposable": True,
+                "reason": "setup budget exhausted before practice task",
+                "next_action": ("Run `pdc setup` again without a tight "
+                                "`--max-seconds` budget to verify the first "
+                                "edit, test and undo."),
+            }
+        else:
+            p_kwargs = {
+                "base_url": base_url,
+                "model": chosen_model,
+                "vram_gb": _conservative_vram_gb(hw),
+                "tier": chosen_tier,
+                "runtime": chosen_rt,
+                "provider": _RUNTIME_PROVIDERS.get(chosen_rt, ""),
+            }
+            if practice_remaining is not None:
+                p_kwargs["timeout"] = max(1.0, practice_remaining)
+            practice_info = timer.run(
+                "practice", run_disposable_practice, **p_kwargs)
     router_info = timer.run("router", router_cache_status)
+    next_action = (
+        practice_info.get("next_action")
+        if isinstance(practice_info, dict) and practice_info.get("next_action")
+        else onboarding.get("next_action", "")
+    )
 
     return {
         "ok": True,
@@ -1654,7 +3321,11 @@ def _run_setup_impl(
         },
         "calibration": cal_info,
         "smoke": smoke_info,
+        "practice": practice_info,
+        "first_edit": practice_info,
+        "next_action": next_action,
         "router": router_info,
+        **onboarding_fields,
     }
 
 
@@ -1689,6 +3360,60 @@ def format_setup_report(result: dict) -> str:
             f"\nSelected: {sel.get('model')} via {sel.get('runtime')} "
             f"[{sel.get('tier')}] -> {sel.get('base_url')}"
         )
+    rec = result.get("recommendation") or {}
+    if rec:
+        lines.append(
+            f"\nRecommended: {rec.get('model_id')} via {rec.get('runtime')} "
+            f"[{rec.get('tier')}] -- {rec.get('explanation') or rec.get('reason', '')}"
+        )
+        if rec.get("download_mb") is not None:
+            lines.append(
+                f"  Estimate: download ~{rec.get('download_gb', 0)} GB, "
+                f"disk ~{rec.get('disk_gb', 0)} GB"
+            )
+    alts = result.get("alternatives") or []
+    if alts:
+        lines.append("Alternatives:")
+        for alt in alts:
+            lines.append(
+                f"  - {alt.get('model_id')} via {alt.get('runtime')} "
+                f"[{alt.get('tier')}]: {alt.get('tradeoff', '')}"
+            )
+    inst = result.get("installation") or {}
+    if inst.get("steps"):
+        lines.append(
+            f"\nInstallation path ({inst.get('os', '?')}, "
+            f"download ~{inst.get('download_gb', 0)} GB, disk ~"
+            f"{inst.get('disk_gb', 0)} GB):"
+        )
+        for step in inst.get("steps") or ():
+            cmd = step.get("command") if isinstance(step, dict) else ""
+            title = step.get("title") if isinstance(step, dict) else str(step)
+            lines.append(f"  - {title}" + (f": `{cmd}`" if cmd else ""))
+    lan = result.get("lan") or {}
+    if lan:
+        if lan.get("consent"):
+            lines.append("LAN scan: explicit consent granted")
+        elif lan.get("skipped"):
+            lines.append(
+                "LAN scan: skipped (explicit LAN consent required; "
+                "re-run with --lan if trusted)"
+            )
+    practice = result.get("practice") or {}
+    if practice and not practice.get("skipped"):
+        state = "passed" if practice.get("ok") else "FAILED"
+        lines.append(f"\nDisposable practice edit/test/undo: {state}")
+        timings = practice.get("timings") or {}
+        if timings:
+            lines.append(
+                "  times: coding={coding}s test={test}s undo={undo}s".format(
+                    coding=timings.get("coding", 0),
+                    test=timings.get("test", 0),
+                    undo=timings.get("undo", 0)))
+    elif practice.get("error"):
+        lines.append(f"\nDisposable practice: {practice.get('error')}")
+    if result.get("next_action"):
+        lines.append(f"\nNext: {result['next_action']}")
     offline = result.get("offline") or {}
     if offline.get("bundle_dir"):
         state = "verified" if offline.get("verified") else "INVALID"
