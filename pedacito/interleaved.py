@@ -1285,6 +1285,7 @@ class _Gates:
         self.ws = ws
         self.cfg = cfg
         self._fe_baseline: set[str] | None = None
+        self._cli_cache: tuple[int, list[str]] | None = None
 
     # A. hard: a NEW syntax error (Python ast / tree-sitter languages).
     def syntax(self, rel: str, before: str, after: str) -> list[str]:
@@ -1313,6 +1314,23 @@ class _Gates:
                             spec_mod.ast_static_errors(rel, original or "")}
                     out += [e for e in errs
                             if spec_mod.static_error_key(e) not in base]
+                # Concrete verification failures include unreachable code
+                # (a duplicate return left after the fixed one) -- the AST
+                # static errors alone do not report it.
+                try:
+                    from . import diagnostics as diag_mod
+                    after_tree = ast.parse(after)
+                    before_tree = ast.parse(original or "")
+                    after_unreach = diag_mod.unreachable_statements(
+                        after_tree, rel)
+                    before_unreach = diag_mod.unreachable_statements(
+                        before_tree, rel)
+                    new_unreach = diag_mod.new_findings(
+                        {rel: before_unreach},
+                        {rel: after_unreach}).get(rel, [])
+                    out += [e for e in new_unreach if e not in out]
+                except (SyntaxError, ValueError):
+                    pass
             elif rel.lower().endswith((".js", ".mjs", ".cjs", ".jsx")):
                 found = verify.check_static_js(
                     [Result(True, rel, "", before=original or "", after=after)])
@@ -1375,6 +1393,37 @@ class _Gates:
     def issues(self, rel: str, original: str | None, after: str) -> list[str]:
         return self.static(rel, original, after) + self.frontend(rel)
 
+    def cli_issues(self) -> list[str]:
+        """Run the requested executable CLI behavior over the current staged
+        tree when the task explicitly asked for it; cached per revision."""
+        task = str(getattr(self.cfg, "_task_text", "") or "")
+        if not task:
+            return []
+        try:
+            from .loop.answer import (task_requests_cli_behavior,
+                                      validate_requested_cli_behavior)
+            if not task_requests_cli_behavior(task):
+                return []
+        except Exception:
+            return []
+        rev = int(getattr(self.ws, "revision", 0) or 0)
+        if self._cli_cache is not None and self._cli_cache[0] == rev:
+            return list(self._cli_cache[1])
+        try:
+            changed = [f for f in self.ws.changed_files()
+                       if not self.ws.is_deleted(f)]
+            if not changed:
+                self._cli_cache = (rev, [])
+                return []
+            with self.ws.exec_root() as root:
+                findings = validate_requested_cli_behavior(
+                    root, task, changed, cfg=self.cfg)
+            out = [self.ws.scrub_paths(msg) for _rel, msg in findings]
+        except Exception:
+            out = []
+        self._cli_cache = (rev, out)
+        return list(out)
+
     def outstanding(self) -> list[str]:
         """Unresolved soft errors across every file this run changed."""
         out: list[str] = []
@@ -1386,7 +1435,9 @@ class _Gates:
             except (WorkspaceError, OSError):
                 continue
             out += self.issues(rel, self.ws.original_text(rel), text)
-        return out
+        out += self.cli_issues()
+        dedup = list(dict.fromkeys(out))
+        return dedup
 
 
 # =========================================================================
@@ -1477,6 +1528,8 @@ class _ToolRunner:
         self.gates = gates
         self.tests_run = 0
         self.tests_green: bool | None = None
+        self.last_test_output = ""
+        self.last_test_target = ""
         self.last_edit_revision = 0        # ws.revision at the last edit
         self.last_test_revision = -1       # ws.revision at the last test run
         self.turn = 0
@@ -1876,15 +1929,19 @@ class _ToolRunner:
             return ToolOutcome(malformed, ok=False)
         if not any(k in args for k in ("replace", "new", "new_string")):
             return ToolOutcome(
-                "ERROR: edit_file needs `replace` (the new text; an empty "
-                "string deletes the matched text).", ok=False)
+                f"ERROR: edit_file for {file} needs `replace` (the new text; "
+                "an empty string deletes the matched text). Emit one tool "
+                "call with `file`, `search` and `replace` as a JSON object, "
+                'e.g. {"tool": "edit_file", "arguments": {"file": "'
+                + file + '", "search": "...", "replace": "..."}}.', ok=False)
         replace = _as_text(_arg(args, "replace", "new", "new_string"))
         anchored = bool(symbol) or start not in (None, "", 0)
         if not search.strip() and not anchored:
             return ToolOutcome(
-                "ERROR: edit_file needs `search` (the exact existing text to "
-                "replace), or a `symbol`, or start_line/end_line. To create a "
-                "file or replace one wholesale, use write_file.", ok=False)
+                f"ERROR: edit_file for {file} needs `search` (the exact "
+                "existing text to replace), or a `symbol`, or "
+                "start_line/end_line. To create a file or replace one "
+                "wholesale, use write_file.", ok=False)
         blocked = self._allowlist_error(file)
         if blocked:
             return ToolOutcome(blocked, ok=False)
@@ -1915,8 +1972,12 @@ class _ToolRunner:
         malformed = malformed_write_path_refusal(file, verb="write_file")
         if malformed:
             return ToolOutcome(malformed, ok=False)
-        if "content" not in args:
-            return ToolOutcome("ERROR: write_file needs `content`.", ok=False)
+        if "content" not in args or not isinstance(args.get("content"), str):
+            return ToolOutcome(
+                f"ERROR: write_file for {file} needs `content` (the complete "
+                "file text). Emit one tool call with `file` and `content` as "
+                'a JSON object, e.g. {"tool": "write_file", "arguments": '
+                '{"file": "' + file + '", "content": "..."}}.', ok=False)
         # External-path support (v0.8.5): an ABSOLUTE path routes through the
         # CAT_EXTERNAL_WRITE authorization + diff flow; a relative `..`
         # traversal stays with the workspace's own containment refusal.
@@ -2070,7 +2131,27 @@ class _ToolRunner:
                     "file's real content.", ok=False, file=rel)
             return ToolOutcome(f"ERROR: {res.message}", ok=False, file=rel)
         if not res.sha:                       # "no change: already applied"
-            return ToolOutcome(res.message, ok=True, file=rel)
+            # The mutation already landed (a gather write, an earlier call,
+            # or a re-emitted block). Re-read the current target content so
+            # the model's next retry quotes the real bytes instead of the
+            # stale pre-mutation text.
+            note = res.message
+            try:
+                current = self.ws.read(rel)
+                lines = current.splitlines()
+                shown = "\n".join(
+                    f"{i:>4} | {line}"
+                    for i, line in enumerate(lines[:80], 1))
+                if len(lines) > 80:
+                    shown += (f"\n... ({len(lines) - 80} more line(s); "
+                              "use read to see them)")
+                note += (
+                    f"\nCURRENT CONTENT of {rel} (re-read after the "
+                    "already-landed mutation; do not retry the old SEARCH "
+                    f"text):\n{shown or '(empty file)'}")
+            except (WorkspaceError, OSError):
+                pass
+            return ToolOutcome(note, ok=True, file=rel)
 
         # Defensive second syntax gate on the staged text: never leave a
         # newly broken file behind, whatever path produced it.
@@ -2108,6 +2189,13 @@ class _ToolRunner:
                          "the edit landed where you meant]")
         issues = [] if res.deleted else self.gates.issues(
             rel, self.ws.original_text(rel), after)
+        if issues:
+            issues = list(issues)
+        else:
+            issues = []
+        if not res.deleted:
+            issues += self.gates.cli_issues()
+            issues = list(dict.fromkeys(issues))
         if issues:
             issues = [self.ws.scrub_paths(i) for i in issues]
             self.emit("gate_error", file=rel, gate="static",
@@ -2264,6 +2352,8 @@ class _ToolRunner:
         if m:
             self.tests_run += 1
             self.tests_green = int(m.group(1)) == 0
+            self.last_test_output = str(obs or "")
+            self.last_test_target = str(command or "")
             self.last_test_revision = self.ws.revision
             if self.tests_green:
                 try:
@@ -2461,6 +2551,26 @@ def _brief(args: dict) -> dict:
     return out
 
 
+def _concrete_test_failure_lines(text: str, limit: int = 12) -> list[str]:
+    """Concrete error lines from a failed test/run observation."""
+    out: list[str] = []
+    pattern = re.compile(
+        r"(?i)\b(?:traceback|nameerror|f821|unreachable|undefined name|"
+        r"attributeerror|typeerror|importerror|modulenotfounderror|"
+        r"assertionerror|failed|error:|assert\s)\b")
+    for ln in str(text or "").splitlines():
+        s = ln.strip()
+        if s and pattern.search(s) and s not in out:
+            out.append(s[:240])
+            if len(out) >= limit:
+                return out
+    if not out:
+        tail = [ln.strip() for ln in str(text or "").splitlines()
+                if ln.strip()]
+        out = tail[-limit:]
+    return [x[:240] for x in out[:limit]]
+
+
 def _signature(call: ToolCall, revision: int) -> str:
     try:
         body = json.dumps(call.arguments, sort_keys=True, default=str)
@@ -2616,6 +2726,7 @@ class _Loop:
         self.seen: set[str] = set()
         self.no_progress = 0
         self.finish_refused = False
+        self.test_finish_refused = False
         self._prose_turns: list[tuple[str, str]] = []
         self._prose_fp_counts: dict[str, int] = {}
         self._prose_loop_recoveries = 0
@@ -3295,10 +3406,21 @@ class _Loop:
                 return STOP_ERROR
         if bool(self.valid & {"edit_file", "write_file"}) \
                 and _code_shaped_prose(text):
+            target_hint = ""
+            try:
+                targets = sorted(self.agent._task_file_targets(self.task))[:4]
+            except Exception:
+                targets = []
+            if targets:
+                target_hint = (
+                    " Target file(s): " + ", ".join(targets)
+                    + '. Emit {"tool": "edit_file", "arguments": '
+                      '{"file": "<target>", "search": "...", '
+                      '"replace": "..."}} (or write_file with file+content).')
             msg = ("the reply contained code or an edit block but no tool "
                    "call. Call the tool directly (edit_file/write_file) with "
                    "its arguments as one JSON object -- do not paste the code "
-                   "as prose.")
+                   "as prose." + target_hint)
             self.result.error = msg
             self.result.summary = "ERROR: " + msg
             self.emit("schema_error", protocol="code_prose", message=msg)
@@ -3315,11 +3437,21 @@ class _Loop:
                 return self._progress_stop()
             self.result.summary = text
             return STOP_TEXT
+        nudge = ("Reply with a tool call. If the task is complete, call "
+                 "`finish` with a short summary.")
+        if self._is_edit_task() and not self.ws.changed_files():
+            try:
+                targets = sorted(self.agent._task_file_targets(self.task))[:4]
+            except Exception:
+                targets = []
+            if targets:
+                nudge += (
+                    " For this edit task, emit ONE `edit_file` tool call "
+                    '({"file": "' + targets[0] + '", "search": "...", '
+                    '"replace": "..."}) or `write_file` (file+content) for '
+                    "the target file(s): " + ", ".join(targets) + ".")
         self._append({"turn": turn, "calls": [], "results": [],
-                      "content": text,
-                      "nudge": "Reply with a tool call. If the task is "
-                               "complete, call `finish` with a short "
-                               "summary."})
+                      "content": text, "nudge": nudge})
         self.no_progress += 1
         return self._progress_stop()
 
@@ -3699,9 +3831,22 @@ class _Loop:
         # nothing-to-change explanation, in apply mode.
         if ws.apply and self._is_edit_task() and not ws.changed_files() \
                 and not _NOTHING_TO_DO_RE.search(summary or ""):
+            target_hint = ""
+            try:
+                targets = sorted(self.agent._task_file_targets(self.task))[:4]
+            except Exception:
+                targets = []
+            if targets:
+                target_hint = (
+                    " Target file(s): " + ", ".join(targets)
+                    + ". Expected edit representation: one `edit_file` tool "
+                    'call (arguments {"file": ..., "search": ..., '
+                    '"replace": ...}) or `write_file` (file+content), not '
+                    "prose.")
             return ("NOT FINISHED: the task asks for a code change, but no "
                     "file was changed. Make the edit, or explain specifically "
-                    "why nothing needs to change and call `finish` again.")
+                    "why nothing needs to change and call `finish` again."
+                    + target_hint)
         # (b) edits landed after the last test run and no test re-ran.
         if self.runner.tests_run > 0 \
                 and self.runner.last_edit_revision > self.runner.last_test_revision:
@@ -3723,6 +3868,22 @@ class _Loop:
                 "the code before:\n" + "\n".join(f"- {i}" for i in open_issues[:15])
                 + "\nFix them, then call `finish` again. (Calling `finish` "
                 "once more ends the run as it stands.)")
+            return out
+        if (not open_issues and self.runner.tests_green is False
+                and self.runner.last_test_output
+                and not self.test_finish_refused):
+            self.test_finish_refused = True
+            concrete = _concrete_test_failure_lines(
+                self.runner.last_test_output)
+            out.finish = False
+            out.ok = False
+            out.text = (
+                "NOT FINISHED: the last test run failed with concrete "
+                "verification errors:\n"
+                + "\n".join(f"- {line}" for line in concrete)
+                + "\nFix the cause in your next edit call and re-run the "
+                  "tests, then call `finish` again. (Calling `finish` once "
+                  "more ends the run as it stands.)")
             return out
         reason = self._pre_stop_reason(out.summary)
         if reason:
