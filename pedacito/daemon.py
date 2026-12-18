@@ -3206,6 +3206,10 @@ class DaemonServer:
             existing = str(getattr(ws, "error", "") or "")
             if "cancel" in existing.lower():
                 ws.error = existing
+            elif ctx.cancel_event.is_set():
+                # A cancelled run must report cancellation rather than a
+                # control-boundary fence message.
+                ws.error = "cancelled"
             else:
                 ws.error = str(exc) or "cancelled"
             ws.state = "cancelled" if ws.background else "idle"
