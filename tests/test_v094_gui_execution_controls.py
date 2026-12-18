@@ -17,7 +17,8 @@ def page():
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         try:
-            tab = browser.new_page(viewport={"width": 1180, "height": 820})
+            context = browser.new_context(viewport={"width": 1180, "height": 820})
+            tab = context.new_page()
             tab.set_default_timeout(6000)
             errors = []
             tab.on("pageerror", lambda error: errors.append(str(error)))
@@ -73,7 +74,42 @@ def test_stop_new_keeps_followup_through_project_adoption_and_remount(page, serv
     assert _editor(page) == before
     page.reload(wait_until="domcontentloaded")
     page.wait_for_function("window.PDC?.S.statusLoaded")
-    assert page.input_value("#input") == before[0]
+    assert _editor(page) == before
+
+
+def test_pending_review_is_not_a_permission(page, server):  # noqa: F811
+    plane = _open(page, server)
+    reviews = [{"review_id": "rv-9", "task": "Check edits", "files": [{"rel": "demo.py"}]}]
+    permissions = [{"request_id": "perm-2", "action_summary": "Run checks"}]
+
+    def snapshot(route):
+        state = control_ui.snapshot(plane, staged={"reviews": reviews}, permissions=permissions)
+        route.fulfill(json={"ok": True, "control": state})
+
+    page.route("**/api/control/snapshot", snapshot)
+    controls = page.locator(".run-controls")
+    toggle = controls.locator("button[aria-expanded]")
+    toggle.click()
+    controls.get_by_text("Pending reviews (1)", exact=True).wait_for()
+    review = controls.locator("div:has(> b:text-is('Pending reviews (1)'))")
+    permission = controls.locator("div:has(> b:text-is('Pending permissions (1)'))")
+    assert "rv-9" in review.inner_text() and "perm-2" not in review.inner_text()
+    assert "perm-2" in permission.inner_text() and "rv-9" not in permission.inner_text()
+    assert "Reviews: 1" in toggle.inner_text() and "Permissions: 1" in toggle.inner_text()
+    reviews.clear()
+    controls.get_by_text("Pending reviews (0)", exact=True).wait_for()
+    assert "rv-9" not in controls.inner_text()
+    assert "perm-2" in permission.inner_text()
+
+    # The local GUI bridge supplies an integer marker and a live review
+    # instead of passing a queue into the canonical snapshot.
+    server.set_session(SID, review={"id": 3, "review_id": "rv-local", "pending": True})
+    page.route("**/api/control/snapshot", lambda route: route.fulfill(json={
+        "ok": True, "control": control_ui.snapshot(plane, approvals=["Review 3"]),
+    }))
+    page.evaluate("PDC.refreshState()")
+    controls.get_by_text("rv-local", exact=False).wait_for()
+    assert "Pending permissions (0)" in controls.inner_text()
 
 
 def test_editor_selection_isolated_by_thread_and_mode(page, server):  # noqa: F811

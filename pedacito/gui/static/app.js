@@ -17,7 +17,7 @@ import { HelpDrawer, HowPane } from './views/help.js';
 import { openBenchmarks } from './views/benchmarks.js';
 import { SecurityBanner } from './views/security.js';
 import { decidePermission, syncPermissionModal } from './views/permission.js';
-import { SearchMessageList, SessionTabItem, SessionsSidebar, clearScopedDraft, closeGuiSession, loadRecentSessions, persistSessionDrafts, pruneScopedMap, readScopedDraft, readSessionDrafts, safeJsonMap, scopeKey, threadScopeKey, toggleSessionsSidebar, writeScopedDraft } from './views/sessions.js';
+import { SearchMessageList, SessionTabItem, SessionsSidebar, closeGuiSession, loadRecentSessions, persistSessionDrafts, pruneScopedMap, readScopedDraft, readSessionDrafts, safeJsonMap, scopeKey, threadScopeKey, toggleSessionsSidebar, writeScopedDraft } from './views/sessions.js';
 import { openIndexScopeModal } from './views/index_scope.js';
 import { md } from './views/markdown.js';
 import { CommandPalette, closePalette, openPalette } from './views/palette.js';
@@ -259,7 +259,7 @@ function _syncModalChrome() {
 }
 
 function _onModalKeyDown(e) {
-  if (!modalStack.length) return;
+  if (!modalStack.length || e.defaultPrevented) return;
   const top = modalStack[modalStack.length - 1];
   if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
     if (top && !top.opts.locked) {
@@ -320,7 +320,7 @@ PDC.modal = (title, body, buttons, opts) => {
     const idx = modalStack.findIndex((m) => m.id === id);
     if (idx >= 0) modalStack.splice(idx, 1);
     overlay.remove();
-    if (!modalStack.length) document.removeEventListener('keydown', _onModalKeyDown, true);
+    if (!modalStack.length) window.removeEventListener('keydown', _onModalKeyDown, true);
     _syncModalChrome();
     const nextTop = modalStack.length ? modalStack[modalStack.length - 1] : null;
     if (nextTop && nextTop.box && nextTop.box.isConnected) {
@@ -369,7 +369,9 @@ PDC.modal = (title, body, buttons, opts) => {
     const top = modalStack[modalStack.length - 1];
     if (!opts.locked && top && top.id === id) close();
   });
-  if (!modalStack.length) document.addEventListener('keydown', _onModalKeyDown, true);
+  // The top modal gets first refusal, even above a permission dialog whose
+  // own shortcuts listen during document capture.
+  if (!modalStack.length) window.addEventListener('keydown', _onModalKeyDown, true);
   const entry = { id, overlay, box, opts, close, prevFocus, autoSetup: isAutoSetup };
   modalStack.push(entry);
   document.body.appendChild(overlay);
@@ -483,6 +485,7 @@ function ssRemove(key) {
 
 const GUI_DEFAULT_SESSION = 'gui-default';
 const DRAFT_KEY = 'pedacito_draft_prompt';
+const SELECTIONS_KEY = 'pdc_scoped_selections_v1';
 const SCOPED_OPTS_KEY = 'pdc_scoped_opts_v1';
 
 function scopeIdentityOf(s, sid) {
@@ -508,28 +511,54 @@ function readDraft(mode) {
   return readScopedDraft(currentScope(mode));
 }
 
-// The textarea is disposable; its selection belongs to the same scope as its
-// text. Keep it tab-local and bounded like the persisted draft map.
+// Mirror the draft's tab-first, local-fallback storage without persisting
+// another copy of the prompt or carrying focus into a new browser tab.
+function storeComposerRange(key, range) {
+  for (const [get, set] of [[ssGet, ssSet], [lsGet, lsSet]]) {
+    const ranges = safeJsonMap(get(SELECTIONS_KEY, '{}'));
+    delete ranges[key];
+    if (range) ranges[key] = range;
+    set(SELECTIONS_KEY, JSON.stringify(pruneScopedMap(ranges)));
+  }
+}
+
+function clearScopedDraft(scope) {
+  if (!scope) return;
+  writeScopedDraft(scope, '');
+  const key = scopeKey(scope);
+  delete RT.scopedEditors[key];
+  storeComposerRange(key, null);
+}
+
 function rememberComposerSelection(el, scope = currentScope()) {
   if (!el || !RT.identityResolved || el.value !== (S.drafts[scope.mode] || '')) return;
   const key = scopeKey(scope);
-  if (!el.value) { delete RT.scopedEditors[key]; return; }
-  RT.scopedEditors[key] = {
-    text: el.value, start: el.selectionStart, end: el.selectionEnd,
-    direction: el.selectionDirection, focused: document.activeElement === el,
-  };
+  if (!el.value) return;
+  const prev = RT.scopedEditors[key];
+  const range = { start: el.selectionStart, end: el.selectionEnd,
+    direction: el.selectionDirection, length: el.value.length };
+  RT.scopedEditors[key] = { ...range, text: el.value, focused: document.activeElement === el };
   pruneScopedMap(RT.scopedEditors);
+  if (prev?.text !== el.value || prev.start !== range.start ||
+      prev.end !== range.end || prev.direction !== range.direction)
+    storeComposerRange(key, range);
 }
 
 function restoreComposerEditor(el, restoreFocus = false) {
   if (!el) return;
-  const saved = RT.scopedEditors[scopeKey(currentScope())];
+  const key = scopeKey(currentScope());
   const text = S.drafts[S.mode] || '';
   if (el.value !== text) el.value = text;
-  if (!saved || saved.text !== text || el.disabled) return;
+  if (!text || el.disabled || !RT.identityResolved) return;
+  const saved = RT.scopedEditors[key] || safeJsonMap(ssGet(SELECTIONS_KEY))[key]
+    || safeJsonMap(lsGet(SELECTIONS_KEY))[key];
+  if (!saved || (saved.text != null && saved.text !== text) || saved.length !== text.length ||
+      !Number.isInteger(saved.start) || !Number.isInteger(saved.end) ||
+      saved.start < 0 || saved.end < saved.start || saved.end > text.length ||
+      !['forward', 'backward', 'none'].includes(saved.direction)) return;
+  el.setSelectionRange(saved.start, saved.end, saved.direction);
   if (restoreFocus && saved.focused && document.activeElement === document.body)
     el.focus({ preventScroll: true });
-  el.setSelectionRange(saved.start, saved.end, saved.direction);
 }
 
 function selectComposerMode(mode) {
@@ -555,7 +584,8 @@ function writeDraft(text) {
       RT.dirtyDraftBeforeLoad = true;
       return;
     }
-    writeScopedDraft(currentScope(), val);
+    if (val) writeScopedDraft(currentScope(), val);
+    else clearScopedDraft(currentScope());
     // Legacy key only updated for default scratchpad when storage works;
     // readDraft() NEVER reads bare DRAFT_KEY so drafts cannot leak across projects/windows.
     if (!storageDenied && !((S.status || {}).root) && S.activeSessionId === GUI_DEFAULT_SESSION) {
@@ -710,8 +740,10 @@ function sanitizeDesktopBody(body) {
 }
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) setTitleAttention('');
+  if (document.hidden) rememberComposerSelection(inputEl);
+  else setTitleAttention('');
 });
+window.addEventListener('pagehide', () => rememberComposerSelection(inputEl));
 
 let subs = new Set();
 let emitQueued = false;
@@ -3171,7 +3203,13 @@ function App() {
                    placeholder=${PDC.t('gui.search.placeholder', null, 'Search conversation (Ctrl+F)')}
                    value=${S.search.q}
                    oninput=${(e) => { S.search.q = e.target.value; emit(); }}
-                   onKeyDown=${(e) => { if (e.key === 'Escape') { S.search.q = ''; emit(); e.target.blur(); } }}
+                   onKeyDown=${(e) => {
+                     if (e.key !== 'Escape') return;
+                     e.preventDefault();
+                     e.target.value = S.search.q = '';
+                     emit();
+                     e.target.blur();
+                   }}
                    title=${PDC.t('gui.search.title', null, 'Filter the conversation in place')} />
           </div>
           ${s.review && s.review.pending ? html`
@@ -3339,23 +3377,6 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
         return;
       }
     }
-    if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      if (e.defaultPrevented) return;
-      if (S.ui.paletteOpen) {
-        e.preventDefault();
-        closePalette();
-        return;
-      }
-      const j = job();
-      const busyUi = document.querySelector('.overlay, #ctxMenu, #modeMenu, #optsBox');
-      const inSearch = document.activeElement && document.activeElement.id === 'inThreadSearch' && S.search.q;
-      const forceReady = isForceStopReady(j);
-      if (j && (!j.cancelled || forceReady) && !busyUi && !inSearch && !S.ui.suggest && !S.ui.slashSuggest && !S.ui.optsOpen) {
-        e.preventDefault();
-        stop(forceReady);
-        return;
-      }
-    }
     const reloadKey = e.key === 'F5'
       || ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === 'r' || e.key === 'R'));
     if (!reloadKey) {
@@ -3374,6 +3395,24 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
     }
     e.preventDefault();
     window.location.reload();
+  });
+  // Stop is the last resort. Menus and drawers install document listeners
+  // when opened, so only decide after those listeners have seen this key.
+  window.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey ||
+        e.isComposing || e.keyCode === 229 || e.repeat) return;
+    if (S.ui.paletteOpen) {
+      e.preventDefault();
+      closePalette();
+      return;
+    }
+    if (document.querySelector('.overlay, .dropdown, #ctxMenu, #slashMenu, #modeMenu, #optsBox, #helpDrawer, #btwOverlay')) return;
+    const j = job();
+    const forceReady = isForceStopReady(j);
+    if (j && (!j.cancelled || forceReady)) {
+      e.preventDefault();
+      stop(forceReady);
+    }
   });
   window.addEventListener('storage', (e) => {
     if (!e) return;

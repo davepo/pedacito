@@ -41,12 +41,34 @@ function describe(value) {
   return String(value ?? '—');
 }
 
-function Details({ state }) {
+// WP-E's compatibility list contains both kinds. Never add it to the
+// canonical lists (including when the owner explicitly reports zero).
+function pendingDecisions(state, liveReview) {
+  const legacy = state.pending_approvals || [];
+  const isReview = row => row?.kind === 'review' || !!row?.review_id ||
+    (typeof row === 'string' && /^review\b/i.test(row));
+  let reviews = state.pending_reviews ?? state.pending_review_ids ?? legacy.filter(isReview);
+  let reviewCount = state.pending_review_count ?? reviews.length;
+  // The local GUI bridge still passes "Review <id>" rather than a queue.
+  // Only promote a marker confirmed by this conversation's live state.
+  if (!reviewCount && liveReview?.pending && legacy.includes(`Review ${liveReview.id}`)) {
+    reviews = [{ review_id: liveReview.review_id || liveReview.id, task: liveReview.task }];
+    reviewCount = 1;
+  }
+  const permissions = state.pending_permissions ?? state.pending_permission_ids ??
+    legacy.filter(row => !isReview(row));
+  return { reviews, permissions, reviewCount,
+    permissionCount: state.pending_permission_count ?? permissions.length };
+}
+
+function Details({ state, decisions }) {
   const comparison = state.comparison;
+  const { reviews, permissions, reviewCount, permissionCount } = decisions;
   return html`
     <div><b>Progress</b> · ${describe(state.progress)}</div>
     <div><b>Context</b> · ${describe(state.context)}</div>
-    <div><b>Pending approvals</b> · ${describe(state.pending_approvals)}</div>
+    <div><b>Pending reviews (${reviewCount})</b> · ${describe(reviews)}</div>
+    <div><b>Pending permissions (${permissionCount})</b> · ${describe(permissions)}</div>
     <div><b>Blockers</b> · ${describe(state.blockers)}</div>
     <div><b>Criteria changes</b> · ${state.criteria_diff.changed_any ? '' : 'None'}</div>
     ${(state.criteria_diff.added || []).map(v => html`<div>+ ${describe(v)}</div>`)}
@@ -108,7 +130,8 @@ export function RunControls({ agent, turn }) {
     refresh.current = load;
     load();
     return () => { closed = true; clearTimeout(timer); refresh.current = null; };
-  }, [path, turn, open, epoch, sid, S.status.profile, S.connLost]);
+  }, [path, turn, open, epoch, sid, S.status.profile, S.connLost,
+      S.status.review?.pending, S.status.pending_permission?.id]);
 
   async function submit(kind, payload = {}) {
     if (!current() || !state || busy || !refresh.current || latest.current !== controlKey(state))
@@ -166,6 +189,7 @@ export function RunControls({ agent, turn }) {
       original: last.revised || '', file: last.file || '', base_revision: history.length });
   };
   const commands = liveCommands(state, turn || agent);
+  const decisions = pendingDecisions(state, agent ? null : S.status.review);
   const waiting = commands.filter(c => c.status === 'pending_boundary');
   const status = ack && ack.scope === controlKey(state) ? ack.text
     : waiting.map(c => c.kind + ' · ' + c.status).join(' · ');
@@ -175,6 +199,8 @@ export function RunControls({ agent, turn }) {
       <div class="row" style="flex-wrap:wrap">
         <button class="small ghost" aria-expanded=${open} onClick=${() => setOpen(!open)}>
           ${open ? '▾' : '▸'} ${label} · ${state.boundary} · ${waiting.length} pending · ${state.queued} queued
+          ${decisions.reviewCount ? ` · Reviews: ${decisions.reviewCount}` : ''}
+          ${decisions.permissionCount ? ` · Permissions: ${decisions.permissionCount}` : ''}
         </button>
         ${agent ? html`
           <button class="small" disabled=${disabled} onClick=${prompt('steer', 'Steer now', text => ({ text }))}>Steer now</button>
@@ -197,7 +223,7 @@ export function RunControls({ agent, turn }) {
             onClick=${prompt('retry', 'Retry strategy on ' + state.context.model, strategy => ({
               strategy, model: state.context.model, from_checkpoint: state.checkpoint_id }))}>Retry</button>
         </div>
-        <${Details} state=${state} />
+        <${Details} state=${state} decisions=${decisions} />
         ${commands.slice(-5).reverse().map(c => html`<div key=${c.command_id}>${c.kind} · ${c.status} · ${c.detail}</div>`)}
       ` : null}
     </div>`;

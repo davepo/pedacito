@@ -657,9 +657,16 @@ body[data-popout="1"] #shellAlerts { display: none !important; }
   #modeHint { max-height: 34px; overflow: auto; overflow-wrap: anywhere; }
 }
 @media (max-height: 540px) {
+  /* Keep the expanded toolbar independently scrollable. Reserve one full
+     editor row even with run details, queued prompts and banners present. */
+  #shell #topbar[data-tb-expanded="1"] { max-height: 20vh; overflow-y: auto; }
+  #shell #chatPanel { overflow-y: auto; }
+  #chatPanel #messages { padding-block: 4px; }
+  #chatPanel #composer > .run-controls { max-height: 10vh; }
+  #chatPanel #composer > .composer-scroll { min-height: 38px; }
   #shell #securityNotice { max-height: 36px; }
   #modeHint:not(:has(button)) { display: none; }
-  #shell #chatPanel > #composer { max-height: 100%; padding: 4px; gap: 3px; }
+  #shell #chatPanel > #composer { min-height: 112px; max-height: 100%; padding: 4px; gap: 3px; }
   #chatPanel > .panel-head { flex-wrap: nowrap; overflow-x: auto; padding: 2px 6px; }
   #chatPanel > .panel-head > * { white-space: nowrap; }
   #chatPanel #composerBtns { position: static; }
