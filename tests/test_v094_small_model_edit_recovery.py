@@ -12,6 +12,7 @@ Deterministic transcript replays cover:
 """
 from __future__ import annotations
 
+import ast
 import copy
 import json
 import sys
@@ -23,6 +24,7 @@ from a1_support import make_project
 
 from pedacito import index as index_mod
 from pedacito import interleaved
+from pedacito import loop as loop_mod
 from pedacito.agent import Agent
 from pedacito.config import Config
 
@@ -483,3 +485,195 @@ def test_interleaved_call_ceiling_preserved_for_prose_corrections(tmp_path):
     assert res.stop_reason == interleaved.STOP_CALLS
     assert len(client.requests) == 2
     assert "max_total_model_calls" in res.error
+
+
+# ---------------------------------------------------------------------------
+# 6. R05/R02: bounded recovery for malformed/incomplete generated tests and
+#    literal escaped newlines in the two-phase path
+# ---------------------------------------------------------------------------
+
+class _HybridClient:
+    """Gather step script + answer/repair reply script for one two-phase run."""
+
+    def __init__(self, steps=(), replies=()):
+        self.steps = list(steps)
+        self.replies = list(replies)
+        self.chat_calls: list[list[dict]] = []
+        self.stats = {}
+        self.stream_truncated = False
+        self.step_truncated = False
+        self.truncated_field = ""
+
+    def chat_json(self, messages, schema, max_tokens=0, **kw):
+        return self.steps.pop(0) if self.steps else {"action": "done"}
+
+    def chat(self, messages, max_tokens=0, **kw):
+        self.chat_calls.append([dict(m) for m in messages])
+        if not self.replies:
+            return "No changes: done."
+        if len(self.replies) > 1:
+            return self.replies.pop(0)
+        return self.replies[0]
+
+
+def _recovery_project(tmp_path, **cfg_kw):
+    root, idx, cfg = make_project(
+        tmp_path, allow_write=True, allow_shell=True, verify_tests=False,
+        backup=False, incremental_edit_loop=False, **cfg_kw)
+    (root / "palindrome.py").write_text(
+        "def is_palindrome(text):\n"
+        "    return text == text[::-1]\n", encoding="utf-8")
+    idx = index_mod.reindex_file(idx, "palindrome.py", cfg, save=False)
+    return root, idx, cfg
+
+
+def test_gather_generated_literal_escaped_newlines_recovered(tmp_path):
+    """R05 attempt 3: a one-line `\\n`-escaped generated test blob is decoded
+    deterministically and its missing sibling import is healed."""
+    root, idx, cfg = _recovery_project(tmp_path)
+    raw = ("def test_racecar():\\n    assert is_palindrome('racecar')\\n"
+           "\\ndef test_hello():\\n"
+           "    assert not is_palindrome('hello')\\n")
+    client = _HybridClient(
+        steps=[{"action": "write", "file": "test_palindrome.py",
+                "content": raw},
+               {"action": "done"}],
+        replies=["No changes: created the test file."])
+    agent = Agent(idx, client, cfg)
+    tr = loop_mod.run_task(
+        root, cfg, client, agent, idx,
+        "Create test_palindrome.py with pytest tests for palindrome",
+        apply=True)
+    text = (root / "test_palindrome.py").read_text(encoding="utf-8")
+    assert "\\n" not in text
+    ast.parse(text)
+    assert "def test_racecar():" in text
+    assert "from palindrome import is_palindrome" in text
+    assert tr.settled is True
+
+
+def test_malformed_generated_test_is_regenerated_with_bounded_rounds(
+        tmp_path):
+    root, idx, cfg = _recovery_project(tmp_path, repair_rounds=1)
+    bad = ("from palindrome import is_palindrome\n\n"
+           "def test_racecar():\n    assert is_palindrome('racecar'\n")
+    good_block = (
+        "--- FILE: test_palindrome.py\n<<<<<<< SEARCH\n=======\n"
+        "from palindrome import is_palindrome\n\n"
+        "def test_racecar():\n"
+        "    assert is_palindrome('racecar')\n>>>>>>> REPLACE\n")
+    client = _HybridClient(
+        steps=[{"action": "write", "file": "test_palindrome.py",
+                "content": bad},
+               {"action": "done"}],
+        replies=["No changes: created.", good_block])
+    agent = Agent(idx, client, cfg)
+    loop_mod.run_task(
+        root, cfg, client, agent, idx,
+        "Create test_palindrome.py with pytest tests", apply=True)
+    text = (root / "test_palindrome.py").read_text(encoding="utf-8")
+    ast.parse(text)
+    assert "def test_racecar():" in text
+    assert "assert is_palindrome('racecar')" in text
+    # One answer call + one bounded repair call (cfg.repair_rounds=1).
+    assert len(client.chat_calls) <= 3
+
+
+def test_malformed_generated_test_recovery_stays_bounded_on_bad_reply(
+        tmp_path):
+    root, idx, cfg = _recovery_project(tmp_path, repair_rounds=1)
+    bad = ("from palindrome import is_palindrome\n\n"
+           "def test_racecar():\n    assert is_palindrome('racecar'\n")
+    client = _HybridClient(
+        steps=[{"action": "write", "file": "test_palindrome.py",
+                "content": bad},
+               {"action": "done"}],
+        replies=["No changes: created."])
+    agent = Agent(idx, client, cfg)
+    loop_mod.run_task(
+        root, cfg, client, agent, idx,
+        "Create test_palindrome.py with pytest tests", apply=True)
+    # Answer + at most one targeted repair (plus one gate repair): bounded.
+    assert len(client.chat_calls) <= 4
+    assert "def test_racecar(:" not in (
+        root / "test_palindrome.py").read_text(encoding="utf-8")
+
+
+def test_incomplete_generated_test_missing_import_and_placeholder_recovered(
+        tmp_path):
+    """R02: a generated unittest file missing `import cfgcheck` and carrying
+    a placeholder pass test is healed/repaired within the bounded loop."""
+    root, idx, cfg = _recovery_project(tmp_path, repair_rounds=1)
+    (root / "cfgcheck.py").write_text(
+        "def valid(s):\n    return '=' in s\n", encoding="utf-8")
+    idx = index_mod.reindex_file(idx, "cfgcheck.py", cfg, save=False)
+    incomplete = (
+        "import unittest\n\n\n"
+        "class TestCfgcheck(unittest.TestCase):\n\n"
+        "    def test_function_returns_true(self):\n"
+        "        self.assertTrue(cfgcheck.valid('a=b'))\n\n"
+        "    def test_cli_prints_ok(self):\n"
+        "        pass\n")
+    fixed_block = (
+        "--- FILE: test_cfgcheck.py\n<<<<<<< SEARCH\n=======\n"
+        "import unittest\nimport cfgcheck\n\n\n"
+        "class TestCfgcheck(unittest.TestCase):\n\n"
+        "    def test_function_returns_true(self):\n"
+        "        self.assertTrue(cfgcheck.valid('a=b'))\n\n"
+        "    def test_cli_prints_ok(self):\n"
+        "        self.assertTrue(cfgcheck.valid('x=y'))\n"
+        ">>>>>>> REPLACE\n")
+    client = _HybridClient(
+        steps=[{"action": "write", "file": "test_cfgcheck.py",
+                "content": incomplete},
+               {"action": "done"}],
+        replies=["No changes: created the tests.", fixed_block])
+    agent = Agent(idx, client, cfg)
+    loop_mod.run_task(
+        root, cfg, client, agent, idx,
+        "Create test_cfgcheck.py with two unittest cases", apply=True)
+    text = (root / "test_cfgcheck.py").read_text(encoding="utf-8")
+    ast.parse(text)
+    assert "import cfgcheck" in text
+    assert "def test_cli_prints_ok" in text
+    assert "pass" not in text
+    # Bounded: answer/coverage/gate rounds never loop unboundedly.
+    assert len(client.chat_calls) <= 6
+
+
+def test_line_numbered_edit_reply_recovered_on_fix_task(tmp_path):
+    """R02 repair: `22 | text` bodies copied from numbered SOURCE must not be
+    written as code; the normalized reply applies the intended assertion."""
+    root, idx, cfg = _recovery_project(tmp_path)
+    (root / "cfgcheck.py").write_text(
+        "def valid(s):\n    return '=' in s\n", encoding="utf-8")
+    test_path = root / "test_cfgcheck.py"
+    test_path.write_text(
+        "import unittest, cfgcheck\n"
+        "class Red(unittest.TestCase):\n"
+        "    def test_wrong(self):\n"
+        "        self.assertFalse(cfgcheck.valid(\"x=y\"))\n",
+        encoding="utf-8")
+    idx = index_mod.reindex_files(idx, ["cfgcheck.py", "test_cfgcheck.py"],
+                                  cfg, save=False)
+    numbered = (
+        "--- FILE: test_cfgcheck.py LINES 4\n<<<<<<< SEARCH\n"
+        "4 |         self.assertFalse(cfgcheck.valid(\"x=y\"))\n"
+        "=======\n"
+        "4 |         self.assertTrue(cfgcheck.valid(\"x=y\"))\n"
+        ">>>>>>> REPLACE\n")
+    client = _HybridClient(
+        steps=[{"action": "read", "file": "test_cfgcheck.py",
+                "start": 1, "end": 20},
+               {"action": "done"}],
+        replies=[numbered])
+    agent = Agent(idx, client, cfg)
+    tr = loop_mod.run_task(
+        root, cfg, client, agent, idx,
+        "Fix only test_wrong in test_cfgcheck.py: x=y is valid, so change "
+        "assertFalse to assertTrue.", apply=True)
+    text = test_path.read_text(encoding="utf-8")
+    ast.parse(text)
+    assert "4 |" not in text
+    assert "self.assertTrue(cfgcheck.valid(\"x=y\"))" in text
+    assert tr.applied is True
