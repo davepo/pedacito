@@ -302,7 +302,7 @@ button.chip:hover:not(:disabled), label.chip:hover,
 
 #promptQueue { display: flex; flex-direction: column; gap: 4px; margin: 2px 2px 6px;
   padding: 6px 8px; border: 1px solid var(--border); border-radius: 8px;
-  background: var(--surface-alt); flex: none; max-height: 64px; overflow-y: auto; }
+  background: var(--surface-alt); max-height: 64px; overflow-y: auto; }
 .queue-head { display: flex; align-items: center; gap: 8px; }
 .queue-head b { flex: none; font-size: 12px; letter-spacing: .3px; text-transform: uppercase; }
 .queue-head .grow, .queue-head span.muted { flex: 1; min-width: 0; }
@@ -415,7 +415,7 @@ button.chip:hover:not(:disabled), label.chip:hover,
   flex: 0 0 auto; flex: 0 1 auto; min-height: 0;
   max-height: 55vh; overflow-y: auto; position: relative; z-index: 3; }
 #chatPanel > #composer { flex: 0 1 auto; max-height: min(55%, calc(100% - 48px)); }
-/* Only the editor stack yields height. Neither action row overlays its siblings. */
+/* Keep both action rows outside the scrolling editor stack. */
 .run-controls { max-height: 12rem; overflow: auto; overflow-wrap: anywhere; }
 #composer > .run-controls { flex: none; max-height: min(12rem, 40%); }
 .composer-scroll { display: flex; flex-direction: column; gap: inherit;

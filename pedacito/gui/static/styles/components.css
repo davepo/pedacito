@@ -491,8 +491,7 @@ body.modal-open #shell { opacity: .55; pointer-events: none; user-select: none; 
   #topbar[data-tb-expanded="1"] #topRight { flex-wrap: wrap; }
   #chatPanel { min-height: 0; overflow: hidden; }
   #messages { flex: 1 1 0; min-height: 0; }
-  #composer { flex: 0 1 auto; padding: 6px 8px; max-height: 55vh; }
-  #composer textarea, #input { max-height: 22vh; }
+  #composer textarea { max-height: 22vh; }
   .modal.settings-modal { width: 96vw; min-width: 0; max-width: 96vw; resize: none; max-height: 94vh; }
   .modal.settings-modal .modal-body { min-width: 0; max-width: 100%; overflow-x: hidden; overflow-y: auto; }
   .modal.settings-modal .stabs { flex-wrap: wrap; max-width: 100%; min-width: 0; white-space: normal; }
@@ -548,18 +547,8 @@ body.modal-open #shell { opacity: .55; pointer-events: none; user-select: none; 
   #topbar[data-tb-expanded="0"] #topRight::-webkit-scrollbar { display: none; }
   .session-bar { padding: 2px 6px; }
   #mobileTabs button { padding: 5px 8px; font-size: 12px; }
-  #chatPanel #composer {
-    padding: 4px 8px; gap: 4px; flex: 0 1 auto; min-height: 0;
-    max-height: min(62vh, 100%); overflow-y: auto;
-  }
-  #chatPanel #composer textarea,
-  #chatPanel #input { height: 40px; max-height: 14vh; min-height: 36px; }
   #chatPanel #composerBtns { row-gap: 3px; column-gap: 5px; padding-top: 2px; }
-  /* A tall findings banner leaves too little room for a sticky button row. */
-  #shell:has(#securityNotice .security-list) #composerBtns { position: static; }
-  #chatPanel #composerBtns button { padding: 2px 7px; font-size: 11.5px; min-height: 0; }
   #sendHint { display: none; }
-  #modeHint { font-size: 10.5px; }
 }
 
 /* Telemetry footer internals & Shell alerts (extracted from app.css). */
@@ -657,18 +646,20 @@ body[data-popout="1"] #shellAlerts { display: none !important; }
   #modeHint { max-height: 34px; overflow: auto; overflow-wrap: anywhere; }
 }
 @media (max-height: 540px) {
-  /* Keep the expanded toolbar independently scrollable. Reserve one full
-     editor row even with run details, queued prompts and banners present. */
-  #shell #topbar[data-tb-expanded="1"] { max-height: 20vh; overflow-y: auto; }
+  #shell #topbar[data-tb-expanded="1"] { max-height: 16vh; overflow-y: auto; }
   #shell #chatPanel { overflow-y: auto; }
   #chatPanel #messages { padding-block: 4px; }
   #chatPanel #composer > .run-controls { max-height: 10vh; }
-  #chatPanel #composer > .composer-scroll { min-height: 38px; }
   #shell #securityNotice { max-height: 36px; }
   #modeHint:not(:has(button)) { display: none; }
-  #shell #chatPanel > #composer { min-height: 112px; max-height: 100%; padding: 4px; gap: 3px; }
   #chatPanel > .panel-head { flex-wrap: nowrap; overflow-x: auto; padding: 2px 6px; }
   #chatPanel > .panel-head > * { white-space: nowrap; }
+
+  /* Let the queue scroll within the space left by the mode pill and editor.
+     Shrinking only their parent clips the textarea behind the action row. */
+  #shell #chatPanel > #composer { min-height: 112px; max-height: 100%; padding: 4px; gap: 3px; }
+  #chatPanel .composer-scroll { min-height: 38px; }
+  #chatPanel #promptQueue { flex-shrink: 1; margin-block: 0; padding-block: 2px; }
+  #shell #chatPanel #input { height: 38px; min-height: 38px; }
   #chatPanel #composerBtns { position: static; }
-  #shell #chatPanel #input { height: 38px; min-height: 36px; }
 }
