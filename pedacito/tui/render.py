@@ -231,6 +231,27 @@ def _responsive_hint_bar(hint: str, width: int) -> str:
     return _ellipsis_cell(joined(selected), width)
 
 
+def _control_pending(state):
+    """Prefer separate queues: the compatibility approvals list includes reviews."""
+    permissions = state.get("pending_permissions")
+    reviews = state.get("pending_reviews")
+    if permissions is None or reviews is None:
+        gates, staged = [], []
+        for item in state.get("pending_approvals", []):
+            if item == "waiting_review" or (
+                    isinstance(item, dict) and item.get("kind") == "review"):
+                staged.append(item)
+            else:
+                gates.append(item)
+        if permissions is None:
+            permissions = state.get("pending_permission_ids", gates)
+        if reviews is None:
+            reviews = state.get("pending_review_ids", staged)
+    return (permissions, reviews,
+            state.get("pending_permission_count", len(permissions)),
+            state.get("pending_review_count", len(reviews)))
+
+
 class RenderMixin:
     """Header, sidebar, transcript, telemetry and scrollbar painting."""
 
@@ -520,6 +541,9 @@ class RenderMixin:
             state = self._control_snapshot or {}
             info = self._control_lines(state)
             footer = [info[2]]
+            _, _, permissions, reviews = _control_pending(state)
+            if permissions or reviews:
+                footer[0] = f"Permissions {permissions} · reviews {reviews} · {footer[0]}"
             if footer_rows > 1:
                 footer.append(info[3])
             return [_ellipsis_cell(line, width) for line in footer]
@@ -822,8 +846,11 @@ class RenderMixin:
             return "stale"
         if state.get("fenced"):
             return "cancelled"
-        if state.get("pending_approvals"):
+        _, _, permissions, reviews = _control_pending(state)
+        if permissions:
             return "waiting_permission"
+        if reviews:
+            return "waiting_review"
         if state.get("paused"):
             return "paused"
         if state.get("blockers"):
@@ -834,9 +861,11 @@ class RenderMixin:
     def _control_lines(self, state):
         """A compact return summary shared by /status and the attached frame."""
         phase = self._control_phase(state)
-        approvals = state.get("pending_approvals", [])
+        approvals, reviews, permission_count, review_count = _control_pending(state)
         if phase == "waiting_permission" or self._perm_waiting:
             phase = "APPROVAL"
+        elif phase == "waiting_review":
+            phase = "REVIEW"
         paused = " paused" if state.get("paused") and phase != "paused" else ""
         tokens = state.get("context", {}).get("tokens", {})
         total = tokens.get("total")
@@ -856,7 +885,7 @@ class RenderMixin:
             f"{total} tokens · Branch {state.get('active_branch', '—')} · "
             f"criteria v{state.get('criteria_version', '—')}",
             f"Pending {len(state.get('pending', []))} · queued {state.get('queued', 0)}"
-            f" · approvals {len(approvals)}",
+            f" · permissions {permission_count} · reviews {review_count}",
         ]
         if state.get("stale"):
             lines.append(f"Blocked: {state['stale']}")
@@ -864,7 +893,11 @@ class RenderMixin:
             if isinstance(approval, dict):
                 approval = (f"{approval.get('id', '')} "
                             f"{approval.get('action_summary') or approval.get('action') or ''}")
-            lines.append(f"Pending approval: {approval}")
+            lines.append(f"Pending permission: {approval}")
+        for review in reviews:
+            if isinstance(review, dict):
+                review = review.get("review_id") or review.get("id")
+            lines.append(f"Pending review: {review}")
         lines.extend(f"Blocked: {b}" for b in state.get("blockers", []))
         if items:
             lines.append("Criteria: " + "; ".join(items))
@@ -1679,8 +1712,11 @@ class RenderMixin:
                 self._scroll_anchor = owners[start] if offset else None
             visible = rows[start:start + height]
         if offset > 0:
-            pill = (f"[ \u2191 Scrolled back {offset} lines \u2014 press "
-                    "PgDn / End / Esc to jump to live bottom ]")
+            pill = f"[ ↑ Scrolled back {offset} lines — PgUp/PgDn / End / Esc ]"
+            if _display_width(pill) > width:
+                pill = f"↑ Scrolled back {offset} · PgUp/PgDn / End / Esc"
+            if _display_width(pill) > width:
+                pill = f"PgUp/PgDn · End/Esc live · ↑ {offset}"
             if visible:
                 visible[-1] = pill
             else:
@@ -1855,10 +1891,13 @@ class RenderMixin:
                 base = f"{dec_hint} | {base}"
         elif self._control_remote:
             state = self._control_snapshot or {}
-            if state.get("pending_approvals"):
-                base = "Blocked: pending approval · /control status"
-            elif state.get("stale"):
+            _, _, permissions, reviews = _control_pending(state)
+            if state.get("stale"):
                 base = "Disconnected · /control status to refresh"
+            elif permissions:
+                base = "Blocked: pending permission · /control status"
+            elif reviews:
+                base = "Pending review · /hunks · /control status"
             else:
                 base = f"{self._control_lines(state)[3]} · /hunks · /control local"
         elif getattr(self, "_task_running", False):
