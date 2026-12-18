@@ -53,7 +53,8 @@ def _pdc_cmd(repo: Path) -> list[str]:
     return [sys.executable, "-m", "pedacito", "tui", str(repo)]
 
 
-def test_real_pty_models_theme_clear_quit_echo_restored():
+@pytest.mark.parametrize("cols", [100, 55])
+def test_real_pty_models_theme_clear_quit_echo_restored(cols):
     tmp = Path(tempfile.mkdtemp(prefix="wp9307-r2-"))
     repo = tmp / "repo"
     xdg_config = tmp / "xdg_config"
@@ -86,7 +87,7 @@ def test_real_pty_models_theme_clear_quit_echo_restored():
                 "--cmd", shlex.join(_pdc_cmd(repo)),
                 "--cwd", str(repo),
                 "--rows", "24",
-                "--cols", "100",
+                "--cols", str(cols),
                 "--xdg-config", str(xdg_config),
                 "--xdg-state", str(xdg_state),
             ],
@@ -128,6 +129,16 @@ def test_real_pty_models_theme_clear_quit_echo_restored():
             time.sleep(0.1)
         else:
             pytest.fail("frame still showed previous /models output after /clear")
+
+        if cols == 55:
+            _rpc(session, "send", text="/help", enter=None)
+            _rpc(session, "key", key="pgup")
+            wait = _rpc(session, "wait", text="Scrolled back", timeout="5")
+            assert wait.get("matched"), wait
+            frame = _rpc(session, "frame")["frame"]
+            pill = next(line for line in frame.splitlines() if "Scrolled back" in line)
+            assert "PgUp/PgDn / End / Esc" in pill, frame
+            _rpc(session, "key", key="esc")
 
         _rpc(session, "send", text="/quit", enter=None)
         status: dict = {}
