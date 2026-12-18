@@ -619,6 +619,13 @@ def _stdio_is_interactive() -> bool:
 
 def _user_config_path_light() -> Path:
     """Resolve USER_CONFIG without eagerly importing pedacito.config.loader."""
+    try:
+        from .. import instances as _instances_mod
+        identity = _instances_mod.frozen_identity()
+        if identity is not None and not identity.is_personal:
+            return identity.user_config
+    except Exception:
+        pass
     cli_mod = sys.modules.get("pedacito.cli")
     if cli_mod is not None and "USER_CONFIG" in vars(cli_mod):
         return Path(vars(cli_mod)["USER_CONFIG"])
@@ -1138,9 +1145,20 @@ def _restore_tty_broker() -> None:
 
 
 def _dispatch_main(argv=None) -> int:
-    _configure_stdio_light()
-    active_lang = _preparse_lang_light(argv)
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Freeze the instance identity BEFORE language/config path lookup and
+    # before importing pedacito.config or anything that logs.  Fail closed
+    # with exit 2 rather than silently falling back to personal paths.
+    from .. import instances as _instances_mod
+    try:
+        raw_argv, explicit_instance = _instances_mod.extract_instance_flag(
+            raw_argv)
+        _instances_mod.freeze_for_cli(explicit_name=explicit_instance)
+    except _instances_mod.InstanceError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    _configure_stdio_light()
+    active_lang = _preparse_lang_light(raw_argv)
     from .parser import (_HELP_FLAGS, _command_position,
                          _normalize_package_alias, build_parser)
     raw_argv = _normalize_package_alias(raw_argv)
