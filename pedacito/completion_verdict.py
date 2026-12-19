@@ -65,10 +65,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-try:  # POSIX advisory locking; Windows falls back to the thread lock.
+try:  # POSIX advisory locking
     import fcntl  # type: ignore
 except Exception:  # pragma: no cover - Windows
     fcntl = None  # type: ignore
+
+try:  # Windows cross-process locking
+    import msvcrt  # type: ignore
+except Exception:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore
+
+_WINDOWS = os.name == "nt"
+_WIN_LOCK_RETRY_S = 0.01
+_WIN_REPLACE_ATTEMPTS = 10
 
 SCHEMA = "pedacito/completion-verdict-v1"
 SCHEMA_VERSION = 1
@@ -521,22 +530,29 @@ def _atomic_write_text(path: Path, text: str) -> None:
     try:
         # Fail closed if the destination was swapped to a symlink just before
         # replacement; os.replace itself never follows the destination link.
-        try:
-            if path.is_symlink():
-                raise UnsafeStorePathError(f"refusing to replace symlink store path: {path}")
-        except OSError:
-            pass
-        if os.name == "nt":  # pragma: no cover - Windows transient retries
-            for attempt in range(5):
-                try:
-                    os.replace(str(tmp), str(path))
-                    break
-                except PermissionError:
-                    if attempt == 4:
-                        raise
-                    time.sleep(0.01 * (attempt + 1))
-        else:
-            os.replace(str(tmp), str(path))
+        # On Windows transient sharing violations are retried, re-verifying
+        # the symlink safety on every attempt.
+        attempts = _WIN_REPLACE_ATTEMPTS if _WINDOWS else 1
+        last_exc: BaseException | None = None
+        for attempt in range(attempts):
+            try:
+                if path.is_symlink():
+                    raise UnsafeStorePathError(
+                        f"refusing to replace symlink store path: {path}")
+            except OSError as exc:
+                raise CompletionVerdictError(
+                    f"cannot stat store path before replace: {exc}") from exc
+            try:
+                os.replace(str(tmp), str(path))
+                last_exc = None
+                break
+            except PermissionError as exc:
+                last_exc = exc
+                if attempt + 1 >= attempts:
+                    raise
+                time.sleep(_WIN_LOCK_RETRY_S * (attempt + 1))
+        if last_exc is not None:  # pragma: no cover - loop always breaks/raises
+            raise last_exc
         _fsync_dir(path.parent)
     except BaseException:
         try:
@@ -587,6 +603,71 @@ def _deep(value: Any) -> Any:
     return copy.deepcopy(value)
 
 
+def _ensure_lock_byte(fd: int) -> None:
+    """Windows msvcrt.locking needs an existing byte at the lock offset."""
+    try:
+        if os.fstat(fd).st_size == 0:
+            os.write(fd, b"\0")
+    except OSError:
+        pass
+
+
+def _acquire_file_lock(fd: int) -> None:
+    """Take the exclusive cross-process lock for an already-open lock fd."""
+    if _WINDOWS:
+        if msvcrt is None:  # pragma: no cover - defensive
+            raise CompletionVerdictError(
+                "Windows file locking unavailable (msvcrt missing)")
+        _ensure_lock_byte(fd)
+        while True:
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                time.sleep(_WIN_LOCK_RETRY_S)
+    if fcntl is None:
+        raise CompletionVerdictError(
+            "no cross-process file locking available on this platform")
+    fcntl.flock(fd, fcntl.LOCK_EX)
+
+
+def _release_file_lock(fd: int) -> None:
+    try:
+        if _WINDOWS:
+            if msvcrt is None:
+                return
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+        elif fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+_SCOPE_EXCLUDED_DIRS = frozenset({
+    ".git",
+    ".pedacito",
+    ".hg",
+    ".svn",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".venv",
+    "venv",
+    "node_modules",
+    ".idea",
+    ".vscode",
+    "dist",
+    "build",
+})
+
+
 class CompletionVerdictStore:
     """Durable per-task, revision-bound requirements/checks/evidence store.
 
@@ -630,15 +711,12 @@ class CompletionVerdictStore:
                         os.fchmod(fd, 0o600)
                     except OSError:
                         pass
-                if fcntl is not None:
-                    fcntl.flock(fd, fcntl.LOCK_EX)
-                yield
+                _acquire_file_lock(fd)
+                try:
+                    yield
+                finally:
+                    _release_file_lock(fd)
             finally:
-                if fcntl is not None:
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                    except OSError:
-                        pass
                 os.close(fd)
 
     def _load_unlocked(self) -> dict[str, Any]:
@@ -747,6 +825,65 @@ class CompletionVerdictStore:
                 rec.setdefault("changed_files", {})[norm] = h
                 rec.setdefault("observed_files", {})[norm] = _deep(h)
         return rec
+
+    def _scope_snapshot(self) -> dict[str, str]:
+        """Hash every tracked-looking file under root for whole-revision checks.
+
+        Used to detect newly added (including untracked) files and changed
+        files after a whole-revision check passed. Excludes VCS and tooling
+        metadata directories so the snapshot stays bounded.
+        """
+        if self.root is None:
+            return {}
+        out: dict[str, str] = {}
+        root = self.root
+        store_path = self.path.expanduser().resolve()
+        lock_path = store_path.with_name(store_path.name + ".lock")
+        tmp_prefix = f".{store_path.name}."
+        try:
+            walker = os.walk(str(root), followlinks=False)
+        except OSError:
+            return {}
+        for dirpath, dirnames, filenames in walker:
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in _SCOPE_EXCLUDED_DIRS and not d.endswith(".egg-info")
+            )
+            for name in sorted(filenames):
+                full = Path(dirpath) / name
+                try:
+                    resolved = full.expanduser().resolve()
+                except OSError:
+                    resolved = full
+                if resolved in (store_path, lock_path) or name.startswith(tmp_prefix):
+                    continue
+                try:
+                    rel = full.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                try:
+                    st = os.lstat(str(full))
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                try:
+                    digest = hashlib.sha256(full.read_bytes()).hexdigest()
+                except OSError:
+                    continue
+                out[rel] = digest
+        return out
+
+    def _scope_diff(
+        self, before: Mapping[str, Any], after: Mapping[str, Any]
+    ) -> tuple[list[str], list[str], list[str]]:
+        added = sorted(set(after) - set(before))
+        removed = sorted(set(before) - set(after))
+        modified = sorted(
+            k for k in (set(before) & set(after))
+            if str(before.get(k)) != str(after.get(k))
+        )
+        return added, removed, modified
 
     # ------------------------------------------------------------ task lifecycle
     def create_task(
@@ -870,6 +1007,9 @@ class CompletionVerdictStore:
                     h = self._hash_file(norm)
                     rec.setdefault("changed_files", {})[norm] = h
                     rec.setdefault("observed_files", {})[norm] = _deep(h)
+                # Reverting to an earlier revision must still notice files
+                # added/changed on disk since that revision passed.
+                self._refresh_invalidations(rec)
             else:
                 task["current_revision"] = rev
                 rec = self._ensure_revision(task, rev, changed_files)
@@ -954,15 +1094,27 @@ class CompletionVerdictStore:
                 if not isinstance(snap, Mapping) or cur.get("exists") != snap.get("exists") \
                         or cur.get("sha256") != snap.get("sha256"):
                     mismatched.append(rel)
+            reason = "content_changed_after_pass"
+            if result.get("scope_all") and isinstance(
+                    result.get("scope_snapshot"), Mapping):
+                current = self._scope_snapshot()
+                added, removed, modified = self._scope_diff(
+                    result.get("scope_snapshot") or {}, current)
+                if added or removed or modified:
+                    mismatched = sorted(set(mismatched) | set(added) | set(removed) | set(modified))
+                    if added:
+                        reason = "new_file_after_pass"
+                    elif not mismatched:
+                        reason = "scope_changed_after_pass"
             if mismatched:
                 result["invalidated"] = True
-                result["invalidated_reason"] = "content_changed_after_pass"
+                result["invalidated_reason"] = reason
                 result["invalidated_at"] = now
                 rec.setdefault("invalidations", []).append(
                     {
                         "check_id": result.get("check_id", ""),
                         "result_id": result.get("result_id", ""),
-                        "reason": "content_changed_after_pass",
+                        "reason": reason,
                         "paths": sorted(mismatched),
                         "at": now,
                     }
@@ -1181,6 +1333,7 @@ class CompletionVerdictStore:
                     | set(rec.get("observed_files", {}).keys())
                 )
             bound_files = {p: self._hash_file(p) for p in scope_paths}
+            scope_snapshot = self._scope_snapshot() if scope_all else {}
             result = {
                 "result_id": f"res-{uuid.uuid4().hex[:12]}",
                 "check_id": str(check_id),
@@ -1200,6 +1353,7 @@ class CompletionVerdictStore:
                 "observed_at": now,
                 "scope_all": scope_all,
                 "bound_files": bound_files,
+                "scope_snapshot": scope_snapshot,
                 "invalidated": False,
                 "invalidated_reason": "",
                 "invalidated_at": "",

@@ -322,22 +322,26 @@ def test_cli_run_exit_code_follows_verdict_contract(tmp_path, capsys,
     _fake_executor(monkeypatch)
     code, out, err = _run(capsys, ["campaign", "run", cid, "--json"])
     payload = json.loads(out)
-    # The runner itself succeeded in every case; the verdict decides the exit.
-    assert payload["ok"] is True
+    # WP-9627 Repair 1: summary.ok aligns with the canonical verdict; only
+    # authoritative Verified reports ok/completed success.
+    assert payload["ok"] is (expected == VERIFIED)
     assert payload["verdict"]["state"] == expected
     assert code == EXIT_CODES[expected]
     if expected == VERIFIED:
         assert code == 0  # only Verified reports completed success
 
 
-def test_cli_run_without_verdict_tasks_keeps_legacy_exit(tmp_path, capsys,
-                                                         monkeypatch):
+def test_cli_run_without_tests_does_not_fabricate_success(tmp_path, capsys,
+                                                          monkeypatch):
+    """WP-9627 Repair 1: a real run always populates the verdict store; an
+    executor success with no observed acceptance check is Implemented (exit 3),
+    never a fabricated Verified/exit 0."""
     cid = _setup_campaign(capsys, monkeypatch, tmp_path)
     _fake_executor(monkeypatch)
     code, out, err = _run(capsys, ["campaign", "run", cid, "--json"])
-    assert code == 0, err
+    assert code == EXIT_CODES[IMPLEMENTED], err
     payload = json.loads(out)
-    assert payload["ok"] is True
-    # Informational verdict still present, but no evidence tasks registered.
-    assert payload["verdict"]["evidence_tasks"] == []
+    assert payload["ok"] is False
+    assert payload["verdict"]["evidence_tasks"] == ["WP-1"]
     assert payload["verdict"]["state"] == IMPLEMENTED
+    assert payload["verdict"]["verified"] is False

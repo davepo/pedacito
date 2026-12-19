@@ -639,6 +639,8 @@ def _campaign_resume_pending(runner, plan, event_cb) -> dict:
             wp.status = "blocked"
             wp.error = ("a dependency failed or was not applied: "
                         + ", ".join(missing))
+            if hasattr(runner, "record_wp_blocked"):
+                runner.record_wp_blocked(wp, wp.error)
             if runner.journal_hook is not None:
                 runner.journal_hook(plan, wp, "failed")
         else:
@@ -653,6 +655,8 @@ def _campaign_resume_pending(runner, plan, event_cb) -> dict:
         elif wp.status == "gated":
             summary["gated"].append(wid)
 
+    if hasattr(runner, "sync_verdict_states"):
+        runner.sync_verdict_states()
     if summary["blocked"]:
         summary["ok"] = False
         summary["status"] = "blocked"
@@ -722,13 +726,15 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
                 "max_minutes": journal.ledger.max_minutes,
             })
         print(f"campaign: paused; {budget.reason}", file=sys.stderr)
-        return 1
+        from ..completion_verdict import exit_code_for
+        return exit_code_for(_campaign_verdicts(journal)[0]["state"])
     if journal.status == "paused":
         if not resume:
             print(f"campaign: {journal.campaign_id} is paused; run "
                   f"`pdc campaign resume {journal.campaign_id}` to continue",
                   file=sys.stderr)
-            return 1
+            from ..completion_verdict import exit_code_for
+            return exit_code_for(_campaign_verdicts(journal)[0]["state"])
         journal.status = "pending"
     if journal.in_cooldown():
         import time as _time
@@ -758,57 +764,90 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
         if alert_cb is not None:
             alert_cb(name, wp, data)
 
+    from ..campaign_cockpit import align_run_with_verdict, verdict_store
+    from ..completion_verdict import CompletionVerdictError
+    store = None
+    store_error = ""
+    try:
+        store = verdict_store(root, journal.campaign_id)
+    except CompletionVerdictError as exc:
+        store_error = f"{type(exc).__name__}: {exc}"
+
     # --json owns stdout for its single closing object (DF-092): every
     # human/progress line the indexer, executor or agent loop prints during the
     # run must go to stderr, so the JSON document on stdout stays parseable.
     want_json = _campaign_json_out(args)
     _run_stdout = (contextlib.redirect_stdout(sys.stderr) if want_json
                    else contextlib.nullcontext())
-    with _run_stdout:
-        index = load_or_build_index(root, cfg)
-        wp_executor = build_agent_wp_executor(cfg, index=index)
-        runner = CampaignRunner(
-            plan,
-            cfg=cfg,
-            index=index,
-            wp_executor=wp_executor,
-            gate_hook=gate_hook,
-            journal_hook=make_journal_hook(journal),
-            event_callback=event_cb,
-            repair_controller=repair_controller,
-            max_repair_attempts=repair_controller.max_repair_attempts,
-            run_test_commands=True,
-        )
+    if store_error:
+        summary = {
+            "ok": False,
+            "campaign_id": plan.campaign_id,
+            "status": "failed",
+            "statuses": {},
+            "applied": [],
+            "failed": [],
+            "blocked": [],
+            "gated": [],
+            "verdict_error": store_error,
+        }
+        print(f"campaign: completion verdict store error: {store_error}",
+              file=sys.stderr)
+    else:
+        with _run_stdout:
+            index = load_or_build_index(root, cfg)
+            wp_executor = build_agent_wp_executor(cfg, index=index)
+            runner = CampaignRunner(
+                plan,
+                cfg=cfg,
+                index=index,
+                wp_executor=wp_executor,
+                gate_hook=gate_hook,
+                journal_hook=make_journal_hook(journal),
+                event_callback=event_cb,
+                repair_controller=repair_controller,
+                max_repair_attempts=repair_controller.max_repair_attempts,
+                run_test_commands=True,
+                verdict_store=store,
+            )
 
-        import time as _time
-        started = _time.monotonic()
-        try:
-            if resume:
-                summary = _campaign_resume_pending(runner, plan, event_cb)
-            else:
-                summary = runner.run()
-        except CampaignApprovalRequiredError as exc:
-            print(f"campaign: {exc}", file=sys.stderr)
-            return 2
-        except CampaignDAGError as exc:
-            print(f"campaign: invalid plan: {exc}", file=sys.stderr)
-            return 2
-        except CampaignError as exc:
-            print(f"campaign: {exc}", file=sys.stderr)
-            return 1
-        finally:
-            journal.add_elapsed(_time.monotonic() - started)
+            import time as _time
+            started = _time.monotonic()
             try:
-                journal.save()
-            except Exception:  # noqa: BLE001 - reporting follows either way
-                pass
+                if resume:
+                    summary = _campaign_resume_pending(runner, plan, event_cb)
+                else:
+                    summary = runner.run()
+            except CampaignApprovalRequiredError as exc:
+                print(f"campaign: {exc}", file=sys.stderr)
+                return 2
+            except CampaignDAGError as exc:
+                print(f"campaign: invalid plan: {exc}", file=sys.stderr)
+                return 2
+            except CampaignError as exc:
+                print(f"campaign: {exc}", file=sys.stderr)
+                return 1
+            finally:
+                journal.add_elapsed(_time.monotonic() - started)
+                try:
+                    journal.save()
+                except Exception:  # noqa: BLE001 - reporting follows either way
+                    pass
 
     budget = journal.check_budget()
     if budget.exceeded and journal.status == "paused":
         print(f"campaign: paused; {budget.reason}", file=sys.stderr)
+    verdict_payload, _verdict_rows = _campaign_verdicts(journal)
+    paused = bool((summary or {}).get("paused")
+                  or journal.status == "paused")
+    align_run_with_verdict(summary, journal, verdict_payload,
+                           paused=paused)
+    try:
+        journal.save()
+    except Exception:  # noqa: BLE001 - reporting follows either way
+        pass
     report = _campaign_handoff_report(journal)
     gates_enabled = gate_hook is not None
-    verdict_payload, _verdict_rows = _campaign_verdicts(journal)
     if _campaign_json_out(args):
         payload = {
             "campaign_id": journal.campaign_id,
@@ -840,16 +879,11 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
                 "editable in-place edit allowed by --allow-unsafe-self-edit"
                 if allow_unsafe and safety.is_editable_in_place
                 else "running from outside the target tree"))
-    # WP-9627: a run reports completed success (exit 0) only when the
-    # campaign verdict contract agrees. Without registered verdict tasks the
-    # legacy summary.ok gate is unchanged; with them, only Verified exits 0
-    # and failed/blocked/budget precedence is preserved.
-    if not (summary or {}).get("ok"):
-        return 1
-    if verdict_payload["evidence_tasks"]:
-        from ..completion_verdict import exit_code_for
-        return exit_code_for(verdict_payload["state"])
-    return 0
+    # WP-9627: exit code always follows the canonical verdict contract for
+    # all six states (Verified=0, Partial=2, Implemented=3, Blocked=4,
+    # Budget exhausted=5, Failed=1). Only authoritative Verified exits 0.
+    from ..completion_verdict import exit_code_for
+    return exit_code_for(verdict_payload["state"])
 
 
 def _campaign_cmd_run(args) -> int:
@@ -886,10 +920,15 @@ def _campaign_cmd_status(args) -> int:
     journal, code = _campaign_load_journal(root, campaign_id)
     if journal is None:
         return code
+    payload = _campaign_status_payload(journal)
     if _campaign_json_out(args):
-        _campaign_print_json(_campaign_status_payload(journal))
+        _campaign_print_json(payload)
     else:
         _campaign_print_status(journal)
+    verdict = payload.get("verdict") or {}
+    if verdict.get("store_error"):
+        from ..completion_verdict import exit_code_for
+        return exit_code_for(verdict.get("state") or "Failed")
     return 0
 
 
@@ -1031,6 +1070,9 @@ def _campaign_cmd_report(args) -> int:
                        for p in packets.values())
             print(f"\nReview packets: {len(packets)} "
                   f"(redaction hits: {hits})")
+    if verdict_payload.get("store_error"):
+        from ..completion_verdict import exit_code_for
+        return exit_code_for(verdict_payload.get("state") or "Failed")
     return 0
 
 

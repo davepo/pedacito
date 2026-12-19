@@ -55,7 +55,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Literal, Iterable
 
 logger = logging.getLogger(__name__)
 
@@ -2669,6 +2669,7 @@ class CampaignRunner:
         protected_branches: tuple[str, ...] | list[str] | set[str]
         | frozenset[str] | None = None,
         auto_branch: bool = False,
+        verdict_store: Any = None,
     ) -> None:
         self.plan = plan
         self.cfg = cfg
@@ -2683,6 +2684,13 @@ class CampaignRunner:
         self.max_parallel = max(1, int(max_parallel))
         self.max_repair_attempts = max(0, int(max_repair_attempts))
         self._run_test_commands = bool(run_test_commands)
+        # WP-9627: optional authoritative completion-verdict store. When wired
+        # (CLI/cockpit real runs), every WP's lifecycle records task, check
+        # result, changed files and invalidations so campaign verdicts reflect
+        # observed evidence rather than model claims.
+        self.verdict_store = verdict_store
+        self._verdict_error = ""
+        self._verdict_recorded: set[str] = set()
         # Branches a worktree merge must never land on. ``None`` means the
         # default ``{"main", "master"}``; an explicit empty set disables the
         # guard; any other iterable replaces the protected set.
@@ -3190,6 +3198,181 @@ class CampaignRunner:
         if self._externally_paused:
             self._preserve_on_disk_pause()
 
+    # ---------------------------------------------------- completion verdict
+    _VERDICT_CHECK_ID = "campaign-verify"
+
+    def _verdict_capture_error(self, exc: BaseException,
+                               wp: WorkPackage | None = None) -> None:
+        detail = f"completion verdict store error: {type(exc).__name__}: {exc}"
+        self._verdict_error = detail
+        if wp is not None and wp.status == "applied":
+            wp.status = "failed"
+            wp.error = detail
+
+    @staticmethod
+    def _safe_changed_paths(paths: Iterable[str]) -> list[str]:
+        out: list[str] = []
+        for raw in paths or ():
+            text = str(raw or "").replace("\\", "/").strip()
+            while text.startswith("./"):
+                text = text[2:]
+            if not text or text.startswith("/") or (
+                    len(text) >= 2 and text[1] == ":"):
+                continue
+            parts = [p for p in text.split("/") if p not in ("", ".")]
+            if not parts or any(p == ".." for p in parts):
+                continue
+            norm = "/".join(parts)
+            if norm not in out:
+                out.append(norm)
+        return out
+
+    def _verdict_ensure_wp(self, wp: WorkPackage) -> bool:
+        """Create the authoritative task/check for one WP when absent."""
+        store = self.verdict_store
+        if store is None:
+            return False
+        try:
+            if wp.wp_id in store.list_tasks():
+                return True
+            explicit = bool(
+                wp.test_command
+                and isinstance(wp.micro_facts, dict)
+                and wp.micro_facts.get("_test_command_explicit"))
+            store.create_task(
+                wp.wp_id,
+                objective=wp.description or wp.title or wp.wp_id,
+                requirements=[{
+                    "id": "R1",
+                    "text": wp.description or wp.title or wp.wp_id,
+                    "mandatory": True,
+                }],
+                checks=[{
+                    "id": self._VERDICT_CHECK_ID,
+                    "requirement_ids": ["R1"],
+                    "command": wp.test_command if explicit else "",
+                    "files": [],
+                    "mandatory": True,
+                    "protected": True,
+                }],
+                revision="rev-1",
+                changed_files=[],
+            )
+            return True
+        except Exception as exc:  # CompletionVerdictError + IO validation
+            from .completion_verdict import CompletionVerdictError
+            if isinstance(exc, CompletionVerdictError):
+                self._verdict_capture_error(exc, wp)
+                return False
+            raise
+
+    def _verdict_record_wp(self, wp: WorkPackage, *, ok: bool,
+                           changed: Iterable[str] = (),
+                           error: str = "",
+                           test_observed: bool = False) -> None:
+        """Persist one WP outcome (files, check result/blocker, stop reason)."""
+        store = self.verdict_store
+        if store is None:
+            return
+        from .completion_verdict import CompletionVerdictError
+        try:
+            if wp.wp_id not in store.list_tasks():
+                if not self._verdict_ensure_wp(wp):
+                    return
+            task = store.snapshot_task(wp.wp_id)
+            rev = str(task.get("current_revision") or "rev-1")
+            paths = self._safe_changed_paths(changed)
+            if paths:
+                store.record_file_change(wp.wp_id, paths, revision=rev)
+            checks = list(task.get("checks") or [])
+            check_ids = [str(c.get("id")) for c in checks if c.get("id")]
+            status = str(wp.status or "").strip()
+            explicit = bool(
+                wp.test_command
+                and isinstance(wp.micro_facts, dict)
+                and wp.micro_facts.get("_test_command_explicit"))
+            if status == "blocked":
+                reason = error or str(wp.error or "") or "work package blocked"
+                for cid in check_ids:
+                    store.record_blocker(wp.wp_id, cid, reason, revision=rev)
+                store.record_stop(wp.wp_id, "blocked", reason, revision=rev)
+            elif status in ("failed", "gated") or not ok:
+                reason = error or str(wp.error or "") or "work package failed"
+                output = str((wp.micro_facts or {}).get("_test_output")
+                             or reason)
+                for cid in check_ids:
+                    store.record_check_result(
+                        wp.wp_id, cid, revision=rev, exit_code=1,
+                        output=output, source="campaign-runner")
+            elif explicit and test_observed:
+                output = str((wp.micro_facts or {}).get("_test_output") or "")
+                targets = [cid for cid in check_ids
+                           if cid == self._VERDICT_CHECK_ID]
+                if not targets:
+                    targets = [
+                        str(c.get("id")) for c in checks
+                        if c.get("id") and str(c.get("command") or "")
+                        == str(wp.test_command or "")
+                    ]
+                for cid in targets:
+                    store.record_check_result(
+                        wp.wp_id, cid, revision=rev, exit_code=0,
+                        output=output or "test command passed",
+                        command=str(wp.test_command or ""),
+                        source="campaign-runner")
+            self._verdict_recorded.add(wp.wp_id)
+        except Exception as exc:  # noqa: BLE001 - store errors fail closed
+            if isinstance(exc, CompletionVerdictError):
+                self._verdict_capture_error(exc, wp)
+                return
+            raise
+
+    def record_wp_blocked(self, wp: WorkPackage, reason: str) -> None:
+        """Record a WP blocked outside execute_wp (e.g. missing dependency)."""
+        if self.verdict_store is None:
+            return
+        self._verdict_ensure_wp(wp)
+        self._verdict_record_wp(wp, ok=False, changed=list(wp.changed_files or []),
+                                error=reason)
+
+    def sync_verdict_states(self, wps: Iterable[WorkPackage] | None = None) -> None:
+        """Ensure every WP has a task and terminal WPs have observed evidence."""
+        store = self.verdict_store
+        if store is None:
+            return
+        items = list(wps) if wps is not None else list(self.plan.work_packages)
+        for wp in items:
+            if not self._verdict_ensure_wp(wp):
+                continue
+            if wp.wp_id in self._verdict_recorded:
+                continue
+            status = str(wp.status or "")
+            if status in ("failed", "blocked", "gated"):
+                self._verdict_record_wp(
+                    wp, ok=False, changed=list(wp.changed_files or []),
+                    error=str(wp.error or "") or f"work package {status}")
+            # Applied/pending/running WPs get a task but never a fabricated
+            # pass: only an observed test command execution can record one.
+
+    def verdict_summary_state(self) -> tuple[str, dict[str, Any] | None]:
+        """Aggregate store state across the plan's WPs (fail closed)."""
+        store = self.verdict_store
+        if store is None:
+            return "", None
+        if self._verdict_error:
+            from .completion_verdict import FAILED
+            return FAILED, None
+        try:
+            report = store.campaign_report(
+                [str(w.wp_id) for w in self.plan.work_packages])
+            return str(report.get("state") or ""), report
+        except Exception as exc:  # noqa: BLE001
+            from .completion_verdict import CompletionVerdictError, FAILED
+            if isinstance(exc, CompletionVerdictError):
+                self._verdict_capture_error(exc)
+                return FAILED, None
+            raise
+
     def _default_executor(self, wp: WorkPackage, ctx: WPExecutionContext) -> Any:
         # CAMPAIGN-03: never silently succeed with "nothing changed". A real
         # executor must be wired in; a campaign that reaches the default is a
@@ -3588,14 +3771,38 @@ class CampaignRunner:
             wp.error = f"campaign budget exhausted ({budget_reason})"
             self._journal_hook(wp, False)
             self._emit("wp_end", wp)
+            if self.verdict_store is not None:
+                self._verdict_ensure_wp(wp)
+                self._verdict_record_wp(
+                    wp, ok=False, changed=[], error=wp.error,
+                    test_observed=False)
             return {"ok": False, "wp_id": wp.wp_id, "status": "blocked",
                     "budget": budget_reason, "changed": []}
         if not self._wp_by_id:
             self._wp_by_id = {w.wp_id: w for w in self.plan.work_packages}
         self._bind_session(wp)
+        if self.verdict_store is not None:
+            self._verdict_ensure_wp(wp)
         if self._worktree_mode:
-            return self._execute_wp_worktree(wp)
-        return self._execute_wp_serial(wp)
+            result = self._execute_wp_worktree(wp)
+        else:
+            result = self._execute_wp_serial(wp)
+        if self.verdict_store is not None:
+            explicit_test_observed = bool(
+                wp.test_command
+                and (wp.micro_facts or {}).get("_test_command_explicit")
+                and "_test_output" in (wp.micro_facts or {})
+                and result.get("ok"))
+            self._verdict_record_wp(
+                wp, ok=bool(result.get("ok")),
+                changed=list(result.get("changed") or wp.changed_files or []),
+                error=str(wp.error or ""),
+                test_observed=explicit_test_observed)
+            if self._verdict_error and wp.status == "failed":
+                result = dict(result)
+                result["ok"] = False
+                result["status"] = "failed"
+        return result
 
     def _execute_wp_serial(self, wp: WorkPackage) -> dict[str, Any]:
         from . import checkpoints, ratchet
@@ -3979,6 +4186,8 @@ class CampaignRunner:
             summary["grounding"] = grounding
 
         if paused:
+            if self.verdict_store is not None:
+                self.sync_verdict_states()
             summary["ok"] = True
             summary["status"] = "paused"
             summary["paused"] = True
@@ -4003,6 +4212,29 @@ class CampaignRunner:
         else:
             summary["ok"] = True
             summary["status"] = "done"
+        if self.verdict_store is not None:
+            self.sync_verdict_states()
+            vstate, vreport = self.verdict_summary_state()
+            if self._verdict_error:
+                from .completion_verdict import FAILED
+                vstate = FAILED
+            if vstate:
+                from .completion_verdict import (BLOCKED, BUDGET_EXHAUSTED,
+                                                 FAILED, VERIFIED)
+                summary["verdict_state"] = vstate
+                if vreport is not None:
+                    summary["verdict_report"] = vreport
+                summary["ok"] = vstate == VERIFIED and summary.get("ok", False)
+                if not summary["ok"]:
+                    if vstate == FAILED:
+                        if summary.get("status") == "done":
+                            summary["status"] = "failed"
+                    elif vstate == BLOCKED:
+                        summary["status"] = "blocked"
+                    elif vstate == BUDGET_EXHAUSTED:
+                        summary["status"] = "budget_exhausted"
+                    elif summary.get("status") == "done":
+                        summary["status"] = "incomplete"
         self._emit("campaign_end", None, summary)
         return summary
 
