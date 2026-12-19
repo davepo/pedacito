@@ -1,0 +1,1791 @@
+#!/usr/bin/env python3
+"""WP-9622: shared local pre-push and release-rehearsal check engine.
+
+One stdlib-only engine serves both the Git ``pre-push`` boundary and the
+release-merge rehearsal:
+
+* ``check`` inspects every outgoing ref from Git's pre-push stdin (or
+  explicit ``--ref`` arguments), resolves the advertised remote base and the
+  actual source SHA (never HEAD implicitly), classifies the diff (direct
+  push vs PR merge-base, deletions, renames, new branches, tags, divergent
+  and missing histories) and runs the selected checks. Candidate tests and
+  build scripts run only inside a disposable snapshot under an enforced
+  isolation boundary; the user's checkout is never modified.
+* ``selftest`` proves the isolation boundary with a harmless canary, a
+  denied network attempt and an allowed in-sandbox control, and verifies
+  owner credentials are scrubbed. Execution is blocked when the required
+  isolation is unavailable.
+* ``inventory`` compares the workflow files against the independently
+  reviewed expected inventory (deleted jobs, renamed/removed steps, newly
+  ignored steps) — workflow drift detection.
+* ``rehearse`` builds (and optionally runs) the release-merge rehearsal
+  plan on an intended merge commit: full-tree Ruff, workflow and shard
+  validation, quality gates, clean distribution build, twine check and an
+  isolated wheel smoke. Missing required local prerequisites block the
+  rehearsal; genuinely remote-only checks (GitHub matrix, pip-audit) are
+  listed as pending, never converted into passes.
+* ``hook-template`` prints a chained ``pre-push`` hook that preserves any
+  existing hook and forwards the original ref input byte-intact. This
+  module never installs hooks itself.
+
+Trust boundary: the engine is invoked by the owner (explicit per-repository
+opt-in). It treats candidate content as data first, runs candidate code only
+in a disposable snapshot with no owner credentials, no real home, no
+external egress and no implicit dependency installs, bounds time and writes,
+revalidates the outgoing SHA and base immediately before reporting, and
+emits sanitized structured JSON plus a short summary. No model calls, no
+GitHub polling, no automatic pushes.
+
+Results are cached only for successful deterministic checks bound to base,
+candidate SHA/tree, planned commands, workflow and selector versions,
+interpreter, OS, tools and fixtures. Failures, stale audits and timing or
+race results are never reused.
+
+Exit codes: 0 = push allowed / check passed, 1 = blocked / failed,
+2 = usage or engine error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping, Sequence
+
+try:  # the shared preflight engine lives next to this module
+    import ci_preflight
+except ImportError:  # pragma: no cover - scripts dir is normally on sys.path
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import ci_preflight
+
+ENGINE_SCHEMA = "wp-9622/engine-1"
+INVENTORY_SCHEMA = "wp-9622/inventory-1"
+ZERO_SHAS = frozenset({"0" * 40, "0" * 64})
+CANARY_NAME = ".pedacito-prepush-canary"
+DEFAULT_TIMEOUT_S = 300
+DEFAULT_BUDGET_S = 900
+DEFAULT_FSIZE_BYTES = 1 << 30  # 1 GiB write cap for sandboxed commands
+SANITIZED_LIMIT = 4000
+
+# Environment variables that must never reach sandboxed candidate code.
+_CREDENTIAL_ENV_RE = re.compile(
+    r"(TOKEN|SECRET|PASSWD|PASSWORD|CREDENTIAL|APIKEY|API_KEY|PRIVATE|_KEY"
+    r"|KEYS?$|AUTH|PROXY)", re.IGNORECASE)
+_DROP_ENV_EXACT = frozenset({
+    "SSH_AUTH_SOCK", "GIT_ASKPASS", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT",
+    "GITHUB_TOKEN", "GH_TOKEN", "GH_ENTERPRISE_TOKEN", "NPM_TOKEN",
+    "PYPI_TOKEN", "TWINE_USERNAME", "TWINE_PASSWORD",
+})
+
+# Redaction patterns applied to captured output before it is reported.
+_REDACT_RES = tuple(re.compile(pattern) for pattern in (
+    r"ghp_[A-Za-z0-9]{20,}",
+    r"github_pat_[A-Za-z0-9_]{20,}",
+    r"sk-[A-Za-z0-9_-]{16,}",
+    r"AKIA[0-9A-Z]{16}",
+    r"xox[baprs]-[A-Za-z0-9-]{10,}",
+    r"(?i)bearer\s+[A-Za-z0-9._~+/=-]{8,}",
+))
+
+# Independently reviewed expected inventory of the CI workflow as of
+# 5eb40df (base v0.9.6-dev). Override with --inventory <file.json>. The
+# inventory is data for drift detection; it is never executed.
+EXPECTED_WORKFLOW_INVENTORY: dict[str, Any] = {
+    "schema": INVENTORY_SCHEMA,
+    "workflow": ".github/workflows/ci.yml",
+    "jobs": {
+        "preflight": {
+            "steps": [
+                "Install (with dev extras)",
+                "Validate workflows, shards and wheel manifest",
+                "Shared fast preflight (changed areas)",
+            ],
+        },
+        "test": {
+            "steps": [
+                "Install (with dev extras)",
+                "Lint (ruff)",
+                "Scale and subprocess checks (isolated from parallel workers)",
+                "Unit + fake-server end-to-end tests",
+                "Prompt-injection redteam (deterministic)",
+            ],
+            "python_versions": ["3.11", "3.12", "3.13", "3.14"],
+        },
+        "browser-layout": {
+            "steps": [
+                "Install (with browser extras)",
+                "Resolve Playwright version",
+                "Cache Playwright browsers",
+                "Install browser dependencies and Chromium",
+                "Validate Playwright and Chromium versions",
+                "Browser layout checks",
+            ],
+        },
+        "security-audit": {
+            "steps": [
+                "Install (with dev extras)",
+                "Audit dependencies for known vulnerabilities (pip-audit)",
+            ],
+        },
+        "quality-gates": {
+            "steps": [
+                "Install (with dev extras)",
+                "Run quality gates (dead-code, perf, prompt-bloat)",
+            ],
+        },
+        "wheel-smoke": {
+            "steps": [
+                "Build and validate the distributions",
+                "Validate wheel assets",
+                "Install the wheel into an isolated target",
+                "Smoke-test `pdc how` and the installed docs corpus",
+            ],
+        },
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Git plumbing helpers (read-only against the user's checkout)
+# ---------------------------------------------------------------------------
+
+def git(root: str | Path, *args: str,
+        timeout: int | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", *args],
+        cwd=str(root),
+        shell=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
+
+
+def commit_exists(root: str | Path, sha: str) -> bool:
+    if not sha or sha in ZERO_SHAS:
+        return False
+    proc = git(root, "cat-file", "-e", f"{sha}^{{commit}}")
+    return proc.returncode == 0
+
+
+def rev_parse(root: str | Path, rev: str) -> str | None:
+    proc = git(root, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def is_ancestor(root: str | Path, ancestor: str, descendant: str) -> bool:
+    proc = git(root, "merge-base", "--is-ancestor", ancestor, descendant)
+    return proc.returncode == 0
+
+
+def merge_base(root: str | Path, a: str, b: str) -> str | None:
+    proc = git(root, "merge-base", a, b)
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+@dataclass(frozen=True)
+class DiffEntry:
+    status: str  # A, M, D, R, C, T or combined like "R100"
+    old: str
+    new: str
+
+    @property
+    def paths(self) -> list[str]:
+        if self.status.startswith(("R", "C")):
+            return [self.old, self.new]
+        return [self.new]
+
+
+def diff_name_status(root: str | Path, base: str, head: str) -> list[DiffEntry]:
+    proc = git(root, "diff", "--name-status", "-M", base, head)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout).strip()
+                           or f"git diff {base} {head} failed")
+    entries: list[DiffEntry] = []
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        status = parts[0]
+        if status.startswith(("R", "C")) and len(parts) >= 3:
+            entries.append(DiffEntry(status, ci_preflight.normalize_path(parts[1]),
+                                     ci_preflight.normalize_path(parts[2])))
+        elif len(parts) >= 2:
+            entries.append(DiffEntry(status, "",
+                                     ci_preflight.normalize_path(parts[1])))
+    return entries
+
+
+# ---------------------------------------------------------------------------
+# Pre-push stdin parsing
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class RefUpdate:
+    local_ref: str
+    local_sha: str
+    remote_ref: str
+    remote_sha: str
+    remote_name: str | None = None
+    remote_url: str | None = None
+
+    @property
+    def is_deletion(self) -> bool:
+        return self.local_sha in ZERO_SHAS
+
+    @property
+    def is_new(self) -> bool:
+        return self.remote_sha in ZERO_SHAS
+
+    @property
+    def is_tag(self) -> bool:
+        return self.local_ref.startswith("refs/tags/")
+
+    def as_stdin_line(self) -> str:
+        return (f"{self.local_ref} {self.local_sha} "
+                f"{self.remote_ref} {self.remote_sha}")
+
+
+def parse_pre_push_stdin(text: str) -> list[RefUpdate]:
+    """Parse Git pre-push stdin: '<local_ref> <local_sha> <remote_ref> <remote_sha>'."""
+    refs: list[RefUpdate] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        parts = line.split()
+        if len(parts) != 4:
+            raise ValueError(
+                f"pre-push stdin line {lineno}: expected 4 fields, got {len(parts)}")
+        refs.append(RefUpdate(*parts))
+    return refs
+
+
+# ---------------------------------------------------------------------------
+# Base resolution: direct push diff vs PR merge-base diff
+# ---------------------------------------------------------------------------
+
+@dataclass
+class BaseResolution:
+    kind: str  # remote-advertised | merge-base | integration | none
+    sha: str | None = None
+    scope: str = "none"  # direct | merge-base | none
+    errors: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def blocking(self) -> bool:
+        return bool(self.errors)
+
+
+def _integration_base_candidates(remote_name: str | None) -> list[str]:
+    candidates: list[str] = []
+    if remote_name:
+        candidates.append(f"refs/remotes/{remote_name}/HEAD")
+        candidates.append(f"refs/remotes/{remote_name}/main")
+        candidates.append(f"refs/remotes/{remote_name}/master")
+    candidates.extend(["refs/heads/main", "refs/heads/master"])
+    return candidates
+
+
+def resolve_base(repo: str | Path, ref: RefUpdate,
+                 *, integration_base: str | None = None) -> BaseResolution:
+    """Resolve the diff base for one outgoing ref without touching the network.
+
+    Uses the advertised remote SHA when present and resolvable locally, the
+    merge-base for divergent bases, and an explicitly provided or locally
+    discoverable integration base for new branches/tags. Blocks with recovery
+    guidance when the base is missing, stale or ambiguous.
+    """
+    res = BaseResolution(kind="none")
+    if ref.is_deletion:
+        res.notes.append("ref deletion: no candidate tree to check")
+        return res
+    if not commit_exists(repo, ref.local_sha):
+        res.errors.append(
+            f"source commit {ref.local_sha[:12]} for {ref.local_ref} is not "
+            "present locally (missing or shallow history); recover with "
+            f"'git fetch {ref.remote_name or 'origin'}' or a full clone")
+        return res
+
+    if ref.is_new:
+        base_sha = None
+        if integration_base:
+            base_sha = rev_parse(repo, integration_base)
+            if base_sha is None:
+                res.errors.append(
+                    f"integration base {integration_base} does not resolve; "
+                    "pass a valid --integration-base SHA")
+                return res
+        else:
+            for candidate in _integration_base_candidates(ref.remote_name):
+                base_sha = rev_parse(repo, candidate)
+                if base_sha is not None:
+                    res.notes.append(f"integration base {candidate}@{base_sha[:12]}")
+                    break
+        if base_sha is None:
+            res.errors.append(
+                f"new {ref.local_ref}: no verified integration base found "
+                "(no remote-tracking HEAD/main/master and no local main/master); "
+                f"run 'git fetch {ref.remote_name or 'origin'}' or pass "
+                "--integration-base <sha>")
+            return res
+        res.kind = "integration"
+        if is_ancestor(repo, base_sha, ref.local_sha):
+            res.sha = base_sha
+            res.scope = "direct"
+        else:
+            mb = merge_base(repo, base_sha, ref.local_sha)
+            if mb is None:
+                res.errors.append(
+                    f"new {ref.local_ref} shares no history with the integration "
+                    "base; refusing to guess the diff scope")
+                return res
+            res.sha = mb
+            res.scope = "merge-base"
+        return res
+
+    # Existing remote base: verify the advertised SHA locally.
+    if not commit_exists(repo, ref.remote_sha):
+        res.errors.append(
+            f"advertised remote base {ref.remote_sha[:12]} for {ref.remote_ref} "
+            "is not present locally (stale base or missing history); recover "
+            f"with 'git fetch {ref.remote_name or 'origin'}'")
+        return res
+    res.sha = ref.remote_sha
+    res.kind = "remote-advertised"
+    if is_ancestor(repo, ref.remote_sha, ref.local_sha):
+        res.scope = "direct"
+        return res
+    mb = merge_base(repo, ref.remote_sha, ref.local_sha)
+    if mb is None:
+        res.errors.append(
+            f"{ref.local_ref} and remote base {ref.remote_sha[:12]} have "
+            "unrelated histories; refusing to guess the diff scope")
+        return res
+    res.scope = "merge-base"
+    res.notes.append(
+        "divergent base: the remote ref has commits this push does not carry; "
+        "the push would be rejected as non-fast-forward. Merge or rebase "
+        "first (the merge-base diff is checked for review)")
+    res.errors.append("divergent-base: push is non-fast-forward; merge or rebase first")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Change classification and check selection
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ChangeSet:
+    entries: list[DiffEntry] = field(default_factory=list)
+
+    @property
+    def changed(self) -> list[str]:
+        """Every affected path: rename sources and deletions included."""
+        paths: list[str] = []
+        for entry in self.entries:
+            for path in entry.paths:
+                if path and path not in paths:
+                    paths.append(path)
+        return sorted(paths)
+
+    @property
+    def added(self) -> list[str]:
+        return sorted(e.new for e in self.entries if e.status == "A")
+
+    @property
+    def modified(self) -> list[str]:
+        return sorted(e.new for e in self.entries if e.status == "M")
+
+    @property
+    def deleted(self) -> list[str]:
+        return sorted(e.new for e in self.entries if e.status == "D")
+
+    @property
+    def renamed(self) -> list[tuple[str, str]]:
+        return sorted((e.old, e.new) for e in self.entries
+                      if e.status.startswith("R"))
+
+    @property
+    def code_changes(self) -> list[str]:
+        return [p for p in self.changed
+                if p.endswith((".py", ".js", ".toml", ".yml", ".yaml"))]
+
+
+def classify_diff(repo: str | Path, base_sha: str, head_sha: str) -> ChangeSet:
+    return ChangeSet(entries=diff_name_status(repo, base_sha, head_sha))
+
+
+def select_candidate_commands(
+    snapshot_root: str | Path,
+    changes: ChangeSet,
+    *,
+    python: str | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Build the sandboxed candidate commands for a change set.
+
+    Returns (commands, disclosures). Commands are data until the isolation
+    boundary runs them. Failed discovery is never treated as zero tests.
+    """
+    py = python or sys.executable
+    commands: list[dict[str, Any]] = []
+    disclosures: list[str] = []
+    changed = changes.changed
+    lint_targets = [p for p in changed if p.endswith(".py")]
+    if "pyproject.toml" in changed:
+        lint_targets = sorted(set(lint_targets) | {
+            "pedacito/", "tests/", "scripts/"})
+
+    try:
+        affected = ci_preflight.compute_affected_tests(snapshot_root, changed)
+    except Exception as exc:  # discovery failure must block, not pass
+        disclosures.append(
+            f"test discovery failed ({exc}); refusing to treat it as zero tests")
+        return commands, disclosures
+
+    serial = set(ci_preflight.SERIAL_ONLY_TESTS)
+    parallel = [t for t in affected if t not in serial]
+    serial_only = [t for t in affected if t in serial]
+    if parallel:
+        commands.append({
+            "name": "affected-tests",
+            "argv": [py, "-m", "pytest", "-q", *parallel],
+            "cacheable": True,
+        })
+    if serial_only:
+        commands.append({
+            "name": "affected-tests-serial",
+            "argv": [py, "-m", "pytest", "-q", "-n", "0", *serial_only],
+            "cacheable": True,
+        })
+    if lint_targets:
+        commands.append({
+            "name": "lint",
+            "argv": [py, "-m", "ruff", "check", *lint_targets],
+            "cacheable": True,
+        })
+    if changes.code_changes and not affected:
+        # Uncertain impact: run a bounded regression set (collection smoke)
+        # and disclose the remaining coverage gap.
+        commands.append({
+            "name": "collection-smoke",
+            "argv": [py, "-m", "pytest", "--collect-only", "-q", "tests"],
+            "cacheable": True,
+        })
+        disclosures.append(
+            "changed code has no statically linked tests; ran a bounded "
+            "collection smoke only — remaining coverage is disclosed, not assumed")
+    return commands, disclosures
+
+
+# ---------------------------------------------------------------------------
+# Isolation boundary: probe, scrubbed environment, sandboxed execution
+# ---------------------------------------------------------------------------
+
+@dataclass
+class IsolationProbe:
+    mechanism: str | None = None  # unshare | bwrap | sandbox-exec | None
+    reasons: list[str] = field(default_factory=list)
+
+    @property
+    def available(self) -> bool:
+        return self.mechanism is not None
+
+
+def _try(command: Sequence[str], timeout: int = 20) -> bool:
+    try:
+        proc = subprocess.run(list(command), capture_output=True, timeout=timeout,
+                              shell=False, check=False)
+        return proc.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def probe_isolation() -> IsolationProbe:
+    """Detect an enforceable network-isolated execution mechanism.
+
+    Candidate code may only run when one of these is available; otherwise the
+    engine blocks execution (fail-safe). Unix-domain socket access by the same
+    user is a documented residual limitation (see docs/PRE_PUSH_CHECKS.md).
+    """
+    probe = IsolationProbe()
+    if sys.platform.startswith("linux"):
+        if _try(["unshare", "--user", "--map-root-user", "--net", "--",
+                 sys.executable, "-c", "pass"]):
+            probe.mechanism = "unshare"
+            return probe
+        probe.reasons.append("unshare user+net namespace unavailable")
+        if shutil.which("bwrap") and _try(
+                ["bwrap", "--unshare-net", "--ro-bind", "/", "/",
+                 sys.executable, "-c", "pass"]):
+            probe.mechanism = "bwrap"
+            return probe
+        probe.reasons.append("bubblewrap unavailable")
+    elif sys.platform == "darwin":
+        profile = "(version 1)(allow default)(deny network-outbound)"
+        if shutil.which("sandbox-exec") and _try(
+                ["sandbox-exec", "-p", profile, sys.executable, "-c", "pass"]):
+            probe.mechanism = "sandbox-exec"
+            return probe
+        probe.reasons.append("sandbox-exec unavailable or profile refused")
+    else:
+        probe.reasons.append(
+            f"no isolation mechanism implemented for {sys.platform}")
+    return probe
+
+
+def scrubbed_env(sandbox_root: str | Path,
+                 extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build the sandbox environment: no owner credentials, no real home."""
+    sandbox = Path(sandbox_root)
+    env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        if key in _DROP_ENV_EXACT or _CREDENTIAL_ENV_RE.search(key):
+            continue
+        env[key] = value
+    env["HOME"] = str(sandbox / "home")
+    env["XDG_CONFIG_HOME"] = str(sandbox / "config")
+    env["XDG_CACHE_HOME"] = str(sandbox / "cache")
+    env["XDG_STATE_HOME"] = str(sandbox / "state")
+    env["TMPDIR"] = str(sandbox / "tmp")
+    env["GIT_CONFIG_GLOBAL"] = str(sandbox / "gitconfig")
+    env["GIT_CONFIG_SYSTEM"] = os.devnull
+    for directory in ("home", "config", "cache", "state", "tmp"):
+        (sandbox / directory).mkdir(parents=True, exist_ok=True)
+    if not (sandbox / "gitconfig").exists():
+        (sandbox / "gitconfig").write_text("", encoding="utf-8")
+    if extra:
+        env.update(dict(extra))
+    return env
+
+
+_LIMIT_WRAPPER_SRC = """
+import os, resource, sys
+sep = sys.argv.index("--")
+cpu, fsize, aspace = (int(v) for v in sys.argv[1:sep])
+argv = sys.argv[sep + 1:]
+if cpu > 0:
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
+if fsize > 0:
+    resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
+if aspace > 0:
+    resource.setrlimit(resource.RLIMIT_AS, (aspace, aspace))
+os.execv(argv[0], argv)
+"""
+
+
+def isolated_argv(mechanism: str, argv: Sequence[str],
+                  *, cpu_s: int, fsize_bytes: int, aspace_bytes: int = 0,
+                  cwd: str | None = None) -> list[str]:
+    """Wrap a candidate command in the resource-limit wrapper + mechanism."""
+    limited = [sys.executable, "-c", _LIMIT_WRAPPER_SRC,
+               str(cpu_s), str(fsize_bytes), str(aspace_bytes), "--", *argv]
+    if mechanism == "unshare":
+        return ["unshare", "--user", "--map-root-user", "--net", "--", *limited]
+    if mechanism == "bwrap":
+        wrapped = ["bwrap", "--unshare-net", "--dev", "/dev", "--proc", "/proc",
+                   "--ro-bind", "/", "/", "--chdir", cwd or "/", *limited]
+        return wrapped
+    if mechanism == "sandbox-exec":
+        profile = "(version 1)(allow default)(deny network-outbound)"
+        return ["sandbox-exec", "-p", profile, *limited]
+    raise ValueError(f"unknown isolation mechanism: {mechanism}")
+
+
+def run_isolated(argv: Sequence[str], cwd: str | Path,
+                 *, timeout_s: int = DEFAULT_TIMEOUT_S,
+                 fsize_bytes: int = DEFAULT_FSIZE_BYTES,
+                 env: Mapping[str, str] | None = None,
+                 probe: IsolationProbe | None = None) -> dict[str, Any]:
+    """Run one candidate command inside the enforced boundary.
+
+    Blocks (returns a blocked result) when isolation is unavailable; never
+    executes candidate code outside the boundary.
+    """
+    started = time.monotonic()
+    probe = probe or probe_isolation()
+    if not probe.available:
+        return {
+            "argv": list(argv), "ok": False, "blocked": True,
+            "returncode": None, "elapsed_s": round(time.monotonic() - started, 3),
+            "stdout": "", "stderr": "",
+            "diagnostic": "isolation unavailable: " + "; ".join(probe.reasons),
+        }
+    full = isolated_argv(probe.mechanism or "", argv,
+                         cpu_s=timeout_s * 2, fsize_bytes=fsize_bytes,
+                         cwd=str(cwd))
+    try:
+        proc = subprocess.run(
+            full, cwd=str(cwd), env=dict(env or {}), shell=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout_s, check=False)
+        return {
+            "argv": list(argv), "ok": proc.returncode == 0, "blocked": False,
+            "returncode": proc.returncode,
+            "elapsed_s": round(time.monotonic() - started, 3),
+            "stdout": proc.stdout, "stderr": proc.stderr,
+            "diagnostic": "",
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "argv": list(argv), "ok": False, "blocked": False,
+            "returncode": None, "timeout": True,
+            "elapsed_s": round(time.monotonic() - started, 3),
+            "stdout": "", "stderr": "",
+            "diagnostic": f"timed out after {timeout_s}s (incomplete; deferred "
+                          "work must be disclosed, coverage kept)",
+        }
+
+
+# ---------------------------------------------------------------------------
+# Isolation self-test: canary, denied network, allowed control, credential leak
+# ---------------------------------------------------------------------------
+
+_SELFTEST_SRC = """
+import json, os, socket, sys
+result = {}
+canary = sys.argv[1]
+try:
+    result["canary"] = bool(open(canary, encoding="utf-8").read().strip())
+except OSError:
+    result["canary"] = False
+sock = socket.socket()
+sock.settimeout(2)
+try:
+    sock.connect(("127.0.0.1", 9))
+    result["network"] = "connected"
+except OSError as exc:
+    result["network"] = ("denied" if exc.errno in
+                         (101, 13, 1, 113, 100) else f"reached:{exc.errno}")
+finally:
+    sock.close()
+try:
+    path = os.path.join(sys.argv[2], "control.txt")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write("ok")
+    result["control"] = open(path, encoding="utf-8").read() == "ok"
+except OSError:
+    result["control"] = False
+result["home"] = os.environ.get("HOME", "")
+result["credential_leak"] = os.environ.get("WP9622_FAKE_CREDENTIAL", "")
+print(json.dumps(result))
+"""
+
+
+def selftest(work_dir: str | Path | None = None,
+             *, probe: IsolationProbe | None = None) -> dict[str, Any]:
+    """Verify the boundary: canary readable, network denied, control allowed,
+    owner credentials absent and the sandbox home in use."""
+    probe = probe or probe_isolation()
+    outcome: dict[str, Any] = {
+        "schema": ENGINE_SCHEMA, "ok": False,
+        "mechanism": probe.mechanism, "reasons": list(probe.reasons),
+        "checks": {},
+    }
+    if not probe.available:
+        outcome["reasons"].append(
+            "required isolation unavailable: candidate execution would be "
+            "blocked (fail-safe)")
+        return outcome
+    sandbox = Path(work_dir or tempfile.mkdtemp(prefix="pedacito-selftest-"))
+    sandbox.mkdir(parents=True, exist_ok=True)
+    canary = sandbox / CANARY_NAME
+    token = hashlib.sha256(os.urandom(16)).hexdigest()
+    canary.write_text(token, encoding="utf-8")
+    # Plant a credential-like variable in the parent environment so the
+    # scrubber is proven against a real leak path, then restore it.
+    os.environ["WP9622_FAKE_CREDENTIAL"] = "leakme"
+    try:
+        env = scrubbed_env(sandbox)
+    finally:
+        os.environ.pop("WP9622_FAKE_CREDENTIAL", None)
+    argv = isolated_argv(probe.mechanism or "",
+                         [sys.executable, "-c", _SELFTEST_SRC,
+                          str(canary), str(sandbox / "tmp")],
+                         cpu_s=30, fsize_bytes=DEFAULT_FSIZE_BYTES,
+                         cwd=str(sandbox))
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(argv, cwd=str(sandbox), env=env, shell=False,
+                              capture_output=True, text=True, timeout=30,
+                              check=False)
+    except subprocess.TimeoutExpired:
+        outcome["reasons"].append("self-test timed out")
+        return outcome
+    outcome["elapsed_s"] = round(time.monotonic() - started, 3)
+    if proc.returncode != 0:
+        outcome["reasons"].append(
+            f"self-test child failed rc={proc.returncode}: "
+            f"{sanitize_text(proc.stderr, 400)}")
+        return outcome
+    try:
+        checks = json.loads(proc.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        outcome["reasons"].append("self-test produced no parsable result")
+        return outcome
+    outcome["checks"] = checks
+    ok = (checks.get("canary") is True
+          and checks.get("network") == "denied"
+          and checks.get("control") is True
+          and checks.get("credential_leak") == ""
+          and checks.get("home", "").startswith(str(sandbox)))
+    outcome["ok"] = ok
+    if not ok:
+        outcome["reasons"].append(
+            "isolation self-test failed: " + json.dumps(checks, sort_keys=True))
+    return outcome
+
+
+# ---------------------------------------------------------------------------
+# Disposable snapshot of the candidate commit
+# ---------------------------------------------------------------------------
+
+def create_snapshot(repo: str | Path, sha: str,
+                    work_dir: str | Path) -> Path:
+    """Clone the repository at ``sha`` into a disposable directory.
+
+    The snapshot contains committed state only (dirty files and stale build
+    output cannot mask failures) and is never the user's checkout.
+    """
+    repo = Path(repo).resolve()
+    dest = Path(work_dir) / f"snapshot-{hashlib.sha256(sha.encode()).hexdigest()[:12]}"
+    if dest.exists():
+        shutil.rmtree(dest, ignore_errors=True)
+    clone = git(repo, "clone", "--quiet", str(repo), str(dest))
+    if clone.returncode != 0:
+        raise RuntimeError(
+            f"snapshot clone failed: {(clone.stderr or clone.stdout).strip()}")
+    checkout = git(dest, "checkout", "--quiet", "--detach", sha)
+    if checkout.returncode != 0:
+        raise RuntimeError(
+            f"snapshot checkout of {sha[:12]} failed: "
+            f"{(checkout.stderr or checkout.stdout).strip()}")
+    canary = dest / CANARY_NAME
+    canary.write_text(hashlib.sha256(sha.encode()).hexdigest(), encoding="utf-8")
+    return dest
+
+
+def remove_snapshot(path: str | Path) -> None:
+    shutil.rmtree(Path(path), ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Result cache: successful deterministic checks only
+# ---------------------------------------------------------------------------
+
+class CacheStore:
+    """JSON-backed cache bound to base/candidate/commands/tooling.
+
+    Only successful results are stored. Failures, stale audits and timing or
+    race results are never cached. Entries are keyed by the full binding; any
+    mismatch (new SHA, new commands, new tools, new OS) is a miss.
+    """
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self._entries: dict[str, dict[str, Any]] = {}
+        if self.path.is_file():
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    self._entries = {k: v for k, v in data.items()
+                                     if isinstance(v, dict)}
+            except (OSError, ValueError):
+                self._entries = {}
+
+    @staticmethod
+    def build_key(binding: Mapping[str, Any]) -> str:
+        canonical = json.dumps(binding, sort_keys=True, separators=(",", ":"),
+                               ensure_ascii=False, default=str)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def get(self, key: str) -> dict[str, Any] | None:
+        entry = self._entries.get(key)
+        if entry and entry.get("verdict_ok") is True:
+            return entry
+        return None
+
+    def put(self, key: str, binding: Mapping[str, Any],
+            result: Mapping[str, Any]) -> None:
+        self._entries[key] = {
+            "binding": dict(binding),
+            "verdict_ok": True,
+            "created": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "result": dict(result),
+        }
+        self.flush()
+
+    def flush(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._entries, indent=1, ensure_ascii=False,
+                                 default=str), encoding="utf-8")
+        tmp.replace(self.path)
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+
+def _tool_versions() -> dict[str, str | None]:
+    versions: dict[str, str | None] = {}
+    for module, dist in (("pytest", "pytest"), ("ruff", "ruff")):
+        try:
+            import importlib.metadata
+            versions[module] = importlib.metadata.version(dist)
+        except Exception:
+            versions[module] = None
+    return versions
+
+
+def build_binding(repo: str | Path, ref: RefUpdate, base: BaseResolution,
+                  changes: ChangeSet, commands: Sequence[Mapping[str, Any]],
+                  snapshot_root: str | Path | None = None) -> dict[str, Any]:
+    """Everything a cached result is bound to (WP-9622 reuse rules)."""
+    engine_text = Path(__file__).read_text(encoding="utf-8", errors="replace")
+    selector_files: list[str] = []
+    if snapshot_root is not None:
+        try:
+            selector_files = ci_preflight.discover_test_files(snapshot_root)
+        except Exception:
+            selector_files = []
+    workflow_hashes: dict[str, str] = {}
+    workflows_dir = Path(repo) / ".github" / "workflows"
+    if workflows_dir.is_dir():
+        for path in sorted(workflows_dir.glob("*.y*ml")):
+            workflow_hashes[ci_preflight.normalize_path(
+                path.relative_to(Path(repo)))] = hashlib.sha256(
+                    path.read_bytes()).hexdigest()
+    tree_sha = rev_parse(repo, f"{ref.local_sha}^{{tree}}") or ""
+    return {
+        "schema": ENGINE_SCHEMA,
+        "engine_version": hashlib.sha256(engine_text.encode()).hexdigest()[:16],
+        "base_sha": base.sha,
+        "base_kind": base.kind,
+        "candidate_sha": ref.local_sha,
+        "candidate_tree": tree_sha,
+        "changed_files": changes.changed,
+        "commands": [list(command["argv"]) for command in commands],
+        "selector_version": hashlib.sha256(
+            ("\n".join(ci_preflight.SERIAL_ONLY_TESTS) + "\n"
+             + "\n".join(selector_files)).encode()).hexdigest()[:16],
+        "workflow_hashes": workflow_hashes,
+        "interpreter": f"{platform.python_version()}:{platform.system()}"
+                       f":{platform.machine()}",
+        "tools": _tool_versions(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Sanitization and reporting
+# ---------------------------------------------------------------------------
+
+def sanitize_text(text: str, limit: int = SANITIZED_LIMIT) -> str:
+    text = (text or "").strip()
+    for pattern in _REDACT_RES:
+        text = pattern.sub("[redacted]", text)
+    if len(text) > limit:
+        text = text[:limit] + f"\n... [truncated {len(text) - limit} chars]"
+    return text
+
+
+def sanitize_result(result: Mapping[str, Any]) -> dict[str, Any]:
+    clean = dict(result)
+    for key in ("stdout", "stderr"):
+        if key in clean:
+            clean[key] = sanitize_text(str(clean[key]))
+    clean.pop("env", None)
+    return clean
+
+
+def _cause(key: str, message: str, *, affected: str | None = None,
+           elapsed_s: float | None = None, repro: str | None = None) -> dict[str, Any]:
+    return {"cause": key, "message": message, "affected": affected,
+            "elapsed_s": elapsed_s, "repro": repro}
+
+
+def render_summary(report: Mapping[str, Any]) -> list[str]:
+    """Short human summary: first actionable diagnostic per distinct cause."""
+    verdict = report.get("verdict", "block")
+    lines = [f"verdict: {verdict.upper()} — "
+             f"{len(report.get('refs', []))} ref(s), "
+             f"elapsed {report.get('elapsed_s', 0)}s"]
+    seen: set[str] = set()
+    for ref in report.get("refs", []):
+        for cause in ref.get("causes", []):
+            key = cause["cause"]
+            if key in seen:
+                continue
+            seen.add(key)
+            line = f"[{key}] {cause['message']}"
+            if cause.get("affected"):
+                line += f" (affected: {cause['affected']})"
+            if cause.get("elapsed_s") is not None:
+                line += f" (elapsed {cause['elapsed_s']}s)"
+            if cause.get("repro"):
+                line += f"\n    repro: {cause['repro']}"
+            lines.append(line)
+    for note in report.get("notes", []):
+        lines.append(f"note: {note}")
+    cache = report.get("cache") or {}
+    if cache:
+        lines.append(f"cache: {cache.get('hits', 0)} hit(s), "
+                     f"{cache.get('misses', 0)} miss(es)")
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# The check engine
+# ---------------------------------------------------------------------------
+
+@dataclass
+class CheckOptions:
+    timeout_s: int = DEFAULT_TIMEOUT_S
+    budget_s: int = DEFAULT_BUDGET_S
+    cache_dir: str | Path | None = None
+    work_dir: str | Path | None = None
+    inventory: Mapping[str, Any] | None = None
+    integration_base: str | None = None
+    skip_candidate: bool = False
+    probe: IsolationProbe | None = None
+    keep_snapshots: bool = False
+
+
+def _static_checks(repo: Path, inventory: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Trusted-side, read-only inspection of the candidate as data."""
+    static: dict[str, Any] = {"workflows": None, "drift": None}
+    workflows_dir = repo / ".github" / "workflows"
+    if workflows_dir.is_dir() and any(workflows_dir.glob("*.y*ml")):
+        try:
+            static["workflows"] = ci_preflight.validate_workflows(repo)
+        except Exception as exc:
+            static["workflows"] = {"ok": False,
+                                   "errors": [f"workflow validation failed: {exc}"]}
+        try:
+            static["drift"] = detect_workflow_drift(repo, inventory)
+        except Exception as exc:
+            static["drift"] = {"ok": False, "errors": [f"drift check failed: {exc}"]}
+    else:
+        static["notes"] = ("no .github/workflows found: GitHub CI coverage is "
+                          "unverified for this repository")
+    return static
+
+
+def check_one_ref(repo: Path, ref: RefUpdate, options: CheckOptions,
+                  *, workdir: Path, cache: CacheStore | None,
+                  probe: IsolationProbe) -> dict[str, Any]:
+    """Check one outgoing ref. Never modifies the user's checkout."""
+    started = time.monotonic()
+    result: dict[str, Any] = {
+        "local_ref": ref.local_ref, "remote_ref": ref.remote_ref,
+        "local_sha": ref.local_sha, "remote_sha": ref.remote_sha,
+        "is_new": ref.is_new, "is_deletion": ref.is_deletion,
+        "is_tag": ref.is_tag,
+        "causes": [], "checks": [], "notes": [], "disclosures": [],
+        "verdict": "allow", "source": "fresh",
+    }
+
+    def block(key: str, message: str, *, affected: str | None = None,
+              repro: str | None = None) -> None:
+        result["verdict"] = "block"
+        result["causes"].append(
+            _cause(key, message, affected=affected,
+                   elapsed_s=round(time.monotonic() - started, 3), repro=repro))
+
+    if ref.is_deletion:
+        result["notes"].append(
+            f"{ref.local_ref}: ref deletion — no candidate code to test; "
+            "confirm the deletion is intentional")
+        return result
+
+    # 1. Base resolution (offline; blocks with recovery guidance).
+    base = resolve_base(repo, ref, integration_base=options.integration_base)
+    result["base"] = {"kind": base.kind, "sha": base.sha, "scope": base.scope,
+                      "notes": base.notes}
+    for note in base.notes:
+        result["notes"].append(note)
+    if base.blocking:
+        for message in base.errors:
+            key = ("missing-history" if "not present locally" in message
+                   else "diverged-base" if message.startswith("divergent-base")
+                   else "unknown-integration-base" if "integration base" in message
+                   else "base-ambiguous")
+            block(key, message,
+                  repro=f"git fetch {ref.remote_name or 'origin'}")
+        return result
+
+    # 2. Static inspection of the candidate as data (trusted side).
+    static = _static_checks(repo, options.inventory)
+    result["static"] = static
+    if static.get("workflows") is not None and not static["workflows"]["ok"]:
+        for message in static["workflows"]["errors"]:
+            block("workflow-invalid", message,
+                  repro="python scripts/ci_preflight.py validate-ci")
+    if static.get("drift") is not None and not static["drift"]["ok"]:
+        drift = static["drift"]
+        detail = "; ".join(
+            drift.get("missing_jobs", []) + drift.get("missing_steps_flat", []))
+        block("workflow-drift",
+              f"workflow drifted from the reviewed inventory: {detail}",
+              repro="python scripts/pre_push_check.py inventory")
+    if result["verdict"] == "block":
+        return result
+
+    # 3. Diff classification (read-only): direct push vs PR merge-base.
+    changes = classify_diff(repo, base.sha or ref.local_sha, ref.local_sha)
+    result["diff"] = {
+        "scope": base.scope,
+        "base": base.sha,
+        "head": ref.local_sha,
+        "changed": changes.changed,
+        "added": changes.added,
+        "modified": changes.modified,
+        "deleted": changes.deleted,
+        "renamed": [list(pair) for pair in changes.renamed],
+    }
+
+    if options.skip_candidate:
+        result["notes"].append("--skip-candidate: static checks only")
+        return result
+
+    # 4. Disposable snapshot of the candidate commit.
+    try:
+        snapshot = create_snapshot(repo, ref.local_sha, workdir)
+    except RuntimeError as exc:
+        block("snapshot-failed", str(exc),
+              repro=f"git rev-parse --verify {ref.local_sha}")
+        return result
+    result["snapshot"] = str(snapshot)
+    try:
+        # 5. Selection (failed discovery blocks; never zero tests).
+        commands, disclosures = select_candidate_commands(
+            snapshot, changes)
+        result["disclosures"] = disclosures
+        for disclosure in disclosures:
+            if "discovery failed" in disclosure:
+                block("discovery-failed", disclosure,
+                      repro="python -m pytest --collect-only -q")
+        if result["verdict"] == "block":
+            return result
+        result["planned_commands"] = [list(c["argv"]) for c in commands]
+
+        # 6. Cache lookup (successful deterministic checks only).
+        binding = build_binding(repo, ref, base, changes, commands, snapshot)
+        key = CacheStore.build_key(binding)
+        result["cache_key"] = key
+        entry = cache.get(key) if cache is not None else None
+        if entry is not None:
+            result["source"] = "cache"
+            result["checks"] = entry["result"].get("checks", [])
+            result["notes"].append(
+                "reused a matching successful deterministic result; "
+                "failures and timing results are never reused")
+            return result
+
+        # 7. Run candidate commands only inside the enforced boundary.
+        if commands:
+            if not probe.available:
+                block("isolation-unavailable",
+                      "required isolation is unavailable; candidate execution "
+                      "is blocked (fail-safe): " + "; ".join(probe.reasons),
+                      repro="python scripts/pre_push_check.py selftest")
+                return result
+            env = scrubbed_env(workdir / "sandbox-env")
+            env["PYTHONPATH"] = str(snapshot)
+            spent = 0.0
+            for command in commands:
+                if spent >= options.budget_s:
+                    block("budget-exceeded",
+                          f"total check budget ({options.budget_s}s) exhausted; "
+                          "remaining coverage is deferred, not dropped",
+                          affected=command["name"])
+                    break
+                outcome = run_isolated(
+                    command["argv"], snapshot, timeout_s=options.timeout_s,
+                    env=env, probe=probe)
+                outcome["name"] = command["name"]
+                result["checks"].append(sanitize_result(outcome))
+                spent += outcome.get("elapsed_s", 0.0)
+                if not outcome["ok"]:
+                    diagnostic = outcome.get("diagnostic") or _first_error_line(
+                        outcome.get("stderr", "")) or _first_error_line(
+                        outcome.get("stdout", ""))
+                    block("candidate-check-failed",
+                          f"{command['name']}: {diagnostic or 'failed'}",
+                          affected=command["name"],
+                          repro=" ".join(_quote(arg) for arg in command["argv"]))
+        if result["verdict"] == "block":
+            return result
+
+        # 8. Cache the success (deterministic commands only).
+        cacheable = all(command.get("cacheable", True) for command in commands)
+        if cache is not None and cacheable:
+            cache.put(key, binding, {"checks": result["checks"]})
+        return result
+    finally:
+        if not options.keep_snapshots:
+            remove_snapshot(snapshot)
+
+
+def _first_error_line(text: str) -> str:
+    for line in (text or "").splitlines():
+        stripped = line.strip()
+        if stripped and ("error" in stripped.lower() or "failed" in stripped.lower()
+                         or "assert" in stripped.lower()):
+            return sanitize_text(stripped, 300)
+    lines = [line for line in (text or "").splitlines() if line.strip()]
+    return sanitize_text(lines[-1] if lines else "", 300)
+
+
+def _quote(arg: str) -> str:
+    if re.search(r"[\s'\"]", arg):
+        return "'" + arg.replace("'", "'\\''") + "'"
+    return arg
+
+
+def revalidate(repo: Path, refs: Sequence[RefUpdate]) -> list[dict[str, Any]]:
+    """Re-check outgoing SHAs and bases immediately before allowing a push."""
+    findings: list[dict[str, Any]] = []
+    for ref in refs:
+        if ref.is_deletion:
+            continue
+        current = rev_parse(repo, ref.local_ref)
+        entry = {"local_ref": ref.local_ref, "expected": ref.local_sha,
+                 "actual": current, "ok": current == ref.local_sha}
+        if not ref.is_new:
+            entry["base_ok"] = commit_exists(repo, ref.remote_sha)
+            entry["ok"] = entry["ok"] and entry["base_ok"]
+        findings.append(entry)
+    return findings
+
+
+def check_refs(repo: str | Path, refs: Sequence[RefUpdate],
+               options: CheckOptions | None = None) -> dict[str, Any]:
+    """Full pre-push check for every outgoing ref; returns the JSON report."""
+    options = options or CheckOptions()
+    started = time.monotonic()
+    repo = Path(repo).resolve()
+    probe = options.probe or probe_isolation()
+    cache = CacheStore(options.cache_dir) if options.cache_dir else None
+    workdir = Path(options.work_dir or
+                   tempfile.mkdtemp(prefix="pedacito-prepush-"))
+    workdir.mkdir(parents=True, exist_ok=True)
+    report: dict[str, Any] = {
+        "schema": ENGINE_SCHEMA, "root": str(repo),
+        "refs": [], "verdict": "allow", "elapsed_s": 0,
+        "isolation": {"mechanism": probe.mechanism,
+                      "reasons": list(probe.reasons)},
+        "notes": [],
+    }
+    hits = misses = 0
+    for ref in refs:
+        ref_result = check_one_ref(repo, ref, options, workdir=workdir,
+                                   cache=cache, probe=probe)
+        report["refs"].append(ref_result)
+        if ref_result.get("source") == "cache":
+            hits += 1
+        else:
+            misses += 1
+        if ref_result["verdict"] != "allow":
+            report["verdict"] = "block"
+    # Revalidate immediately before the final verdict.
+    findings = revalidate(repo, refs)
+    report["revalidation"] = findings
+    for finding in findings:
+        if not finding["ok"]:
+            report["verdict"] = "block"
+            report["refs"].append({
+                "local_ref": finding["local_ref"], "verdict": "block",
+                "causes": [_cause(
+                    "revalidation-mismatch",
+                    f"{finding['local_ref']} moved or its base vanished during "
+                    f"the check (expected {finding['expected'][:12]}, "
+                    f"actual {(finding['actual'] or 'gone')[:12]}); push "
+                    "re-checked against a stale state",
+                    repro=f"git rev-parse --verify {finding['local_ref']}")],
+                "checks": [], "notes": [], "disclosures": [], "source": "fresh",
+            })
+    report["cache"] = {"hits": hits, "misses": misses,
+                       "entries": len(cache) if cache else None}
+    report["elapsed_s"] = round(time.monotonic() - started, 3)
+    report["summary"] = render_summary(report)
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Workflow drift detection
+# ---------------------------------------------------------------------------
+
+def detect_workflow_drift(root: str | Path,
+                          inventory: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Compare workflow files against the reviewed expected inventory.
+
+    Reports deleted jobs, unexpected jobs, missing/renamed steps, newly
+    ignored steps (continue-on-error) and disabled steps (literal
+    ``if: false``). Matrix python-version gaps are reported for the test job.
+    """
+    inventory = inventory or EXPECTED_WORKFLOW_INVENTORY
+    root = Path(root)
+    report: dict[str, Any] = {"ok": True, "missing_jobs": [], "extra_jobs": [],
+                              "missing_steps": {}, "missing_steps_flat": [],
+                              "ignored_steps": [], "disabled_steps": [],
+                              "matrix_gaps": [], "errors": []}
+    workflow_rel = inventory.get("workflow", ci_preflight.CI_WORKFLOW)
+    path = root / workflow_rel
+    if not path.is_file():
+        report["ok"] = False
+        report["errors"].append(f"{workflow_rel}: missing")
+        return report
+    try:
+        data = ci_preflight.load_workflow(path)
+    except ci_preflight.WorkflowError as exc:
+        report["ok"] = False
+        report["errors"].append(f"{workflow_rel}: {exc}")
+        return report
+    jobs = data.get("jobs") or {}
+    expected_jobs = inventory.get("jobs") or {}
+    for job in sorted(set(expected_jobs) - set(jobs)):
+        report["missing_jobs"].append(job)
+    for job in sorted(set(jobs) - set(expected_jobs)):
+        report["extra_jobs"].append(job)
+    for job, expected in expected_jobs.items():
+        if job not in jobs:
+            continue
+        observed_steps = [step.get("name") for step in jobs[job].get("steps", [])
+                          if isinstance(step, dict) and step.get("name")]
+        expected_steps = expected.get("steps", [])
+        missing = [name for name in expected_steps if name not in observed_steps]
+        if missing:
+            report["missing_steps"][job] = missing
+            report["missing_steps_flat"].extend(f"{job}:{name}" for name in missing)
+        expected_ignored = set(expected.get("ignored_steps", []))
+        for step in jobs[job].get("steps", []):
+            if not isinstance(step, dict):
+                continue
+            name = step.get("name")
+            qualified = f"{job}:{name}"
+            if name in expected_ignored or qualified in expected_ignored:
+                continue
+            if step.get("continue-on-error"):
+                report["ignored_steps"].append(qualified)
+            condition = str(step.get("if", "")).strip().lower()
+            if condition == "false":
+                report["disabled_steps"].append(qualified)
+    expected_versions = (expected_jobs.get("test") or {}).get("python_versions")
+    if expected_versions and "test" in jobs:
+        observed: set[str] = set()
+        matrix = jobs["test"].get("strategy", {}).get("matrix", {}) or {}
+        versions = matrix.get("python-version") or []
+        observed.update(str(v).strip('"') for v in versions
+                        if isinstance(v, (str, int, float)))
+        for include in matrix.get("include", []) or []:
+            if isinstance(include, dict) and include.get("python-version"):
+                observed.add(str(include["python-version"]).strip('"'))
+        gaps = [v for v in expected_versions if v not in observed]
+        if gaps:
+            report["matrix_gaps"] = gaps
+    report["ok"] = not (report["missing_jobs"] or report["extra_jobs"]
+                        or report["missing_steps_flat"] or report["ignored_steps"]
+                        or report["disabled_steps"] or report["matrix_gaps"]
+                        or report["errors"])
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Release-merge rehearsal
+# ---------------------------------------------------------------------------
+
+def default_prereq_probe(module: str) -> bool:
+    """Trusted-side check that a tool module is importable (no installs)."""
+    try:
+        import importlib.util
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def find_interpreters() -> list[str]:
+    """Supported interpreters present on this machine (compatibility probes)."""
+    found: list[str] = []
+    for version in ("3.11", "3.12", "3.13", "3.14"):
+        for name in (f"python{version}", "python3"):
+            path = shutil.which(name)
+            if not path:
+                continue
+            proc = subprocess.run([path, "--version"], capture_output=True,
+                                  text=True, timeout=15, check=False)
+            if proc.returncode == 0 and version in (proc.stdout + proc.stderr):
+                if path not in found:
+                    found.append(path)
+                break
+    return found
+
+
+RELEASE_REHEARSAL_ITEMS: list[dict[str, Any]] = [
+    {"id": "full-tree-ruff", "kind": "sandbox", "required": True,
+     "prereq": "ruff",
+     "argv": [sys.executable, "-m", "ruff", "check", "pedacito/", "tests/", "scripts/"]},
+    {"id": "workflow-validation", "kind": "static", "required": True},
+    {"id": "shard-manifest", "kind": "static", "required": True},
+    {"id": "workflow-drift", "kind": "static", "required": True},
+    {"id": "quality-gates-full", "kind": "sandbox", "required": True,
+     "prereq": "pytest",
+     "argv": [sys.executable, "scripts/quality_gate.py", "--all", "--multiplier", "2.0"]},
+    {"id": "compatibility-probes", "kind": "sandbox", "required": True,
+     "prereq": "pytest"},
+    {"id": "clean-dist-build", "kind": "sandbox", "required": True,
+     "prereq": "build",
+     "argv": [sys.executable, "-m", "build"]},
+    {"id": "twine-check", "kind": "sandbox", "required": True,
+     "prereq": "twine",
+     "argv": [sys.executable, "-m", "twine", "check", "dist/*"]},
+    {"id": "wheel-smoke-isolated", "kind": "sandbox", "required": True,
+     "prereq": "pip"},
+    {"id": "full-pytest-final-gate", "kind": "deferred", "required": False,
+     "note": "reserved for the final release gate; reuse matching final-gate "
+             "evidence instead of rerunning per work package"},
+    {"id": "github-matrix", "kind": "remote-pending", "required": False,
+     "note": "mandatory on the pushed SHA; runs only after the push"},
+    {"id": "pip-audit", "kind": "remote-pending", "required": False,
+     "note": "needs network and explicit authorization; freshness recorded "
+             "separately, never cached"},
+]
+
+
+def build_rehearsal_plan(root: str | Path, merge_sha: str | None = None,
+                         *, probes: Callable[[str], bool] | None = None,
+                         inventory: Mapping[str, Any] | None = None,
+                         options: CheckOptions | None = None) -> dict[str, Any]:
+    """Build the release-merge rehearsal plan for an intended merge commit.
+
+    A missing required local prerequisite blocks the rehearsal; genuinely
+    remote-only checks are listed as pending. Plan building never executes
+    candidate code.
+    """
+    probes = probes or default_prereq_probe
+    options = options or CheckOptions()
+    root = Path(root).resolve()
+    plan: dict[str, Any] = {
+        "schema": ENGINE_SCHEMA, "root": str(root), "merge_sha": merge_sha,
+        "items": [], "blocked": False, "pending_remote": [], "notes": [],
+    }
+    if merge_sha:
+        if not commit_exists(root, merge_sha):
+            plan["notes"].append(
+                f"merge SHA {merge_sha[:12]} is not present locally; create the "
+                "intended merge first (git merge --no-ff <release-branch>)")
+            plan["blocked"] = True
+        else:
+            parents = git(root, "rev-list", "--parents", "-n", "1", merge_sha)
+            parent_count = len(parents.stdout.split()) - 1 if parents.returncode == 0 else 0
+            if parent_count < 2:
+                plan["notes"].append(
+                    f"{merge_sha[:12]} is not a merge commit; rehearsing a "
+                    "single-commit tip (release merges are expected)")
+            if parent_count >= 1:
+                try:
+                    changes = classify_diff(root, f"{merge_sha}^1", merge_sha)
+                    plan["changed_vs_first_parent"] = changes.changed
+                except RuntimeError as exc:
+                    plan["notes"].append(f"merge diff unavailable: {exc}")
+    probe_result = probe_isolation() if options.probe is None else options.probe
+    if not probe_result.available:
+        plan["notes"].append(
+            "isolation unavailable: sandboxed rehearsal items are blocked "
+            "('python scripts/pre_push_check.py selftest')")
+    for item in RELEASE_REHEARSAL_ITEMS:
+        entry = dict(item)
+        if entry["kind"] == "sandbox":
+            if not probe_result.available:
+                entry["status"] = "blocked-isolation"
+            elif not probes(entry.get("prereq", "")):
+                entry["status"] = "blocked-missing-prereq"
+                entry["prereq_missing"] = entry.get("prereq")
+            else:
+                entry["status"] = "ready"
+            if entry["required"] and entry["status"].startswith("blocked"):
+                plan["blocked"] = True
+        elif entry["kind"] == "static":
+            entry["status"] = "ready"
+        elif entry["kind"] == "remote-pending":
+            entry["status"] = "pending-remote"
+            plan["pending_remote"].append(entry["id"])
+        else:
+            entry["status"] = "deferred"
+        plan["items"].append(entry)
+    plan["interpreters"] = find_interpreters()
+    return plan
+
+
+def run_rehearsal(plan: Mapping[str, Any], root: str | Path,
+                  options: CheckOptions | None = None) -> dict[str, Any]:
+    """Execute the ready static and sandboxed rehearsal items.
+
+    Static items run trusted-side (read-only); sandboxed items run only
+    inside the enforced boundary on a disposable snapshot of the merge SHA.
+    """
+    options = options or CheckOptions()
+    root = Path(root).resolve()
+    probe = options.probe or probe_isolation()
+    executed: list[dict[str, Any]] = []
+    ok = not plan.get("blocked", False)
+    snapshot: Path | None = None
+    workdir = Path(options.work_dir or tempfile.mkdtemp(prefix="pedacito-rehearse-"))
+    workdir.mkdir(parents=True, exist_ok=True)
+    merge_sha = plan.get("merge_sha")
+    try:
+        if merge_sha and commit_exists(root, merge_sha):
+            snapshot = create_snapshot(root, merge_sha, workdir)
+        for item in plan.get("items", []):
+            if item.get("status") != "ready":
+                continue
+            started = time.monotonic()
+            entry = {"id": item["id"], "kind": item["kind"]}
+            if item["kind"] == "static":
+                if item["id"] == "workflow-validation":
+                    outcome = {"ok": ci_preflight.validate_workflows(root)["ok"],
+                               "detail": ""}
+                elif item["id"] == "shard-manifest":
+                    manifest = ci_preflight.shard_manifest(root)
+                    outcome = {"ok": manifest["ok"],
+                               "detail": "; ".join(manifest["errors"])}
+                elif item["id"] == "workflow-drift":
+                    drift = detect_workflow_drift(root, options.inventory)
+                    outcome = {"ok": drift["ok"], "detail": json.dumps(
+                        {k: v for k, v in drift.items() if v and k != "ok"},
+                        default=str)}
+                else:
+                    outcome = {"ok": False, "detail": "unknown static item"}
+            else:
+                if snapshot is None:
+                    outcome = {"ok": False,
+                               "detail": "no snapshot of the merge SHA"}
+                elif item["id"] == "compatibility-probes":
+                    outcome = _run_compatibility_probes(snapshot, probe, options)
+                elif item["id"] == "wheel-smoke-isolated":
+                    outcome = _run_wheel_smoke(snapshot, workdir, probe, options)
+                else:
+                    argv = _expand_argv(item.get("argv", []), snapshot)
+                    env = scrubbed_env(workdir / "sandbox-env")
+                    env["PYTHONPATH"] = str(snapshot)
+                    outcome = run_isolated(argv, snapshot,
+                                           timeout_s=options.timeout_s,
+                                           env=env, probe=probe)
+            entry.update(outcome)
+            entry["elapsed_s"] = round(time.monotonic() - started, 3)
+            entry = sanitize_result(entry)
+            executed.append(entry)
+            if item.get("required") and not outcome.get("ok"):
+                ok = False
+        return {"schema": ENGINE_SCHEMA, "ok": ok, "executed": executed,
+                "pending_remote": plan.get("pending_remote", []),
+                "notes": plan.get("notes", [])}
+    finally:
+        if snapshot is not None and not options.keep_snapshots:
+            remove_snapshot(snapshot)
+
+
+def _expand_argv(argv: Sequence[str], snapshot: Path) -> list[str]:
+    """Expand shell-style glob arguments against the snapshot directory."""
+    import glob as globlib
+    expanded: list[str] = []
+    for arg in argv:
+        if "*" in arg or "?" in arg:
+            matches = sorted(globlib.glob(str(snapshot / arg)))
+            expanded.extend(matches if matches else [arg])
+        else:
+            expanded.append(arg)
+    return expanded
+
+
+def _run_wheel_smoke(snapshot: Path, workdir: Path, probe: IsolationProbe,
+                     options: CheckOptions) -> dict[str, Any]:
+    """Install the freshly built wheel into an isolated target (no deps, no
+    network) and prove the installed package imports outside the checkout."""
+    wheels = sorted((snapshot / "dist").glob("*.whl")) if (snapshot / "dist").is_dir() else []
+    if not wheels:
+        return {"ok": False, "detail": "no wheel found in dist/ (build first)"}
+    target = workdir / "wheel-target"
+    shutil.rmtree(target, ignore_errors=True)
+    install = run_isolated(
+        [sys.executable, "-m", "pip", "install", "--no-deps", "--quiet",
+         "--target", str(target), str(wheels[0])],
+        workdir, timeout_s=options.timeout_s,
+        env=scrubbed_env(workdir / "sandbox-env"), probe=probe)
+    if not install["ok"]:
+        return install
+    smoke = run_isolated(
+        [sys.executable, "-c",
+         "import pedacito; print(pedacito.__version__)"],
+        workdir, timeout_s=60,
+        env=scrubbed_env(workdir / "sandbox-env",
+                         extra={"PYTHONPATH": str(target)}),
+        probe=probe)
+    smoke["wheel"] = wheels[0].name
+    return smoke
+
+
+def _run_compatibility_probes(snapshot: Path, probe: IsolationProbe,
+                              options: CheckOptions) -> dict[str, Any]:
+    """Tiny import probe on each available supported interpreter."""
+    probe_code = ("import sys; sys.path.insert(0, %r); "
+                  "import pedacito; print(pedacito.__version__)")
+    results = []
+    ok = True
+    for interpreter in find_interpreters():
+        argv = [interpreter, "-c", probe_code % str(snapshot)]
+        outcome = run_isolated(argv, snapshot, timeout_s=60,
+                               env=scrubbed_env(snapshot), probe=probe)
+        outcome["interpreter"] = interpreter
+        results.append(sanitize_result(outcome))
+        ok = ok and outcome["ok"]
+    return {"ok": ok, "detail": json.dumps(results, default=str)}
+
+
+# ---------------------------------------------------------------------------
+# Chained hook template (never installed by this module)
+# ---------------------------------------------------------------------------
+
+HOOK_TEMPLATE = """#!/bin/sh
+# Pedacito pre-push hook (WP-9622) — generated by:
+#   python scripts/pre_push_check.py hook-template
+#
+# Owner opt-in, per repository:
+#   1. If a pre-push hook already exists, move it aside first:
+#        mv .git/hooks/pre-push .git/hooks/pre-push.local
+#      (in linked worktrees use the common git dir from
+#       `git rev-parse --git-common-dir`)
+#   2. Save this script as <git-dir>/hooks/pre-push and chmod +x it.
+#
+# The chained hook forwards the original ref input byte-intact to the previous
+# hook (if any) and then to the Pedacito check; the push is blocked if either
+# one fails. This file is never installed automatically.
+set -u
+gitdir=$(git rev-parse --git-common-dir 2>/dev/null) || exit 2
+case "$gitdir" in
+  /*) : ;;
+  *) gitdir="$(pwd)/$gitdir" ;;
+esac
+input_file=$(mktemp) || exit 2
+cat > "$input_file"
+rc=0
+prev="$gitdir/hooks/pre-push.local"
+if [ -x "$prev" ]; then
+  "$prev" "$@" < "$input_file" || rc=1
+fi
+__PYTHON__ __ENGINE__ check --stdin-file "$input_file" --remote-name "${1:-}" --remote-url "${2:-}" || rc=1
+rm -f "$input_file"
+exit $rc
+"""
+
+
+def hook_template(engine_path: str | None = None,
+                  python: str | None = None) -> str:
+    return (HOOK_TEMPLATE
+            .replace("__PYTHON__", python or sys.executable)
+            .replace("__ENGINE__", str(engine_path or Path(__file__).resolve())))
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def _add_root(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--root", default=".",
+                        help="repository to inspect (default: current directory)")
+
+
+def _add_common(parser: argparse.ArgumentParser) -> None:
+    _add_root(parser)
+    parser.add_argument("--json", action="store_true", help="emit JSON only")
+    parser.add_argument("--cache-dir", default=None,
+                        help="directory for the deterministic result cache")
+    parser.add_argument("--work-dir", default=None,
+                        help="directory for disposable snapshots (default: temp)")
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S,
+                        help="per-command timeout seconds")
+    parser.add_argument("--budget", type=int, default=DEFAULT_BUDGET_S,
+                        help="total check budget seconds")
+    parser.add_argument("--inventory", default=None,
+                        help="expected workflow inventory JSON file")
+
+
+def _load_inventory(path: str | None) -> Mapping[str, Any] | None:
+    if not path:
+        return None
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("inventory must be a JSON object")
+    return data
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    check = sub.add_parser(
+        "check", help="check outgoing refs (pre-push stdin or --ref args)")
+    _add_common(check)
+    check.add_argument("--stdin", action="store_true",
+                       help="read pre-push ref lines from stdin")
+    check.add_argument("--stdin-file", default=None,
+                       help="read pre-push ref lines from a file")
+    check.add_argument("--ref", action="append", default=[],
+                       metavar="LOCAL_REF LOCAL_SHA REMOTE_REF REMOTE_SHA",
+                       help="explicit ref update (repeatable)")
+    check.add_argument("--remote-name", default=None)
+    check.add_argument("--remote-url", default=None)
+    check.add_argument("--integration-base", default=None,
+                       help="verified integration base SHA for new branches")
+    check.add_argument("--skip-candidate", action="store_true",
+                       help="static checks only; never run candidate code")
+
+    sub.add_parser("selftest", help="verify the isolation boundary")
+
+    inventory = sub.add_parser(
+        "inventory", help="detect workflow drift against the expected inventory")
+    _add_root(inventory)
+    inventory.add_argument("--json", action="store_true")
+    inventory.add_argument("--inventory", default=None)
+
+    rehearse = sub.add_parser(
+        "rehearse", help="release-merge rehearsal plan (and optional run)")
+    _add_common(rehearse)
+    rehearse.add_argument("--merge-sha", default=None,
+                          help="the intended local merge commit")
+    rehearse.add_argument("--plan-only", action="store_true",
+                          help="build the plan without executing anything")
+
+    hook = sub.add_parser(
+        "hook-template", help="print a chained pre-push hook (does not install)")
+    hook.add_argument("--engine", default=str(Path(__file__).resolve()))
+    hook.add_argument("--python", default=sys.executable)
+    return parser
+
+
+def _parse_ref_args(refs: Sequence[str], remote_name: str | None,
+                    remote_url: str | None) -> list[RefUpdate]:
+    parsed: list[RefUpdate] = []
+    for raw in refs:
+        parts = raw.split()
+        if len(parts) != 4:
+            raise ValueError(
+                f"--ref expects 4 fields (local_ref local_sha remote_ref "
+                f"remote_sha), got {len(parts)}: {raw!r}")
+        parsed.append(RefUpdate(*parts, remote_name=remote_name,
+                                remote_url=remote_url))
+    return parsed
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        inventory = _load_inventory(getattr(args, "inventory", None))
+    except (OSError, ValueError) as exc:
+        print(f"error: inventory: {exc}", file=sys.stderr)
+        return 2
+
+    if args.command == "hook-template":
+        print(hook_template(engine_path=args.engine, python=args.python))
+        return 0
+
+    if args.command == "selftest":
+        outcome = selftest()
+        print(json.dumps(outcome, indent=2, ensure_ascii=False, default=str))
+        return 0 if outcome["ok"] else 1
+
+    if args.command == "inventory":
+        drift = detect_workflow_drift(args.root, inventory)
+        if args.json:
+            print(json.dumps(drift, indent=2, ensure_ascii=False, default=str))
+        else:
+            print("workflow drift: " + ("none detected" if drift["ok"]
+                                        else "DETECTED"))
+            for key in ("missing_jobs", "extra_jobs", "missing_steps_flat",
+                        "ignored_steps", "disabled_steps", "matrix_gaps", "errors"):
+                for item in drift.get(key, []):
+                    print(f"  {key}: {item}")
+        return 0 if drift["ok"] else 1
+
+    if args.command == "rehearse":
+        options = CheckOptions(
+            timeout_s=args.timeout, budget_s=args.budget,
+            cache_dir=args.cache_dir, work_dir=args.work_dir,
+            inventory=inventory)
+        plan = build_rehearsal_plan(args.root, args.merge_sha,
+                                    inventory=inventory, options=options)
+        if args.plan_only:
+            report = {"schema": ENGINE_SCHEMA, "plan": plan}
+        else:
+            report = {"schema": ENGINE_SCHEMA, "plan": plan,
+                      "run": run_rehearsal(plan, args.root, options)}
+        if args.json:
+            print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
+        else:
+            print(f"rehearsal plan: {'BLOCKED' if plan['blocked'] else 'ready'}")
+            for item in plan["items"]:
+                print(f"  [{item['status']}] {item['id']} ({item['kind']})")
+            for note in plan["notes"]:
+                print(f"  note: {note}")
+            run = report.get("run")
+            if run:
+                print(f"rehearsal run: {'PASS' if run['ok'] else 'FAIL'}")
+                for entry in run["executed"]:
+                    print(f"  [{'ok' if entry.get('ok') else 'FAIL'}] {entry['id']}")
+        blocked = plan["blocked"] or not report.get("run", {"ok": True})["ok"]
+        return 1 if blocked else 0
+
+    if args.command == "check":
+        refs: list[RefUpdate] = []
+        try:
+            if args.stdin:
+                refs.extend(parse_pre_push_stdin(sys.stdin.read()))
+            if args.stdin_file:
+                refs.extend(parse_pre_push_stdin(
+                    Path(args.stdin_file).read_text(encoding="utf-8")))
+            refs.extend(_parse_ref_args(args.ref, args.remote_name, args.remote_url))
+        except (OSError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if not refs:
+            print("error: no refs given (use --stdin, --stdin-file or --ref)",
+                  file=sys.stderr)
+            return 2
+        # Attach remote name/url to refs parsed from stdin as well.
+        refs = [RefUpdate(r.local_ref, r.local_sha, r.remote_ref, r.remote_sha,
+                          remote_name=args.remote_name, remote_url=args.remote_url)
+                for r in refs]
+        options = CheckOptions(
+            timeout_s=args.timeout, budget_s=args.budget,
+            cache_dir=args.cache_dir, work_dir=args.work_dir,
+            inventory=inventory, integration_base=args.integration_base,
+            skip_candidate=args.skip_candidate)
+        report = check_refs(args.root, refs, options)
+        if args.json:
+            print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
+        else:
+            for line in report["summary"]:
+                print(line)
+        return 0 if report["verdict"] == "allow" else 1
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
