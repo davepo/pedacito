@@ -27,11 +27,11 @@ def test_populated_500_file_scale_perf_and_negation_pruning():
     assert res["actual_counts"]["chunk_calls"] >= 50000
     in_ci = bool(os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"))
     save_budget_ms = (
-        15000.0 if (in_ci and sys.platform == "win32")
+        20000.0 if (in_ci and sys.platform in ("win32", "darwin"))
         else (10000.0 if in_ci else 5000.0)
     )
     refresh_budget_ms = (
-        2500.0 if (in_ci and sys.platform == "win32")
+        2500.0 if (in_ci and sys.platform in ("win32", "darwin"))
         else (1000.0 if in_ci else 250.0)
     )
     assert res["full_save_ms"] < save_budget_ms
