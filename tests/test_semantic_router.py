@@ -137,12 +137,19 @@ def test_cold_import_never_pulls_model2vec_or_numpy():
 
 
 def test_router_available_never_imports_packages():
-    assert "model2vec" not in sys.modules
-    assert "numpy" not in sys.modules
-    result = router_available()
-    assert isinstance(result, bool)
-    assert "model2vec" not in sys.modules
-    assert "numpy" not in sys.modules
+    # Run in a fresh interpreter so earlier tests in the same xdist worker
+    # cannot pollute sys.modules; the assertion itself stays strict.
+    code = (
+        "import sys\n"
+        "import pedacito.semantic_router as semantic_router\n"
+        "assert 'model2vec' not in sys.modules, 'model2vec already imported'\n"
+        "assert 'numpy' not in sys.modules, 'numpy already imported'\n"
+        "result = semantic_router.router_available()\n"
+        "assert isinstance(result, bool), f'expected bool, got {type(result)!r}'\n"
+        "assert 'model2vec' not in sys.modules, 'model2vec leaked into sys.modules'\n"
+        "assert 'numpy' not in sys.modules, 'numpy leaked into sys.modules'\n"
+    )
+    subprocess.run([sys.executable, "-c", code], cwd=str(ROOT), check=True)
 
 
 def test_router_available_tracks_find_spec(monkeypatch):
