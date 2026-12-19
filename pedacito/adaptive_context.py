@@ -448,12 +448,10 @@ def _looks_hosted(candidate: dict) -> bool:
         return True
     if candidate.get("local") is False:
         return True
-    if _looks_hosted_provider(candidate):
-        return True
     url = _norm_str(candidate.get("base_url") or candidate.get("endpoint"))
-    if not url:
-        return False
-    return not _endpoint_is_local_url(url)
+    if url:
+        return not _endpoint_is_local_url(url)
+    return _looks_hosted_provider(candidate)
 
 
 def authorize_profile(
@@ -1969,9 +1967,9 @@ class AdaptiveContextSession:
             self.capabilities = capability
         if edit_capability is not None:
             self.edit_capability = edit_capability
-        if overrides is not None:
-            merged_explicit = resolve_adaptive_overrides(self.cfg, overrides)
-            self.overrides = {**self.overrides, **merged_explicit}
+        if isinstance(overrides, dict):
+            self.overrides = resolve_adaptive_overrides(
+                self.cfg, {**self.overrides, **overrides})
         self.repair_attempts += 1
         self.failure_count += 1
         failure_targets = self._targets_from(targets, detail)
@@ -1981,8 +1979,7 @@ class AdaptiveContextSession:
                                              candidates)
             self.focused = False
             self.phase = "expanded"
-            manual_ov = dict(resolve_adaptive_overrides(self.cfg, overrides))
-            merged_ov = {**manual_ov, **self.overrides}
+            merged_ov = resolve_adaptive_overrides(self.cfg, self.overrides)
             prof = task_profile(self.task)
             baseline = _norm_str(
                 merged_ov.get("baseline_edit_method")

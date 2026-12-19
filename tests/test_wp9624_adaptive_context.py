@@ -935,3 +935,71 @@ def test_dropped_kwargs_and_override_preservation():
     assert kept["reasoning"]["thinking_level"] == "off"
     assert kept["reasoning"]["override"] is True
     assert kept_session.overrides == {"thinking_level": "off"}
+
+    # cfg.capability_overrides must never clobber explicit __init__ overrides
+    # when observe_failure receives partial overrides.
+    cfg_with_ov = _cfg(capability_overrides={"thinking_level": "on"})
+    clobber_session = ac.AdaptiveContextSession(
+        cfg_with_ov, task="fix pricing.py", capabilities=capabilities,
+        overrides={"thinking_level": "off"})
+    res = clobber_session.observe_failure(
+        "anchor_failure", "pricing.py mismatch",
+        overrides={"edit_method": "exact_anchor"})
+    assert res["kind"] == "adapt_local"
+    assert res["reasoning"]["thinking_level"] == "off"
+    assert res["reasoning"]["override"] is True
+    assert res["edit_method"]["method"] == "exact_anchor"
+    assert clobber_session.overrides["thinking_level"] == "off"
+    assert clobber_session.overrides["edit_method"] == "exact_anchor"
+
+
+def test_looks_hosted_url_precedence_and_loopback_local_models():
+    cfg = _cfg()
+    # Explicit hosted flags always win, even on loopback URLs.
+    for explicit in (
+        {"name": "p1", "model": "qwen3:14b", "tier": "hosted",
+         "base_url": "http://127.0.0.1:8080/v1"},
+        {"name": "p2", "model": "qwen3:14b", "hosted": True,
+         "base_url": "http://localhost:11434/v1"},
+        {"name": "p3", "model": "qwen3:14b", "local": False,
+         "endpoint": "http://127.0.0.1:8080/v1"},
+    ):
+        assert ac._looks_hosted(explicit) is True, explicit
+        dec = ac.authorize_profile(explicit, cfg)
+        assert dec["hosted"] is True and dec["authorized"] is False
+
+    # Local loopback endpoints classify as local even when model/provider
+    # strings contain vendor/hub tokens.
+    local_loopback_cases = (
+        {"name": "ds-local", "model": "deepseek-r1:32b",
+         "base_url": "http://127.0.0.1:11434/v1"},
+        {"name": "ms-local", "model": "mistral-small:24b",
+         "base_url": "http://localhost:8080/v1"},
+        {"name": "hf-local", "model": "hf.co/unsloth/Qwen3-32B-GGUF",
+         "base_url": "http://127.0.0.1:11434/v1"},
+        {"name": "gm-local", "model": "google/gemma-3-27b",
+         "base_url": "http://localhost:8080/v1"},
+        {"name": "oa-compat", "provider": "openai_compat", "model": "qwen3:32b",
+         "base_url": "http://127.0.0.1:8080/v1"},
+    )
+    for cand in local_loopback_cases:
+        assert ac._looks_hosted(cand) is False, cand
+        dec = ac.authorize_profile(cand, cfg)
+        assert dec["hosted"] is False and dec["authorized"] is True, cand
+
+    # Without base_url/endpoint, provider/model fallback heuristic flags hosted.
+    for no_url in (
+        {"name": "cloud-ds", "model": "deepseek-r1:32b"},
+        {"name": "cloud-oa", "provider": "openai", "model": "gpt-4o"},
+        {"name": "cloud-gm", "model": "google/gemma-3-27b"},
+    ):
+        assert ac._looks_hosted(no_url) is True, no_url
+        dec = ac.authorize_profile(no_url, cfg)
+        assert dec["hosted"] is True and dec["authorized"] is False, no_url
+
+    # Public IP 172.2.0.1 is hosted (outside RFC1918 172.16.0.0/12).
+    pub = {"name": "pub", "model": "qwen3:32b",
+           "base_url": "http://172.2.0.1:8080/v1"}
+    assert ac._looks_hosted(pub) is True
+    dec_pub = ac.authorize_profile(pub, cfg)
+    assert dec_pub["hosted"] is True and dec_pub["authorized"] is False
