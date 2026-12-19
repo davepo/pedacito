@@ -80,6 +80,35 @@ The i18n and docs guards check that every `Config` field is documented in
 each other, that every link and anchor resolves, and that `pedacito how` covers
 each CLI subcommand, flag and GUI surface in both languages.
 
+### 3b. Local pre-push checks and release rehearsal (WP-9622)
+
+`scripts/pre_push_check.py` is the shared local engine (opt-in, per repository)
+that catches CI failures before a push and rehearses the release merge. It is
+documented in EN/ES: `docs/PRE_PUSH_CHECKS.md` and
+`docs/es/PRE_PUSH_CHECKS.md`.
+
+```bash
+# Verify the isolation boundary (canary, denied network, control, credential scrub).
+python scripts/pre_push_check.py selftest
+# Detect workflow drift against the reviewed inventory.
+python scripts/pre_push_check.py inventory
+# Rehearse the intended merge before pushing it (plan first, then run).
+python scripts/pre_push_check.py rehearse --merge-sha <merge-sha> --plan-only
+python scripts/pre_push_check.py rehearse --merge-sha <merge-sha>
+```
+
+Rules that bind the release:
+
+* The rehearsal runs on the intended local merge commit, before `git push
+  origin main`. A missing required local prerequisite blocks the rehearsal;
+  the full GitHub matrix and `pip-audit` are remote-only and stay pending.
+* The release procedure requires this evidence even when the optional
+  `pre-push` hook is absent or bypassed (`--no-verify`). The engine never
+  installs hooks; the opt-in setup is in the EN/ES guide.
+* Rehearsal evidence must match the exact merge SHA that is pushed and tagged;
+  reuse only successful, deterministically matching results, never stale or
+  mismatched ones.
+
 ### 4. Update CHANGELOG.md
 
 Add a heading for the exact version, in the existing style:
