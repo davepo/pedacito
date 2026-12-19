@@ -746,6 +746,16 @@ def fit_messages(agent, messages: list[dict], client=None) -> bool:
     cfg = agent.cfg
     client = agent.client if client is None else client
     est = getattr(client, "estimate_tokens", None) or estimate_tokens
+    # WP-9624: opt-in occupancy diagnostics (no-op unless adaptive_context=True;
+    # never mutates messages or the byte-identical prefix).
+    try:
+        from .. import adaptive_context as _adaptive_ctx
+        if _adaptive_ctx.is_adaptive_enabled(cfg):
+            _adaptive_ctx.note_loop_context(
+                agent, messages, phase="two_phase",
+                task=str(getattr(agent, "_gather_task", "") or ""))
+    except Exception:
+        pass
     room = context_room(agent)
     if maybe_eocc_compact(agent, messages, client):
         # A proactive EoCC/SAC reset happened; re-check the window.

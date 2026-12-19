@@ -156,6 +156,9 @@ class ContextManager:
         self._cache_write_tokens = 0
         self._diagnostic_store = DiagnosticRefStore()
         self._last_allocation: ContextAllocation | None = None
+        self._last_occupancy: dict[str, Any] | None = None
+        self._compactions = 0
+        self.requirements: list[str] = []
         self.root_task: Any = None
 
     # -- durable root-task state -------------------------------------------
@@ -170,6 +173,134 @@ class ContextManager:
     def restore_root_task(self, root_task: Any) -> Any:
         return self.set_root_task(root_task)
 
+    def set_requirements(self, requirements: Any) -> list[str]:
+        """Record requirements that must survive every compaction.
+
+        Additive and opt-in: no requirements means compaction output is
+        byte-for-byte unchanged, and the stable ``messages[0:2]`` prefix is
+        never touched.
+        """
+        out: list[str] = []
+
+        def _add(value: Any) -> None:
+            if value is None:
+                return
+            if isinstance(value, dict):
+                text = json.dumps(value, sort_keys=True, ensure_ascii=False,
+                                  default=str)
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    _add(item)
+                return
+            else:
+                text = str(value).strip()
+            if text and text not in out:
+                out.append(text)
+
+        if isinstance(requirements, (list, tuple, set)):
+            for item in requirements:
+                _add(item)
+        else:
+            _add(requirements)
+        self.requirements = out
+        return list(self.requirements)
+
+    def get_requirements(self) -> list[str]:
+        return list(self.requirements)
+
+    def _ensure_requirements_block(self, messages: list[dict]) -> None:
+        if not self.requirements:
+            return
+        from . import fold as _fold_mod
+        heads = (
+            _fold_mod.STATE_HEAD,
+            _fold_mod.EOCC_HANDOFF_HEAD,
+            getattr(_fold_mod, "SAC_STATE_HEAD", "STATE:\nSingle-action"),
+        )
+        head = "REQUIREMENTS (preserved across compaction):"
+        block = head + "\n" + "\n".join(f"- {r}" for r in self.requirements)
+        for msg in list(messages or ())[2:]:
+            if not isinstance(msg, dict):
+                continue
+            content = msg.get("content")
+            if not isinstance(content, str) or head in content:
+                continue
+            if any(content.startswith(item) for item in heads):
+                msg["content"] = content.rstrip() + "\n\n" + block
+                return
+        if len(messages) > 2 and isinstance(messages[-1], dict) \
+                and messages[-1].get("role") == "user" \
+                and isinstance(messages[-1].get("content"), str):
+            messages[-1]["content"] =                 messages[-1]["content"].rstrip() + "\n\n" + block
+        else:
+            messages.append({"role": "user", "content": block})
+
+    def adaptive_enabled(self) -> bool:
+        """Whether the opt-in adaptive local context hook is enabled."""
+        return bool(getattr(self.cfg, "adaptive_context", False))
+
+    def cache_metrics_snapshot(self) -> dict[str, Any]:
+        """Current cache-reuse counters (no mutation)."""
+        with self._metrics_lock:
+            total = self._cache_input_tokens
+            hits = self._cache_hit_tokens
+            writes = self._cache_write_tokens
+        return {
+            "cache_hit_ratio": float(hits / total) if total else 0.0,
+            "cache_hit_tokens": float(hits),
+            "cache_input_tokens": float(total),
+            "cache_write_tokens": float(writes),
+        }
+
+    def occupancy(
+        self,
+        messages: list[dict] | None = None,
+        *,
+        task: str = "",
+        tools: Any = None,
+        evidence: list[dict] | None = None,
+        pins: list[dict] | None = None,
+        seen: Any = None,
+        measured_tokens: dict | None = None,
+        current_content_shas: dict | None = None,
+        current_workspace_revision: Any = None,
+        generation_reserve: int | None = None,
+        tool_result_reserve: int | None = None,
+        compactions: int | None = None,
+        cache_reuse: dict | None = None,
+        token_estimator: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Structured adaptive occupancy diagnostics for this conversation."""
+        from . import adaptive_context
+        window = int(getattr(self.cfg, "context_tokens", 0) or 0)
+        if window <= 0 and kwargs.get("context_window") is not None:
+            window = int(kwargs.pop("context_window"))
+        diag = adaptive_context.assemble_adaptive_context(
+            messages,
+            context_window=window or kwargs.pop("context_window", None),
+            cfg=self.cfg,
+            task=task,
+            tools=tools,
+            evidence=evidence,
+            pins=pins,
+            seen=seen,
+            current_content_shas=current_content_shas,
+            current_workspace_revision=current_workspace_revision,
+            generation_reserve=generation_reserve,
+            tool_result_reserve=tool_result_reserve,
+            measured_tokens=measured_tokens,
+            compactions=(self._compactions if compactions is None
+                         else compactions),
+            cache_reuse=(cache_reuse if cache_reuse is not None
+                         else self.cache_metrics_snapshot()),
+            requirements=self.requirements,
+            token_estimator=token_estimator,
+            **kwargs,
+        )
+        self._last_occupancy = diag
+        return diag
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "version": 1,
@@ -177,6 +308,8 @@ class ContextManager:
                 self.root_task.to_dict() if self.root_task is not None else {}
             ),
             "diagnostics": self._diagnostic_store.to_dict(),
+            "requirements": list(self.requirements),
+            "compactions": int(self._compactions),
         }
 
     @classmethod
@@ -190,6 +323,13 @@ class ContextManager:
         diag = data.get("diagnostics")
         if isinstance(diag, dict):
             manager._diagnostic_store = DiagnosticRefStore.from_dict(diag)
+        reqs = data.get("requirements")
+        if isinstance(reqs, (list, tuple)):
+            manager.set_requirements(reqs)
+        try:
+            manager._compactions = max(0, int(data.get("compactions") or 0))
+        except (TypeError, ValueError):
+            manager._compactions = 0
         return manager
 
     def to_json(self) -> str:
@@ -608,6 +748,10 @@ class ContextManager:
                         }
                 except Exception:
                     pass
+        if compacted and self.requirements:
+            self._ensure_requirements_block(messages)
+        if compacted:
+            self._compactions += 1
         prefix_after = self.prefix_hash(messages)
         after_tokens = self._tokens(messages)
         provider_messages = self.apply_cache_breakpoints(
@@ -629,7 +773,7 @@ class ContextManager:
                     )
                 except Exception:
                     pass
-        return CompactionResult(
+        result = CompactionResult(
             compacted=compacted,
             strategy=(("fold_middle" if strategy == "auto" else strategy)
                       if compacted else "none"),
@@ -643,6 +787,14 @@ class ContextManager:
             prefix_preserved=prefix_before == prefix_after,
             cache_breakpoints=breakpoints,
         )
+        if self.adaptive_enabled():
+            try:
+                diag = self.occupancy(messages)
+                diag["compactions"] = int(self._compactions)
+                self._last_occupancy = diag
+            except Exception:
+                pass
+        return result
 
     def _sync_v2_diagnostics(
         self,

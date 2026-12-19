@@ -1168,3 +1168,69 @@ def run_deep_probes(client, cfg, *, probes=None, info=None, card=None,
         "elapsed_seconds": round(time.monotonic() - started, 3),
         "budget_seconds": budget,
     }
+
+
+# ------------------------------------------------ WP-9624 adaptive local context
+# Offline, data-only extensions: profile keying/invalidation, bounded
+# capability + task tool planning, and an explicit opt-in contract.  No hosted
+# routing, no automatic paid probes, no live model comparison.
+
+def adaptive_profile_key(cfg=None, *, info=None, hardware=None, overrides=None,
+                         **components):
+    """Versioned calibration profile key (model/quantization/template/endpoint/
+    server/hardware) from :mod:`pedacito.adaptive_context`."""
+    from . import adaptive_context
+    return adaptive_context.compute_profile_key(
+        cfg, info=info, hardware=hardware, overrides=overrides, **components)
+
+
+def validate_adaptive_profile(saved, cfg=None, *, info=None, hardware=None,
+                              overrides=None, **components):
+    """Validate/invalidate a saved profile key against current evidence."""
+    from . import adaptive_context
+    return adaptive_context.validate_profile_key(
+        saved, cfg, info=info, hardware=hardware, overrides=overrides,
+        **components)
+
+
+def adaptive_calibration_report(cfg=None, *, info=None, hardware=None,
+                                card=None, measurements=None, overrides=None,
+                                task="", saved_key=None, capabilities=None,
+                                available_tools=None):
+    """Offline adaptive calibration report: profile key validation + bounded
+    capability checks + task-aware tool plan.
+
+    Deep probes remain opt-in through :func:`run_deep_probes`; this function
+    never calls a client or starts a probe.
+    """
+    from . import adaptive_context
+    if capabilities is None:
+        capabilities = bounded_initial_checks(
+            cfg, card=card, info=info, hardware=hardware,
+            measurements=measurements, overrides=overrides)
+    key = adaptive_profile_key(cfg, info=info, hardware=hardware,
+                               overrides=overrides)
+    validation = validate_adaptive_profile(
+        saved_key, cfg, info=info, hardware=hardware, overrides=overrides)
+    manual = adaptive_context.resolve_adaptive_overrides(cfg, overrides)
+    tool_plan = adaptive_context.select_tool_plan(
+        task, available_tools or (), capabilities=capabilities, cfg=cfg,
+        overrides=manual)
+    reasoning = adaptive_context.choose_reasoning_setting(
+        capabilities, cfg=cfg, overrides=manual)
+    return {
+        "version": adaptive_context.ADAPTIVE_CONTEXT_VERSION,
+        "offline_evidence": True,
+        "live_comparison": adaptive_context.LIVE_MODEL_COMPARISON_STATUS,
+        "profile_key": key,
+        "profile_validation": validation,
+        "capabilities": capabilities,
+        "tool_plan": tool_plan,
+        "reasoning": reasoning,
+        "manual_overrides": sorted(manual),
+        "probe_policy": {
+            "automatic_paid_probes": False,
+            "deep_probes_opt_in_only": True,
+            "hosted_routing": "never silent; requires explicit WP-9613 consent",
+        },
+    }

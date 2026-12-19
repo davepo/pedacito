@@ -3164,6 +3164,19 @@ class _Loop:
             self.emit("steer", turn=self.result.turns, chars=len(note))
 
     def _preflight_step(self, max_tokens: int) -> int:
+        # WP-9624: opt-in occupancy diagnostics shared with the two_phase loop
+        # (no-op unless adaptive_context=True; never mutates messages/tools).
+        try:
+            from . import adaptive_context as _adaptive_ctx
+            if _adaptive_ctx.is_adaptive_enabled(self.cfg):
+                diag = _adaptive_ctx.note_loop_context(
+                    self.agent, self.messages, phase="interleaved",
+                    task=self.task, tools=self.schemas,
+                    cfg=self.cfg, compactions=self.folds,
+                    cache_reuse=self.context_manager.cache_metrics_snapshot())
+                self._adaptive_diagnostics = diag
+        except Exception:
+            pass
         from .loop.answer import preflight_context_budget
         # Duck-typed test/scripted clients do not expose a calibrated token
         # estimator (and never hit a real server window); keep their historical
