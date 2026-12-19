@@ -10,8 +10,11 @@ exhaustion producing a deterministic local handoff with zero paid calls.
 from __future__ import annotations
 
 import dataclasses
-import multiprocessing
+import pickle
+import subprocess
+import sys
 import threading
+import time
 from decimal import Decimal
 from pathlib import Path
 
@@ -23,6 +26,7 @@ from pedacito.budget_completion import (
     BudgetAllocation,
     BudgetCompletionController,
     BudgetCompletionRefusal,
+    InvalidAmountError,
     LocalContinuationRefusal,
     UntrustedOperationRefusal,
 )
@@ -509,70 +513,80 @@ def test_concurrent_thread_reservations_never_overspend_category(tmp_path):
     assert receipt["totals"]["reserved_usd"] == pytest.approx(0.6)
 
 
-def _proc_reserve(args):
-    ledger_path, state_path, quote, i = args
-    ledger = billing.BillingLedger(
-        ledger_path, root_task_id="root", max_cost_usd=10.0, strict=True
-    )
-    ctrl = BudgetCompletionController(
-        ledger,
-        total_usd=Decimal("10"),
-        implementation_usd=Decimal("1"),
-        verification_usd=Decimal("8"),
-        recovery_usd=Decimal("1"),
-        state_path=state_path,
-    )
-    q = dataclasses.replace(
-        quote,
-        attempt_id=f"proc-att-{i}",
-        request_id=f"proc-req-{i}",
-        quote_id=f"qt_proc_{i}",
-    )
-    try:
-        ctrl.reserve(q, "implementation", "worker")
-        return "ok"
-    except BudgetCompletionRefusal as exc:
-        return exc.reason_code
-
-
 def test_concurrent_process_reservations_never_overspend_category(tmp_path):
     ledger = _ledger(tmp_path, cap="10")
     ctrl = _controller(ledger, total="10", implementation="1", verification="8", recovery="1")
     state_path = ctrl.state_path
-    q = _quote("0.6")
-    methods = multiprocessing.get_all_start_methods()
-    ctx = multiprocessing.get_context("fork" if "fork" in methods else "spawn")
-    args = [
-        (str(ledger.ledger_path), str(state_path), q, i)
-        for i in range(4)
-    ]
-    if "fork" in methods:
-        with ctx.Pool(4) as pool:
-            results = pool.map(_proc_reserve, args)
-    else:
-        # Spawned children import the module by file path in this test helper.
-        import subprocess
-        import sys
-        script = (
-            "import sys, json, dataclasses; sys.path.insert(0, %r); "
-            "from tests.test_wp9626_budget_completion import _proc_reserve; "
-            "from decimal import Decimal; from pedacito import billing; "
-            "import pickle, pathlib; "
-            "payload = pickle.loads(pathlib.Path(sys.argv[1]).read_bytes()); "
-            "print(_proc_reserve(payload))"
-        )
-        results = []
-        for a in args:
-            import pickle
-            p = tmp_path / f"arg_{a[3]}.pkl"
-            p.write_bytes(pickle.dumps(a))
-            cp = subprocess.run(
-                [sys.executable, "-c", script % str(Path.cwd()), str(p)],
-                capture_output=True, text=True, check=True,
-            )
-            results.append(cp.stdout.strip().splitlines()[-1])
-    assert results.count("ok") == 1
-    assert results.count("category_cap_exceeded") == 3
+    worker_code = """
+import pathlib, pickle, sys, time
+from decimal import Decimal
+from pedacito import billing
+from pedacito.budget_completion import BudgetCompletionController, BudgetCompletionRefusal
+payload = pickle.loads(pathlib.Path(sys.argv[1]).read_bytes())
+pathlib.Path(payload["ready_path"]).write_text("ready", encoding="utf-8")
+barrier = pathlib.Path(payload["barrier_path"])
+deadline = time.time() + 30.0
+while not barrier.exists():
+    if time.time() > deadline:
+        raise SystemExit(3)
+    time.sleep(0.002)
+ledger = billing.BillingLedger(
+    payload["ledger_path"], root_task_id="root", max_cost_usd=10.0, strict=True
+)
+ctrl = BudgetCompletionController(
+    ledger,
+    total_usd=Decimal("10"),
+    implementation_usd=Decimal("1"),
+    verification_usd=Decimal("8"),
+    recovery_usd=Decimal("1"),
+    state_path=payload["state_path"],
+)
+try:
+    ctrl.reserve(payload["quote"], "implementation", "worker")
+    out = "ok"
+except BudgetCompletionRefusal as exc:
+    out = exc.reason_code
+pathlib.Path(payload["result_path"]).write_text(out, encoding="utf-8")
+"""
+    barrier = tmp_path / "barrier.flag"
+    procs = []
+    result_paths = []
+    for i in range(4):
+        ready = tmp_path / f"ready_{i}.flag"
+        result = tmp_path / f"result_{i}.txt"
+        payload_path = tmp_path / f"payload_{i}.pkl"
+        q = _quote("0.6", attempt_id=f"proc-att-{i}", request_id=f"proc-req-{i}")
+        payload_path.write_bytes(pickle.dumps({
+            "ledger_path": str(ledger.ledger_path),
+            "state_path": str(state_path),
+            "quote": q,
+            "ready_path": str(ready),
+            "barrier_path": str(barrier),
+            "result_path": str(result),
+        }))
+        procs.append(subprocess.Popen(
+            [sys.executable, "-c", worker_code, str(payload_path)],
+            cwd=str(Path.cwd()),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ))
+        result_paths.append(result)
+    deadline = time.time() + 30.0
+    while not all((tmp_path / f"ready_{i}.flag").exists() for i in range(4)):
+        if time.time() > deadline:
+            for proc in procs:
+                proc.kill()
+            pytest.fail("subprocess workers did not reach the concurrent barrier")
+        time.sleep(0.005)
+    barrier.write_text("go", encoding="utf-8")
+    outputs = []
+    for proc, result in zip(procs, result_paths):
+        stdout, stderr = proc.communicate(timeout=30)
+        assert proc.returncode == 0, stderr or stdout
+        outputs.append(result.read_text(encoding="utf-8").strip())
+    assert outputs.count("ok") == 1
+    assert outputs.count("category_cap_exceeded") == 3
     st = ctrl.status()
     assert st["implementation"]["committed_usd"] == pytest.approx(0.6)
     receipt = ledger.export_receipt()
@@ -680,3 +694,235 @@ def test_forecast_from_comparable_observed_work_with_uncertainty_bounds(tmp_path
     assert st["implementation"]["exhausted"] is True
     assert any(w["code"] == "category_exhausted" for w in st["warnings"])
     assert any(w["code"] == "zero_paid_headroom" for w in st["warnings"]) is False
+
+
+# ------------------------------------------------- WP-9626 repair 1 regressions
+
+
+def test_repair1_total_ceiling_enforced_and_verify_invariants(tmp_path, monkeypatch):
+    ledger = _ledger(tmp_path, cap="10")
+    ctrl = _controller(ledger)
+    assert ctrl.verify_invariants()["ok"] is True
+    assert ctrl.verify_invariants()["total_within_ceiling"] is True
+
+    # Simulate an otherwise category-fitting reservation when mapped category
+    # commitment is corrupted above the total ceiling: total check must refuse.
+    monkeypatch.setattr(
+        ctrl,
+        "_committed_by_category_locked",
+        lambda state, lstate: {
+            "implementation": 0,
+            "verification": 10_000_001,
+            "recovery": 0,
+        },
+    )
+    with pytest.raises(BudgetCompletionRefusal) as exc:
+        ctrl.reserve(_quote("2.0"), "implementation", "worker")
+    assert exc.value.reason_code == "total_ceiling_exceeded"
+    assert ledger.export_receipt()["active_reservations"] == []
+
+    inv = ctrl.verify_invariants()
+    assert inv["ok"] is False
+    assert inv["total_within_ceiling"] is False
+    assert inv["total_committed_micro_usd"] == 10_000_001
+    assert inv["total_allocated_micro_usd"] == 10_000_000
+
+
+def test_repair1_quote_bound_fallback_and_non_positive_refusal(tmp_path):
+    ledger = _ledger(tmp_path, cap="10")
+    ctrl = _controller(ledger, total="10", implementation="3", verification="3", recovery="3")
+    # defensible=None falls back to upper_bound_usd (1.5).
+    q_none = dataclasses.replace(_quote("1.5"), defensible_upper_bound_usd=None)
+    rid = ctrl.reserve(q_none, "implementation", "worker")
+    ctrl.settle(rid, _cost("1.5"))
+    assert ctrl.status()["implementation"]["committed_usd"] == pytest.approx(1.5)
+    # defensible=0 also falls back to positive upper_bound_usd (2.0 > 1.5 left).
+    q_zero_def = dataclasses.replace(_quote("2.0"), defensible_upper_bound_usd=0.0)
+    before = ledger.export_receipt()
+    with pytest.raises(BudgetCompletionRefusal) as exc:
+        ctrl.reserve(q_zero_def, "implementation", "worker")
+    assert exc.value.reason_code == "category_cap_exceeded"
+    # Positive defensible+upper uses the conservative positive maximum.
+    q_max = dataclasses.replace(
+        _quote("1.6"), defensible_upper_bound_usd=1.0, upper_bound_usd=1.6
+    )
+    with pytest.raises(BudgetCompletionRefusal) as exc_max:
+        ctrl.reserve(q_max, "implementation", "worker")
+    assert exc_max.value.reason_code == "category_cap_exceeded"
+    # Non-positive metered bounds are refused (never treated as a free call).
+    for q_bad in (
+        dataclasses.replace(_quote("1.0"), defensible_upper_bound_usd=0.0, upper_bound_usd=0.0),
+        dataclasses.replace(_quote("1.0"), defensible_upper_bound_usd=None, upper_bound_usd=None),
+        dataclasses.replace(_quote("1.0"), defensible_upper_bound_usd=-1.0, upper_bound_usd=0.0),
+    ):
+        with pytest.raises(BudgetCompletionRefusal) as bad:
+            ctrl.reserve(q_bad, "implementation", "worker")
+        assert bad.value.reason_code == "non_positive_bound"
+    assert ledger.export_receipt()["entries"] == before["entries"]
+
+
+def test_repair1_grant_scope_rejects_empty_quote_root_or_child(tmp_path):
+    ledger = _ledger(tmp_path, cap="10")
+    ctrl = _controller(ledger)
+    grant = ctrl.authorize_verification(
+        caller_id="verifier", root_task_id="root", child_id="verify-child"
+    )
+    # Grant binds root, quote root empty -> must not bypass.
+    with pytest.raises(BudgetCompletionRefusal) as root_empty:
+        ctrl.reserve(
+            _quote("0.5", root="", child="verify-child"),
+            "verification",
+            "verifier",
+            grant,
+        )
+    assert root_empty.value.reason_code == "grant_scope_mismatch"
+    # Grant binds child, quote child empty -> must not bypass.
+    with pytest.raises(BudgetCompletionRefusal) as child_empty:
+        ctrl.reserve(
+            _quote("0.5", root="root", child=""),
+            "verification",
+            "verifier",
+            grant,
+        )
+    assert child_empty.value.reason_code == "grant_scope_mismatch"
+    assert ledger.export_receipt()["active_reservations"] == []
+    st = ctrl.status()
+    assert st["verification"]["committed_micro_usd"] == 0
+    # Authorized matching scope still works and consumes the grant once.
+    ok_rid = ctrl.reserve(
+        _quote("0.5", root="root", child="verify-child"),
+        "verification",
+        "verifier",
+        grant,
+    )
+    assert ok_rid
+
+
+def test_repair1_late_receipt_rejects_invalid_amount_without_wiping_liability(tmp_path):
+    ledger = _ledger(tmp_path, cap="10")
+    ctrl = _controller(ledger)
+    rid = ctrl.reserve(_quote("1.0"), "implementation", "worker")
+    ctrl.mark_dispatched(rid)
+    ctrl.record_wire_post(rid)
+    ctrl.retain_ambiguous(rid, reason="awaiting late receipt")
+    assert ctrl.status()["implementation"]["committed_usd"] == pytest.approx(1.0)
+    for bad in (None, True, False, -0.01, "-1", "NaN", "Infinity", "not-a-number", "", object()):
+        with pytest.raises((InvalidAmountError, ValueError, BudgetCompletionRefusal)):
+            ctrl.reconcile_late_receipt(rid, bad)
+        assert ctrl.status()["implementation"]["committed_usd"] == pytest.approx(1.0)
+        ent = ledger.export_receipt()["entries"][0]
+        assert ent["status"] == "ambiguous_retained"
+        assert ent["retained_liability_usd"] == pytest.approx(1.0)
+    applied = ctrl.reconcile_late_receipt(rid, "0.4")
+    assert applied["applied"] is True
+    assert ctrl.status()["implementation"]["committed_usd"] == pytest.approx(0.4)
+
+
+def test_repair1_record_work_invalidates_prior_verification(tmp_path):
+    ledger = _ledger(tmp_path, cap="10")
+    ctrl = _controller(ledger)
+    ctrl.record_work("work-a", description="first revision")
+    verified = ctrl.record_verification("work-a", passed=True, evidence=["bundle:rev1"])
+    assert verified["verified"] is True
+    assert ctrl.mark_complete("work-a")["completed"] is True
+    # Any new update invalidates prior verification (and attempted completion).
+    updated = ctrl.record_work(
+        "work-a", description="second revision", status="complete", verified=True
+    )
+    assert updated["verified"] is False
+    assert updated["status"] == "implemented_unverified"
+    with pytest.raises(BudgetCompletionRefusal) as exc:
+        ctrl.mark_complete("work-a")
+    assert exc.value.reason_code == "unverified_completion"
+    reverified = ctrl.record_verification("work-a", passed=True, evidence=["bundle:rev2"])
+    assert reverified["verified"] is True
+    assert ctrl.mark_complete("work-a")["completed"] is True
+
+
+def test_repair1_paid_headroom_consistent_with_unallocated_and_ledger_min(tmp_path):
+    ledger = _ledger(tmp_path, cap="10")
+    ctrl = _controller(ledger, total="10", implementation="5", verification="2", recovery="1")
+    st = ctrl.status()
+    assert st["paid_headroom_usd"] == pytest.approx(8.0)
+    assert st["unallocated_headroom_usd"] == pytest.approx(2.0)
+    assert st["total_remaining_usd"] == pytest.approx(10.0)
+    assert st["zero_paid_headroom"] is False
+    _reserve_settle(ctrl, bound="2.0", actual="2.0")
+    _reserve_settle(ctrl, bound="1.0", actual="1.0")
+    st = ctrl.status()
+    assert st["categories"]["implementation"]["remaining_usd"] == pytest.approx(2.0)
+    assert st["paid_headroom_usd"] == pytest.approx(5.0)
+    assert st["unallocated_headroom_usd"] == pytest.approx(2.0)
+    # Direct ledger exposure outside controller categories lowers ledger
+    # remaining below category headroom and becomes the binding minimum.
+    ext1 = ledger.reserve(_quote("1.5", attempt_id="ext-1", request_id="ext-req-1"))
+    ext2 = ledger.reserve(_quote("1.5", attempt_id="ext-2", request_id="ext-req-2"))
+    assert ext1 and ext2
+    st = ctrl.status()
+    assert st["ledger_remaining_micro_usd"] == 4_000_000
+    assert st["paid_headroom_micro_usd"] == 4_000_000
+    assert st["paid_headroom_usd"] == pytest.approx(4.0)
+    assert st["zero_paid_headroom"] is False
+
+    # All spendable categories exhausted while unallocated remainder stays
+    # separate: paid_headroom is zero and consistent with zero_paid_headroom.
+    ledger2 = _ledger(tmp_path, cap="10", name="unallocated.json")
+    ctrl2 = _controller(
+        ledger2, total="10", implementation="5", verification="0", recovery="0"
+    )
+    _reserve_settle(ctrl2, bound="2.0", actual="2.0")
+    _reserve_settle(ctrl2, bound="2.0", actual="2.0")
+    _reserve_settle(ctrl2, bound="1.0", actual="1.0")
+    st2 = ctrl2.status()
+    assert st2["paid_headroom_usd"] == 0.0
+    assert st2["paid_headroom_micro_usd"] == 0
+    assert st2["zero_paid_headroom"] is True
+    assert st2["unallocated_headroom_usd"] == pytest.approx(5.0)
+    assert st2["total_remaining_usd"] == pytest.approx(5.0)
+    handoff = ctrl2.handoff(objective="allocated categories exhausted")
+    assert handoff["paid_headroom_usd"] == 0.0
+    assert handoff["paid_headroom_micro_usd"] == 0
+    assert handoff["zero_paid_headroom"] is True
+    assert handoff["unallocated_headroom_usd"] == pytest.approx(5.0)
+    assert handoff["budget"]["paid_headroom_usd"] == 0.0
+    assert handoff["budget"]["unallocated_usd"] == pytest.approx(5.0)
+    assert "Spendable paid headroom remaining: **$0.000000**" in handoff["markdown"]
+    assert "unallocated $5.000000" in handoff["markdown"]
+
+
+def test_repair1_from_micro_rejects_bool_and_float_values():
+    ok = BudgetAllocation.from_micro(
+        total_micro_usd=10,
+        implementation_micro_usd=5,
+        verification_micro_usd=3,
+        recovery_micro_usd=2,
+    )
+    assert ok.total_micro_usd == 10
+    for kwargs in (
+        dict(total_micro_usd=True, implementation_micro_usd=1, verification_micro_usd=0, recovery_micro_usd=0),
+        dict(total_micro_usd=10.0, implementation_micro_usd=5, verification_micro_usd=3, recovery_micro_usd=2),
+        dict(total_micro_usd=10, implementation_micro_usd=5.0, verification_micro_usd=3, recovery_micro_usd=2),
+        dict(total_micro_usd=10, implementation_micro_usd=5, verification_micro_usd=False, recovery_micro_usd=2),
+    ):
+        with pytest.raises(AllocationError):
+            BudgetAllocation.from_micro(**kwargs)
+
+
+def test_repair1_forecast_filters_comparable_work_by_role(tmp_path):
+    ledger = _ledger(tmp_path, cap="10")
+    ctrl = _controller(ledger, total="10", implementation="4", verification="3", recovery="3")
+    _reserve_settle(ctrl, bound="1.0", actual="0.5", role="reviewer")
+    _reserve_settle(ctrl, bound="1.0", actual="1.0", role="")
+    _reserve_settle(ctrl, bound="1.5", actual="1.5", role="reviewer")
+    fc = ctrl.forecast(
+        "implementation", remaining_steps=1, comparable_to={"role": "reviewer"}
+    )
+    assert fc["comparable_observations"] == 2
+    assert fc["matched_by"] == "category+identity"
+    assert fc["mean_cost_usd"] == pytest.approx(1.0)
+    assert fc["low_cost_usd"] == pytest.approx(0.5)
+    assert fc["high_cost_usd"] == pytest.approx(1.5)
+    fc_quote = ctrl.forecast(
+        "implementation", remaining_steps=1, comparable_to=_quote("1.0", role="reviewer")
+    )
+    assert fc_quote["comparable_observations"] == 2

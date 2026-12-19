@@ -84,6 +84,10 @@ class AllocationError(BudgetCompletionError, ValueError):
     """Invalid, drifting, or silently-enlarged allocation/configuration."""
 
 
+class InvalidAmountError(AllocationError):
+    """Invalid, non-finite, negative, or unparseable monetary amount."""
+
+
 class BudgetCompletionRefusal(billing.StrictBudgetRefusal):
     """Refused dispatch/reservation under protected completion controls."""
 
@@ -130,6 +134,19 @@ def _strict_micro(value: Any, name: str) -> int:
         return int(integral)
     except (OverflowError, ValueError) as exc:
         raise AllocationError(f"{name} is out of range") from exc
+
+
+def _validated_nonnegative_decimal(value: Any, name: str) -> Decimal:
+    if value is None or isinstance(value, bool):
+        raise InvalidAmountError(f"{name} must be a finite non-negative Decimal amount")
+    d = billing.to_decimal(value)
+    if d is None:
+        raise InvalidAmountError(
+            f"{name} must be a finite, parseable Decimal amount (got {value!r})"
+        )
+    if d < 0:
+        raise InvalidAmountError(f"{name} must be non-negative (got {d})")
+    return d
 
 
 def _micro_to_decimal(micro: int) -> Decimal:
@@ -212,10 +229,10 @@ class BudgetAllocation:
         recovery_micro_usd: int,
     ) -> "BudgetAllocation":
         return cls(
-            total_micro_usd=int(total_micro_usd),
-            implementation_micro_usd=int(implementation_micro_usd),
-            verification_micro_usd=int(verification_micro_usd),
-            recovery_micro_usd=int(recovery_micro_usd),
+            total_micro_usd=total_micro_usd,
+            implementation_micro_usd=implementation_micro_usd,
+            verification_micro_usd=verification_micro_usd,
+            recovery_micro_usd=recovery_micro_usd,
         )
 
     @property
@@ -389,15 +406,15 @@ def _quote_bound_micro(quote: Any) -> int:
     mode = str(getattr(quote, "billing_mode", billing.BILLING_METERED_API) or "")
     if mode != billing.BILLING_METERED_API:
         return 0
-    raw = getattr(quote, "defensible_upper_bound_usd", None)
-    if raw is None:
-        raw = getattr(quote, "upper_bound_usd", None)
-    if raw is None:
+    defensible = billing.to_decimal(getattr(quote, "defensible_upper_bound_usd", None))
+    upper = billing.to_decimal(getattr(quote, "upper_bound_usd", None))
+    positive = [d for d in (defensible, upper) if d is not None and d > 0]
+    if not positive:
         return 0
-    d = billing.to_decimal(raw)
-    if d is None or d <= 0:
-        return 0
-    return int(billing.usd_to_micro(d, rounding="ceil") or 0)
+    # Conservative: match strict-ledger fallback to upper_bound_usd when
+    # defensible is absent/non-positive, and never under-count when both are
+    # positive.
+    return int(billing.usd_to_micro(max(positive), rounding="ceil") or 0)
 
 
 def _entry_charge_micro(ent: Mapping[str, Any]) -> int:
@@ -1191,20 +1208,25 @@ class BudgetCompletionController:
         qretry = str(getattr(quote, "retry_of", "") or "")
         qattempt = str(getattr(quote, "attempt_id", "") or "")
         qrequest = str(getattr(quote, "request_id", "") or "")
-        if grec.get("root_task_id") and qroot and qroot != str(grec["root_task_id"]):
+        bound_root = str(grec.get("root_task_id") or "")
+        if bound_root and bound_root != qroot:
             self._refuse_locked(
                 state,
                 reason_code="grant_scope_mismatch",
-                message=f"Authorization grant root {grec['root_task_id']!r} does not match quote root {qroot!r}.",
+                message=f"Authorization grant root {bound_root!r} does not match quote root {qroot!r}.",
                 category=cat,
                 caller_id=cid,
                 quote=quote,
             )
-        if qchild and str(grec.get("child_id") or "") != qchild:
+        bound_child = str(grec.get("child_id") or "")
+        if (bound_child or qchild) and bound_child != qchild:
             self._refuse_locked(
                 state,
                 reason_code="grant_scope_mismatch",
-                message="Child/worker quote is not covered by this authorization grant.",
+                message=(
+                    f"Authorization grant child scope {bound_child!r} does not match "
+                    f"quote child {qchild!r}."
+                ),
                 category=cat,
                 caller_id=cid,
                 quote=quote,
@@ -1584,7 +1606,37 @@ class BudgetCompletionController:
             )
             alloc = BudgetAllocation.from_dict(state["allocation"])
             bound_micro = _quote_bound_micro(quote)
+            quote_mode = str(
+                getattr(quote, "billing_mode", billing.BILLING_METERED_API) or ""
+            )
+            if quote_mode == billing.BILLING_METERED_API and bound_micro <= 0:
+                self._refuse_locked(
+                    state,
+                    reason_code="non_positive_bound",
+                    message=(
+                        "Metered quote has no positive defensible/upper cost bound; "
+                        "refusing to reserve against protected allowances."
+                    ),
+                    category=cat,
+                    caller_id=caller_id,
+                    quote=quote,
+                )
             committed = self._committed_by_category_locked(state, lstate)
+            total_committed = sum(int(v) for v in committed.values())
+            if total_committed + bound_micro > alloc.total_micro_usd:
+                self._refuse_locked(
+                    state,
+                    reason_code="total_ceiling_exceeded",
+                    message=(
+                        f"Total allocation ceiling would be exceeded: reserving "
+                        f"${_micro_to_decimal(bound_micro)} with "
+                        f"${_micro_to_decimal(total_committed)} committed of "
+                        f"${_micro_to_decimal(alloc.total_micro_usd)} total allocation."
+                    ),
+                    category=cat,
+                    caller_id=caller_id,
+                    quote=quote,
+                )
             remaining = alloc.micro_for(cat) - committed.get(cat, 0)
             if bound_micro > remaining:
                 msg = (
@@ -1791,9 +1843,10 @@ class BudgetCompletionController:
     ) -> dict[str, Any]:
         """Apply a late receipt for an ambiguous/missing-usage hold once."""
         rid = str(reservation_id)
+        validated_usd = _validated_nonnegative_decimal(actual_usd, "actual_usd")
         with self._locked() as state:
             changed = self.ledger.reconcile_ambiguous(
-                rid, float(billing.to_decimal(actual_usd) or Decimal("0")),
+                rid, validated_usd,
                 note=note, now=self._now(now),
             )
             lstate = self._read_ledger_state()
@@ -1862,9 +1915,10 @@ class BudgetCompletionController:
         with self._locked() as state:
             work = state.setdefault("work", {})
             existing = work.get(wid) if isinstance(work.get(wid), dict) else {}
-            # Never upgrade to verified from a work record alone; verification
-            # comes only from record_verification()/settled verification pass.
-            effective_verified = bool(existing.get("verified")) if not verified else False
+            # Any new work record/update invalidates prior verification;
+            # verification must be re-established independently on the new
+            # revision via record_verification()/a settled verification pass.
+            effective_verified = False
             rec = {
                 "work_id": wid,
                 "description": str(description or existing.get("description") or ""),
@@ -2036,7 +2090,7 @@ class BudgetCompletionController:
                 if ent.get("status") != "settled" or ent.get("actual_usd") is None:
                     continue
                 ok = True
-                for k in ("model", "provider", "root_task_id", "child_id"):
+                for k in ("model", "provider", "role", "root_task_id", "child_id"):
                     if k in mv and str(ent.get(k) or meta.get(k) or "") != mv[k]:
                         ok = False
                         break
@@ -2160,6 +2214,11 @@ class BudgetCompletionController:
                 "protected": cat in PROTECTED_CATEGORIES,
             }
         total_remaining = max(0, alloc.total_micro_usd - total_committed_mapped)
+        category_remaining_sum = max(
+            0,
+            sum(per_category[c]["remaining_micro_usd"] for c in CATEGORIES),
+        )
+        unallocated_micro = max(0, alloc.unallocated_micro_usd)
         ledger_totals = billing.BillingLedger._compute_totals(dict(lstate))
         ledger_cap = billing.to_decimal(lstate.get("max_cost_usd"))
         ledger_remaining = (
@@ -2169,6 +2228,10 @@ class BudgetCompletionController:
             ) or 0))
             if ledger_cap and ledger_cap > 0 else None
         )
+        headroom_candidates = [total_remaining, category_remaining_sum]
+        if ledger_remaining is not None:
+            headroom_candidates.append(ledger_remaining)
+        paid_headroom = max(0, min(headroom_candidates))
         warnings: list[dict[str, Any]] = []
         for cat in CATEGORIES:
             info = per_category[cat]
@@ -2199,11 +2262,7 @@ class BudgetCompletionController:
                         f"${info['committed_usd']:.6f} of ${info['allocated_usd']:.6f} committed."
                     ),
                 })
-        zero_paid_headroom = (
-            total_remaining <= 0
-            or ledger_remaining == 0
-            or all(per_category[c]["remaining_micro_usd"] <= 0 for c in CATEGORIES)
-        )
+        zero_paid_headroom = paid_headroom <= 0
         if zero_paid_headroom:
             warnings.append({
                 "code": "zero_paid_headroom",
@@ -2223,6 +2282,12 @@ class BudgetCompletionController:
             "total_committed_mapped_micro_usd": total_committed_mapped,
             "total_remaining_micro_usd": total_remaining,
             "total_remaining_usd": _micro_to_float(total_remaining),
+            "unallocated_micro_usd": unallocated_micro,
+            "unallocated_usd": _micro_to_float(unallocated_micro),
+            "unallocated_headroom_micro_usd": unallocated_micro,
+            "unallocated_headroom_usd": _micro_to_float(unallocated_micro),
+            "paid_headroom_micro_usd": paid_headroom,
+            "paid_headroom_usd": _micro_to_float(paid_headroom),
             "ledger_hard_ceiling_usd": float(self.ledger.max_cost_usd),
             "ledger_total_committed_usd": ledger_totals["total_committed_usd"],
             "ledger_remaining_micro_usd": ledger_remaining,
@@ -2409,8 +2474,9 @@ class BudgetCompletionController:
         lines.append(f"- Root task: `{checkpoint.get('root_task_id', '')}`")
         lines.append(f"- Generated at: `{checkpoint.get('generated_at', '')}`")
         lines.append(
-            f"- Paid headroom remaining: **${status_info['total_remaining_usd']:.6f}** "
-            f"(allocation total ${status_info['total_allocated_usd']:.6f})"
+            f"- Spendable paid headroom remaining: **${status_info['paid_headroom_usd']:.6f}** "
+            f"(allocation total ${status_info['total_allocated_usd']:.6f}; "
+            f"unallocated ${status_info['unallocated_usd']:.6f})"
         )
         lines.append(
             f"- Local model continuation: "
@@ -2605,8 +2671,12 @@ class BudgetCompletionController:
             "status": "budget_exhausted" if status_info["zero_paid_headroom"] else "checkpoint",
             "zero_paid_headroom": bool(status_info["zero_paid_headroom"]),
             "paid_calls": 0,
-            "paid_headroom_usd": status_info["total_remaining_usd"],
-            "paid_headroom_micro_usd": status_info["total_remaining_micro_usd"],
+            "paid_headroom_usd": status_info["paid_headroom_usd"],
+            "paid_headroom_micro_usd": status_info["paid_headroom_micro_usd"],
+            "total_remaining_usd": status_info["total_remaining_usd"],
+            "total_remaining_micro_usd": status_info["total_remaining_micro_usd"],
+            "unallocated_headroom_usd": status_info["unallocated_headroom_usd"],
+            "unallocated_headroom_micro_usd": status_info["unallocated_headroom_micro_usd"],
             "verified_changes": vc,
             "unverified_changes": uc,
             "failed_attempts": failures,
@@ -2621,6 +2691,10 @@ class BudgetCompletionController:
                 "categories": status_info["categories"],
                 "total_remaining_micro_usd": status_info["total_remaining_micro_usd"],
                 "total_remaining_usd": status_info["total_remaining_usd"],
+                "paid_headroom_micro_usd": status_info["paid_headroom_micro_usd"],
+                "paid_headroom_usd": status_info["paid_headroom_usd"],
+                "unallocated_micro_usd": status_info["unallocated_micro_usd"],
+                "unallocated_usd": status_info["unallocated_usd"],
                 "warnings": status_info["warnings"],
                 "ledger_hard_ceiling_usd": status_info["ledger_hard_ceiling_usd"],
                 "limits_unchanged": status_info["limits_unchanged"],
@@ -2744,7 +2818,8 @@ class BudgetCompletionController:
                 "paid_calls": 0,
                 "paid_calls_in_handoff": 0,
                 "zero_paid_headroom": bool(status_info["zero_paid_headroom"]),
-                "paid_headroom_usd": status_info["total_remaining_usd"],
+                "paid_headroom_usd": status_info["paid_headroom_usd"],
+                "paid_headroom_micro_usd": status_info["paid_headroom_micro_usd"],
                 "allocations_unchanged": True,
             })
             return result
@@ -2767,10 +2842,15 @@ class BudgetCompletionController:
                 for cat in CATEGORIES
                 if committed.get(cat, 0) > alloc.micro_for(cat)
             }
+            total_committed = sum(int(committed.get(cat, 0)) for cat in CATEGORIES)
+            total_within_ceiling = total_committed <= alloc.total_micro_usd
             return {
-                "ok": not overspent,
+                "ok": (not overspent) and total_within_ceiling,
                 "allocation_valid": True,
                 "within_hard_ceiling": True,
+                "total_within_ceiling": total_within_ceiling,
+                "total_committed_micro_usd": total_committed,
+                "total_allocated_micro_usd": alloc.total_micro_usd,
                 "overspent_categories": overspent,
                 "allocation": alloc.to_dict(),
                 "committed_micro_usd": committed,
@@ -2815,6 +2895,7 @@ __all__ = [
     "CATEGORY_IMPLEMENTATION",
     "CATEGORY_RECOVERY",
     "CATEGORY_VERIFICATION",
+    "InvalidAmountError",
     "LocalContinuationGrant",
     "LocalContinuationRefusal",
     "OperationGrant",
