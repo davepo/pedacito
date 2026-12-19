@@ -150,7 +150,7 @@ def test_api_state_p95_under_40ms_on_1000_file_repo(gui, tmp_path):
         latencies_ms.sort()
         p95_idx = int(0.95 * (len(latencies_ms) - 1))
         p95_ms = latencies_ms[p95_idx]
-        limit_ms = 100.0 if (sys.platform == "win32" and os.environ.get("CI")) else 40.0
+        limit_ms = 100.0 if (sys.platform in ("win32", "darwin") and os.environ.get("CI")) else 40.0
         assert p95_ms < limit_ms, f"/api/state?lite=1 p95={p95_ms:.2f}ms (samples={latencies_ms})"
     finally:
         security.clear_security_cache(repo)

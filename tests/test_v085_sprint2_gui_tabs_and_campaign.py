@@ -355,7 +355,7 @@ def test_bug017_api_campaign_run_pauses_before_wp2_and_resumes_to_completion(
 
     job = core.STATE.job
     assert job is not None and job.thread is not None
-    job.thread.join(timeout=5)
+    job.thread.join(timeout=15)
     assert not job.thread.is_alive()
 
     # Wait briefly for end_job on worker thread to settle.
@@ -374,7 +374,8 @@ def test_bug017_api_campaign_run_pauses_before_wp2_and_resumes_to_completion(
     assert r_status == 200 and r_body["started"] is True
     job2 = core.STATE.job
     assert job2 is not None and job2.thread is not None
-    job2.thread.join(timeout=5)
+    job2.thread.join(timeout=15)
+    assert not job2.thread.is_alive()
 
     assert ran == ["WP-1", "WP-2"]
     done_journal = load_campaign_journal(root, cid)

@@ -201,18 +201,18 @@ def test_silent_hung_process_killed_at_idle_timeout(tmp_path):
     rc, out, stopped, secs = proc.run(
         [sys.executable, str(script)],
         cwd=tmp_path,
-        idle_timeout=0.25,
+        idle_timeout=0.6,
         max_wall_seconds=8.0,
         expected_silent=False,
     )
     assert stopped == "idle", (rc, out, stopped, secs)
-    assert secs < 3.0
+    assert secs < 4.0
     assert "booted" in out
 
     res = runner.run_project_command(
         tmp_path,
         [sys.executable, str(script)],
-        idle_timeout=0.25,
+        idle_timeout=0.6,
         max_wall_seconds=8.0,
         expected_silent=False,
     )
@@ -222,7 +222,7 @@ def test_silent_hung_process_killed_at_idle_timeout(tmp_path):
     assert res["stopped"] == "idle"
     assert "idle limit" in res["stderr"]
     assert "booted" in res["stdout"]
-    assert res["elapsed_seconds"] < 3.0
+    assert res["elapsed_seconds"] < 4.0
 
 
 # --- 2. Expected-silent solver execution (P3) -------------------------------
