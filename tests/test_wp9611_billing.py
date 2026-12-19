@@ -78,6 +78,7 @@ def _small_quote(bound_usd: float, *, model: str = "gpt-mock", provider: str = "
         scheduled_task_id=ctx.get("scheduled_task_id", ""),
         retry_of=ctx.get("retry_of", ""),
         attempt_index=ctx.get("attempt_index", 1),
+        project_id=ctx.get("project_id", ""),
         upper_bound_usd=bound_usd,
         defensible_upper_bound_usd=bound_usd,
         upper_bound_proven=True,
@@ -1181,3 +1182,610 @@ def test_v094_replay_8790_records_missing_receipts_day_rollover_concurrent_and_r
     assert receipt["outside_control"]["flat_rate_quota_calls"] == 0
     assert receipt["outside_control"]["local_gpu_seconds"] == 0.0
     assert receipt["provider_estimate_is_guarantee"] is False
+
+
+# ---------------------------------------------------------------- Repair 1 regressions
+
+
+def test_repair1_strict_mode_active_without_global_cap(tmp_path):
+    # strict=True with no max_cost cap: unknown pricing still fails closed.
+    led = billing.BillingLedger(
+        tmp_path / "strict_no_cap.json", root_task_id="r", max_cost_usd=0.0, strict=True
+    )
+    assert led.strict is True
+    assert led.snapshot()["strict"] is True
+    unknown_cfg = Config()
+    unknown_cfg.base_url = "http://127.0.0.1:1/v1"
+    unknown_cfg.provider = "openai"
+    unknown_cfg.model = "unpriced-repair1"
+    unknown_cfg.tier = "hosted"
+    unknown_cfg.active_tier = "hosted"
+    unknown_cfg.active_profile = "u"
+    unknown_cfg.api_key = "x"
+    q_unknown = billing.quote_attempt(
+        unknown_cfg,
+        payload={"model": "unpriced-repair1", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 10},
+        max_tokens=10,
+    )
+    with pytest.raises(billing.StrictBudgetRefusal) as exc:
+        led.reserve(q_unknown)
+    assert exc.value.reason_code == "unknown_pricing"
+    # A proven call succeeds even with max_cost_usd == 0.
+    q_ok = _small_quote(0.01, tag="no-cap-ok")
+    rid = led.reserve(q_ok)
+    led.mark_dispatched(rid)
+    led.record_wire_post(rid)
+    with pytest.raises(billing.StrictBudgetRefusal) as exc_missing:
+        led.settle(rid, billing.compute_actual_cost(q_ok, {}))
+    assert exc_missing.value.reason_code == "unknown_usage"
+    assert led.snapshot()["poisoned"] is True
+
+    # daily_limit_usd with max_cost_usd == 0: strict and daily cap enforced.
+    daily = billing.BillingLedger(
+        tmp_path / "strict_daily.json",
+        root_task_id="r",
+        max_cost_usd=0.0,
+        daily_limit_usd=0.01,
+        strict=True,
+    )
+    assert daily.strict is True and daily.snapshot()["strict"] is True
+    q1 = _small_quote(0.008, tag="daily1")
+    rid1 = daily.reserve(q1)
+    daily.release_unbilled(rid1)
+    # Add one admitted call then exceed the daily cap; no global cap involved.
+    q_admit = _small_quote(0.006, tag="daily-admit")
+    rid_admit = daily.reserve(q_admit)
+    daily.settle(rid_admit, billing.compute_actual_cost(q_admit, {"prompt_tokens": 100, "completion_tokens": 10}))
+    with pytest.raises(billing.StrictBudgetRefusal) as exc_daily:
+        daily.reserve(_small_quote(0.02, tag="daily-over"))
+    assert exc_daily.value.reason_code == "daily_cap_exceeded"
+
+    # project_limits_usd with max_cost_usd == 0: strict and project cap enforced.
+    proj = billing.BillingLedger(
+        tmp_path / "strict_project.json",
+        root_task_id="r",
+        max_cost_usd=0.0,
+        project_limits_usd={"proj-x": 0.02},
+        strict=True,
+    )
+    assert proj.strict is True and proj.snapshot()["strict"] is True
+    qp_ok = _small_quote(0.01, tag="proj-ok", project_id="proj-x")
+    rp = proj.reserve(qp_ok)
+    proj.release_unbilled(rp)
+    qp_over = _small_quote(0.03, tag="proj-over", project_id="proj-x")
+    with pytest.raises(billing.StrictBudgetRefusal) as exc_proj:
+        proj.reserve(qp_over)
+    assert exc_proj.value.reason_code == "project_cap_exceeded"
+
+
+def test_repair1_responses_items_and_server_side_continuation_refs(tmp_path):
+    cfg = _cfg()
+    call_args = "{\"path\":\"" + ("a" * 1200) + "\"}"
+    call_name = "read_file_" + ("n" * 200)
+    call_output = "o" * 2400
+    mystery_payload = "m" * 3200
+    payload = {
+        "model": "gpt-mock",
+        "input": [
+            {"type": "function_call", "name": call_name, "arguments": call_args, "call_id": "fc1"},
+            {"type": "function_call_output", "call_id": "fc1", "output": call_output},
+            {"type": "mystery_item", "payload": mystery_payload},
+        ],
+        "max_tokens": 20,
+    }
+    est = billing.estimate_payload_tokens(payload, estimate_fn=billing._default_estimate_tokens)
+    expected_bytes = (
+        len(call_name.encode("utf-8"))
+        + len(call_args.encode("utf-8"))
+        + len(call_output.encode("utf-8"))
+        + len(mystery_payload.encode("utf-8"))
+    )
+    assert est["bound_message_tokens"] >= expected_bytes
+    q = billing.quote_attempt(cfg, payload=payload, max_tokens=20)
+    assert q.bound_input_tokens >= expected_bytes
+    assert q.count_confidence == billing.COUNT_DEFENSIBLE_UPPER_BOUND
+
+    # Server-side continuation/cache refs are unknown unless explicitly bounded.
+    for extra, component in (
+        ({"previous_response_id": "resp_abc"}, "continuation:previous_response_id"),
+        ({"cachedContent": "cachedContents/abc"}, "cache_ref:cachedContent"),
+    ):
+        p = {
+            "model": "gpt-mock",
+            "input": [{"role": "user", "content": "hi"}],
+            "max_tokens": 20,
+            **extra,
+        }
+        q_unknown = billing.quote_attempt(cfg, payload=p, max_tokens=20)
+        assert q_unknown.count_confidence == billing.COUNT_UNKNOWN
+        assert q_unknown.upper_bound_proven is False
+        assert component in q_unknown.unknown_components
+        led = billing.BillingLedger(
+            tmp_path / f"cont_{component.replace(':', '_')}.json",
+            root_task_id="cont",
+            max_cost_usd=5.0,
+            strict=True,
+        )
+        with pytest.raises(billing.StrictBudgetRefusal) as exc:
+            led.reserve(q_unknown)
+        assert exc.value.reason_code == "unproven_bound"
+        # Explicit proven bound allows strict reservation.
+        q_bound = billing.quote_attempt(cfg, payload=p, max_tokens=20, proven_input_bound=4000)
+        assert q_bound.count_confidence == billing.COUNT_DEFENSIBLE_UPPER_BOUND
+        assert q_bound.upper_bound_proven is True
+        assert q_bound.bound_input_tokens >= 4000
+        assert component not in q_bound.unknown_components
+        rid = led.reserve(q_bound)
+        assert rid
+
+
+def test_repair1_attachment_bypasses_and_unknown_formats(tmp_path):
+    cfg = _cfg()
+    png_head = (
+        b"\x89PNG\r\n\x1a\n"
+        + b"\x00\x00\x00\rIHDR"
+        + struct.pack(">II", 512, 512)
+        + b"\x08\x02\x00\x00\x00"
+    )
+    png_url = "data:image/png;base64," + base64.b64encode(png_head).decode()
+
+    unknown_cases = [
+        {"type": "text", "text": "hello", "file_data": "data:application/pdf;base64,AA=="},
+        {"type": "text", "text": "hello", "fileUri": "gs://bucket/report.pdf"},
+        {"type": "input_file", "file_id": "file-123"},
+        {"type": "input_file", "file_data": {"fileData": "data:text/plain;base64,aGk="}},
+        {"type": "media", "inlineData": {"mimeType": "audio/mpeg", "data": "SUQz"}},
+        {"type": "document", "source": {"type": "base64", "media_type": "application/x-weird", "data": "AAAA"}},
+        {"type": "image_url", "image_url": {"url": "data:image/svg+xml;base64,PHN2Zz4="}},
+        {"type": "mystery_attachment", "blob": "AAAA"},
+    ]
+    for idx, part in enumerate(unknown_cases):
+        payload = {
+            "model": "gpt-mock",
+            "messages": [{"role": "user", "content": [part]}],
+            "max_tokens": 20,
+        }
+        q = billing.quote_attempt(cfg, payload=payload, max_tokens=20)
+        assert q.count_confidence == billing.COUNT_UNKNOWN, part
+        assert q.upper_bound_proven is False, part
+        assert any(u.startswith("attachment:") for u in q.unknown_components), (part, q.unknown_components)
+        led = billing.BillingLedger(
+            tmp_path / f"attach_{idx}.json", root_task_id="att", max_cost_usd=5.0, strict=True
+        )
+        with pytest.raises(billing.StrictBudgetRefusal) as exc:
+            led.reserve(q)
+        assert exc.value.reason_code == "unknown_attachment"
+        assert led.export_receipt()["totals"]["wire_posts"] == 0
+
+    # Binary/URI fields are inspected even when text is present. A valid image
+    # alongside text is bounded by BOTH text bytes and proven image patches.
+    mixed = {
+        "type": "text",
+        "text": "describe " + ("x" * 500),
+        "image_url": {"url": png_url},
+    }
+    q_mixed = billing.quote_attempt(
+        cfg,
+        payload={"model": "gpt-mock", "messages": [{"role": "user", "content": [mixed]}], "max_tokens": 20},
+        max_tokens=20,
+    )
+    assert q_mixed.count_confidence == billing.COUNT_DEFENSIBLE_UPPER_BOUND
+    assert q_mixed.upper_bound_proven is True
+    assert q_mixed.bound_input_tokens >= 500
+    assert q_mixed.bound_input_tokens >= 1600
+
+    # Recognized attachment type with an explicit proven token bound is allowed.
+    explicit_doc = {
+        "type": "document",
+        "source": {"media_type": "application/pdf", "data": "AAAA"},
+        "token_bound": 777,
+    }
+    q_doc = billing.quote_attempt(
+        cfg,
+        payload={"model": "gpt-mock", "messages": [{"role": "user", "content": [explicit_doc]}], "max_tokens": 20},
+        max_tokens=20,
+    )
+    assert q_doc.upper_bound_proven is True
+    assert q_doc.bound_input_tokens >= 777
+
+
+def test_repair1_storage_ttl_units_and_rate_scope(tmp_path):
+    expected_hours = {"30s": 30 / 3600, "5m": 5 / 60, "2h": 2.0, "1d": 24.0}
+    for ttl, hours in expected_hours.items():
+        payload = {
+            "model": "gpt-mock",
+            "messages": [
+                {"role": "system", "content": [{"type": "text", "text": "cached", "cache_control": {"type": "ephemeral", "ttl": ttl}}]},
+                {"role": "user", "content": "hi"},
+            ],
+            "max_tokens": 10,
+        }
+        est = billing.estimate_payload_tokens(payload)
+        assert est["cache_ttl_unknown"] is False
+        assert abs(est["cache_ttl_hours"] - hours) < 1e-9
+
+    # Unrecognized TTL strings and missing cache TTL are unknown, never 1h.
+    bad_cfg = _cfg(price_cache_storage_per_mtok_hour=2.0)
+    for ttl in ("1w", "forever", "", None):
+        if ttl is None:
+            cc = {"type": "ephemeral"}
+        else:
+            cc = {"type": "ephemeral", "ttl": ttl}
+        payload = {
+            "model": "gpt-mock",
+            "messages": [{"role": "user", "content": [{"type": "text", "text": "x", "cache_control": cc}]}],
+            "max_tokens": 10,
+        }
+        est = billing.estimate_payload_tokens(payload)
+        assert est["cache_ttl_unknown"] is True, ttl
+        assert "storage:ttl_unknown" in est["unknown_components"]
+        q_bad = billing.quote_attempt(bad_cfg, payload=payload, max_tokens=10)
+        assert q_bad.count_confidence == billing.COUNT_UNKNOWN
+        assert q_bad.upper_bound_proven is False
+        assert "storage:unknown" in q_bad.unknown_components
+        led = billing.BillingLedger(
+            tmp_path / f"ttl_bad_{str(ttl)}.json", root_task_id="ttl", max_cost_usd=5.0, strict=True
+        )
+        with pytest.raises(billing.StrictBudgetRefusal) as exc:
+            led.reserve(q_bad)
+        assert exc.value.reason_code == "unknown_storage"
+
+    # Bare store: True without explicit TTL is storage:unknown even with a rate.
+    bare_store = {
+        "model": "gpt-mock",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 10,
+        "store": True,
+    }
+    est_bare = billing.estimate_payload_tokens(bare_store)
+    assert est_bare["cache_ttl_unknown"] is True
+    assert "storage:ttl_unknown" in est_bare["unknown_components"]
+    q_bare = billing.quote_attempt(bad_cfg, payload=bare_store, max_tokens=10)
+    assert q_bare.upper_bound_proven is False and "storage:unknown" in q_bare.unknown_components
+
+    # Explicit store TTL + explicit storage rate produces a proven bounded cost.
+    ttl_store = {
+        "model": "gpt-mock",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 10,
+        "store": True,
+        "store_ttl": "2h",
+    }
+    q_store = billing.quote_attempt(bad_cfg, payload=ttl_store, max_tokens=10)
+    assert q_store.upper_bound_proven is True
+    expected_storage = (
+        Decimal(q_store.bound_input_tokens) * Decimal("2.0") * Decimal("2")
+        / Decimal(1_000_000)
+    ).quantize(Decimal("0.000001"), rounding=ROUND_CEILING)
+    assert Decimal(str(q_store.cache_storage_usd)) == expected_storage
+    assert q_store.storage_bound_usd > 0.0
+
+    # Storage-rate scoping: wire model mismatch and parent-profile source leak
+    # are both rejected instead of applying the parent's storage price.
+    parent = _cfg(model="parent-model", profile="parent")
+    parent.price_cache_storage_per_mtok_hour = 5.0
+    parent.sources["price_cache_storage_per_mtok_hour"] = "profile 'parent' (explicit)"
+    r_same = billing.resolve_rates(parent, wire_model="parent-model")
+    assert r_same.cache_storage_per_mtok_hour == 5.0
+    r_other = billing.resolve_rates(parent, wire_model="child-model")
+    assert r_other.cache_storage_per_mtok_hour is None
+    parent.active_profile = "child"
+    r_profile = billing.resolve_rates(parent, wire_model="parent-model")
+    assert r_profile.cache_storage_per_mtok_hour is None
+
+
+def test_repair1_reconcile_active_settled_supersedes_and_import_hash(tmp_path):
+    ambiguous = {
+        "entry_id": "ent-amb",
+        "reservation_id": "res-1",
+        "status": "ambiguous_retained",
+        "billing_mode": "metered_api",
+        "retained_liability_usd": 0.5,
+        "actual_usd": None,
+        "timestamp": 1.0,
+    }
+    settled = {
+        "entry_id": "ent-settled",
+        "reservation_id": "res-1",
+        "status": "settled",
+        "billing_mode": "metered_api",
+        "reserved_usd": 0.5,
+        "actual_usd": 0.25,
+        "timestamp": 2.0,
+    }
+    active_receipt = {
+        "entries": [],
+        "active_reservations": [
+            {
+                "reservation_id": "res-active",
+                "upper_bound_usd": 0.75,
+                "project_id": "p",
+                "root_task_id": "root",
+            }
+        ],
+    }
+    for order in ([ambiguous, settled], [settled, ambiguous]):
+        rec_a = {"entries": [order[0]], "active_reservations": active_receipt["active_reservations"]}
+        rec_b = {"entries": [order[1]]}
+        recon = billing.reconcile_receipts(rec_a, rec_b)
+        assert recon["unique_entries"] == 1
+        assert recon["totals"]["metered_api_usd"] == 0.25
+        assert recon["totals"]["ambiguous_liability_usd"] == 0.0
+        assert recon["totals"]["unknown_usd"] == 0.0
+        assert recon["totals"]["reserved_usd"] == 0.75
+        assert len(recon["active_reservations"]) == 1
+        assert recon["active_reservations"][0]["reservation_id"] == "res-active"
+
+    # Same entry_id, different statuses/reservations: settled supersedes.
+    amb_same_eid = dict(ambiguous, entry_id="shared-eid", reservation_id="res-amb")
+    settled_same_eid = dict(settled, entry_id="shared-eid", reservation_id="res-settled")
+    for pair in ([amb_same_eid, settled_same_eid], [settled_same_eid, amb_same_eid]):
+        recon = billing.reconcile_receipts({"entries": [pair[0]]}, {"entries": [pair[1]]})
+        assert recon["unique_entries"] == 1
+        assert recon["totals"]["metered_api_usd"] == 0.25
+        assert recon["totals"]["unknown_usd"] == 0.0
+
+    # import_receipt: settled supersedes stale ambiguous and preserves active.
+    led = billing.BillingLedger(
+        tmp_path / "merge.json", root_task_id="merge", max_cost_usd=5.0, strict=True
+    )
+    r1 = led.import_receipt({"entries": [ambiguous], "active_reservations": active_receipt["active_reservations"]})
+    assert r1["imported"] == 1
+    assert r1["totals"]["unknown_usd"] == 0.5
+    assert r1["totals"]["reserved_usd"] == 0.75
+    r2 = led.import_receipt({"entries": [settled]})
+    assert r2["imported"] == 1 and r2["replaced"] == 1
+    snap = led.snapshot()
+    assert snap["spent_usd"] == 0.25
+    assert snap["unknown_usd"] == 0.0
+    assert snap["outstanding_usd"] == 0.75
+    # Importing stale ambiguous after settled must not override or double count.
+    r3 = led.import_receipt({"entries": [ambiguous]})
+    assert r3["imported"] == 0 and r3["duplicates_skipped"] == 1
+    assert led.snapshot()["spent_usd"] == 0.25
+    assert led.snapshot()["unknown_usd"] == 0.0
+    assert len(led.export_receipt()["entries"]) == 1
+
+    # Synthetic entry_id hash is computed BEFORE seen-id dedup.
+    noid_receipt = {
+        "entries": [
+            {
+                "reservation_id": "res-noid",
+                "status": "settled",
+                "billing_mode": "metered_api",
+                "actual_usd": 0.125,
+                "timestamp": 1.0,
+            }
+        ]
+    }
+    led2 = billing.BillingLedger(
+        tmp_path / "noid.json", root_task_id="noid", max_cost_usd=5.0, strict=True
+    )
+    first = led2.import_receipt(noid_receipt)
+    second = led2.import_receipt(noid_receipt)
+    assert first["imported"] == 1 and second["imported"] == 0
+    assert second["duplicates_skipped"] == 1
+    assert led2.snapshot()["spent_usd"] == 0.125
+    assert len(led2.export_receipt()["entries"]) == 1
+
+
+def test_repair1_effort_kwarg_unbounded_reasoning(tmp_path):
+    cfg = _cfg()
+    payload = {
+        "model": "gpt-mock",
+        "messages": [{"role": "user", "content": "think"}],
+        "max_tokens": 100,
+    }
+    q_effort = billing.quote_attempt(cfg, payload=payload, max_tokens=100, effort="high")
+    assert q_effort.count_confidence == billing.COUNT_UNKNOWN
+    assert q_effort.upper_bound_proven is False
+    assert "reasoning:budget_unknown" in q_effort.unknown_components
+    payload_effort = dict(payload, effort="high")
+    q_payload = billing.quote_attempt(cfg, payload=payload_effort, max_tokens=100)
+    assert q_payload.unknown_components == q_effort.unknown_components
+    assert q_payload.count_confidence == q_effort.count_confidence
+
+    led = billing.BillingLedger(
+        tmp_path / "effort.json", root_task_id="effort", max_cost_usd=5.0, strict=True
+    )
+    with pytest.raises(billing.StrictBudgetRefusal) as exc:
+        led.reserve(q_effort)
+    assert exc.value.reason_code == "unbounded_reasoning"
+
+    for off in ("off", "default", ""):
+        q_ok = billing.quote_attempt(cfg, payload=payload, max_tokens=100, effort=off)
+        assert q_ok.upper_bound_proven is True
+
+    bounded = dict(payload, reasoning={"type": "enabled", "budget_tokens": 500})
+    q_bounded = billing.quote_attempt(cfg, payload=bounded, max_tokens=100, effort="high")
+    assert q_bounded.upper_bound_proven is True
+    assert q_bounded.bound_output_tokens == 600
+
+
+def test_repair1_check_enforces_daily_and_project_caps(tmp_path):
+    ts = datetime(2026, 12, 17, 12, 0, tzinfo=timezone.utc).timestamp()
+    next_day = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc).timestamp()
+    ledger = billing.BillingLedger(
+        tmp_path / "check_daily.json",
+        root_task_id="daily",
+        max_cost_usd=0.0,
+        daily_limit_usd=0.015,
+        strict=True,
+    )
+    q = _small_quote(0.01, tag="check-daily")
+    _settle_direct(ledger, q, prompt=1000, completion=250, now=ts)  # actual $0.0175
+    with pytest.raises(billing.StrictBudgetRefusal) as exc:
+        ledger.check(now=ts)
+    assert exc.value.reason_code == "daily_cap_exceeded"
+    # Day rollover clears the daily check (no global cap).
+    ledger.check(now=next_day)
+
+    proj = billing.BillingLedger(
+        tmp_path / "check_project.json",
+        root_task_id="proj",
+        max_cost_usd=0.0,
+        project_limits_usd={"p1": 0.015},
+        strict=True,
+    )
+    qp = _small_quote(0.01, tag="check-proj", project_id="p1")
+    _settle_direct(proj, qp, prompt=1000, completion=250, now=ts)
+    with pytest.raises(billing.StrictBudgetRefusal) as exc_p:
+        proj.check(now=ts)
+    assert exc_p.value.reason_code == "project_cap_exceeded"
+
+
+def test_repair1_snapshot_scope_filters_before_dedup_and_in_by_buckets(tmp_path):
+    path = tmp_path / "scope.json"
+    led = billing.BillingLedger(
+        path, root_task_id="rootA", project_id="p1", max_cost_usd=10.0, strict=False
+    )
+    state = json.loads(path.read_text(encoding="utf-8"))
+    state["entries"] = [
+        # Out-of-scope duplicate entry_id appears first.
+        {
+            "entry_id": "dup-eid", "reservation_id": "r0", "root_task_id": "rootB",
+            "project_id": "p2", "status": "settled", "billing_mode": "metered_api",
+            "actual_usd": 7.0, "provider": "openai", "model": "m2",
+            "child_id": "childB", "timestamp": 1.0,
+        },
+        {
+            "entry_id": "dup-eid", "reservation_id": "r1", "root_task_id": "rootA",
+            "project_id": "p1", "status": "settled", "billing_mode": "metered_api",
+            "actual_usd": 3.0, "provider": "anthropic", "model": "m1",
+            "child_id": "childA", "timestamp": 2.0,
+        },
+        {
+            "entry_id": "e1", "reservation_id": "r2", "root_task_id": "rootA",
+            "project_id": "p1", "status": "settled", "billing_mode": "metered_api",
+            "actual_usd": 1.0, "provider": "anthropic", "model": "m1",
+            "child_id": "childA", "timestamp": 3.0,
+        },
+        # In-scope duplicate of e1 must be ignored.
+        {
+            "entry_id": "e1", "reservation_id": "r3", "root_task_id": "rootA",
+            "project_id": "p1", "status": "settled", "billing_mode": "metered_api",
+            "actual_usd": 9.0, "provider": "anthropic", "model": "m1",
+            "child_id": "childA", "timestamp": 4.0,
+        },
+    ]
+    path.write_text(json.dumps(state), encoding="utf-8")
+
+    scoped = led.snapshot(project_id="p1")
+    assert scoped["spent_usd"] == 4.0
+    assert scoped["totals"]["attempts"] == 2
+    for bucket_name in ("by_root", "by_project", "by_provider", "by_child", "by_model", "by_site"):
+        bucket = scoped[bucket_name]
+        assert bucket, bucket_name
+        assert round(sum(v["metered_api_usd"] for v in bucket.values()), 9) == 4.0
+        assert sum(v["attempts"] for v in bucket.values()) == 2
+    assert set(scoped["by_root"]) == {"rootA"}
+    assert set(scoped["by_project"]) == {"p1"}
+    assert set(scoped["by_provider"]) == {"anthropic"}
+
+    scoped_root = led.snapshot(root_task_id="rootB")
+    assert scoped_root["spent_usd"] == 7.0
+    assert scoped_root["totals"]["attempts"] == 1
+    assert set(scoped_root["by_project"]) == {"p2"}
+
+
+def test_repair1_unknown_provider_tool_types(tmp_path):
+    cfg = _cfg()
+    payload = {
+        "model": "gpt-mock",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "brand_new_provider_tool", "config": {"x": 1}}],
+        "max_tokens": 10,
+    }
+    q = billing.quote_attempt(cfg, payload=payload, max_tokens=10)
+    assert q.count_confidence == billing.COUNT_UNKNOWN
+    assert q.upper_bound_proven is False
+    assert "tool:unknown" in q.unknown_components
+    led = billing.BillingLedger(
+        tmp_path / "tool_unknown.json", root_task_id="tool", max_cost_usd=5.0, strict=True
+    )
+    with pytest.raises(billing.StrictBudgetRefusal) as exc:
+        led.reserve(q)
+    assert exc.value.reason_code == "unknown_tool_cost"
+
+    # Recognized function schema and priced builtin remain proven/bounded.
+    ok = dict(
+        payload,
+        tools=[
+            {"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}},
+            {"type": "web_search"},
+        ],
+    )
+    q_ok = billing.quote_attempt(cfg, payload=ok, max_tokens=10)
+    assert q_ok.upper_bound_proven is True
+    assert q_ok.provider_tool_usd > 0.0
+
+
+def test_repair1_boolean_token_bounds_rejected(tmp_path):
+    cfg = _cfg()
+    led = billing.BillingLedger(
+        tmp_path / "bool_bound.json", root_task_id="bool", max_cost_usd=5.0, strict=True
+    )
+    for payload in (
+        {"model": "gpt-mock", "messages": [{"role": "user", "content": "hi"}], "max_tokens": True},
+        {"model": "gpt-mock", "messages": [{"role": "user", "content": "hi"}], "max_completion_tokens": True},
+        {"model": "gpt-mock", "messages": [{"role": "user", "content": "hi"}], "max_output_tokens": True},
+        {"model": "gpt-mock", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100, "max_completion_tokens": True},
+        {
+            "model": "gpt-mock",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 100,
+            "generationConfig": {"maxOutputTokens": True},
+        },
+        {
+            "model": "gpt-mock",
+            "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 100,
+            "generationConfig": {"thinkingConfig": {"thinkingBudget": True}},
+        },
+    ):
+        q = billing.quote_attempt(cfg, payload=payload)
+        assert q.count_confidence == billing.COUNT_UNKNOWN, payload
+        assert q.upper_bound_proven is False, payload
+        assert any(u.startswith("output:invalid_bound") or u.startswith("reasoning:") for u in q.unknown_components), payload
+        with pytest.raises(billing.StrictBudgetRefusal):
+            led.reserve(q)
+
+    q_param = billing.quote_attempt(
+        cfg,
+        payload={"model": "gpt-mock", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 100},
+        max_tokens=True,
+    )
+    assert q_param.count_confidence == billing.COUNT_UNKNOWN
+    assert "output:invalid_bound" in q_param.unknown_components
+
+
+def test_repair1_advisory_missing_receipt_reconciles(tmp_path):
+    led = billing.BillingLedger(
+        tmp_path / "adv_reconcile.json", root_task_id="adv", max_cost_usd=5.0, strict=False
+    )
+    q = _small_quote(0.25, tag="adv-missing")
+    rid = led.reserve(q)
+    led.mark_dispatched(rid)
+    led.record_wire_post(rid)
+    missing = billing.compute_actual_cost(q, {}, prompt_est=1000, out_tokens_est=100)
+    entry = led.settle(rid, missing, accepted=False)
+    assert entry["status"] == "settled"
+    assert entry["actual_usd"] is None
+    assert entry["retained_liability_usd"] == 0.25
+    snap = led.snapshot()
+    assert snap["spent_usd"] == 0.0
+    assert snap["unknown_usd"] == 0.25
+
+    assert led.reconcile_ambiguous(rid, 0.15, note="late advisory receipt") is True
+    assert led.reconcile_ambiguous(rid, 0.15) is False
+    snap2 = led.snapshot()
+    assert snap2["spent_usd"] == 0.15
+    assert snap2["unknown_usd"] == 0.0
+    settled = [
+        e for e in led.export_receipt()["entries"]
+        if e.get("reservation_id") == rid and e.get("status") == "settled"
+    ]
+    assert len(settled) == 1
+    assert settled[0]["actual_usd"] == 0.15
+    assert settled[0]["retained_liability_usd"] == 0.0
+    assert settled[0]["usage_reported"] is True

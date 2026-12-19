@@ -489,15 +489,19 @@ def resolve_rates(
         raw_s = getattr(cfg, _sk, None)
         if raw_s is None:
             continue
-        if _is_invalid_negative_or_nan(raw_s):
+        # Scope storage pricing through the same model/profile scope rules as
+        # token prices so a parent-model storage rate never leaks onto a
+        # different wire model or derived role profile.
+        sv, exp_s, src_s, inv_s = _extract_cfg_price(
+            cfg, _sk, wire_model=model, is_local=is_local
+        )
+        if inv_s:
             storage_rate = None
             storage_source = "invalid_storage_price"
             break
-        sv = _finite_nonneg(raw_s)
-        if sv is not None:
-            src_s = str((getattr(cfg, "sources", None) or {}).get(_sk, "config") or "config")
+        if exp_s and sv is not None:
             storage_rate = sv
-            storage_source = src_s
+            storage_source = src_s or "config"
             break
 
     p_in, exp_in, src_in, inv_in = _extract_cfg_price(
@@ -776,54 +780,221 @@ def _parse_image_dimensions(data: bytes) -> tuple[int, int] | None:
     return None
 
 
+def _iter_part_strings(obj: Any, keys: set[str], depth: int = 0):
+    """Yield string values under attachment/data keys recursively."""
+    if depth > 8:
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl in keys:
+                if isinstance(v, str):
+                    yield v
+                elif isinstance(v, dict):
+                    yield from _iter_part_strings(v, keys, depth + 1)
+                elif isinstance(v, list):
+                    for item in v:
+                        if isinstance(item, str):
+                            yield item
+                        else:
+                            yield from _iter_part_strings(item, keys, depth + 1)
+            if isinstance(v, (dict, list)):
+                yield from _iter_part_strings(v, keys, depth + 1)
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, str):
+                yield item
+            else:
+                yield from _iter_part_strings(item, keys, depth + 1)
+
+
+def _decode_data_string(raw: str) -> bytes | None:
+    if not isinstance(raw, str):
+        return None
+    txt = raw.strip()
+    if not txt:
+        return None
+    low = txt.lower()
+    if low.startswith(("http://", "https://", "gs://", "s3://", "file://")):
+        return None
+    if txt.startswith("data:"):
+        if "," not in txt:
+            return None
+        head, payload = txt.split(",", 1)
+        if ";base64" not in head.lower():
+            return payload.encode("utf-8", "replace")
+        txt = payload.strip()
+    try:
+        return base64.b64decode(txt, validate=False)
+    except (binascii.Error, ValueError):
+        try:
+            return base64.b64decode(txt + "=" * (-len(txt) % 4))
+        except Exception:
+            return None
+
+
 def _image_bytes_from_part(part: dict[str, Any]) -> bytes | None:
     try:
-        candidates: list[Any] = []
-        for key in ("image_url", "url", "image", "source"):
-            if key in part:
-                val = part[key]
-                if isinstance(val, dict):
-                    for k2 in ("url", "data", "bytes", "base64"):
-                        if k2 in val:
-                            candidates.append(val[k2])
-                else:
-                    candidates.append(val)
-        for key in ("data", "b64_json", "base64"):
-            if key in part:
-                candidates.append(part[key])
-        for raw in candidates:
-            if not isinstance(raw, str):
-                continue
-            if raw.startswith("data:"):
-                if "," not in raw:
-                    return None
-                head, payload = raw.split(",", 1)
-                if ";base64" not in head:
-                    return payload.encode("utf-8", "replace")
-                raw = payload
-            raw = raw.strip()
-            if not raw:
-                continue
-            try:
-                return base64.b64decode(raw, validate=False)
-            except (binascii.Error, ValueError):
-                try:
-                    return base64.b64decode(raw + "=" * (-len(raw) % 4))
-                except Exception:
-                    return None
+        data_keys = {
+            "image_url", "image", "input_image", "source", "media", "inline_data",
+            "inlinedata", "file_data", "filedata", "data", "bytes", "base64",
+            "b64_json", "url", "fileuri", "file_uri",
+        }
+        for raw in _iter_part_strings(part, data_keys):
+            payload = _decode_data_string(raw)
+            if payload:
+                return payload
     except Exception:
         return None
     return None
 
 
+def _extract_part_mime(part: dict[str, Any]) -> str:
+    """Return a lower-case MIME type declared anywhere in an attachment part."""
+    def _walk(obj: Any, depth: int = 0) -> str:
+        if depth > 8:
+            return ""
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                kl = str(k).lower()
+                if kl in ("media_type", "mime_type", "mimetype", "content_type", "contenttype"):
+                    if isinstance(v, str) and v.strip():
+                        return v.strip().lower()
+                if kl in ("url", "fileuri", "file_uri", "image_url", "file_data", "filedata", "data", "source", "inline_data", "inlinedata", "media"):
+                    if isinstance(v, str) and v.strip().lower().startswith("data:"):
+                        head = v.strip()[5:].split(",", 1)[0]
+                        mime = head.split(";", 1)[0].strip().lower()
+                        if mime:
+                            return mime
+                    if isinstance(v, (dict, list)):
+                        got = _walk(v, depth + 1)
+                        if got:
+                            return got
+            # Nested data structures may carry a media type.
+            for v in obj.values():
+                if isinstance(v, (dict, list)):
+                    got = _walk(v, depth + 1)
+                    if got:
+                        return got
+        elif isinstance(obj, list):
+            for item in obj:
+                got = _walk(item, depth + 1)
+                if got:
+                    return got
+        return ""
+    try:
+        return _walk(part)
+    except Exception:
+        return ""
+
+
+_ATTACHMENT_FIELD_KEYS = {
+    "input_file", "file_data", "filedata", "fileuri", "file_uri", "file_id",
+    "fileid", "media", "source", "inlinedata", "inline_data", "image_url",
+    "image", "input_image", "document", "file", "pdf", "audio", "input_audio",
+    "video", "data", "bytes", "base64", "b64_json", "url", "media_url",
+    "media_data", "attachment", "attachments",
+}
+_IMAGE_PART_TYPES = {
+    "image_url", "image", "input_image", "image_file", "image_file_data",
+    "image_base64", "vision",
+}
+_ATTACHMENT_PART_TYPES = {
+    "document", "file", "pdf", "attachment", "input_file", "file_data",
+    "filedata", "media", "audio", "input_audio", "video",
+}
+_TEXT_PART_TYPES = {"text", "input_text", "output_text"}
+_STRUCTURED_TEXT_PART_TYPES = {
+    "tool_use", "tool_result", "thinking", "redacted_thinking", "reasoning",
+    "json", "json_object", "message", "computer_call", "computer_call_output",
+    "web_search_call", "file_search_call", "code_interpreter_call",
+    "local_shell_call", "mcp_call",
+}
+_SUPPORTED_IMAGE_MIMES = {
+    "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp",
+}
+_KNOWN_ATTACHMENT_MIMES = {
+    "application/pdf", "text/plain", "text/csv", "text/markdown",
+    "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+}
+
+
+def _part_has_attachment_fields(part: dict[str, Any], depth: int = 0) -> bool:
+    if depth > 8:
+        return False
+    if isinstance(part, dict):
+        for k, v in part.items():
+            kl = str(k).lower()
+            if kl == "cache_control":
+                continue
+            if kl in _ATTACHMENT_FIELD_KEYS:
+                if v is None:
+                    continue
+                if isinstance(v, str) and not v.strip():
+                    continue
+                if isinstance(v, (list, dict)) and not v:
+                    continue
+                return True
+            if isinstance(v, (dict, list)) and kl not in ("parameters", "input_schema"):
+                if _part_has_attachment_fields(v, depth + 1):
+                    return True
+    elif isinstance(part, list):
+        return any(isinstance(x, dict) and _part_has_attachment_fields(x, depth + 1) for x in part)
+    return False
+
+
+def _find_explicit_token_bound(obj: Any, depth: int = 0) -> tuple[int | None, bool]:
+    """Find an explicit token bound; return ``(value, invalid_bool_or_negative)``."""
+    if depth > 8:
+        return None, False
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if str(k).lower() in ("token_bound", "token_count", "tokens"):
+                if v is None:
+                    continue
+                if isinstance(v, bool):
+                    return None, True
+                try:
+                    n = int(v)
+                except (TypeError, ValueError):
+                    return None, True
+                if n < 0:
+                    return None, True
+                return n, False
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                got, bad = _find_explicit_token_bound(v, depth + 1)
+                if got is not None or bad:
+                    return got, bad
+    elif isinstance(obj, list):
+        for item in obj:
+            got, bad = _find_explicit_token_bound(item, depth + 1)
+            if got is not None or bad:
+                return got, bad
+    return None, False
+
+
+def _mime_supported_for_attachment(mime: str, ptype: str) -> bool:
+    if not mime:
+        return True
+    if mime in _SUPPORTED_IMAGE_MIMES or mime in _KNOWN_ATTACHMENT_MIMES:
+        return True
+    if mime.startswith("audio/") and ptype in ("audio", "input_audio", "media", "file", "attachment"):
+        return True
+    if mime.startswith("video/") and ptype in ("video", "media", "file", "attachment"):
+        return True
+    if mime.startswith("text/") and ptype in ("document", "file", "attachment", "input_file"):
+        return True
+    return False
+
+
 def _image_upper_bound_tokens(dimensions: tuple[int, int] | None, part: dict[str, Any]) -> int | None:
-    explicit = None
-    for k in ("token_bound", "token_count", "tokens"):
-        if k in part and isinstance(part[k], (int, float)) and not isinstance(part[k], bool):
-            try:
-                explicit = max(0, int(part[k]))
-            except Exception:
-                explicit = None
+    explicit, invalid = _find_explicit_token_bound(part)
+    if invalid:
+        return None
     if explicit is not None:
         return explicit
     if dimensions is None:
@@ -870,51 +1041,102 @@ def _count_content_bounds(content: Any, est_fn) -> dict[str, Any]:
                 out["advisory_text"] += a
                 out["upper_text"] += u
                 continue
-            ptype = str(part.get("type") or "").lower()
+            ptype = str(part.get("type") or "").strip().lower()
+            has_attach_fields = _part_has_attachment_fields(part)
+            mime = _extract_part_mime(part)
             is_image = (
-                ptype in ("image_url", "image", "input_image")
-                or "inlineData" in part or "inline_data" in part
+                ptype in _IMAGE_PART_TYPES
+                or "image" in ptype
+                or mime.startswith("image/")
+                or any(str(k).lower() in ("image_url", "image", "input_image")
+                       for k in part.keys())
             )
+            text_val = part.get("text")
+            is_attachment = (
+                is_image
+                or ptype in _ATTACHMENT_PART_TYPES
+                or (has_attach_fields and ptype not in _TEXT_PART_TYPES)
+                or (has_attach_fields and ptype in _TEXT_PART_TYPES)
+            )
+            if not is_attachment:
+                if isinstance(text_val, str):
+                    a, u = _text_advisory_upper(text_val, est_fn)
+                    out["advisory_text"] += a
+                    out["upper_text"] += u
+                else:
+                    a, u = _json_bytes_upper(part, est_fn)
+                    out["advisory_text"] += a
+                    out["upper_text"] += u
+                if (
+                    ptype
+                    and ptype not in _TEXT_PART_TYPES
+                    and ptype not in _STRUCTURED_TEXT_PART_TYPES
+                    and ptype not in _ATTACHMENT_PART_TYPES
+                ):
+                    out["proven"] = False
+                    out["unknown"].append(f"attachment:unknown_type:{ptype}")
+                continue
+
+            # Always account for any text alongside binary/URI fields too.
+            if isinstance(text_val, str):
+                a, u = _text_advisory_upper(text_val, est_fn)
+                out["advisory_text"] += a
+                out["upper_text"] += u
+
             if is_image:
                 out["advisory_images"] += _DEFAULT_IMAGE_TOKENS
+                explicit, invalid_explicit = _find_explicit_token_bound(part)
                 dims = _parse_image_dimensions(_image_bytes_from_part(part) or b"")
+                supported_mime = not mime or mime in _SUPPORTED_IMAGE_MIMES
+                if not supported_mime:
+                    out["proven"] = False
+                    out["unknown"].append(f"attachment:unsupported_mime:{mime}")
+                if invalid_explicit:
+                    out["proven"] = False
+                    out["unknown"].append("attachment:invalid_bound")
                 upper = _image_upper_bound_tokens(dims, part)
                 if upper is None:
                     out["proven"] = False
                     out["unknown"].append("attachment:image_dimensions_unknown")
                 else:
                     out["upper_images"] += int(upper)
+                if not supported_mime and upper is not None:
+                    # Still keep advisory estimate; proven flag remains false.
+                    pass
                 continue
-            if ptype in ("document", "file", "pdf", "attachment", "audio", "input_audio", "video"):
-                if isinstance(part.get("text"), str):
-                    a, u = _text_advisory_upper(part["text"], est_fn)
-                    out["advisory_text"] += a
-                    out["upper_text"] += u
-                else:
-                    explicit = None
-                    for k in ("token_bound", "token_count", "tokens"):
-                        v = part.get(k)
-                        if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
-                            explicit = int(v)
-                    if explicit is None:
-                        out["proven"] = False
-                        out["unknown"].append(f"attachment:{ptype}_unknown")
-                    else:
-                        out["upper_text"] += explicit
-                        out["advisory_text"] += explicit
+
+            # Non-image attachment (binary/URI/document/audio/video/etc.).
+            # Any part with binary/URI fields is inspected even when text exists.
+            if ptype in _TEXT_PART_TYPES or not ptype:
+                out["proven"] = False
+                out["unknown"].append(f"attachment:unknown_type:{ptype or 'unknown'}")
                 continue
-            if "text" in part and isinstance(part["text"], str):
-                a, u = _text_advisory_upper(part["text"], est_fn)
-                out["advisory_text"] += a
-                out["upper_text"] += u
+            if ptype not in _ATTACHMENT_PART_TYPES:
+                out["proven"] = False
+                out["unknown"].append(f"attachment:unknown_type:{ptype}")
+                continue
+            if mime and not _mime_supported_for_attachment(mime, ptype):
+                out["proven"] = False
+                out["unknown"].append(f"attachment:unsupported_mime:{mime}")
+                continue
+            explicit, invalid_explicit = _find_explicit_token_bound(part)
+            if invalid_explicit:
+                out["proven"] = False
+                out["unknown"].append("attachment:invalid_bound")
+            elif explicit is not None:
+                out["upper_text"] += explicit
+                out["advisory_text"] += explicit
             else:
-                a, u = _json_bytes_upper(part, est_fn)
-                out["advisory_text"] += a
-                out["upper_text"] += u
+                out["proven"] = False
+                out["unknown"].append(f"attachment:{ptype}_unknown")
         return out
     if isinstance(content, dict):
         if "parts" in content and isinstance(content["parts"], list):
             return _count_content_bounds(content["parts"], est_fn)
+        # A content dict carrying binary/URI fields is an attachment even if
+        # it also has a text key.
+        if _part_has_attachment_fields(content):
+            return _count_content_bounds([content], est_fn)
         a, u = _json_bytes_upper(content, est_fn)
         out["advisory_text"] += a
         out["upper_text"] += u
@@ -925,7 +1147,28 @@ def _count_content_bounds(content: Any, est_fn) -> dict[str, Any]:
     return out
 
 
-def _extract_reasoning_config(payload: dict[str, Any]) -> tuple[int, bool, int]:
+def _parse_token_bound(value: Any) -> tuple[int | None, bool]:
+    """Parse a token bound, rejecting booleans and invalid/negative values."""
+    if value is None:
+        return None, False
+    if isinstance(value, bool):
+        return None, True
+    if isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            return None, True
+        value = int(value)
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None, True
+    if n < 0:
+        return None, True
+    return n, False
+
+
+def _extract_reasoning_config(
+    payload: dict[str, Any], *, effort: str = ""
+) -> tuple[int, bool, int]:
     """Return ``(explicit_reasoning_budget_tokens, reasoning_requested, invalid)``."""
     budget = 0
     requested = False
@@ -938,80 +1181,158 @@ def _extract_reasoning_config(payload: dict[str, Any]) -> tuple[int, bool, int]:
             for k in ("max_tokens", "max_completion_tokens", "budget_tokens", "token_budget"):
                 if k in obj and obj[k] is not None:
                     requested = True
-                    try:
-                        n = int(obj[k])
-                        if n < 0:
-                            invalid += 1
-                        else:
-                            budget = max(budget, n)
-                    except (TypeError, ValueError):
+                    n, bad = _parse_token_bound(obj[k])
+                    if bad:
                         invalid += 1
+                    elif n is not None:
+                        budget = max(budget, n)
         elif isinstance(obj, (str, bool, int)):
             if obj not in (False, "", None):
                 requested = True
-                if isinstance(obj, int) and obj > 0:
-                    budget = max(budget, int(obj))
+                if isinstance(obj, bool):
+                    invalid += 1
+                elif isinstance(obj, int):
+                    if obj < 0:
+                        invalid += 1
+                    else:
+                        budget = max(budget, int(obj))
     for key in ("reasoning_effort", "effort"):
         v = payload.get(key)
         if isinstance(v, str) and v.strip() and v.strip().lower() not in ("none", "off", "default"):
             requested = True
+    # The explicit quote_attempt(effort=...) kwarg is checked identically to
+    # payload["effort"] for unbounded reasoning.
+    if isinstance(effort, str) and effort.strip() and effort.strip().lower() not in ("none", "off", "default"):
+        requested = True
     gen_cfg = payload.get("generationConfig")
     if isinstance(gen_cfg, dict):
         tcfg = gen_cfg.get("thinkingConfig")
         if isinstance(tcfg, dict):
             if tcfg:
                 requested = True
-            tb = tcfg.get("thinkingBudget")
-            if tb is not None:
-                try:
-                    n = int(tb)
-                    if n < 0:
-                        invalid += 1
-                    else:
-                        budget = max(budget, n)
-                except (TypeError, ValueError):
+            if "thinkingBudget" in tcfg and tcfg.get("thinkingBudget") is not None:
+                requested = True
+                n, bad = _parse_token_bound(tcfg.get("thinkingBudget"))
+                if bad:
                     invalid += 1
+                elif n is not None:
+                    budget = max(budget, n)
     return budget, requested, invalid
 
 
-def _payload_cache_ttl_hours(payload: dict[str, Any]) -> tuple[bool, float]:
-    """Detect explicit cache markers and a conservative max TTL in hours."""
+_TTL_UNIT_HOURS = {
+    "s": Decimal("1") / Decimal("3600"),
+    "m": Decimal("1") / Decimal("60"),
+    "h": Decimal("1"),
+    "d": Decimal("24"),
+}
+
+
+def _parse_ttl_hours(value: Any, *, bare_number_unit: str | None = "h") -> tuple[float | None, bool]:
+    """Parse a TTL value with s/m/h/d units; return ``(hours, invalid)``."""
+    if value is None:
+        return None, False
+    if isinstance(value, bool):
+        return None, True
+    if isinstance(value, (int, float)):
+        try:
+            if not math.isfinite(float(value)) or float(value) <= 0:
+                return None, True
+            if bare_number_unit is None:
+                return None, True
+            d = Decimal(str(value))
+            unit = Decimal(_TTL_UNIT_HOURS.get(bare_number_unit, "1"))
+            return float(d * unit), False
+        except Exception:
+            return None, True
+    if isinstance(value, str):
+        txt = value.strip().lower()
+        m = re.match(r"^(\d+(?:\.\d+)?)\s*([smhd])$", txt)
+        if not m:
+            if bare_number_unit is not None and re.match(r"^\d+(?:\.\d+)?$", txt):
+                num = Decimal(m.group(0) if m else txt)
+                if num <= 0:
+                    return None, True
+                return float(num * Decimal(_TTL_UNIT_HOURS.get(bare_number_unit, "1"))), False
+            return None, True
+        num = Decimal(m.group(1))
+        if num <= 0:
+            return None, True
+        return float(num * Decimal(_TTL_UNIT_HOURS[m.group(2)])), False
+    return None, True
+
+
+def _payload_cache_ttl_info(payload: dict[str, Any]) -> tuple[bool, float, bool]:
+    """Detect cache markers/requests and conservative TTL; never assume 1h."""
     has_cache = False
     ttl_hours = 0.0
+    ttl_unknown = False
 
-    def _scan(obj: Any) -> None:
-        nonlocal has_cache, ttl_hours
+    def _record_ttl(value: Any, source: str) -> None:
+        nonlocal ttl_hours, ttl_unknown
+        if source.endswith("_hours"):
+            hours, bad = _parse_ttl_hours(value, bare_number_unit="h")
+        elif source in ("ttl", "cache_control_ttl"):
+            # cache_control TTL strings require an explicit unit.
+            if isinstance(value, str):
+                hours, bad = _parse_ttl_hours(value, bare_number_unit=None)
+            else:
+                hours, bad = _parse_ttl_hours(value, bare_number_unit="s")
+        else:
+            hours, bad = _parse_ttl_hours(value, bare_number_unit="h")
+        if bad or hours is None or hours <= 0:
+            ttl_unknown = True
+        else:
+            ttl_hours = max(ttl_hours, hours)
+
+    def _scan(obj: Any, depth: int = 0) -> None:
+        nonlocal has_cache, ttl_unknown
+        if depth > 12:
+            return
         if isinstance(obj, dict):
-            if "cache_control" in obj and obj.get("cache_control"):
+            if (
+                "cache_control" in obj
+                and obj.get("cache_control") is not None
+                and obj.get("cache_control") is not False
+            ):
                 has_cache = True
                 cc = obj.get("cache_control")
                 if isinstance(cc, dict):
-                    ttl = str(cc.get("ttl") or "").strip().lower()
-                    if ttl.endswith("h"):
-                        try:
-                            ttl_hours = max(ttl_hours, float(ttl[:-1]))
-                        except ValueError:
-                            pass
-                    elif ttl.endswith("m"):
-                        try:
-                            ttl_hours = max(ttl_hours, float(ttl[:-1]) / 60.0)
-                        except ValueError:
-                            pass
-            for v in obj.values():
-                _scan(v)
+                    if "ttl" in cc and cc.get("ttl") is not None:
+                        _record_ttl(cc.get("ttl"), "cache_control_ttl")
+                    else:
+                        # Missing provider-default TTL: no proven storage bound.
+                        ttl_unknown = True
+                else:
+                    # Bare cache_control string/flag has no explicit TTL.
+                    ttl_unknown = True
+            for k, v in obj.items():
+                kl = str(k).lower()
+                if kl in ("cache_ttl_hours", "cache_retention_hours", "storage_hours", "retention_hours"):
+                    _record_ttl(v, "ttl_hours")
+                elif kl in ("store_ttl", "storage_ttl", "cache_ttl", "retention_ttl"):
+                    _record_ttl(v, "storage_ttl")
+                if isinstance(v, (dict, list)):
+                    _scan(v, depth + 1)
         elif isinstance(obj, list):
-            for v in obj:
-                _scan(v)
+            for item in obj:
+                if isinstance(item, (dict, list)):
+                    _scan(item, depth + 1)
 
     _scan(payload)
-    for k in ("cache_ttl_hours", "cache_retention_hours", "storage_hours"):
-        if payload.get(k) is not None:
-            try:
-                ttl_hours = max(ttl_hours, float(payload[k]))
-            except (TypeError, ValueError):
-                pass
-    if has_cache and ttl_hours <= 0.0:
-        ttl_hours = 1.0
+    # TTLs inside a top-level storage descriptor object.
+    for k, v in payload.items():
+        if str(k).lower() in ("storage", "store") and isinstance(v, dict):
+            for sk, sv in v.items():
+                skl = str(sk).lower()
+                if skl in ("ttl", "storage_ttl", "store_ttl", "hours", "storage_hours"):
+                    _record_ttl(sv, "ttl_hours" if skl.endswith("hours") or skl == "hours" else "storage_ttl")
+    return has_cache, ttl_hours, ttl_unknown
+
+
+def _payload_cache_ttl_hours(payload: dict[str, Any]) -> tuple[bool, float]:
+    """Backward-compatible view returning ``(has_cache, ttl_hours)``."""
+    has_cache, ttl_hours, _unknown = _payload_cache_ttl_info(payload)
     return has_cache, ttl_hours
 
 
@@ -1021,6 +1342,10 @@ def estimate_payload_tokens(
     messages: list[dict] | None = None,
     max_tokens: int = 0,
     estimate_fn=None,
+    effort: str = "",
+    proven_input_bound: int | None = None,
+    input_token_bound: int | None = None,
+    proven_input_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Estimate token/tool/image/schema bounds of a rendered payload.
 
@@ -1043,6 +1368,20 @@ def estimate_payload_tokens(
     bound_tools = 0
     bound_schemas = 0
     unknown_components: list[str] = []
+
+    explicit_bound_val: int | None = None
+    explicit_bound_bad = False
+    for _candidate in (proven_input_bound, input_token_bound, proven_input_tokens):
+        if _candidate is None:
+            continue
+        n, bad = _parse_token_bound(_candidate)
+        if bad:
+            explicit_bound_bad = True
+        elif n is not None:
+            explicit_bound_val = n
+        break
+    if explicit_bound_bad:
+        unknown_components.append("input:invalid_proven_bound")
 
     # Messages / system / contents / input across all 4 wire formats.
     for key in ("system", "systemInstruction"):
@@ -1073,9 +1412,12 @@ def estimate_payload_tokens(
         for m in wire_msgs:
             msg_tokens += 4  # legacy advisory framing
             if isinstance(m, dict):
+                item_type = str(m.get("type") or "").strip().lower()
                 role = str(m.get("role") or m.get("type") or "")
                 bound_msg += 8 + _utf8_len(role)
+                handled: set[str] = {"role", "type"}
                 if "content" in m:
+                    handled.add("content")
                     b = _count_content_bounds(m["content"], est)
                     msg_tokens += int(b["advisory_text"])
                     image_tokens += int(b["advisory_images"])
@@ -1083,6 +1425,7 @@ def estimate_payload_tokens(
                     bound_images += int(b["upper_images"])
                     unknown_components.extend(b["unknown"])
                 elif "parts" in m:
+                    handled.add("parts")
                     b = _count_content_bounds(m["parts"], est)
                     msg_tokens += int(b["advisory_text"])
                     image_tokens += int(b["advisory_images"])
@@ -1090,7 +1433,36 @@ def estimate_payload_tokens(
                     bound_images += int(b["upper_images"])
                     unknown_components.extend(b["unknown"])
                 if m.get("tool_calls"):
+                    handled.add("tool_calls")
                     a, u = _json_bytes_upper(m["tool_calls"], est)
+                    msg_tokens += a
+                    bound_msg += u
+                # Responses API / server-side item types: count arguments,
+                # names, outputs and all unrecognized residual fields.
+                if item_type == "function_call":
+                    handled.update({"name", "arguments"})
+                    for field in ("name", "arguments"):
+                        if field in m and m[field] is not None:
+                            v = m[field]
+                            if isinstance(v, str):
+                                a, u = _text_advisory_upper(v, est)
+                            else:
+                                a, u = _json_bytes_upper(v, est)
+                            msg_tokens += a
+                            bound_msg += u
+                elif item_type == "function_call_output":
+                    handled.add("output")
+                    if "output" in m and m["output"] is not None:
+                        v = m["output"]
+                        if isinstance(v, str):
+                            a, u = _text_advisory_upper(v, est)
+                        else:
+                            a, u = _json_bytes_upper(v, est)
+                        msg_tokens += a
+                        bound_msg += u
+                residual = {k: v for k, v in m.items() if k not in handled}
+                if residual:
+                    a, u = _json_bytes_upper(residual, est)
                     msg_tokens += a
                     bound_msg += u
             else:
@@ -1104,19 +1476,19 @@ def estimate_payload_tokens(
         a, u = _json_bytes_upper(tools, est)
         tool_tokens += a
         bound_tools += u + 8 * len(tools)
-        known_builtin_prefixes = (
-            "web_search", "google_search", "code_", "file_search",
-            "computer_", "image_generation", "text_editor", "shell", "bash",
-        )
+        recognized_tool_types = {"function", "custom", "local", "tool"}
         for tool in tools:
             if not isinstance(tool, dict):
+                unknown_components.append("tool:unknown")
                 continue
             ttype = str(tool.get("type") or "").strip().lower()
             if ttype in _PROVIDER_TOOL_UPPER_USD:
                 provider_tool_usd += _PROVIDER_TOOL_UPPER_USD[ttype]
-            elif ttype and ttype not in ("function", "custom", "local", "tool"):
-                if ttype.startswith(known_builtin_prefixes) or ttype == "mcp":
-                    unknown_components.append(f"provider_tool:{ttype}")
+            elif not ttype:
+                if not any(k in tool for k in ("function", "name", "input_schema", "parameters")):
+                    unknown_components.append("tool:unknown")
+            elif ttype not in recognized_tool_types:
+                unknown_components.append("tool:unknown")
             for k in tool:
                 kl = str(k).lower()
                 if kl in _PROVIDER_TOOL_UPPER_USD:
@@ -1143,32 +1515,30 @@ def estimate_payload_tokens(
     out_invalid = False
     for key in ("max_completion_tokens", "max_tokens", "max_output_tokens"):
         if key in payload and payload[key] is not None:
-            try:
-                n = int(payload[key])
-                if n < 0:
-                    out_invalid = True
-                out_cap = max(out_cap, n)
-            except (TypeError, ValueError):
+            n, bad = _parse_token_bound(payload[key])
+            if bad:
                 out_invalid = True
+            elif n is not None:
+                out_cap = max(out_cap, n)
     gen_cfg = payload.get("generationConfig")
     if isinstance(gen_cfg, dict) and gen_cfg.get("maxOutputTokens") is not None:
-        try:
-            n = int(gen_cfg["maxOutputTokens"])
-            if n < 0:
-                out_invalid = True
-            out_cap = max(out_cap, n)
-        except (TypeError, ValueError):
+        n, bad = _parse_token_bound(gen_cfg["maxOutputTokens"])
+        if bad:
             out_invalid = True
-    if out_cap <= 0 and max_tokens:
-        try:
-            n = int(max_tokens)
-            if n < 0:
-                out_invalid = True
+        elif n is not None:
             out_cap = max(out_cap, n)
-        except (TypeError, ValueError):
+    if isinstance(max_tokens, bool):
+        out_invalid = True
+    elif max_tokens:
+        n, bad = _parse_token_bound(max_tokens)
+        if bad:
             out_invalid = True
+        elif n is not None and out_cap <= 0:
+            out_cap = n
 
-    reasoning_budget, reasoning_requested, reasoning_invalid = _extract_reasoning_config(payload)
+    reasoning_budget, reasoning_requested, reasoning_invalid = _extract_reasoning_config(
+        payload, effort=effort
+    )
     if out_invalid or reasoning_invalid:
         unknown_components.append("output:invalid_bound")
     if reasoning_requested and reasoning_budget <= 0:
@@ -1186,16 +1556,28 @@ def estimate_payload_tokens(
     legacy_out_cap = out_cap
     if isinstance(gen_cfg, dict):
         tcfg = gen_cfg.get("thinkingConfig")
-        if isinstance(tcfg, dict):
-            try:
-                tb = int(tcfg.get("thinkingBudget") or 0)
-            except (TypeError, ValueError):
-                tb = 0
-            if tb > 0 and legacy_out_cap > 0 and tb > legacy_out_cap:
-                legacy_out_cap = tb
+        if isinstance(tcfg, dict) and tcfg.get("thinkingBudget") is not None:
+            tb_val, tb_bad = _parse_token_bound(tcfg.get("thinkingBudget"))
+            if not tb_bad and tb_val is not None:
+                if tb_val > 0 and legacy_out_cap > 0 and tb_val > legacy_out_cap:
+                    legacy_out_cap = tb_val
 
-    has_cache_markers, cache_ttl_hours = _payload_cache_ttl_hours(payload)
+    has_cache_markers, cache_ttl_hours, cache_ttl_unknown = _payload_cache_ttl_info(payload)
     storage_requested = bool(payload.get("store") is True or payload.get("storage"))
+    if storage_requested or has_cache_markers:
+        if cache_ttl_unknown or cache_ttl_hours <= 0:
+            cache_ttl_unknown = True
+            unknown_components.append("storage:ttl_unknown")
+
+    # Server-side continuation / cached-content references cannot be bounded
+    # locally unless the caller supplies an explicit proven input bound.
+    if payload.get("previous_response_id") not in (None, "", False):
+        unknown_components.append("continuation:previous_response_id")
+    if payload.get("cachedContent") not in (None, "", False) or payload.get("cached_content") not in (None, "", False):
+        unknown_components.append("cache_ref:cachedContent")
+    gen_cfg = payload.get("generationConfig")
+    if isinstance(gen_cfg, dict) and gen_cfg.get("cachedContent") not in (None, "", False):
+        unknown_components.append("cache_ref:cachedContent")
 
     # Hash of rendered payload structure/size (no raw prompt stored).
     try:
@@ -1206,12 +1588,24 @@ def estimate_payload_tokens(
 
     advisory_input = max(0, msg_tokens + image_tokens + tool_tokens + schema_tokens)
     fallback_input = max(0, bound_msg + bound_images + bound_tools + bound_schemas)
+    proven_input = max(0, bound_msg + bound_images + bound_tools + bound_schemas)
+    if explicit_bound_val is not None and not explicit_bound_bad:
+        proven_input = max(proven_input, explicit_bound_val)
+        unknown_components = [
+            u for u in unknown_components
+            if not u.startswith((
+                "attachment:", "continuation:", "cache_ref:", "messages:",
+                "tools:", "schemas:", "input:",
+            ))
+        ]
     # Deduplicate unknown component labels deterministically.
     unknown_components = list(dict.fromkeys(unknown_components))
-    proven_input = max(0, bound_msg + bound_images + bound_tools + bound_schemas)
     input_token_unknown = [
         u for u in unknown_components
-        if u.startswith(("attachment:", "messages:", "tools:", "schemas:"))
+        if u.startswith((
+            "attachment:", "messages:", "tools:", "schemas:", "continuation:",
+            "cache_ref:", "input:",
+        ))
     ]
     input_confidence = (
         COUNT_UNKNOWN if input_token_unknown else COUNT_DEFENSIBLE_UPPER_BOUND
@@ -1248,6 +1642,7 @@ def estimate_payload_tokens(
         "unknown_components": unknown_components,
         "has_cache_markers": has_cache_markers,
         "cache_ttl_hours": cache_ttl_hours,
+        "cache_ttl_unknown": cache_ttl_unknown,
         "storage_requested": storage_requested,
         "components": {
             "messages": {"advisory_tokens": msg_tokens, "upper_bound_tokens": bound_msg, "confidence": COUNT_DEFENSIBLE_UPPER_BOUND},
@@ -1281,6 +1676,9 @@ def quote_attempt(
     scheduled_task_id: str = "",
     retry_of: str = "",
     attempt_index: int = 1,
+    proven_input_bound: int | None = None,
+    input_token_bound: int | None = None,
+    proven_input_tokens: int | None = None,
 ) -> Quote:
     """Create an immutable per-attempt :class:`Quote` from the complete rendered payload.
 
@@ -1291,7 +1689,14 @@ def quote_attempt(
     """
     now = time.time()
     est = estimate_payload_tokens(
-        payload, messages=messages, max_tokens=max_tokens, estimate_fn=estimate_fn
+        payload,
+        messages=messages,
+        max_tokens=max_tokens,
+        estimate_fn=estimate_fn,
+        effort=effort,
+        proven_input_bound=proven_input_bound,
+        input_token_bound=input_token_bound,
+        proven_input_tokens=proven_input_tokens,
     )
     model = str(
         wire_model
@@ -1319,17 +1724,21 @@ def quote_attempt(
     storage_unknown = False
     storage_bound = Decimal("0")
     storage_bound_usd = 0.0
+    storage_needed = bool(est.get("storage_requested") or est.get("has_cache_markers"))
+    ttl_hours = Decimal(str(est.get("cache_ttl_hours") or 0))
+    ttl_unknown = bool(est.get("cache_ttl_unknown"))
     if rates.storage_source == "invalid_storage_price":
         storage_unknown = True
     elif rates.cache_storage_per_mtok_hour is not None:
         srate = to_decimal(rates.cache_storage_per_mtok_hour) or Decimal("0")
-        ttl_hours = Decimal(str(est.get("cache_ttl_hours") or 0))
-        if ttl_hours <= 0 and (est.get("has_cache_markers") or est.get("storage_requested")):
-            ttl_hours = Decimal("1")
-        if srate > 0 and ttl_hours > 0 and proven_input_tokens > 0:
+        if storage_needed and (ttl_unknown or ttl_hours <= 0):
+            # Never silently assume a 1h TTL: without an explicit parsed TTL
+            # storage exposure is unknown unless caller removes storage need.
+            storage_unknown = True
+        elif srate > 0 and ttl_hours > 0 and proven_input_tokens > 0:
             storage_bound = (Decimal(proven_input_tokens) * srate * ttl_hours) / MILLION
             storage_bound_usd = float(_ceil_micro_usd(storage_bound))
-    elif est.get("storage_requested") or est.get("has_cache_markers"):
+    elif storage_needed:
         # Provider-side storage/beyond-standard charges cannot be proven zero
         # unless an explicit storage price (including explicit 0) is configured.
         storage_unknown = True
@@ -1740,6 +2149,15 @@ def _dec(value: Any) -> Decimal:
     return d if d is not None else Decimal("0")
 
 
+def _state_is_strict(state: dict[str, Any]) -> bool:
+    """Strict mode is active whenever budget_mode is strict.
+
+    This is intentionally NOT gated on ``max_cost_usd > 0``: strict=True with
+    only a daily cap, project cap, or no global cap must stay fail-closed.
+    """
+    return str(state.get("budget_mode")) == BUDGET_MODE_STRICT
+
+
 def _is_coordinator_entry(ent: dict[str, Any]) -> bool:
     role = str(ent.get("role") or "").strip().lower()
     if role in ("coordinator", "lead", "root", "orchestrator"):
@@ -1767,6 +2185,130 @@ def _bucket_template() -> dict[str, Any]:
         "coordinator_usd": 0.0,
         "accepted_outcomes": 0,
     }
+
+
+def _canonical_entry_id(ent: dict[str, Any]) -> str:
+    """Return a stable entry_id, computing the synthetic hash before dedup."""
+    eid = str(ent.get("entry_id") or "")
+    if not eid:
+        eid = "ent_" + hashlib.sha256(
+            json.dumps(ent, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()[:16]
+        ent["entry_id"] = eid
+    return eid
+
+
+def _merge_receipt_entries(
+    existing: list[dict[str, Any]],
+    incoming: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int, int, int]:
+    """Idempotently merge receipt entries.
+
+    Deduplicates by ``entry_id`` and ``reservation_id``. A ``settled`` entry
+    always supersedes a stale ``ambiguous_retained`` entry for the same id or
+    reservation, and stale ambiguous entries can never override or double-count
+    settled charges. Returns ``(entries, imported, duplicates_skipped, replaced)``.
+    """
+    clean: list[dict[str, Any]] = []
+    by_eid: dict[str, int] = {}
+    by_rid_settled: dict[str, int] = {}
+    by_rid_ambig: dict[str, int] = {}
+
+    def _replace(idx: int, ent: dict[str, Any]) -> None:
+        old = clean[idx]
+        old_eid = str(old.get("entry_id") or "")
+        old_rid = str(old.get("reservation_id") or "")
+        if old_rid:
+            if by_rid_settled.get(old_rid) == idx:
+                del by_rid_settled[old_rid]
+            if by_rid_ambig.get(old_rid) == idx:
+                del by_rid_ambig[old_rid]
+        clean[idx] = ent
+        eid = str(ent.get("entry_id") or "")
+        if eid:
+            by_eid[eid] = idx
+        if old_eid and old_eid not in by_eid:
+            by_eid[old_eid] = idx
+        rid = str(ent.get("reservation_id") or "")
+        status = str(ent.get("status") or "")
+        if rid:
+            if status == "settled":
+                by_rid_settled[rid] = idx
+            elif status == "ambiguous_retained":
+                by_rid_ambig[rid] = idx
+
+    def _append(idx: int, ent: dict[str, Any]) -> None:
+        eid = str(ent.get("entry_id") or "")
+        rid = str(ent.get("reservation_id") or "")
+        status = str(ent.get("status") or "")
+        if eid:
+            by_eid[eid] = idx
+        if rid:
+            if status == "settled":
+                by_rid_settled[rid] = idx
+            elif status == "ambiguous_retained":
+                by_rid_ambig[rid] = idx
+
+    # Normalize existing entries first: settled supersedes ambiguous_retained.
+    for raw in existing or []:
+        if not isinstance(raw, dict):
+            continue
+        ent = dict(raw)
+        eid = _canonical_entry_id(ent)
+        rid = str(ent.get("reservation_id") or "")
+        status = str(ent.get("status") or "")
+        if eid in by_eid:
+            idx = by_eid[eid]
+            if status == "settled" and str(clean[idx].get("status") or "") != "settled":
+                _replace(idx, ent)
+            continue
+        if rid and rid in by_rid_settled:
+            continue
+        if rid and rid in by_rid_ambig:
+            if status == "settled":
+                _replace(by_rid_ambig[rid], ent)
+            continue
+        idx = len(clean)
+        clean.append(ent)
+        _append(idx, ent)
+
+    imported = 0
+    duplicates = 0
+    replaced = 0
+    for raw in incoming or []:
+        if not isinstance(raw, dict):
+            continue
+        ent = dict(raw)
+        # Compute synthetic hash BEFORE checking eid in seen ids.
+        eid = _canonical_entry_id(ent)
+        rid = str(ent.get("reservation_id") or "")
+        status = str(ent.get("status") or "")
+        if eid in by_eid:
+            idx = by_eid[eid]
+            old = clean[idx]
+            if status == "settled" and str(old.get("status") or "") != "settled":
+                _replace(idx, ent)
+                imported += 1
+                replaced += 1
+            else:
+                duplicates += 1
+            continue
+        if rid and rid in by_rid_settled:
+            duplicates += 1
+            continue
+        if rid and rid in by_rid_ambig:
+            if status == "settled":
+                _replace(by_rid_ambig[rid], ent)
+                imported += 1
+                replaced += 1
+            else:
+                duplicates += 1
+            continue
+        idx = len(clean)
+        clean.append(ent)
+        _append(idx, ent)
+        imported += 1
+    return clean, imported, duplicates, replaced
 
 
 class BillingLedger:
@@ -1804,11 +2346,6 @@ class BillingLedger:
         self._thread_lock = threading.RLock()
         self._clock = clock
 
-        mode = str(budget_mode or "").strip().lower()
-        if mode not in (BUDGET_MODE_STRICT, BUDGET_MODE_ADVISORY):
-            mode = BUDGET_MODE_STRICT if strict else BUDGET_MODE_ADVISORY
-            if strict:
-                mode = BUDGET_MODE_STRICT
         requested_cap = max(0.0, float(max_cost_usd or 0.0))
         requested_task_id = str(root_task_id or "").strip() or f"task_{uuid.uuid4().hex[:16]}"
         requested_project = str(project_id or "").strip()
@@ -1826,6 +2363,15 @@ class BillingLedger:
             for k, v in (project_limits_usd or {}).items()
             if str(k)
         }
+        mode = str(budget_mode or "").strip().lower()
+        if mode not in (BUDGET_MODE_STRICT, BUDGET_MODE_ADVISORY):
+            # Explicit strict=True OR any configured daily/project cap enables
+            # strict enforcement even when max_cost_usd == 0. Legacy
+            # max_cost-only advisory runs remain advisory for compatibility.
+            if strict or requested_daily > 0.0 or requested_proj_limits:
+                mode = BUDGET_MODE_STRICT
+            else:
+                mode = BUDGET_MODE_ADVISORY
 
         with self._locked_state(
             init_root_task_id=requested_task_id,
@@ -1883,7 +2429,7 @@ class BillingLedger:
 
     @property
     def strict(self) -> bool:
-        return self._budget_mode == BUDGET_MODE_STRICT and self._max_cost_usd > 0.0
+        return str(self._budget_mode) == BUDGET_MODE_STRICT
 
     @property
     def max_cost_usd(self) -> float:
@@ -2078,6 +2624,7 @@ class BillingLedger:
         missing_receipts = 0
         accepted_outcomes = 0
         wire_posts = 0
+        attempts_n = 0
         seen_entries: set[str] = set()
         provider_sequence: list[tuple[float, str, str, str]] = []
 
@@ -2093,13 +2640,16 @@ class BillingLedger:
         for ent in state.get("entries") or ():
             if not isinstance(ent, dict):
                 continue
+            # Apply scope filters BEFORE dedup bookkeeping so an out-of-scope
+            # duplicate can never hide an in-scope entry or inflate attempts.
+            if not _in_scope(ent):
+                continue
             eid = str(ent.get("entry_id") or "")
             if eid and eid in seen_entries:
                 continue
             if eid:
                 seen_entries.add(eid)
-            if not _in_scope(ent):
-                continue
+            attempts_n += 1
             status = str(ent.get("status") or "")
             mode = str(ent.get("billing_mode") or BILLING_METERED_API)
             actual_d = _dec(ent.get("actual_usd")) if ent.get("actual_usd") is not None else None
@@ -2217,7 +2767,7 @@ class BillingLedger:
             "local_gpu_seconds": float(local_seconds.quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)),
             "electricity_kwh_est": _f(elec_kwh),
             "electricity_usd_est": _f(elec_usd),
-            "attempts": len(seen_entries) if seen_entries else len(state.get("entries") or ()),
+            "attempts": attempts_n,
             "settled_attempts": settled_n,
             "released_unbilled_attempts": released_n,
             "ambiguous_attempts": ambiguous_n,
@@ -2249,12 +2799,8 @@ class BillingLedger:
         }
 
     @staticmethod
-    def _check_state_strict(state: dict[str, Any]) -> None:
-        is_strict = (
-            str(state.get("budget_mode")) == BUDGET_MODE_STRICT
-            and float(state.get("max_cost_usd") or 0.0) > 0.0
-        )
-        if not is_strict:
+    def _check_state_strict(state: dict[str, Any], *, now: float | None = None) -> None:
+        if not _state_is_strict(state):
             return
         if state.get("poisoned"):
             reason = str(state.get("poison_reason") or "prior call had unknown pricing or usage")
@@ -2262,18 +2808,41 @@ class BillingLedger:
                 f"Strict cost cap poisoned ({reason}); refusing to continue on estimates.",
                 reason_code="poisoned",
             )
-        totals = BillingLedger._compute_totals(state)
-        cap = _dec(state.get("max_cost_usd"))
-        if _dec(totals["total_committed_usd"]) >= cap - Decimal("1e-12"):
-            raise StrictBudgetRefusal(
-                f"Strict cost cap exhausted (${totals['total_committed_usd']:.4f} "
-                f"committed of ${float(cap):.4f}).",
-                reason_code="cap_exceeded",
-            )
+        cap_d = _dec(state.get("max_cost_usd"))
+        if cap_d > 0:
+            totals = BillingLedger._compute_totals(state)
+            if _dec(totals["total_committed_usd"]) >= cap_d - Decimal("1e-12"):
+                raise StrictBudgetRefusal(
+                    f"Strict cost cap exhausted (${totals['total_committed_usd']:.4f} "
+                    f"committed of ${float(cap_d):.4f}).",
+                    reason_code="cap_exceeded",
+                )
+        daily_limit_d = _dec(state.get("daily_limit_usd"))
+        if daily_limit_d > 0:
+            day = _day_key(now)
+            daily = BillingLedger._compute_totals(state, day=day)
+            if _dec(daily["total_committed_usd"]) >= daily_limit_d - Decimal("1e-12"):
+                raise StrictBudgetRefusal(
+                    f"Daily cost cap exhausted (${daily['total_committed_usd']:.4f} "
+                    f"committed of ${float(daily_limit_d):.4f} on {day}).",
+                    reason_code="daily_cap_exceeded",
+                )
+        for project_id, limit in (state.get("project_limits_usd") or {}).items():
+            limit_d = _dec(limit)
+            if limit_d <= 0:
+                continue
+            proj = BillingLedger._compute_totals(state, project_id=str(project_id))
+            if _dec(proj["total_committed_usd"]) >= limit_d - Decimal("1e-12"):
+                raise StrictBudgetRefusal(
+                    f"Project cost cap exhausted for '{project_id}' "
+                    f"(${proj['total_committed_usd']:.4f} committed of "
+                    f"${float(limit_d):.4f}).",
+                    reason_code="project_cap_exceeded",
+                )
 
-    def check(self) -> None:
+    def check(self, *, now: float | None = None) -> None:
         with self._locked_state(mutate=False) as state:
-            self._check_state_strict(state)
+            self._check_state_strict(state, now=self._now(now))
 
     def _entry_context(self, state: dict[str, Any], res: dict[str, Any], q: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -2306,10 +2875,7 @@ class BillingLedger:
         res_id = f"res_{uuid.uuid4().hex[:16]}"
         refusal: tuple[str, str] | None = None
         with self._locked_state(mutate=True) as state:
-            is_strict = (
-                str(state.get("budget_mode")) == BUDGET_MODE_STRICT
-                and float(state.get("max_cost_usd") or 0.0) > 0.0
-            )
+            is_strict = _state_is_strict(state)
             cap_d = _dec(state.get("max_cost_usd"))
             project_id = str(
                 quote.project_id
@@ -2393,7 +2959,7 @@ class BillingLedger:
                             code, detail = "unknown_attachment", "attachment token bound is not proven"
                         elif any(u.startswith("storage:") for u in unk):
                             code, detail = "unknown_storage", "storage cost bound is unknown"
-                        elif any(u.startswith("provider_tool:") for u in unk):
+                        elif any(u.startswith(("provider_tool:", "tool:")) for u in unk):
                             code, detail = "unknown_tool_cost", "provider tool cost upper bound is unknown"
                         elif any(u.startswith("reasoning:") for u in unk):
                             code, detail = "unbounded_reasoning", "reasoning token bound is unknown"
@@ -2421,7 +2987,7 @@ class BillingLedger:
                                 f"${float(bound_d):.6f} exceeds per-call bound "
                                 f"${float(max_res_d):.4f}.",
                             )
-                        elif committed_d + bound_d > cap_d + Decimal("1e-12"):
+                        elif cap_d > 0 and committed_d + bound_d > cap_d + Decimal("1e-12"):
                             _record_refusal(
                                 "cap_exceeded",
                                 f"Strict cost cap: reserving this call "
@@ -2625,14 +3191,30 @@ class BillingLedger:
         ts = self._now(now)
         usd_d = _round_nano_usd(max(Decimal("0"), _dec(actual_usd)))
         with self._locked_state(mutate=True) as state:
-            # Already settled: exactly-once, never double count.
-            if any(
-                isinstance(e, dict)
-                and e.get("reservation_id") == str(reservation_id)
-                and e.get("status") == "settled"
-                for e in state.get("entries") or ()
-            ):
-                return False
+            # Already settled: exactly-once, never double count. Advisory
+            # missing-receipt entries remain status="settled" with
+            # actual_usd=None and a retained bound, and must still be
+            # reconcilable once a real receipt arrives.
+            for e in state.get("entries") or ():
+                if (
+                    isinstance(e, dict)
+                    and e.get("reservation_id") == str(reservation_id)
+                    and e.get("status") == "settled"
+                ):
+                    if e.get("actual_usd") is None and _dec(e.get("retained_liability_usd")) > 0:
+                        e["actual_usd"] = float(usd_d)
+                        e["actual_micro_usd"] = usd_to_micro(usd_d, rounding="half_up") or 0
+                        e["retained_liability_usd"] = 0.0
+                        e["retained_liability_micro_usd"] = 0
+                        e["estimated_usd"] = float(usd_d)
+                        e["usage_reported"] = True
+                        e["is_estimated"] = False
+                        e["usage_count_confidence"] = COUNT_EXACT
+                        e["reconciled_at"] = ts
+                        if note:
+                            e["reason"] = str(note)
+                        return True
+                    return False
             res = state["active_reservations"].pop(str(reservation_id), None)
             if isinstance(res, dict):
                 q = res.get("quote") or {}
@@ -2697,10 +3279,7 @@ class BillingLedger:
         ts = self._now(now)
         pending_refusal: tuple[str, str] | None = None
         with self._locked_state(mutate=True) as state:
-            is_strict = (
-                str(state.get("budget_mode")) == BUDGET_MODE_STRICT
-                and float(state.get("max_cost_usd") or 0.0) > 0.0
-            )
+            is_strict = _state_is_strict(state)
             # Exactly-once: repeated settle of an already finalized reservation
             # returns the existing receipt entry without double counting.
             for ent in state.get("entries") or ():
@@ -2866,9 +3445,9 @@ class BillingLedger:
     ) -> dict[str, Any]:
         """Idempotently merge an exported receipt's entries (restart reconcile).
 
-        Deduplicates by ``entry_id`` and by settled ``reservation_id`` so
-        re-importing the same export or reconciling after restart never double
-        counts charges or retained liabilities.
+        Deduplicates by ``entry_id`` and by reservation_id, computes synthetic
+        entry hashes before checking seen ids, lets settled supersede stale
+        ambiguous_retained entries, and preserves outstanding reservations.
         """
         if isinstance(source, BillingLedger):
             receipt = source.export_receipt()
@@ -2882,46 +3461,45 @@ class BillingLedger:
         if not isinstance(entries, list):
             entries = []
         ts = self._now(now)
+        replaced = 0
         with self._locked_state(mutate=True) as state:
-            seen_ids = {
-                str(e.get("entry_id") or "")
-                for e in state.get("entries") or ()
-                if isinstance(e, dict) and e.get("entry_id")
-            }
-            settled_res = {
+            merged, imported, duplicates, replaced = _merge_receipt_entries(
+                state.get("entries") or [], entries
+            )
+            state["entries"] = merged
+            settled_rids = {
                 str(e.get("reservation_id") or "")
-                for e in state.get("entries") or ()
+                for e in merged
                 if isinstance(e, dict)
                 and e.get("status") == "settled"
                 and e.get("reservation_id")
             }
-            imported = 0
-            duplicates = 0
-            for raw in entries:
-                if not isinstance(raw, dict):
+            finalized_rids = settled_rids | {
+                str(e.get("reservation_id") or "")
+                for e in merged
+                if isinstance(e, dict)
+                and e.get("status") in ("ambiguous_retained", "released_unbilled")
+                and e.get("reservation_id")
+            }
+            state_active = state.setdefault("active_reservations", {})
+            for rid in list(state_active.keys()):
+                if rid in finalized_rids:
+                    state_active.pop(rid, None)
+            for act in receipt.get("active_reservations") or []:
+                if not isinstance(act, dict):
                     continue
-                ent = dict(raw)
-                eid = str(ent.get("entry_id") or "")
-                rid = str(ent.get("reservation_id") or "")
-                if eid and eid in seen_ids:
-                    duplicates += 1
+                rid = str(act.get("reservation_id") or "")
+                if not rid or rid in state_active or rid in finalized_rids:
                     continue
-                if rid and rid in settled_res and str(ent.get("status") or "") == "settled":
-                    duplicates += 1
-                    continue
-                if not eid:
-                    eid = "ent_" + hashlib.sha256(
-                        json.dumps(ent, sort_keys=True, default=str).encode("utf-8")
-                    ).hexdigest()[:16]
-                    ent["entry_id"] = eid
-                ent.setdefault("timestamp", ts)
-                ent.setdefault("project_id", str(receipt.get("project_id") or state.get("project_id") or ""))
-                state["entries"].append(ent)
-                seen_ids.add(eid)
-                if rid and ent.get("status") == "settled":
-                    settled_res.add(rid)
-                imported += 1
-            if receipt.get("poisoned") and str(state.get("budget_mode")) == BUDGET_MODE_STRICT:
+                rec = dict(act)
+                rec.setdefault("reservation_id", rid)
+                rec.setdefault("upper_bound_usd", 0.0)
+                rec.setdefault("reserved_at", ts)
+                rec.setdefault("project_id", str(receipt.get("project_id") or state.get("project_id") or ""))
+                rec.setdefault("root_task_id", str(receipt.get("root_task_id") or state.get("root_task_id") or ""))
+                rec.setdefault("quote", {})
+                state_active[rid] = rec
+            if receipt.get("poisoned") and _state_is_strict(state):
                 state["poisoned"] = True
                 state["poison_reason"] = str(
                     state.get("poison_reason") or receipt.get("poison_reason") or "imported poisoned receipt"
@@ -2930,6 +3508,7 @@ class BillingLedger:
         return {
             "imported": imported,
             "duplicates_skipped": duplicates,
+            "replaced": replaced,
             "totals": totals,
         }
 
@@ -2955,14 +3534,14 @@ class BillingLedger:
         cap = float(state.get("max_cost_usd") or 0.0)
         cap_d = _dec(cap)
         committed_d = _dec(totals["total_committed_usd"])
-        is_strict = str(state.get("budget_mode")) == BUDGET_MODE_STRICT and cap > 0.0
+        is_strict = _state_is_strict(state)
         poisoned = bool(state.get("poisoned"))
         ok = True
         reason = ""
         if is_strict and poisoned:
             ok = False
             reason = str(state.get("poison_reason") or "poisoned")
-        elif is_strict and committed_d >= cap_d - Decimal("1e-12"):
+        elif is_strict and cap > 0 and committed_d >= cap_d - Decimal("1e-12"):
             ok = False
             reason = "cap_exceeded"
         remaining = _f_usd(max(Decimal("0"), cap_d - committed_d)) if cap > 0 else None
@@ -2971,11 +3550,23 @@ class BillingLedger:
         daily_committed_d = _dec(daily["total_committed_usd"])
         if daily_limit > 0:
             daily_remaining = _f_usd(max(Decimal("0"), daily_limit_d - daily_committed_d))
-            if ok and daily_committed_d >= daily_limit_d - Decimal("1e-12"):
+            if ok and is_strict and daily_committed_d >= daily_limit_d - Decimal("1e-12"):
                 ok = False
                 reason = reason or "daily_cap_exceeded"
         else:
             daily_remaining = None
+        if ok and is_strict:
+            for _pid, _plim in (state.get("project_limits_usd") or {}).items():
+                _plim_d = _dec(_plim)
+                if _plim_d <= 0:
+                    continue
+                _pt = self._compute_totals(
+                    state, project_id=str(_pid), root_task_id=root_task_id
+                )
+                if _dec(_pt["total_committed_usd"]) >= _plim_d - Decimal("1e-12"):
+                    ok = False
+                    reason = "project_cap_exceeded"
+                    break
 
         # Advisory forecast: observed average settled cost times expected
         # remaining attempts (default 1) or the largest recent call bound.
@@ -2995,9 +3586,19 @@ class BillingLedger:
         by_child: dict[str, dict[str, Any]] = {}
         by_model: dict[str, dict[str, Any]] = {}
         by_site: dict[str, dict[str, Any]] = {}
+        seen_bucket_ids: set[str] = set()
         for ent in state.get("entries") or ():
             if not isinstance(ent, dict):
                 continue
+            if project_id and str(ent.get("project_id") or "") != str(project_id):
+                continue
+            if root_task_id and str(ent.get("root_task_id") or "") != str(root_task_id):
+                continue
+            eid = str(ent.get("entry_id") or "")
+            if eid and eid in seen_bucket_ids:
+                continue
+            if eid:
+                seen_bucket_ids.add(eid)
             eb = _bucket_accumulate(ent)
             keys = [
                 (by_root, str(ent.get("root_task_id") or state.get("root_task_id") or "root")),
@@ -3075,7 +3676,13 @@ class BillingLedger:
             "poison_reason": str(state.get("poison_reason") or ""),
             "ok": ok,
             "reason": reason,
-            "active_reservations": len(state.get("active_reservations") or {}),
+            "active_reservations": sum(
+                1
+                for _r in (state.get("active_reservations") or {}).values()
+                if isinstance(_r, dict)
+                and (not project_id or str(_r.get("project_id") or "") == str(project_id))
+                and (not root_task_id or str(_r.get("root_task_id") or "") == str(root_task_id))
+            ),
             "totals": totals,
             "by_root": _finalize_buckets(by_root),
             "by_project": _finalize_buckets(by_project),
@@ -3399,10 +4006,15 @@ def reconcile_receipts(
     *sources: BillingLedger | str | Path | dict[str, Any],
     provider_total_usd: float | None = None,
 ) -> dict[str, Any]:
-    """Reconcile multiple exports/ledgers into unique totals without double count."""
-    entries: dict[str, dict[str, Any]] = {}
-    settled_reservations: set[str] = set()
+    """Reconcile multiple exports/ledgers into unique totals without double count.
+
+    Preserves outstanding ``active_reservations`` and lets ``settled`` entries
+    supersede stale ``ambiguous_retained`` entries sharing an entry/reservation.
+    """
+    merged_entries: list[dict[str, Any]] = []
+    active: dict[str, dict[str, Any]] = {}
     duplicates = 0
+    replaced = 0
     for source in sources:
         if isinstance(source, BillingLedger):
             receipt = source.export_receipt()
@@ -3412,33 +4024,40 @@ def reconcile_receipts(
             receipt = source
         else:
             continue
-        for ent in receipt.get("entries") or ():
-            if not isinstance(ent, dict):
+        merged_entries, _imported, _dup, _replaced = _merge_receipt_entries(
+            merged_entries, receipt.get("entries") or []
+        )
+        duplicates += _dup
+        replaced += _replaced
+        for act in receipt.get("active_reservations") or []:
+            if not isinstance(act, dict):
                 continue
-            eid = str(ent.get("entry_id") or "")
-            rid = str(ent.get("reservation_id") or "")
-            if eid and eid in entries:
-                duplicates += 1
+            rid = str(act.get("reservation_id") or "")
+            if not rid or rid in active:
                 continue
-            if rid and rid in settled_reservations and str(ent.get("status") or "") == "settled":
-                duplicates += 1
-                continue
-            if not eid:
-                eid = "ent_" + hashlib.sha256(
-                    json.dumps(ent, sort_keys=True, default=str).encode("utf-8")
-                ).hexdigest()[:16]
-            entries[eid] = dict(ent)
-            if rid and ent.get("status") == "settled":
-                settled_reservations.add(rid)
-    state = {"entries": list(entries.values()), "active_reservations": {}}
+            rec = dict(act)
+            rec.setdefault("reservation_id", rid)
+            rec.setdefault("upper_bound_usd", 0.0)
+            active[rid] = rec
+    finalized_rids = {
+        str(e.get("reservation_id") or "")
+        for e in merged_entries
+        if isinstance(e, dict)
+        and e.get("status") in ("settled", "ambiguous_retained", "released_unbilled")
+        and e.get("reservation_id")
+    }
+    active = {rid: rec for rid, rec in active.items() if rid not in finalized_rids}
+    state = {"entries": merged_entries, "active_reservations": active}
     totals = BillingLedger._compute_totals(state)
     provider_d = to_decimal(provider_total_usd)
     variance = None
     if provider_d is not None:
         variance = float(_round_nano_usd(provider_d - _dec(totals["metered_api_usd"])))
     return {
-        "unique_entries": len(entries),
+        "unique_entries": len(merged_entries),
         "duplicates_skipped": duplicates,
+        "replaced_entries": replaced,
+        "active_reservations": list(active.values()),
         "totals": totals,
         "provider_total_usd": float(provider_d) if provider_d is not None else None,
         "variance_usd": variance,
