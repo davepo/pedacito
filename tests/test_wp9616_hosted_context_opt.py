@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+from pathlib import Path
 
 import pytest
 
@@ -661,3 +662,452 @@ def test_replay_resumed_campaign_wake_retrieves_history_and_single_key():
         assert wake["task"] == "Resume campaign wp-9616 across restart"
     assert on["metrics"]["single_key"] is True
     assert on["metrics"]["keys_used"] == [PINNED.key_env]
+
+
+# ---------------------------------------------------------------------------
+# Repair 1 regression tests (13 findings)
+# ---------------------------------------------------------------------------
+
+def test_repair_stale_cached_evidence_invalidated_when_omitted_and_stale_served_computed():
+    # Finding 1: cached evidence must be invalidated against current content
+    # hashes/revision even when omitted from the current evidence list, and
+    # stale_served must be actually computed (not hardcoded).
+    opt = _optimizer()
+    v1 = "def stale_omitted_marker():\n    return 'OLD_UNIQUE_STALE_TOKEN'\n"
+    sha1 = _sha(v1)
+    req1 = opt.build_request(
+        _messages(), task="Fix pricing.py", tools=_tools(),
+        evidence=[{"path": "pricing.py", "text": v1, "content_sha": sha1,
+                   "workspace_revision": "git:r1"}],
+        current_content_shas={"pricing.py": sha1},
+        current_workspace_revision="git:r1")
+    assert "OLD_UNIQUE_STALE_TOKEN" in "\n".join(
+        str(m.get("content") or "") for m in req1["messages"])
+    assert opt.metrics()["evidence_cache_entries"] == 1
+
+    new_sha = _sha("new content")
+    req2 = opt.build_request(
+        _messages(), task="Fix pricing.py", tools=_tools(), evidence=[],
+        current_content_shas={"pricing.py": new_sha},
+        current_workspace_revision="git:r2")
+    wire2 = "\n".join(str(m.get("content") or "") for m in req2["messages"])
+    assert "OLD_UNIQUE_STALE_TOKEN" not in wire2
+    assert "NEEDS REFRESH" in wire2
+    assert req2["optimizer"]["evidence"]["needs_refresh"]
+    assert req2["optimizer"]["evidence"]["stale_served"] is False
+    assert req2["optimizer"]["evidence"]["stale_served_count"] == 0
+    assert opt.metrics()["evidence_cache_entries"] == 0
+    assert opt.metrics()["stale_served"] == 0
+
+    # Revision-only change also invalidates an omitted cached path.
+    opt_rev = _optimizer()
+    opt_rev.build_request(
+        _messages(), task="Fix pricing.py", tools=_tools(),
+        evidence=[{"path": "pricing.py", "text": v1, "content_sha": sha1,
+                   "workspace_revision": "git:r1"}],
+        current_content_shas={"pricing.py": sha1},
+        current_workspace_revision="git:r1")
+    req_rev = opt_rev.build_request(
+        _messages(), task="Fix pricing.py", tools=_tools(), evidence=[],
+        current_content_shas={"pricing.py": sha1},
+        current_workspace_revision="git:r9")
+    wire_rev = "\n".join(
+        str(m.get("content") or "") for m in req_rev["messages"])
+    assert "OLD_UNIQUE_STALE_TOKEN" not in wire_rev
+    assert req_rev["optimizer"]["evidence"]["needs_refresh"]
+    assert opt_rev.metrics()["evidence_cache_entries"] == 0
+
+    # stale_served is actually computed: if stale text is still present in a
+    # provider-required structural history message, it is reported honestly.
+    opt_actual = _optimizer()
+    opt_actual.build_request(
+        _messages(), task="Fix pricing.py", tools=_tools(),
+        evidence=[{"path": "pricing.py", "text": v1, "content_sha": sha1,
+                   "workspace_revision": "git:r1"}],
+        current_content_shas={"pricing.py": sha1},
+        current_workspace_revision="git:r1")
+    history_with_stale = _messages() + [
+        {"role": "assistant", "content": "old ref: " + v1}]
+    req_actual = opt_actual.build_request(
+        history_with_stale, task="Fix pricing.py", tools=_tools(),
+        evidence=[], current_content_shas={"pricing.py": new_sha},
+        current_workspace_revision="git:r2")
+    assert req_actual["optimizer"]["evidence"]["stale_served"] is True
+    assert req_actual["optimizer"]["evidence"]["stale_served_count"] >= 1
+    assert opt_actual.metrics()["stale_served"] >= 1
+
+
+def test_repair_adaptive_included_filter_applies_to_single_and_empty_selection():
+    # Finding 1 sub-point: do not skip included_ids filtering when there is
+    # only one formatted item or when diagnostics include nothing.
+    opt = _optimizer(context_window=128, max_evidence_chars=600)
+    big_text = "def big_function():\n    return 1234567890\n" * 200
+    sha = _sha(big_text)
+    req = opt.build_request(
+        _messages(), task="Fix pricing.py", tools=_tools(),
+        evidence=[{"path": "big.py", "text": big_text,
+                   "content_sha": sha, "workspace_revision": "git:r1"}],
+        current_content_shas={"big.py": sha},
+        current_workspace_revision="git:r1")
+    assert req["optimizer"]["evidence"]["included"] == []
+    assert any(item["path"] == "big.py" and
+               item["reason"] == "adaptive_context_omitted"
+               for item in req["optimizer"]["evidence"]["omitted"])
+    wire = "\n".join(str(m.get("content") or "") for m in req["messages"])
+    assert "def big_function" not in wire
+
+
+def test_repair_bounded_output_prioritizes_assertions_over_error_noise_and_debug_locations():
+    # Findings 2 + 8-exceptions: assertions/FAILED/E assert/standard Python
+    # exceptions strictly outrank generic ERROR: noise and leading debug
+    # file:line lines; preserved_* only contain lines present in returned text.
+    lines = [f"debug/core.py:{i + 1}: leading debug trace value {i}"
+             for i in range(120)]
+    lines.extend([
+        "ERROR: background upload retry failed",
+        "ERROR: cache connection retry failed",
+        "E   assert bulk_discount(100, 10) == 100",
+        "FAILED tests/test_pricing.py::test_bulk - AssertionError: expected 10 got 9",
+        "tests/test_pricing.py:42: AssertionError: expected 10 got 9",
+        "ValueError: bad discount value",
+        "ZeroDivisionError: division by zero",
+        "RuntimeError: pricing worker crashed",
+    ])
+    output = "\n".join(lines)
+    detailed = hco.bound_tool_output_detailed(output, max_chars=430)
+    text = detailed["text"]
+    result_lines = set(text.splitlines())
+    assert detailed["truncated"] is True
+    for must_keep in (
+        "FAILED tests/test_pricing.py::test_bulk - AssertionError: expected 10 got 9",
+        "E   assert bulk_discount(100, 10) == 100",
+        "tests/test_pricing.py:42: AssertionError: expected 10 got 9",
+        "ValueError: bad discount value",
+        "ZeroDivisionError: division by zero",
+        "RuntimeError: pricing worker crashed",
+    ):
+        assert must_keep in result_lines, must_keep
+    assert "ERROR: background upload retry failed" not in result_lines
+    assert "ERROR: cache connection retry failed" not in result_lines
+    # If any leading debug location survives, it must not precede assertions.
+    debug_present = [line for line in result_lines
+                     if line.startswith("debug/core.py:")]
+    if debug_present:
+        assert text.index("AssertionError: expected 10 got 9") < \
+            text.index(debug_present[0])
+    # Preserved lists contain ONLY lines that actually appear in text.
+    for line in detailed["preserved_failures"]:
+        assert line in result_lines
+    for line in detailed["preserved_locations"]:
+        assert line in result_lines
+    for req in detailed["preserved_requirements"]:
+        assert req in text
+    assert any("AssertionError: expected 10 got 9" in line
+               for line in detailed["preserved_failures"])
+    assert any("ValueError: bad discount value" in line
+               for line in detailed["preserved_failures"])
+    assert "debug/core.py:1:" not in detailed["preserved_failures"]
+
+
+def test_repair_output_embedded_unresolved_requirement_is_rendered():
+    # Finding 3: output-embedded unresolved requirements must be rendered and
+    # reported in preserved_requirements.
+    lines = [f"noise {i}: " + ("padding " * 8) for i in range(100)]
+    lines.insert(50, "UNRESOLVED REQUIREMENT: preserve public discount API")
+    lines.insert(60, "FAILED tests/test_pricing.py - AssertionError: expected 10 got 9")
+    output = "\n".join(lines)
+    detailed = hco.bound_tool_output_detailed(output, max_chars=360)
+    assert "UNRESOLVED REQUIREMENT: preserve public discount API" in \
+        detailed["text"].splitlines()
+    assert "UNRESOLVED REQUIREMENT: preserve public discount API" in \
+        detailed["preserved_requirements"]
+    for req in detailed["preserved_requirements"]:
+        assert req in detailed["text"]
+
+
+def test_repair_compaction_preserves_tool_pairing_openai_and_anthropic():
+    # Finding 4 + Finding 10: safe prefix boundary keeps complete tool groups;
+    # validator rejects interleaved/orphan pairs.
+    opt = _optimizer()
+    opt.set_state(objective="Fix tool pairing", constraints=["keep pair"],
+                  permissions=["edit"], outstanding_work=["run tests"])
+    history = [
+        {"role": "system", "content": "stable system"},
+        {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "call_boundary", "type": "function",
+            "function": {"name": "run_tests", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_boundary", "name": "run_tests",
+         "content": "pytest output\nFAILED tests/test_x.py - "
+                    "AssertionError: boundary assertion preserved\n"
+                    "tests/test_x.py:12: AssertionError: boundary assertion preserved"},
+        {"role": "assistant", "content": "OLD_CHATTER"},
+    ]
+    opt.note_action({"tool": "read", "path": "x.py"}, progress=False)
+    opt.note_action({"tool": "read", "path": "x.py"}, progress=False)
+    req = opt.build_request(
+        history, task="Fix tool pairing", tools=_tools(),
+        evidence=[], requirements=[])
+    assert hco.provider_history_valid(req["messages"])["valid"] is True
+    assert req["optimizer"]["provider_history"]["valid"] is True
+    assert req["optimizer"]["progress_compacted"] is True
+    assert req["messages"][:2] == history[:2]
+    roles = [m.get("role") for m in req["messages"]]
+    assert roles[:3] == ["system", "assistant", "tool"]
+    assert any(m.get("tool_call_id") == "call_boundary"
+               for m in req["messages"])
+    wire = "\n".join(str(m.get("content") or "") for m in req["messages"])
+    assert "AssertionError: boundary assertion preserved" in wire
+    assert "OLD_CHATTER" not in wire
+
+    # Anthropic tool_use / tool_result pair straddling the boundary must stay
+    # together and validate.
+    opt_a = _optimizer()
+    opt_a.set_state(objective="Anthropic pair", permissions=["edit"])
+    anthropic_history = [
+        {"role": "system", "content": "stable system"},
+        {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "tu_boundary", "name": "run_tests",
+             "input": {}}]},
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "tu_boundary",
+             "content": "ValueError: anthropic failure preserved"}]},
+        {"role": "assistant", "content": "OLD_ANTHROPIC_CHATTER"},
+    ]
+    opt_a.note_action({"tool": "run"}, progress=False)
+    opt_a.note_action({"tool": "run"}, progress=False)
+    req_a = opt_a.build_request(
+        anthropic_history, task="Anthropic pair", tools=_tools(),
+        evidence=[], requirements=[])
+    assert hco.provider_history_valid(req_a["messages"])["valid"] is True
+    assert req_a["messages"][:3] == anthropic_history[:3]
+    wire_a = "\n".join(str(m.get("content") or "") for m in req_a["messages"])
+    assert "ValueError: anthropic failure preserved" in wire_a
+    assert "OLD_ANTHROPIC_CHATTER" not in wire_a
+
+    # Validator rejects interleaved non-tool messages and orphaned Anthropic
+    # blocks/pairs.
+    assistant_call = {"role": "assistant", "content": "", "tool_calls": [{
+        "id": "c1", "type": "function",
+        "function": {"name": "f", "arguments": "{}"}}]}
+    tool_result = {"role": "tool", "tool_call_id": "c1", "content": "ok"}
+    assert hco.provider_history_valid(
+        _messages() + [assistant_call, tool_result])["valid"] is True
+    interleaved = _messages() + [
+        assistant_call, {"role": "user", "content": "interleaved"},
+        tool_result]
+    assert hco.provider_history_valid(interleaved)["valid"] is False
+    assistant_use = {"role": "assistant", "content": [
+        {"type": "tool_use", "id": "tu1", "name": "f", "input": {}}]}
+    user_result = {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "tu1", "content": "ok"}]}
+    assert hco.provider_history_valid(
+        _messages() + [assistant_use, user_result])["valid"] is True
+    assert hco.provider_history_valid(
+        _messages() + [assistant_use, {"role": "user", "content": "interleaved"},
+                       user_result])["valid"] is False
+    assert hco.provider_history_valid(
+        _messages() + [user_result])["valid"] is False
+    assert hco.provider_history_valid(
+        _messages() + [assistant_use])["valid"] is False
+
+
+def test_repair_compaction_preserves_prior_tool_failures_without_file_evidence():
+    # Finding 9 (bounded failures from prior tool messages during compaction
+    # even when no file evidence is supplied).
+    opt = _optimizer(max_tool_output_chars=320)
+    opt.set_state(objective="Fix crashing worker", constraints=["keep failure"],
+                  permissions=["run tests"], outstanding_work=["resolve crash"])
+    noisy_tool = "\n".join(
+        [f"debug noise {i}: " + ("pad " * 10) for i in range(80)]
+        + ["FAILED tests/test_math.py - ZeroDivisionError: division by zero",
+           "tests/test_math.py:17: ZeroDivisionError: division by zero"])
+    history = _messages() + [
+        {"role": "assistant", "content": "", "tool_calls": [{
+            "id": "call_crash", "type": "function",
+            "function": {"name": "run_tests", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "call_crash",
+         "content": noisy_tool},
+        {"role": "assistant", "content": "OLD_CRASH_CHATTER"},
+    ]
+    opt.note_action({"tool": "run_tests"}, progress=False)
+    opt.note_action({"tool": "run_tests"}, progress=False)
+    req = opt.build_request(
+        history, task="Fix crashing worker", tools=_tools(),
+        evidence=[], requirements=[])
+    assert req["optimizer"]["progress_compacted"] is True
+    assert hco.provider_history_valid(req["messages"])["valid"] is True
+    wire = "\n".join(str(m.get("content") or "") for m in req["messages"])
+    assert "ZeroDivisionError: division by zero" in wire
+    assert "tests/test_math.py:17" in wire
+    assert "OLD_CRASH_CHATTER" not in wire
+    checkpoint = [
+        m for m in req["messages"]
+        if str(m.get("content") or "").startswith(hco._DYNAMIC_COMPACT_HEADER)]
+    assert checkpoint
+    assert "FAILING EVIDENCE" in checkpoint[0]["content"]
+
+
+def test_repair_force_refresh_does_not_stamp_current_sha_on_stale_text():
+    # Finding 5: force_refresh bypasses dedup for fresh content only; stale
+    # candidate without fresh_text must remain needs_refresh and never receive
+    # the current sha or be served.
+    opt = _optimizer()
+    old_text = "def old_refresh_marker():\n    return 'STALE_FORCE_BODY'\n"
+    old_sha = _sha(old_text)
+    new_sha = _sha("fresh content not provided by caller")
+    resolved = opt.resolve_evidence(
+        [{"path": "pricing.py", "text": old_text,
+          "content_sha": old_sha, "workspace_revision": "git:r1"}],
+        current_content_shas={"pricing.py": new_sha},
+        current_workspace_revision="git:r1",
+        force_refresh=True)
+    assert resolved["fresh"] == []
+    assert len(resolved["needs_refresh"]) == 1
+    assert resolved["needs_refresh"][0]["content_sha"] == old_sha
+    assert opt.metrics()["evidence_cache_entries"] == 0
+
+    req = opt.build_request(
+        _messages(), task="Fix pricing.py", tools=_tools(),
+        evidence=[{"path": "pricing.py", "text": old_text,
+                   "content_sha": old_sha, "workspace_revision": "git:r1"}],
+        current_content_shas={"pricing.py": new_sha},
+        current_workspace_revision="git:r1", force_refresh=True)
+    wire = "\n".join(str(m.get("content") or "") for m in req["messages"])
+    assert "STALE_FORCE_BODY" not in wire
+    assert "NEEDS REFRESH" in wire
+    assert req["optimizer"]["evidence"]["needs_refresh"]
+    assert opt.metrics()["evidence_cache_entries"] == 0
+
+
+def test_repair_cache_and_batch_path_keys_are_case_normalized():
+    # Finding 6: "Pricing.py" vs "pricing.py" must share/evict one cache entry.
+    opt = _optimizer()
+    v1 = "def apply_discount():\n    return 'CASE_OLD_BODY'\n"
+    sha1 = _sha(v1)
+    req1 = opt.build_request(
+        _messages(), task="Fix discount pricing.py", tools=_tools(),
+        evidence=[{"path": "Pricing.py", "text": v1,
+                   "content_sha": sha1, "workspace_revision": "git:r1"}],
+        current_content_shas={"pricing.py": sha1},
+        current_workspace_revision="git:r1")
+    assert "CASE_OLD_BODY" in "\n".join(
+        str(m.get("content") or "") for m in req1["messages"])
+    assert opt.metrics()["evidence_cache_entries"] == 1
+
+    # Same file, different case, unchanged identity => deduplicated, no dup.
+    req2 = opt.build_request(
+        _messages(), task="Fix discount pricing.py", tools=_tools(),
+        evidence=[{"path": "pricing.py", "text": v1,
+                   "content_sha": sha1, "workspace_revision": "git:r1"}],
+        current_content_shas={"PRICING.PY": sha1},
+        current_workspace_revision="git:r1")
+    wire2 = "\n".join(str(m.get("content") or "") for m in req2["messages"])
+    assert wire2.count("CASE_OLD_BODY") == 1
+    assert opt.metrics()["evidence_cache_entries"] == 1
+    assert opt.metrics()["evidence_deduplicated"] >= 1
+
+    # Different case + new revision/hash => evicts old and refreshes.
+    v2 = "def apply_discount():\n    return 'CASE_NEW_BODY'\n"
+    sha2 = _sha(v2)
+    req3 = opt.build_request(
+        _messages(), task="Fix discount pricing.py", tools=_tools(),
+        evidence=[{"path": "Pricing.py", "text": v2,
+                   "content_sha": sha2, "workspace_revision": "git:r2"}],
+        current_content_shas={"pricing.py": sha2},
+        current_workspace_revision="git:r2")
+    wire3 = "\n".join(str(m.get("content") or "") for m in req3["messages"])
+    assert "CASE_NEW_BODY" in wire3
+    assert "CASE_OLD_BODY" not in wire3
+    assert opt.metrics()["evidence_cache_entries"] == 1
+    assert opt.metrics()["evidence_refreshed"] >= 1
+
+
+def test_repair_unchanged_read_not_both_cached_snippet_and_omitted_note():
+    # Finding 7: a single turn must not include both the cached snippet and an
+    # "UNCHANGED READ OMITTED" note for the same item.
+    opt = _optimizer()
+    source = "def apply_discount(total):\n    return 'SINGLE_COPY_MARKER'\n"
+    sha = _sha(source)
+    evidence = [{"path": "pricing.py", "text": source, "content_sha": sha,
+                 "workspace_revision": "git:r1"}]
+    opt.build_request(
+        _messages(), task="Fix discount pricing.py", tools=_tools(),
+        evidence=evidence, current_content_shas={"pricing.py": sha},
+        current_workspace_revision="git:r1")
+    req = opt.build_request(
+        _messages(), task="Fix discount pricing.py", tools=_tools(),
+        evidence=evidence, current_content_shas={"pricing.py": sha},
+        current_workspace_revision="git:r1")
+    wire = "\n".join(str(m.get("content") or "") for m in req["messages"])
+    assert wire.count("SINGLE_COPY_MARKER") == 1
+    assert "UNCHANGED READ OMITTED: pricing.py" not in wire
+    # Dedup is still recorded in diagnostics.
+    assert req["optimizer"]["evidence"]["deduplicated"]
+    assert opt.metrics()["evidence_deduplicated"] >= 1
+
+
+def test_repair_serialization_order_and_tempdir_cleanup(monkeypatch, tmp_path):
+    # Finding 8a: coordinator wake JSON preserves WP-9612 field order (no
+    # sort_keys=True on WakeState.to_compact_dict()).
+    wake = hco.supervision.WakeState(
+        wake_id="w-order",
+        generated_at=123.0,
+        task="ordered wake task",
+        constraints={"local_only": False},
+        obligations=[{"id": "o1", "status": "pending"}],
+        history_ref={"retrievable_on_demand": True},
+        relevant_failures=[{"summary": "CI lint: failure"}],
+        changed_evidence=[{"kind": "ci_status", "summary": "CI lint: failure"}],
+    )
+    opt = _optimizer()
+    req = hco.coordinator_wake_request(opt, wake, tools=_tools())
+    compact_content = req["messages"][2]["content"]
+    assert compact_content.startswith('{"task":')
+    order = [
+        compact_content.index('"task"'),
+        compact_content.index('"constraints"'),
+        compact_content.index('"obligations"'),
+        compact_content.index('"history_ref"'),
+        compact_content.index('"wake_id"'),
+        compact_content.index('"generated_at"'),
+        compact_content.index('"relevant_failures"'),
+        compact_content.index('"changed_evidence"'),
+    ]
+    assert order == sorted(order)
+
+    # Finding 8b: OfflinePinnedEndpoint serializes "tools" before "messages".
+    endpoint = hco.OfflinePinnedEndpoint(PINNED, "single-key")
+    endpoint.dispatch(
+        {"model": PINNED.model, "endpoint": PINNED.endpoint,
+         "messages": _messages(), "tools": _tools()},
+        output_text="ok")
+    wire = endpoint._last_wire
+    assert wire is not None
+    assert wire.index('"tools":') < wire.index('"messages":')
+    assert wire.startswith('{"model":')
+
+    # Finding 8c: temp dir created by _scenario_resumed_campaign is removed
+    # via try/finally even when the campaign body raises.
+    created = tmp_path / "resumed-state"
+    created.mkdir()
+    removed: list[str] = []
+
+    def fake_mkdtemp(prefix=""):
+        return str(created)
+
+    original_rmtree = hco.shutil.rmtree
+
+    def spy_rmtree(path, *args, **kwargs):
+        removed.append(Path(path).as_posix())
+        return original_rmtree(path, *args, **kwargs)
+
+    def exploding_engine(*args, **kwargs):
+        raise RuntimeError("simulated campaign failure")
+
+    monkeypatch.setattr(hco.tempfile, "mkdtemp", fake_mkdtemp)
+    monkeypatch.setattr(hco.shutil, "rmtree", spy_rmtree)
+    monkeypatch.setattr(hco.supervision, "SupervisionEngine", exploding_engine)
+    with pytest.raises(RuntimeError, match="simulated campaign failure"):
+        hco._scenario_resumed_campaign(True, PINNED, "single-key")
+    assert not created.exists()
+    assert removed == [created.as_posix()]

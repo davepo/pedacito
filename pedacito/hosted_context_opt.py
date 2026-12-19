@@ -510,17 +510,26 @@ def extract_changed_evidence(
 # bounded tool output preserving failures, locations, requirements
 # ---------------------------------------------------------------------------
 
-_FAILURE_RE = re.compile(
-    r"(?i)(?:^|\b)(?:FAILED|FAIL\s*:|ERROR\s*:|E\s{2,}|Traceback\b|"
-    r"AssertionError\b|AssertionError:|assert(?:ion)?\s+failed|"
-    r"assert\s+.*\s+failed|panic:|fatal\s*:|not\s+ok\b|unhandled\s+exception|"
-    r"exception\b|expected\s+.+\s+(?:got|but|==|!=)|\b[1-9]\d*\s+failed\b)"
-)
 _ASSERTION_RE = re.compile(
-    r"(?i)(?:AssertionError|assert(?:ion)?\s+failed|assert\s+.*failed|"
-    r"expected\s+.+\s+(?:got|but|==|!=)|^\s*E\s{2,}|^FAILED\b|"
-    r"^FAIL\s*:|not\s+ok\b|panic:|^Traceback\b)"
+    r"(?:AssertionError\b|(?i:assert(?:ion)?\s+failed|assert\s+.*failed|"
+    r"not\s+ok\b|panic:|\bexpected\s+.+\s+(?:got|but|==|!=))|"
+    r"(?-i:\bFAILED\b|^\s*FAIL\s*:|^\s*E\s{2,})|^\s*Traceback\b)"
 )
+_HIGH_FAILURE_RE = re.compile(
+    r"(?i)(?:^\s*FAILED\b|^\s*FAIL\s*:|^\s*E\s{2,}|^\s*not\s+ok\b|"
+    r"^\s*panic:|^\s*Traceback\b|unhandled\s+exception)"
+)
+_EXCEPTION_RE = re.compile(
+    r"(?:\b[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b|"
+    r"(?i:\b(?:assertionerror|valueerror|typeerror|keyerror|"
+    r"zerodivisionerror|runtimeerror|indexerror|attributeerror|nameerror|"
+    r"syntaxerror|importerror|modulenotfounderror|oserror|ioerror|"
+    r"filenotfounderror|permissionerror|timeouterror|connectionerror|"
+    r"notimplementederror|overflowerror|memoryerror|recursionerror|"
+    r"stopiteration|unicodedecodeerror|unicodeencodeerror|"
+    r"jsondecodeerror|aritherror|lookuperror|arithmeticerror)\b))"
+)
+_GENERIC_ERROR_RE = re.compile(r"(?i)(?:^|\b)ERROR\s*:")
 _LOCATION_RE = re.compile(
     r"(?:(?:\b[A-Za-z]:)?(?:[\w.-]+/)*[\w.-]+\.(?:py|pyi|js|jsx|ts|tsx|go|rs|"
     r"java|rb|php|c|h|cpp|hpp|cs|kt|swift|sh|toml|yaml|yml|json):\d+"
@@ -535,14 +544,31 @@ _UNRESOLVED_RE = re.compile(
 def _classify_output_line(line: str) -> set[str]:
     kinds: set[str] = set()
     if _ASSERTION_RE.search(line):
-        kinds.add("failure")
-    elif _FAILURE_RE.search(line):
-        kinds.add("failure")
+        kinds.add("assertion")
+    if _HIGH_FAILURE_RE.search(line):
+        kinds.add("failed")
+    if _EXCEPTION_RE.search(line):
+        kinds.add("exception")
+    if _GENERIC_ERROR_RE.search(line):
+        kinds.add("error_noise")
     if _LOCATION_RE.search(line):
         kinds.add("location")
     if _UNRESOLVED_RE.search(line):
         kinds.add("requirement")
     return kinds
+
+
+def _failure_priority(kinds: set[str]) -> int:
+    """Strict priority: assertions/FAILED/E assert > Python exceptions > noise."""
+    if "assertion" in kinds or "failed" in kinds:
+        return 30
+    if "exception" in kinds:
+        return 25
+    return 0
+
+
+def _is_high_failure(kinds: set[str]) -> bool:
+    return bool(kinds & {"assertion", "failed", "exception"})
 
 
 def bound_tool_output_detailed(
@@ -553,11 +579,12 @@ def bound_tool_output_detailed(
 ) -> dict:
     """Bound one tool output while preserving critical evidence.
 
-    Failing assertions, source locations and unresolved requirements are
-    mandatory and kept verbatim ahead of ordinary log lines.  Ordinary context
-    is truncated with an explicit marker.  If the mandatory evidence alone
-    exceeds ``max_chars`` the actual failure line(s) are still kept verbatim
-    (an essential-overflow flag is reported instead of dropping the failure).
+    Failing assertions/exceptions, source locations and unresolved
+    requirements (explicit and output-embedded) are mandatory and kept ahead
+    of ordinary log lines.  Assertions/FAILED/E-assert/exception lines are
+    ranked strictly above generic ``ERROR:`` noise and leading debug
+    ``file:line`` lines.  ``preserved_*`` lists contain only lines that
+    actually appear verbatim in the returned text.
     """
     if isinstance(output, list):
         text = "\n".join(str(x) for x in output)
@@ -573,147 +600,234 @@ def bound_tool_output_detailed(
     lines = text.splitlines()
     classified = [(idx, line, _classify_output_line(line))
                   for idx, line in enumerate(lines)]
-    failure_lines = [line for _idx, line, k in classified if "failure" in k]
-    location_lines = [line for _idx, line, k in classified if "location" in k]
-    output_req_lines = [line for _idx, line, k in classified
-                        if "requirement" in k and line not in failure_lines
-                        and line not in location_lines]
+    high_failure_rows = [
+        (idx, line, kinds) for idx, line, kinds in classified
+        if _is_high_failure(kinds)
+    ]
+    # Preserve original line order for reporting, but select by priority.
+    indexed_by_line: dict[str, int] = {}
+    for idx, line, _kinds in classified:
+        indexed_by_line.setdefault(line, idx)
+    high_failure_lines: list[str] = []
+    for _idx, line, _kinds in high_failure_rows:
+        if line not in high_failure_lines:
+            high_failure_lines.append(line)
+    generic_error_lines: list[str] = []
+    for _idx, line, kinds in classified:
+        if "error_noise" in kinds and line not in high_failure_lines \
+                and line not in generic_error_lines:
+            generic_error_lines.append(line)
+    failure_lines = high_failure_lines + generic_error_lines
+    location_lines: list[str] = []
+    for _idx, line, kinds in classified:
+        if "location" in kinds and line not in location_lines:
+            location_lines.append(line)
+    output_req_lines: list[str] = []
+    for _idx, line, kinds in classified:
+        if "requirement" in kinds and line not in high_failure_lines \
+                and line not in location_lines and line not in output_req_lines:
+            output_req_lines.append(line)
 
     req_block = ""
     if reqs:
         req_block = "UNRESOLVED REQUIREMENTS:\n" + "\n".join(
             f"- {r}" for r in reqs)
 
-    full_with_reqs = text + (("\n" + req_block) if req_block and req_block not in text else "")
+    full_with_reqs = text + (
+        ("\n" + req_block) if req_block and req_block not in text else "")
+
+    def _preserved(result_text: str) -> tuple[list[str], list[str], list[str]]:
+        result_lines = set(result_text.splitlines())
+        preserved_failures = [
+            line for line in failure_lines
+            if line and line in result_lines
+        ]
+        preserved_locations = [
+            line for line in location_lines
+            if line and line in result_lines
+        ]
+        preserved_requirements: list[str] = []
+        for req in reqs:
+            if (f"- {req}" in result_lines or req in result_text) \
+                    and req not in preserved_requirements:
+                preserved_requirements.append(req)
+        for line in output_req_lines:
+            if line in result_lines and line not in preserved_requirements:
+                preserved_requirements.append(line)
+        return preserved_failures, preserved_locations, preserved_requirements
+
     if len(full_with_reqs) <= max_chars:
+        preserved_failures, preserved_locations, preserved_requirements = _preserved(
+            full_with_reqs)
         return {
             "text": full_with_reqs,
             "original_chars": len(text),
             "output_chars": len(full_with_reqs),
             "truncated": False,
             "essential_overflow": False,
-            "preserved_failures": failure_lines,
-            "preserved_locations": location_lines,
-            "preserved_requirements": reqs + output_req_lines,
+            "preserved_failures": preserved_failures,
+            "preserved_locations": preserved_locations,
+            "preserved_requirements": preserved_requirements,
         }
 
-    truncated = True
-    essential_overflow = False
+    # Build mandatory sections in priority order.
+    high_failure_order = [
+        (idx, line) for idx, line, kinds in high_failure_rows
+        if _is_high_failure(kinds)
+    ]
+    high_failure_order.sort(
+        key=lambda row: (-_failure_priority(
+            _classify_output_line(row[1])), row[0]))
+    failure_section_lines: list[str] = []
+    for _idx, line in high_failure_order:
+        if line not in failure_section_lines:
+            failure_section_lines.append(line)
+
+    failure_indices = [idx for idx, _line, kinds in high_failure_rows
+                       if _is_high_failure(kinds)]
+    loc_rows: list[tuple[int, int, str]] = []
+    for line in location_lines:
+        if line in failure_section_lines:
+            continue
+        idx = indexed_by_line.get(line, 10**6)
+        near_failure = any(abs(idx - fi) <= 3 for fi in failure_indices)
+        loc_rows.append((0 if near_failure else 1, idx, line))
+    loc_rows.sort(key=lambda row: (row[0], row[1]))
+    location_only = [line for _near, _idx, line in loc_rows]
+
+    output_req_order: list[str] = []
+    for line in output_req_lines:
+        idx = indexed_by_line.get(line, 10**6)
+        output_req_order.append(line)
+    output_req_order.sort(key=lambda line: indexed_by_line.get(line, 10**6))
+
     mandatory_sections: list[tuple[str, list[str]]] = []
-    if failure_lines:
-        mandatory_sections.append(("FAILURES (preserved):", failure_lines))
-    location_only = [line for line in location_lines if line not in failure_lines]
-    if location_only:
-        mandatory_sections.append(("SOURCE LOCATIONS (preserved):", location_only))
+    if failure_section_lines:
+        mandatory_sections.append(("FAILURES (preserved):", failure_section_lines))
+    if output_req_order:
+        mandatory_sections.append(
+            ("UNRESOLVED REQUIREMENTS (from output):", output_req_order))
     if req_block:
         mandatory_sections.append(("", [req_block]))
+    if location_only:
+        mandatory_sections.append(("SOURCE LOCATIONS (preserved):", location_only))
 
-    def _render_mandatory(limit_failures: bool = False) -> str:
-        blocks: list[str] = []
-        for header, items in mandatory_sections:
-            if not items:
-                continue
-            body = "\n".join(items)
-            if header:
-                blocks.append(header + "\n" + body)
-            else:
-                blocks.append(body)
-        return "\n".join(blocks)
+    mandatory_blocks: list[str] = []
+    for header, items in mandatory_sections:
+        if not items:
+            continue
+        body = "\n".join(items)
+        mandatory_blocks.append(f"{header}\n{body}" if header else body)
+    mandatory_text = "\n".join(mandatory_blocks)
 
-    mandatory_text = _render_mandatory()
     marker_template = (
         f"\n... [tool output bounded: {len(text)} -> {{out}} chars; "
-        "kept failures, source locations and unresolved requirements] ...\n"
+        "kept failures, source locations and unresolved requirements] ..."
     )
+    short_marker = "\n... [bounded; kept failures/locations/requirements] ..."
+    marker_len = max(len(marker_template.format(out=len(text))), len(short_marker))
 
-    # Fit mandatory sections under budget where possible.
-    if len(mandatory_text) + 96 <= max_chars:
-        budget = max_chars - len(mandatory_text) - len(marker_template.format(out=len(text)))
-        # Add a little ordinary context (leading lines) when it fits.
+    # Normal fit: all mandatory evidence fits, add a bounded ordinary excerpt.
+    if len(mandatory_text) + marker_len <= max_chars:
+        marker = marker_template.format(out=len(mandatory_text))
+        if len(mandatory_text) + len(marker) > max_chars:
+            marker = short_marker
+        remaining_budget = max(0, max_chars - len(mandatory_text) - len(marker))
+        already = set(failure_lines + location_lines + output_req_lines)
         extra_lines: list[str] = []
         used = 0
-        already = set(failure_lines + location_lines + output_req_lines)
         for line in lines:
             if line in already:
                 continue
-            add = len(line) + 1
-            if used + add > max(0, budget):
+            add = len(line) + (1 if extra_lines else 0)
+            if used + add > remaining_budget:
                 break
             extra_lines.append(line)
             used += add
-        body = mandatory_text
-        if extra_lines:
-            excerpt = "\n".join(extra_lines)[:max(0, budget)]
-            if excerpt:
-                body = excerpt + "\n" + body if body else excerpt
+        excerpt = "\n".join(extra_lines)
+        body = (excerpt + "\n" + mandatory_text) if excerpt else mandatory_text
         marker = marker_template.format(out=len(body))
         if len(body) + len(marker) > max_chars:
-            marker = "\n... [bounded; kept failures/locations/requirements] ..."
+            marker = short_marker
+        # Trim only the non-mandatory excerpt if needed.
+        if len(body) + len(marker) > max_chars and excerpt:
+            overflow = len(body) + len(marker) - max_chars
+            keep = max(0, len(excerpt) - overflow)
+            excerpt = excerpt[:keep]
+            body = (excerpt + "\n" + mandatory_text) if excerpt else mandatory_text
+            marker = (marker_template.format(out=len(body))
+                      if len(body) + len(marker_template.format(out=len(body)))
+                      <= max_chars else short_marker)
         result = body + marker
-        if len(result) > max_chars:
-            # Trim only the non-mandatory excerpt prefix (failures remain).
-            overflow = len(result) - max_chars
-            prefix_part = body[:len(body) - len(mandatory_text)] if len(body) > len(mandatory_text) else ""
-            if prefix_part:
-                keep = max(0, len(prefix_part) - overflow)
-                body = prefix_part[:keep] + (mandatory_text if keep == 0 else "\n" + mandatory_text)
-            marker = marker_template.format(out=len(body))
-            result = body + marker
         if len(result) <= max_chars:
+            preserved_failures, preserved_locations, preserved_requirements = \
+                _preserved(result)
             return {
                 "text": result,
                 "original_chars": len(text),
                 "output_chars": len(result),
-                "truncated": truncated,
+                "truncated": True,
                 "essential_overflow": False,
-                "preserved_failures": failure_lines,
-                "preserved_locations": location_lines,
-                "preserved_requirements": reqs + output_req_lines,
+                "preserved_failures": preserved_failures,
+                "preserved_locations": preserved_locations,
+                "preserved_requirements": preserved_requirements,
             }
 
-    # Essential evidence is large: keep failure assertion lines verbatim first,
-    # then locations, then requirements, up to the budget; never drop all
-    # actual failure lines.
-    essential_overflow = True
+    # Essential evidence larger than budget: keep failures strictly first,
+    # then output requirements, explicit requirements, and locations.
     selected_blocks: list[str] = []
+    selected_lines: set[str] = set()
     used = 0
-    marker = "\n... [bounded; essential failure kept verbatim] ..."
-    remaining_budget = max(0, max_chars - len(marker))
-    for line in failure_lines:
-        add = len(line) + 1
-        if used + add <= remaining_budget or not any(x in selected_blocks for x in failure_lines):
-            if used == 0 and add > remaining_budget:
-                # Single failure line larger than budget: keep it verbatim.
-                selected_blocks.append(line)
-                used += add
+    essential_marker = "\n... [bounded; essential failure kept verbatim] ..."
+    remaining_budget = max(0, max_chars - len(essential_marker))
+
+    def _try_add(text_block: str, *, force: bool = False) -> bool:
+        nonlocal used
+        add = len(text_block) + (1 if selected_blocks else 0)
+        if used + add <= remaining_budget or (force and not selected_blocks):
+            selected_blocks.append(text_block)
+            used += add
+            return True
+        return False
+
+    # 1) assertions / FAILED / E assert / standard exceptions, priority sorted
+    for line in failure_section_lines:
+        if not _try_add(line, force=True):
+            if selected_blocks:
                 break
-            selected_blocks.append(line)
-            used += add
-    for line in location_lines:
-        add = len(line) + 1
-        if used + add <= remaining_budget:
-            selected_blocks.append(line)
-            used += add
-    if req_block and used + len(req_block) <= remaining_budget:
-        selected_blocks.append(req_block)
-        used += len(req_block)
-    elif req_block:
-        # Requirements are mandatory; include the requirement lines (without
-        # truncating the requirement text).
-        selected_blocks.append(req_block)
+
+    # 2) output-embedded unresolved requirements
+    for line in output_req_order:
+        if line in selected_lines:
+            continue
+        if _try_add(line):
+            selected_lines.add(line)
+
+    # 3) explicit unresolved requirements
+    if req_block:
+        _try_add(req_block)
+        for req in reqs:
+            if f"- {req}" in req_block:
+                selected_lines.add(f"- {req}")
+
+    # 4) source locations
+    for line in location_only:
+        if not _try_add(line):
+            break
+
     body = "\n".join(selected_blocks)
+    marker = essential_marker
     result = body + marker
-    if len(result) > max_chars:
-        essential_overflow = True
+    preserved_failures, preserved_locations, preserved_requirements = _preserved(result)
     return {
         "text": result,
         "original_chars": len(text),
         "output_chars": len(result),
         "truncated": True,
-        "essential_overflow": essential_overflow,
-        "preserved_failures": failure_lines,
-        "preserved_locations": location_lines,
-        "preserved_requirements": reqs + output_req_lines,
+        "essential_overflow": len(result) > max_chars,
+        "preserved_failures": preserved_failures,
+        "preserved_locations": preserved_locations,
+        "preserved_requirements": preserved_requirements,
     }
 
 
@@ -726,7 +840,6 @@ def bound_tool_output(
     """Return bounded tool output preserving critical failure evidence."""
     return bound_tool_output_detailed(
         output, max_chars=max_chars, requirements=requirements)["text"]
-
 
 # ---------------------------------------------------------------------------
 # deterministic diagnostics and avoiding unnecessary calls
@@ -957,10 +1070,10 @@ class OfflinePinnedEndpoint:
         self.keys_used.add(self.pinned.key_env)
         provider_request = {
             "model": model,
-            "messages": _strip_runtime_metadata(request.get("messages") or []),
             "tools": request.get("tools") or [],
+            "messages": _strip_runtime_metadata(request.get("messages") or []),
         }
-        wire = json.dumps(provider_request, sort_keys=True, separators=(",", ":"),
+        wire = json.dumps(provider_request, separators=(",", ":"),
                           ensure_ascii=False, default=str)
         input_tokens = int(self.token_estimator(wire))
         cached_chars = 0
@@ -1039,11 +1152,29 @@ _VALID_ROLES = frozenset({"system", "user", "assistant", "tool", "developer"})
 
 
 def provider_history_valid(messages: list[dict] | None) -> dict:
-    """Validate provider-required conversation structure and tool pairing."""
+    """Validate provider-required conversation structure and tool pairing.
+
+    Enforces both OpenAI-style ``assistant(tool_calls)`` ->
+    ``tool(tool_call_id)`` groups and Anthropic-style
+    ``assistant(tool_use)`` -> ``user(tool_result)`` groups.  Interleaved
+    non-tool messages, out-of-order/duplicate results and orphaned calls or
+    results are rejected.
+    """
     msgs = list(messages or ())
     errors: list[str] = []
-    assistant_calls: dict[str, dict] = {}
-    seen_tool_results: set[str] = set()
+    known_openai: set[str] = set()
+    pending_openai: set[str] = set()
+    seen_openai_results: set[str] = set()
+    known_anthropic: set[str] = set()
+    pending_anthropic: set[str] = set()
+    seen_anthropic_results: set[str] = set()
+
+    def _blocks(msg: dict) -> list[dict]:
+        content = msg.get("content")
+        if isinstance(content, list):
+            return [b for b in content if isinstance(b, dict)]
+        return []
+
     for idx, msg in enumerate(msgs):
         if not isinstance(msg, dict):
             errors.append(f"message {idx} is not a dict")
@@ -1051,27 +1182,150 @@ def provider_history_valid(messages: list[dict] | None) -> dict:
         role = msg.get("role")
         if role not in _VALID_ROLES:
             errors.append(f"message {idx} has invalid role {role!r}")
-        if role == "assistant" and isinstance(msg.get("tool_calls"), list):
-            for call in msg["tool_calls"]:
-                call_id = _norm_str((call or {}).get("id")
-                                    if isinstance(call, dict) else "")
-                if call_id:
-                    assistant_calls[call_id] = msg
-        if role == "tool":
-            call_id = _norm_str(msg.get("tool_call_id"))
-            if not call_id:
-                errors.append(f"tool message {idx} missing tool_call_id")
-            elif call_id not in assistant_calls:
-                errors.append(
-                    f"tool message {idx} references unknown tool_call_id {call_id!r}")
-            else:
-                seen_tool_results.add(call_id)
-    for call_id in assistant_calls:
-        if call_id not in seen_tool_results:
-            errors.append(f"tool_call_id {call_id!r} has no tool result")
-    return {"valid": not errors, "errors": errors,
-            "messages": len(msgs), "tool_calls": len(assistant_calls)}
+        blocks = _blocks(msg)
+        tool_use_blocks = [b for b in blocks if _norm_str(b.get("type")) == "tool_use"]
+        tool_result_blocks = [
+            b for b in blocks if _norm_str(b.get("type")) == "tool_result"]
+        tool_result_ids = [
+            _norm_str(b.get("tool_use_id") or b.get("tool_useId"))
+            for b in tool_result_blocks
+        ]
+        openai_tool_id = _norm_str(msg.get("tool_call_id")) if role == "tool" else ""
 
+        if tool_use_blocks and role != "assistant":
+            for block in tool_use_blocks:
+                errors.append(
+                    f"message {idx} has orphan tool_use block in role {role!r}")
+
+        # A pending OpenAI tool-call group must be satisfied by consecutive
+        # tool messages without any interleaved non-tool role.
+        consumed_openai = False
+        if pending_openai:
+            if role != "tool":
+                errors.append(
+                    f"message {idx} interleaves non-tool message before "
+                    f"tool result(s) for {sorted(pending_openai)}")
+            else:
+                if not openai_tool_id:
+                    errors.append(f"tool message {idx} missing tool_call_id")
+                elif openai_tool_id not in pending_openai:
+                    if openai_tool_id in known_openai:
+                        errors.append(
+                            f"tool message {idx} repeats/out-of-order result "
+                            f"for tool_call_id {openai_tool_id!r}")
+                    else:
+                        errors.append(
+                            f"tool message {idx} references unknown "
+                            f"tool_call_id {openai_tool_id!r}")
+                else:
+                    pending_openai.remove(openai_tool_id)
+                    consumed_openai = True
+
+        # A pending Anthropic tool_use group must be satisfied by a user
+        # message carrying the matching tool_result blocks.
+        consumed_anthropic: set[str] = set()
+        if pending_anthropic:
+            if role != "user" or not tool_result_ids:
+                errors.append(
+                    f"message {idx} interleaves non-tool-result message before "
+                    f"Anthropic tool_result(s) for {sorted(pending_anthropic)}")
+            else:
+                for rid in tool_result_ids:
+                    if rid in pending_anthropic:
+                        pending_anthropic.remove(rid)
+                        consumed_anthropic.add(rid)
+                    elif rid in known_anthropic:
+                        if rid in seen_anthropic_results:
+                            errors.append(
+                                f"message {idx} repeats Anthropic tool_result "
+                                f"for {rid!r}")
+                        else:
+                            errors.append(
+                                f"message {idx} has out-of-order Anthropic "
+                                f"tool_result for {rid!r}")
+                    else:
+                        errors.append(
+                            f"message {idx} has orphan Anthropic tool_result "
+                            f"for unknown tool_use {rid!r}")
+
+        if role == "tool":
+            if not openai_tool_id:
+                if not (pending_openai and openai_tool_id == ""):
+                    errors.append(f"tool message {idx} missing tool_call_id")
+            elif openai_tool_id not in known_openai:
+                if not consumed_openai:
+                    errors.append(
+                        f"message {idx} references unknown tool_call_id "
+                        f"{openai_tool_id!r}")
+            if openai_tool_id:
+                if openai_tool_id in seen_openai_results:
+                    errors.append(
+                        f"tool message {idx} duplicates result for "
+                        f"tool_call_id {openai_tool_id!r}")
+                else:
+                    seen_openai_results.add(openai_tool_id)
+
+        for block_idx, block in enumerate(tool_result_blocks):
+            rid = _norm_str(block.get("tool_use_id") or block.get("tool_useId"))
+            if not rid:
+                errors.append(
+                    f"message {idx} Anthropic tool_result missing tool_use_id")
+            elif rid not in known_anthropic:
+                # Already reported as orphan above when pending was active;
+                # report only if not consumed (avoids double noise).
+                if rid not in consumed_anthropic:
+                    errors.append(
+                        f"message {idx} has orphan Anthropic tool_result for "
+                        f"unknown tool_use {rid!r}")
+            elif rid in seen_anthropic_results:
+                if rid not in consumed_anthropic:
+                    errors.append(
+                        f"message {idx} duplicates Anthropic tool_result for "
+                        f"{rid!r}")
+            else:
+                seen_anthropic_results.add(rid)
+
+        if role == "assistant":
+            calls = msg.get("tool_calls")
+            if isinstance(calls, list):
+                for call in calls:
+                    call_id = _norm_str(
+                        (call or {}).get("id") if isinstance(call, dict) else "")
+                    if not call_id:
+                        errors.append(
+                            f"assistant message {idx} tool_call missing id")
+                        continue
+                    if call_id in known_openai:
+                        errors.append(
+                            f"assistant message {idx} duplicates tool_call_id "
+                            f"{call_id!r}")
+                        continue
+                    known_openai.add(call_id)
+                    pending_openai.add(call_id)
+            for block in tool_use_blocks:
+                tid = _norm_str(block.get("id"))
+                if not tid:
+                    errors.append(
+                        f"assistant message {idx} Anthropic tool_use missing id")
+                    continue
+                if tid in known_anthropic:
+                    errors.append(
+                        f"assistant message {idx} duplicates Anthropic tool_use "
+                        f"id {tid!r}")
+                    continue
+                known_anthropic.add(tid)
+                pending_anthropic.add(tid)
+
+    for call_id in sorted(pending_openai):
+        errors.append(f"tool_call_id {call_id!r} has no tool result")
+    for tid in sorted(pending_anthropic):
+        errors.append(f"Anthropic tool_use {tid!r} has no tool_result")
+    return {
+        "valid": not errors,
+        "errors": errors,
+        "messages": len(msgs),
+        "tool_calls": len(known_openai) + len(known_anthropic),
+    }
 
 # ---------------------------------------------------------------------------
 # hosted context optimizer
@@ -1203,7 +1457,12 @@ class HostedContextOptimizer:
         current_workspace_revision: Any = None,
         force_refresh: bool = False,
     ) -> dict:
-        """Deduplicate unchanged reads by revision+content hash; refresh changes."""
+        """Deduplicate unchanged reads by revision+content hash; refresh changes.
+
+        Existing cached evidence is invalidated against the current revision
+        and content hashes even when its path is omitted from ``candidates``.
+        Cache/batch keys are normalized lowercase POSIX paths.
+        """
         shas = {
             _norm_path(k).lower(): _norm_str(v)
             for k, v in (current_content_shas or {}).items()
@@ -1214,9 +1473,45 @@ class HostedContextOptimizer:
         needs_refresh: list[dict] = []
         refreshed: list[dict] = []
         new_entries: list[dict] = []
+        invalidated: list[dict] = []
+        invalidated_path_keys: set[str] = set()
         batch: dict[str, tuple[str, str]] = {}
         by_path: dict[str, int] = {}
 
+        # Invalidate cached entries that are stale against the current
+        # revision/content hashes, even when no new candidate was supplied
+        # for that path in this request.
+        for path_key in list(self._evidence_cache.keys()):
+            cached = self._evidence_cache[path_key]
+            cached_sha = _norm_str(cached.get("content_sha"))
+            cached_rev = _norm_rev(cached.get("workspace_revision"))
+            sha_now = shas.get(path_key, "")
+            sha_changed = bool(sha_now and cached_sha != sha_now)
+            rev_changed = bool(
+                current_rev and cached_rev != current_rev)
+            if not (sha_changed or rev_changed):
+                continue
+            cached_entry = cached.get("entry") or {}
+            self._evidence_cache.pop(path_key, None)
+            reasons = []
+            if sha_changed:
+                reasons.append("content_sha changed")
+            if rev_changed:
+                reasons.append("workspace_revision changed")
+            inv = {
+                "path": _norm_str(cached_entry.get("path") or path_key),
+                "path_key": path_key,
+                "source": _norm_str(cached_entry.get("source") or path_key),
+                "content_sha": cached_sha,
+                "workspace_revision": cached_rev,
+                "text": _norm_str(cached.get("text")),
+                "reason": "cached evidence stale: " + "; ".join(reasons),
+            }
+            invalidated.append(inv)
+            invalidated_path_keys.add(path_key)
+            needs_refresh.append(inv)
+
+        accepted_path_keys: set[str] = set()
         for idx, raw in enumerate(candidates or ()):
             if not isinstance(raw, dict):
                 continue
@@ -1224,21 +1519,25 @@ class HostedContextOptimizer:
             source = _norm_str(cand.get("source") or cand.get("path")
                                or cand.get("name") or cand.get("id") or "unknown")
             path = _norm_path(cand.get("path") or source)
-            path_low = path.lower()
+            path_key = path.lower()
             text = _evidence_text(cand)
             cand_sha = _norm_str(cand.get("content_sha") or cand.get("sha256"))
             if not cand_sha and text:
                 cand_sha = _sha256_text(text)
             cand_rev = _norm_rev(cand.get("workspace_revision"))
-            current_sha = shas.get(path_low, "")
+            current_sha = shas.get(path_key, "")
             current_target_rev = current_rev or cand_rev
-            stale_sha = bool(current_sha and cand_sha and current_sha != cand_sha)
-            stale_rev = bool(current_rev and cand_rev and current_rev != cand_rev)
-            is_stale = bool(cand.get("stale") or stale_sha or stale_rev
-                            or not cand.get("valid", True) is not False)
+            stale_sha = bool(
+                current_sha and cand_sha and current_sha != cand_sha)
+            stale_rev = bool(
+                current_rev and cand_rev and current_rev != cand_rev)
+            is_stale = bool(
+                cand.get("stale") or stale_sha or stale_rev
+                or not cand.get("valid", True) is not False)
             refresh_status_forced = ""
-            if force_refresh:
-                is_stale = False
+            if force_refresh and not is_stale:
+                # force_refresh bypasses dedup only for fresh content; it
+                # must never stamp current_sha onto stale text.
                 refresh_status_forced = "refreshed"
             if is_stale:
                 fresh_text = cand.get("fresh_text")
@@ -1246,47 +1545,67 @@ class HostedContextOptimizer:
                     fresh_text = cand.get("updated_text")
                 if fresh_text is None or not str(fresh_text):
                     needs_refresh.append({
-                        "path": path, "source": source,
+                        "path": path,
+                        "path_key": path_key,
+                        "source": source,
                         "content_sha": cand_sha,
                         "workspace_revision": cand_rev,
+                        "text": text,
                         "reason": "stale evidence without fresh content",
                     })
                     # Remove any cached old copy so stale content is never
                     # served while a refreshed read is pending.
-                    self._evidence_cache.pop(path, None)
+                    self._evidence_cache.pop(path_key, None)
+                    accepted_path_keys.discard(path_key)
+                    if path_key in by_path:
+                        old_idx = by_path.pop(path_key)
+                        if 0 <= old_idx < len(fresh):
+                            old_entry = fresh.pop(old_idx)
+                            if old_entry in new_entries:
+                                new_entries.remove(old_entry)
+                            if old_entry in refreshed:
+                                refreshed.remove(old_entry)
+                            for other_key, other_idx in list(by_path.items()):
+                                if other_idx > old_idx:
+                                    by_path[other_key] = other_idx - 1
                     continue
                 text = str(fresh_text)
                 cand_sha = current_sha or _sha256_text(text)
                 cand_rev = current_target_rev
                 refresh_status_forced = "refreshed"
             else:
-                cand_sha = current_sha or cand_sha
+                if not cand_sha and current_sha:
+                    cand_sha = current_sha
                 cand_rev = current_target_rev
             identity = (cand_rev, cand_sha or _sha256_text(text))
-            if path in batch and batch[path] == identity:
+            if path_key in batch and batch[path_key] == identity:
                 deduplicated.append({
-                    "path": path, "source": source, "content_sha": identity[1],
+                    "path": path, "path_key": path_key, "source": source,
+                    "content_sha": identity[1],
                     "workspace_revision": identity[0],
                     "reason": "duplicate read in same batch",
                 })
                 self._metrics["evidence_deduplicated"] += 1
                 continue
-            batch[path] = identity
-            cached = self._evidence_cache.get(path)
+            batch[path_key] = identity
+            cached = self._evidence_cache.get(path_key)
             if not force_refresh and cached and cached["identity"] == identity:
                 deduplicated.append({
-                    "path": path, "source": source, "content_sha": identity[1],
+                    "path": path, "path_key": path_key, "source": source,
+                    "content_sha": identity[1],
                     "workspace_revision": identity[0],
                     "reason": "unchanged read (revision and content hash match)",
                 })
                 self._metrics["evidence_deduplicated"] += 1
                 continue
             status = refresh_status_forced or (
-                "refreshed" if (cached or stale_sha or stale_rev or cand.get("stale"))
+                "refreshed" if (cached or path_key in invalidated_path_keys
+                                or stale_sha or stale_rev or cand.get("stale"))
                 else "new")
             entry = {
                 "index": idx,
                 "path": path,
+                "path_key": path_key,
                 "source": source,
                 "bucket": cand.get("bucket") or cand.get("kind") or "source",
                 "content_sha": identity[1],
@@ -1299,10 +1618,10 @@ class HostedContextOptimizer:
                 "refresh_status": status,
                 "pinned": bool(cand.get("pinned")),
             }
-            if path in by_path:
+            if path_key in by_path:
                 # Same path appears again in this batch with a newer identity:
                 # the newer content supersedes the older candidate entirely.
-                old_idx = by_path[path]
+                old_idx = by_path[path_key]
                 old = fresh[old_idx]
                 entry["refresh_status"] = "refreshed"
                 status = "refreshed"
@@ -1312,19 +1631,31 @@ class HostedContextOptimizer:
                 if old in refreshed:
                     refreshed.remove(old)
             else:
-                by_path[path] = len(fresh)
+                by_path[path_key] = len(fresh)
                 fresh.append(entry)
-            self._evidence_cache[path] = {
+            self._evidence_cache[path_key] = {
                 "identity": identity, "content_sha": identity[1],
                 "workspace_revision": identity[0], "text": text,
+                "path_key": path_key,
                 "entry": copy.deepcopy(entry),
             }
+            accepted_path_keys.add(path_key)
             if status == "refreshed":
                 refreshed.append(entry)
                 self._metrics["evidence_refreshed"] += 1
             else:
                 new_entries.append(entry)
                 self._metrics["evidence_new"] += 1
+        # Deduplicate needs_refresh by normalized path; a path that received
+        # fresh/refreshed content no longer needs refresh.
+        latest_needs: dict[str, dict] = {}
+        for item in needs_refresh:
+            pk = item.get("path_key") or _norm_path(item.get("path")).lower()
+            item["path_key"] = pk
+            if pk in accepted_path_keys:
+                continue
+            latest_needs[pk] = item
+        needs_refresh = list(latest_needs.values())
         self._metrics["evidence_needs_refresh"] += len(needs_refresh)
         return {
             "fresh": fresh,
@@ -1332,8 +1663,8 @@ class HostedContextOptimizer:
             "new": new_entries,
             "deduplicated": deduplicated,
             "needs_refresh": needs_refresh,
+            "invalidated": invalidated,
         }
-
     # -- evidence formatting ----------------------------------------------
     def _format_evidence(
         self,
@@ -1505,8 +1836,12 @@ class HostedContextOptimizer:
         }
 
     def _render_checkpoint_message(
-        self, state: dict, requirements: list[str]
+        self,
+        state: dict,
+        requirements: list[str],
+        failing_evidence: list[str] | None = None,
     ) -> str:
+        failures = [str(item) for item in (failing_evidence or ()) if str(item)]
         body = {
             "active_objective": state["active_objective"],
             "constraints": state["constraints"],
@@ -1515,11 +1850,32 @@ class HostedContextOptimizer:
             "outstanding_work": state["outstanding_work"],
             "unresolved_requirements": requirements,
         }
-        return (
+        content = (
             f"{_DYNAMIC_COMPACT_HEADER} (compacted after repeated no-progress "
             "actions; provider-required prefix/history contract preserved)\n"
             + _canonical_json(body)
         )
+        if failures:
+            content += (
+                "\nFAILING EVIDENCE (preserved from prior tool output; "
+                "bounded):\n" + "\n".join(failures))
+        return content
+
+    @staticmethod
+    def _safe_compaction_boundary(messages: list[dict]) -> int:
+        """Return a prefix boundary where provider history remains valid.
+
+        Usually this is 2 (the immutable prompt prefix), but when a tool-call
+        group straddles index 2 the boundary extends through its complete
+        tool-result group so compaction never orphans a tool call.
+        """
+        if not messages:
+            return 0
+        base = min(2, len(messages))
+        for boundary in range(base, len(messages) + 1):
+            if provider_history_valid(messages[:boundary])["valid"]:
+                return boundary
+        return base
 
     # -- request building --------------------------------------------------
     def build_request(
@@ -1609,14 +1965,15 @@ class HostedContextOptimizer:
         # per path: unchanged reads are deduplicated (single copy, no repeat
         # read content), refreshed reads replace the old content immediately.
         current_entries = [
-            copy.deepcopy(cached["entry"])
-            for cached in self._evidence_cache.values()
-            if isinstance(cached.get("entry"), dict)
+            copy.deepcopy(self._evidence_cache[key]["entry"])
+            for key in sorted(self._evidence_cache)
+            if isinstance(self._evidence_cache[key].get("entry"), dict)
         ]
+        task_text = task if task else _norm_str(
+            (base_history[1].get("content") if len(base_history) > 1
+             and isinstance(base_history[1].get("content"), str) else ""))
         formatted, omitted = self._format_evidence(
-            current_entries, task=task if task else _norm_str(
-                (base_history[1].get("content") if len(base_history) > 1
-                 and isinstance(base_history[1].get("content"), str) else "")),
+            current_entries, task=task_text,
             changed_evidence=changed_evidence, targets=targets)
         omitted.extend(formatted[self.max_evidence_items:])
         self._metrics["evidence_omitted"] += len(omitted)
@@ -1651,28 +2008,44 @@ class HostedContextOptimizer:
         )
         tool_plan = ac.select_tool_plan(task or "", ordered_tools, cfg=cfg_like)
 
-        # If adaptive diagnostics found the fixed allocations plus selected
-        # evidence infeasible for the window, bound evidence to included items.
+        # Apply adaptive inclusion filtering unconditionally (including when
+        # there is only one candidate or the adaptive selection is empty).
         included_ids = {
             (_norm_path(item.get("path") or item.get("source")).lower(),
              _norm_str(item.get("content_sha")))
             for item in diagnostics["evidence"]["included"]
         }
-        if included_ids and len(formatted) > 1:
-            kept = [e for e in formatted
-                    if (e["path"].lower(), _norm_str(e["content_sha"])) in included_ids]
-            if kept and len(kept) < len(formatted):
+        if formatted:
+            kept = [
+                e for e in formatted
+                if (e["path"].lower(), _norm_str(e["content_sha"])) in included_ids
+            ]
+            if len(kept) != len(formatted):
                 dropped = [e for e in formatted if e not in kept]
                 self._metrics["evidence_omitted"] += len(dropped)
+                omitted.extend({
+                    "path": e["path"],
+                    "content_sha": _norm_str(e.get("content_sha")),
+                    "reason": "adaptive_context_omitted",
+                } for e in dropped)
                 formatted = kept
 
+        # Do not emit both the full cached snippet and an "UNCHANGED READ
+        # OMITTED" note for the same item in the same turn.
+        formatted_path_keys = {
+            _norm_path(e["path"]).lower() for e in formatted
+        }
+        dedup_notes = [
+            item for item in resolved["deduplicated"]
+            if _norm_path(item.get("path")).lower() not in formatted_path_keys
+        ]
         evidence_message = self._render_evidence_message(
             formatted,
-            deduplicated=resolved["deduplicated"],
+            deduplicated=dedup_notes,
             needs_refresh=resolved["needs_refresh"],
             requirements=reqs,
         )
-        if formatted or resolved["deduplicated"] or resolved["needs_refresh"] or reqs:
+        if formatted or dedup_notes or resolved["needs_refresh"] or reqs:
             messages.append({"role": "user", "content": evidence_message})
 
         # Repeated no-progress compaction or context-window overrun.
@@ -1687,21 +2060,47 @@ class HostedContextOptimizer:
         over_window = estimated_messages > max(1, int(self.context_window * 0.9))
         progress_compacted = False
         if self._force_compaction or over_window:
-            state = self._checkpoint_state(
-                task or _norm_str(
-                    (base_history[1].get("content")
-                     if len(base_history) > 1 and
-                     isinstance(base_history[1].get("content"), str) else "")),
-                reqs)
-            checkpoint = self._render_checkpoint_message(state, reqs)
-            if len(messages) > 2:
-                messages = messages[:2] + [{"role": "user", "content": checkpoint}]
-                # Preserve a bounded view of current failures/locations so
-                # unresolved evidence is not lost during compaction.
-                if formatted:
-                    messages.append({"role": "user", "content": evidence_message})
-            else:
-                messages.append({"role": "user", "content": checkpoint})
+            state = self._checkpoint_state(task or task_text, reqs)
+            cut = self._safe_compaction_boundary(messages)
+            preserved_tool_failures: list[str] = []
+            failure_budget = max(self.max_tool_output_chars * 2, 240)
+            failure_used = 0
+            for msg in messages[cut:]:
+                if not isinstance(msg, dict) or msg.get("role") != "tool":
+                    continue
+                content = msg.get("content")
+                if isinstance(content, list):
+                    content = "\n".join(
+                        str(part.get("text", part))
+                        if isinstance(part, dict) else str(part)
+                        for part in content)
+                if not isinstance(content, str) or not content.strip():
+                    continue
+                detailed = bound_tool_output_detailed(
+                    content, max_chars=self.max_tool_output_chars,
+                    requirements=reqs)
+                if not (detailed["preserved_failures"]
+                        or detailed["preserved_locations"]
+                        or detailed["preserved_requirements"]):
+                    continue
+                bounded_text = detailed["text"]
+                add_len = len(bounded_text) + 1
+                if preserved_tool_failures and \
+                        failure_used + add_len > failure_budget:
+                    continue
+                preserved_tool_failures.append(bounded_text)
+                failure_used += add_len
+            checkpoint = self._render_checkpoint_message(
+                state, reqs, failing_evidence=preserved_tool_failures)
+            # Only keep a prefix boundary where provider history is valid;
+            # retain complete tool-call/result groups rather than slicing a
+            # tool call away from its result.
+            messages = list(messages[:cut]) + [
+                {"role": "user", "content": checkpoint}]
+            # Preserve a bounded view of current failures/locations so
+            # unresolved evidence is not lost during compaction.
+            if formatted:
+                messages.append({"role": "user", "content": evidence_message})
             self._metrics["compactions"] += 1
             if self._force_compaction:
                 progress_compacted = True
@@ -1722,6 +2121,52 @@ class HostedContextOptimizer:
             prefix_snapshot["sha256"] == expected_prefix["sha256"])
         self._metrics["prefix_hashes"].append(prefix_snapshot["sha256"])
         history_check = provider_history_valid(final_messages)
+        # Compute stale_served from the actual selected/sent evidence rather
+        # than hardcoding it.  A stale item is one still marked needs-refresh,
+        # invalidated against current hashes/revision, or whose stale text is
+        # still present in the sent messages.
+        current_shas_lower = {
+            _norm_path(k).lower(): _norm_str(v)
+            for k, v in (current_content_shas or {}).items()
+        }
+        current_rev_norm = _norm_rev(current_workspace_revision)
+        stale_path_keys = {
+            item.get("path_key") or _norm_path(item.get("path")).lower()
+            for item in (resolved.get("needs_refresh") or [])
+        }
+        stale_served_count = 0
+        for entry in formatted:
+            pk = _norm_path(entry["path"]).lower()
+            if pk in stale_path_keys:
+                stale_served_count += 1
+                continue
+            if current_shas_lower.get(pk) and \
+                    entry.get("content_sha") != current_shas_lower[pk]:
+                stale_served_count += 1
+                continue
+            if current_rev_norm and entry.get("workspace_revision") and \
+                    entry.get("workspace_revision") != current_rev_norm:
+                stale_served_count += 1
+        current_cache_texts = {
+            _norm_str(cached.get("text"))
+            for cached in self._evidence_cache.values()
+            if _norm_str(cached.get("text"))
+        }
+        stale_texts: list[str] = []
+        for item in (list(resolved.get("invalidated") or [])
+                     + list(resolved.get("needs_refresh") or [])):
+            stale_text = _norm_str(item.get("text"))
+            if (stale_text and len(stale_text) >= 16
+                    and stale_text not in current_cache_texts
+                    and stale_text not in stale_texts):
+                stale_texts.append(stale_text)
+        for stale_text in stale_texts:
+            for msg in final_messages:
+                content = msg.get("content")
+                if isinstance(content, str) and stale_text in content:
+                    stale_served_count += 1
+                    break
+        self._metrics["stale_served"] += stale_served_count
         optimizer_meta = {
             "enabled": True,
             "version": HOSTED_CONTEXT_OPT_VERSION,
@@ -1747,7 +2192,9 @@ class HostedContextOptimizer:
                 "refreshed": [e["path"] for e in resolved["refreshed"]],
                 "needs_refresh": resolved["needs_refresh"],
                 "omitted": omitted,
-                "stale_served": False,
+                "stale_served": bool(stale_served_count),
+                "stale_served_count": stale_served_count,
+                "invalidated": resolved.get("invalidated") or [],
                 "changed_paths": [e["path"] for e in formatted if e["changed"]],
                 "symbol_locations": [
                     loc for e in formatted for loc in e.get("locations") or ()
@@ -1793,7 +2240,6 @@ class HostedContextOptimizer:
             "streak": self.progress.streak,
         }
         out["evidence_cache_entries"] = len(self._evidence_cache)
-        out["stale_served"] = 0
         return out
 
 
@@ -1838,7 +2284,9 @@ def coordinator_wake_request(
         {"role": "user", "content": stable_user},
         {
             "role": "user",
-            "content": _canonical_json(compact),
+            # Preserve WP-9612 stable-fields-first order (no sort_keys=True).
+            "content": json.dumps(
+                compact, separators=(",", ":"), ensure_ascii=False, default=str),
         },
     ]
     req = optimizer.build_request(
@@ -2311,121 +2759,122 @@ def _scenario_resumed_campaign(
         permissions=permissions, outstanding_work=["resolve CI failure"])
 
     state_dir = tempfile.mkdtemp(prefix="pedacito-wp9616-replay-")
-    prefix_hashes: list[str] = []
-    wake_log: list[dict] = []
+    try:
+        prefix_hashes: list[str] = []
+        wake_log: list[dict] = []
 
-    def _make_engine(decide):
-        clock_value = {"t": 1000.0}
-        return supervision.SupervisionEngine(
-            state_dir=state_dir,
-            clock=lambda: clock_value["t"],
-            decide=decide,
-            task=task,
-            constraints=constraints,
-        )
+        def _make_engine(decide):
+            clock_value = {"t": 1000.0}
+            return supervision.SupervisionEngine(
+                state_dir=state_dir,
+                clock=lambda: clock_value["t"],
+                decide=decide,
+                task=task,
+                constraints=constraints,
+            )
 
-    def _decide_factory(engine_box: dict, optimize_mode: bool, outcome: str):
-        def decide(wake):
-            nonlocal prefix_hashes, wake_log
-            if optimize_mode:
-                req = coordinator_wake_request(
-                    optimizer, wake, tools=tools,
-                    requirements=list(constraints.keys()))
-                endpoint.dispatch(
-                    req, output_text="coordinator decision: " + outcome,
-                    metadata={"wake_id": wake.wake_id, "mode": "compact"})
-                prefix_hashes.append(req["optimizer"]["prefix"]["sha256"])
-            else:
-                # Off path: resend full supervision history every wake plus an
-                # unnecessary planning call.
-                history = list(engine_box["engine"].history())
-                messages = _base_messages(task, list(constraints.items()), permissions)
-                messages.append({"role": "user", "content": "FULL HISTORY\n" +
-                                 _canonical_json(history)})
-                raw_req = optimizer.build_request(
-                    messages, task=task, tools=tools, evidence=[],
-                    requirements=list(constraints.keys()),
-                    metadata={"mode": "full_history"})
-                endpoint.dispatch(
-                    raw_req, output_text="coordinator decision: " + outcome + " " +
-                    ("with full history review " * 8),
-                    metadata={"wake_id": wake.wake_id, "mode": "full_history"})
-                prefix_hashes.append(prefix_sha256(
-                    raw_req["messages"], tools=raw_req["tools"]))
-            wake_log.append({
-                "wake_id": wake.wake_id,
-                "task": wake.task,
-                "obligations": len(wake.obligations),
-                "changed": len(wake.changed_evidence),
-                "failures": len(wake.relevant_failures),
-                "history_ref": wake.history_ref,
-            })
-            return {"outcome": outcome, "outcomes": {
-                o["id"]: outcome for o in wake.obligations}}
-        return decide
+        def _decide_factory(engine_box: dict, optimize_mode: bool, outcome: str):
+            def decide(wake):
+                nonlocal prefix_hashes, wake_log
+                if optimize_mode:
+                    req = coordinator_wake_request(
+                        optimizer, wake, tools=tools,
+                        requirements=list(constraints.keys()))
+                    endpoint.dispatch(
+                        req, output_text="coordinator decision: " + outcome,
+                        metadata={"wake_id": wake.wake_id, "mode": "compact"})
+                    prefix_hashes.append(req["optimizer"]["prefix"]["sha256"])
+                else:
+                    # Off path: resend full supervision history every wake plus an
+                    # unnecessary planning call.
+                    history = list(engine_box["engine"].history())
+                    messages = _base_messages(task, list(constraints.items()), permissions)
+                    messages.append({"role": "user", "content": "FULL HISTORY\n" +
+                                     _canonical_json(history)})
+                    raw_req = optimizer.build_request(
+                        messages, task=task, tools=tools, evidence=[],
+                        requirements=list(constraints.keys()),
+                        metadata={"mode": "full_history"})
+                    endpoint.dispatch(
+                        raw_req, output_text="coordinator decision: " + outcome + " " +
+                        ("with full history review " * 8),
+                        metadata={"wake_id": wake.wake_id, "mode": "full_history"})
+                    prefix_hashes.append(prefix_sha256(
+                        raw_req["messages"], tools=raw_req["tools"]))
+                wake_log.append({
+                    "wake_id": wake.wake_id,
+                    "task": wake.task,
+                    "obligations": len(wake.obligations),
+                    "changed": len(wake.changed_evidence),
+                    "failures": len(wake.relevant_failures),
+                    "history_ref": wake.history_ref,
+                })
+                return {"outcome": outcome, "outcomes": {
+                    o["id"]: outcome for o in wake.obligations}}
+            return decide
 
-    engine_box: dict = {}
-    engine_a = _make_engine(None)
-    engine_box["engine"] = engine_a
-    # Wire decide after engine creation so the callback can read history.
-    engine_a._decide = _decide_factory(engine_box, optimize, "defer")
-    engine_a.ingest(supervision.Event(
-        "ci_status", {"check": "lint", "status": "pending"}))
-    engine_a.ingest(supervision.Event(
-        "ci_status", {"check": "lint", "status": "failure"}))
-    for _ in range(5):  # unchanged pending/repeated failure incurs no wake
+        engine_box: dict = {}
+        engine_a = _make_engine(None)
+        engine_box["engine"] = engine_a
+        # Wire decide after engine creation so the callback can read history.
+        engine_a._decide = _decide_factory(engine_box, optimize, "defer")
+        engine_a.ingest(supervision.Event(
+            "ci_status", {"check": "lint", "status": "pending"}))
         engine_a.ingest(supervision.Event(
             "ci_status", {"check": "lint", "status": "failure"}))
-    engine_a.ingest(supervision.Event(
-        "worker_result", {"agent": "w1", "task": "patch", "result": "ok"}))
-    pending_before = len(engine_a.pending_obligations())
+        for _ in range(5):  # unchanged pending/repeated failure incurs no wake
+            engine_a.ingest(supervision.Event(
+                "ci_status", {"check": "lint", "status": "failure"}))
+        engine_a.ingest(supervision.Event(
+            "worker_result", {"agent": "w1", "task": "patch", "result": "ok"}))
+        pending_before = len(engine_a.pending_obligations())
 
-    # Restart: reload state, force cold client cache and recover obligations.
-    endpoint.reset_cache()
-    engine_b = _make_engine(None)
-    engine_box["engine"] = engine_b
-    engine_b._decide = _decide_factory(engine_box, optimize, "resolved")
-    recovery = engine_b.recover()
-    # Coordinator decides the recovered pending obligations after restart.
-    recovered_pending = list(recovery.pending)
-    for obligation_id in recovered_pending:
-        engine_b.resolve(obligation_id, "resolved_after_recovery")
-    # New actionable evidence after restart wakes the resumed campaign.
-    engine_b.ingest(supervision.Event(
-        "worker_result", {"agent": "w2", "task": "resume", "result": "ok"},
-        event_id="post-restart-result"))
-    final_metrics = engine_b.metrics()
-    verified = (
-        recovery.status == "ok"
-        and recovery.lost_obligations == 0
-        and recovery.rearmed == len(recovered_pending)
-        and len(recovered_pending) >= 1
-        and final_metrics["obligations_pending"] == 0
-        and len(wake_log) >= 3
-    )
-    verified = bool(verified)
-    shutil.rmtree(state_dir, ignore_errors=True)
-    return {
-        "endpoint": endpoint,
-        "optimizer": optimizer,
-        "verified": verified,
-        "verification": (
-            f"recovery status={recovery.status} lost={recovery.lost_obligations} "
-            f"rearmed={recovery.rearmed} pending_before={pending_before} "
-            f"pending_after={final_metrics['obligations_pending']} "
-            f"wakes={len(wake_log)}"),
-        "prefix_hashes": prefix_hashes,
-        "extra_avoided": 0,
-        "wake_log": wake_log,
-        "details": {
-            "recovery_status": recovery.status,
-            "lost_obligations": recovery.lost_obligations,
-            "pending_before": pending_before,
-            "pending_after": final_metrics["obligations_pending"],
-            "wakes": len(wake_log),
-        },
-    }
-
+        # Restart: reload state, force cold client cache and recover obligations.
+        endpoint.reset_cache()
+        engine_b = _make_engine(None)
+        engine_box["engine"] = engine_b
+        engine_b._decide = _decide_factory(engine_box, optimize, "resolved")
+        recovery = engine_b.recover()
+        # Coordinator decides the recovered pending obligations after restart.
+        recovered_pending = list(recovery.pending)
+        for obligation_id in recovered_pending:
+            engine_b.resolve(obligation_id, "resolved_after_recovery")
+        # New actionable evidence after restart wakes the resumed campaign.
+        engine_b.ingest(supervision.Event(
+            "worker_result", {"agent": "w2", "task": "resume", "result": "ok"},
+            event_id="post-restart-result"))
+        final_metrics = engine_b.metrics()
+        verified = (
+            recovery.status == "ok"
+            and recovery.lost_obligations == 0
+            and recovery.rearmed == len(recovered_pending)
+            and len(recovered_pending) >= 1
+            and final_metrics["obligations_pending"] == 0
+            and len(wake_log) >= 3
+        )
+        verified = bool(verified)
+        return {
+            "endpoint": endpoint,
+            "optimizer": optimizer,
+            "verified": verified,
+            "verification": (
+                f"recovery status={recovery.status} lost={recovery.lost_obligations} "
+                f"rearmed={recovery.rearmed} pending_before={pending_before} "
+                f"pending_after={final_metrics['obligations_pending']} "
+                f"wakes={len(wake_log)}"),
+            "prefix_hashes": prefix_hashes,
+            "extra_avoided": 0,
+            "wake_log": wake_log,
+            "details": {
+                "recovery_status": recovery.status,
+                "lost_obligations": recovery.lost_obligations,
+                "pending_before": pending_before,
+                "pending_after": final_metrics["obligations_pending"],
+                "wakes": len(wake_log),
+            },
+        }
+    finally:
+        shutil.rmtree(state_dir, ignore_errors=True)
 
 # ---------------------------------------------------------------------------
 # replay entry points
