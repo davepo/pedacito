@@ -344,6 +344,19 @@ class Route:
 
 
 @dataclass(frozen=True)
+class ContextPricing:
+    """Resolved long-context tier pricing for a given input token count."""
+
+    tier: str = "standard"
+    threshold_tokens: int = 0
+    input_multiplier: Decimal = Decimal("1")
+    output_multiplier: Decimal = Decimal("1")
+
+    def to_dict(self) -> dict[str, Any]:
+        return _jsonable(self.__dict__)
+
+
+@dataclass(frozen=True)
 class PriceRecord:
     """Dated price record for one exact route (USD per million tokens/units)."""
 
@@ -358,6 +371,11 @@ class PriceRecord:
     reasoning_per_mtok: Decimal | None = None
     provider_tool_per_call: Decimal | None = None
     cache_write_ttl_rates_per_mtok: tuple[tuple[int, Decimal], ...] = ()
+    context_tiers: tuple[int, ...] = ()
+    long_context_threshold_tokens: int | None = None
+    long_context_input_multiplier: Decimal = Decimal("1")
+    long_context_output_multiplier: Decimal = Decimal("1")
+    context_tier_multipliers: tuple[tuple[int, Decimal, Decimal], ...] = ()
     currency: str = "USD"
     evidence: str = DOCUMENTED
     source: str = ""
@@ -387,6 +405,92 @@ class PriceRecord:
             ttl_rates.append((ttl_i, rate_d))
         ttl_rates.sort(key=lambda pair: pair[0])
         object.__setattr__(self, "cache_write_ttl_rates_per_mtok", tuple(ttl_rates))
+        # Context-tier thresholds/multipliers (strictly greater-than breakpoint,
+        # matching WP-9611 billing long-context semantics).
+        raw_context = self.context_tiers or ()
+        context_thresholds: list[int] = []
+        implied_multipliers: list[tuple[int, Decimal, Decimal]] = []
+
+        def _add_implied(threshold: Any, im_raw: Any, om_raw: Any) -> None:
+            t_i = _to_nonneg_int(int(threshold), field_name="context_tier.threshold_tokens")
+            i_m = _to_decimal(im_raw, field_name="context_tier.input_multiplier")
+            o_m = _to_decimal(om_raw, field_name="context_tier.output_multiplier")
+            if i_m is None or o_m is None:
+                raise ValueError("context tier multipliers cannot be None")
+            context_thresholds.append(t_i)
+            implied_multipliers.append((t_i, i_m, o_m))
+
+        if isinstance(raw_context, Mapping):
+            for thr_key, spec in raw_context.items():
+                if isinstance(spec, Mapping):
+                    _add_implied(thr_key, spec.get("input_multiplier", "1"),
+                                 spec.get("output_multiplier", "1"))
+                elif isinstance(spec, (tuple, list)) and len(spec) >= 2:
+                    _add_implied(thr_key, spec[0], spec[1] if len(spec) > 1 else spec[0])
+                elif isinstance(spec, (tuple, list)) and len(spec) == 1:
+                    _add_implied(thr_key, spec[0], spec[0])
+                else:
+                    _add_implied(thr_key, spec, spec)
+        else:
+            if isinstance(raw_context, (int, str, Decimal)) and not isinstance(raw_context, bool):
+                raw_context = (raw_context,)
+            for item in raw_context:
+                if isinstance(item, Mapping):
+                    thr = item.get("threshold_tokens", item.get("threshold"))
+                    _add_implied(thr, item.get("input_multiplier", "1"),
+                                 item.get("output_multiplier", "1"))
+                elif isinstance(item, (tuple, list)) and len(item) == 3:
+                    _add_implied(item[0], item[1], item[2])
+                else:
+                    t_i = _to_nonneg_int(int(item), field_name="context_tiers")
+                    context_thresholds.append(t_i)
+        object.__setattr__(self, "context_tiers",
+                           tuple(sorted(set(context_thresholds))))
+        raw_multipliers = self.context_tier_multipliers or ()
+        parsed_multipliers: list[tuple[int, Decimal, Decimal]] = []
+        for item in raw_multipliers:
+            if not isinstance(item, (tuple, list)) or len(item) != 3:
+                raise ValueError("context_tier_multipliers entries must be (threshold, input_mult, output_mult)")
+            t_i = _to_nonneg_int(int(item[0]), field_name="context_tier.threshold_tokens")
+            i_m = _to_decimal(item[1], field_name="context_tier.input_multiplier")
+            o_m = _to_decimal(item[2], field_name="context_tier.output_multiplier")
+            if i_m is None or o_m is None:
+                raise ValueError("context tier multipliers cannot be None")
+            parsed_multipliers.append((t_i, i_m, o_m))
+        merged_explicit: list[tuple[int, Decimal, Decimal]] = []
+        seen: set[int] = set()
+        for pair in implied_multipliers + parsed_multipliers:
+            if pair[0] not in seen:
+                merged_explicit.append(pair)
+                seen.add(pair[0])
+        # If thresholds were given as plain ints, pair them with the long-context
+        # multiplier fields (default 1) so a threshold still selects its tier.
+        plain_thresholds = [t for t in self.context_tiers if t not in seen]
+        lc_threshold = self.long_context_threshold_tokens
+        if lc_threshold is not None:
+            lc_threshold = _to_nonneg_int(int(lc_threshold),
+                                          field_name="long_context_threshold_tokens")
+        lc_in = _to_decimal(self.long_context_input_multiplier,
+                            field_name="long_context_input_multiplier")
+        lc_out = _to_decimal(self.long_context_output_multiplier,
+                             field_name="long_context_output_multiplier")
+        if lc_in is None or lc_out is None:
+            raise ValueError("long_context multipliers cannot be None")
+        if lc_threshold is not None:
+            lc_pair = (lc_threshold, lc_in, lc_out)
+            if lc_threshold not in seen:
+                merged_explicit.append(lc_pair)
+                seen.add(lc_threshold)
+            else:
+                merged_explicit = [p if p[0] != lc_threshold else lc_pair for p in merged_explicit]
+        for t_i in plain_thresholds:
+            merged_explicit.append((t_i, lc_in, lc_out))
+            seen.add(t_i)
+        merged_explicit.sort(key=lambda pair: pair[0])
+        object.__setattr__(self, "context_tier_multipliers", tuple(merged_explicit))
+        object.__setattr__(self, "long_context_threshold_tokens", lc_threshold)
+        object.__setattr__(self, "long_context_input_multiplier", lc_in)
+        object.__setattr__(self, "long_context_output_multiplier", lc_out)
         evidence = _validate_evidence(self.evidence, context="PriceRecord.evidence")
         object.__setattr__(self, "evidence", evidence)
         currency = str(self.currency or "").strip().upper()
@@ -413,6 +517,19 @@ class PriceRecord:
             return self.cache_write_per_mtok
         return self.cache_write_per_mtok
 
+    def resolve_context_pricing(self, input_tokens: int | None) -> ContextPricing:
+        """Resolve the pricing tier for ``input_tokens`` (threshold is strict >)."""
+        tokens = _to_nonneg_int(int(input_tokens or 0), field_name="input_tokens")
+        selected: tuple[int, Decimal, Decimal] | None = None
+        for thr, im, om in self.context_tier_multipliers:
+            if tokens > thr:
+                selected = (thr, im, om)
+        if selected is None:
+            return ContextPricing()
+        return ContextPricing(
+            tier="long_context", threshold_tokens=selected[0],
+            input_multiplier=selected[1], output_multiplier=selected[2])
+
     def to_dict(self) -> dict[str, Any]:
         return _jsonable({
             "route": self.route,
@@ -426,6 +543,11 @@ class PriceRecord:
             "reasoning_per_mtok": self.reasoning_per_mtok,
             "provider_tool_per_call": self.provider_tool_per_call,
             "cache_write_ttl_rates_per_mtok": self.cache_write_ttl_rates_per_mtok,
+            "context_tiers": self.context_tiers,
+            "long_context_threshold_tokens": self.long_context_threshold_tokens,
+            "long_context_input_multiplier": self.long_context_input_multiplier,
+            "long_context_output_multiplier": self.long_context_output_multiplier,
+            "context_tier_multipliers": self.context_tier_multipliers,
             "currency": self.currency,
             "evidence": self.evidence,
             "source": self.source,
@@ -667,6 +789,10 @@ def _price(route: Route, *, input_per_mtok: Any, output_per_mtok: Any,
            cache_storage_per_mtok_hour: Any = None,
            reasoning_per_mtok: Any = None,
            ttl_rates: tuple[tuple[int, Any], ...] = (),
+           context_tiers: tuple[Any, ...] = (),
+           long_context_threshold_tokens: int | None = None,
+           long_context_input_multiplier: Any = "1",
+           long_context_output_multiplier: Any = "1",
            source: str = _DOCUMENTED_SOURCE) -> PriceRecord:
     return PriceRecord(
         route=route, effective_from=_DOCUMENTED_DATE, observed_at=_DOCUMENTED_DATE,
@@ -676,6 +802,10 @@ def _price(route: Route, *, input_per_mtok: Any, output_per_mtok: Any,
         cache_storage_per_mtok_hour=cache_storage_per_mtok_hour,
         reasoning_per_mtok=reasoning_per_mtok,
         cache_write_ttl_rates_per_mtok=tuple((int(t), str(v)) for t, v in ttl_rates),
+        context_tiers=context_tiers,
+        long_context_threshold_tokens=long_context_threshold_tokens,
+        long_context_input_multiplier=long_context_input_multiplier,
+        long_context_output_multiplier=long_context_output_multiplier,
         evidence=DOCUMENTED, source=source)
 
 
@@ -750,6 +880,10 @@ def documented_catalog() -> PolicyCatalog:
         gm, input_per_mtok="0.30", output_per_mtok="2.50",
         cache_write_per_mtok="0.30", cache_read_per_mtok="0.075",
         cache_storage_per_mtok_hour="1.00", reasoning_per_mtok="2.50",
+        context_tiers=(128000, 1000000),
+        long_context_threshold_tokens=128000,
+        long_context_input_multiplier="2.00",
+        long_context_output_multiplier="1.50",
         source=_DOCUMENTED_SOURCE + " [google_ai_studio native]"))
     cat.register_price(_price(
         gm_batch, input_per_mtok="0.15", output_per_mtok="1.25",
@@ -856,6 +990,10 @@ def documented_catalog() -> PolicyCatalog:
         cache_write_per_mtok="18.75", cache_read_per_mtok="1.50",
         cache_storage_per_mtok_hour="0", reasoning_per_mtok="75.00",
         ttl_rates=((300, "18.75"), (3600, "30.00")),
+        context_tiers=(200000,),
+        long_context_threshold_tokens=200000,
+        long_context_input_multiplier="2.00",
+        long_context_output_multiplier="1.50",
         source=_DOCUMENTED_SOURCE + " [anthropic standard]"))
     cat.register_price(_price(
         an_batch, input_per_mtok="7.50", output_per_mtok="37.50",
@@ -967,10 +1105,13 @@ def documented_catalog() -> PolicyCatalog:
         instance_boundary="upstream_affinity",
         notes="aggregator: track actual upstream route, affinity, price, retention and fallback")
     cat.register_capability(or_cap)
-    # Aggregator-priced route for the documented upstream example.
-    or_upstream_billing_route = _r(
-        "openrouter", "https://openrouter.ai/api/v1",
-        "deepseek/deepseek-v4-flash", version="2026-12", region="global")
+    # Aggregator-priced route for the documented upstream example.  Billing is
+    # keyed by the actual upstream provider/endpoint so distinct upstreams
+    # serving the same model ID never collide.
+    or_upstream_billing_route = Route(
+        provider="deepseek", endpoint="https://api.deepseek.com",
+        model="deepseek/deepseek-v4-flash", version="2026-12",
+        region="global", service_tier="standard")
     cat.register_price(_price(
         or_upstream_billing_route, input_per_mtok="0.32", output_per_mtok="0.48",
         cache_write_per_mtok="0", cache_read_per_mtok="0.032",
@@ -1046,6 +1187,8 @@ class UsageNormalization:
     unknown_components: tuple[str, ...]
     complete: bool
     raw: Mapping[str, Any] = field(default_factory=dict)
+    cache_write_5m_tokens: int | None = None
+    cache_write_1h_tokens: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return _jsonable({
@@ -1053,6 +1196,8 @@ class UsageNormalization:
             "fresh_input_tokens": self.fresh_input_tokens,
             "cache_read_tokens": self.cache_read_tokens,
             "cache_write_tokens": self.cache_write_tokens,
+            "cache_write_5m_tokens": self.cache_write_5m_tokens,
+            "cache_write_1h_tokens": self.cache_write_1h_tokens,
             "output_tokens": self.output_tokens,
             "reasoning_tokens": self.reasoning_tokens,
             "total_input_tokens": self.total_input_tokens,
@@ -1107,21 +1252,38 @@ def _read_int(mapping: Mapping[str, Any], *paths: str) -> tuple[int | None, str]
     return None, "missing"
 
 
-def _sum_nested_cache_creation(usage: Mapping[str, Any]) -> tuple[int | None, str]:
+_ANTHROPIC_CACHE_CREATION_KEYS = (
+    "ephemeral_5m_input_tokens",
+    "ephemeral_1h_input_tokens",
+)
+
+
+def _parse_nested_cache_creation(usage: Mapping[str, Any]) -> tuple[int | None, int | None, str]:
+    """Parse Anthropic nested cache_creation 5m/1h counts strictly.
+
+    Returns ``(five_minute_tokens, one_hour_tokens, status)`` where status is
+    ``missing`` when the field is absent, ``ok`` when valid, or ``invalid`` for
+    any corrupted structure/value (non-mapping, empty mapping, unknown key,
+    bool, non-int/float/NaN, negative).  Never raises for malformed input.
+    """
     nested, found = _walk(usage, "cache_creation")
-    if not found or not isinstance(nested, Mapping):
-        return None, "missing"
-    total = 0
-    any_found = False
+    if not found:
+        return None, None, "missing"
+    if not isinstance(nested, Mapping) or not nested:
+        return None, None, "invalid"
+    values: dict[str, int] = {}
     for key, value in nested.items():
-        if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
-            continue
-        if key.endswith("_input_tokens") or key.endswith("_tokens"):
-            if int(value) < 0:
-                return None, "invalid"
-            total += int(value)
-            any_found = True
-    return (total, "ok") if any_found else (None, "missing")
+        if key not in _ANTHROPIC_CACHE_CREATION_KEYS:
+            return None, None, "invalid"
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None, None, "invalid"
+        if value < 0:
+            return None, None, "invalid"
+        values[str(key)] = int(value)
+    if not values:
+        return None, None, "invalid"
+    return (values.get("ephemeral_5m_input_tokens", 0),
+            values.get("ephemeral_1h_input_tokens", 0), "ok")
 
 
 def normalize_usage(provider: str, usage: Mapping[str, Any] | None, *,
@@ -1141,10 +1303,19 @@ def normalize_usage(provider: str, usage: Mapping[str, Any] | None, *,
     prov = _canonical_provider(upstream_provider if upstream_provider else provider)
     if prov == "openrouter" and upstream_provider:
         prov = _canonical_provider(upstream_provider)
+    gemini_native_keys = (
+        "promptTokenCount", "prompt_token_count",
+        "candidatesTokenCount", "candidates_token_count",
+        "thoughtsTokenCount", "thoughts_token_count",
+        "cachedContentTokenCount", "cached_content_token_count",
+        "totalTokenCount", "total_token_count",
+    )
+    native_gemini = prov == "google_ai_studio" and any(k in raw for k in gemini_native_keys)
     if prov == "google_ai_studio":
         nested_meta = raw.get("usageMetadata")
         if isinstance(nested_meta, Mapping):
             raw = nested_meta
+            native_gemini = any(k in raw for k in gemini_native_keys)
 
     missing: list[str] = []
     unknown: list[str] = []
@@ -1152,6 +1323,8 @@ def normalize_usage(provider: str, usage: Mapping[str, Any] | None, *,
     fresh: int | None = None
     read: int | None = None
     write: int | None = None
+    write_5m: int | None = None
+    write_1h: int | None = None
     output: int | None = None
     reasoning: int | None = None
     total_input: int | None = None
@@ -1171,21 +1344,35 @@ def normalize_usage(provider: str, usage: Mapping[str, Any] | None, *,
         if st_out != "ok":
             _bad("output_tokens", st_out)
         wr, st_w = _read_int(raw, "cache_creation_input_tokens", "cache_write_tokens")
-        if st_w == "missing":
-            wr, st_w = _sum_nested_cache_creation(raw)
-        if st_w == "invalid":
+        nested_5m, nested_1h, nested_status = _parse_nested_cache_creation(raw)
+        if nested_status == "invalid":
+            _bad("cache_creation", "invalid")
+            unknown.append("corrupted_cache_creation")
+            wr = None
+        elif st_w == "invalid":
             _bad("cache_creation_input_tokens", st_w)
+            wr = None
+        elif nested_status == "ok":
+            nested_total = (nested_5m or 0) + (nested_1h or 0)
+            if st_w == "ok" and wr != nested_total:
+                unknown.append("cache_creation_total_mismatch")
+                wr = None
+            else:
+                wr = nested_total
+                write_5m, write_1h = nested_5m or 0, nested_1h or 0
         elif st_w == "missing":
             wr = 0
         rd, st_r = _read_int(raw, "cache_read_input_tokens", "cache_read_tokens")
         if st_r == "invalid":
             _bad("cache_read_input_tokens", st_r)
+            rd = None
         elif st_r == "missing":
             rd = 0
         rs, st_rs = _read_int(raw, "reasoning_tokens",
                               "output_tokens_details.reasoning_tokens")
         if st_rs == "invalid":
             _bad("reasoning_tokens", st_rs)
+            rs = None
         elif st_rs == "missing":
             rs = 0
         fresh, read, write, output, reasoning = inp, rd, wr, out, rs
@@ -1194,6 +1381,8 @@ def normalize_usage(provider: str, usage: Mapping[str, Any] | None, *,
         if rs is not None and out is not None and rs > out:
             unknown.append("reasoning_exceeds_output")
         overlap.append("input_cache_read_cache_write_disjoint")
+        if write_5m is not None and write_1h is not None:
+            overlap.append("anthropic_cache_write_5m_1h_split")
         if rs:
             overlap.append("reasoning_tokens_subset_of_output_tokens")
 
@@ -1204,32 +1393,48 @@ def normalize_usage(provider: str, usage: Mapping[str, Any] | None, *,
         out, st_out = _read_int(raw, "completion_tokens", "output_tokens")
         if st_p == "invalid":
             _bad("prompt_tokens", st_p)
+            p = None
         if st_hit == "invalid":
             _bad("prompt_cache_hit_tokens", st_hit)
+            hit = None
         if st_miss == "invalid":
             _bad("prompt_cache_miss_tokens", st_miss)
+            miss = None
         if st_out != "ok":
             _bad("completion_tokens", st_out)
-        if st_hit == "missing":
-            hit = 0 if (p is not None or miss is not None) else None
-        if miss is not None and p is None:
-            p = (hit or 0) + miss
-        if p is not None and hit is not None:
+            out = None
+        hit_present = st_hit == "ok"
+        miss_present = st_miss == "ok"
+        if p is not None and hit_present and miss_present:
+            assert hit is not None and miss is not None
+            if hit + miss == p:
+                fresh, read, total_input = miss, hit, p
+                overlap.append("cache_hit_miss_disjoint_with_prompt")
+            else:
+                # Never drop tokens or rewrite miss; mismatch is unknown.
+                unknown.append("cache_hit_miss_prompt_mismatch")
+                fresh, read, total_input = None, None, p
+        elif p is not None and hit_present:
+            assert hit is not None
             if hit <= p:
-                miss_value = miss if (miss is not None and hit + miss <= p) else p - hit
-                if miss is not None and hit + miss != p:
-                    overlap.append("hit_miss_reconciled_against_prompt_total")
-                else:
-                    overlap.append("cache_hit_miss_disjoint_with_prompt")
-                fresh = miss_value
-                read = hit
-                total_input = p
+                fresh, read, total_input = p - hit, hit, p
+                overlap.append("cache_hit_miss_disjoint_with_prompt")
             else:
                 unknown.append("cached_tokens_exceed_prompt_tokens")
+        elif p is not None and miss_present:
+            assert miss is not None
+            if miss <= p:
+                fresh, read, total_input = miss, p - miss, p
+                overlap.append("cache_hit_miss_disjoint_with_prompt")
+            else:
+                unknown.append("cache_miss_exceeds_prompt_tokens")
         elif p is not None:
-            fresh = p
-            read = 0
-            total_input = p
+            fresh, read, total_input = p, 0, p
+        elif hit_present and miss_present:
+            assert hit is not None and miss is not None
+            fresh, read = miss, hit
+            total_input = hit + miss
+            overlap.append("cache_hit_miss_disjoint_with_prompt")
         write = 0
         output = out
         rs, st_rs = _read_int(raw, "completion_tokens_details.reasoning_tokens",
@@ -1237,6 +1442,7 @@ def normalize_usage(provider: str, usage: Mapping[str, Any] | None, *,
                               "reasoning_tokens")
         if st_rs == "invalid":
             _bad("reasoning_tokens", st_rs)
+            rs = None
         elif st_rs == "missing":
             rs = 0
         reasoning = rs
@@ -1245,44 +1451,49 @@ def normalize_usage(provider: str, usage: Mapping[str, Any] | None, *,
         if rs:
             overlap.append("reasoning_tokens_subset_of_completion_tokens")
 
-    elif prov == "google_ai_studio":
-        p, st_p = _read_int(raw, "promptTokenCount", "prompt_token_count", "prompt_tokens")
-        cached, st_c = _read_int(raw, "cachedContentTokenCount", "cached_content_token_count",
-                                 "cached_tokens", "prompt_tokens_details.cached_tokens")
+    elif native_gemini:
+        p, st_p = _read_int(raw, "promptTokenCount", "prompt_token_count")
+        cached, st_c = _read_int(raw, "cachedContentTokenCount", "cached_content_token_count")
         cand, st_cand = _read_int(raw, "candidatesTokenCount", "candidates_token_count",
-                                  "completion_tokens", "candidates_tokens")
-        thoughts, st_th = _read_int(raw, "thoughtsTokenCount", "thoughts_token_count",
-                                    "reasoning_tokens")
+                                  "candidates_tokens")
+        thoughts, st_th = _read_int(raw, "thoughtsTokenCount", "thoughts_token_count")
         tool_prompt, st_tp = _read_int(raw, "toolUsePromptTokenCount", "tool_use_prompt_token_count")
         written, st_w = _read_int(raw, "cacheCreationTokenCount", "cache_write_tokens")
         if st_p != "ok":
             _bad("promptTokenCount", st_p)
+            p = None
         if st_cand != "ok":
             _bad("candidatesTokenCount", st_cand)
+            cand = None
         if st_c == "invalid":
             _bad("cachedContentTokenCount", st_c)
+            cached = None
         elif st_c == "missing":
             cached = 0
         if st_th == "invalid":
             _bad("thoughtsTokenCount", st_th)
+            thoughts = None
         elif st_th == "missing":
             thoughts = 0
         if st_w == "invalid":
             _bad("cacheCreationTokenCount", st_w)
+            written = None
         elif st_w == "missing":
             written = 0
         if st_tp == "invalid":
             _bad("toolUsePromptTokenCount", st_tp)
-        if p is not None and cached is not None:
-            if cached + (written or 0) <= p:
-                fresh = p - cached - (written or 0)
+        if p is not None and cached is not None and written is not None:
+            if cached + written <= p:
+                fresh = p - cached - written
                 read = cached
-                write = written or 0
+                write = written
                 total_input = p
             else:
                 unknown.append("cached_tokens_exceed_prompt_tokens")
-        output = (cand + (thoughts or 0)) if cand is not None else None
-        reasoning = thoughts
+        # Only native Gemini thoughtsTokenCount is additional billed output on
+        # top of candidatesTokenCount; OpenAI-compat goes through the else path.
+        output = (cand + (thoughts or 0)) if (cand is not None and thoughts is not None) else None
+        reasoning = thoughts if thoughts is not None else 0
         reasoning_in_output = True
         if cand is not None and thoughts:
             overlap.append("thoughts_tokens_added_to_candidates_once")
@@ -1292,7 +1503,7 @@ def normalize_usage(provider: str, usage: Mapping[str, Any] | None, *,
             overlap.append("tool_use_prompt_tokens_informational_not_double_charged")
 
     else:
-        # OpenAI, Qwen, xAI and OpenAI-compatible aggregators.
+        # OpenAI, Qwen, xAI, Gemini OpenAI-compatible and compatible aggregators.
         p, st_p = _read_int(raw, "prompt_tokens", "input_tokens")
         out, st_out = _read_int(raw, "completion_tokens", "output_tokens")
         cached, st_c = _read_int(raw, "prompt_tokens_details.cached_tokens",
@@ -1386,6 +1597,8 @@ def normalize_usage(provider: str, usage: Mapping[str, Any] | None, *,
         unknown_components=unknown_components,
         complete=complete,
         raw=raw,
+        cache_write_5m_tokens=write_5m,
+        cache_write_1h_tokens=write_1h,
     )
 
 
@@ -1505,9 +1718,24 @@ class SettlementResult:
     reasons: tuple[str, ...]
     continuation_id: str | None = None
     continuation_billing_reduction_applied: bool = False
+    context_tier: str = "standard"
+    tier_threshold_tokens: int = 0
+    tier_input_multiplier: Decimal = Decimal("1")
+    tier_output_multiplier: Decimal = Decimal("1")
 
     def to_dict(self) -> dict[str, Any]:
         return _jsonable({**self.__dict__, "usage": self.usage.to_dict() if self.usage else None})
+
+
+def _optional_tier(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    return _normalize_tier(text)
 
 
 def _extract_receipt_tier(raw_usage: Mapping[str, Any] | None) -> str | None:
@@ -1515,9 +1743,21 @@ def _extract_receipt_tier(raw_usage: Mapping[str, Any] | None) -> str | None:
         return None
     for key in ("service_tier", "delivered_tier", "tier", "serviceTier"):
         value, found = _walk(raw_usage, key)
-        if found and isinstance(value, str) and value.strip():
-            return _normalize_tier(value)
+        if found:
+            tier = _optional_tier(value)
+            if tier is not None:
+                return tier
     return None
+
+
+_TIER_COST_RANK = {
+    "async": 0,
+    "asynchronous": 0,
+    "batch": 0,
+    "flex": 0,
+    "standard": 1,
+    "priority": 2,
+}
 
 
 def _unknown_settlement(route: Route, requested_tier: str, delivered_tier: str,
@@ -1570,13 +1810,19 @@ def settle_usage(
 
     Missing prices or usage stay ``unknown``.  Discounted tiers are applied
     only when the receipt confirms the same delivered tier that was requested;
-    otherwise standard pricing is used conservatively.  A continuation ID is
-    recorded but never treated as a billing reduction.
+    higher-cost delivered tiers (e.g. priority) are billed at delivered-tier
+    rates (or stay unknown when that price record is missing).  Long-context
+    thresholds and multipliers from :class:`PriceRecord` are applied to input
+    and output components.  Anthropic 5m/1h cache writes are billed at their
+    respective rates.  Distinct ``reasoning_per_mtok`` prices reasoning tokens
+    inside output once.  A continuation ID is recorded but never treated as a
+    billing reduction.
     """
     cutoff = _resolve_as_of(as_of)
     req = _normalize_tier(requested_tier if requested_tier is not None else route.service_tier)
-    receipt_tier = _normalize_tier(delivered_tier) if delivered_tier is not None else _extract_receipt_tier(raw_usage)
-    confirmed = delivered_tier is not None or receipt_tier is not None
+    param_tier = _optional_tier(delivered_tier)
+    receipt_tier = param_tier if param_tier is not None else _extract_receipt_tier(raw_usage)
+    confirmed = param_tier is not None or receipt_tier is not None
     if receipt_tier is None:
         delivered = "standard"
     else:
@@ -1591,6 +1837,12 @@ def settle_usage(
     if confirmed and delivered == req:
         price_tier = delivered
         discount_applied = delivered in DISCOUNTED_TIERS
+    elif confirmed and delivered in KNOWN_TIERS and (
+            _TIER_COST_RANK.get(delivered, 1) > _TIER_COST_RANK.get(req, 1)):
+        # Higher-cost delivered tier is billed at delivered-tier rates.
+        price_tier = delivered
+        discount_applied = False
+        reasons.append(f"higher_cost_delivered_tier_{delivered}_billed_at_delivered_rates")
     else:
         price_tier = "standard"
         discount_applied = False
@@ -1632,11 +1884,21 @@ def settle_usage(
         if usage.cache_read_tokens and price_record.cache_read_per_mtok is None:
             unknown.append("cache_read_price_unknown")
         if usage.cache_write_tokens:
-            write_rate = price_record.cache_write_rate_for(None)
-            if write_rate is None:
+            has_breakdown = (usage.cache_write_5m_tokens is not None
+                             or usage.cache_write_1h_tokens is not None)
+            if has_breakdown:
+                if usage.cache_write_5m_tokens and price_record.cache_write_rate_for(300) is None:
+                    unknown.append("cache_write_5m_price_unknown")
+                if usage.cache_write_1h_tokens and price_record.cache_write_rate_for(3600) is None:
+                    unknown.append("cache_write_1h_price_unknown")
+            elif price_record.cache_write_rate_for(None) is None:
                 unknown.append("cache_write_price_unknown")
         if (usage.output_tokens or 0) > 0 and price_record.output_per_mtok is None:
             unknown.append("output_price_unknown")
+        if ((usage.reasoning_tokens or 0) > 0
+                and price_record.reasoning_per_mtok is not None
+                and (usage.output_tokens or 0) < (usage.reasoning_tokens or 0)):
+            unknown.append("reasoning_exceeds_output")
 
     if unknown or usage is None or not usage.complete:
         reasons.append("missing_price_or_usage_component")
@@ -1648,27 +1910,54 @@ def settle_usage(
         return _unknown_settlement(route, req, delivered, confirmed, price_tier,
                                    usage, unknown, reasons, price_record, continuation_id)
 
-    p_in = price_record.input_per_mtok
-    p_out = price_record.output_per_mtok
-    assert p_in is not None and p_out is not None
+    p_in_base = price_record.input_per_mtok
+    p_out_base = price_record.output_per_mtok
+    assert p_in_base is not None and p_out_base is not None
     fresh = usage.fresh_input_tokens or 0
     read = usage.cache_read_tokens or 0
     write = usage.cache_write_tokens or 0
     out = usage.output_tokens or 0
     reasoning = usage.reasoning_tokens or 0
-    p_read = price_record.cache_read_per_mtok if price_record.cache_read_per_mtok is not None else Decimal("0")
-    p_write = price_record.cache_write_rate_for(None) if write > 0 else Decimal("0")
-    if p_write is None:
-        p_write = Decimal("0")
+    input_total = usage.total_input_tokens
+    if input_total is None:
+        input_total = fresh + read + write
+    ctx = price_record.resolve_context_pricing(input_total)
+    p_in = p_in_base * ctx.input_multiplier
+    p_out = p_out_base * ctx.output_multiplier
+
+    p_read = (price_record.cache_read_per_mtok * ctx.input_multiplier
+              if price_record.cache_read_per_mtok is not None else Decimal("0"))
+    has_breakdown = (usage.cache_write_5m_tokens is not None
+                     or usage.cache_write_1h_tokens is not None)
+    if write and has_breakdown:
+        rate_5m = price_record.cache_write_rate_for(300)
+        rate_1h = price_record.cache_write_rate_for(3600)
+        w5 = usage.cache_write_5m_tokens or 0
+        w1 = usage.cache_write_1h_tokens or 0
+        write_cost = Decimal("0")
+        if w5 and rate_5m is not None:
+            write_cost += token_cost_exact_usd(w5, rate_5m * ctx.input_multiplier)
+        if w1 and rate_1h is not None:
+            write_cost += token_cost_exact_usd(w1, rate_1h * ctx.input_multiplier)
+    elif write:
+        rate_w = price_record.cache_write_rate_for(None)
+        write_cost = (token_cost_exact_usd(write, rate_w * ctx.input_multiplier)
+                      if rate_w is not None else Decimal("0"))
+    else:
+        write_cost = Decimal("0")
 
     fresh_cost = token_cost_exact_usd(fresh, p_in)
     read_cost = token_cost_exact_usd(read, p_read) if read else Decimal("0")
-    write_cost = token_cost_exact_usd(write, p_write) if write else Decimal("0")
-    output_cost = token_cost_exact_usd(out, p_out)
-    p_reason = (price_record.reasoning_per_mtok
-                if price_record.reasoning_per_mtok is not None else p_out)
-    # Informational only: reasoning tokens are already included in output once.
-    reasoning_cost = token_cost_exact_usd(reasoning, p_reason) if reasoning else Decimal("0")
+
+    if reasoning and price_record.reasoning_per_mtok is not None:
+        p_reason = price_record.reasoning_per_mtok * ctx.output_multiplier
+        reasoning_cost = token_cost_exact_usd(reasoning, p_reason)
+        non_reasoning_cost = token_cost_exact_usd(max(0, out - reasoning), p_out)
+        output_cost = non_reasoning_cost + reasoning_cost
+    else:
+        output_cost = token_cost_exact_usd(out, p_out)
+        reasoning_cost = (token_cost_exact_usd(reasoning, p_out)
+                          if reasoning else Decimal("0"))
     total = fresh_cost + read_cost + write_cost + output_cost
     total_micro = round_micro_usd(total, rounding="half_up")
     res_micro = ceil_micro_usd(total)
@@ -1696,8 +1985,11 @@ def settle_usage(
         reasons=tuple(reasons),
         continuation_id=continuation_id,
         continuation_billing_reduction_applied=False,
+        context_tier=ctx.tier,
+        tier_threshold_tokens=ctx.threshold_tokens,
+        tier_input_multiplier=ctx.input_multiplier,
+        tier_output_multiplier=ctx.output_multiplier,
     )
-
 
 # ---------------------------------------------------------------------------
 # Storage authorization, retention/instance boundaries, cache economics
@@ -1776,6 +2068,9 @@ def authorize_storage(
             instance_id=instance_id, ttl_seconds=ttl_seconds,
             max_retention_seconds=max_retention_seconds)
 
+    if capability is not None and capability.route != route:
+        return _deny("capability_route_mismatch",
+                     "capability record does not match the exact route")
     if authorization is None:
         return _deny("remote_storage_unauthorized",
                      "explicit remote cache storage requires an authorization")
@@ -1797,6 +2092,9 @@ def authorize_storage(
     if ttl_seconds is None:
         return _deny("retention_boundary_unknown",
                      "cache TTL/retention is unknown and cannot be bounded")
+    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or ttl_seconds < 0:
+        return _deny("invalid_ttl",
+                     f"cache TTL must be a non-negative integer: {ttl_seconds!r}")
     ttl = int(ttl_seconds)
     if authorization.max_retention_seconds is not None and ttl > authorization.max_retention_seconds:
         return _deny("retention_boundary_exceeded",
@@ -1908,6 +2206,10 @@ class CacheEconomics:
     storage_authorization_required: bool
     storage_authorized: bool | None
     evidence: str = DOCUMENTED
+    context_tier: str = "standard"
+    tier_threshold_tokens: int = 0
+    tier_input_multiplier: Decimal = Decimal("1")
+    tier_output_multiplier: Decimal = Decimal("1")
 
     def to_dict(self) -> dict[str, Any]:
         return _jsonable(self.__dict__)
@@ -1977,7 +2279,9 @@ def evaluate_cache_economics(
               refreshes: int = 0, reasons: Iterable[str] = (),
               refusal: str | None = None, storage_hours: Decimal = zero,
               auth_required: bool = False, auth_ok: bool | None = None,
-              evidence: str = DOCUMENTED) -> CacheEconomics:
+              evidence: str = DOCUMENTED,
+              ctx_pricing: ContextPricing | None = None) -> CacheEconomics:
+        context = ctx_pricing or ContextPricing()
         return CacheEconomics(
             decision=decision, mode=mode_used, route=route,
             prefix_tokens=prefix,
@@ -1996,7 +2300,11 @@ def evaluate_cache_economics(
             refresh_count=refreshes, reasons=tuple(reasons),
             refusal_reason=refusal,
             storage_authorization_required=auth_required,
-            storage_authorized=auth_ok, evidence=evidence)
+            storage_authorized=auth_ok, evidence=evidence,
+            context_tier=context.tier,
+            tier_threshold_tokens=context.threshold_tokens,
+            tier_input_multiplier=context.input_multiplier,
+            tier_output_multiplier=context.output_multiplier)
 
     def _refuse(decision: str, reason: str, mode_used: str, ttl: int | None,
                 reasons: Iterable[str], *, strict_raise: bool = True,
@@ -2018,6 +2326,11 @@ def evaluate_cache_economics(
         return _refuse("no-cache", "capability_unknown", requested_mode or "unknown",
                        None, ("no dated capability record; caching cannot be claimed",
                               "capability_unknown"),
+                       evidence=UNSUPPORTED)
+    if capability.route != route:
+        return _refuse("no-cache", "capability_route_mismatch",
+                       requested_mode or "unknown", ttl_seconds,
+                       ("capability record does not match the exact route",),
                        evidence=UNSUPPORTED)
     active_mode = requested_mode or _default_mode(capability)
     if active_mode == "unknown":
@@ -2148,10 +2461,13 @@ def evaluate_cache_economics(
             return _refuse("no-cache", "instance_boundary_violation", active_mode, ttl,
                            ("instance does not match authorization scope",))
 
-    # Rate requirements.
-    p_in = price_record.input_per_mtok
-    p_out = price_record.output_per_mtok
-    assert p_in is not None and p_out is not None
+    # Rate requirements and context-tier multipliers (threshold on input per call).
+    base_in = price_record.input_per_mtok
+    base_out = price_record.output_per_mtok
+    assert base_in is not None and base_out is not None
+    ctx_pricing = price_record.resolve_context_pricing(prefix + suffix)
+    p_in = base_in * ctx_pricing.input_multiplier
+    p_out = base_out * ctx_pricing.output_multiplier
 
     def _u(amount: Any) -> Decimal:
         return _to_decimal(amount, field_name="rate") or zero
@@ -2164,7 +2480,7 @@ def evaluate_cache_economics(
         return _make(decision="no-cache", mode_used="none", ttl=None,
                      no_cache=no_cache, cache_total=None,
                      suffix_c=suffix_cost, output_c=output_cost,
-                     reasons=("no caching requested",))
+                     reasons=("no caching requested",), ctx_pricing=ctx_pricing)
 
     # Storage rate/billing semantics.
     storage_billing = capability.cache_storage_billing
@@ -2191,8 +2507,12 @@ def evaluate_cache_economics(
     storage_seconds_total = 0
 
     if active_mode == "explicit":
-        read_rate = price_record.cache_read_per_mtok
-        write_rate = price_record.cache_write_rate_for(ttl)
+        read_rate_base = price_record.cache_read_per_mtok
+        write_rate_base = price_record.cache_write_rate_for(ttl)
+        read_rate = (read_rate_base * ctx_pricing.input_multiplier
+                     if read_rate_base is not None else None)
+        write_rate = (write_rate_base * ctx_pricing.input_multiplier
+                      if write_rate_base is not None else None)
         if read_rate is None:
             return _refuse("no-cache", "unknown_cache_read_price", active_mode, ttl,
                            ("cache read price is missing",),
@@ -2233,7 +2553,9 @@ def evaluate_cache_economics(
                 write_times.append(t)
                 last_write = t
     else:
-        read_rate = price_record.cache_read_per_mtok
+        read_rate_base = price_record.cache_read_per_mtok
+        read_rate = (read_rate_base * ctx_pricing.input_multiplier
+                     if read_rate_base is not None else None)
         if read_rate is None:
             return _refuse("no-cache", "unknown_cache_read_price", active_mode, ttl,
                            ("cache read price is missing",),
@@ -2297,7 +2619,8 @@ def evaluate_cache_economics(
         output_c=output_cost, savings=savings,
         hits=hits, misses=misses, expiries=expiries, refreshes=refreshes,
         reasons=reasons, refusal=refusal, storage_hours=storage_hours,
-        auth_required=auth_required, auth_ok=auth_ok)
+        auth_required=auth_required, auth_ok=auth_ok,
+        ctx_pricing=ctx_pricing)
 
 
 # ---------------------------------------------------------------------------
@@ -2341,7 +2664,12 @@ class LiabilityReservation:
     continuation_reduced_liability: bool = False
     price_evidence: str | None = None
     price_effective_from: str | None = None
+    reasoning_exact_usd: Decimal = Decimal("0")
     evidence: str = DOCUMENTED
+    context_tier: str = "standard"
+    tier_threshold_tokens: int = 0
+    tier_input_multiplier: Decimal = Decimal("1")
+    tier_output_multiplier: Decimal = Decimal("1")
 
     def to_dict(self) -> dict[str, Any]:
         return _jsonable({**self.__dict__, "tier_decision": self.tier_decision.to_dict() if self.tier_decision else None})
@@ -2358,7 +2686,7 @@ def reserve_liability(
     prefix_tokens: int = 0,
     cache_mode: str = "none",
     ttl_seconds: int | None = None,
-    requested_tier: str = "standard",
+    requested_tier: str | None = None,
     latency_tolerant: bool = False,
     storage_authorization: StorageAuthorization | None = None,
     instance_id: str | None = None,
@@ -2381,7 +2709,8 @@ def reserve_liability(
     discounts and continuation IDs never reduce the reservation.
     """
     cutoff = _resolve_as_of(as_of)
-    req_tier = _normalize_tier(requested_tier)
+    req_tier = _normalize_tier(
+        requested_tier if requested_tier is not None else route.service_tier)
     mode_in = str(cache_mode or "none").strip().lower()
     if mode_in == "auto":
         mode_in = "auto"
@@ -2401,7 +2730,9 @@ def reserve_liability(
               comps: Mapping[str, int] | None = None,
               total_micro: int | None = None,
               headroom: int | None = None,
-              price_record: PriceRecord | None = None) -> LiabilityReservation:
+              price_record: PriceRecord | None = None,
+              ctx_pricing: ContextPricing | None = None) -> LiabilityReservation:
+        context = ctx_pricing or ContextPricing()
         return LiabilityReservation(
             status=status, route=route, reason_code=code, reasons=tuple(reasons),
             as_of=cutoff, requested_tier=req_tier, planned_tier=planned,
@@ -2417,7 +2748,11 @@ def reserve_liability(
             continuation_reduced_liability=False,
             price_evidence=price_record.evidence if price_record else None,
             price_effective_from=price_record.effective_from if price_record else None,
-            evidence=evidence_label)
+            evidence=evidence_label,
+            context_tier=context.tier,
+            tier_threshold_tokens=context.threshold_tokens,
+            tier_input_multiplier=context.input_multiplier,
+            tier_output_multiplier=context.output_multiplier)
 
     def _refuse(status: str, code: str, reasons: Iterable[str], *,
                 exc_cls: type[CachePolicyRefusal] = CachePolicyRefusal,
@@ -2441,6 +2776,11 @@ def reserve_liability(
     capability = catalog.lookup_capability(cap_tier_route, as_of=cutoff) if catalog else None
     if capability is None and catalog is not None:
         capability = catalog.lookup_capability(route.with_tier("standard"), as_of=cutoff)
+    if capability is not None and capability.route not in (
+            route, route.with_tier(req_tier), route.with_tier("standard")):
+        return _refuse("unknown", "capability_route_mismatch",
+                       ("capability record does not match the exact route",),
+                       tier_dec=None)
     tier_dec = decide_service_tier(capability, req_tier, latency_tolerant=latency_tolerant, strict=False)
     if not tier_dec.eligible:
         return _refuse("refused", tier_dec.reason_code, tier_dec.reasons,
@@ -2462,9 +2802,9 @@ def reserve_liability(
                        ("dated standard price is missing; unbounded paid work refused",),
                        exc_cls=UnknownPricingRefusal, tier_dec=tier_dec,
                        price_record=price_record)
-    p_in = price_record.input_per_mtok
-    p_out = price_record.output_per_mtok
-    assert p_in is not None and p_out is not None
+    base_p_in = price_record.input_per_mtok
+    base_p_out = price_record.output_per_mtok
+    assert base_p_in is not None and base_p_out is not None
 
     # Cache plan validation and worst-case components.
     if mode_in == "auto":
@@ -2484,6 +2824,13 @@ def reserve_liability(
     elif mode_in not in ("explicit", "implicit"):
         raise ValueError("cache_mode must be none|explicit|implicit|auto")
     input_reserved = max(input_max, prefix_info if mode_in == "explicit" else 0)
+    ctx_pricing = price_record.resolve_context_pricing(input_reserved)
+    p_in = base_p_in * ctx_pricing.input_multiplier
+    p_out = base_p_out * ctx_pricing.output_multiplier
+    if reasoning_info > max_out:
+        return _refuse("unknown", "reasoning_exceeds_output_bound",
+                       ("reasoning token bound exceeds max_output_tokens bound",),
+                       tier_dec=tier_dec, price_record=price_record)
     if mode_in in ("explicit", "implicit") and not same_instance:
         return _refuse("refused", "instance_boundary_violation",
                        ("cache reuse crosses an instance boundary",),
@@ -2542,12 +2889,13 @@ def reserve_liability(
                         ("remote_storage", "storage_scope", "instance_boundary",
                          "authorization_expired")) else CachePolicyRefusal),
                     tier_dec=tier_dec, price_record=price_record)
-            write_rate = price_record.cache_write_rate_for(ttl_resolved)
-            if write_rate is None:
+            write_rate_base = price_record.cache_write_rate_for(ttl_resolved)
+            if write_rate_base is None:
                 return _refuse("unknown", "unknown_cache_write_price",
                                ("cache write price missing for requested TTL",),
                                exc_cls=UnknownPricingRefusal,
                                tier_dec=tier_dec, price_record=price_record)
+            write_rate = write_rate_base * ctx_pricing.input_multiplier
             creation_exact = (token_cost_exact_usd(prefix_for_cache, write_rate)
                               * attempts_i)
             storage_prefix = prefix_for_cache
@@ -2603,7 +2951,16 @@ def reserve_liability(
                            tier_dec=tier_dec, price_record=price_record)
 
     input_miss = token_cost_exact_usd(input_reserved, p_in) * attempts_i
-    output_cost = token_cost_exact_usd(max_out + reasoning_info, p_out) * attempts_i
+    if reasoning_info and price_record.reasoning_per_mtok is not None:
+        reasoning_rate = price_record.reasoning_per_mtok * ctx_pricing.output_multiplier
+        reasoning_unit_cost = token_cost_exact_usd(reasoning_info, reasoning_rate)
+        non_reasoning_unit_cost = token_cost_exact_usd(max_out - reasoning_info, p_out)
+        output_cost = (non_reasoning_unit_cost + reasoning_unit_cost) * attempts_i
+        reasoning_cost = reasoning_unit_cost * attempts_i
+    else:
+        output_cost = token_cost_exact_usd(max_out, p_out) * attempts_i
+        reasoning_cost = (token_cost_exact_usd(reasoning_info, p_out) * attempts_i
+                          if reasoning_info else Decimal("0"))
     comps_exact = {
         "input_miss": input_miss,
         "output": output_cost,
@@ -2618,7 +2975,7 @@ def reserve_liability(
     result_kwargs = dict(
         planned=planned, tier_dec=tier_dec, mode_used=mode_in,
         total_exact=total_exact, comps=comps_micro, total_micro=total_micro,
-        headroom=headroom, price_record=price_record)
+        headroom=headroom, price_record=price_record, ctx_pricing=ctx_pricing)
     if total_micro > cap_micro:
         return _refuse(
             "refused", "liability_cap_exceeded",
@@ -2639,6 +2996,7 @@ def reserve_liability(
         ttl_seconds=ttl_resolved,
         prefix_tokens=prefix_info if mode_in == "explicit" else prefix_info,
         cache_enabled=mode_in in ("explicit", "implicit"),
+        reasoning_exact_usd=reasoning_cost,
     )
 
 
@@ -2820,14 +3178,11 @@ def resolve_aggregator_route(
         candidates = [r for r in candidates if r.region == region_text]
     if tier_raw:
         candidates = [r for r in candidates if r.service_tier == tier_text]
-    if not endpoint_text and not upstream_version_raw and not upstream_region_raw and not tier_raw:
-        if len(candidates) > 1:
-            # Prefer requested tier match when metadata is sparse.
-            tier_matches = [r for r in candidates if r.service_tier == tier_text]
-            candidates = tier_matches or candidates
-        if len(candidates) > 1:
-            return _deny("unknown", "upstream_route_ambiguous",
-                         "aggregator upstream matched multiple authorized routes")
+    if len(candidates) > 1:
+        # Always fail closed on ambiguity, regardless of how many metadata
+        # fields were supplied and regardless of pinned route preference.
+        return _deny("unknown", "upstream_route_ambiguous",
+                     "aggregator upstream matched multiple authorized routes")
     upstream: Route | None = None
     if candidates:
         # Prefer exact pinned route if present, else first matching authorized route.
@@ -2887,12 +3242,12 @@ def resolve_aggregator_route(
                      route_changed=route_changed,
                      exc_cls=FallbackDeniedRefusal)
 
-    # Aggregator-specific billing route: provider/endpoint stay the aggregator;
-    # model/version/region come from the actual upstream route.  This prevents
-    # inheriting direct-API prices/capabilities while still keying exact fields.
+    # Billing route includes the actual upstream provider and endpoint so two
+    # upstreams serving the same model ID never collide, while remaining keyed
+    # by exact provider/endpoint/model/version/region/service-tier fields.
     billing_route = Route(
-        provider=requested_route.provider,
-        endpoint=requested_route.endpoint,
+        provider=upstream.provider,
+        endpoint=upstream.endpoint,
         model=upstream.model,
         version=upstream.version,
         region=upstream.region,
@@ -2924,9 +3279,11 @@ def resolve_aggregator_route(
                          route_changed=route_changed,
                          price_record=price_record, capability=capability,
                          exc_cls=UnauthorizedStorageRefusal)
-        if retention_seconds is None and strict:
-            return _deny("unknown", "retention_unknown",
-                         "upstream retention is unknown under a strict retention boundary",
+        if retention_seconds is None:
+            # Fail closed even when strict=False: an unknown retention cannot be
+            # proven within the requested boundary.
+            return _deny("deny", "retention_unknown",
+                         "upstream retention is unknown under a retention boundary",
                          upstream=upstream, billing=billing_route,
                          aff_preserved=aff_preserved, fallback_used=fallback_used,
                          fallback_auth=bool(fallback_used and allow_fallback),
