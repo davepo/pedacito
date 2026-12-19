@@ -39,6 +39,41 @@ def _pos(value) -> int:
     return n if n > 0 else 0
 
 
+def _usage_field(usage: dict, key: str) -> tuple[bool, int | None]:
+    """Preserve provider field presence; explicit zero is valid."""
+    if not isinstance(usage, dict) or key not in usage:
+        return False, None
+    value = usage.get(key)
+    if value is None or isinstance(value, bool):
+        return True, None
+    try:
+        if isinstance(value, float):
+            if value != value or value in (float("inf"), float("-inf")) \
+                    or value < 0 or not value.is_integer():
+                return True, None
+            n = int(value)
+        elif isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return True, None
+            n = int(raw)
+        else:
+            n = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return True, None
+    if n < 0:
+        return True, None
+    return True, n
+
+
+def _first_usage_field(usage: dict, *keys: str) -> tuple[bool, int | None]:
+    for key in keys:
+        present, value = _usage_field(usage, key)
+        if present:
+            return True, value
+    return False, None
+
+
 def _thinking_level_set(value) -> bool:
     """True when ``value`` names a concrete canonical thinking level."""
     from .llm.thinking_wire import thinking_level_is_set
@@ -387,7 +422,7 @@ def _map_status(status: str | None, *, incomplete_reason: str = "",
 
 
 def _normalise_usage(usage: dict | None) -> dict:
-    usage = usage or {}
+    usage = usage if isinstance(usage, dict) else {}
     in_details = usage.get("input_tokens_details")
     if not isinstance(in_details, dict):
         in_details = {}
@@ -395,21 +430,36 @@ def _normalise_usage(usage: dict | None) -> dict:
     if not isinstance(out_details, dict):
         out_details = {}
 
-    prompt_tokens = _pos(usage.get("input_tokens")) or _pos(usage.get("prompt_tokens"))
-    completion_tokens = _pos(usage.get("output_tokens")) or _pos(usage.get("completion_tokens"))
-    cached_tokens = _pos(in_details.get("cached_tokens")) or _pos(usage.get("cached_tokens"))
-    reasoning_tokens = _pos(out_details.get("reasoning_tokens")) or _pos(usage.get("reasoning_tokens"))
+    prompt_present, prompt_tokens = _first_usage_field(
+        usage, "input_tokens", "prompt_tokens")
+    completion_present, completion_tokens = _first_usage_field(
+        usage, "output_tokens", "completion_tokens")
+    _cached_present, cached_tokens = _first_usage_field(
+        in_details, "cached_tokens")
+    if cached_tokens is None:
+        _cached_present, cached_tokens = _first_usage_field(
+            usage, "cached_tokens")
+    _reasoning_present, reasoning_tokens = _first_usage_field(
+        out_details, "reasoning_tokens")
+    if reasoning_tokens is None:
+        _reasoning_present, reasoning_tokens = _first_usage_field(
+            usage, "reasoning_tokens")
 
     out: dict = {
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "cached_tokens": cached_tokens,
+        "cached_tokens": cached_tokens if cached_tokens is not None else 0,
     }
-    if reasoning_tokens > 0:
-        out["reasoning_tokens"] = reasoning_tokens
-        out["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
-    total_tokens = _pos(usage.get("total_tokens"))
-    if total_tokens > 0:
+    if prompt_present and prompt_tokens is not None:
+        out["prompt_tokens"] = prompt_tokens
+    if completion_present and completion_tokens is not None:
+        out["completion_tokens"] = completion_tokens
+    effective_reasoning = reasoning_tokens or 0
+    if effective_reasoning > 0:
+        out["reasoning_tokens"] = effective_reasoning
+        out["completion_tokens_details"] = {
+            "reasoning_tokens": effective_reasoning,
+        }
+    total_present, total_tokens = _usage_field(usage, "total_tokens")
+    if total_present and total_tokens is not None and total_tokens > 0:
         out["total_tokens"] = total_tokens
     return out
 

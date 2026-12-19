@@ -66,6 +66,33 @@ def _pos(value) -> int:
     return n if n > 0 else 0
 
 
+def _usage_field(usage: dict, key: str) -> tuple[bool, int | None]:
+    """Preserve provider field presence; explicit zero is valid."""
+    if not isinstance(usage, dict) or key not in usage:
+        return False, None
+    value = usage.get(key)
+    if value is None or isinstance(value, bool):
+        return True, None
+    try:
+        if isinstance(value, float):
+            if value != value or value in (float("inf"), float("-inf")) \
+                    or value < 0 or not value.is_integer():
+                return True, None
+            n = int(value)
+        elif isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return True, None
+            n = int(raw)
+        else:
+            n = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return True, None
+    if n < 0:
+        return True, None
+    return True, n
+
+
 def _thinking_level_set(value) -> bool:
     """True when ``value`` names a concrete canonical thinking level."""
     from .llm.thinking_wire import thinking_level_is_set
@@ -485,23 +512,36 @@ def parse_json_response(data: dict) -> dict:
                 "name": block.get("name") or "",
                 "arguments_json": args,
             })
-    usage = data.get("usage") or {}
-    input_tokens = _pos(usage.get("input_tokens"))
-    output_tokens = _pos(usage.get("output_tokens"))
-    cache_read = _pos(usage.get("cache_read_input_tokens"))
-    cache_creation = _pos(usage.get("cache_creation_input_tokens"))
+    raw_usage = data.get("usage")
+    usage = raw_usage if isinstance(raw_usage, dict) else {}
+    in_present, input_tokens = _usage_field(usage, "input_tokens")
+    out_present, output_tokens = _usage_field(usage, "output_tokens")
+    cache_read_present, cache_read = _usage_field(
+        usage, "cache_read_input_tokens")
+    cache_create_present, cache_creation = _usage_field(
+        usage, "cache_creation_input_tokens")
+    norm_usage: dict = {
+        "cached_tokens": cache_read if cache_read is not None else 0,
+        "cache_write_tokens": (
+            cache_creation if cache_creation is not None else 0),
+    }
+    prompt_known = (
+        in_present and input_tokens is not None
+        and (not cache_read_present or cache_read is not None)
+        and (not cache_create_present or cache_creation is not None)
+    )
+    if prompt_known:
+        norm_usage["prompt_tokens"] = (
+            input_tokens + (cache_read or 0) + (cache_creation or 0))
+    if out_present and output_tokens is not None:
+        norm_usage["completion_tokens"] = output_tokens
     return {
         "text": "".join(text_parts),
         "reasoning": "".join(reasoning_parts),
         "reasoning_items": reasoning_items,
         "tool_calls": tool_calls,
         "finish_reason": _map_stop_reason(data.get("stop_reason")),
-        "usage": {
-            "prompt_tokens": input_tokens + cache_read + cache_creation,
-            "completion_tokens": output_tokens,
-            "cached_tokens": cache_read,
-            "cache_write_tokens": cache_creation,
-        },
+        "usage": norm_usage,
     }
 
 
@@ -525,6 +565,12 @@ def parse_sse_stream(resp, *, on_text=None, on_reasoning=None,
     output_tokens = 0
     cache_read = 0
     cache_creation = 0
+    input_seen = False
+    output_seen = False
+    input_invalid = False
+    output_invalid = False
+    cache_read_invalid = False
+    cache_creation_invalid = False
     stop_reason = ""
 
     for raw in resp.iter_lines(decode_unicode=True):
@@ -549,11 +595,27 @@ def parse_sse_stream(resp, *, on_text=None, on_reasoning=None,
             continue
         etype = obj.get("type") or ""
         if etype == "message_start":
-            usage = (obj.get("message") or {}).get("usage") or {}
-            input_tokens = max(input_tokens, _pos(usage.get("input_tokens")))
-            cache_read = max(cache_read, _pos(usage.get("cache_read_input_tokens")))
-            cache_creation = max(cache_creation,
-                                 _pos(usage.get("cache_creation_input_tokens")))
+            raw_usage = (obj.get("message") or {}).get("usage")
+            usage = raw_usage if isinstance(raw_usage, dict) else {}
+            present, val = _usage_field(usage, "input_tokens")
+            if present:
+                input_seen = True
+                if val is None:
+                    input_invalid = True
+                else:
+                    input_tokens = max(input_tokens, val)
+            present, val = _usage_field(usage, "cache_read_input_tokens")
+            if present:
+                if val is None:
+                    cache_read_invalid = True
+                else:
+                    cache_read = max(cache_read, val)
+            present, val = _usage_field(usage, "cache_creation_input_tokens")
+            if present:
+                if val is None:
+                    cache_creation_invalid = True
+                else:
+                    cache_creation = max(cache_creation, val)
         elif etype == "content_block_start":
             index = obj.get("index", 0)
             block = obj.get("content_block") or {}
@@ -607,11 +669,27 @@ def parse_sse_stream(resp, *, on_text=None, on_reasoning=None,
                 tool_uses[index]["json"].append(partial)
         elif etype == "message_delta":
             stop_reason = (obj.get("delta") or {}).get("stop_reason") or stop_reason
-            usage = obj.get("usage") or {}
-            output_tokens = max(output_tokens, _pos(usage.get("output_tokens")))
-            cache_read = max(cache_read, _pos(usage.get("cache_read_input_tokens")))
-            cache_creation = max(cache_creation,
-                                 _pos(usage.get("cache_creation_input_tokens")))
+            raw_usage = obj.get("usage")
+            usage = raw_usage if isinstance(raw_usage, dict) else {}
+            present, val = _usage_field(usage, "output_tokens")
+            if present:
+                output_seen = True
+                if val is None:
+                    output_invalid = True
+                else:
+                    output_tokens = max(output_tokens, val)
+            present, val = _usage_field(usage, "cache_read_input_tokens")
+            if present:
+                if val is None:
+                    cache_read_invalid = True
+                else:
+                    cache_read = max(cache_read, val)
+            present, val = _usage_field(usage, "cache_creation_input_tokens")
+            if present:
+                if val is None:
+                    cache_creation_invalid = True
+                else:
+                    cache_creation = max(cache_creation, val)
         elif etype == "message_stop":
             break
         elif etype == "error":
@@ -630,6 +708,17 @@ def parse_sse_stream(resp, *, on_text=None, on_reasoning=None,
             })
 
     prompt_tokens = input_tokens + cache_read + cache_creation
+    norm_usage: dict = {
+        "cached_tokens": cache_read,
+        "cache_write_tokens": cache_creation,
+    }
+    if (
+        input_seen and not input_invalid
+        and not cache_read_invalid and not cache_creation_invalid
+    ):
+        norm_usage["prompt_tokens"] = prompt_tokens
+    if output_seen and not output_invalid:
+        norm_usage["completion_tokens"] = output_tokens
     reasoning_items = [
         block for _index, block in sorted(thinking_blocks.items())
         if block.get("type") == "redacted_thinking"
@@ -641,10 +730,5 @@ def parse_sse_stream(resp, *, on_text=None, on_reasoning=None,
         "reasoning_items": reasoning_items,
         "tool_calls": tool_calls,
         "finish_reason": _map_stop_reason(stop_reason),
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": output_tokens,
-            "cached_tokens": cache_read,
-            "cache_write_tokens": cache_creation,
-        },
+        "usage": norm_usage,
     }

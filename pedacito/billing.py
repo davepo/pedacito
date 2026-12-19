@@ -284,9 +284,18 @@ class AttemptCost:
     reasoning_cost_usd: float = 0.0
     actual_micro_usd: int | None = None
     estimated_micro_usd: int = 0
+    # WP-9611 repair 3: provider field presence/provenance. Legacy/default
+    # AttemptCost objects remain complete reported usage.
+    usage_complete: bool = True
+    usage_status: str = "complete"
+    missing_usage_components: tuple[str, ...] = ()
+    prompt_tokens_estimated: bool = False
+    completion_tokens_estimated: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["missing_usage_components"] = list(self.missing_usage_components)
+        return d
 
 
 # ------------------------------------------------------------------ helpers
@@ -1928,6 +1937,47 @@ def quote_attempt(
     )
 
 
+def usage_component_field(
+    usage: dict[str, Any] | None, *keys: str
+) -> tuple[bool, int | None]:
+    """Return ``(field_present, valid_nonnegative_int_or_none)`` for usage.
+
+    Explicit zero is a valid provider-reported count; absence, ``None``,
+    booleans, negative/non-integral numbers and unparseable values are not.
+    The first key present decides the result (malformed values are never
+    silently replaced by a different alias).
+    """
+    if not isinstance(usage, dict):
+        return False, None
+    for key in keys:
+        if key not in usage:
+            continue
+        value = usage.get(key)
+        if value is None or isinstance(value, bool):
+            return True, None
+        if isinstance(value, int):
+            return True, value if value >= 0 else None
+        if isinstance(value, float):
+            if not math.isfinite(value) or value < 0 or not value.is_integer():
+                return True, None
+            return True, int(value)
+        if isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return True, None
+            try:
+                n = int(raw)
+            except (TypeError, ValueError):
+                return True, None
+            return True, n if n >= 0 else None
+        try:
+            n = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return True, None
+        return True, n if n >= 0 else None
+    return False, None
+
+
 def _usage_int(usage: dict[str, Any], *keys: str) -> int:
     for k in keys:
         v = usage.get(k)
@@ -1968,24 +2018,58 @@ def compute_actual_cost(
     advisory and never guaranteed.
     """
     usage = usage if isinstance(usage, dict) else {}
-    pt_raw = int(usage.get("prompt_tokens") or 0)
-    ct_raw = int(usage.get("completion_tokens") or 0)
-    usage_reported = bool(usage) and (pt_raw > 0 or ct_raw > 0)
+    pt_present, pt_reported = usage_component_field(
+        usage, "prompt_tokens", "input_tokens"
+    )
+    ct_present, ct_reported = usage_component_field(
+        usage, "completion_tokens", "output_tokens"
+    )
+    prompt_missing = pt_reported is None
+    completion_missing = ct_reported is None
+    missing_components: list[str] = []
+    if prompt_missing:
+        missing_components.append("prompt_tokens")
+    if completion_missing:
+        missing_components.append("completion_tokens")
+    usage_complete = not missing_components
+    # Complete provider-reported prompt+completion (including explicit zeros)
+    # is exact. A single present component or malformed usage is partial, and
+    # absent/unknown components must never silently become confirmed zeros.
+    if usage_complete:
+        usage_status = "complete"
+    elif pt_present or ct_present:
+        usage_status = "partial"
+    else:
+        usage_status = "missing"
+    usage_reported = usage_complete
 
-    pt = pt_raw if usage_reported else max(0, int(prompt_est or 0))
-    ct = ct_raw if usage_reported else max(0, int(out_tokens_est or 0))
+    try:
+        prompt_est_n = max(0, int(prompt_est or 0))
+    except (TypeError, ValueError):
+        prompt_est_n = 0
+    try:
+        out_est_n = max(0, int(out_tokens_est or 0))
+    except (TypeError, ValueError):
+        out_est_n = 0
+    pt = pt_reported if pt_reported is not None else prompt_est_n
+    ct = ct_reported if ct_reported is not None else out_est_n
+    pt_estimated = pt_reported is None
+    ct_estimated = ct_reported is None
 
     details = usage.get("completion_tokens_details")
-    reasoning = (
-        int((details or {}).get("reasoning_tokens") or 0)
-        if isinstance(details, dict)
-        else 0
-    )
+    reasoning = 0
+    if isinstance(details, dict):
+        _r_present, _r_val = usage_component_field(
+            details, "reasoning_tokens"
+        )
+        if _r_val is not None:
+            reasoning = _r_val
     if not reasoning:
-        try:
-            reasoning = int(usage.get("reasoning_tokens") or 0)
-        except (TypeError, ValueError):
-            reasoning = 0
+        _r_present, _r_val = usage_component_field(
+            usage, "reasoning_tokens"
+        )
+        if _r_val is not None:
+            reasoning = _r_val
     cached = _usage_int(
         usage, "cached_tokens", "prompt_cache_hit_tokens", "cache_read_input_tokens"
     )
@@ -2016,6 +2100,11 @@ def compute_actual_cost(
             price_status=quote.price_status,
             actual_micro_usd=0,
             estimated_micro_usd=0,
+            usage_complete=usage_complete,
+            usage_status=usage_status,
+            missing_usage_components=tuple(missing_components),
+            prompt_tokens_estimated=pt_estimated,
+            completion_tokens_estimated=ct_estimated,
         )
 
     if (
@@ -2039,6 +2128,11 @@ def compute_actual_cost(
             price_status=PRICE_STATUS_UNKNOWN,
             actual_micro_usd=None,
             estimated_micro_usd=0,
+            usage_complete=usage_complete,
+            usage_status=usage_status,
+            missing_usage_components=tuple(missing_components),
+            prompt_tokens_estimated=pt_estimated,
+            completion_tokens_estimated=ct_estimated,
         )
 
     p_in = to_decimal(quote.input_per_mtok) or Decimal("0")
@@ -2091,6 +2185,11 @@ def compute_actual_cost(
             price_status=quote.price_status,
             actual_micro_usd=None,
             estimated_micro_usd=int(rounded_micro or 0),
+            usage_complete=usage_complete,
+            usage_status=usage_status,
+            missing_usage_components=tuple(missing_components),
+            prompt_tokens_estimated=pt_estimated,
+            completion_tokens_estimated=ct_estimated,
             **cost_fields,
         )
 
@@ -2111,6 +2210,11 @@ def compute_actual_cost(
         price_status=quote.price_status,
         actual_micro_usd=int(rounded_micro or 0),
         estimated_micro_usd=int(rounded_micro or 0),
+        usage_complete=usage_complete,
+        usage_status=usage_status,
+        missing_usage_components=tuple(missing_components),
+        prompt_tokens_estimated=pt_estimated,
+        completion_tokens_estimated=ct_estimated,
         **cost_fields,
     )
 
@@ -3418,6 +3522,23 @@ class BillingLedger:
                     else (COUNT_ADVISORY_ESTIMATE if cost.estimated_usd else COUNT_UNKNOWN)
                 )
 
+                cost_usage_status = str(
+                    getattr(cost, "usage_status", "")
+                    or ("complete" if cost.usage_reported else "missing")
+                )
+                cost_usage_complete = bool(
+                    getattr(cost, "usage_complete", cost.usage_reported)
+                )
+                cost_missing_components = list(
+                    getattr(cost, "missing_usage_components", ()) or ()
+                )
+                cost_prompt_estimated = bool(
+                    getattr(cost, "prompt_tokens_estimated", False)
+                )
+                cost_completion_estimated = bool(
+                    getattr(cost, "completion_tokens_estimated", False)
+                )
+
                 if (
                     is_strict
                     and cost.billing_mode == BILLING_METERED_API
@@ -3425,12 +3546,17 @@ class BillingLedger:
                 ):
                     # Retain worst-case bound and poison strict ledger so no
                     # further call runs on estimates.
+                    partial_usage = cost_usage_status == "partial"
+                    refusal_reason = (
+                        "partial_usage_strict" if partial_usage
+                        else "missing_usage_strict"
+                    )
                     entry = {
                         "entry_id": f"ent_{uuid.uuid4().hex[:16]}",
                         "reservation_id": str(reservation_id),
                         "site": str(site or "call"),
                         "status": "ambiguous_retained",
-                        "reason": "missing_usage_strict",
+                        "reason": refusal_reason,
                         "reserved_usd": float(bound_d),
                         "reserved_micro_usd": usd_to_micro(bound_d, rounding="ceil") or 0,
                         "wire_posts": int(res.get("wire_posts") or 0),
@@ -3441,6 +3567,11 @@ class BillingLedger:
                         "estimated_usd": cost.estimated_usd,
                         "usage_reported": False,
                         "is_estimated": True,
+                        "usage_complete": cost_usage_complete,
+                        "usage_status": cost_usage_status,
+                        "missing_usage_components": cost_missing_components,
+                        "prompt_tokens_estimated": cost_prompt_estimated,
+                        "completion_tokens_estimated": cost_completion_estimated,
                         "prompt_tokens": cost.prompt_tokens,
                         "completion_tokens": cost.completion_tokens,
                         "fresh_input_tokens": cost.fresh_input_tokens,
@@ -3463,13 +3594,27 @@ class BillingLedger:
                     entry["price_status"] = cost.price_status
                     state["entries"].append(entry)
                     state["poisoned"] = True
-                    state["poison_reason"] = "provider reported no usage under strict cap"
-                    pending_refusal = (
-                        "unknown_usage",
-                        "Strict cost cap: the provider reported no usage, so actual "
-                        "cost is unknown; retaining upper-bound liability and "
-                        "refusing further dispatches.",
-                    )
+                    if partial_usage:
+                        state["poison_reason"] = (
+                            "provider reported incomplete usage under strict cap"
+                        )
+                        pending_refusal = (
+                            "unknown_usage",
+                            "Strict cost cap: the provider reported incomplete "
+                            "usage, so actual cost is unknown; retaining "
+                            "upper-bound liability and refusing further "
+                            "dispatches.",
+                        )
+                    else:
+                        state["poison_reason"] = (
+                            "provider reported no usage under strict cap"
+                        )
+                        pending_refusal = (
+                            "unknown_usage",
+                            "Strict cost cap: the provider reported no usage, so "
+                            "actual cost is unknown; retaining upper-bound "
+                            "liability and refusing further dispatches.",
+                        )
                 else:
                     kwh, elec_usd = (
                         estimate_local_electricity(seconds)
@@ -3513,6 +3658,11 @@ class BillingLedger:
                         "estimated_usd": cost.estimated_usd,
                         "usage_reported": cost.usage_reported,
                         "is_estimated": cost.is_estimated,
+                        "usage_complete": cost_usage_complete,
+                        "usage_status": cost_usage_status,
+                        "missing_usage_components": cost_missing_components,
+                        "prompt_tokens_estimated": cost_prompt_estimated,
+                        "completion_tokens_estimated": cost_completion_estimated,
                         "price_status": cost.price_status,
                         "prompt_tokens": cost.prompt_tokens,
                         "completion_tokens": cost.completion_tokens,

@@ -60,6 +60,33 @@ def _pos(value) -> int:
     return n if n > 0 else 0
 
 
+def _usage_field(usage: dict, key: str) -> tuple[bool, int | None]:
+    """Preserve provider field presence; explicit zero is valid."""
+    if not isinstance(usage, dict) or key not in usage:
+        return False, None
+    value = usage.get(key)
+    if value is None or isinstance(value, bool):
+        return True, None
+    try:
+        if isinstance(value, float):
+            if value != value or value in (float("inf"), float("-inf")) \
+                    or value < 0 or not value.is_integer():
+                return True, None
+            n = int(value)
+        elif isinstance(value, str):
+            raw = value.strip()
+            if not raw:
+                return True, None
+            n = int(raw)
+        else:
+            n = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return True, None
+    if n < 0:
+        return True, None
+    return True, n
+
+
 def _clean_model_name(model: str) -> str:
     raw = str(model or "").strip()
     if raw.startswith("models/"):
@@ -479,23 +506,30 @@ def _map_finish_reason(reason: str | None, *, has_tool_calls: bool = False) -> s
 
 
 def _normalise_usage(um: dict | None) -> dict:
-    um = um or {}
-    prompt_tokens = _pos(um.get("promptTokenCount"))
-    candidates_tokens = _pos(um.get("candidatesTokenCount"))
-    thoughts_tokens = _pos(um.get("thoughtsTokenCount"))
-    cached_tokens = _pos(um.get("cachedContentTokenCount"))
-    completion_tokens = candidates_tokens + thoughts_tokens
+    um = um if isinstance(um, dict) else {}
+    prompt_present, prompt_tokens = _usage_field(um, "promptTokenCount")
+    cand_present, candidates_tokens = _usage_field(um, "candidatesTokenCount")
+    thoughts_present, thoughts_tokens = _usage_field(um, "thoughtsTokenCount")
+    _cached_present, cached_tokens = _usage_field(
+        um, "cachedContentTokenCount")
     usage: dict = {
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "cached_tokens": cached_tokens,
+        "cached_tokens": cached_tokens if cached_tokens is not None else 0,
     }
-    if thoughts_tokens > 0:
-        usage["completion_tokens_details"] = {
-            "reasoning_tokens": thoughts_tokens,
-        }
-    total_tokens = _pos(um.get("totalTokenCount"))
-    if total_tokens > 0:
+    if prompt_present and prompt_tokens is not None:
+        usage["prompt_tokens"] = prompt_tokens
+    completion_known = (
+        cand_present and candidates_tokens is not None
+        and (not thoughts_present or thoughts_tokens is not None)
+    )
+    if completion_known:
+        effective_thoughts = thoughts_tokens or 0
+        usage["completion_tokens"] = candidates_tokens + effective_thoughts
+        if effective_thoughts > 0:
+            usage["completion_tokens_details"] = {
+                "reasoning_tokens": effective_thoughts,
+            }
+    total_present, total_tokens = _usage_field(um, "totalTokenCount")
+    if total_present and total_tokens is not None and total_tokens > 0:
         usage["total_tokens"] = total_tokens
     return usage
 

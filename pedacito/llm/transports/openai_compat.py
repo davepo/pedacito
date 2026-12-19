@@ -983,15 +983,11 @@ class _OpenAICompatMixin:
                 post_accept_ambiguous=True,
             )
 
-        # Usage fallback: servers that omit the final usage frame still get
-        # deterministic counted tokens instead of zero telemetry.
+        # Preserve provider field presence: do not fabricate a missing
+        # prompt/completion field here. compute_actual_cost treats partial
+        # usage as incomplete/estimated (strict ledgers refuse it) using
+        # prompt_est/out_tokens_est only for advisory estimates.
         usage = dict(usage or {})
-        estimated = tokens_now()
-        if usage:
-            if not _positive_int(usage.get("completion_tokens")):
-                usage["completion_tokens"] = estimated
-            if not _positive_int(usage.get("prompt_tokens")):
-                usage["prompt_tokens"] = prompt_est
         if cancelled:
             self._retain_ambiguous_attempt(reason="cancelled_mid_stream")
             raise RunCancelledError(
@@ -1326,12 +1322,8 @@ class _OpenAICompatMixin:
                            if reasoning_text else [])
         self._record_reasoning(text, "openai", reasoning_items, reasoning_text)
         usage = dict(usage or {})
-        if usage:
-            if not _positive_int(usage.get("completion_tokens")):
-                usage["completion_tokens"] = int(
-                    counted_chars / (self.chars_per_token or CHARS_PER_TOKEN))
-            if not _positive_int(usage.get("prompt_tokens")):
-                usage["prompt_tokens"] = prompt_est
+        # Preserve provider field presence; missing components stay partial
+        # and are estimated only in advisory billing, never labelled exact.
         self._account(usage, timings, time.time() - t0, prompt_est, text)
         reported_tokens = max(reported_tokens,
                               int(self.last_completion_tokens or 0))

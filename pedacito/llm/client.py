@@ -282,7 +282,11 @@ class LLMClient(
         self.stats = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
                       "total_tokens": 0, "reasoning_tokens": 0,
                       "cached_tokens": 0, "cache_write_tokens": 0,
-                      "seconds": 0.0, "cost": 0.0, "by_site": {}}
+                      "seconds": 0.0, "cost": 0.0, "by_site": {},
+                      "usage_complete_calls": 0, "usage_partial_calls": 0,
+                      "usage_missing_calls": 0,
+                      "prompt_tokens_estimated": 0,
+                      "completion_tokens_estimated": 0}
         self._active_connections: set = set()
         self._active_connections_lock = threading.Lock()
         self._active_cooldown_ticket = None
@@ -2960,7 +2964,9 @@ class LLMClient(
             self.last_quote = quote
         # If actual reported prompt tokens crossed a long-context tier
         # threshold that the pre-send estimate missed, requote at actual tier!
-        reported_prompt_raw = int(usage.get("prompt_tokens") or 0)
+        _, _pt_val = billing.usage_component_field(
+            usage, "prompt_tokens", "input_tokens")
+        reported_prompt_raw = _pt_val if _pt_val is not None else 0
         if reported_prompt_raw > 0:
             actual_rates = billing.resolve_rates(
                 self.cfg,
@@ -2992,7 +2998,11 @@ class LLMClient(
         pt = attempt_cost.prompt_tokens
         ct = attempt_cost.completion_tokens
         reported_prompt = reported_prompt_raw
-        total = int(usage.get("total_tokens") or 0) or (pt + ct)
+        try:
+            total_raw = int(usage.get("total_tokens") or 0)
+        except (TypeError, ValueError):
+            total_raw = 0
+        total = total_raw or (pt + ct)
         reasoning = attempt_cost.reasoning_tokens
         cached = attempt_cost.cached_tokens
         written = attempt_cost.cache_write_tokens
@@ -3040,6 +3050,22 @@ class LLMClient(
                     self._emit_event(kind, **fields))
         except Exception:
             pass
+        usage_status = str(
+            getattr(attempt_cost, "usage_status", "")
+            or ("complete" if attempt_cost.usage_reported else "missing")
+        )
+        usage_complete = bool(
+            getattr(attempt_cost, "usage_complete", attempt_cost.usage_reported)
+        )
+        missing_usage_components = list(
+            getattr(attempt_cost, "missing_usage_components", ()) or ()
+        )
+        prompt_tokens_estimated = bool(
+            getattr(attempt_cost, "prompt_tokens_estimated", False)
+        )
+        completion_tokens_estimated = bool(
+            getattr(attempt_cost, "completion_tokens_estimated", False)
+        )
         with self._stats_lock:      # summaries may run on several threads
             self.stats["prompt_tokens"] += pt
             self.stats["completion_tokens"] += ct
@@ -3049,6 +3075,21 @@ class LLMClient(
             self.stats["cache_write_tokens"] += written
             self.stats["seconds"] += seconds
             self.stats["cost"] += cost
+            if usage_status == "complete":
+                self.stats["usage_complete_calls"] = (
+                    int(self.stats.get("usage_complete_calls", 0)) + 1)
+            elif usage_status == "partial":
+                self.stats["usage_partial_calls"] = (
+                    int(self.stats.get("usage_partial_calls", 0)) + 1)
+            else:
+                self.stats["usage_missing_calls"] = (
+                    int(self.stats.get("usage_missing_calls", 0)) + 1)
+            if prompt_tokens_estimated:
+                self.stats["prompt_tokens_estimated"] = (
+                    int(self.stats.get("prompt_tokens_estimated", 0)) + 1)
+            if completion_tokens_estimated:
+                self.stats["completion_tokens_estimated"] = (
+                    int(self.stats.get("completion_tokens_estimated", 0)) + 1)
             # per-call telemetry for the footer/ribbon: the last call's
             # tokens and generation speed (estimates included, so a server
             # that reports no usage still moves the needle).
@@ -3099,6 +3140,11 @@ class LLMClient(
                   "context_tier": quote.context_tier,
                   "usage_reported": attempt_cost.usage_reported,
                   "estimated": attempt_cost.is_estimated,
+                  "usage_complete": usage_complete,
+                  "usage_status": usage_status,
+                  "missing_usage_components": missing_usage_components,
+                  "prompt_tokens_estimated": prompt_tokens_estimated,
+                  "completion_tokens_estimated": completion_tokens_estimated,
                   "root_task_id": quote.root_task_id,
                   "child_id": quote.child_id,
                   "attempt_id": quote.attempt_id,
@@ -3109,7 +3155,8 @@ class LLMClient(
             from .. import prompt_inspect
             # Only a provider-reported input count is exact; the estimate
             # fallback above must stay labelled as an estimate.
-            prompt_inspect.note_exact_usage(reported_prompt)
+            if _pt_val is not None:
+                prompt_inspect.note_exact_usage(reported_prompt)
         except Exception:
             pass
         try:
