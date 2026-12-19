@@ -138,11 +138,11 @@ _SEPARATOR_LINE_RE = re.compile(r"^[ \t]*={5,}[ \t]*$")
 
 
 def _normalise_reply_formatting(text: str
-                                ) -> tuple[str, list[str], list[str]]:
+                                ) -> tuple[str, list[str], list[str], str]:
     """Normalise structural markers only; never touch SEARCH/REPLACE bodies.
 
-    Returns ``(normalised_text, repairs, file_header_targets)``. Stray
-    separators/closers, unexpected openers and unclosed blocks raise
+    Returns ``(normalised_text, repairs, file_header_targets, outer_text)``.
+    Stray separators/closers, unexpected openers and unclosed blocks raise
     :class:`ReliabilityError` instead of being silently dropped.
     """
     repairs: list[str] = []
@@ -150,6 +150,7 @@ def _normalise_reply_formatting(text: str
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         repairs.append("normalized line endings to LF")
     out_lines: list[str] = []
+    outer_lines: list[str] = []
     header_targets: list[str] = []
     marker_repairs = 0
     header_repairs = 0
@@ -179,6 +180,7 @@ def _normalise_reply_formatting(text: str
                     line = (f"{mh.group(1)}FILE{mh.group(3)}"
                             + line[mh.end():])
                 out_lines.append(line)
+                outer_lines.append(line)
                 continue
             md = _DELETE_FILE_LINE_RE.match(line)
             if md:
@@ -187,6 +189,7 @@ def _normalise_reply_formatting(text: str
                     line = (f"{md.group(1)}DELETE_FILE{md.group(3)}"
                             + line[md.end():])
                 out_lines.append(line)
+                outer_lines.append(line)
                 continue
             if m and marker_chars.startswith("<"):
                 if marker_word == "search":
@@ -206,6 +209,7 @@ def _normalise_reply_formatting(text: str
                 if new_line != line:
                     marker_repairs += 1
                 out_lines.append(new_line)
+                outer_lines.append(new_line)
                 continue
             if m and marker_chars.startswith(">"):
                 stray.append(
@@ -219,6 +223,7 @@ def _normalise_reply_formatting(text: str
                 out_lines.append(line)
                 continue
             out_lines.append(line)
+            outer_lines.append(line)
             continue
 
         if state == "search":
@@ -275,7 +280,7 @@ def _normalise_reply_formatting(text: str
         repairs.append("normalized lowercase edit-marker keywords")
     if header_repairs:
         repairs.append("normalized lowercase edit-header keywords")
-    return "\n".join(out_lines), repairs, header_targets
+    return "\n".join(out_lines), repairs, header_targets, "\n".join(outer_lines)
 
 
 def _validate_json_action_payloads(text: str) -> None:
@@ -337,7 +342,8 @@ def parse_reply_with_recovery(text: str) -> ParsedReply:
     """
     if not isinstance(text, str):
         raise ReliabilityError("edit reply must be a string")
-    normalised, repairs, header_targets = _normalise_reply_formatting(text)
+    normalised, repairs, header_targets, outer_text = (
+        _normalise_reply_formatting(text))
     for raw_file in header_targets:
         if _ANCHOR_RE.match(raw_file):
             continue
@@ -350,7 +356,7 @@ def parse_reply_with_recovery(text: str) -> ParsedReply:
     stripped = _strip_wrapping_fences(normalised)
     if stripped != normalised:
         repairs.append("stripped wrapping markdown code fence")
-    _validate_json_action_payloads(normalised)
+    _validate_json_action_payloads(outer_text)
     discards: list[str] = []
     edits = parse_edits(normalised, discards=discards)
     malformed = malformed_blocks(normalised, len(edits) + len(discards))
@@ -587,7 +593,7 @@ def mechanical_rename_identifier(root: Path | str, file: str, old: str, new: str
                          + re.escape(old) + r"\b", line_text)
             if not m:
                 continue
-            name_pos = line_text.index(old, m.start())
+            name_pos = m.end() - len(old)
             start = line_starts[lineno - 1] + name_pos
             end = start + len(old)
         if start is None or end is None or end <= start:
@@ -1004,7 +1010,8 @@ def stage_edits(root: Path | str, operations, *, cfg=None,
     for op in ops:
         rel = fileio.normalise_rel(op.file)
         if isinstance(op, Edit):
-            legacy_by_file.setdefault(rel, []).append(replace(op, file=rel))
+            legacy_by_file.setdefault(rel, []).append(
+                replace(op, file=rel, span_verified=False))
         else:
             anchor_by_file.setdefault(rel, []).append(op)
     for rel in sorted(set(legacy_by_file) & set(anchor_by_file)):
@@ -1127,7 +1134,7 @@ def stage_edits(root: Path | str, operations, *, cfg=None,
     for op in ops:
         rel = fileio.normalise_rel(op.file)
         if isinstance(op, Edit):
-            compiled.append(replace(op, file=rel))
+            compiled.append(replace(op, file=rel, span_verified=False))
         elif rel not in seen_anchor:
             seen_anchor.add(rel)
             compiled.append(compiled_by_anchor_rel[rel])

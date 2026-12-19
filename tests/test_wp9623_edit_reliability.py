@@ -793,3 +793,74 @@ def test_large_symbol_delete_and_exact_anchor_delete_not_fragment_refused(
     expected = "TOP = 1\n\nBOTTOM = 2\nAFTER = 3\n"
     assert (root / "sym.py").read_text(encoding="utf-8") == expected
     assert (root / "exact.py").read_text(encoding="utf-8") == expected
+
+
+# ---------------------------------------------------------------------------
+# Repair 2 regressions
+# ---------------------------------------------------------------------------
+def test_mechanical_rename_short_names_do_not_corrupt_keywords(tmp_path):
+    root = tmp_path / "proj"
+    cases = [
+        ("f.py", "def f():\n    return 1\n\n\nx = f()\n",
+         "f", "g", "def g():\n    return 1\n\n\nx = g()\n"),
+        ("e.py", "def e():\n    return 1\n\n\nx = e()\n",
+         "e", "fn", "def fn():\n    return 1\n\n\nx = fn()\n"),
+        ("c.py", "class c:\n    pass\n\n\nx = c()\n",
+         "c", "Widget", "class Widget:\n    pass\n\n\nx = Widget()\n"),
+        ("a.py", "async def a():\n    return 1\n\n\ncoro = a()\n",
+         "a", "run_task",
+         "async def run_task():\n    return 1\n\n\ncoro = run_task()\n"),
+    ]
+    for rel, src, old, new, expected in cases:
+        _write(root, rel, src)
+        anchors = mechanical_rename_identifier(root, rel, old, new)
+        out = stage_edits(root, list(anchors), cfg=_cfg(), backup=False)
+        assert out.ok, (rel, out.errors)
+        assert all(r.ok for r in out.batch.commit())
+        assert (root / rel).read_text(encoding="utf-8") == expected
+
+
+def test_parse_reply_allows_edit_action_literal_inside_search_replace_body(
+        tmp_path):
+    root = tmp_path / "proj"
+    src = (
+        'SAMPLE = \'{"edit_action": "replace_symbol", "file": "app.py"\'\n'
+        "OTHER = 1\n"
+    )
+    _write(root, "fixture.py", src)
+    reply = (
+        "--- FILE: fixture.py\n"
+        "<<<<<<< SEARCH\n"
+        'SAMPLE = \'{"edit_action": "replace_symbol", "file": "app.py"\'\n'
+        "=======\n"
+        'SAMPLE = \'{"edit_action": "custom_kind", "file": "app.py"}\'\n'
+        ">>>>>>> REPLACE\n"
+    )
+    parsed = parse_reply_with_recovery(reply)
+    assert parsed.recoveries == ()
+    assert len(parsed.edits) == 1
+    out = stage_edits(root, parsed.edits, cfg=_cfg(), backup=False)
+    assert out.ok, out.errors
+    assert all(r.ok for r in out.batch.commit())
+    assert (root / "fixture.py").read_text(encoding="utf-8") == (
+        'SAMPLE = \'{"edit_action": "custom_kind", "file": "app.py"}\'\n'
+        "OTHER = 1\n"
+    )
+
+    # Outer truncated JSON edit_action alongside a valid block is still refused.
+    with pytest.raises(ReliabilityError, match="JSON edit_action"):
+        parse_reply_with_recovery(
+            reply + '{"edit_action": "replace_symbol", "file": "app.py"\n')
+
+
+def test_stage_edits_clears_caller_supplied_span_verified_on_legacy_edit(
+        tmp_path):
+    root = tmp_path / "proj"
+    body = "\n".join(f"x{i} = {i}" for i in range(40)) + "\n"
+    _write(root, "big.py", body)
+    spoofed = Edit("big.py", "", "x0 = 0\n", whole_file=True,
+                   span_verified=True)
+    out = stage_edits(root, [spoofed], cfg=_cfg(), backup=False)
+    assert not out.ok
+    assert any("fragment" in e for e in out.errors)
+    assert (root / "big.py").read_text(encoding="utf-8") == body
