@@ -1679,6 +1679,7 @@
   "gui.campaign.verdict_authoritative": "Authoritative independent evidence",
   "gui.campaign.verdict_legacy": "Legacy / unverified — not proof of completion",
   "gui.campaign.verdict_legacy_short": "unverified",
+  "gui.campaign.verdict_store_error": "Verdict store error — unverified",
   "gui.campaign.verdict_reason": "Reason",
   "gui.campaign.verdict_evidence": "Evidence: {evidence}",
   "gui.campaign.verdict_revision": "Revision: {revision}",

@@ -1679,6 +1679,7 @@
   "gui.campaign.verdict_authoritative": "Preuves indépendantes de référence",
   "gui.campaign.verdict_legacy": "Historique / non vérifié — ne prouve pas l’achèvement",
   "gui.campaign.verdict_legacy_short": "non vérifié",
+  "gui.campaign.verdict_store_error": "Erreur du magasin de verdicts — non vérifié",
   "gui.campaign.verdict_reason": "Raison",
   "gui.campaign.verdict_evidence": "Preuves : {evidence}",
   "gui.campaign.verdict_revision": "Révision : {revision}",

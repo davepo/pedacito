@@ -4685,9 +4685,15 @@ class CommandsMixin:
                 if not rows:
                     self._append(tr("none_yet"), "system")
                     return
-                self._append("\n".join(
-                    f"{row['campaign_id']:<28} {row['status']:<10} "
-                    f"{row.get('goal', '')[:60]}" for row in rows), "system")
+                lines = []
+                for row in rows:
+                    verdict = row.get("verdict") or {}
+                    vstate = (f" [{verdict['state']}]"
+                              if verdict.get("state") else "")
+                    lines.append(
+                        f"{row['campaign_id']:<28} {row['status']:<10}"
+                        f"{vstate} {row.get('goal', '')[:60]}")
+                self._append("\n".join(lines), "system")
                 return
             if action in ("", "status") or action not in known:
                 target = rest if action in ("", "status") else arg.strip()

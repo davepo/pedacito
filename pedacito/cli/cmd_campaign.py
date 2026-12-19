@@ -627,12 +627,29 @@ def _campaign_resume_pending(runner, plan, event_cb) -> dict:
         "blocked": [],
         "gated": [],
     }
-    for wid in order:
+    for idx, wid in enumerate(order):
         wp = by_id[wid]
         if wp.status == "applied":
             summary["statuses"][wid] = "applied"
             summary["applied"].append(wid)
             continue
+        budget_reason = (runner._budget_stop_reason()
+                         if hasattr(runner, "_budget_stop_reason") else "")
+        if budget_reason:
+            summary["budget"] = budget_reason
+            detail = f"campaign budget exhausted ({budget_reason})"
+            for rem_wid in order[idx:]:
+                rem_wp = by_id[rem_wid]
+                if rem_wp.status == "applied":
+                    continue
+                rem_wp.status = "paused"
+                rem_wp.error = detail
+                if hasattr(runner, "record_wp_budget_exhausted"):
+                    runner.record_wp_budget_exhausted(rem_wp, detail)
+                if runner.journal_hook is not None:
+                    runner.journal_hook(plan, rem_wp, "failed")
+                summary["statuses"][rem_wid] = rem_wp.status
+            break
         missing = [dep for dep in wp.dependencies
                    if by_id[dep].status != "applied"]
         if missing:
@@ -644,7 +661,9 @@ def _campaign_resume_pending(runner, plan, event_cb) -> dict:
             if runner.journal_hook is not None:
                 runner.journal_hook(plan, wp, "failed")
         else:
-            runner.execute_wp(wp)
+            res = runner.execute_wp(wp)
+            if isinstance(res, dict) and res.get("budget"):
+                summary["budget"] = str(res["budget"])
         summary["statuses"][wid] = wp.status
         if wp.status == "applied":
             summary["applied"].append(wid)
@@ -656,8 +675,17 @@ def _campaign_resume_pending(runner, plan, event_cb) -> dict:
             summary["gated"].append(wid)
 
     if hasattr(runner, "sync_verdict_states"):
-        runner.sync_verdict_states()
-    if summary["blocked"]:
+        reverify_failed = runner.sync_verdict_states() or []
+        for wid in reverify_failed:
+            if wid in summary["applied"]:
+                summary["applied"].remove(wid)
+            if wid not in summary["failed"]:
+                summary["failed"].append(wid)
+            summary["statuses"][wid] = "failed"
+    if summary.get("budget"):
+        summary["ok"] = False
+        summary["status"] = "budget_exhausted"
+    elif summary["blocked"]:
         summary["ok"] = False
         summary["status"] = "blocked"
     elif summary["failed"]:
@@ -734,7 +762,8 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
                   f"`pdc campaign resume {journal.campaign_id}` to continue",
                   file=sys.stderr)
             from ..completion_verdict import exit_code_for
-            return exit_code_for(_campaign_verdicts(journal)[0]["state"])
+            code = exit_code_for(_campaign_verdicts(journal)[0]["state"])
+            return code if code != 0 else 1
         journal.status = "pending"
     if journal.in_cooldown():
         import time as _time
@@ -839,7 +868,9 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
         print(f"campaign: paused; {budget.reason}", file=sys.stderr)
     verdict_payload, _verdict_rows = _campaign_verdicts(journal)
     paused = bool((summary or {}).get("paused")
-                  or journal.status == "paused")
+                  or (journal.status == "paused"
+                      and not budget.exceeded
+                      and not (summary or {}).get("budget")))
     align_run_with_verdict(summary, journal, verdict_payload,
                            paused=paused)
     try:
@@ -933,8 +964,8 @@ def _campaign_cmd_status(args) -> int:
 
 
 def _campaign_cmd_list(args) -> int:
-    from ..campaign_journal import list_campaigns
-    rows = list_campaigns(_campaign_root(args))
+    from ..campaign_cockpit import list_payload
+    rows = list_payload(_campaign_root(args))["campaigns"]
     if _campaign_json_out(args):
         _campaign_print_json({"campaigns": rows})
         return 0
@@ -942,8 +973,10 @@ def _campaign_cmd_list(args) -> int:
         print("No campaigns. Plan one with `pdc campaign plan \"GOAL\"`.")
         return 0
     for row in rows:
+        verdict = row.get("verdict") or {}
+        vstate = f" verdict={verdict['state']}" if verdict.get("state") else ""
         print(f"{row['campaign_id']:<28} {row['status']:<10} "
-              f"{row['updated_at'] or row['created_at']}")
+              f"{row.get('updated_at') or row.get('created_at', '')}{vstate}")
     return 0
 
 

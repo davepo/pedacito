@@ -181,6 +181,8 @@ def wp_verdict_row(store: Any, wp_id: str, status: str) -> dict[str, Any]:
                     "verified": view["verified"],
                     "revision": view["revision"],
                     "evidence": "verdict-store",
+                    "authoritative": True,
+                    "legacy": False,
                     "reasons": list(view["reasons"]),
                     "underlying_failures": list(
                         view.get("underlying_failures", [])),
@@ -196,6 +198,8 @@ def wp_verdict_row(store: Any, wp_id: str, status: str) -> dict[str, Any]:
                 "verified": False,
                 "revision": "",
                 "evidence": "verdict-store-error",
+                "authoritative": False,
+                "legacy": False,
                 "reasons": [detail],
                 "underlying_failures": [{
                     "kind": "verdict_store",
@@ -228,6 +232,8 @@ def wp_verdict_row(store: Any, wp_id: str, status: str) -> dict[str, Any]:
         "verified": False,
         "revision": "",
         "evidence": "legacy-status",
+        "authoritative": False,
+        "legacy": True,
         "reasons": reasons,
         "underlying_failures": [],
         "stop_reasons": [],
@@ -290,6 +296,8 @@ def campaign_verdict_payload(root: Path | str, campaign_id: Any,
                 "verified": False,
                 "revision": "",
                 "evidence": "verdict-store-error",
+                "authoritative": False,
+                "legacy": False,
                 "reasons": [f"completion verdict store error: {store_error}"],
                 "underlying_failures": [{
                     "kind": "verdict_store",
@@ -351,12 +359,27 @@ def campaign_verdict_payload(root: Path | str, campaign_id: Any,
         if not any(str(s.get("code")) == "budget_exhausted"
                    for s in stop_reasons):
             stop_reasons.append(entry)
+    if store_error_detail:
+        authoritative = False
+        legacy = False
+        evidence_source = "verdict-store-error"
+    elif rows and all(row.get("evidence") == "verdict-store" for row in rows):
+        authoritative = True
+        legacy = False
+        evidence_source = "verdict-store"
+    else:
+        authoritative = False
+        legacy = True
+        evidence_source = "legacy-status"
     payload: dict[str, Any] = {
         "campaign_id": str(journal.campaign_id),
         "state": overall,
         "exit_code": exit_code_for(overall),
         "verified": overall == VERIFIED,
         "completed_success": overall == VERIFIED,
+        "authoritative": authoritative,
+        "legacy": legacy,
+        "evidence": evidence_source,
         "reason": reason,
         "reasons": [reason],
         "evidence_tasks": evidence_tasks,
@@ -468,14 +491,27 @@ def list_payload(root: Path | str) -> dict[str, Any]:
             try:
                 verdict = campaign_verdict_payload(
                     root, entry["campaign_id"], journal=journal)
-                item["verdict"] = {
+                verdict_summary: dict[str, Any] = {
                     "state": verdict.get("state", ""),
                     "exit_code": verdict.get("exit_code"),
                     "verified": bool(verdict.get("verified")),
+                    "authoritative": bool(verdict.get("authoritative")),
+                    "legacy": bool(verdict.get("legacy")),
+                    "evidence": str(verdict.get("evidence") or ""),
                 }
-            except Exception:  # noqa: BLE001 - listing never crashes
+                if verdict.get("store_error"):
+                    verdict_summary["store_error"] = str(verdict["store_error"])
+                item["verdict"] = verdict_summary
+            except Exception as exc:  # noqa: BLE001 - listing never crashes
                 item["verdict"] = {
-                    "state": "Failed", "exit_code": 1, "verified": False}
+                    "state": "Failed",
+                    "exit_code": 1,
+                    "verified": False,
+                    "authoritative": False,
+                    "legacy": False,
+                    "evidence": "verdict-store-error",
+                    "store_error": f"{type(exc).__name__}: {exc}",
+                }
         rows.append(item)
     rows.sort(key=lambda row: row.get("updated_at") or "", reverse=True)
     return {"ok": True, "campaigns": rows}
@@ -823,7 +859,7 @@ def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
         "gated": [],
     }
     try:
-        for wid in order:
+        for idx, wid in enumerate(order):
             on_disk_paused, takeover = _read_pause_state(root, journal.campaign_id)
             if on_disk_paused or paused_state["paused"] or journal.status == "paused":
                 paused_state["paused"] = True
@@ -835,6 +871,20 @@ def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
                 summary["statuses"][wid] = "applied"
                 summary["applied"].append(wid)
                 continue
+            budget_reason = runner._budget_stop_reason()
+            if budget_reason:
+                summary["budget"] = budget_reason
+                detail = f"campaign budget exhausted ({budget_reason})"
+                for rem_wid in order[idx:]:
+                    rem_wp = by_id[rem_wid]
+                    if rem_wp.status == "applied":
+                        continue
+                    rem_wp.status = "paused"
+                    rem_wp.error = detail
+                    runner.record_wp_budget_exhausted(rem_wp, detail)
+                    journal.record_wp(rem_wp)
+                    summary["statuses"][rem_wid] = rem_wp.status
+                break
             missing = [dep for dep in wp.dependencies
                        if by_id[dep].status != "applied"]
             if missing:
@@ -844,7 +894,9 @@ def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
                 runner.record_wp_blocked(wp, wp.error)
             else:
                 try:
-                    runner.execute_wp(wp)
+                    res = runner.execute_wp(wp)
+                    if isinstance(res, dict) and res.get("budget"):
+                        summary["budget"] = str(res["budget"])
                 except CampaignError as exc:
                     wp.status = "failed"
                     wp.error = str(exc)
@@ -878,18 +930,27 @@ def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
         journal.save = orig_save  # type: ignore[method-assign]
 
     if paused_state["paused"] or journal.status == "paused":
+        reverify_failed = runner.sync_verdict_states()
+        for wid in reverify_failed:
+            if wid in summary["applied"]:
+                summary["applied"].remove(wid)
+            if wid not in summary["failed"]:
+                summary["failed"].append(wid)
+            summary["statuses"][wid] = "failed"
         journal.sync_plan(plan)
         journal.status = "paused"
         if paused_state["takeover"] and not journal.takeover_wp_id:
             journal.takeover_wp_id = paused_state["takeover"]
-        runner.sync_verdict_states()
         summary["paused"] = True
         verdict = campaign_verdict_payload(root, campaign_id, journal=journal)
         align_run_with_verdict(summary, journal, verdict, paused=True)
         _save(journal)
         return summary
 
-    if summary["blocked"]:
+    if summary.get("budget"):
+        summary["ok"] = False
+        summary["status"] = "budget_exhausted"
+    elif summary["blocked"]:
         summary["ok"] = False
         summary["status"] = "blocked"
     elif summary["failed"]:
@@ -900,8 +961,14 @@ def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
     # checkpoint_id, changed_files and error), align the journal with the
     # canonical verdict, and save, so a later status never claims completed
     # for an unverified/failed campaign.
+    reverify_failed = runner.sync_verdict_states()
+    for wid in reverify_failed:
+        if wid in summary["applied"]:
+            summary["applied"].remove(wid)
+        if wid not in summary["failed"]:
+            summary["failed"].append(wid)
+        summary["statuses"][wid] = "failed"
     journal.sync_plan(plan)
-    runner.sync_verdict_states()
     verdict = campaign_verdict_payload(root, campaign_id, journal=journal)
     align_run_with_verdict(summary, journal, verdict)
     _save(journal)
@@ -968,6 +1035,47 @@ def gate_campaign(root: Path | str, campaign_id: Any, wp_id: Any,
     rec["gate_decision"] = {"decision": verdict, "reason": note,
                             "at": _now_iso()}
     _save(journal)
+    # Keep an existing completion verdict store consistent with the operator's
+    # gate decision: approving a gated WP advances the task to a fresh revision
+    # (clearing the stale gated failure without fabricating Verified), while
+    # rejecting records the failed check. Corrupt stores fail closed untouched.
+    try:
+        spath = verdict_store_path(root, journal.campaign_id)
+        if spath.exists() and not spath.is_symlink():
+            from .completion_verdict import CompletionVerdictError
+            try:
+                store = verdict_store(root, journal.campaign_id)
+                wid = str(wp.wp_id)
+                if wid in store.list_tasks():
+                    task = store.snapshot_task(wid)
+                    cur_rev = str(task.get("current_revision") or "rev-1")
+                    if verdict == "approve":
+                        revisions = set((task.get("revisions") or {}).keys())
+                        seq = 1
+                        next_rev = f"{cur_rev}-gate-approved"
+                        while next_rev in revisions:
+                            seq += 1
+                            next_rev = f"{cur_rev}-gate-approved-{seq}"
+                        store.begin_revision(
+                            wid, next_rev,
+                            changed_files=list(wp.changed_files or []))
+                        store.record_evidence(
+                            wid, kind="gate_approval",
+                            summary=note or "gate approved by operator",
+                            source="campaign-gate", revision=next_rev,
+                            passed=None)
+                    else:
+                        for chk in task.get("checks") or []:
+                            cid = str(chk.get("id") or "")
+                            if cid:
+                                store.record_check_result(
+                                    wid, cid, revision=cur_rev, exit_code=1,
+                                    output=str(wp.error or "gate rejected"),
+                                    source="campaign-gate")
+            except CompletionVerdictError:
+                pass
+    except OSError:
+        pass
     notified: dict[str, str] = {}
     if channels:
         from .channels import notify_campaign_event

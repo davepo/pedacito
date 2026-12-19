@@ -2691,6 +2691,7 @@ class CampaignRunner:
         self.verdict_store = verdict_store
         self._verdict_error = ""
         self._verdict_recorded: set[str] = set()
+        self._worktree_applied_wps: set[str] = set()
         # Branches a worktree merge must never land on. ``None`` means the
         # default ``{"main", "master"}``; an explicit empty set disables the
         # guard; any other iterable replaces the protected set.
@@ -3327,6 +3328,26 @@ class CampaignRunner:
                 return
             raise
 
+    def _verdict_record_budget_exhausted(self, wp: WorkPackage,
+                                         detail: str) -> None:
+        """Record budget/deadline exhaustion for a WP (never as a blocker)."""
+        store = self.verdict_store
+        if store is None:
+            return
+        from .completion_verdict import CompletionVerdictError
+        try:
+            if wp.wp_id not in store.list_tasks():
+                if not self._verdict_ensure_wp(wp):
+                    return
+            store.record_budget_exhausted(
+                wp.wp_id, detail=str(detail or "campaign budget exhausted"))
+            self._verdict_recorded.add(wp.wp_id)
+        except Exception as exc:  # noqa: BLE001 - store errors fail closed
+            if isinstance(exc, CompletionVerdictError):
+                self._verdict_capture_error(exc, wp)
+                return
+            raise
+
     def record_wp_blocked(self, wp: WorkPackage, reason: str) -> None:
         """Record a WP blocked outside execute_wp (e.g. missing dependency)."""
         if self.verdict_store is None:
@@ -3335,11 +3356,106 @@ class CampaignRunner:
         self._verdict_record_wp(wp, ok=False, changed=list(wp.changed_files or []),
                                 error=reason)
 
-    def sync_verdict_states(self, wps: Iterable[WorkPackage] | None = None) -> None:
-        """Ensure every WP has a task and terminal WPs have observed evidence."""
+    def record_wp_budget_exhausted(self, wp: WorkPackage, reason: str) -> None:
+        """Record a WP stopped by budget/deadline exhaustion."""
+        if self.verdict_store is None:
+            return
+        self._verdict_record_budget_exhausted(wp, reason)
+
+    def _reverify_invalidated_wps(
+        self, items: list[WorkPackage]
+    ) -> list[str]:
+        """Re-run invalidated declared acceptance checks on the final workspace.
+
+        Multi-WP campaigns execute later WPs after earlier WPs passed, which
+        invalidates earlier whole-workspace ``scope_snapshot`` receipts. Rather
+        than weakening new-file/modify/delete invalidation, re-run each
+        invalidated applied WP's explicit declared ``test_command`` against
+        ``self.root`` so every passing receipt is genuinely observed on the
+        final workspace (and any cross-WP regression fails closed).
+        """
+        store = self.verdict_store
+        if store is None or self._verdict_error or not self._run_test_commands:
+            return []
+        from .completion_verdict import CompletionVerdictError
+        failed_ids: list[str] = []
+        with self._merge_lock:
+            multi_worktree = len(self._worktree_applied_wps) > 1
+            worktree_ids = set(self._worktree_applied_wps)
+        for wp in items:
+            if str(wp.status or "") != "applied":
+                continue
+            explicit = bool(
+                wp.test_command
+                and isinstance(wp.micro_facts, dict)
+                and wp.micro_facts.get("_test_command_explicit"))
+            if not explicit:
+                continue
+            try:
+                if wp.wp_id not in store.list_tasks():
+                    continue
+                verdict = store.evaluate(wp.wp_id)
+                checks = list(verdict.get("checks") or [])
+                needs_wt_reverify = multi_worktree and wp.wp_id in worktree_ids
+                targets = [
+                    str(c.get("id")) for c in checks
+                    if c.get("id")
+                    and (str(c.get("id")) == self._VERDICT_CHECK_ID
+                         or str(c.get("command") or "")
+                         == str(wp.test_command or ""))
+                    and (c.get("status") == "invalidated"
+                         or (needs_wt_reverify
+                             and c.get("status") == "passed"))
+                ]
+                if not targets:
+                    continue
+                test_ok, test_detail = self._run_wp_test_command(wp, self.root)
+                rev = str(verdict.get("revision") or "rev-1")
+                if test_ok:
+                    for cid in targets:
+                        store.record_check_result(
+                            wp.wp_id, cid, revision=rev, exit_code=0,
+                            output=test_detail or "test command passed",
+                            command=str(wp.test_command or ""),
+                            source="campaign-runner")
+                else:
+                    err = (test_detail
+                           or f"test command {wp.test_command!r} failed "
+                              "during final workspace re-verification")
+                    for cid in targets:
+                        store.record_check_result(
+                            wp.wp_id, cid, revision=rev, exit_code=1,
+                            output=err,
+                            command=str(wp.test_command or ""),
+                            source="campaign-runner")
+                    wp.status = "failed"
+                    wp.error = err
+                    self._journal_hook(wp, False)
+                    failed_ids.append(wp.wp_id)
+                if needs_wt_reverify:
+                    with self._merge_lock:
+                        self._worktree_applied_wps.discard(wp.wp_id)
+            except Exception as exc:  # noqa: BLE001 - store errors fail closed
+                if isinstance(exc, CompletionVerdictError):
+                    self._verdict_capture_error(exc, wp)
+                    return failed_ids
+                raise
+        return failed_ids
+
+    def sync_verdict_states(
+        self,
+        wps: Iterable[WorkPackage] | None = None,
+        *,
+        reverify: bool = True,
+    ) -> list[str]:
+        """Ensure every WP has a task, record terminal WPs, and re-verify
+        invalidated earlier WPs against the final workspace.
+
+        Returns the list of ``wp_id`` values that failed re-verification.
+        """
         store = self.verdict_store
         if store is None:
-            return
+            return []
         items = list(wps) if wps is not None else list(self.plan.work_packages)
         for wp in items:
             if not self._verdict_ensure_wp(wp):
@@ -3353,6 +3469,9 @@ class CampaignRunner:
                     error=str(wp.error or "") or f"work package {status}")
             # Applied/pending/running WPs get a task but never a fabricated
             # pass: only an observed test command execution can record one.
+        if reverify:
+            return self._reverify_invalidated_wps(items)
+        return []
 
     def verdict_summary_state(self) -> tuple[str, dict[str, Any] | None]:
         """Aggregate store state across the plan's WPs (fail closed)."""
@@ -3767,16 +3886,13 @@ class CampaignRunner:
         # deadline or cumulative dollar budget is exhausted.
         budget_reason = self._budget_stop_reason()
         if budget_reason:
-            wp.status = "blocked"
+            wp.status = "paused"
             wp.error = f"campaign budget exhausted ({budget_reason})"
             self._journal_hook(wp, False)
             self._emit("wp_end", wp)
             if self.verdict_store is not None:
-                self._verdict_ensure_wp(wp)
-                self._verdict_record_wp(
-                    wp, ok=False, changed=[], error=wp.error,
-                    test_observed=False)
-            return {"ok": False, "wp_id": wp.wp_id, "status": "blocked",
+                self._verdict_record_budget_exhausted(wp, wp.error)
+            return {"ok": False, "wp_id": wp.wp_id, "status": "paused",
                     "budget": budget_reason, "changed": []}
         if not self._wp_by_id:
             self._wp_by_id = {w.wp_id: w for w in self.plan.work_packages}
@@ -4025,6 +4141,8 @@ class CampaignRunner:
                 # Gate passed and the branch merged: mark green on the root and
                 # clean up the worktree + (safely) the WP branch.
                 self._mark_applied(wp, root, step, changed, summary)
+                with self._merge_lock:
+                    self._worktree_applied_wps.add(wp.wp_id)
                 try:
                     worktree.remove_session_worktree(handle, force=True,
                                                      delete_branch=False)
@@ -4115,6 +4233,16 @@ class CampaignRunner:
             budget_reason = self._budget_stop_reason()
             if budget_reason:
                 summary["budget"] = budget_reason
+                detail = f"campaign budget exhausted ({budget_reason})"
+                for wid in remaining:
+                    wp = self._wp_by_id[wid]
+                    if wp.status == "pending":
+                        wp.status = "paused"
+                        wp.error = detail
+                        self._journal_hook(wp, False)
+                        summary["statuses"][wid] = wp.status
+                    if self.verdict_store is not None:
+                        self._verdict_record_budget_exhausted(wp, detail)
                 break
             if self._check_external_pause():
                 paused = True
@@ -4129,6 +4257,7 @@ class CampaignRunner:
                     summary["statuses"][wid] = "blocked"
                     summary["blocked"].append(wid)
                 break
+            wave_results: list[Any] = []
             if self._worktree_mode and len(wave) > 1:
                 # ContextThreadPoolExecutor copies the SessionContext
                 # (contextvars) into each worker, so parallel waves preserve the
@@ -4136,16 +4265,19 @@ class CampaignRunner:
                 from .session_ctx import ContextThreadPoolExecutor
                 with ContextThreadPoolExecutor(
                         max_workers=min(len(wave), self.max_parallel)) as pool:
-                    list(pool.map(self.execute_wp, wave))
+                    wave_results = list(pool.map(self.execute_wp, wave))
             else:
                 for wp in wave:
                     if self._check_external_pause():
                         paused = True
                         break
-                    self.execute_wp(wp)
+                    wave_results.append(self.execute_wp(wp))
                     if self._check_external_pause():
                         paused = True
                         break
+            for res in wave_results:
+                if isinstance(res, dict) and res.get("budget"):
+                    summary["budget"] = str(res["budget"])
             for wp in wave:
                 if wp.status == "pending":
                     continue
@@ -4213,7 +4345,13 @@ class CampaignRunner:
             summary["ok"] = True
             summary["status"] = "done"
         if self.verdict_store is not None:
-            self.sync_verdict_states()
+            reverify_failed = self.sync_verdict_states()
+            for wid in reverify_failed:
+                if wid in summary["applied"]:
+                    summary["applied"].remove(wid)
+                if wid not in summary["failed"]:
+                    summary["failed"].append(wid)
+                summary["statuses"][wid] = "failed"
             vstate, vreport = self.verdict_summary_state()
             if self._verdict_error:
                 from .completion_verdict import FAILED
@@ -4227,7 +4365,7 @@ class CampaignRunner:
                 summary["ok"] = vstate == VERIFIED and summary.get("ok", False)
                 if not summary["ok"]:
                     if vstate == FAILED:
-                        if summary.get("status") == "done":
+                        if summary.get("status") != "gated":
                             summary["status"] = "failed"
                     elif vstate == BLOCKED:
                         summary["status"] = "blocked"

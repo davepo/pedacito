@@ -62,11 +62,22 @@ function verdictLabel(value) {
     : tt('verdict_unknown', null, 'Unknown verdict');
 }
 
-// Explicit backend provenance wins, but contradictory legacy rows always fail
-// closed. Missing evidence is never promoted to authoritative or successful.
+function isStoreErrorVerdict(value) {
+  const v = value && typeof value === 'object' ? value : null;
+  if (!v) return false;
+  if (v.store_error) return true;
+  const ownEvidence = String(v.evidence || v.source || '').toLowerCase();
+  if (ownEvidence.includes('error') || ownEvidence.includes('corrupt')) return true;
+  const rows = Array.isArray(v.work_packages) ? v.work_packages : null;
+  return !!(rows && rows.some((row) => isStoreErrorVerdict(row)));
+}
+
+// Explicit backend provenance wins, but contradictory legacy or store-error
+// rows always fail closed. Missing evidence is never promoted to authoritative.
 function isLegacyVerdict(value) {
   const v = value && typeof value === 'object' ? value : null;
   if (!v || v.authoritative === false || v.legacy === true) return true;
+  if (isStoreErrorVerdict(v)) return true;
   const ownEvidence = String(v.evidence || v.source || '').toLowerCase();
   if (ownEvidence.includes('legacy') || ownEvidence.includes('unverified')) return true;
   const rows = Array.isArray(v.work_packages) ? v.work_packages : null;
@@ -76,9 +87,26 @@ function isLegacyVerdict(value) {
   return !rows || !rows.length;
 }
 
+function verdictProvenance(value) {
+  if (isStoreErrorVerdict(value)) return 'store-error';
+  if (isLegacyVerdict(value)) return 'legacy';
+  return 'authoritative';
+}
+
+function verdictProvenanceText(provenance) {
+  if (provenance === 'store-error') {
+    return tt('verdict_store_error', null, 'Verdict store error \u2014 unverified');
+  }
+  if (provenance === 'legacy') {
+    return tt('verdict_legacy', null, 'Legacy / unverified \u2014 not proof of completion');
+  }
+  return tt('verdict_authoritative', null, 'Authoritative independent evidence');
+}
+
 function verdictTone(value) {
   const v = value && typeof value === 'object' ? value : {};
   const key = verdictStateKey(v);
+  if (isStoreErrorVerdict(v)) return 'error';
   if (!key || isLegacyVerdict(v) || (key === 'verified' && v.verified !== true)) {
     return key === 'failed' || key === 'blocked' ? 'error' : 'warning';
   }
@@ -89,15 +117,23 @@ function verdictBadge(value) {
   const v = value && typeof value === 'object' ? value : {};
   const tone = verdictTone(v);
   const label = verdictLabel(v);
-  const provenance = tt(isLegacyVerdict(v) ? 'verdict_legacy' : 'verdict_authoritative',
-    null, isLegacyVerdict(v) ? 'Legacy / unverified' : 'Authoritative evidence');
+  const prov = verdictProvenance(v);
+  const provenance = verdictProvenanceText(prov);
   return PDC.h('span', {
     class: 'tag campaign-badge ' + tone,
     'data-verdict-state': v.state || '',
-    'data-verdict-provenance': isLegacyVerdict(v) ? 'legacy' : 'authoritative',
+    'data-verdict-provenance': prov,
     'aria-label': label + ' · ' + provenance,
     text: label,
   });
+}
+
+function pickerOptionLabel(c) {
+  const verdict = c.verdict && typeof c.verdict === 'object'
+    ? ' \u00B7 ' + verdictLabel(c.verdict) + (verdictProvenance(c.verdict) !== 'authoritative'
+      ? ' (' + tt('verdict_legacy_short', null, 'unverified') + ')' : '') : '';
+  return c.campaign_id + ' \u00B7 ' + (c.status ? tt('st_' + c.status, null, c.status) : '')
+    + verdict + (c.goal ? ' \u00B7 ' + c.goal.slice(0, 48) : '');
 }
 
 function verdictText(value) {
@@ -138,25 +174,30 @@ function verdictPanel(value) {
   }
   const v = value;
   const tone = verdictTone(v);
-  const legacy = isLegacyVerdict(v);
+  const prov = verdictProvenance(v);
+  const provTone = prov === 'store-error' ? 'error' : (prov === 'legacy' ? 'warning' : 'info');
   const key = verdictStateKey(v);
   const meta = key ? VERDICT_STATES[v.state] : null;
   const exitCode = v.exit_code != null ? v.exit_code : (meta ? meta.exitCode : '?');
   const rows = Array.isArray(v.work_packages) ? v.work_packages : [];
+  const mainReason = v.reason ? verdictText(v.reason) : '';
+  const extraReasons = Array.isArray(v.reasons)
+    ? v.reasons.filter((item) => {
+      const text = verdictText(item);
+      return text && text !== mainReason;
+    }) : [];
   return PDC.h('section', { class: 'campaign-panel campaign-verdict ' + tone,
     'data-verdict-state': v.state || 'unknown',
-    'data-verdict-provenance': legacy ? 'legacy' : 'authoritative',
+    'data-verdict-provenance': prov,
     role: 'status', 'aria-live': 'polite', 'aria-label': title },
   PDC.h('div', { class: 'campaign-verdict-head' },
     PDC.h('strong', { text: title }), verdictBadge(v)),
   PDC.h('div', { class: 'campaign-chips' },
     verdictChip(tt('verdict_exit_code', { code: exitCode }, 'Exit code: ' + exitCode), tone),
-    verdictChip(tt(legacy ? 'verdict_legacy' : 'verdict_authoritative', null,
-      legacy ? 'Legacy / unverified — not proof of completion' : 'Authoritative independent evidence'),
-    legacy ? 'warning' : 'info')),
-  v.reason ? PDC.h('div', { class: 'small-text',
-    text: tt('verdict_reason', null, 'Reason') + ': ' + verdictText(v.reason) }) : null,
-  verdictList('verdict_reasons', 'Reasons', v.reasons),
+    verdictChip(verdictProvenanceText(prov), provTone)),
+  mainReason ? PDC.h('div', { class: 'small-text',
+    text: tt('verdict_reason', null, 'Reason') + ': ' + mainReason }) : null,
+  verdictList('verdict_reasons', 'Reasons', extraReasons),
   verdictList('verdict_underlying_failures', 'Underlying failures', v.underlying_failures),
   verdictList('verdict_stop_reasons', 'Stop reasons', v.stop_reasons),
   rows.length ? PDC.h('div', { class: 'campaign-verdict-wps' },
@@ -378,13 +419,9 @@ export function CampaignCockpit(container) {
       lastPickerSig = pickerSig;
       picker.textContent = '';
       st.list.forEach((c) => {
-        const verdict = c.verdict && typeof c.verdict === 'object'
-          ? ' \u00B7 ' + verdictLabel(c.verdict) + (isLegacyVerdict(c.verdict)
-            ? ' (' + tt('verdict_legacy_short', null, 'unverified') + ')' : '') : '';
         picker.append(PDC.h('option', { value: c.campaign_id,
           selected: c.campaign_id === st.campaignId,
-          text: c.campaign_id + ' \u00B7 ' + (c.status ? tt('st_' + c.status, null, c.status) : '')
-            + verdict + (c.goal ? ' \u00B7 ' + c.goal.slice(0, 48) : '') }));
+          text: pickerOptionLabel(c) }));
       });
     }
     if (st.campaignId && picker.value !== st.campaignId) picker.value = st.campaignId;

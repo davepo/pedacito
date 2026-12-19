@@ -1679,6 +1679,7 @@
   "gui.campaign.verdict_authoritative": "権威ある独立した証拠",
   "gui.campaign.verdict_legacy": "レガシー／未検証 — 完了の証明にはなりません",
   "gui.campaign.verdict_legacy_short": "未検証",
+  "gui.campaign.verdict_store_error": "判定ストアエラー — 未検証",
   "gui.campaign.verdict_reason": "理由",
   "gui.campaign.verdict_evidence": "証拠: {evidence}",
   "gui.campaign.verdict_revision": "リビジョン: {revision}",

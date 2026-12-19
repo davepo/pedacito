@@ -1679,6 +1679,7 @@
   "gui.campaign.verdict_authoritative": "Evidencia independiente oficial",
   "gui.campaign.verdict_legacy": "Heredado / sin verificar — no prueba la finalización",
   "gui.campaign.verdict_legacy_short": "sin verificar",
+  "gui.campaign.verdict_store_error": "Error del almacén de veredictos — sin verificar",
   "gui.campaign.verdict_reason": "Motivo",
   "gui.campaign.verdict_evidence": "Evidencia: {evidence}",
   "gui.campaign.verdict_revision": "Revisión: {revision}",

@@ -1679,6 +1679,7 @@
   "gui.campaign.verdict_authoritative": "权威独立证据",
   "gui.campaign.verdict_legacy": "旧版／未验证——不能证明已完成",
   "gui.campaign.verdict_legacy_short": "未验证",
+  "gui.campaign.verdict_store_error": "验证存储错误——未验证",
   "gui.campaign.verdict_reason": "原因",
   "gui.campaign.verdict_evidence": "证据：{evidence}",
   "gui.campaign.verdict_revision": "修订：{revision}",

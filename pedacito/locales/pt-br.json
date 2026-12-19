@@ -1679,6 +1679,7 @@
   "gui.campaign.verdict_authoritative": "Evidência independente autorizada",
   "gui.campaign.verdict_legacy": "Legado / não verificado — não comprova a conclusão",
   "gui.campaign.verdict_legacy_short": "não verificado",
+  "gui.campaign.verdict_store_error": "Erro no armazenamento de veredictos — não verificado",
   "gui.campaign.verdict_reason": "Motivo",
   "gui.campaign.verdict_evidence": "Evidência: {evidence}",
   "gui.campaign.verdict_revision": "Revisão: {revision}",

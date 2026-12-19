@@ -54,6 +54,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import hashlib
 import json
 import os
@@ -77,6 +78,16 @@ except Exception:  # pragma: no cover - POSIX
 
 _WINDOWS = os.name == "nt"
 _WIN_LOCK_RETRY_S = 0.01
+_WIN_LOCK_TIMEOUT_S = 30.0
+_WIN_LOCK_MAX_ATTEMPTS = 3000
+_WIN_LOCK_RETRY_ERRNOS = frozenset(
+    e for e in (
+        errno.EACCES,
+        errno.EAGAIN,
+        errno.EDEADLK,
+        getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
+    )
+)
 _WIN_REPLACE_ATTEMPTS = 10
 
 SCHEMA = "pedacito/completion-verdict-v1"
@@ -619,12 +630,21 @@ def _acquire_file_lock(fd: int) -> None:
             raise CompletionVerdictError(
                 "Windows file locking unavailable (msvcrt missing)")
         _ensure_lock_byte(fd)
+        deadline = time.monotonic() + _WIN_LOCK_TIMEOUT_S
+        attempts = 0
         while True:
             try:
                 os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                 return
-            except OSError:
+            except OSError as exc:
+                if exc.errno is not None and exc.errno not in _WIN_LOCK_RETRY_ERRNOS:
+                    raise CompletionVerdictError(
+                        f"cannot acquire Windows store lock: {exc}") from exc
+                attempts += 1
+                if attempts >= _WIN_LOCK_MAX_ATTEMPTS or time.monotonic() >= deadline:
+                    raise CompletionVerdictError(
+                        f"timed out acquiring Windows store lock: {exc}") from exc
                 time.sleep(_WIN_LOCK_RETRY_S)
     if fcntl is None:
         raise CompletionVerdictError(

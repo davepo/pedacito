@@ -1679,6 +1679,7 @@
   "gui.campaign.verdict_authoritative": "Verbindliche unabhängige Nachweise",
   "gui.campaign.verdict_legacy": "Legacy / unbestätigt — kein Fertigstellungsnachweis",
   "gui.campaign.verdict_legacy_short": "unbestätigt",
+  "gui.campaign.verdict_store_error": "Urteilsspeicher-Fehler — unbestätigt",
   "gui.campaign.verdict_reason": "Grund",
   "gui.campaign.verdict_evidence": "Nachweise: {evidence}",
   "gui.campaign.verdict_revision": "Revision: {revision}",
