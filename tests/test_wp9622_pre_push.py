@@ -979,13 +979,179 @@ def test_probe_rejects_mechanisms_that_skip_isolation():
 def test_workdir_under_hidden_prefix_is_redirected(tmp_path: Path):
     notes: list[str] = []
     path, created = ppc.resolve_workdir(tmp_path / "work", notes)
-    assert created is True
-    assert str(path).startswith("/var/tmp")
-    assert any("hidden prefix" in note for note in notes)
-    # A work dir outside the hidden prefixes is honoured as given.
-    other, created2 = ppc.resolve_workdir("/var/tmp/wp9622-explicit")
-    assert created2 is False
-    assert other == Path("/var/tmp/wp9622-explicit")
+    try:
+        assert created is True
+        assert str(path).startswith("/var/tmp")
+        assert any("hidden prefix" in note for note in notes)
+        # A dedicated empty work dir outside hidden prefixes is honoured.
+        other, created2 = ppc.resolve_workdir("/var/tmp/wp9622-explicit")
+        assert created2 is False
+        assert other == Path("/var/tmp/wp9622-explicit")
+    finally:
+        if created:
+            shutil.rmtree(path, ignore_errors=True)
+
+
+def test_workdir_rejects_existing_nonempty_and_unsafe_paths(tmp_path: Path):
+    """--work-dir must never expose checkout, real $HOME, /var/tmp or
+    pre-existing non-empty directories."""
+    real_home = ppc._host_homes()[0]
+    caller_repo = make_repo(tmp_path)
+    nonempty = Path("/var/tmp") / f"wp9622-nonempty-{os.getpid()}"
+    nonempty.mkdir(parents=True, exist_ok=True)
+    (nonempty / "existing.txt").write_text("keep", encoding="utf-8")
+    empty_target = Path("/var/tmp") / f"wp9622-empty-{os.getpid()}"
+    empty_target.mkdir(parents=True, exist_ok=True)
+    symlink_wd = Path("/var/tmp") / f"wp9622-link-{os.getpid()}"
+    if symlink_wd.exists() or symlink_wd.is_symlink():
+        symlink_wd.unlink()
+    symlink_wd.symlink_to(empty_target)
+    try:
+        for bad in (
+            Path("/var/tmp"),
+            Path("/var"),
+            real_home,
+            real_home / "wp9622-sub",
+            REPO,
+            REPO / "wp9622-sub",
+            REPO.parent,
+            caller_repo,
+            caller_repo / "sub",
+            nonempty,
+            symlink_wd,
+        ):
+            with pytest.raises(ValueError):
+                ppc.resolve_workdir(bad, protected_roots=(caller_repo,))
+
+        # Defense in depth: isolated_argv / run_isolated refuse unsafe workdirs
+        # even if called directly without resolve_workdir.
+        bwrap_probe = ppc.IsolationProbe("bwrap", [])
+        for unsafe_wd in (
+            Path("/var/tmp"),
+            real_home,
+            real_home / "wp9622-sub",
+            REPO,
+            caller_repo,
+        ):
+            with pytest.raises(ValueError):
+                ppc.isolated_argv("bwrap", [PY, "-c", "pass"],
+                                  workdir=unsafe_wd, cpu_s=10,
+                                  fsize_bytes=1024, hide_paths=(caller_repo,))
+            blocked = ppc.run_isolated(
+                [PY, "-c", "pass"], unsafe_wd, workdir=unsafe_wd,
+                probe=bwrap_probe, hide_paths=(caller_repo,))
+            assert blocked["ok"] is False
+            assert blocked["blocked"] is True
+    finally:
+        symlink_wd.unlink(missing_ok=True)
+        shutil.rmtree(nonempty, ignore_errors=True)
+        shutil.rmtree(empty_target, ignore_errors=True)
+
+
+def test_bwrap_python_mounts_rejects_prefix_overlapping_checkout_or_home_secrets(
+        tmp_path: Path):
+    """_bwrap_python_mounts must never --ro-bind a prefix that equals/contains
+    a checkout or exposes real $HOME secrets."""
+    masked = [Path("/tmp"), Path("/home")]
+    real_home = ppc._host_homes()[0]
+
+    # Case 1: prefix contains the caller checkout.
+    prefix_with_checkout = tmp_path / "py-prefix"
+    (prefix_with_checkout / "bin").mkdir(parents=True)
+    (prefix_with_checkout / "lib").mkdir(parents=True)
+    fake_py = prefix_with_checkout / "bin" / "python3"
+    fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    nested_checkout = prefix_with_checkout / "repo"
+    nested_checkout.mkdir()
+    args = ppc._bwrap_python_mounts(
+        [str(fake_py)], masked, [real_home], protected_paths=[nested_checkout])
+    ro_binds = [args[i + 1] for i in range(len(args) - 1)
+                if args[i] == "--ro-bind"]
+    assert str(prefix_with_checkout) not in ro_binds
+
+    # Case 2: prefix IS a checkout (contains .git and matches protected_paths).
+    checkout_venv = tmp_path / "repo-as-venv"
+    (checkout_venv / "bin").mkdir(parents=True)
+    (checkout_venv / ".git").mkdir()
+    (checkout_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    fake_py2 = checkout_venv / "bin" / "python"
+    fake_py2.write_text("#!/bin/sh\n", encoding="utf-8")
+    args2 = ppc._bwrap_python_mounts(
+        [str(fake_py2)], masked, [real_home], protected_paths=[checkout_venv])
+    ro_binds2 = [args2[i + 1] for i in range(len(args2) - 1)
+                 if args2[i] == "--ro-bind"]
+    assert str(checkout_venv) not in ro_binds2
+    assert str(fake_py2) not in ro_binds2
+
+    # Case 3: prefix contains real $HOME secrets (.ssh / .gitconfig) or is ~/.local.
+    secret_prefix = tmp_path / "home-like-prefix"
+    (secret_prefix / "bin").mkdir(parents=True)
+    (secret_prefix / "lib").mkdir(parents=True)
+    (secret_prefix / ".ssh").mkdir()
+    fake_py3 = secret_prefix / "bin" / "python3"
+    fake_py3.write_text("#!/bin/sh\n", encoding="utf-8")
+    args3 = ppc._bwrap_python_mounts(
+        [str(fake_py3)], masked, [real_home], protected_paths=[])
+    ro_binds3 = [args3[i + 1] for i in range(len(args3) - 1)
+                 if args3[i] == "--ro-bind"]
+    assert str(secret_prefix) not in ro_binds3
+
+    if (real_home / ".local" / "bin" / "python3.12").exists():
+        args4 = ppc._bwrap_python_mounts(
+            [str(real_home / ".local" / "bin" / "python3.12")],
+            masked, [real_home], protected_paths=[])
+        ro_binds4 = [args4[i + 1] for i in range(len(args4) - 1)
+                     if args4[i] == "--ro-bind"]
+        assert str(real_home) not in ro_binds4
+        assert str(real_home / ".local") not in ro_binds4
+
+
+def test_rehearsal_wheel_and_compat_probes_forward_caller_checkout_mask(
+        tmp_path: Path, monkeypatch):
+    """All three rehearsal probe run_isolated sites (wheel install, wheel
+    import smoke, compatibility probes) must pass the caller checkout in
+    hide_paths when it differs from the engine checkout."""
+    caller_repo = make_repo(tmp_path, name="caller-checkout")
+    sha = head_sha(caller_repo)
+    recorded_calls: list[tuple[list[str], tuple[Path, ...]]] = []
+
+    def fake_create_snapshot(repo, commit_sha, work_dir):
+        snap = Path(work_dir) / "snap"
+        (snap / "dist").mkdir(parents=True, exist_ok=True)
+        (snap / "dist" / "pedacito-0.0.0-py3-none-any.whl").write_bytes(b"")
+        return snap
+
+    def fake_run_isolated(argv, cwd, *, hide_paths=(), **kwargs):
+        recorded_calls.append(
+            (list(argv), tuple(Path(p).resolve() for p in hide_paths)))
+        return {"ok": True, "stdout": "0.0.0\n", "stderr": "", "blocked": False}
+
+    monkeypatch.setattr(ppc, "create_snapshot", fake_create_snapshot)
+    monkeypatch.setattr(ppc, "run_isolated", fake_run_isolated)
+    monkeypatch.setattr(ppc, "find_interpreters", lambda: [PY])
+
+    plan = {
+        "schema": ppc.ENGINE_SCHEMA,
+        "root": str(caller_repo),
+        "merge_sha": sha,
+        "blocked": False,
+        "pending_remote": [],
+        "notes": [],
+        "items": [
+            {"id": "wheel-smoke-isolated", "kind": "sandbox",
+             "required": True, "status": "ready"},
+            {"id": "compatibility-probes", "kind": "sandbox",
+             "required": True, "status": "ready"},
+        ],
+    }
+    opts = ppc.CheckOptions(probe=ppc.IsolationProbe("bwrap", []))
+    result = ppc.run_rehearsal(plan, caller_repo, opts)
+    assert result["ok"] is True
+    # Expect exactly 3 run_isolated calls: pip install, wheel import, compat probe.
+    assert len(recorded_calls) == 3
+    resolved_caller = caller_repo.resolve()
+    for argv, masks in recorded_calls:
+        assert resolved_caller in masks, f"missing caller checkout mask for {argv}"
 
 
 def test_selftest_blocks_when_isolation_is_unavailable():

@@ -617,17 +617,98 @@ def _under_hidden_prefix(path: Path) -> bool:
                for hidden in HIDDEN_DIRS)
 
 
+_SECRET_NAMES = frozenset({
+    ".git", ".ssh", ".gnupg", ".aws", ".kube",
+    ".gitconfig", ".netrc", ".pypirc", ".docker", ".npmrc",
+})
+_BROAD_HOME_SUBDIRS = frozenset({".local", ".config", ".cache"})
+
+
+def _protected_checkout_paths(extra: Sequence[str | Path] = ()) -> list[Path]:
+    """Checkout paths (engine checkout + caller checkouts) to keep isolated."""
+    paths: list[Path] = []
+    for raw in (Path(__file__).resolve().parent.parent, *extra):
+        try:
+            resolved = Path(raw).resolve()
+        except OSError:
+            continue
+        if resolved not in paths:
+            paths.append(resolved)
+    return paths
+
+
+def _validate_workdir_path(path: Path,
+                           *,
+                           protected_roots: Sequence[str | Path] = (),
+                           require_empty_if_exists: bool = False) -> str | None:
+    """Return an error reason if ``path`` is unsafe to bind as sandbox workdir.
+
+    Refuses symlinks, system directories, masked top-level roots (including
+    ``/var/tmp`` itself or any parent containing it), any path equal to,
+    inside, or containing real ``$HOME`` or a protected checkout, and
+    (when ``require_empty_if_exists`` is set) any pre-existing non-empty
+    directory or non-directory path.
+    """
+    if path.is_symlink():
+        return f"work dir {path} must not be a symlink"
+    try:
+        resolved = path.resolve()
+    except OSError as exc:
+        return f"work dir {path} cannot be resolved: {exc}"
+    if str(resolved) in _SYSTEM_DIRS:
+        return f"work dir {resolved} is a protected system directory"
+    masked_roots = [Path(d).resolve()
+                    for d in (*BWRAP_TMPFS_WRITABLE, *BWRAP_TMPFS_RO)
+                    if Path(d).exists()]
+    for root in masked_roots:
+        if resolved == root or resolved in root.parents:
+            return (f"work dir {resolved} equals or contains masked root "
+                    f"{root} and would expose host files")
+    for home in _host_homes():
+        if (resolved == home or home in resolved.parents
+                or resolved in home.parents):
+            return (f"work dir {resolved} overlaps real home directory {home} "
+                    "and would expose owner files")
+    for checkout in _protected_checkout_paths(protected_roots):
+        if (resolved == checkout or checkout in resolved.parents
+                or resolved in checkout.parents):
+            return (f"work dir {resolved} overlaps protected checkout "
+                    f"{checkout} and would expose checkout files")
+    if require_empty_if_exists and resolved.exists():
+        if not resolved.is_dir():
+            return f"work dir {resolved} exists and is not a directory"
+        try:
+            if any(resolved.iterdir()):
+                return (f"work dir {resolved} already exists and is not empty; "
+                        "pass a dedicated empty or new temp directory")
+        except OSError as exc:
+            return f"work dir {resolved} cannot be inspected: {exc}"
+    return None
+
+
 def resolve_workdir(preferred: str | Path | None = None,
                     notes: list[str] | None = None,
-                    prefix: str = "pedacito-prepush-") -> tuple[Path, bool]:
+                    prefix: str = "pedacito-prepush-",
+                    *,
+                    protected_roots: Sequence[str | Path] = ()
+                    ) -> tuple[Path, bool]:
     """Working directory for snapshots/sandboxes, outside hidden prefixes.
 
     Sandboxes hide ``HIDDEN_DIRS`` (tmpfs), so a work dir under one of them
-    would be unreachable inside the boundary. Returns ``(path, created)``;
-    engine-created directories must be removed by the caller when done.
+    would be unreachable inside the boundary. Explicit ``preferred`` paths
+    must be dedicated newly-created or empty directories that do not equal,
+    live inside, or contain real ``$HOME``, a protected checkout, or a masked
+    root such as ``/var/tmp``; unsafe or non-empty paths raise ``ValueError``.
+    Returns ``(path, created)``; engine-created directories must be removed by
+    the caller when done.
     """
     if preferred is not None:
         path = Path(preferred)
+        unsafe = _validate_workdir_path(
+            path, protected_roots=protected_roots,
+            require_empty_if_exists=True)
+        if unsafe:
+            raise ValueError(unsafe)
         if not _under_hidden_prefix(path):
             path.mkdir(parents=True, exist_ok=True)
             return path, False
@@ -777,10 +858,11 @@ def _bwrap_mask_dirs(workdir: Path,
 
 def _bwrap_python_mounts(executables: Sequence[str],
                          masked_paths: Sequence[Path],
-                         host_homes: Sequence[Path]) -> list[str]:
+                         host_homes: Sequence[Path],
+                         protected_paths: Sequence[Path] = ()) -> list[str]:
     """Minimal read-only binds and symlinks needed to execute the Python
     interpreter(s) across tmpfs-masked directories (venv, base prefix and
-    symlink chain only — never exposing real $HOME or the checkout).
+    symlink chain only — never exposing real $HOME secrets or any checkout).
     """
     ro_dirs: list[Path] = []
     ro_files: list[Path] = []
@@ -793,9 +875,30 @@ def _bwrap_python_mounts(executables: Sequence[str],
             return False
         if candidate in masked_paths or str(candidate) in _SYSTEM_DIRS:
             return False
-        if candidate in host_homes:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
             return False
-        if any(candidate in home.parents for home in host_homes):
+        if resolved in masked_paths or str(resolved) in _SYSTEM_DIRS:
+            return False
+        for home in host_homes:
+            if (candidate == home or candidate in home.parents
+                    or resolved == home or resolved in home.parents):
+                return False
+            if ((candidate.parent == home and candidate.name in _BROAD_HOME_SUBDIRS)
+                    or (resolved.parent == home
+                        and resolved.name in _BROAD_HOME_SUBDIRS)):
+                return False
+        for checkout in protected_paths:
+            if (candidate == checkout or candidate in checkout.parents
+                    or resolved == checkout or resolved in checkout.parents):
+                return False
+            if checkout in candidate.parents or checkout in resolved.parents:
+                if not (resolved / "pyvenv.cfg").is_file():
+                    return False
+        if any(part in _SECRET_NAMES for part in resolved.parts):
+            return False
+        if any((resolved / name).exists() for name in _SECRET_NAMES):
             return False
         return True
 
@@ -866,7 +969,9 @@ def _bwrap_python_mounts(executables: Sequence[str],
                     prefix = cur.parent.parent
                     if (prefix / "lib").is_dir() or (prefix / "pyvenv.cfg").is_file():
                         add_ro_dir(prefix)
-                if cur.is_file() and not _is_under_any(cur, ro_dirs):
+                if (cur.is_file() and not _is_under_any(cur, ro_dirs)
+                        and not _is_under_any(cur, protected_paths)
+                        and not any(part in _SECRET_NAMES for part in cur.parts)):
                     if cur not in ro_files:
                         ro_files.append(cur)
             break
@@ -910,7 +1015,13 @@ def isolated_argv(mechanism: str, argv: Sequence[str], *,
     ``unshare`` is rejected on Linux because ``--map-root-user`` retains
     ``CAP_SYS_ADMIN`` inside the user namespace.
     """
-    workdir_path = Path(workdir).resolve()
+    workdir_raw = Path(workdir)
+    unsafe = _validate_workdir_path(
+        workdir_raw, protected_roots=hide_paths,
+        require_empty_if_exists=False)
+    if unsafe:
+        raise ValueError(unsafe)
+    workdir_path = workdir_raw.resolve()
     workdir_str = str(workdir_path)
     wrapper = [sys.executable, "-c", _SANDBOX_WRAPPER_SRC,
                str(cpu_s), str(fsize_bytes), str(aspace_bytes),
@@ -921,6 +1032,7 @@ def isolated_argv(mechanism: str, argv: Sequence[str], *,
         # workdir bind, read-only remount of owner/host tmpfs masks, chdir.
         writable_masks, ro_masks = _bwrap_mask_dirs(workdir_path, hide_paths)
         all_masks = writable_masks + ro_masks
+        protected = _protected_checkout_paths(hide_paths)
         cmd = [
             "bwrap",
             "--unshare-all",
@@ -934,7 +1046,8 @@ def isolated_argv(mechanism: str, argv: Sequence[str], *,
         executables = [sys.executable]
         if argv:
             executables.append(str(argv[0]))
-        cmd += _bwrap_python_mounts(executables, all_masks, _host_homes())
+        cmd += _bwrap_python_mounts(
+            executables, all_masks, _host_homes(), protected_paths=protected)
         cmd += ["--bind", workdir_str, workdir_str]
         for hidden in ro_masks:
             if workdir_path != hidden:
@@ -1201,7 +1314,11 @@ def selftest(work_dir: str | Path | None = None,
             "required isolation unavailable: candidate execution would be "
             "blocked (fail-safe)")
         return outcome
-    sandbox, created = resolve_workdir(work_dir, prefix="pedacito-selftest-")
+    try:
+        sandbox, created = resolve_workdir(work_dir, prefix="pedacito-selftest-")
+    except ValueError as exc:
+        outcome["reasons"].append(f"unsafe work dir: {exc}")
+        return outcome
     sandbox_resolved = sandbox.resolve()
     token = hashlib.sha256(os.urandom(16)).hexdigest()
     canaries: list[tuple[str, Path]] = []
@@ -1790,7 +1907,8 @@ def check_refs(repo: str | Path, refs: Sequence[RefUpdate],
     }
     # Snapshots and sandboxes must live outside the sandbox-hidden prefixes.
     workdir, workdir_created = resolve_workdir(
-        options.work_dir, report["notes"], prefix="pedacito-prepush-")
+        options.work_dir, report["notes"], prefix="pedacito-prepush-",
+        protected_roots=(repo,))
     try:
         hits = misses = 0
         for ref in refs:
@@ -2065,7 +2183,8 @@ def run_rehearsal(plan: Mapping[str, Any], root: str | Path,
     ok = not plan.get("blocked", False)
     snapshot: Path | None = None
     workdir, workdir_created = resolve_workdir(
-        options.work_dir, prefix="pedacito-rehearse-")
+        options.work_dir, prefix="pedacito-rehearse-",
+        protected_roots=(root,))
     merge_sha = plan.get("merge_sha")
     try:
         if merge_sha and commit_exists(root, merge_sha):
@@ -2100,9 +2219,11 @@ def run_rehearsal(plan: Mapping[str, Any], root: str | Path,
                                "detail": "no snapshot of the merge SHA"}
                 elif item["id"] == "compatibility-probes":
                     outcome = _run_compatibility_probes(snapshot, probe,
-                                                        options, workdir)
+                                                        options, workdir,
+                                                        hide_paths=(root,))
                 elif item["id"] == "wheel-smoke-isolated":
-                    outcome = _run_wheel_smoke(snapshot, workdir, probe, options)
+                    outcome = _run_wheel_smoke(snapshot, workdir, probe, options,
+                                               hide_paths=(root,))
                 else:
                     argv = _expand_argv(item.get("argv", []), snapshot)
                     env = scrubbed_env(workdir / "sandbox-env")
@@ -2142,7 +2263,8 @@ def _expand_argv(argv: Sequence[str], snapshot: Path) -> list[str]:
 
 
 def _run_wheel_smoke(snapshot: Path, workdir: Path, probe: IsolationProbe,
-                     options: CheckOptions) -> dict[str, Any]:
+                     options: CheckOptions,
+                     *, hide_paths: Sequence[str | Path] = ()) -> dict[str, Any]:
     """Install the freshly built wheel into an isolated target (no deps, no
     network) and prove the installed package imports outside the checkout."""
     wheels = sorted((snapshot / "dist").glob("*.whl")) if (snapshot / "dist").is_dir() else []
@@ -2154,7 +2276,8 @@ def _run_wheel_smoke(snapshot: Path, workdir: Path, probe: IsolationProbe,
         [sys.executable, "-m", "pip", "install", "--no-deps", "--quiet",
          "--target", str(target), str(wheels[0])],
         workdir, workdir=workdir, timeout_s=options.timeout_s,
-        env=scrubbed_env(workdir / "sandbox-env"), probe=probe)
+        env=scrubbed_env(workdir / "sandbox-env"), probe=probe,
+        hide_paths=hide_paths)
     if not install["ok"]:
         return install
     smoke = run_isolated(
@@ -2163,14 +2286,16 @@ def _run_wheel_smoke(snapshot: Path, workdir: Path, probe: IsolationProbe,
         workdir, workdir=workdir, timeout_s=60,
         env=scrubbed_env(workdir / "sandbox-env",
                          extra={"PYTHONPATH": str(target)}),
-        probe=probe)
+        probe=probe, hide_paths=hide_paths)
     smoke["wheel"] = wheels[0].name
     return smoke
 
 
 def _run_compatibility_probes(snapshot: Path, probe: IsolationProbe,
                               options: CheckOptions,
-                              workdir: Path) -> dict[str, Any]:
+                              workdir: Path,
+                              *, hide_paths: Sequence[str | Path] = ()
+                              ) -> dict[str, Any]:
     """Tiny import probe on each available supported interpreter.
 
     The scrubbed sandbox environment lives under ``workdir`` (never inside
@@ -2185,7 +2310,7 @@ def _run_compatibility_probes(snapshot: Path, probe: IsolationProbe,
         argv = [interpreter, "-c", probe_code % str(snapshot)]
         outcome = run_isolated(argv, snapshot, workdir=workdir, timeout_s=60,
                                env=scrubbed_env(workdir / "sandbox-env"),
-                               probe=probe)
+                               probe=probe, hide_paths=hide_paths)
         outcome["interpreter"] = interpreter
         results.append(sanitize_result(outcome))
         ok = ok and outcome["ok"]
@@ -2369,8 +2494,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.plan_only:
             report = {"schema": ENGINE_SCHEMA, "plan": plan}
         else:
-            report = {"schema": ENGINE_SCHEMA, "plan": plan,
-                      "run": run_rehearsal(plan, args.root, options)}
+            try:
+                report = {"schema": ENGINE_SCHEMA, "plan": plan,
+                          "run": run_rehearsal(plan, args.root, options)}
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
         if args.json:
             print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
         else:
@@ -2412,7 +2541,11 @@ def main(argv: list[str] | None = None) -> int:
             cache_dir=args.cache_dir, work_dir=args.work_dir,
             inventory=inventory, integration_base=args.integration_base,
             skip_candidate=args.skip_candidate)
-        report = check_refs(args.root, refs, options)
+        try:
+            report = check_refs(args.root, refs, options)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         if args.json:
             print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
         else:
