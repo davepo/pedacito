@@ -858,18 +858,27 @@ def _bwrap_mask_dirs(workdir: Path,
 
 def _dir_contains_secret(root: Path, *, max_dirs: int = 10000) -> bool:
     """Return True if ``root`` or any nested subdirectory contains a secret
-    entry (or exceeds ``max_dirs``, failing closed). Does not follow symlinks.
+    entry, encounters a traversal error, or exceeds ``max_dirs`` (failing
+    closed). Does not follow symlinks.
     """
     visited = 0
-    for _cur, dirnames, filenames in os.walk(root, followlinks=False):
+    failed = False
+
+    def _on_error(_exc: OSError) -> None:
+        nonlocal failed
+        failed = True
+
+    for _cur, dirnames, filenames in os.walk(
+            root, followlinks=False, onerror=_on_error):
+        if failed:
+            return True
         if (any(name in _SECRET_NAMES for name in dirnames)
                 or any(name in _SECRET_NAMES for name in filenames)):
             return True
-        dirnames[:] = [d for d in dirnames if d != "__pycache__"]
         visited += 1
         if visited > max_dirs:
             return True
-    return False
+    return failed
 
 
 def _bwrap_python_mounts(executables: Sequence[str],
