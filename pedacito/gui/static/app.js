@@ -25,7 +25,7 @@ import { WorkspaceFilesView, openFileViewer } from './views/file_viewer.js';
 import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from './views/runner_drawer.js';
 import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, openThemeManagerModal, restoreThemeSnapshot, showThemeConflictDialog, snapshotThemeState, toHighContrast } from './views/themes.js';
 import { Term, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, openSkillsDialog, organizeProfiles, paintImageGenProfiles, promptDialog, renameThread, restoreDialog, securityPreflight, setTitleAttention, stopGuiServer, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
-import { LAYOUT_MINS, LiveStreamDrawer, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer, useForceStopReady } from './views/workspace.js';
+import { LAYOUT_MINS, LiveStreamDrawer, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, deliverSteer, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, pendingSubmitSignature, reconcileMessages, retrySteer, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer, useForceStopReady } from './views/workspace.js';
 
 import { openDiagnostics } from './views/diagnostics.js';
 
@@ -1588,79 +1588,6 @@ function handleSideCommand(rawText) {
 let sendSeq = 0;
 let sendInFlight = null;
 let pendingSubmit = null;
-
-function pendingSubmitSignature(capturedScope, capturedRev, forceAuto, body) {
-  const sigAttachments = (body.attachments || []).map((a) => (
-    a && a.kind === 'image'
-      ? { kind: a.kind, name: a.name, mime: a.mime, bytes: a.bytes, b64Len: (a.data_b64 || '').length, b64Head: (a.data_b64 || '').slice(0, 64) }
-      : a
-  ));
-  return JSON.stringify({
-    scope: scopeKey(capturedScope),
-    rev: capturedRev,
-    forceAuto: !!forceAuto,
-    body: Object.assign({}, body, { attachments: sigAttachments }),
-  });
-}
-
-function deliverSteer(text) {
-  if (!text || S.ui.steeringBusy) return Promise.resolve(false);
-  const capturedScope = currentScope();
-  const capturedEpoch = RT.sessionEpoch;
-  const capturedRev = RT.composerRev;
-  S.ui.steeringBusy = true;
-  emit();
-  return (composerControl('steer', { text }) || PDC.api('/api/steer', { text: text })).then((r) => {
-    if (r && r.ok) {
-      if (RT.sessionEpoch === capturedEpoch && RT.composerRev === capturedRev) {
-        clearScopedDraft(capturedScope);
-        S.drafts[S.mode] = '';
-        if (inputEl) inputEl.value = '';
-      }
-      S.ui.steerFailure = null;
-      PDC.toast(r.detail || PDC.t('gui.composer.steer_delivered', null, 'Steering note delivered.'));
-      return true;
-    }
-    const detail = (r && r.detail) || PDC.t('gui.composer.steer_failed', null, 'Steering note was not delivered.');
-    S.ui.steerFailure = {
-      text: text,
-      detail: detail,
-      jobEnded: !(S.status && S.status.job),
-      epoch: RT.sessionEpoch,
-    };
-    PDC.toast(detail, true);
-    return false;
-  }, () => {
-    const detail = PDC.t('errors.connection_failed', null, 'Could not reach the server.');
-    S.ui.steerFailure = {
-      text: text,
-      detail: detail,
-      jobEnded: !(S.status && S.status.job),
-      epoch: RT.sessionEpoch,
-    };
-    PDC.toast(detail, true);
-    return false;
-  }).finally(() => {
-    S.ui.steeringBusy = false;
-    emit();
-  });
-}
-
-function retrySteer() {
-  const f = S.ui.steerFailure;
-  const note = (f && f.text) || (S.drafts[S.mode] || '').trim();
-  if (!note) { S.ui.steerFailure = null; emit(); return; }
-  S.drafts[S.mode] = note;
-  if (inputEl) inputEl.value = note;
-  const j = S.status && S.status.job;
-  if (j && j.kind === 'task' && S.status.allow_steering) {
-    deliverSteer(note);
-  } else {
-    S.ui.steerFailure = null;
-    emit();
-    send();
-  }
-}
 
 async function send(forceAuto) {
   if (RT.pendingNewThreadPromise) {
@@ -3469,4 +3396,4 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
 }
 
 
-export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, rememberComposerSelection, resolveTerminalStatus, restoreComposerEditor, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, selectComposerMode, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft, writeUpdateDismissed };
+export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, rememberComposerSelection, resolveTerminalStatus, restoreComposerEditor, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, scopeKey, selectComposerMode, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft, writeUpdateDismissed };

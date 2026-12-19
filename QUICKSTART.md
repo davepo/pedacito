@@ -1432,6 +1432,7 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito autopsy --last PROJ` | Classify why the last run failed, from its recorded typed events (read-only, no model call; `--json` for scripts) |
 | `pedacito debug-report [PROJ]` | Write a standardized, redacted debug report to share by hand (`--run ID`, `--out FILE`, `--no-model`, `--json`); nothing is uploaded. The GUI shows it under Project ▾ → Debug Report… |
 | `pedacito tools PROJ [--task "..."] [--allow-tool NAME]` | Show which tools the model is offered for a task, the reason each is on or off, and its permission; `--allow-tool` restores one pruned tool for that task only |
+| `pedacito evidence impact\|failure\|completion\|recipes` | Bounded cited evidence over `pedacito/evidence-v1`: change impact, failure extraction, completion checks, and selectable read-only evidence recipes (offline, `--json`) |
 | `pedacito prompt --explain --last PROJ` | Show the last run's prompt budget and provenance (section order, token counts, counting method, hashes, dispositions). `--compare RUN_ID` diffs ids/hashes/counts only; never prompt text |
 | `pedacito restore PROJ` | Undo the last write |
 | `pedacito recover list [PROJ]` | Show unfinished task journals by UUID. `recover rollback ID PROJ` previews a safely bound rollback; add `--apply` to perform it |

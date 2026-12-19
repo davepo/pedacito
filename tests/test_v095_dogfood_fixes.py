@@ -10,11 +10,13 @@ import sys
 import threading
 import time
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+from pedacito.local_server import LocalHTTPServer
 
 
 # --------------------------------------------------------------------------- #
@@ -341,7 +343,7 @@ def test_protect_config_calibrate_saves_model_card_and_blocks_direct(tmp_path):
             self.end_headers()
             self.wfile.write(body)
 
-    srv = HTTPServer(("127.0.0.1", 0), _MockLLM)
+    srv = LocalHTTPServer(("127.0.0.1", 0), _MockLLM)
     port = srv.server_address[1]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
