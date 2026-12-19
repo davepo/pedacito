@@ -426,10 +426,44 @@ def _is_call_to(node: ast.AST, names: set[str]) -> bool:
     return leaf in names or dotted in names
 
 
+def _is_skip_marker(node: ast.AST) -> bool:
+    """True only for an actual pytest skip/skipif/xfail marker node."""
+    for sub in ast.walk(node):
+        target: ast.AST | None = None
+        if isinstance(sub, ast.Call):
+            target = sub.func
+        elif isinstance(sub, ast.Attribute):
+            target = sub
+        if target is None:
+            continue
+        parts = _dotted_name(target).split(".")
+        if len(parts) >= 2 and parts[-2] == "mark" and parts[-1] in {
+                "skip", "skipif", "xfail"}:
+            return True
+    return False
+
+
 def _decorator_has_skip(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    for dec in func.decorator_list:
-        text = ast.unparse(dec) if hasattr(ast, "unparse") else ast.dump(dec)
-        if "skip" in text or "skipif" in text or "pytestmark" in text:
+    return any(_is_skip_marker(dec) for dec in func.decorator_list)
+
+
+def _module_has_skip_marker(tree: ast.AST) -> bool:
+    """Module-level ``pytestmark = pytest.mark.skip/skipif/xfail(...)``."""
+    if not isinstance(tree, ast.Module):
+        return False
+    for node in tree.body:
+        value: ast.AST | None = None
+        targets: list[ast.AST] = []
+        if isinstance(node, ast.Assign):
+            targets = list(node.targets)
+            value = node.value
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+            value = node.value
+        if value is None:
+            continue
+        if any(isinstance(t, ast.Name) and t.id == "pytestmark"
+               for t in targets) and _is_skip_marker(value):
             return True
     return False
 
@@ -450,6 +484,8 @@ def _function_guard_text(func: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
 def _has_capability_guard(
     func: ast.FunctionDef | ast.AsyncFunctionDef,
     kind: str = "any",
+    *,
+    module_skip: bool = False,
 ) -> bool:
     """True when the test body/decorators guard the given capability.
 
@@ -458,7 +494,7 @@ def _has_capability_guard(
     vice versa; each capability class requires its own token.
     """
     guard_text = _function_guard_text(func)
-    if _decorator_has_skip(func):
+    if module_skip or _decorator_has_skip(func):
         return True
     if kind == "isolated":
         return any(token in guard_text for token in (
@@ -583,39 +619,76 @@ def _assert_checks_empty_root(node: ast.Assert, root_vars: set[str]) -> bool:
             left = sub.left
             if isinstance(left, ast.UnaryOp) and isinstance(left.op, ast.Not):
                 left = left.operand
-            if isinstance(left, ast.Call):
-                if _is_whole_root_listing(left) and _expr_uses_path_var(
-                        left, root_vars):
-                    return True
+            if isinstance(left, ast.Call) and _is_whole_root_listing(left) \
+                    and _expr_uses_path_var(left, root_vars):
+                return True
         if isinstance(sub, ast.Call):
-            dotted = _dotted_name(sub.func)
-            leaf = dotted.rsplit(".", 1)[-1]
+            leaf = _dotted_name(sub.func).rsplit(".", 1)[-1]
+            if leaf == "exists" and not sub.args:
+                if not _expr_uses_path_var(sub.func, root_vars):
+                    continue
+                if any(
+                    isinstance(anc, ast.UnaryOp)
+                    and isinstance(anc.op, ast.Not)
+                    and sub in ast.walk(anc.operand)
+                    for anc in ast.walk(node.test)
+                ):
+                    return True
             if leaf in ("list", "any", "sorted", "set") and sub.args:
-                inner = sub.args[0]
-                for call in ast.walk(inner):
+                for call in ast.walk(sub.args[0]):
                     if isinstance(call, ast.Call) and _is_whole_root_listing(call):
                         if _expr_uses_path_var(call, root_vars):
                             return True
-        if isinstance(sub, ast.Attribute) and sub.attr == "exists":
-            if _expr_uses_path_var(sub, root_vars):
-                # Only flag a negated exists check.
-                parent_negated = False
-                for anc in ast.walk(node.test):
-                    if isinstance(anc, ast.UnaryOp) and isinstance(anc.op, ast.Not):
-                        if anc.operand is sub or (isinstance(anc.operand, ast.Compare)
-                                                  and sub in list(ast.walk(anc.operand))):
-                            parent_negated = True
-                if parent_negated:
-                    return True
+    return False
+
+
+def _is_user_file_path_expr(expr: ast.AST, file_paths: set[str]) -> bool:
+    if isinstance(expr, ast.Name) and expr.id in file_paths:
+        return True
+    if isinstance(expr, ast.Attribute):
+        if expr.attr == "USER_CONFIG":
+            return True
+        if expr.attr == "parent":
+            return False
+        if expr.attr == "resolve":
+            return _is_user_file_path_expr(expr.value, file_paths)
+    if isinstance(expr, ast.Call):
+        leaf = _dotted_name(expr.func).rsplit(".", 1)[-1]
+        if leaf == "_path" or leaf.endswith("config_path"):
+            return True
+        if leaf in {"Path", "PurePath", "expanduser", "resolve"} and expr.args:
+            return _is_user_file_path_expr(expr.args[0], file_paths)
+    return False
+
+
+def _is_user_root_dir_expr(expr: ast.AST, dir_names: set[str],
+                           file_paths: set[str]) -> bool:
+    dir_roots = {
+        "USER_STATE_DIR", "APPDATA", "LOCALAPPDATA", "HOME", "USERPROFILE",
+    }
+    if isinstance(expr, ast.Name) and expr.id in dir_names:
+        return True
+    if isinstance(expr, ast.Attribute):
+        if expr.attr in dir_roots:
+            return True
+        if expr.attr == "parent":
+            return _is_user_file_path_expr(expr.value, file_paths)
+        if expr.attr == "resolve":
+            return _is_user_root_dir_expr(expr.value, dir_names, file_paths)
+    if isinstance(expr, ast.Call):
+        leaf = _dotted_name(expr.func).rsplit(".", 1)[-1]
+        if leaf in {"Path", "PurePath", "expanduser", "resolve"} and expr.args:
+            return _is_user_root_dir_expr(
+                expr.args[0], dir_names, file_paths)
+        if leaf in {"_path_dir", "user_state_dir", "user_config_dir"}:
+            return True
     return False
 
 
 def _root_vars_for_function(func: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
-    roots = {
-        "USER_CONFIG", "USER_STATE_DIR", "APPDATA", "LOCALAPPDATA",
-        "HOME", "USERPROFILE",
-    }
-    names: set[str] = set()
+    """Names that refer to a user-config/state directory (not a file path)."""
+    dir_names: set[str] = set()
+    file_paths: set[str] = set()
     changed = True
     while changed:
         changed = False
@@ -623,21 +696,19 @@ def _root_vars_for_function(func: ast.FunctionDef | ast.AsyncFunctionDef) -> set
             if not isinstance(node, ast.Assign):
                 continue
             value = node.value
-            suspicious = False
-            for sub in ast.walk(value):
-                if isinstance(sub, ast.Attribute) and sub.attr in roots:
-                    suspicious = True
-                if isinstance(sub, ast.Name) and sub.id in roots | names:
-                    suspicious = True
-                if isinstance(sub, ast.Call) and _dotted_name(sub.func).endswith(
-                        ("_path", "_path_dir")):
-                    suspicious = True
-            if suspicious:
-                for target in node.targets:
-                    if isinstance(target, ast.Name) and target.id not in names:
-                        names.add(target.id)
-                        changed = True
-    return names
+            suspicious_dir = _is_user_root_dir_expr(
+                value, dir_names, file_paths)
+            suspicious_file = _is_user_file_path_expr(value, file_paths)
+            for target in node.targets:
+                if not isinstance(target, ast.Name):
+                    continue
+                if suspicious_dir and target.id not in dir_names:
+                    dir_names.add(target.id)
+                    changed = True
+                if suspicious_file and target.id not in file_paths:
+                    file_paths.add(target.id)
+                    changed = True
+    return dir_names
 
 
 def _line_of(node: ast.AST) -> int:
@@ -658,10 +729,23 @@ def _portability_findings_for_tree(
             "message": message,
         })
 
+    module_skip = _module_has_skip_marker(tree)
     module_autouse: set[str] = set()
     for node in tree.body if isinstance(tree, ast.Module) else []:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))                 and _is_autouse_fixture(node):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                and _is_autouse_fixture(node):
             module_autouse.add(node.name)
+    class_autouse: dict[int, set[str]] = {}
+    parents: dict[int, ast.AST] = {}
+    for parent_node in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent_node):
+            parents[id(child)] = parent_node
+        if isinstance(parent_node, ast.ClassDef):
+            class_autouse[id(parent_node)] = {
+                stmt.name for stmt in parent_node.body
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and _is_autouse_fixture(stmt)
+            }
 
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -669,9 +753,12 @@ def _portability_findings_for_tree(
         if not node.name.startswith("test_"):
             continue
         guarded = {
-            "isolated": _has_capability_guard(node, "isolated"),
-            "fork": _has_capability_guard(node, "fork"),
-            "posix_mode": _has_capability_guard(node, "posix_mode"),
+            "isolated": _has_capability_guard(
+                node, "isolated", module_skip=module_skip),
+            "fork": _has_capability_guard(
+                node, "fork", module_skip=module_skip),
+            "posix_mode": _has_capability_guard(
+                node, "posix_mode", module_skip=module_skip),
         }
         monkeypatched_backend = any(
             isinstance(sub, ast.Call)
@@ -726,16 +813,22 @@ def _portability_findings_for_tree(
                         "missing-capability-guard", sub,
                         f"{node.name}: asserts POSIX permission bits without "
                         "an os.name/skipif guard")
-        # 2. Parametrization shadowing an autouse reset fixture.
+        # 2. Parametrization shadowing an autouse reset fixture (module or
+        # enclosing class scope).
+        autouse_here = set(module_autouse)
+        scope_node: ast.AST | None = node
+        while id(scope_node) in parents:
+            scope_node = parents[id(scope_node)]
+            if isinstance(scope_node, ast.ClassDef):
+                autouse_here |= class_autouse.get(id(scope_node), set())
+                break
         for dec in node.decorator_list:
             for pname in _collect_param_names(dec):
-                if pname in module_autouse:
+                if pname in autouse_here:
                     add(
                         "parametrize-shadows-autouse", dec,
                         f"{node.name}: parametrize arg {pname!r} shadows "
                         "an autouse fixture reset")
-        # Module-level fixtures can also shadow if test takes same parameter?
-        # covered by module_autouse collection.
         # 3. Raw/shell-quoted str(Path) assertions.
         if normalize_path(rel) not in _PATH_ASSERT_ALLOWLIST:
             path_vars = _path_vars_for_function(node)

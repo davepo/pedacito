@@ -266,12 +266,12 @@ def test_transient_replacement_failure_retries_and_persistent_fails_closed(
             raise exc
         return real_replace(src, dst)
 
-    monkeypatch.setattr(fileio, "_OS_REPLACE_DELAYS", (0.0, 0.0, 0.0))
-    monkeypatch.setattr(os, "replace", flaky_replace)
-    ok, msg = memory.remember(root, "fact: transient replace survives")
+    with monkeypatch.context() as mp:
+        mp.setattr(fileio, "_OS_REPLACE_DELAYS", (0.0, 0.0, 0.0))
+        mp.setattr(os, "replace", flaky_replace)
+        ok, msg = memory.remember(root, "fact: transient replace survives")
     assert ok, msg
     assert calls["n"] >= 3
-    monkeypatch.undo()
     assert any("transient replace survives" in e[2]
                for e in memory.entries(root))
     assert any("transient replace survives" in r["text"]
@@ -289,10 +289,10 @@ def test_transient_replacement_failure_retries_and_persistent_fails_closed(
         exc.winerror = 32  # type: ignore[attr-defined]
         raise exc
 
-    monkeypatch.setattr(os, "replace", failing_replace)
-    with pytest.raises(PermissionError):
-        memory.remember(root, "fact: must never land")
-    monkeypatch.undo()
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", failing_replace)
+        with pytest.raises(PermissionError):
+            memory.remember(root, "fact: must never land")
     assert memory_file.read_bytes() == before_memory
     assert records_file.read_bytes() == before_records
     assert not any("must never land" in e[2] for e in memory.entries(root))
@@ -312,12 +312,12 @@ def test_memory_validation_retries_transient_windows_resolve_error(
             raise exc
         return real_resolve(self, *args, **kwargs)
 
-    monkeypatch.setattr(fileio, "_OS_REPLACE_DELAYS", (0.0, 0.0, 0.0))
-    monkeypatch.setattr(Path, "resolve", flaky_resolve)
-    ok, msg = memory.remember(root, "fact: validation retry survives")
+    with monkeypatch.context() as mp:
+        mp.setattr(fileio, "_OS_REPLACE_DELAYS", (0.0, 0.0, 0.0))
+        mp.setattr(Path, "resolve", flaky_resolve)
+        ok, msg = memory.remember(root, "fact: validation retry survives")
     assert ok, msg
     assert attempts["n"] == 2
-    monkeypatch.undo()
     assert any("validation retry survives" in e[2]
                for e in memory.entries(root))
 

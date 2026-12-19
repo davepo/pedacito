@@ -46,6 +46,7 @@ import datetime
 import fnmatch
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -133,9 +134,9 @@ def _project_write_lock(root):
     if root is None:
         return nullcontext()
     try:
-        key = str(Path(str(root)).expanduser().absolute())
+        key = os.path.normcase(str(Path(str(root)).expanduser().absolute()))
     except (TypeError, ValueError, OSError):
-        key = str(root)
+        key = os.path.normcase(str(root))
     with _PROJECT_LOCKS_GUARD:
         lock = _PROJECT_LOCKS.get(key)
         if lock is None:

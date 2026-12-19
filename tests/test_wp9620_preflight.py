@@ -8,6 +8,7 @@ assumptions with APPDATA/LOCALAPPDATA fixtures).
 """
 from __future__ import annotations
 
+import itertools
 import json
 import subprocess
 import sys
@@ -22,8 +23,11 @@ import ci_preflight  # noqa: E402
 from tests.helpers import wp9620_budgets as budgets  # noqa: E402
 
 
+_FIXTURE_SEQ = itertools.count()
+
+
 def _write_fixture(tmp_path: Path, source: str, name: str = "test_fixture.py") -> Path:
-    root = tmp_path / f"case_{abs(hash(source)) % 100000}"
+    root = tmp_path / f"case_{next(_FIXTURE_SEQ)}"
     path = root / "tests" / name
     path.parent.mkdir(parents=True)
     path.write_text(source, encoding="utf-8")
@@ -47,9 +51,9 @@ def test_existing_suite_has_zero_portability_false_positives():
     assert report["checked_files"] >= 600
 
 
-def test_paired_capability_guard_fixtures():
+def test_paired_capability_guard_fixtures(tmp_path):
     broken = _write_fixture(
-        tmp_path := Path(__import__("tempfile").mkdtemp()),
+        tmp_path,
         "from pedacito import isolation\n"
         "def test_iso(tmp_path):\n"
         "    iso = isolation.create_isolated_environment(\n"
@@ -86,9 +90,9 @@ def test_paired_capability_guard_fixtures():
     assert "missing-capability-guard" in _rules(fork_broken)
 
 
-def test_paired_posix_mode_guard_fixture():
+def test_paired_posix_mode_guard_fixture(tmp_path):
     broken = _write_fixture(
-        Path(__import__("tempfile").mkdtemp()),
+        tmp_path,
         "import os, stat\n"
         "def test_mode(tmp_path):\n"
         "    p = tmp_path / 'config.toml'\n"
@@ -97,7 +101,7 @@ def test_paired_posix_mode_guard_fixture():
     )
     assert "missing-capability-guard" in _rules(broken)
     fixed = _write_fixture(
-        Path(__import__("tempfile").mkdtemp()),
+        tmp_path,
         "import os, stat\n"
         "def test_mode(tmp_path):\n"
         "    p = tmp_path / 'config.toml'\n"
@@ -108,9 +112,9 @@ def test_paired_posix_mode_guard_fixture():
     assert "missing-capability-guard" not in _rules(fixed)
 
 
-def test_paired_parametrize_shadows_autouse_fixture():
+def test_paired_parametrize_shadows_autouse_fixture(tmp_path):
     broken = _write_fixture(
-        Path(__import__("tempfile").mkdtemp()),
+        tmp_path,
         "import pytest\n"
         "@pytest.fixture(autouse=True)\n"
         "def isolated(monkeypatch):\n"
@@ -121,7 +125,7 @@ def test_paired_parametrize_shadows_autouse_fixture():
     )
     assert "parametrize-shadows-autouse" in _rules(broken)
     fixed = _write_fixture(
-        Path(__import__("tempfile").mkdtemp()),
+        tmp_path,
         "import pytest\n"
         "@pytest.fixture(autouse=True)\n"
         "def _isolate(monkeypatch):\n"
@@ -133,9 +137,9 @@ def test_paired_parametrize_shadows_autouse_fixture():
     assert "parametrize-shadows-autouse" not in _rules(fixed)
 
 
-def test_paired_raw_and_shell_quoted_path_assertions():
+def test_paired_raw_and_shell_quoted_path_assertions(tmp_path):
     broken = _write_fixture(
-        Path(__import__("tempfile").mkdtemp()),
+        tmp_path,
         "import shlex\n"
         "def test_report(tmp_path):\n"
         "    config = tmp_path / 'user.toml'\n"
@@ -146,7 +150,7 @@ def test_paired_raw_and_shell_quoted_path_assertions():
     )
     assert "raw-path-assertion" in _rules(broken)
     fixed = _write_fixture(
-        Path(__import__("tempfile").mkdtemp()),
+        tmp_path,
         "import shlex\n"
         "def test_report(tmp_path):\n"
         "    config = tmp_path / 'user.toml'\n"
@@ -158,9 +162,9 @@ def test_paired_raw_and_shell_quoted_path_assertions():
     assert "raw-path-assertion" not in _rules(fixed)
 
 
-def test_paired_empty_root_assumption_fixture():
+def test_paired_empty_root_assumption_fixture(tmp_path):
     broken = _write_fixture(
-        Path(__import__("tempfile").mkdtemp()),
+        tmp_path,
         "from pedacito import modelcard\n"
         "def test_bounded():\n"
         "    card_dir = modelcard._path().parent\n"
@@ -168,7 +172,7 @@ def test_paired_empty_root_assumption_fixture():
     )
     assert "empty-root-assumption" in _rules(broken)
     fixed = _write_fixture(
-        Path(__import__("tempfile").mkdtemp()),
+        tmp_path,
         "from pedacito import modelcard\n"
         "def test_bounded():\n"
         "    card_path = modelcard._path()\n"
@@ -186,6 +190,7 @@ def test_actual_v095_windows_controls_are_caught_and_fixed_copies_clean(tmp_path
     try:
         parent = subprocess.check_output(
             ["git", "rev-parse", "a470de5^"], cwd=str(REPO), text=True,
+            encoding="utf-8", errors="replace",
             stderr=subprocess.DEVNULL).strip()
     except (OSError, subprocess.CalledProcessError):
         pytest.skip("git history unavailable")
@@ -198,7 +203,8 @@ def test_actual_v095_windows_controls_are_caught_and_fixed_copies_clean(tmp_path
     root = tmp_path / "historical"
     for rel, rule in expected.items():
         text = subprocess.check_output(
-            ["git", "show", f"{parent}:{rel}"], cwd=str(REPO), text=True)
+            ["git", "show", f"{parent}:{rel}"], cwd=str(REPO), text=True,
+            encoding="utf-8", errors="replace")
         path = root / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
@@ -206,6 +212,95 @@ def test_actual_v095_windows_controls_are_caught_and_fixed_copies_clean(tmp_path
         assert rule in {f["rule"] for f in report["findings"]}, (rel, report)
     fixed = ci_preflight.check_portability(REPO, paths=list(expected))
     assert fixed["ok"], fixed["errors"]
+
+
+def test_parametrize_named_skip_does_not_bypass_capability_guard(tmp_path):
+    broken = _write_fixture(
+        tmp_path,
+        "import pytest\n"
+        "from pedacito import isolation\n"
+        "@pytest.mark.parametrize('skip_cache', [True])\n"
+        "def test_iso(tmp_path, skip_cache):\n"
+        "    iso = isolation.create_isolated_environment(\n"
+        "        project_roots=[tmp_path], env={})\n"
+        "    assert iso\n",
+    )
+    assert "missing-capability-guard" in _rules(broken)
+    skipped = _write_fixture(
+        tmp_path,
+        "import pytest\n"
+        "from pedacito import isolation\n"
+        "@pytest.mark.skipif(not hasattr(__import__('os'), 'fork'),\n"
+        "                    reason='needs fork')\n"
+        "def test_broker():\n"
+        "    broker = isolation._OwnerBroker(())\n"
+        "    assert broker is not None\n",
+    )
+    assert "missing-capability-guard" not in _rules(skipped)
+
+
+def test_module_pytestmark_skip_guards_capability_call(tmp_path):
+    root = _write_fixture(
+        tmp_path,
+        "import pytest\n"
+        "from pedacito import isolation\n"
+        "pytestmark = pytest.mark.skipif(\n"
+        "    not hasattr(__import__('os'), 'fork'), reason='needs fork')\n"
+        "def test_broker():\n"
+        "    broker = isolation._OwnerBroker(())\n"
+        "    assert broker is not None\n",
+    )
+    assert "missing-capability-guard" not in _rules(root)
+
+
+def test_class_scoped_autouse_fixture_shadowing(tmp_path):
+    broken = _write_fixture(
+        tmp_path,
+        "import pytest\n"
+        "class TestGroup:\n"
+        "    @pytest.fixture(autouse=True)\n"
+        "    def reset(self):\n"
+        "        yield\n"
+        "    @pytest.mark.parametrize('reset', [1, 2])\n"
+        "    def test_case(self, reset):\n"
+        "        assert reset\n",
+    )
+    assert "parametrize-shadows-autouse" in _rules(broken)
+    fixed = _write_fixture(
+        tmp_path,
+        "import pytest\n"
+        "class TestGroup:\n"
+        "    @pytest.fixture(autouse=True)\n"
+        "    def _reset(self):\n"
+        "        yield\n"
+        "    @pytest.mark.parametrize('reset', [1, 2])\n"
+        "    def test_case(self, reset):\n"
+        "        assert reset\n",
+    )
+    assert "parametrize-shadows-autouse" not in _rules(fixed)
+
+
+def test_empty_root_negated_exists_alone_is_caught(tmp_path):
+    broken = _write_fixture(
+        tmp_path,
+        "from pedacito import modelcard\n"
+        "def test_bounded():\n"
+        "    card_dir = modelcard._path().parent\n"
+        "    assert not card_dir.exists()\n",
+    )
+    assert "empty-root-assumption" in _rules(broken)
+    fixed = _write_fixture(
+        tmp_path,
+        "from pedacito import modelcard\n"
+        "def test_bounded():\n"
+        "    card_path = modelcard._path()\n"
+        "    assert not card_path.exists()\n"
+        "    card_dir = card_path.parent\n"
+        "    before = set(card_dir.rglob('*')) if card_dir.exists() else set()\n"
+        "    after = set(card_dir.rglob('*')) if card_dir.exists() else set()\n"
+        "    assert after == before\n",
+    )
+    assert "empty-root-assumption" not in _rules(fixed)
 
 
 # ---------------------------------------------------------------------------
@@ -289,9 +384,14 @@ def _merge_changed_files() -> list[str]:
     try:
         text = subprocess.check_output(
             ["git", "diff", "--name-only", "6f707d0^1", "6f707d0"],
-            cwd=str(REPO), text=True, stderr=subprocess.DEVNULL)
+            cwd=str(REPO), text=True, encoding="utf-8", errors="replace",
+            stderr=subprocess.DEVNULL)
     except (OSError, subprocess.CalledProcessError):
-        return [f"pedacito/mod_{i}.py" for i in range(137)]
+        # Shallow CI clones (fetch-depth: 1) lack the merge parent. Fall back
+        # to the real discoverable test paths (>50% of the suite) so the cap
+        # still triggers against the actual repository tree without inventing
+        # nonexistent paths.
+        return sorted(ci_preflight.discover_test_files(REPO))
     return [line for line in text.splitlines() if line.strip()]
 
 
@@ -301,13 +401,14 @@ def test_137_file_merge_replay_caps_tests_and_keeps_static_checks(monkeypatch):
         lambda *a, **k: {"ok": True, "errors": [], "skipped": True},
     )
     changed = _merge_changed_files()
-    assert len(changed) == 137
+    assert changed
+    assert all((REPO / rel).is_file() for rel in changed)
     plan = ci_preflight.build_preflight_plan(
         REPO, changed, scope="committed")
     assert plan["ok"], plan["errors"][:10]
     assert plan["tests_deferred"] is True
     assert plan["selection"]["capped"] is True
-    assert plan["selection"]["changed_files"] == 137
+    assert plan["selection"]["changed_files"] == len(changed)
     assert plan["selection"]["selected_tests"] > (
         plan["selection"]["total_tests"]
         * ci_preflight.COMMITTED_TEST_SELECTION_THRESHOLD)
@@ -346,6 +447,31 @@ def test_small_committed_diff_stays_targeted(monkeypatch):
     names = {cmd["name"] for cmd in plan["commands"]}
     assert "lint" in names and "affected-tests" in names
     assert "tests/test_testsel.py" in plan["affected_tests"]
+
+
+def test_merge_changed_files_shallow_fallback_caps_selection(
+        monkeypatch):
+    def no_git(*args, **kwargs):
+        raise subprocess.CalledProcessError(128, "git")
+
+    monkeypatch.setattr(subprocess, "check_output", no_git)
+    monkeypatch.setattr(
+        ci_preflight, "check_browser_install",
+        lambda *a, **k: {"ok": True, "errors": [], "skipped": True},
+    )
+    all_tests = ci_preflight.discover_test_files(REPO)
+    changed = _merge_changed_files()
+    assert len(changed) > len(all_tests) / 2
+    assert set(changed) <= set(all_tests)
+    assert all((REPO / rel).is_file() for rel in changed)
+    plan = ci_preflight.build_preflight_plan(
+        REPO, changed, scope="committed")
+    assert plan["ok"], plan["errors"][:10]
+    assert plan["selection"]["capped"] is True
+    assert plan["tests_deferred"] is True
+    assert plan["deferred_tests"] == plan["affected_tests"]
+    assert plan["affected_tests_parallel"] == []
+    assert plan["affected_tests_serial"] == []
 
 
 def test_cli_portability_and_committed_preflight_logs_selection(
