@@ -1221,7 +1221,7 @@ def test_credentials_are_scrubbed_from_the_sandbox_environment(tmp_path: Path,
     assert "GITHUB_TOKEN" not in env
     assert "WP9622_FAKE_SECRET" not in env
     assert "SSH_AUTH_SOCK" not in env
-    assert env["HOME"] == str(tmp_path / "sb" / "home")
+    assert Path(env["HOME"]) == tmp_path / "sb" / "home"
     assert "PATH" in env  # the sandbox still needs to execute commands
 
 
