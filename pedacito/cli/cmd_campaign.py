@@ -125,6 +125,18 @@ def _load_campaign_spec(path: str) -> tuple[str, list[dict]]:
 # payload / rendering helpers
 # --------------------------------------------------------------------------- #
 
+def _campaign_verdicts(journal):
+    """WP-9627: campaign-wide verdict payload plus per-WP verdict rows.
+
+    The single bridge every campaign surface (CLI, TUI, GUI) uses, so all
+    clients render the same six-state verdict contract.
+    """
+    from ..campaign_cockpit import campaign_verdict_payload
+    payload = campaign_verdict_payload(journal.project_root,
+                                       journal.campaign_id, journal=journal)
+    return payload, {row["wp_id"]: row for row in payload["work_packages"]}
+
+
 def _campaign_wp_rows(journal) -> list[dict]:
     plan = journal.plan
     ordered: list[str] = []
@@ -134,6 +146,7 @@ def _campaign_wp_rows(journal) -> list[dict]:
         titles = {wp.wp_id: wp.title for wp in plan.work_packages}
     rows: list[dict] = []
     seen: set[str] = set()
+    _, verdicts = _campaign_verdicts(journal)
     for wid in [*ordered, *sorted(journal.wp_records)]:
         if wid in seen:
             continue
@@ -147,6 +160,7 @@ def _campaign_wp_rows(journal) -> list[dict]:
             "repair_attempts": int(record.get("repair_attempts") or 0),
             "escalated": bool(record.get("escalated") or False),
             "error": record.get("error"),
+            "verdict": verdicts.get(wid, {}),
         })
     return rows
 
@@ -169,6 +183,7 @@ def _campaign_status_payload(journal) -> dict:
         "use_worktrees": bool(plan.use_worktrees if plan is not None else False),
         "journal_path": str(journal.path),
         "work_packages": _campaign_wp_rows(journal),
+        "verdict": _campaign_verdicts(journal)[0],
         "ledger": ledger,
         "cooldown_seconds": round(cooldown, 3),
         "resume_reason": journal.ledger.resume_reason,
@@ -259,9 +274,16 @@ def _campaign_print_status(journal) -> None:
             line += f" repairs={row['repair_attempts']}"
         if row["escalated"]:
             line += " ESCALATED"
+        verdict = row.get("verdict") or {}
+        if verdict.get("state"):
+            line += f" verdict={verdict['state']}"
         print(line)
         if row["error"]:
             print(f"                 {row['error']}")
+    verdict = payload.get("verdict") or {}
+    if verdict.get("state"):
+        print(f"Verdict: {verdict['state']} (exit {verdict.get('exit_code')}) "
+              f"-- {verdict.get('reason', '')}")
     ledger = payload["ledger"]
     cost_cap = (f"${float(ledger['max_cost']):.4f}"
                 if ledger.get("max_cost") is not None else "unbounded")
@@ -786,6 +808,7 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
         print(f"campaign: paused; {budget.reason}", file=sys.stderr)
     report = _campaign_handoff_report(journal)
     gates_enabled = gate_hook is not None
+    verdict_payload, _verdict_rows = _campaign_verdicts(journal)
     if _campaign_json_out(args):
         payload = {
             "campaign_id": journal.campaign_id,
@@ -793,6 +816,7 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
             "ok": bool((summary or {}).get("ok")),
             "summary": summary or {},
             "report": report.to_dict(),
+            "verdict": verdict_payload,
             "journal_path": str(journal.path),
             "gates_enabled": gates_enabled,
             "max_repair_attempts": repair_controller.max_repair_attempts,
@@ -807,12 +831,25 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
         if not gates_enabled:
             print("campaign: review gates: no gate profile configured")
         _campaign_print_summary(summary or {}, journal)
+        if verdict_payload.get("state"):
+            print(f"Verdict: {verdict_payload['state']} "
+                  f"(exit {verdict_payload['exit_code']}) "
+                  f"-- {verdict_payload.get('reason', '')}")
         if safety is not None and safety.is_self_target:
             print("Self-host note: " + (
                 "editable in-place edit allowed by --allow-unsafe-self-edit"
                 if allow_unsafe and safety.is_editable_in_place
                 else "running from outside the target tree"))
-    return 0 if (summary or {}).get("ok") else 1
+    # WP-9627: a run reports completed success (exit 0) only when the
+    # campaign verdict contract agrees. Without registered verdict tasks the
+    # legacy summary.ok gate is unchanged; with them, only Verified exits 0
+    # and failed/blocked/budget precedence is preserved.
+    if not (summary or {}).get("ok"):
+        return 1
+    if verdict_payload["evidence_tasks"]:
+        from ..completion_verdict import exit_code_for
+        return exit_code_for(verdict_payload["state"])
+    return 0
 
 
 def _campaign_cmd_run(args) -> int:
@@ -965,13 +1002,21 @@ def _campaign_cmd_report(args) -> int:
     report = _campaign_handoff_report(journal)
     packets = _campaign_review_packets(journal)
     grounding = _campaign_grounding(journal)
+    verdict_payload, _verdict_rows = _campaign_verdicts(journal)
     if _campaign_json_out(args):
         payload = report.to_dict()
         payload["review_packets"] = packets
         payload["grounding"] = grounding
+        payload["verdict"] = verdict_payload
         _campaign_print_json(payload)
     else:
         print(report.to_markdown())
+        print(f"\nCompletion verdict: {verdict_payload['state']} "
+              f"(exit {verdict_payload['exit_code']}) "
+              f"-- {verdict_payload.get('reason', '')}")
+        for row in verdict_payload["work_packages"]:
+            print(f"  {row['wp_id']:<14} {row['state']} "
+                  f"[{row['evidence']}]")
         print("\nGrounding check:")
         print(f"  {grounding['summary']}")
         for finding in grounding["findings"][:10]:

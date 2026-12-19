@@ -143,6 +143,8 @@ LEGACY_STATUS_MAP: dict[str, str] = {
     "running": IMPLEMENTED,
     "interrupted": IMPLEMENTED,
     "skipped": IMPLEMENTED,
+    "gated": IMPLEMENTED,
+    "paused": IMPLEMENTED,
     "ok": PARTIALLY_VERIFIED,
     "passed": PARTIALLY_VERIFIED,
     "pass": PARTIALLY_VERIFIED,
@@ -1433,7 +1435,6 @@ class CompletionVerdictStore:
                 "skipped": bool(result.get("skipped")) if result else False,
             }
             checks_report.append(entry)
-        by_check_id = {c["id"]: c for c in checks_report}
 
         requirements_report: list[dict[str, Any]] = []
         underlying_failures: list[dict[str, Any]] = []

@@ -141,6 +141,118 @@ def _wp_leases(snapshot: dict[str, Any], session_id: str | None) -> list[dict]:
             if lease.get("session_id") == session_id]
 
 
+# --------------------------------------------------------------------------- #
+# WP-9627 completion verdict bridge
+# --------------------------------------------------------------------------- #
+
+def verdict_store_path(root: Path | str, campaign_id: Any) -> Path:
+    """Durable store location for one campaign's completion verdicts."""
+    from .campaign_journal import _campaigns_dir, _safe_campaign_id
+    return (_campaigns_dir(root) / _safe_campaign_id(campaign_id)
+            / "completion-verdict.json")
+
+
+def verdict_store(root: Path | str, campaign_id: Any):
+    from .completion_verdict import CompletionVerdictStore
+    return CompletionVerdictStore(verdict_store_path(root, campaign_id),
+                                  root=root)
+
+
+def wp_verdict_row(store: Any, wp_id: str, status: str) -> dict[str, Any]:
+    """One canonical six-state verdict row for a work package.
+
+    Independent verdict-store evidence wins when the task is registered;
+    otherwise the durable journal status is mapped through the
+    backward-compatible legacy mapping. A legacy mapping never claims
+    ``Verified`` on its own: it only displays the state the journal reached.
+    """
+    from .completion_verdict import (CompletionVerdictError, IMPLEMENTED,
+                                     client_view, exit_code_for,
+                                     map_legacy_status)
+    if store is not None:
+        try:
+            if wp_id in store.list_tasks():
+                view = client_view(store.evaluate(wp_id), "campaign")
+                return {
+                    "wp_id": wp_id,
+                    "state": view["state"],
+                    "exit_code": view["exit_code"],
+                    "verified": view["verified"],
+                    "revision": view["revision"],
+                    "evidence": "verdict-store",
+                    "reasons": list(view["reasons"]),
+                    "summary": view["summary"],
+                }
+        except CompletionVerdictError:
+            pass  # corrupt/unsafe store never blocks the surface; fall back
+    try:
+        state = map_legacy_status(status)
+    except ValueError:
+        state = IMPLEMENTED
+    return {
+        "wp_id": wp_id,
+        "state": state,
+        "exit_code": exit_code_for(state),
+        "verified": False,
+        "revision": "",
+        "evidence": "legacy-status",
+        "reasons": [f"legacy journal status {status!r}; no independent "
+                    "verification evidence"],
+        "summary": f"{state} (legacy status {status})",
+    }
+
+
+def campaign_verdict_payload(root: Path | str, campaign_id: Any,
+                             journal: CampaignJournal | None = None) -> dict[str, Any]:
+    """The campaign-wide verdict: one consistent state across every client.
+
+    Aggregation preserves the failed/blocked/budget precedence; only a
+    campaign whose work packages are all ``Verified`` (and at least one
+    exists) reports the canonical success exit code 0.
+    """
+    from .completion_verdict import (BLOCKED, BUDGET_EXHAUSTED, FAILED,
+                                     IMPLEMENTED, PARTIALLY_VERIFIED, VERIFIED,
+                                     exit_code_for)
+    if journal is None:
+        journal = _load(root, campaign_id)
+    store = verdict_store(root, campaign_id)
+    ordered = _order(journal)
+    wids = list(ordered) + [wid for wid in sorted(journal.wp_records)
+                            if wid not in ordered]
+    rows = []
+    for wid in wids:
+        rec = journal.wp_records.get(wid) or {}
+        rows.append(wp_verdict_row(store, wid,
+                                   str(rec.get("status") or "pending")))
+    states = {row["state"] for row in rows}
+    if not rows:
+        overall = IMPLEMENTED
+        reason = "no work packages registered"
+    elif FAILED in states:
+        overall, reason = FAILED, "a work package failed verification"
+    elif BLOCKED in states:
+        overall, reason = BLOCKED, "a work package is blocked"
+    elif BUDGET_EXHAUSTED in states:
+        overall, reason = BUDGET_EXHAUSTED, "a work package exhausted its budget"
+    elif states == {VERIFIED}:
+        overall, reason = VERIFIED, "every work package independently verified"
+    elif VERIFIED in states or PARTIALLY_VERIFIED in states:
+        overall = PARTIALLY_VERIFIED
+        reason = "verification incomplete on the current revision"
+    else:
+        overall, reason = IMPLEMENTED, "verification pending on the current revision"
+    return {
+        "campaign_id": str(journal.campaign_id),
+        "state": overall,
+        "exit_code": exit_code_for(overall),
+        "verified": overall == VERIFIED,
+        "completed_success": overall == VERIFIED,
+        "reason": reason,
+        "evidence_tasks": sorted(store.list_tasks()),
+        "work_packages": rows,
+    }
+
+
 def _wp_row(journal: CampaignJournal, wp: Any, snapshot: dict[str, Any],
             scope: str) -> dict[str, Any]:
     rec = journal.wp_records.get(str(wp.wp_id)) or {}
@@ -237,6 +349,7 @@ def detail_payload(root: Path | str, campaign_id: Any, *,
         },
         "budget": _budget(journal),
         "work_packages": rows,
+        "verdict": campaign_verdict_payload(root, campaign_id, journal=journal),
         "mutex_locks": ({k: list(v) for k, v in plan.mutex_locks.items()}
                         if plan else {}),
         "leases": {
@@ -581,6 +694,8 @@ def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
         summary["ok"] = True
         summary["status"] = "paused"
         summary["paused"] = True
+        summary["verdict"] = campaign_verdict_payload(root, campaign_id,
+                                                      journal=journal)
         return summary
 
     if summary["blocked"]:
@@ -597,6 +712,8 @@ def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
     journal.sync_plan(plan)
     journal.status = "completed" if summary["ok"] else "failed"
     _save(journal)
+    summary["verdict"] = campaign_verdict_payload(root, campaign_id,
+                                                  journal=journal)
     return summary
 
 
