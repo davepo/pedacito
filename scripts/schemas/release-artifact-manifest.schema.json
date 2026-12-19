@@ -1,0 +1,63 @@
+{
+  "schema": "pedacito/structural/v1",
+  "title": "Release artifact integrity manifest (WP-9628)",
+  "description": "Frozen record of the once-built distributions: SHA-256 hashes, provenance, SBOM refs, immutable storage identity and version/metadata freeze. Structural subset understood by scripts/evidence_validator.py (stdlib-only).",
+  "type": "object",
+  "required": [
+    "schema",
+    "release",
+    "version",
+    "commit",
+    "built_at",
+    "builder",
+    "metadata_freeze",
+    "storage",
+    "artifacts"
+  ],
+  "properties": {
+    "schema": { "type": "string", "const": "pedacito/release-artifact-manifest/v1" },
+    "release": { "type": "string" },
+    "version": { "type": "string" },
+    "commit": { "type": "string", "minLength": 7 },
+    "built_at": { "type": "string" },
+    "builder": {
+      "type": "object",
+      "required": ["python", "platform"],
+      "properties": {
+        "python": { "type": "string" },
+        "platform": { "type": "string" },
+        "tools": { "type": "object" },
+        "run_id": { "type": "string" },
+        "workflow": { "type": "string" }
+      }
+    },
+    "metadata_freeze": {
+      "type": "object",
+      "description": "SHA-256 of frozen build-input files (relative path -> hash)."
+    },
+    "storage": {
+      "type": "object",
+      "required": ["uri", "immutable"],
+      "properties": {
+        "uri": { "type": "string" },
+        "immutable": { "type": "boolean" },
+        "backend": { "type": "string" }
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["kind", "name", "sha256", "size"],
+        "properties": {
+          "kind": { "type": "string", "enum": ["wheel", "sdist", "sbom", "signature"] },
+          "name": { "type": "string" },
+          "sha256": { "type": "string" },
+          "size": { "type": "integer" },
+          "sbom_refs": { "type": "array", "items": { "type": "string" } },
+          "provenance": { "type": "object" }
+        }
+      }
+    }
+  }
+}

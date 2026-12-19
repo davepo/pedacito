@@ -1,0 +1,80 @@
+{
+  "schema": "pedacito/structural/v1",
+  "title": "Frozen dogfooding & qualification expectations (WP-9628)",
+  "description": "Plan frozen OUTSIDE candidate control: source document hashes, expected round/day IDs, required CI jobs, approved distribution hashes and tracked exceptions. Structural subset understood by scripts/evidence_validator.py (stdlib-only).",
+  "type": "object",
+  "required": [
+    "schema",
+    "candidate_commit",
+    "expected_rounds",
+    "unattended_days",
+    "required_ci_jobs",
+    "expected_profile",
+    "approved_distribution",
+    "required_stages"
+  ],
+  "properties": {
+    "schema": { "type": "string", "const": "pedacito/dogfood-evidence-plan/v1" },
+    "release": { "type": "string" },
+    "candidate_commit": { "type": "string" },
+    "frozen_documents": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "sha256"],
+        "properties": {
+          "path": { "type": "string" },
+          "sha256": { "type": "string" },
+          "role": { "type": "string" }
+        }
+      }
+    },
+    "expected_rounds": { "type": "array", "items": { "type": "string" } },
+    "unattended_days": { "type": "array", "items": { "type": "string" } },
+    "required_ci_jobs": { "type": "array", "items": { "type": "string" } },
+    "expected_profile": { "type": "string" },
+    "approved_distribution": {
+      "type": "object",
+      "required": ["wheel_sha256", "sdist_sha256"],
+      "properties": {
+        "wheel_sha256": { "type": "string" },
+        "sdist_sha256": { "type": "string" }
+      }
+    },
+    "qualified_wheel_sha256": {
+      "type": "string",
+      "description": "Wheel actually qualified; if it differs from the approved wheel, sealed reconciliation evidence is required. Different hashes alone do not establish a product defect."
+    },
+    "required_stages": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": [
+          "local_readiness",
+          "remote_ci",
+          "qualification",
+          "approval",
+          "post_publication"
+        ]
+      }
+    },
+    "require_cleanup": { "type": "boolean" },
+    "evidence_freeze_after": {
+      "type": ["string", "null"],
+      "description": "ISO-8601 timestamp; evidence older than this is stale for the candidate."
+    },
+    "exceptions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "owner", "status"],
+        "properties": {
+          "id": { "type": "string" },
+          "owner": { "type": "string" },
+          "reason": { "type": "string" },
+          "status": { "type": "string", "enum": ["accepted", "deferred", "open"] }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,76 @@
+{
+  "schema": "pedacito/structural/v1",
+  "title": "Observed dogfooding & qualification evidence (WP-9628)",
+  "description": "Candidate-supplied observations reconciled deterministically against the frozen plan. Structural subset understood by scripts/evidence_validator.py (stdlib-only).",
+  "type": "object",
+  "required": [
+    "schema",
+    "candidate_commit",
+    "profile",
+    "distribution_sha256",
+    "records",
+    "ci_jobs"
+  ],
+  "properties": {
+    "schema": { "type": "string", "const": "pedacito/dogfood-evidence-observed/v1" },
+    "candidate_commit": { "type": "string" },
+    "profile": { "type": "string" },
+    "distribution_sha256": {
+      "type": "object",
+      "required": ["wheel", "sdist"],
+      "properties": {
+        "wheel": { "type": "string" },
+        "sdist": { "type": "string" }
+      }
+    },
+    "records": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "verdict"],
+        "properties": {
+          "id": { "type": "string" },
+          "kind": { "type": "string" },
+          "verdict": { "type": "string" },
+          "stage": { "type": "string" },
+          "timestamp": { "type": "string" },
+          "commit": { "type": "string" },
+          "evidence_file": { "type": "string" },
+          "evidence_sha256": { "type": "string" }
+        }
+      }
+    },
+    "sealed_sums": {
+      "type": "object",
+      "description": "SHA256SUMS contents: relative evidence path -> SHA-256."
+    },
+    "ci_jobs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "status"],
+        "properties": {
+          "name": { "type": "string" },
+          "status": { "type": "string" },
+          "run": { "type": "string" }
+        }
+      }
+    },
+    "cleanup": {
+      "type": "object",
+      "properties": {
+        "completed": { "type": "boolean" },
+        "timestamp": { "type": "string" },
+        "detail": { "type": "string" }
+      }
+    },
+    "approval": {
+      "type": "object",
+      "properties": {
+        "present": { "type": "boolean" },
+        "owner": { "type": "string" },
+        "at": { "type": "string" }
+      }
+    }
+  }
+}
