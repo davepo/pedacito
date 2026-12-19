@@ -32,13 +32,20 @@ import fnmatch
 import hashlib
 import json
 import os
+import posixpath
 import secrets
+import tempfile
 import threading
 import time
-from dataclasses import dataclass, field, replace
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
+
+
+class _ScannerUnavailable(Exception):
+    """A required secret scanner could not be executed (fail closed)."""
 
 VERSION = 1
 
@@ -280,15 +287,84 @@ def endpoint_host(url: str) -> str:
         return ""
 
 
-def _endpoint_display(url: str) -> str:
+def _has_traversal_segment(value: str) -> bool:
+    raw = str(value or "").replace("\\", "/")
+    decoded = raw
+    for _ in range(3):
+        nxt = unquote(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    for candidate in (raw, decoded):
+        if any(part == ".." for part in candidate.split("/")):
+            return True
+    return False
+
+
+def _safe_rel_path(value: str) -> str | None:
+    raw = str(value or "").replace("\\", "/")
+    if "\x00" in raw or _has_traversal_segment(raw):
+        return None
+    normalized = posixpath.normpath(raw)
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    if normalized == ".":
+        normalized = ""
+    if normalized == ".." or normalized.startswith("../"):
+        return None
+    return normalized
+
+
+def endpoint_validation_error(url: str) -> str:
+    """Return a safe reason when a URL may not be used as an endpoint."""
     raw = str(url or "").strip()
+    if not raw:
+        return "invalid_endpoint"
+    if any(ord(ch) < 0x20 or ch == "\x7f" for ch in raw):
+        return "invalid_endpoint"
     try:
         parts = urlsplit(raw)
     except ValueError:
+        return "invalid_endpoint"
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        return "invalid_endpoint"
+    if (parts.username is not None or parts.password is not None
+            or "@" in parts.netloc):
+        return "endpoint_userinfo"
+    if parts.query or "?" in raw:
+        return "endpoint_query"
+    if parts.fragment or "#" in raw:
+        return "endpoint_fragment"
+    if _has_traversal_segment(parts.path):
+        return "endpoint_path_traversal"
+    try:
+        _ = parts.port
+    except ValueError:
+        return "invalid_endpoint"
+    return ""
+
+
+def _endpoint_display(url: str) -> str:
+    """Safe display form: never includes userinfo, query or fragment."""
+    raw = str(url or "").strip()
+    if not raw:
         return ""
+    if any(ord(ch) < 0x20 or ch == "\x7f" for ch in raw):
+        return "<invalid-endpoint>"
+    if "://" not in raw:
+        if any(ch in raw for ch in "@?#"):
+            return "<invalid-endpoint>"
+        host_part = raw.split("/", 1)[0]
+        return host_part[:200] or "<invalid-endpoint>"
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return "<invalid-endpoint>"
     if not parts.scheme or not parts.hostname:
-        return raw[:200]
+        return "<invalid-endpoint>"
     host = parts.hostname.lower().rstrip(".")
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
     port = ""
     try:
         if parts.port:
@@ -304,6 +380,12 @@ def _endpoint_matches(endpoint: str, pattern: str) -> bool:
     pat = str(pattern or "").strip()
     ep = str(endpoint or "").strip()
     if not pat:
+        return False
+    if _has_traversal_segment(pat) or _has_traversal_segment(ep):
+        return False
+    if "://" in ep and endpoint_validation_error(ep):
+        return False
+    if "://" in pat and endpoint_validation_error(pat):
         return False
     if pat == "*":
         return True
@@ -350,20 +432,27 @@ def _match_patterns(value: str, patterns: Iterable[str], *,
 
 
 def _match_path(path: str, patterns: Iterable[str]) -> bool:
-    value = str(path or "").replace("\\", "/")
-    if value.startswith("./"):
-        value = value[2:]
+    raw_value = str(path or "").replace("\\", "/")
+    if "\x00" in raw_value or _has_traversal_segment(raw_value):
+        return False
+    value = _safe_rel_path(raw_value)
+    if value is None:
+        return False
     for raw in patterns or ():
-        pat = str(raw or "").replace("\\", "/")
-        if not pat:
+        raw_pat = str(raw or "").replace("\\", "/")
+        if not raw_pat or _has_traversal_segment(raw_pat):
             continue
-        if pat == "*" or pat == "**":
+        if raw_pat.startswith("./"):
+            raw_pat = raw_pat[2:]
+        if raw_pat == "*" or raw_pat == "**":
             return True
-        if pat.endswith("/**"):
-            prefix = pat[:-3].rstrip("/")
+        if raw_pat.endswith("/**"):
+            prefix = _safe_rel_path(raw_pat[:-3].rstrip("/"))
+            if prefix is None:
+                continue
             if value == prefix or value.startswith(prefix + "/"):
                 return True
-        if fnmatch.fnmatchcase(value, pat):
+        if fnmatch.fnmatchcase(value, raw_pat):
             return True
     return False
 
@@ -381,7 +470,11 @@ def _path_is_sensitive(path: str) -> bool:
 
 
 def _secret_kinds(text: str) -> list[str]:
-    """Union of existing secret scanners; returns kinds only, never raw text."""
+    """Union of existing secret scanners; raises on scanner failure.
+
+    Callers must translate :class:`_ScannerUnavailable` into a blocking
+    ``secret_scanner_unavailable`` decision (fail closed).
+    """
     kinds: set[str] = set()
     if not text:
         return []
@@ -390,14 +483,14 @@ def _secret_kinds(text: str) -> list[str]:
         for finding in security.scan_text_for_secrets(
                 text, "<outbound-final>"):
             kinds.add(str(getattr(finding, "kind", "secret") or "secret"))
-    except Exception:
-        pass
+    except Exception as exc:
+        raise _ScannerUnavailable("security scanner failed") from exc
     try:
         from . import safety
         if safety.has_secret(text):
             kinds.add("redaction_rule")
-    except Exception:
-        pass
+    except Exception as exc:
+        raise _ScannerUnavailable("safety scanner failed") from exc
     return sorted(kinds)
 
 
@@ -420,6 +513,7 @@ class SensitivityLabel:
     paths: tuple[str, ...] = ()
     known: bool = False
     source_kind: str = ""
+    scanner_unavailable: bool = False
 
     def __post_init__(self) -> None:
         cats = normalize_categories(self.categories)
@@ -452,6 +546,7 @@ class SensitivityLabel:
             "paths": list(self.paths),
             "known": bool(self.known),
             "source_kind": self.source_kind,
+            "scanner_unavailable": bool(self.scanner_unavailable),
         }
 
 
@@ -485,9 +580,20 @@ def classify_text(
             cats.add("secret")
             sens = "secret"
     body = str(text or "")
-    if body and _secret_kinds(body):
-        cats.add("secret")
-        sens = "secret"
+    scanner_unavailable = False
+    if body:
+        try:
+            if _secret_kinds(body):
+                cats.add("secret")
+                sens = "secret"
+        except _ScannerUnavailable:
+            cats.add("unknown")
+            known = False
+            sens = "unknown"
+            scanner_unavailable = True
+    if "unknown" in cats:
+        known = False
+        sens = "unknown"
     if "public" in cats and len(cats) == 1:
         sens = "public" if sensitivity is None else sens
     if "secret" in cats or "credential" in cats:
@@ -505,6 +611,7 @@ def classify_text(
         paths=tuple(paths),
         known=known,
         source_kind=str(kind or ""),
+        scanner_unavailable=scanner_unavailable,
     )
 
 
@@ -521,6 +628,7 @@ def merge_labels(*labels: SensitivityLabel | None,
     known = True
     sens = "public"
     source_kinds: list[str] = []
+    scanner_unavailable = False
     for lab in present:
         cats.update(lab.categories)
         prov.update(lab.provenance)
@@ -529,6 +637,8 @@ def merge_labels(*labels: SensitivityLabel | None,
             projects.append(lab.project)
         if not lab.known or "unknown" in lab.categories:
             known = False
+        if lab.scanner_unavailable:
+            scanner_unavailable = True
         if sensitivity_rank(lab.sensitivity) > sensitivity_rank(sens):
             sens = lab.sensitivity
         if lab.source_kind and lab.source_kind not in source_kinds:
@@ -553,6 +663,7 @@ def merge_labels(*labels: SensitivityLabel | None,
         paths=tuple(paths),
         known=known,
         source_kind="|".join(source_kinds)[:80],
+        scanner_unavailable=scanner_unavailable,
     )
 
 
@@ -715,23 +826,37 @@ class Destination:
         return normalize_endpoint(self.endpoint)
 
     def is_local_endpoint(self) -> bool:
-        if self.local is not None:
-            return bool(self.local)
+        """True only when the actual endpoint host is local AND provider is not
+        hosted. ``local=True`` or a local provider label can never override a
+        remote endpoint URL."""
+        host = endpoint_host(self.endpoint)
+        if not host:
+            return False
+        try:
+            from . import security
+            host_is_local = bool(security.is_private_host(host))
+        except Exception:
+            host_is_local = host in (
+                "localhost", "127.0.0.1", "::1", "0.0.0.0")
+        if not host_is_local:
+            return False
         prov = self.provider.lower()
         try:
             from . import providers
             if prov in providers.hosted_provider_ids(include_gateway=True):
                 return False
+            if self.local is False:
+                return False
+            if self.local is True:
+                return True
             if providers.is_local_runtime_label(prov):
                 return True
         except Exception:
-            pass
-        host = endpoint_host(self.endpoint)
-        try:
-            from . import security
-            return bool(security.is_private_host(host))
-        except Exception:
-            return host in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+            if self.local is False:
+                return False
+            if self.local is True:
+                return True
+        return True
 
     def fingerprint(self) -> str:
         return _sha256_json({
@@ -796,8 +921,7 @@ class CredentialBinding:
         return {
             "id": self.id,
             "provider": self.provider,
-            "endpoints": [_endpoint_display(e) if "://" in e else e
-                          for e in self.endpoints],
+            "endpoints": [_endpoint_display(e) for e in self.endpoints],
             "header_name": self.header_name,
             "secret_sha256": _sha256_text(self.secret)[:16] if self.secret else "",
         }
@@ -850,7 +974,20 @@ class OutboundRule:
             return False
         if not _match_patterns(request.channel, self.channels):
             return False
-        if not _match_patterns(request.project, self.projects):
+        projects: set[str] = set()
+        if request.project:
+            projects.add(request.project)
+        for lab in request.all_labels:
+            if lab.project:
+                for part in lab.project.split("|"):
+                    part = part.strip()
+                    if part:
+                        projects.add(part)
+        if projects:
+            if not all(_match_patterns(proj, self.projects)
+                       for proj in projects):
+                return False
+        elif not _match_patterns("", self.projects):
             return False
         paths = request.all_paths
         if self.paths != ("*",):
@@ -871,7 +1008,7 @@ class OutboundRule:
             "name": self.name,
             "categories": sorted(self.categories),
             "providers": list(self.providers),
-            "endpoints": list(self.endpoints),
+            "endpoints": [_endpoint_display(e) for e in self.endpoints],
             "upstreams": list(self.upstreams),
             "projects": list(self.projects),
             "paths": list(self.paths),
@@ -1013,16 +1150,32 @@ class OutboundRequest:
         return tuple(sorted(paths))
 
     @property
+    def all_projects(self) -> tuple[str, ...]:
+        projects: set[str] = set()
+        if self.project:
+            projects.add(self.project)
+        for lab in self.all_labels:
+            if lab.project:
+                for part in lab.project.split("|"):
+                    part = part.strip()
+                    if part:
+                        projects.add(part)
+        return tuple(sorted(projects))
+
+    @property
     def effective_sensitivity(self) -> str:
+        parts: list[str] = []
         if self.sensitivity:
-            return self.sensitivity
-        labels = self.all_labels
-        if not labels:
+            parts.append(normalize_sensitivity(self.sensitivity))
+        parts.extend(lab.sensitivity for lab in self.all_labels)
+        if not parts:
             return "unknown"
-        sens = "public"
-        for lab in labels:
-            if sensitivity_rank(lab.sensitivity) > sensitivity_rank(sens):
-                sens = lab.sensitivity
+        sens = parts[0]
+        for candidate in parts[1:]:
+            if sensitivity_rank(candidate) > sensitivity_rank(sens):
+                sens = candidate
+        if any(sensitivity_rank(p) >= 100 for p in parts):
+            return "unknown"
         return sens
 
     def route_hash(self) -> str:
@@ -1039,6 +1192,11 @@ class OutboundRequest:
             "storage": self.storage,
             "retention": self.retention,
             "credential_id": self.credential_id,
+            "project": self.project,
+            "all_projects": list(self.all_projects),
+            "all_paths": list(self.all_paths),
+            "all_categories": sorted(self.all_categories),
+            "effective_sensitivity": self.effective_sensitivity,
         })
 
     def to_dict(self) -> dict:
@@ -1133,14 +1291,11 @@ def evaluate_policy(policy: OutboundPolicy,
         return _deny(request, ("unknown_channel",))
     if dest.transport not in _TRANSPORT_KINDS:
         return _deny(request, ("unknown_transport",))
-    try:
-        parts = urlsplit(dest.endpoint)
-    except ValueError:
-        return _deny(request, ("invalid_endpoint",))
-    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
-        return _deny(request, ("invalid_endpoint",))
-    if parts.username is not None or parts.password is not None:
-        return _deny(request, ("endpoint_contains_credentials",))
+    endpoint_error = endpoint_validation_error(dest.endpoint)
+    if endpoint_error:
+        return _deny(request, (endpoint_error,))
+    if any(lab.scanner_unavailable for lab in request.all_labels):
+        return _deny(request, ("secret_scanner_unavailable",))
 
     # Local-only wins over every rule, credential or consent.
     if policy.local_only and not dest.is_local_endpoint():
@@ -1173,62 +1328,55 @@ def evaluate_policy(policy: OutboundPolicy,
     if not matched:
         return _deny(request, ("no_matching_rule",),
                      blocked_categories=categories)
-
-    if unknown_present:
-        if not any(rule.allow_unknown and "unknown" in rule.categories
-                   for rule in matched):
-            return _deny(
-                request, ("unknown_classification",),
-                rules=[r.name for r in matched],
-                blocked_categories=categories)
-
-    rule_cats: set[str] = set()
-    allowed_sens = "public"
-    for rule in matched:
-        rule_cats.update(rule.categories)
-        if sensitivity_rank(rule.max_sensitivity) > sensitivity_rank(
-                allowed_sens):
-            allowed_sens = rule.max_sensitivity
     rule_names = [r.name for r in matched]
 
-    allowed_cats = frozenset(
-        c for c in categories
-        if c in rule_cats and c != "credential"
-        and (c != "unknown" or any(
-            r.allow_unknown and "unknown" in r.categories for r in matched)
-        )
-    )
-    blocked_cats = frozenset(categories - allowed_cats)
-    if sensitivity_rank(sensitivity) > sensitivity_rank(allowed_sens):
+    if unknown_present and not any(
+            rule.allow_unknown and "unknown" in rule.categories
+            for rule in matched):
         return _deny(
-            request, ("sensitivity_exceeds_permission",),
-            rules=rule_names, allowed_categories=allowed_cats,
-            blocked_categories=blocked_cats,
-            allowed_sensitivity=allowed_sens)
+            request, ("unknown_classification",),
+            rules=rule_names, blocked_categories=categories)
 
-    if blocked_cats:
-        if blocked_cats & NON_NARROWABLE_CATEGORIES:
-            reasons = [f"category_not_allowed:{c}"
-                       for c in sorted(blocked_cats)]
-            return _deny(request, reasons, rules=rule_names,
-                         allowed_categories=allowed_cats,
-                         blocked_categories=blocked_cats,
-                         allowed_sensitivity=allowed_sens)
-        if not policy.allow_narrowing or not allowed_cats:
-            reasons = [f"category_not_allowed:{c}"
-                       for c in sorted(blocked_cats)]
-            return _deny(request, reasons, rules=rule_names,
-                         allowed_categories=allowed_cats,
-                         blocked_categories=blocked_cats,
-                         allowed_sensitivity=allowed_sens)
-        reasons = [f"narrowed:{c}" for c in sorted(blocked_cats)]
+    # A single matching rule must satisfy the request: never union categories
+    # from one rule with sensitivity (or unknown permission) from another.
+    candidates: list[tuple[str, OutboundRule, frozenset[str], frozenset[str]]] = []
+    sensitivity_permitted = False
+    for rule in matched:
+        if sensitivity_rank(sensitivity) > sensitivity_rank(
+                rule.max_sensitivity):
+            continue
+        sensitivity_permitted = True
+        allowed_for_rule = frozenset(
+            c for c in categories
+            if c in rule.categories and c != "credential"
+            and (c != "unknown" or rule.allow_unknown)
+        )
+        blocked_for_rule = frozenset(categories - allowed_for_rule)
+        candidates.append(
+            (rule.name, rule, allowed_for_rule, blocked_for_rule))
+
+    if not candidates:
+        if not sensitivity_permitted:
+            return _deny(
+                request, ("sensitivity_exceeds_permission",),
+                rules=rule_names, blocked_categories=categories)
+        return _deny(request, ("no_allowed_categories",),
+                     rules=rule_names, blocked_categories=categories)
+
+    # Prefer a single rule that allows the entire request (most restrictive
+    # max_sensitivity first for determinism), else a single narrowing rule.
+    full = [c for c in candidates if not c[3]]
+    if full:
+        full.sort(key=lambda c: (
+            sensitivity_rank(c[1].max_sensitivity), c[0]))
+        name, rule, allowed_cats, blocked_cats = full[0]
         return OutboundDecision(
-            action="narrow", allowed=True,
+            action="allow", allowed=True,
             allowed_categories=allowed_cats,
-            blocked_categories=blocked_cats,
-            allowed_sensitivity=allowed_sens,
-            reasons=tuple(reasons),
-            rules=tuple(rule_names),
+            blocked_categories=frozenset(),
+            allowed_sensitivity=rule.max_sensitivity,
+            reasons=(),
+            rules=(name,),
             route_hash=request.route_hash(),
             provider=dest.provider,
             endpoint_host=endpoint_host(dest.endpoint),
@@ -1241,28 +1389,51 @@ def evaluate_policy(policy: OutboundPolicy,
             local=dest.is_local_endpoint(),
         )
 
-    if not allowed_cats:
-        return _deny(request, ("no_allowed_categories",), rules=rule_names,
-                     blocked_categories=blocked_cats,
-                     allowed_sensitivity=allowed_sens)
+    narrowable = [
+        c for c in candidates
+        if policy.allow_narrowing and c[2]
+        and not (c[3] & NON_NARROWABLE_CATEGORIES)
+    ]
+    if narrowable:
+        narrowable.sort(key=lambda c: (
+            -len(c[2]), sensitivity_rank(c[1].max_sensitivity), c[0]))
+        name, rule, allowed_cats, blocked_cats = narrowable[0]
+        reasons = tuple(f"narrowed:{c}" for c in sorted(blocked_cats))
+        return OutboundDecision(
+            action="narrow", allowed=True,
+            allowed_categories=allowed_cats,
+            blocked_categories=blocked_cats,
+            allowed_sensitivity=rule.max_sensitivity,
+            reasons=reasons,
+            rules=(name,),
+            route_hash=request.route_hash(),
+            provider=dest.provider,
+            endpoint_host=endpoint_host(dest.endpoint),
+            upstream=dest.upstream,
+            transport=dest.transport,
+            channel=request.channel,
+            purpose=request.purpose,
+            storage=request.storage,
+            retention=request.retention,
+            local=dest.is_local_endpoint(),
+        )
 
-    return OutboundDecision(
-        action="allow", allowed=True,
+    # Deny using the single closest candidate's view (never a union).
+    candidates.sort(key=lambda c: (
+        len(c[3]), sensitivity_rank(c[1].max_sensitivity), c[0]))
+    name, rule, allowed_cats, blocked_cats = candidates[0]
+    if any(c in NON_NARROWABLE_CATEGORIES for c in blocked_cats) or \
+            not policy.allow_narrowing or not allowed_cats:
+        reasons = tuple(f"category_not_allowed:{c}"
+                        for c in sorted(blocked_cats))
+    else:
+        reasons = tuple(f"category_not_allowed:{c}"
+                        for c in sorted(blocked_cats))
+    return _deny(
+        request, reasons, rules=(name,),
         allowed_categories=allowed_cats,
-        blocked_categories=frozenset(),
-        allowed_sensitivity=allowed_sens,
-        reasons=(),
-        rules=tuple(rule_names),
-        route_hash=request.route_hash(),
-        provider=dest.provider,
-        endpoint_host=endpoint_host(dest.endpoint),
-        upstream=dest.upstream,
-        transport=dest.transport,
-        channel=request.channel,
-        purpose=request.purpose,
-        storage=request.storage,
-        retention=request.retention,
-        local=dest.is_local_endpoint(),
+        blocked_categories=blocked_cats,
+        allowed_sensitivity=rule.max_sensitivity,
     )
 
 
@@ -1373,45 +1544,110 @@ class ConsentGrant:
 
 
 class ConsentStore:
-    """Durable consent grants bound to content/route hashes, never content."""
+    """Durable consent grants bound to content/route hashes, never content.
+
+    File-backed stores are protected by an advisory OS file lock, reload from
+    disk before every mutation/redemption (cross-worker safety), and write via
+    a unique temp file + fsync + atomic replace.  I/O failures propagate rather
+    than failing open.
+    """
 
     def __init__(self, path: str | Path | None = None) -> None:
         self.path = Path(path) if path is not None else None
         self._lock = threading.RLock()
         self._grants: dict[str, dict] = {}
-        if self.path is not None and self.path.is_file():
+        if self.path is not None:
+            with self._locked_file():
+                self._reload_locked()
+
+    @contextmanager
+    def _locked_file(self):
+        with self._lock:
+            if self.path is None:
+                yield
+                return
+            lock_path = self.path.with_name(self.path.name + ".lock")
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = open(lock_path, "a+b")
             try:
-                raw = json.loads(self.path.read_text(encoding="utf-8"))
-                grants = raw.get("grants") if isinstance(raw, dict) else {}
-                if isinstance(grants, dict):
-                    self._grants = {
-                        str(k): dict(v) for k, v in grants.items()
-                        if isinstance(v, dict)
-                    }
-            except (OSError, ValueError):
-                self._grants = {}
+                try:
+                    import fcntl
+                    fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
+                except ImportError:
+                    pass
+                yield
+            finally:
+                try:
+                    import fcntl
+                    fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+                try:
+                    fd.close()
+                except OSError:
+                    pass
+
+    def _reload_locked(self) -> None:
+        if self.path is None:
+            return
+        if not self.path.exists():
+            self._grants = {}
+            return
+        raw_text = self.path.read_text(encoding="utf-8")
+        try:
+            raw = json.loads(raw_text)
+        except ValueError as exc:
+            raise OutboundPolicyError(
+                ("consent_store_corrupt",)) from exc
+        grants = raw.get("grants") if isinstance(raw, dict) else None
+        if not isinstance(grants, dict):
+            raise OutboundPolicyError(("consent_store_corrupt",))
+        self._grants = {
+            str(k): dict(v) for k, v in grants.items()
+            if isinstance(v, dict)
+        }
 
     def _save(self) -> None:
         if self.path is None:
             return
+        payload = json.dumps(
+            {"version": VERSION, "grants": self._grants},
+            ensure_ascii=False, sort_keys=True, indent=1) + "\n"
+        tmp_name = ""
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            payload = json.dumps(
-                {"version": VERSION, "grants": self._grants},
-                ensure_ascii=False, sort_keys=True, indent=1) + "\n"
-            tmp = self.path.with_name(self.path.name + ".tmp")
-            tmp.write_text(payload, encoding="utf-8")
+            fd, tmp_name = tempfile.mkstemp(
+                prefix=f".{self.path.name}.", suffix=".tmp",
+                dir=str(self.path.parent))
             try:
-                os.chmod(tmp, 0o600)
+                os.chmod(tmp_name, 0o600)
             except OSError:
                 pass
-            os.replace(tmp, self.path)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, self.path)
+            tmp_name = ""
             try:
                 os.chmod(self.path, 0o600)
             except OSError:
                 pass
+            try:
+                dir_fd = os.open(str(self.path.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
         except OSError:
-            pass
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            raise
 
     def issue(self, quote: "OutboundQuote", *, ttl_s: float | None = None,
               max_uses: int = 1, approved_by: str = "user",
@@ -1438,7 +1674,8 @@ class ConsentStore:
             "revoked": False,
             "approved_by": str(approved_by or "user")[:80],
         }
-        with self._lock:
+        with self._locked_file():
+            self._reload_locked()
             self._grants[token] = record
             self._save()
         return ConsentGrant(
@@ -1458,11 +1695,14 @@ class ConsentStore:
     def revoke(self, token_or_grant: "ConsentGrant | str") -> bool:
         token = token_or_grant.token if isinstance(
             token_or_grant, ConsentGrant) else str(token_or_grant or "")
-        with self._lock:
+        with self._locked_file():
+            self._reload_locked()
             record = self._grants.get(token)
             if record is None:
                 return False
-            record["revoked"] = True
+            updated = dict(record)
+            updated["revoked"] = True
+            self._grants[token] = updated
             self._save()
             return True
 
@@ -1474,7 +1714,8 @@ class ConsentStore:
         if not token:
             return False, "consent_missing"
         now = float(time.time() if now is None else now)
-        with self._lock:
+        with self._locked_file():
+            self._reload_locked()
             record = self._grants.get(token)
             if not isinstance(record, dict):
                 return False, "consent_unknown"
@@ -1505,7 +1746,9 @@ class ConsentStore:
             uses = int(record.get("uses") or 0)
             if uses >= max_uses:
                 return False, "consent_replayed"
-            record["uses"] = uses + 1
+            updated = dict(record)
+            updated["uses"] = uses + 1
+            self._grants[token] = updated
             self._save()
             return True, "ok"
 
@@ -1576,6 +1819,30 @@ def _contains_token(serialized_text: str, token: str) -> bool:
     return escaped != token and escaped in serialized_text
 
 
+def _json_decoded_strings(text: str) -> list[str]:
+    """Recursively collect decoded JSON keys and string values."""
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        return []
+    out: list[str] = []
+
+    def walk(value: Any) -> None:
+        if isinstance(value, str):
+            out.append(value)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                if isinstance(key, str):
+                    out.append(key)
+                walk(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item)
+
+    walk(parsed)
+    return out
+
+
 def final_inspection_reasons(
     data: bytes,
     *,
@@ -1591,12 +1858,23 @@ def final_inspection_reasons(
     except UnicodeDecodeError:
         return ["payload_not_utf8"]
 
-    secret_kinds = _secret_kinds(text)
+    # Inspect both raw serialized bytes and recursively decoded JSON strings
+    # (keys + values) so \uXXXX escapes cannot hide canaries/secrets.
+    decoded_json = _json_decoded_strings(text)
+    texts = [text] + decoded_json
+    try:
+        secret_kinds: set[str] = set()
+        for chunk in texts:
+            secret_kinds.update(_secret_kinds(chunk))
+    except _ScannerUnavailable:
+        return ["secret_scanner_unavailable"]
     if secret_kinds:
-        reasons.append("secret_in_payload:" + ",".join(secret_kinds[:8]))
+        reasons.append("secret_in_payload:" + ",".join(
+            sorted(secret_kinds)[:8]))
 
     for binding in policy.credentials:
-        if binding.secret and _contains_token(text, binding.secret):
+        if binding.secret and any(
+                _contains_token(chunk, binding.secret) for chunk in texts):
             reasons.append("credential_in_payload")
             break
 
@@ -1604,14 +1882,15 @@ def final_inspection_reasons(
     for category, tokens in sorted(policy.sensitive_markers.items()):
         if category in allowed and category not in ("secret", "credential"):
             continue
-        if any(_contains_token(text, token) for token in tokens):
+        if any(any(_contains_token(chunk, token) for token in tokens)
+               for chunk in texts):
             reasons.append(f"forbidden_content:{category}")
 
     for token in excluded_texts or ():
         body = str(token or "")
         if len(body.strip()) < 4:
             continue
-        if _contains_token(text, body):
+        if any(_contains_token(chunk, body) for chunk in texts):
             reasons.append("excluded_segment_content_present")
             break
 
@@ -1824,6 +2103,8 @@ class SendGate:
 
     def _prepare_headers(
         self, request: OutboundRequest, headers: Mapping[str, Any] | None,
+        *, decision: OutboundDecision,
+        excluded_texts: Iterable[str] = (),
     ) -> dict[str, str]:
         dest = request.destination
         out = {str(k): str(v) for k, v in dict(headers or {}).items()}
@@ -1878,7 +2159,138 @@ class SendGate:
             out["Content-Type"] = "application/json"
         if "accept" not in lower_names:
             out["Accept"] = "application/json"
+
+        # Scan every header value for secrets/markers/excluded content.  The
+        # exact authorized credential header is exempt only from the generic
+        # secret-shape scan (it is validated by the credential-binding rules).
+        reasons: list[str] = []
+        excluded = [str(x) for x in (excluded_texts or ()) if str(x)]
+        for header_name, value in out.items():
+            low = header_name.lower()
+            own_credential_header = any(
+                low == cred.header_name.lower()
+                and value == cred.header_value()
+                and cred.matches_destination(dest)
+                and (not request.credential_id
+                     or request.credential_id == cred.id)
+                for cred in self.policy.credentials
+            )
+            if not own_credential_header:
+                try:
+                    if _secret_kinds(value):
+                        reasons.append(f"secret_in_header:{low}")
+                except _ScannerUnavailable:
+                    reasons.append("secret_scanner_unavailable")
+            for category, tokens in sorted(
+                    self.policy.sensitive_markers.items()):
+                if any(_contains_token(value, token) for token in tokens):
+                    reasons.append(f"forbidden_content_in_header:{category}")
+            for token in excluded:
+                if len(token.strip()) >= 4 and _contains_token(value, token):
+                    reasons.append("excluded_segment_content_in_header")
+                    break
+        if reasons:
+            raise OutboundBlocked(reasons, decision=decision)
         return out
+
+    def _check_upstream_identity(
+        self, request: OutboundRequest, decision: OutboundDecision,
+        resolved: str | None, actual_upstream: str | None,
+    ) -> None:
+        expected = request.destination.upstream.strip().lower()
+        if resolved == "\0resolver_failed":
+            self._audit_decision(
+                "blocked", request, decision,
+                reasons=["upstream_resolver_failed"])
+            raise DestinationChangedError(
+                ("upstream_resolver_failed",), decision=decision)
+        seen: list[str] = []
+        if resolved is not None:
+            value = str(resolved).strip().lower()
+            if value != expected:
+                self._audit_decision(
+                    "blocked", request, decision,
+                    reasons=["upstream_changed"])
+                raise DestinationChangedError(
+                    ("upstream_changed",), decision=decision)
+            seen.append(value)
+        if actual_upstream is not None:
+            value = str(actual_upstream).strip().lower()
+            if value != expected:
+                self._audit_decision(
+                    "blocked", request, decision,
+                    reasons=["upstream_changed"])
+                raise DestinationChangedError(
+                    ("upstream_changed",), decision=decision)
+            seen.append(value)
+        if len(set(seen)) > 1:
+            self._audit_decision(
+                "blocked", request, decision,
+                reasons=["upstream_identity_mismatch"])
+            raise DestinationChangedError(
+                ("upstream_identity_mismatch",), decision=decision)
+
+    def _sanitize_session(
+        self, session: Any, request: OutboundRequest,
+        decision: OutboundDecision, excluded_texts: Iterable[str] = (),
+    ) -> None:
+        try:
+            session.trust_env = False
+        except Exception:
+            pass
+        sess_headers = getattr(session, "headers", None)
+        if sess_headers is not None:
+            try:
+                keys = list(sess_headers.keys())
+            except Exception:
+                keys = []
+            excluded = [str(x) for x in (excluded_texts or ()) if str(x)]
+            marker_tokens = []
+            for _category, tokens in self.policy.sensitive_markers.items():
+                marker_tokens.extend(tokens)
+            for key in keys:
+                low = str(key).lower()
+                try:
+                    value = str(sess_headers.get(key) or "")
+                except Exception:
+                    value = ""
+                drop = low in _AUTH_HEADER_NAMES or low == "cookie"
+                if not drop and any(
+                        cred.secret and cred.secret in value
+                        for cred in self.policy.credentials):
+                    drop = True
+                if not drop and any(
+                        _contains_token(value, tok)
+                        for tok in marker_tokens):
+                    drop = True
+                if not drop and any(
+                        len(tok.strip()) >= 4
+                        and _contains_token(value, tok)
+                        for tok in excluded):
+                    drop = True
+                if not drop:
+                    try:
+                        if _secret_kinds(value):
+                            drop = True
+                    except _ScannerUnavailable:
+                        drop = True     # fail closed: never send ambient value
+                if drop:
+                    try:
+                        del sess_headers[key]
+                    except Exception:
+                        pass
+        try:
+            proxies = getattr(session, "proxies", None)
+            if isinstance(proxies, dict):
+                proxies.clear()
+        except Exception:
+            pass
+        try:
+            cookies = getattr(session, "cookies", None)
+            if cookies is not None and hasattr(cookies, "clear"):
+                cookies.clear()
+        except Exception:
+            pass
 
     def _redeem_consent(
         self, quote: OutboundQuote, consent: ConsentGrant | str | None,
@@ -1891,6 +2303,17 @@ class SendGate:
         if consent is None:
             return False, "consent_missing"
         return self.consent_store.redeem(consent, quote, now=now)
+
+    def _decision_binding_reasons(
+        self, quote: OutboundQuote, decision: OutboundDecision,
+    ) -> list[str]:
+        reasons: list[str] = []
+        if not quote.allowed_categories <= decision.allowed_categories:
+            reasons.append("quote_categories_no_longer_allowed")
+        if sensitivity_rank(quote.allowed_sensitivity) > sensitivity_rank(
+                decision.allowed_sensitivity):
+            reasons.append("quote_sensitivity_no_longer_allowed")
+        return reasons
 
     def send(
         self,
@@ -1917,33 +2340,61 @@ class SendGate:
                 provider=quote.destination.provider, channel=quote.channel)
             raise OutboundBlocked(("quote_expired",), decision=None)
 
-        # Route and consent binding: a different/changed destination fails
+        # Always re-evaluate the original quoted request AND the caller's
+        # request against current policy. A different/changed route fails
         # before any network operation.
-        if req.route_hash() != quote.route_hash:
+        base_req = quote._request
+        if not isinstance(base_req, OutboundRequest) or \
+                base_req.route_hash() != quote.route_hash:
             self.audit.record(
                 "blocked", reasons=["route_changed"],
                 route_hash=quote.route_hash,
-                attempted_route_hash=req.route_hash(),
                 content_hash=quote.content_hash,
                 provider=quote.destination.provider, channel=quote.channel)
             raise DestinationChangedError(("route_changed",))
-
-        decision = evaluate_policy(self.policy, req)
-        if not decision.allowed:
-            self._audit_decision("blocked", req, decision, reasons=decision.reasons)
-            raise OutboundBlocked(decision.reasons, decision=decision)
-        if not quote.allowed_categories <= decision.allowed_categories:
-            reasons = ("quote_categories_no_longer_allowed",)
-            self._audit_decision("blocked", req, decision, reasons=list(reasons))
-            raise OutboundBlocked(reasons, decision=decision)
-        if sensitivity_rank(quote.allowed_sensitivity) > sensitivity_rank(
-                decision.allowed_sensitivity):
-            reasons = ("quote_sensitivity_no_longer_allowed",)
-            self._audit_decision("blocked", req, decision, reasons=list(reasons))
-            raise OutboundBlocked(reasons, decision=decision)
+        base_decision = evaluate_policy(self.policy, base_req)
+        if not base_decision.allowed:
+            self._audit_decision("blocked", base_req, base_decision,
+                                 reasons=base_decision.reasons)
+            raise OutboundBlocked(base_decision.reasons,
+                                  decision=base_decision)
+        base_bind = self._decision_binding_reasons(quote, base_decision)
+        if base_bind:
+            self._audit_decision("blocked", base_req, base_decision,
+                                 reasons=base_bind)
+            raise OutboundBlocked(base_bind, decision=base_decision)
+        if req is not base_req:
+            if req.route_hash() != quote.route_hash:
+                self.audit.record(
+                    "blocked", reasons=["route_changed"],
+                    route_hash=quote.route_hash,
+                    attempted_route_hash=req.route_hash(),
+                    content_hash=quote.content_hash,
+                    provider=quote.destination.provider,
+                    channel=quote.channel)
+                raise DestinationChangedError(("route_changed",))
+            decision = evaluate_policy(self.policy, req)
+            if not decision.allowed:
+                self._audit_decision("blocked", req, decision,
+                                     reasons=decision.reasons)
+                raise OutboundBlocked(decision.reasons, decision=decision)
+            binding_reasons = self._decision_binding_reasons(quote, decision)
+            if binding_reasons:
+                self._audit_decision("blocked", req, decision,
+                                     reasons=binding_reasons)
+                raise OutboundBlocked(binding_reasons, decision=decision)
+        else:
+            decision = base_decision
 
         target_url = req.destination.endpoint if url is None else str(url)
-        if normalize_endpoint(target_url) != req.destination.normalized_endpoint():
+        target_error = endpoint_validation_error(target_url)
+        if target_error:
+            self._audit_decision(
+                "blocked", req, decision, reasons=[target_error])
+            raise DestinationChangedError((target_error,),
+                                          decision=decision)
+        canonical_target = normalize_endpoint(target_url)
+        if canonical_target != req.destination.normalized_endpoint():
             self._audit_decision(
                 "blocked", req, decision, reasons=["destination_mismatch"])
             raise DestinationChangedError(("destination_mismatch",),
@@ -1956,7 +2407,7 @@ class SendGate:
             raise ContentChangedError(("content_changed",), decision=decision)
 
         excluded = list(quote._excluded_texts)
-        for seg in req.segments:
+        for seg in list(req.segments) + list(base_req.segments):
             allowed = (
                 seg.label.known
                 and "unknown" not in seg.label.categories
@@ -1964,7 +2415,7 @@ class SendGate:
                 and sensitivity_rank(seg.label.sensitivity)
                 <= sensitivity_rank(decision.allowed_sensitivity)
             )
-            if not allowed and seg.text:
+            if not allowed and seg.text and seg.text not in excluded:
                 excluded.append(seg.text)
         reasons = final_inspection_reasons(
             data, request=req, decision=decision, policy=self.policy,
@@ -1977,26 +2428,35 @@ class SendGate:
 
         # Recheck upstream identity at send time (after quote, before bytes).
         resolved = self._resolved_upstream(req.destination)
-        if resolved == "\0resolver_failed":
-            self._audit_decision(
-                "blocked", req, decision, reasons=["upstream_resolver_failed"])
-            raise DestinationChangedError(("upstream_resolver_failed",),
-                                          decision=decision)
-        actual = resolved if resolved is not None else actual_upstream
-        if actual is not None and (
-                str(actual).strip().lower()
-                != req.destination.upstream.strip().lower()):
-            self._audit_decision(
-                "blocked", req, decision, reasons=["upstream_changed"])
-            raise DestinationChangedError(("upstream_changed",),
-                                          decision=decision)
+        self._check_upstream_identity(req, decision, resolved, actual_upstream)
 
         try:
-            prepared_headers = self._prepare_headers(req, headers)
-        except CredentialBoundaryError as exc:
+            prepared_headers = self._prepare_headers(
+                req, headers, decision=decision, excluded_texts=excluded)
+        except OutboundBlocked as exc:
             self._audit_decision(
                 "blocked", req, decision, reasons=list(exc.reasons))
             raise
+        except Exception as exc:
+            self._audit_decision(
+                "blocked", req, decision,
+                reasons=["header_preparation_failed"])
+            raise CredentialBoundaryError(
+                ("header_preparation_failed",), decision=decision) from exc
+
+        method_clean = str(method or "").strip().upper()
+        if not method_clean or any(
+                ch.isspace() or ord(ch) < 0x21 for ch in method_clean):
+            self._audit_decision(
+                "blocked", req, decision, reasons=["invalid_method"])
+            raise OutboundBlocked(("invalid_method",), decision=decision)
+
+        session = self.session
+        if session is None:
+            import requests
+            session = requests.Session()
+            self.session = session
+        self._sanitize_session(session, req, decision, excluded)
 
         ok, consent_reason = self._redeem_consent(quote, consent, now)
         if not ok:
@@ -2004,19 +2464,11 @@ class SendGate:
                 "blocked", req, decision, reasons=[consent_reason])
             raise ConsentRequiredError((consent_reason,), decision=decision)
 
-        session = self.session
-        if session is None:
-            import requests
-            session = requests.Session()
-            try:
-                session.trust_env = False
-            except Exception:
-                pass
-            self.session = session
         try:
-            response = session.post(
-                target_url, data=data, headers=prepared_headers,
-                timeout=timeout, allow_redirects=False)
+            response = session.request(
+                method_clean, canonical_target, data=data,
+                headers=prepared_headers, timeout=timeout,
+                allow_redirects=False)
         except Exception as exc:
             self._audit_decision(
                 "send_error", req, decision, error_type=type(exc).__name__,
@@ -2052,7 +2504,7 @@ class SendGate:
             "sent", req, decision, status_code=status,
             bytes_sent=len(data), content_hash=quote.content_hash,
             route_hash=quote.route_hash,
-            endpoint=_endpoint_display(target_url),
+            endpoint=_endpoint_display(canonical_target),
             credential_id=req.credential_id)
         return SendResult(
             status_code=status, bytes_sent=len(data), quote=quote,
@@ -2072,6 +2524,13 @@ class SendGate:
         now = self._now(now)
         if request.channel != "cache":
             decision = _deny(request, ("cache_channel_required",))
+            self._audit_decision("blocked", request, decision,
+                                 reasons=decision.reasons)
+            raise OutboundBlocked(decision.reasons, decision=decision)
+        if request.storage is not True:
+            decision = _deny(request, ("cache_storage_required",))
+            self._audit_decision("blocked", request, decision,
+                                 reasons=decision.reasons)
             raise OutboundBlocked(decision.reasons, decision=decision)
         if quote is not None:
             decision = evaluate_policy(self.policy, request)
@@ -2079,6 +2538,20 @@ class SendGate:
                 self._audit_decision("blocked", request, decision,
                                      reasons=decision.reasons)
                 raise OutboundBlocked(decision.reasons, decision=decision)
+            base_req = quote._request
+            if not isinstance(base_req, OutboundRequest) or \
+                    base_req.route_hash() != quote.route_hash:
+                self._audit_decision(
+                    "blocked", request, decision, reasons=["route_changed"],
+                    stage="cache_write")
+                raise OutboundBlocked(("route_changed",), decision=decision)
+            base_decision = evaluate_policy(self.policy, base_req)
+            if not base_decision.allowed:
+                self._audit_decision(
+                    "blocked", base_req, base_decision,
+                    reasons=base_decision.reasons, stage="cache_write")
+                raise OutboundBlocked(base_decision.reasons,
+                                      decision=base_decision)
             data_check = serialize_payload(payload)
             reasons: list[str] = []
             if quote.expired(now):
@@ -2087,11 +2560,17 @@ class SendGate:
                 reasons.append("route_changed")
             if quote.content_hash != _sha256_bytes(data_check):
                 reasons.append("content_changed")
-            if not quote.allowed_categories <= decision.allowed_categories:
-                reasons.append("quote_categories_no_longer_allowed")
-            if sensitivity_rank(quote.allowed_sensitivity) > sensitivity_rank(
-                    decision.allowed_sensitivity):
-                reasons.append("quote_sensitivity_no_longer_allowed")
+            reasons.extend(self._decision_binding_reasons(
+                quote, decision))
+            reasons.extend(self._decision_binding_reasons(
+                quote, base_decision))
+            resolved = self._resolved_upstream(request.destination)
+            if resolved == "\0resolver_failed":
+                reasons.append("upstream_resolver_failed")
+            elif resolved is not None and (
+                    str(resolved).strip().lower()
+                    != request.destination.upstream.strip().lower()):
+                reasons.append("upstream_changed")
             excluded_cache = list(quote._excluded_texts)
             for seg in request.segments:
                 allowed_seg = (
@@ -2108,9 +2587,24 @@ class SendGate:
             if reasons:
                 self._audit_decision("blocked", request, decision,
                                      reasons=reasons, stage="cache_write")
+                if any(r in ("upstream_changed", "upstream_resolver_failed")
+                       for r in reasons):
+                    raise DestinationChangedError(
+                        tuple(reasons), decision=decision)
                 raise OutboundBlocked(reasons, decision=decision)
         else:
             quote = self.quote(request, payload, now=now)
+            decision = evaluate_policy(self.policy, request)
+            resolved = self._resolved_upstream(request.destination)
+            if resolved == "\0resolver_failed" or (
+                    resolved is not None
+                    and str(resolved).strip().lower()
+                    != request.destination.upstream.strip().lower()):
+                self._audit_decision(
+                    "blocked", request, decision,
+                    reasons=["upstream_changed"], stage="cache_write")
+                raise DestinationChangedError(
+                    ("upstream_changed",), decision=decision)
         if self.policy.require_consent:
             ok, reason = self._redeem_consent(quote, consent, now)
             if not ok:
@@ -2120,11 +2614,17 @@ class SendGate:
                     provider=request.destination.provider, channel="cache")
                 raise ConsentRequiredError((reason,))
         data = serialize_payload(payload)
-        key = (quote.route_hash, quote.content_hash)
+        key = (quote.route_hash, quote.content_hash,
+               request.project, request.all_paths)
         entry = {
             "route_hash": quote.route_hash,
             "content_hash": quote.content_hash,
             "allowed_categories": sorted(quote.allowed_categories),
+            "allowed_sensitivity": quote.allowed_sensitivity,
+            "effective_sensitivity": request.effective_sensitivity,
+            "project": request.project,
+            "all_paths": request.all_paths,
+            "storage": bool(request.storage),
             "bytes": data,
             "created_at": now,
             "provider": request.destination.provider,
@@ -2136,10 +2636,12 @@ class SendGate:
             route_hash=quote.route_hash,
             content_hash=quote.content_hash,
             allowed_categories=sorted(quote.allowed_categories),
+            allowed_sensitivity=quote.allowed_sensitivity,
             provider=request.destination.provider,
             channel="cache",
-            storage=True,
+            storage=bool(request.storage),
             retention=request.retention,
+            project=request.project,
             bytes_len=len(data),
         )
         return {
@@ -2156,32 +2658,74 @@ class SendGate:
         content_hash: str | None = None,
         now: float | None = None,
     ) -> bytes | None:
+        del now
         decision = self.evaluate(request)
         if not decision.allowed:
             self.audit.record(
                 "cache_blocked", reasons=list(decision.reasons),
                 decision=decision.to_dict())
             raise OutboundBlocked(decision.reasons, decision=decision)
+        resolved = self._resolved_upstream(request.destination)
+        if resolved == "\0resolver_failed" or (
+                resolved is not None
+                and str(resolved).strip().lower()
+                != request.destination.upstream.strip().lower()):
+            self.audit.record(
+                "cache_blocked", reasons=["upstream_changed"],
+                route_hash=request.route_hash(),
+                provider=request.destination.provider, channel="cache")
+            raise DestinationChangedError(
+                ("upstream_changed",), decision=decision)
         route_hash = request.route_hash()
         with self._cache_lock:
             candidates = [
                 (key, entry) for key, entry in self._cache.items()
                 if key[0] == route_hash
                 and (content_hash is None or key[1] == content_hash)
+                and len(key) >= 4
+                and key[2] == request.project
+                and key[3] == request.all_paths
             ]
             if not candidates:
                 self.audit.record(
                     "cache_miss", route_hash=route_hash,
                     provider=request.destination.provider, channel="cache")
                 return None
-            key, entry = sorted(candidates, key=lambda kv: kv[1]["created_at"])[-1]
+            key, entry = sorted(
+                candidates, key=lambda kv: kv[1]["created_at"])[-1]
+            reasons: list[str] = []
+            if _sha256_bytes(entry["bytes"]) != entry["content_hash"]:
+                reasons.append("cache_content_corrupt")
             if not set(entry["allowed_categories"]) <= set(
                     decision.allowed_categories):
+                reasons.append("cache_categories_not_allowed")
+            if sensitivity_rank(entry.get("allowed_sensitivity", "unknown")
+                                ) > sensitivity_rank(
+                                    decision.allowed_sensitivity):
+                reasons.append("cache_sensitivity_not_allowed")
+            if sensitivity_rank(entry.get("effective_sensitivity", "unknown")
+                                ) > sensitivity_rank(
+                                    decision.allowed_sensitivity):
+                reasons.append("cache_sensitivity_not_allowed")
+            excluded: list[str] = []
+            for seg in request.segments:
+                allowed_seg = (
+                    seg.label.known
+                    and "unknown" not in seg.label.categories
+                    and seg.label.categories <= decision.allowed_categories
+                    and sensitivity_rank(seg.label.sensitivity)
+                    <= sensitivity_rank(decision.allowed_sensitivity))
+                if not allowed_seg and seg.text:
+                    excluded.append(seg.text)
+            reasons.extend(final_inspection_reasons(
+                entry["bytes"], request=request, decision=decision,
+                policy=self.policy, excluded_texts=excluded))
+            if reasons:
                 self.audit.record(
-                    "cache_blocked", reasons=["cache_categories_not_allowed"],
+                    "cache_blocked", reasons=sorted(set(reasons)),
                     route_hash=route_hash,
                     provider=request.destination.provider, channel="cache")
-                raise OutboundBlocked(("cache_categories_not_allowed",),
+                raise OutboundBlocked(tuple(sorted(set(reasons))),
                                       decision=decision)
             self.audit.record(
                 "cache_read",
@@ -2193,7 +2737,7 @@ class SendGate:
             return bytes(entry["bytes"])
 
     @property
-    def cache_keys(self) -> tuple[tuple[str, str], ...]:
+    def cache_keys(self) -> tuple[tuple, ...]:
         with self._cache_lock:
             return tuple(sorted(self._cache))
 
