@@ -1426,10 +1426,14 @@ def test_repair1_aggregator_ambiguity_provider_collision_and_retention_fail_clos
     assert res_a.billing_route is not None and res_b.billing_route is not None
     assert res_a.billing_route.provider == requested.provider
     assert res_a.billing_route.endpoint == (
-        f"{requested.endpoint}#upstream={up_a.provider}|{up_a.endpoint}")
+        f"{requested.endpoint}#upstream="
+        f"{__import__('urllib.parse', fromlist=['quote']).quote(up_a.provider, safe='')}|"
+        f"{__import__('urllib.parse', fromlist=['quote']).quote(up_a.endpoint, safe='')}")
     assert res_b.billing_route.provider == requested.provider
     assert res_b.billing_route.endpoint == (
-        f"{requested.endpoint}#upstream={up_b.provider}|{up_b.endpoint}")
+        f"{requested.endpoint}#upstream="
+        f"{__import__('urllib.parse', fromlist=['quote']).quote(up_b.provider, safe='')}|"
+        f"{__import__('urllib.parse', fromlist=['quote']).quote(up_b.endpoint, safe='')}")
     assert res_a.billing_route != res_b.billing_route
     assert res_a.price_record.input_per_mtok == Decimal("1.00")
     assert res_b.price_record.input_per_mtok == Decimal("2.00")
@@ -1606,7 +1610,15 @@ def test_repair2_aggregator_billing_route_preserves_identity_and_never_inherits_
     assert res.billing_route is not None
     assert res.billing_route.provider == requested.provider
     assert res.billing_route.endpoint == (
-        f"{requested.endpoint}#upstream={direct_anthropic.provider}|{direct_anthropic.endpoint}")
+        f"{requested.endpoint}#upstream="
+        f"{__import__('urllib.parse', fromlist=['quote']).quote(direct_anthropic.provider, safe='')}|"
+        f"{__import__('urllib.parse', fromlist=['quote']).quote(direct_anthropic.endpoint, safe='')}")
+    # Percent-encoding prevents delimiter collision across distinct upstream pairs.
+    c1 = pcp.aggregator_billing_route(
+        requested, pcp.Route("a|b", "c", "m", "2026-12", "global", "standard"))
+    c2 = pcp.aggregator_billing_route(
+        requested, pcp.Route("a", "b|c", "m", "2026-12", "global", "standard"))
+    assert c1 != c2 and c1.endpoint != c2.endpoint
     assert res.billing_route != direct_anthropic
     # Must NEVER inherit direct-API Anthropic price or capability.
     assert res.price_record is None

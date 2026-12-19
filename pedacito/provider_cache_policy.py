@@ -36,6 +36,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, localcontext
 from typing import Any, Iterable, Mapping
+from urllib.parse import quote
 
 VERSION = 1
 
@@ -786,7 +787,8 @@ def aggregator_billing_route(requested_route: Route, upstream_route: Route) -> R
     return Route(
         provider=requested_route.provider,
         endpoint=(f"{requested_route.endpoint}#upstream="
-                  f"{upstream_route.provider}|{upstream_route.endpoint}"),
+                  f"{quote(upstream_route.provider, safe='')}|"
+                  f"{quote(upstream_route.endpoint, safe='')}"),
         model=upstream_route.model,
         version=upstream_route.version,
         region=upstream_route.region,
