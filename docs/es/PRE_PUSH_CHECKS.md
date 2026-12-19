@@ -22,16 +22,23 @@ la lista de lanzamiento en [RELEASE.md](../../RELEASE.md).
 * Un mecanismo de aislamiento aplicable para la ejecución del candidato,
   probado con un autotest empírico (un mecanismo que omite el aislamiento en
   silencio es rechazado):
-  * Linux: `bubblewrap` (preferido cuando pasa) o `unshare` con namespaces de
-    usuario+mount+red+pid; el sandbox levanta el loopback, oculta los
-    directorios del propietario, monta la raíz de solo lectura y limita la
-    CPU y la escritura.
+  * Linux: `bubblewrap` (`bwrap --unshare-all`, que elimina capacidades y
+    levanta el loopback de forma nativa en un network namespace aislado);
+    oculta `/tmp`, `/run`, `/var/tmp`, `/home`, `/mnt`, `/media`, `/srv` y
+    `/root` (además del home real y el checkout si están en otra ruta) con
+    `tmpfs`, remonta en solo lectura las máscaras del propietario/host, monta
+    `/` de solo lectura, expone solo la cadena de prefijo/venv/symlinks del
+    intérprete Python resuelto en solo lectura, enlaza únicamente el
+    directorio de trabajo desechable en lectura-escritura y limita CPU y
+    escritura. `unshare --map-root-user` se rechaza porque conserva
+    `CAP_SYS_ADMIN` dentro del user namespace.
   * macOS: `sandbox-exec` (sin probar en el hardware de desarrollo v0.9.6;
     bloquea salvo que su autotest pase).
 * Los directorios de trabajo de instantáneas/sandboxes deben estar fuera de
   los prefijos ocultos del sandbox (`/tmp`, `/run`, `/dev/shm`, `/media`,
   `/srv`, `/root`); un `--work-dir` bajo alguno de ellos se redirige a
-  `/var/tmp` con una nota.
+  `/var/tmp` con una nota. Dentro de `bwrap`, el propio `/var/tmp` queda
+  oculto en solo lectura salvo el único directorio de trabajo enlazado.
 * Cuando no hay ningún mecanismo disponible, el motor **bloquea la ejecución
   del candidato** (seguro por diseño). La inspección estática sigue
   ejecutándose, porque solo trata el contenido del candidato como datos.
@@ -42,10 +49,12 @@ Verifica el límite cuando quieras:
 python scripts/pre_push_check.py selftest
 ```
 
-Demuestra que el canario fuera del sandbox es ilegible para el código del
-candidato y queda intacto, que la egresión a TEST-NET-1 está denegada, que el
-loopback funciona dentro del sandbox (pruebas fake-server/GUI en 127.0.0.1),
-que existe un network namespace nuevo, que un control dentro del sandbox se
+Demuestra que los canarios fuera del sandbox bajo `$HOME` real y `/var/tmp`
+son ilegibles, no escribibles y quedan intactos, que `umount2('/tmp', 0)` y
+`mount(MS_REMOUNT)` fallan con `EPERM` (capacidades efectivas en cero), que
+la egresión a TEST-NET-1 está denegada (`ENETUNREACH`), que el loopback
+funciona dentro del sandbox (pruebas fake-server/GUI en 127.0.0.1), que
+existe un network namespace nuevo, que un control dentro del sandbox se
 ejecuta, que las credenciales del propietario se depuran y que se usa el home
 del sandbox. El código de salida 0 significa que el límite está aplicado.
 
@@ -184,20 +193,25 @@ espera la matriz completa de CI en ese SHA → etiqueta → construye → public
 | `missing-history` | la base anunciada o el SHA fuente no está en local | `git fetch origin` (o un clon completo) |
 | `diverged-base` | la ref remota tiene commits que el push no lleva | fusiona o rebase, luego comprueba de nuevo |
 | `unknown-integration-base` | rama nueva sin base verificable | `git fetch origin` o `--integration-base <sha>` |
-| `isolation-unavailable` | no hay sandbox aplicable en este host | `python scripts/pre_push_check.py selftest`; instala `unshare`/`bubblewrap` |
+| `isolation-unavailable` | no hay sandbox aplicable en este host | `python scripts/pre_push_check.py selftest`; instala `bubblewrap` (`bwrap`) |
 | `workflow-drift` | el workflow difiere del inventario revisado | concilia el inventario con el propietario |
 | `revalidation-mismatch` | una ref se movió durante la comprobación | volver a ejecutar la comprobación; no se hizo push |
 
 ## Limitaciones conocidas
 
-* Los directorios del host `/tmp`, `/run`, `/dev/shm`, `/media`, `/srv` y
-  `/root` quedan ocultos (tmpfs) dentro del sandbox, de modo que los sockets
-  del host y el canario ahí son inalcanzables; los unix sockets abstractos y
-  los sockets bajo rutas visibles (p. ej. `/var/tmp`) no se sellan.
-* La raíz de solo lectura deja los archivos del home y del proyecto del
-  propietario legibles (nunca escribibles) para el código del candidato; la
-  depuración de credenciales, el home del sandbox y los directorios ocultos
-  cubren las rutas comunes de secretos.
+* Los directorios del host `/tmp`, `/run`, `/var/tmp`, `/home`, `/mnt`,
+  `/media`, `/srv` y `/root` (además del home real y el checkout si están en
+  otra ruta) quedan ocultos con `tmpfs` dentro de `bwrap --unshare-all`, con
+  las máscaras del propietario/host remontadas en solo lectura; `$HOME` real
+  (`~/.ssh`, `~/.gitconfig`), el checkout vivo y los hermanos en `/var/tmp` no
+  son ni legibles ni escribibles para el código del candidato. Solo quedan
+  expuestos la cadena de prefijo/venv/symlinks del intérprete Python resuelto
+  (solo lectura) y el directorio de trabajo desechable (lectura-escritura).
+  Los archivos del sistema bajo `/` en solo lectura (`/usr`, `/lib`, `/etc`)
+  siguen legibles según lo necesiten las herramientas.
+* `unshare --map-root-user` se rechaza en Linux porque conserva
+  `CAP_SYS_ADMIN` en el user namespace; los hosts Linux sin `bubblewrap`
+  fallan en cerrado y bloquean la ejecución del candidato.
 * `RLIMIT_NPROC` y los límites de espacio de direcciones vienen desactivados
   por defecto para no romper workers de pruebas paralelos legítimos; el tiempo
   de CPU y el tamaño de escritura siempre están limitados.

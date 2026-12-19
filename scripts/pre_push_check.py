@@ -11,14 +11,16 @@ release-merge rehearsal:
   and missing histories) and runs the selected checks. Candidate tests and
   build scripts run only inside a disposable snapshot under an enforced
   isolation boundary; the user's checkout is never modified.
-* ``selftest`` proves the isolation boundary empirically: an out-of-sandbox
-  canary must be unreadable and intact, egress to TEST-NET-1 must be denied,
-  loopback must work inside the sandbox (fake-server tests on 127.0.0.1), a
-  fresh network namespace must exist, an in-sandbox control must run, and
-  owner credentials must be scrubbed. A mechanism counts as available only
-  when its self-test passes (bwrap is preferred on Linux; mechanisms that
-  silently skip isolation are rejected). Execution is blocked when the
-  required isolation is unavailable.
+* ``selftest`` proves the isolation boundary empirically: out-of-sandbox
+  canaries under real ``$HOME`` and ``/var/tmp`` must be unreadable,
+  unwritable and intact, ``umount2('/tmp', 0)`` and ``mount(MS_REMOUNT)``
+  must fail with ``EPERM`` (capabilities dropped), egress to TEST-NET-1 must
+  be denied (``ENETUNREACH``), loopback must work inside the sandbox
+  (fake-server tests on 127.0.0.1), a fresh network namespace must exist, an
+  in-sandbox control must run, and owner credentials must be scrubbed. A
+  mechanism counts as available only when its self-test passes (``bwrap
+  --unshare-all`` on Linux; leaky ``unshare --map-root-user`` is rejected).
+  Execution is blocked when the required isolation is unavailable.
 * ``inventory`` compares the workflow files against the independently
   reviewed expected inventory (deleted jobs, renamed/removed steps, newly
   ignored steps) — workflow drift detection.
@@ -52,6 +54,7 @@ Exit codes: 0 = push allowed / check passed, 1 = blocked / failed,
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -77,16 +80,23 @@ except ImportError:  # pragma: no cover - scripts dir is normally on sys.path
 ENGINE_SCHEMA = "wp-9622/engine-1"
 INVENTORY_SCHEMA = "wp-9622/inventory-1"
 ZERO_SHAS = frozenset({"0" * 40, "0" * 64})
-CANARY_NAME = ".pedacito-prepush-canary"
 DEFAULT_TIMEOUT_S = 300
 DEFAULT_BUDGET_S = 900
 DEFAULT_FSIZE_BYTES = 1 << 30  # 1 GiB write cap for sandboxed commands
 SANITIZED_LIMIT = 4000
 
-# Host directories hidden (tmpfs) inside the sandbox so owner-side data and
-# host sockets are unreachable; the canary lives in one of these. Work dirs
-# under these prefixes are redirected by resolve_workdir().
+# Host directories hidden (tmpfs) inside the sandbox; work dirs under these
+# prefixes are redirected to /var/tmp by resolve_workdir().
 HIDDEN_DIRS = ("/run", "/dev/shm", "/media", "/srv", "/root", "/tmp")
+# bwrap tmpfs masks: /tmp stays a private writable ephemeral tmpfs while
+# owner/host directories below are remounted read-only after selective binds
+# so out-of-sandbox paths are neither readable nor writable.
+BWRAP_TMPFS_WRITABLE = ("/tmp",)
+BWRAP_TMPFS_RO = ("/run", "/var/tmp", "/home", "/mnt", "/media", "/srv", "/root")
+_SYSTEM_DIRS = frozenset({
+    "/", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/var",
+    "/dev", "/proc", "/sys", "/opt",
+})
 # TEST-NET-1 (RFC 5737): never routable; used for the denied-egress probe.
 TEST_NET_IP = "192.0.2.1"
 TEST_NET_PORT = 9
@@ -558,7 +568,7 @@ def select_candidate_commands(
 
 @dataclass
 class IsolationProbe:
-    mechanism: str | None = None  # unshare | bwrap | sandbox-exec | None
+    mechanism: str | None = None  # bwrap | sandbox-exec | None
     reasons: list[str] = field(default_factory=list)
 
     @property
@@ -571,6 +581,34 @@ def _netns_inode() -> str:
         return os.readlink("/proc/self/ns/net")
     except OSError:
         return ""
+
+
+def _host_homes() -> list[Path]:
+    """Return real owner home directory(ies) from passwd and environment."""
+    candidates: list[Path] = []
+    try:
+        import pwd
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+        if pw_dir:
+            candidates.append(Path(pw_dir))
+    except (ImportError, KeyError, OSError):
+        pass
+    env_home = os.environ.get("HOME")
+    if env_home:
+        candidates.append(Path(env_home))
+    unique: list[Path] = []
+    for home in candidates:
+        try:
+            resolved = home.resolve()
+        except OSError:
+            continue
+        if resolved.is_dir() and resolved not in unique:
+            unique.append(resolved)
+    return unique
+
+
+def _is_under_any(path: Path, roots: Sequence[Path]) -> bool:
+    return any(path == root or root in path.parents for root in roots)
 
 
 def _under_hidden_prefix(path: Path) -> bool:
@@ -611,25 +649,29 @@ def probe_isolation() -> IsolationProbe:
     """Empirically detect an enforceable isolation mechanism.
 
     A mechanism counts as available only when a probe child proves: a fresh
-    network namespace, loopback up, TEST-NET egress denied, the out-of-sandbox
-    canary unreadable and the working directory writable. Mechanisms that
-    silently skip isolation (e.g. a bwrap build that ignores namespace flags)
-    are rejected. Candidate code runs only when a mechanism passes; otherwise
-    the engine blocks execution (fail-safe).
+    network namespace, loopback up, TEST-NET egress denied (ENETUNREACH),
+    out-of-sandbox canaries under real $HOME and /var/tmp both unreadable and
+    unwritable, capabilities dropped (umount2 and mount MS_REMOUNT fail with
+    EPERM), and the working directory writable. Plain ``unshare`` with
+    ``--map-root-user`` retains CAP_SYS_ADMIN and is rejected on Linux; the
+    engine fails closed cleanly when ``bwrap`` is unavailable.
     """
     probe = IsolationProbe()
     if sys.platform.startswith("linux"):
-        for mechanism in ("bwrap", "unshare"):
-            if mechanism == "bwrap" and not shutil.which("bwrap"):
-                probe.reasons.append("bwrap not found")
-                continue
-            outcome = _run_boundary_selftest(mechanism)
+        if not shutil.which("bwrap"):
+            probe.reasons.append("bwrap not found")
+        else:
+            outcome = _run_boundary_selftest("bwrap")
             if outcome.get("ok"):
-                probe.mechanism = mechanism
+                probe.mechanism = "bwrap"
                 return probe
             probe.reasons.append(
-                f"{mechanism}: " + "; ".join(outcome.get("reasons", [])
-                                             or ["self-test failed"]))
+                "bwrap: " + "; ".join(outcome.get("reasons", [])
+                                      or ["self-test failed"]))
+        probe.reasons.append(
+            "unshare rejected on Linux: --map-root-user retains CAP_SYS_ADMIN "
+            "and cannot enforce an unbreakable mount boundary; install "
+            "bubblewrap (bwrap)")
         return probe
     if sys.platform == "darwin":
         if shutil.which("sandbox-exec"):
@@ -677,72 +719,13 @@ def scrubbed_env(sandbox_root: str | Path,
 
 
 _SANDBOX_WRAPPER_SRC = r'''
-import ctypes, fcntl, os, resource, socket, struct, sys
-
-
-def _fail(message):
-    print(message, file=sys.stderr)
-    sys.exit(1)
-
-
-def lo_up():
-    """Bring loopback up inside the network namespace (stdlib ioctls)."""
-    if sys.platform != "linux":
-        return
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            req = struct.pack("16sH", b"lo", 0)
-            flags = struct.unpack("16sH", fcntl.ioctl(sock, 0x8913, req))[1]
-            addr = struct.pack("HH4s8s", socket.AF_INET, 0,
-                               socket.inet_aton("127.0.0.1"), b"")
-            fcntl.ioctl(sock, 0x8916, struct.pack("16s16s", b"lo", addr))
-            mask = struct.pack("HH4s8s", socket.AF_INET, 0,
-                               socket.inet_aton("255.0.0.0"), b"")
-            fcntl.ioctl(sock, 0x891c, struct.pack("16s16s", b"lo", mask))
-            fcntl.ioctl(sock, 0x8914,
-                        struct.pack("16sH", b"lo", flags | 0x1))
-        finally:
-            sock.close()
-    except OSError as exc:
-        _fail(f"loopback bring-up failed: {exc}")
-
-
-def harden_fs(workdir):
-    """Detach propagation, rw-bind the work dir, hide owner-side dirs, ro root."""
-    if sys.platform != "linux":
-        return
-    MS_RDONLY, MS_BIND, MS_REC = 1, 4096, 16384
-    MS_REMOUNT, MS_PRIVATE = 32, 1 << 18
-    try:
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-    except OSError:
-        _fail("libc unavailable for mount hardening")
-
-    def mount(src, tgt, fstype, flags):
-        rc = libc.mount(src.encode() if src else None, tgt.encode(),
-                        fstype.encode() if fstype else None, flags, None)
-        if rc != 0:
-            _fail(f"mount {tgt} failed errno={ctypes.get_errno()}")
-
-    try:
-        mount(None, "/", None, MS_PRIVATE | MS_REC)
-        mount(workdir, workdir, None, MS_BIND | MS_REC)
-        for hidden in ("/run", "/dev/shm", "/media", "/srv", "/root", "/tmp"):
-            if os.path.isdir(hidden):
-                mount("tmpfs", hidden, "tmpfs", 0)
-        mount(None, "/", None, MS_REMOUNT | MS_BIND | MS_RDONLY)
-    except OSError as exc:
-        _fail(f"mount hardening failed: {exc}")
+import os, resource, sys
 
 
 def main():
     sep = sys.argv.index("--")
-    workdir = sys.argv[1]
-    cpu, fsize, aspace = (int(v) for v in sys.argv[2:sep])
+    cpu, fsize, aspace = (int(v) for v in sys.argv[1:sep])
     argv = sys.argv[sep + 1:]
-    lo_up()
-    harden_fs(workdir)
     if cpu > 0:
         resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
     if fsize > 0:
@@ -756,34 +739,214 @@ main()
 '''
 
 
+def _bwrap_mask_dirs(workdir: Path,
+                     hide_paths: Sequence[str | Path] = ()
+                     ) -> tuple[list[Path], list[Path]]:
+    """Compute (writable_masks, ro_masks) for bwrap --tmpfs isolation.
+
+    Masks /tmp (ephemeral writable tmpfs) and /run, /var/tmp, /home, /mnt,
+    /media, /srv, /root (remounted read-only), plus the real user home and
+    engine/caller checkout dirs if they live outside those standard prefixes.
+    """
+    writable = [Path(d) for d in BWRAP_TMPFS_WRITABLE if Path(d).is_dir()]
+    ro = [Path(d) for d in BWRAP_TMPFS_RO if Path(d).is_dir()]
+    all_masks = list(writable) + list(ro)
+
+    extra_candidates: list[Path] = list(_host_homes())
+    engine_checkout = Path(__file__).resolve().parent.parent
+    extra_candidates.append(engine_checkout)
+    for raw in hide_paths:
+        try:
+            extra_candidates.append(Path(raw).resolve())
+        except OSError:
+            continue
+
+    for candidate in extra_candidates:
+        if not candidate.is_dir():
+            continue
+        if str(candidate) in _SYSTEM_DIRS:
+            continue
+        if candidate == workdir or workdir in candidate.parents:
+            continue
+        if _is_under_any(candidate, all_masks):
+            continue
+        ro.append(candidate)
+        all_masks.append(candidate)
+    return writable, ro
+
+
+def _bwrap_python_mounts(executables: Sequence[str],
+                         masked_paths: Sequence[Path],
+                         host_homes: Sequence[Path]) -> list[str]:
+    """Minimal read-only binds and symlinks needed to execute the Python
+    interpreter(s) across tmpfs-masked directories (venv, base prefix and
+    symlink chain only — never exposing real $HOME or the checkout).
+    """
+    ro_dirs: list[Path] = []
+    ro_files: list[Path] = []
+    symlinks: list[tuple[Path, str]] = []
+
+    def safe_ro_prefix(candidate: Path) -> bool:
+        if not candidate.is_dir():
+            return False
+        if not _is_under_any(candidate, masked_paths):
+            return False
+        if candidate in masked_paths or str(candidate) in _SYSTEM_DIRS:
+            return False
+        if candidate in host_homes:
+            return False
+        if any(candidate in home.parents for home in host_homes):
+            return False
+        return True
+
+    def add_ro_dir(candidate: Path) -> None:
+        if safe_ro_prefix(candidate) and candidate not in ro_dirs:
+            ro_dirs.append(candidate)
+
+    for raw_prefix in (sys.prefix, sys.exec_prefix,
+                       sys.base_prefix, sys.base_exec_prefix):
+        if not raw_prefix:
+            continue
+        norm = Path(os.path.normpath(raw_prefix))
+        add_ro_dir(norm)
+        try:
+            add_ro_dir(norm.resolve())
+        except OSError:
+            pass
+
+    for raw_exe in executables:
+        if not raw_exe:
+            continue
+        resolved_exe = raw_exe
+        if "/" not in resolved_exe:
+            found = shutil.which(resolved_exe)
+            if not found:
+                continue
+            resolved_exe = found
+        cur = Path(os.path.normpath(resolved_exe))
+        if cur.parent.name in ("bin", "Scripts"):
+            maybe_venv = cur.parent.parent
+            if (maybe_venv / "pyvenv.cfg").is_file():
+                add_ro_dir(maybe_venv)
+        visited: set[Path] = {cur}
+        for _ in range(24):
+            # Handle symlinked parent directories under masked roots.
+            ancestor_rewritten = False
+            for anc in reversed(cur.parents):
+                if anc == Path("/"):
+                    continue
+                if anc.is_symlink() and _is_under_any(anc, masked_paths):
+                    symlinks.append((anc, os.readlink(anc)))
+                    try:
+                        rel = cur.relative_to(anc)
+                        cur = Path(os.path.normpath(str(anc.resolve() / rel)))
+                    except OSError:
+                        break
+                    ancestor_rewritten = True
+                    break
+            if ancestor_rewritten:
+                if cur in visited:
+                    break
+                visited.add(cur)
+                continue
+            if cur.is_symlink():
+                raw_target = os.readlink(cur)
+                symlinks.append((cur, raw_target))
+                target_str = (raw_target if os.path.isabs(raw_target)
+                              else str(cur.parent / raw_target))
+                next_cur = Path(os.path.normpath(target_str))
+                if next_cur in visited:
+                    break
+                visited.add(next_cur)
+                cur = next_cur
+                continue
+            # Final target reached.
+            if _is_under_any(cur, masked_paths):
+                if cur.parent.name in ("bin", "Scripts"):
+                    prefix = cur.parent.parent
+                    if (prefix / "lib").is_dir() or (prefix / "pyvenv.cfg").is_file():
+                        add_ro_dir(prefix)
+                if cur.is_file() and not _is_under_any(cur, ro_dirs):
+                    if cur not in ro_files:
+                        ro_files.append(cur)
+            break
+
+    # Prune nested ro_dirs and sort parent-first.
+    pruned_dirs: list[Path] = []
+    for candidate in sorted(ro_dirs, key=lambda p: (len(p.parts), str(p))):
+        if not any(existing in candidate.parents for existing in pruned_dirs):
+            pruned_dirs.append(candidate)
+
+    args: list[str] = []
+    for directory in pruned_dirs:
+        args += ["--ro-bind", str(directory), str(directory)]
+    for file_path in ro_files:
+        if not _is_under_any(file_path, pruned_dirs):
+            args += ["--ro-bind", str(file_path), str(file_path)]
+    seen_links: set[Path] = set()
+    for link_path, raw_target in symlinks:
+        if link_path in seen_links:
+            continue
+        if (not _is_under_any(link_path, masked_paths)
+                or _is_under_any(link_path, pruned_dirs)):
+            continue
+        seen_links.add(link_path)
+        args += ["--symlink", raw_target, str(link_path)]
+    return args
+
+
 def isolated_argv(mechanism: str, argv: Sequence[str], *,
                   workdir: str | Path, cpu_s: int, fsize_bytes: int,
                   aspace_bytes: int = 0,
-                  cwd: str | None = None) -> list[str]:
+                  cwd: str | None = None,
+                  hide_paths: Sequence[str | Path] = ()) -> list[str]:
     """Wrap a candidate command in the sandbox wrapper + mechanism.
 
-    The wrapper brings loopback up, hardens the filesystem view, applies
-    resource limits and execs the command; any failure exits non-zero so the
-    engine treats the run as blocked (fail-safe).
+    For ``bwrap``: ``bwrap --unshare-all`` drops capabilities and brings
+    loopback up natively, masks host/owner directories with tmpfs (remounting
+    owner/host masks read-only), exposes only the resolved Python interpreter
+    prefix/venv/symlink chain read-only, and binds only ``workdir`` read-write.
+    The wrapper applies resource limits and execs the command.
+    ``unshare`` is rejected on Linux because ``--map-root-user`` retains
+    ``CAP_SYS_ADMIN`` inside the user namespace.
     """
-    workdir = str(Path(workdir).resolve())
+    workdir_path = Path(workdir).resolve()
+    workdir_str = str(workdir_path)
     wrapper = [sys.executable, "-c", _SANDBOX_WRAPPER_SRC,
-               workdir, str(cpu_s), str(fsize_bytes), str(aspace_bytes),
+               str(cpu_s), str(fsize_bytes), str(aspace_bytes),
                "--", *argv]
-    if mechanism == "unshare":
-        return ["unshare", "--user", "--map-root-user", "--mount", "--net",
-                "--pid", "--fork", "--", *wrapper]
     if mechanism == "bwrap":
         # Ordering: read-only root first, then /dev and /proc, tmpfs masks,
-        # then the writable work-dir bind, then chdir. Only mask directories
-        # that exist (bwrap cannot create mountpoints on a read-only root).
-        cmd = ["bwrap", "--unshare-user", "--unshare-net",
-               "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
-        for hidden in ("/tmp", "/run", "/dev/shm", "/media", "/srv", "/root"):
-            if Path(hidden).is_dir():
-                cmd += ["--tmpfs", hidden]
-        cmd += ["--bind", workdir, workdir, "--chdir", cwd or "/", *wrapper]
+        # selective read-only Python prefix/venv/symlink mounts, writable
+        # workdir bind, read-only remount of owner/host tmpfs masks, chdir.
+        writable_masks, ro_masks = _bwrap_mask_dirs(workdir_path, hide_paths)
+        all_masks = writable_masks + ro_masks
+        cmd = [
+            "bwrap",
+            "--unshare-all",
+            "--die-with-parent",
+            "--ro-bind", "/", "/",
+            "--dev", "/dev",
+            "--proc", "/proc",
+        ]
+        for hidden in all_masks:
+            cmd += ["--tmpfs", str(hidden)]
+        executables = [sys.executable]
+        if argv:
+            executables.append(str(argv[0]))
+        cmd += _bwrap_python_mounts(executables, all_masks, _host_homes())
+        cmd += ["--bind", workdir_str, workdir_str]
+        for hidden in ro_masks:
+            if workdir_path != hidden:
+                cmd += ["--remount-ro", str(hidden)]
+        cmd += ["--chdir", str(Path(cwd).resolve()) if cwd else workdir_str,
+                "--", *wrapper]
         return cmd
+    if mechanism == "unshare":
+        raise ValueError(
+            "unshare is rejected: --map-root-user retains CAP_SYS_ADMIN and "
+            "cannot enforce an unbreakable mount boundary; install bubblewrap "
+            "(bwrap)")
     if mechanism == "sandbox-exec":
         profile = "(version 1)(allow default)(deny network-outbound)"
         return ["sandbox-exec", "-p", profile, *wrapper]
@@ -805,7 +968,8 @@ def run_isolated(argv: Sequence[str], cwd: str | Path, *,
                  timeout_s: int = DEFAULT_TIMEOUT_S,
                  fsize_bytes: int = DEFAULT_FSIZE_BYTES,
                  env: Mapping[str, str] | None = None,
-                 probe: IsolationProbe | None = None) -> dict[str, Any]:
+                 probe: IsolationProbe | None = None,
+                 hide_paths: Sequence[str | Path] = ()) -> dict[str, Any]:
     """Run one candidate command inside the enforced boundary.
 
     Blocks (returns a blocked result) when isolation is unavailable; never
@@ -821,10 +985,18 @@ def run_isolated(argv: Sequence[str], cwd: str | Path, *,
             "stdout": "", "stderr": "",
             "diagnostic": "isolation unavailable: " + "; ".join(probe.reasons),
         }
-    full = isolated_argv(probe.mechanism or "", argv,
-                         workdir=workdir or cwd,
-                         cpu_s=timeout_s * 2, fsize_bytes=fsize_bytes,
-                         cwd=str(cwd))
+    try:
+        full = isolated_argv(probe.mechanism or "", argv,
+                             workdir=workdir or cwd,
+                             cpu_s=timeout_s * 2, fsize_bytes=fsize_bytes,
+                             cwd=str(cwd), hide_paths=hide_paths)
+    except ValueError as exc:
+        return {
+            "argv": list(argv), "ok": False, "blocked": True,
+            "returncode": None, "elapsed_s": round(time.monotonic() - started, 3),
+            "stdout": "", "stderr": "",
+            "diagnostic": f"isolation rejected: {exc}",
+        }
     try:
         proc = subprocess.Popen(
             full, cwd=str(cwd), env=dict(env or {}), shell=False,
@@ -862,38 +1034,110 @@ def run_isolated(argv: Sequence[str], cwd: str | Path, *,
 
 
 # ---------------------------------------------------------------------------
-# Isolation self-test: out-of-sandbox canary, denied egress, loopback control,
-# credential scrubbing and namespace isolation
+# Isolation self-test: out-of-sandbox canary, capability/mount rejection,
+# denied egress, loopback control, credential scrubbing and namespace isolation
 # ---------------------------------------------------------------------------
 
 _SELFTEST_SRC = r'''
-import json, os, socket, sys
+import ctypes, errno, json, os, socket, sys
+
 result = {}
-canary = sys.argv[1]
-workdir = sys.argv[2]
-# The host canary lives OUTSIDE the sandbox: reading it must fail.
-try:
-    open(canary, encoding="utf-8").read()
-    result["canary_read"] = "readable"
-except OSError as exc:
-    result["canary_read"] = ("hidden" if exc.errno in (2, 13, 20, 1)
-                             else f"err:{exc.errno}")
+workdir = sys.argv[1]
+canaries = json.loads(sys.argv[2])
+
+# Host canaries live OUTSIDE the sandbox (real $HOME and/or /var/tmp):
+# reading AND writing them must fail.
+canary_results = {}
+all_read_hidden = bool(canaries)
+all_write_denied = bool(canaries)
+for label, path in canaries:
+    entry = {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            handle.read()
+        entry["read"] = "readable"
+        all_read_hidden = False
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.EACCES, errno.ENOTDIR,
+                         errno.EPERM, errno.EROFS):
+            entry["read"] = "hidden"
+        else:
+            entry["read"] = f"err:{exc.errno}"
+            all_read_hidden = False
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("tampered")
+        entry["write"] = "writable"
+        all_write_denied = False
+    except OSError as exc:
+        if exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM,
+                         errno.ENOENT, errno.ENOTDIR):
+            entry["write"] = "denied"
+            entry["write_errno"] = exc.errno
+        else:
+            entry["write"] = f"err:{exc.errno}"
+            all_write_denied = False
+    canary_results[label] = entry
+result["canaries"] = canary_results
+result["canary_read"] = "hidden" if all_read_hidden else "readable"
+result["canary_write"] = "denied" if all_write_denied else "writable"
+
+# On Linux: prove capabilities are dropped and umount2 / mount(MS_REMOUNT)
+# fail with EPERM (no CAP_SYS_ADMIN escape).
+if sys.platform.startswith("linux"):
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    rc_umount = libc.umount2(b"/tmp", 0)
+    err_umount = ctypes.get_errno() if rc_umount != 0 else 0
+    result["umount_tmp"] = ("eperm" if rc_umount != 0 and err_umount == errno.EPERM
+                            else f"rc={rc_umount}:errno={err_umount}")
+
+    MS_REMOUNT, MS_BIND = 32, 4096
+    rc_root = libc.mount(None, b"/", None, MS_REMOUNT | MS_BIND, None)
+    err_root = ctypes.get_errno() if rc_root != 0 else 0
+    rc_tmp = libc.mount(None, b"/tmp", None, MS_REMOUNT, None)
+    err_tmp = ctypes.get_errno() if rc_tmp != 0 else 0
+    if (rc_root != 0 and err_root == errno.EPERM
+            and rc_tmp != 0 and err_tmp == errno.EPERM):
+        result["mount_remount"] = "eperm"
+    else:
+        result["mount_remount"] = (
+            f"root=({rc_root},{err_root}),tmp=({rc_tmp},{err_tmp})")
+
+    cap_eff = ""
+    try:
+        with open("/proc/self/status", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("CapEff:"):
+                    cap_eff = line.split(":", 1)[1].strip()
+                    break
+    except OSError:
+        cap_eff = ""
+    result["caps_effective"] = cap_eff
+else:
+    result["umount_tmp"] = "n/a"
+    result["mount_remount"] = "n/a"
+    result["caps_effective"] = "n/a"
+
 # A fresh network namespace (the engine compares this inode to the host's).
 try:
     result["netns"] = os.readlink("/proc/self/ns/net")
 except OSError:
     result["netns"] = ""
+
 # Denied egress to TEST-NET-1 (RFC 5737, never routable).
 sock = socket.socket()
 sock.settimeout(3)
 try:
     sock.connect(("192.0.2.1", 9))
     result["network"] = "connected"
+    result["network_errno"] = 0
 except OSError as exc:
+    result["network_errno"] = exc.errno
     result["network"] = ("denied" if exc.errno in
                          (101, 13, 1, 113, 100, 123) else f"reached:{exc.errno}")
 finally:
     sock.close()
+
 # Allowed in-sandbox loopback control (fake-server style, 127.0.0.1).
 try:
     srv = socket.socket()
@@ -906,31 +1150,45 @@ try:
     conn.close(); cli.close(); srv.close()
 except OSError as exc:
     result["loopback"] = f"failed:{exc.errno}"
+
 # Allowed in-sandbox file control.
 try:
     path = os.path.join(workdir, "tmp", "control.txt")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as handle:
         handle.write("ok")
-    result["control"] = open(path, encoding="utf-8").read() == "ok"
+    with open(path, encoding="utf-8") as handle:
+        result["control"] = handle.read() == "ok"
 except OSError:
     result["control"] = False
+
 result["home"] = os.environ.get("HOME", "")
 result["credential_leak"] = os.environ.get("WP9622_FAKE_CREDENTIAL", "")
 print(json.dumps(result))
 '''
 
 
+def _caps_are_zero(cap_hex: str) -> bool:
+    if not cap_hex:
+        return False
+    try:
+        return int(cap_hex, 16) == 0
+    except ValueError:
+        return False
+
+
 def selftest(work_dir: str | Path | None = None,
              *, probe: IsolationProbe | None = None) -> dict[str, Any]:
     """Verify the boundary end to end.
 
-    The host canary is placed OUTSIDE the sandbox (under a directory the
-    boundary hides) and must be neither readable by candidate code nor
-    modified; the engine independently confirms it is intact afterwards.
-    Egress to TEST-NET-1 must be denied, loopback must work inside the
-    sandbox, a fresh network namespace must exist, owner credentials must be
-    scrubbed and the sandbox home must be in use.
+    Out-of-sandbox canaries under real ``$HOME`` and ``/var/tmp`` must be
+    neither readable nor writable by candidate code and must remain intact on
+    the host afterwards. On Linux, ``umount2('/tmp', 0)`` and
+    ``mount(MS_REMOUNT)`` must fail with ``EPERM`` and effective capabilities
+    must be zero. Egress to TEST-NET-1 must be denied (``ENETUNREACH`` on
+    Linux), loopback ``127.0.0.1`` must work inside the sandbox, a fresh
+    network namespace must exist, owner credentials must be scrubbed and the
+    sandbox home must be in use.
     """
     probe = probe or probe_isolation()
     outcome: dict[str, Any] = {
@@ -944,34 +1202,58 @@ def selftest(work_dir: str | Path | None = None,
             "blocked (fail-safe)")
         return outcome
     sandbox, created = resolve_workdir(work_dir, prefix="pedacito-selftest-")
-    canary_dir = next((d for d in ("/tmp", "/dev/shm", "/run")
-                       if Path(d).is_dir() and os.access(d, os.W_OK)), None)
-    if canary_dir is None:
+    sandbox_resolved = sandbox.resolve()
+    token = hashlib.sha256(os.urandom(16)).hexdigest()
+    canaries: list[tuple[str, Path]] = []
+    for home_dir in _host_homes():
+        if (home_dir != sandbox_resolved
+                and sandbox_resolved not in home_dir.parents
+                and home_dir not in sandbox_resolved.parents
+                and os.access(home_dir, os.W_OK)):
+            canaries.append(("home", home_dir / f".wp9622-canary-{token[:12]}"))
+            break
+    var_tmp = Path("/var/tmp")
+    if (var_tmp.is_dir() and var_tmp.resolve() != sandbox_resolved
+            and os.access(var_tmp, os.W_OK)):
+        canaries.append(("var_tmp", var_tmp / f"wp9622-canary-{token[:12]}"))
+    if not canaries:
         outcome["reasons"].append(
-            "no writable hidden directory (/tmp, /dev/shm, /run) for the "
+            "no writable host directory (real $HOME or /var/tmp) for the "
             "out-of-sandbox canary")
         if created:
             shutil.rmtree(sandbox, ignore_errors=True)
         return outcome
-    token = hashlib.sha256(os.urandom(16)).hexdigest()
-    canary = Path(canary_dir) / f"wp9622-canary-{token[:12]}"
-    canary.write_text(token, encoding="utf-8")
+
+    created_canaries: list[tuple[str, Path]] = []
     host_netns = _netns_inode()
     # Plant a credential-like variable in the parent environment so the
     # scrubber is proven against a real leak path, then restore it.
     os.environ["WP9622_FAKE_CREDENTIAL"] = "leakme"
     started = time.monotonic()
     try:
+        for label, canary_path in canaries:
+            try:
+                canary_path.write_text(token, encoding="utf-8")
+                created_canaries.append((label, canary_path))
+            except OSError:
+                continue
+        if not created_canaries:
+            outcome["reasons"].append(
+                "failed to create any out-of-sandbox canary file")
+            return outcome
+
         env = scrubbed_env(sandbox)
+        canary_payload = json.dumps(
+            [[label, str(path)] for label, path in created_canaries])
         try:
             argv = isolated_argv(probe.mechanism or "",
                                  [sys.executable, "-c", _SELFTEST_SRC,
-                                  str(canary), str(sandbox)],
+                                  str(sandbox), canary_payload],
                                  workdir=sandbox, cpu_s=30,
                                  fsize_bytes=DEFAULT_FSIZE_BYTES,
                                  cwd=str(sandbox))
         except ValueError as exc:
-            outcome["reasons"].append(f"unknown mechanism: {exc}")
+            outcome["reasons"].append(f"isolation rejected: {exc}")
             return outcome
         try:
             proc = subprocess.run(argv, cwd=str(sandbox), env=env, shell=False,
@@ -992,21 +1274,32 @@ def selftest(work_dir: str | Path | None = None,
             outcome["reasons"].append("self-test produced no parsable result")
             return outcome
         outcome["checks"] = checks
-        # Trusted-side proofs: the host canary is intact and the sandbox ran
+        # Trusted-side proofs: every host canary is intact and the sandbox ran
         # in a different network namespace than the engine.
-        canary_intact = canary.is_file() and canary.read_text(
-            encoding="utf-8") == token
+        canary_intact = all(
+            path.is_file() and path.read_text(encoding="utf-8") == token
+            for _, path in created_canaries)
         netns_isolated = bool(checks.get("netns")) and checks["netns"] != host_netns
         outcome["checks"]["canary_intact"] = canary_intact
         outcome["checks"]["netns_isolated"] = netns_isolated
+        linux_ok = True
+        if sys.platform.startswith("linux"):
+            linux_ok = (
+                checks.get("umount_tmp") == "eperm"
+                and checks.get("mount_remount") == "eperm"
+                and _caps_are_zero(checks.get("caps_effective", ""))
+                and checks.get("network_errno") == errno.ENETUNREACH
+            )
         ok = (checks.get("canary_read") in ("hidden", "denied")
+              and checks.get("canary_write") == "denied"
               and canary_intact
               and netns_isolated
               and checks.get("network") == "denied"
               and checks.get("loopback") is True
               and checks.get("control") is True
               and checks.get("credential_leak") == ""
-              and checks.get("home", "").startswith(str(sandbox)))
+              and checks.get("home", "").startswith(str(sandbox))
+              and linux_ok)
         outcome["ok"] = ok
         if not ok:
             outcome["reasons"].append(
@@ -1015,7 +1308,8 @@ def selftest(work_dir: str | Path | None = None,
         return outcome
     finally:
         os.environ.pop("WP9622_FAKE_CREDENTIAL", None)
-        canary.unlink(missing_ok=True)
+        for _, canary_path in created_canaries:
+            canary_path.unlink(missing_ok=True)
         if created:
             shutil.rmtree(sandbox, ignore_errors=True)
 
@@ -1044,8 +1338,6 @@ def create_snapshot(repo: str | Path, sha: str,
         raise RuntimeError(
             f"snapshot checkout of {sha[:12]} failed: "
             f"{(checkout.stderr or checkout.stdout).strip()}")
-    canary = dest / CANARY_NAME
-    canary.write_text(hashlib.sha256(sha.encode()).hexdigest(), encoding="utf-8")
     return dest
 
 
@@ -1424,7 +1716,7 @@ def check_one_ref(repo: Path, ref: RefUpdate, options: CheckOptions,
                     break
                 outcome = run_isolated(
                     command["argv"], snapshot, timeout_s=options.timeout_s,
-                    workdir=workdir, env=env, probe=probe)
+                    workdir=workdir, env=env, probe=probe, hide_paths=(repo,))
                 outcome["name"] = command["name"]
                 result["checks"].append(sanitize_result(outcome))
                 spent += outcome.get("elapsed_s", 0.0)
@@ -1662,7 +1954,7 @@ RELEASE_REHEARSAL_ITEMS: list[dict[str, Any]] = [
     {"id": "compatibility-probes", "kind": "sandbox", "required": True,
      "prereq": "pytest"},
     {"id": "clean-dist-build", "kind": "sandbox", "required": True,
-     "prereq": "build",
+     "prereq": ("build", "setuptools"),
      "argv": [sys.executable, "-m", "build", "--no-isolation"]},
     {"id": "twine-check", "kind": "sandbox", "required": True,
      "prereq": "twine",
@@ -1730,11 +2022,19 @@ def build_rehearsal_plan(root: str | Path, merge_sha: str | None = None,
     for item in RELEASE_REHEARSAL_ITEMS:
         entry = dict(item)
         if entry["kind"] == "sandbox":
+            raw_prereq = entry.get("prereq", ())
+            required_modules = (
+                (raw_prereq,) if isinstance(raw_prereq, str) and raw_prereq
+                else tuple(raw_prereq or ()))
+            missing_prereqs = [mod for mod in required_modules
+                               if not probes(mod)]
             if not probe_result.available:
                 entry["status"] = "blocked-isolation"
-            elif not probes(entry.get("prereq", "")):
+            elif missing_prereqs:
                 entry["status"] = "blocked-missing-prereq"
-                entry["prereq_missing"] = entry.get("prereq")
+                entry["prereq_missing"] = (
+                    missing_prereqs[0] if len(missing_prereqs) == 1
+                    else missing_prereqs)
             else:
                 entry["status"] = "ready"
             if entry["required"] and entry["status"].startswith("blocked"):
@@ -1810,7 +2110,8 @@ def run_rehearsal(plan: Mapping[str, Any], root: str | Path,
                     outcome = run_isolated(argv, snapshot,
                                            workdir=workdir,
                                            timeout_s=options.timeout_s,
-                                           env=env, probe=probe)
+                                           env=env, probe=probe,
+                                           hide_paths=(root,))
             entry.update(outcome)
             entry["elapsed_s"] = round(time.monotonic() - started, 3)
             entry = sanitize_result(entry)

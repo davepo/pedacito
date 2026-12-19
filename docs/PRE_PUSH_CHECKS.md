@@ -20,15 +20,22 @@ release checklist in [RELEASE.md](../RELEASE.md).
 * An enforceable isolation mechanism for candidate execution, proven by an
   empirical self-test (a mechanism that silently skips isolation is
   rejected):
-  * Linux: `bubblewrap` (preferred when it passes) or `unshare` with
-    user+mount+net+pid namespaces; the sandbox brings loopback up, hides
-    owner-side directories, mounts the root read-only and caps CPU/write
-    size.
+  * Linux: `bubblewrap` (`bwrap --unshare-all`, which drops capabilities and
+    brings loopback up natively in an isolated network namespace); it masks
+    `/tmp`, `/run`, `/var/tmp`, `/home`, `/mnt`, `/media`, `/srv`, `/root`
+    (plus the real home and checkout directories if located elsewhere) with
+    `tmpfs`, remounts owner/host masks read-only, mounts `/` read-only,
+    exposes only the resolved Python interpreter prefix/venv/symlink chain
+    read-only, binds only the disposable work directory read-write, and caps
+    CPU/write size. Plain `unshare --map-root-user` is rejected because it
+    retains `CAP_SYS_ADMIN` inside the user namespace.
   * macOS: `sandbox-exec` (untested on the v0.9.6 development hardware; it
     blocks unless its self-test passes).
 * Snapshot/sandbox work dirs must live outside the sandbox-hidden prefixes
   (`/tmp`, `/run`, `/dev/shm`, `/media`, `/srv`, `/root`); a `--work-dir`
-  under one of them is redirected to `/var/tmp` with a note.
+  under one of them is redirected to `/var/tmp` with a note. Inside `bwrap`,
+  `/var/tmp` itself is masked read-only except for the single bound work
+  directory.
 * When no mechanism is available the engine **blocks candidate execution**
   (fail-safe). Static inspection still runs, because it treats candidate
   content as data only.
@@ -39,8 +46,10 @@ Verify the boundary any time:
 python scripts/pre_push_check.py selftest
 ```
 
-It proves the out-of-sandbox canary is unreadable to candidate code and left
-intact, egress to TEST-NET-1 is denied, loopback works inside the sandbox
+It proves out-of-sandbox canaries under real `$HOME` and `/var/tmp` are
+unreadable, unwritable and left intact, `umount2('/tmp', 0)` and
+`mount(MS_REMOUNT)` fail with `EPERM` (effective capabilities zero), egress
+to TEST-NET-1 is denied (`ENETUNREACH`), loopback works inside the sandbox
 (fake-server/GUI tests on 127.0.0.1), a fresh network namespace exists, an
 in-sandbox control runs, owner credentials are scrubbed and the sandbox home
 is in use. Exit code 0 means the boundary is enforced.
@@ -168,19 +177,24 @@ that SHA → tag → build → publish (see [RELEASE.md](../RELEASE.md)).
 | `missing-history` | advertised base or source SHA not present locally | `git fetch origin` (or a full clone) |
 | `diverged-base` | remote ref has commits the push lacks | merge or rebase, then re-check |
 | `unknown-integration-base` | new branch without a verifiable base | `git fetch origin` or `--integration-base <sha>` |
-| `isolation-unavailable` | no enforceable sandbox on this host | `python scripts/pre_push_check.py selftest`; install `unshare`/`bubblewrap` |
+| `isolation-unavailable` | no enforceable sandbox on this host | `python scripts/pre_push_check.py selftest`; install `bubblewrap` (`bwrap`) |
 | `workflow-drift` | workflow differs from the reviewed inventory | reconcile the inventory with the owner |
 | `revalidation-mismatch` | a ref moved during the check | re-run the check; nothing was pushed |
 
 ## Known limitations
 
-* Host directories `/tmp`, `/run`, `/dev/shm`, `/media`, `/srv` and `/root`
-  are hidden (tmpfs) inside the sandbox, so host sockets and the canary there
-  are unreachable; abstract unix sockets and sockets under visible paths
-  (e.g. `/var/tmp`) are not sealed off.
-* The read-only root keeps owner home and project files readable (but never
-  writable) to candidate code; credential scrubbing, the sandbox home and the
-  hidden directories cover the common secret paths.
+* Host directories `/tmp`, `/run`, `/var/tmp`, `/home`, `/mnt`, `/media`,
+  `/srv` and `/root` (plus the real home and checkout directories if located
+  elsewhere) are masked with `tmpfs` inside `bwrap --unshare-all`, with
+  owner/host masks remounted read-only; real `$HOME` (`~/.ssh`,
+  `~/.gitconfig`), the live checkout and `/var/tmp` siblings are neither
+  readable nor writable to candidate code. Only the resolved Python
+  interpreter prefix/venv/symlink chain (read-only) and the disposable work
+  directory (read-write) are exposed. System files under read-only `/`
+  (`/usr`, `/lib`, `/etc`) remain readable as needed to run tools.
+* Plain `unshare --map-root-user` is rejected on Linux because it retains
+  `CAP_SYS_ADMIN` in the user namespace; Linux hosts without `bubblewrap`
+  fail closed and block candidate execution.
 * `RLIMIT_NPROC` and address-space caps are off by default to avoid breaking
   legitimate parallel test workers; CPU time and write size are always
   bounded.

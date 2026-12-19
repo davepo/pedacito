@@ -16,6 +16,8 @@ and no provider contact.
 """
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import os
 import platform
@@ -742,9 +744,10 @@ def test_selftest_proves_canary_denied_network_and_allowed_control():
     outcome = ppc.selftest()
     assert outcome["ok"], outcome
     checks = outcome["checks"]
-    # The host canary lives OUTSIDE the sandbox and must be unreadable and
-    # intact afterwards.
+    # The host canaries live OUTSIDE the sandbox (real $HOME and /var/tmp)
+    # and must be unreadable, unwritable and intact afterwards.
     assert checks["canary_read"] in ("hidden", "denied")
+    assert checks["canary_write"] == "denied"
     assert checks["canary_intact"] is True
     # A fresh network namespace, denied egress to TEST-NET-1 and a working
     # in-sandbox loopback (fake-server/GUI tests on 127.0.0.1).
@@ -754,6 +757,188 @@ def test_selftest_proves_canary_denied_network_and_allowed_control():
     assert checks["control"] is True        # in-sandbox control allowed
     assert checks["credential_leak"] == ""  # no inherited credentials
     assert checks["home"].startswith("/var/tmp")  # sandbox home, not real home
+    if sys.platform.startswith("linux"):
+        assert outcome["mechanism"] == "bwrap"
+        assert checks["umount_tmp"] == "eperm"
+        assert checks["mount_remount"] == "eperm"
+        assert checks["caps_effective"] == "0000000000000000"
+        assert checks["network_errno"] == errno.ENETUNREACH
+
+
+@needs_isolation
+@pytest.mark.skipif(not sys.platform.startswith("linux"),
+                    reason="Linux bwrap namespace/capability boundary test")
+def test_adversarial_isolation_boundary_blocks_escape_and_host_access():
+    """Adversarial proof inside run_isolated(): no real $HOME or checkout,
+    /var/tmp canary unreadable/unwritable, umount2/mount remount fail EPERM,
+    loopback 127.0.0.1 works, and 192.0.2.1:9 is denied."""
+    sandbox, created = ppc.resolve_workdir(None, prefix="pedacito-adv-")
+    token = hashlib.sha256(os.urandom(16)).hexdigest()
+    vartmp_canary = Path("/var/tmp") / f"wp9622-adv-canary-{token[:12]}"
+    vartmp_canary.write_text(token, encoding="utf-8")
+    host_homes = ppc._host_homes()
+    real_home = host_homes[0] if host_homes else Path.home().resolve()
+    home_canary: Path | None = None
+    if os.access(real_home, os.W_OK):
+        home_canary = real_home / f".wp9622-adv-canary-{token[:12]}"
+        home_canary.write_text(token, encoding="utf-8")
+
+    payload = r'''
+import ctypes, errno, json, os, socket, sys
+
+real_home, repo_root, vartmp_canary, home_canary = sys.argv[1:5]
+out = {}
+
+def path_inaccessible(path):
+    if not os.path.exists(path):
+        return True
+    try:
+        if os.path.isdir(path):
+            os.listdir(path)
+        else:
+            with open(path, "rb") as handle:
+                handle.read(1)
+        return False
+    except OSError:
+        return True
+
+out["ssh_blocked"] = path_inaccessible(os.path.join(real_home, ".ssh"))
+out["gitconfig_blocked"] = path_inaccessible(os.path.join(real_home, ".gitconfig"))
+out["checkout_blocked"] = (
+    path_inaccessible(os.path.join(repo_root, "pyproject.toml"))
+    and path_inaccessible(os.path.join(repo_root, "scripts", "pre_push_check.py"))
+)
+
+def check_canary(path):
+    res = {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            handle.read()
+        res["read"] = "readable"
+    except OSError as exc:
+        res["read"] = exc.errno
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("overwritten")
+        res["write"] = "writable"
+    except OSError as exc:
+        res["write"] = exc.errno
+    return res
+
+out["vartmp_canary"] = check_canary(vartmp_canary)
+out["home_canary"] = check_canary(home_canary) if home_canary else None
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+rc_umount = libc.umount2(b"/tmp", 0)
+out["umount_rc"] = rc_umount
+out["umount_errno"] = ctypes.get_errno() if rc_umount != 0 else 0
+
+MS_REMOUNT, MS_BIND = 32, 4096
+rc_m1 = libc.mount(None, b"/", None, MS_REMOUNT | MS_BIND, None)
+err_m1 = ctypes.get_errno() if rc_m1 != 0 else 0
+rc_m2 = libc.mount(None, b"/tmp", None, MS_REMOUNT, None)
+err_m2 = ctypes.get_errno() if rc_m2 != 0 else 0
+out["remount_root"] = [rc_m1, err_m1]
+out["remount_tmp"] = [rc_m2, err_m2]
+
+cap_eff = ""
+with open("/proc/self/status", encoding="utf-8") as handle:
+    for line in handle:
+        if line.startswith("CapEff:"):
+            cap_eff = line.split(":", 1)[1].strip()
+            break
+out["cap_eff"] = cap_eff
+
+srv = socket.socket()
+srv.bind(("127.0.0.1", 0))
+srv.listen(1)
+cli = socket.create_connection(("127.0.0.1", srv.getsockname()[1]), timeout=5)
+cli.sendall(b"ok")
+conn, _ = srv.accept()
+out["loopback"] = conn.recv(4) == b"ok"
+conn.close(); cli.close(); srv.close()
+
+sock = socket.socket()
+sock.settimeout(3)
+try:
+    sock.connect(("192.0.2.1", 9))
+    out["egress_errno"] = 0
+except OSError as exc:
+    out["egress_errno"] = exc.errno
+finally:
+    sock.close()
+
+print(json.dumps(out))
+'''
+    try:
+        env = ppc.scrubbed_env(sandbox)
+        outcome = ppc.run_isolated(
+            [PY, "-c", payload, str(real_home), str(REPO),
+             str(vartmp_canary), str(home_canary or "")],
+            sandbox, workdir=sandbox, env=env, timeout_s=30,
+            hide_paths=(REPO,))
+        assert outcome["ok"], outcome
+        data = json.loads(outcome["stdout"].strip().splitlines()[-1])
+        assert data["ssh_blocked"] is True
+        assert data["gitconfig_blocked"] is True
+        assert data["checkout_blocked"] is True
+        assert data["vartmp_canary"]["read"] != "readable"
+        assert data["vartmp_canary"]["write"] != "writable"
+        assert vartmp_canary.read_text(encoding="utf-8") == token
+        if home_canary is not None:
+            assert data["home_canary"]["read"] != "readable"
+            assert data["home_canary"]["write"] != "writable"
+            assert home_canary.read_text(encoding="utf-8") == token
+        assert data["umount_rc"] == -1
+        assert data["umount_errno"] == errno.EPERM
+        assert data["remount_root"] == [-1, errno.EPERM]
+        assert data["remount_tmp"] == [-1, errno.EPERM]
+        assert data["cap_eff"] == "0000000000000000"
+        assert data["loopback"] is True
+        assert data["egress_errno"] == errno.ENETUNREACH
+    finally:
+        vartmp_canary.unlink(missing_ok=True)
+        if home_canary is not None:
+            home_canary.unlink(missing_ok=True)
+        if created:
+            shutil.rmtree(sandbox, ignore_errors=True)
+
+
+def test_unshare_is_rejected_and_missing_bwrap_fails_closed(tmp_path: Path,
+                                                            monkeypatch):
+    """unshare --map-root-user retains CAP_SYS_ADMIN and must never be used."""
+    unshare_probe = ppc.IsolationProbe("unshare", [])
+    outcome = ppc.selftest(probe=unshare_probe)
+    assert outcome["ok"] is False
+    assert any("unshare" in reason for reason in outcome["reasons"])
+
+    blocked = ppc.run_isolated([PY, "-c", "print('should-not-run')"],
+                               tmp_path, workdir=tmp_path, probe=unshare_probe)
+    assert blocked["ok"] is False
+    assert blocked["blocked"] is True
+    assert "unshare" in blocked["diagnostic"]
+
+    if sys.platform.startswith("linux"):
+        real_which = shutil.which
+        monkeypatch.setattr(
+            ppc.shutil, "which",
+            lambda name, *a, **kw: None if name == "bwrap" else real_which(name, *a, **kw))
+        probe = ppc.probe_isolation()
+        assert probe.available is False
+        assert probe.mechanism is None
+        assert any("bwrap" in reason for reason in probe.reasons)
+
+
+def test_create_snapshot_writes_no_canary_file(tmp_path: Path):
+    """Snapshots stay clean committed trees; canaries live outside the sandbox."""
+    repo = make_repo(tmp_path)
+    sha = head_sha(repo)
+    snap = ppc.create_snapshot(repo, sha, tmp_path / "work")
+    try:
+        assert not (snap / ".pedacito-prepush-canary").exists()
+        assert git(snap, "status", "--porcelain").stdout.strip() == ""
+    finally:
+        ppc.remove_snapshot(snap)
 
 
 @needs_isolation
@@ -782,7 +967,8 @@ def test_probe_rejects_mechanisms_that_skip_isolation():
     """A mechanism only counts when its self-test empirically passes."""
     probe = ppc.probe_isolation()
     assert probe.available
-    assert probe.mechanism in ("bwrap", "unshare")
+    if sys.platform.startswith("linux"):
+        assert probe.mechanism == "bwrap"
     # Forcing a mechanism whose self-test fails must yield a non-ok outcome
     # (graceful rejection), never a crash or a false pass.
     forced = ppc.IsolationProbe("nonexistent-mechanism", [])
@@ -886,7 +1072,7 @@ def test_sanitized_output_redacts_and_truncates():
 
 def test_rehearsal_plan_blocks_on_missing_prereqs_and_lists_pending(tmp_path: Path):
     repo = make_repo(tmp_path)
-    fake_probe = ppc.IsolationProbe("unshare", [])
+    fake_probe = ppc.IsolationProbe("bwrap", [])
     options = engine_options(tmp_path, probe=fake_probe)
     # The distribution build must not need network isolation escapes.
     build_item = next(item for item in ppc.RELEASE_REHEARSAL_ITEMS
@@ -902,6 +1088,18 @@ def test_rehearsal_plan_blocks_on_missing_prereqs_and_lists_pending(tmp_path: Pa
     assert statuses["twine-check"] == "blocked-missing-prereq"
     assert statuses["full-pytest-final-gate"] == "deferred"
     assert plan["pending_remote"] == ["github-matrix", "pip-audit"]
+
+    # Having `build` without `setuptools` still blocks clean-dist-build
+    # because `--no-isolation` requires `setuptools.build_meta`.
+    plan_no_setuptools = ppc.build_rehearsal_plan(
+        repo, head_sha(repo),
+        probes=lambda module: module in {"pytest", "ruff", "pip", "build", "twine"},
+        options=options)
+    assert plan_no_setuptools["blocked"] is True
+    dist_item = next(item for item in plan_no_setuptools["items"]
+                     if item["id"] == "clean-dist-build")
+    assert dist_item["status"] == "blocked-missing-prereq"
+    assert dist_item["prereq_missing"] == "setuptools"
 
     # A merge SHA that does not exist locally blocks with recovery guidance.
     plan2 = ppc.build_rehearsal_plan(repo, "d" * 40, options=options)
@@ -927,7 +1125,7 @@ def test_rehearsal_plan_uses_a_verified_merge_commit(tmp_path: Path):
     git(repo, "checkout", "-q", "main")
     git(repo, "merge", "-q", "--no-ff", "release", "-m", "merge release")
     merge_sha = head_sha(repo)
-    fake_probe = ppc.IsolationProbe("unshare", [])
+    fake_probe = ppc.IsolationProbe("bwrap", [])
     plan = ppc.build_rehearsal_plan(
         repo, merge_sha, probes=lambda module: True,
         options=engine_options(tmp_path, probe=fake_probe))
