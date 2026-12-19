@@ -1,18 +1,52 @@
 name: Release
 
+# WP-9628: build once from the exact integrated commit, freeze the artifact
+# integrity manifest, and promote the *same verified bytes* under explicit
+# owner approval. Publication never edits source and never rebuilds.
+#
+# - Tag push (v*)           -> freeze + build + verify only. No publication.
+# - workflow_dispatch       -> manual, approval-gated promotion of the exact
+#   prebuilt bundle for a tag. The bundle is downloaded as-is and its hashes
+#   are re-verified against the approved manifest before publication; any
+#   mismatch refuses publication.
+#
+# The `release-publication` environment must be configured in repository
+# settings with required reviewers (manual approval gate).
+
 on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      promote_tag:
+        description: "Tag whose verified bundle should be promoted (e.g. v0.9.6)"
+        required: true
+        type: string
+      approve_publication:
+        description: "Publication gate: must be explicitly set to 'approve'"
+        required: true
+        type: choice
+        default: deny
+        options:
+          - deny
+          - approve
 
 permissions:
-  contents: write
+  contents: read
   id-token: write
   attestations: write
 
 jobs:
   build:
+    # Build once from the exact tagged commit; produce the frozen integrity
+    # manifest. This job never publishes.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@v6
 
@@ -26,8 +60,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install build twine cyclonedx-py
 
-      - name: Rewrite relative README links for PyPI
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Freeze release metadata (README link rewrite happens once, before build)
         env:
           TAG: ${{ github.ref_name }}
         run: |
@@ -64,7 +97,7 @@ jobs:
           readme.write_text(text, encoding="utf-8")
           PY
 
-      - name: Build sdist and wheel
+      - name: Build sdist and wheel once
         run: |
           python -m build
           python -m twine check dist/*
@@ -73,6 +106,20 @@ jobs:
         run: |
           cyclonedx-py environment --of JSON -o dist/sbom.cyclonedx.json
           cyclonedx-py environment --of XML -o dist/sbom.cyclonedx.xml
+
+      - name: Record release artifact integrity manifest
+        run: |
+          python scripts/evidence_validator.py manifest record \
+            --dist dist \
+            --commit "${{ github.sha }}" \
+            --release "${{ github.ref_name }}" \
+            --out dist/artifact-manifest.json
+
+      - name: Verify built bytes and independent sdist validation
+        run: |
+          python scripts/evidence_validator.py manifest verify \
+            --manifest dist/artifact-manifest.json \
+            --dist dist
 
       - name: Publish build provenance (SLSA attestation)
         uses: actions/attest-build-provenance@v4
@@ -92,24 +139,70 @@ jobs:
             dist/sbom.cyclonedx.json
             dist/sbom.cyclonedx.xml
 
-      - name: Stage clean PyPI distributions
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Upload verified release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ github.ref_name }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 90
+
+  publish:
+    # Manual, approval-gated promotion of the exact prebuilt verified bytes.
+    # No source edits and no rebuilds: the bundle downloaded from the tag's
+    # build run is re-verified against the approved manifest, then promoted.
+    if: github.event_name == 'workflow_dispatch' && inputs.approve_publication == 'approve'
+    runs-on: ubuntu-latest
+    environment: release-publication
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Download verified bundle (exact prebuilt bytes, no rebuild)
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundle-${{ inputs.promote_tag }}
+          path: dist
+
+      - name: Re-verify exact bytes against approved manifest
+        run: |
+          python scripts/evidence_validator.py manifest verify \
+            --manifest dist/artifact-manifest.json \
+            --dist dist
+
+      - name: Stage clean PyPI distributions (promotion only, no edits)
         run: |
           mkdir -p pypi-dist
-          cp dist/*.whl dist/*.tar.gz pypi-dist/
+          python - <<'PY'
+          import json, pathlib, shutil
 
-      - name: Publish to PyPI
-        if: startsWith(github.ref, 'refs/tags/v')
+          manifest = json.loads(
+              pathlib.Path("dist/artifact-manifest.json").read_text(
+                  encoding="utf-8"))
+          dist = pathlib.Path("dist")
+          for artifact in manifest["artifacts"]:
+              if artifact["kind"] in ("wheel", "sdist"):
+                  shutil.copy2(dist / artifact["name"],
+                               pathlib.Path("pypi-dist") / artifact["name"])
+          PY
+
+      - name: Publish to PyPI (approved distributions only)
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: pypi-dist/
           skip-existing: true
 
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Create GitHub Release (same verified bytes)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.promote_tag }}
         run: |
           python - <<'PY'
           import os, pathlib, re
@@ -123,14 +216,14 @@ jobs:
           pathlib.Path("release_notes.md").write_text(notes, encoding="utf-8")
           PY
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/*.whl dist/*.tar.gz dist/sbom.cyclonedx.json dist/sbom.cyclonedx.xml dist/*.sigstore.json --clobber
+            gh release upload "$TAG" dist/*.whl dist/*.tar.gz dist/sbom.cyclonedx.json dist/sbom.cyclonedx.xml dist/*.sigstore.json dist/artifact-manifest.json --clobber
           else
             REL_FLAGS=(--latest)
             if [[ "$TAG" == v0.* ]]; then
               REL_FLAGS=(--prerelease)
             fi
             gh release create "$TAG" \
-              dist/*.whl dist/*.tar.gz dist/sbom.cyclonedx.json dist/sbom.cyclonedx.xml dist/*.sigstore.json \
+              dist/*.whl dist/*.tar.gz dist/sbom.cyclonedx.json dist/sbom.cyclonedx.xml dist/*.sigstore.json dist/artifact-manifest.json \
               --title "Pedacito $TAG" \
               --notes-file release_notes.md \
               "${REL_FLAGS[@]}"
