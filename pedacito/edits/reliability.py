@@ -23,16 +23,15 @@ that comparison remains deferred to a live benchmark with matched tasks.
 
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
-import io
 import json
 import keyword
 import re
-import tokenize
 import tomllib
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from .. import fileio, instance_paths, journal, safety, security
@@ -41,10 +40,12 @@ from ..chunker_ts import LANG_BY_EXT, TreeSitterUnavailableError
 from ._common import (
     Edit,
     Result,
+    _ANCHOR_RE,
     _clamp_line_range,
     _is_anchored,
     _leading_decorators,
     _line_span,
+    _strip_bad_anchor_suffix,
     _strip_wrapping_fences,
     _unified_diff,
     malformed_blocks,
@@ -128,63 +129,228 @@ _MARKER_LINE_RE = re.compile(
     r"(search|replace|delete|end_symbol|after_symbol|insert_after_symbol|symbol)"
     r"(\b.*)$", re.IGNORECASE)
 _HEADER_LINE_RE = re.compile(
-    r"^([ \t]*---[ \t]*)file([ \t]*:)", re.IGNORECASE)
+    r"^([ \t]*---[ \t]*)(file)([ \t]*:)", re.IGNORECASE)
 _DELETE_FILE_LINE_RE = re.compile(
-    r"^([ \t]*)delete_file([ \t]*:)", re.IGNORECASE)
+    r"^([ \t]*)(delete_file)([ \t]*:)", re.IGNORECASE)
+_FILE_HEADER_FULL_RE = re.compile(
+    r"^[ \t]*---[ \t]*file[ \t]*:[ \t]*(?P<file>.*)$", re.IGNORECASE)
+_SEPARATOR_LINE_RE = re.compile(r"^[ \t]*={5,}[ \t]*$")
 
 
-def _normalise_reply_formatting(text: str) -> tuple[str, list[str]]:
-    """Apply only formatting-only normalisations that cannot change intent."""
+def _normalise_reply_formatting(text: str
+                                ) -> tuple[str, list[str], list[str]]:
+    """Normalise structural markers only; never touch SEARCH/REPLACE bodies.
+
+    Returns ``(normalised_text, repairs, file_header_targets)``. Stray
+    separators/closers, unexpected openers and unclosed blocks raise
+    :class:`ReliabilityError` instead of being silently dropped.
+    """
     repairs: list[str] = []
     if "\r" in text:
         text = text.replace("\r\n", "\n").replace("\r", "\n")
         repairs.append("normalized line endings to LF")
     out_lines: list[str] = []
+    header_targets: list[str] = []
     marker_repairs = 0
     header_repairs = 0
-    for line in text.split("\n"):
+    stray: list[str] = []
+    state = "outer"
+    for lineno, line in enumerate(text.split("\n"), 1):
         m = _MARKER_LINE_RE.match(line)
-        if m:
-            marker, word = m.group(2), m.group(4)
-            upper = word.upper()
-            if word != upper:
-                marker_repairs += 1
-                line = (f"{m.group(1)}{marker}{m.group(3)}{upper}"
-                        f"{m.group(5)}")
-        else:
-            m = _HEADER_LINE_RE.match(line)
-            if m:
-                header_repairs += 1
-                line = f"{m.group(1)}FILE{m.group(2)}" + line[m.end():]
-            else:
-                m = _DELETE_FILE_LINE_RE.match(line)
-                if m:
+        marker_chars = m.group(2) if m else ""
+        marker_word = m.group(4).lower() if m else ""
+
+        def _uppercased_marker() -> str:
+            assert m is not None
+            upper = m.group(4).upper()
+            if m.group(4) == upper:
+                return line
+            return (f"{m.group(1)}{marker_chars}{m.group(3)}{upper}"
+                    f"{m.group(5)}")
+
+        if state == "outer":
+            hm = _FILE_HEADER_FULL_RE.match(line)
+            if hm:
+                header_targets.append(hm.group("file").strip())
+            mh = _HEADER_LINE_RE.match(line)
+            if mh:
+                if mh.group(2) != "FILE":
                     header_repairs += 1
-                    line = f"{m.group(1)}DELETE_FILE{m.group(2)}" + line[m.end():]
-        out_lines.append(line)
+                    line = (f"{mh.group(1)}FILE{mh.group(3)}"
+                            + line[mh.end():])
+                out_lines.append(line)
+                continue
+            md = _DELETE_FILE_LINE_RE.match(line)
+            if md:
+                if md.group(2) != "DELETE_FILE":
+                    header_repairs += 1
+                    line = (f"{md.group(1)}DELETE_FILE{md.group(3)}"
+                            + line[md.end():])
+                out_lines.append(line)
+                continue
+            if m and marker_chars.startswith("<"):
+                if marker_word == "search":
+                    state = "search"
+                elif marker_word == "delete":
+                    state = "delete"
+                elif marker_word in ("symbol", "after_symbol",
+                                     "insert_after_symbol"):
+                    state = "symbol"
+                else:
+                    stray.append(
+                        f"line {lineno}: unexpected opening marker "
+                        f"{marker_word!r}")
+                    out_lines.append(line)
+                    continue
+                new_line = _uppercased_marker()
+                if new_line != line:
+                    marker_repairs += 1
+                out_lines.append(new_line)
+                continue
+            if m and marker_chars.startswith(">"):
+                stray.append(
+                    f"line {lineno}: closing marker {marker_word!r} without "
+                    "an opening block")
+                out_lines.append(line)
+                continue
+            if _SEPARATOR_LINE_RE.match(line):
+                stray.append(
+                    f"line {lineno}: separator without a SEARCH header")
+                out_lines.append(line)
+                continue
+            out_lines.append(line)
+            continue
+
+        if state == "search":
+            if _SEPARATOR_LINE_RE.match(line):
+                state = "replace"
+                out_lines.append(line)
+                continue
+            if m and marker_chars.startswith(">") and marker_word == "replace":
+                stray.append(
+                    f"line {lineno}: closing marker before separator")
+                state = "outer"
+            out_lines.append(line)
+            continue
+
+        if state == "replace":
+            if m and marker_chars.startswith(">") and marker_word == "replace":
+                new_line = _uppercased_marker()
+                if new_line != line:
+                    marker_repairs += 1
+                line = new_line
+                state = "outer"
+            out_lines.append(line)
+            continue
+
+        if state == "delete":
+            if m and marker_chars.startswith(">") and marker_word == "delete":
+                new_line = _uppercased_marker()
+                if new_line != line:
+                    marker_repairs += 1
+                line = new_line
+                state = "outer"
+            out_lines.append(line)
+            continue
+
+        if state == "symbol":
+            if m and marker_chars.startswith(">") and marker_word in (
+                    "end_symbol", "insert_after_symbol", "after_symbol",
+                    "symbol"):
+                new_line = _uppercased_marker()
+                if new_line != line:
+                    marker_repairs += 1
+                line = new_line
+                state = "outer"
+            out_lines.append(line)
+            continue
+
+    if state != "outer":
+        stray.append(f"unclosed {state} edit block")
+    if stray:
+        raise ReliabilityError(
+            "cannot safely recover malformed edit reply (ambiguous "
+            "formatting): " + "; ".join(stray))
     if marker_repairs:
         repairs.append("normalized lowercase edit-marker keywords")
     if header_repairs:
         repairs.append("normalized lowercase edit-header keywords")
-    return "\n".join(out_lines), repairs
+    return "\n".join(out_lines), repairs, header_targets
+
+
+def _validate_json_action_payloads(text: str) -> None:
+    """Refuse truncated/incomplete embedded ``edit_action`` JSON payloads."""
+    if '"edit_action"' not in text:
+        return
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r'"edit_action"\s*:', text):
+        probe = text.rfind("{", 0, match.start())
+        obj = None
+        tries = 0
+        while probe >= 0 and tries < 64:
+            try:
+                cand, _end = decoder.raw_decode(text[probe:])
+            except ValueError:
+                cand = None
+            if isinstance(cand, dict) and "edit_action" in cand:
+                obj = cand
+                break
+            probe = text.rfind("{", 0, probe)
+            tries += 1
+        if obj is None:
+            raise ReliabilityError(
+                "cannot safely recover truncated or malformed JSON "
+                "edit_action payload (ambiguous formatting): no complete "
+                "JSON object with required fields")
+        action = obj.get("edit_action")
+        if not isinstance(action, str) or not action:
+            raise ReliabilityError(
+                "cannot safely recover malformed JSON edit_action payload: "
+                "missing edit_action")
+        if action in ("replace_symbol", "insert_after_symbol"):
+            repl = (obj.get("replacement") if "replacement" in obj
+                    else obj.get("content"))
+            if not (isinstance(obj.get("file"), str)
+                    and isinstance(obj.get("symbol"), str)
+                    and isinstance(repl, str)):
+                raise ReliabilityError(
+                    "cannot safely recover incomplete JSON edit_action "
+                    "payload: missing required fields (file, symbol, "
+                    "replacement/content)")
+        else:
+            raise ReliabilityError(
+                "cannot safely recover unsupported JSON edit_action "
+                f"{action!r} (ambiguous formatting)")
 
 
 def parse_reply_with_recovery(text: str) -> ParsedReply:
     """Parse a model edit reply, recovering only unambiguous formatting slips.
 
     Recoverable (formatting only, intent preserved): CRLF/CR line endings,
-    lowercase ``--- file:`` / ``<<<<<<< search`` markers, and a markdown code
-    fence wrapping the whole reply. Refused as ambiguous: missing ``=======``
-    or closing ``>>>>>>> REPLACE`` markers, wrong marker order, incomplete
-    symbol/delete blocks, or any partially malformed block -- even when
-    another block in the same reply parsed cleanly (no partial application).
+    lowercase structural ``--- file:`` / ``<<<<<<< search`` markers in block
+    delimiters (never inside SEARCH/REPLACE bodies), and a markdown code fence
+    wrapping the whole reply. Refused as ambiguous: stray separators/closers,
+    malformed header anchors such as ``LINES foo-bar``, truncated JSON
+    ``edit_action`` payloads, missing ``=======`` or closing markers, wrong
+    marker order, incomplete symbol/delete blocks, or any partially malformed
+    block -- even when another block parsed cleanly (no partial application).
     """
     if not isinstance(text, str):
         raise ReliabilityError("edit reply must be a string")
-    normalised, repairs = _normalise_reply_formatting(text)
+    normalised, repairs, header_targets = _normalise_reply_formatting(text)
+    for raw_file in header_targets:
+        if _ANCHOR_RE.match(raw_file):
+            continue
+        _path_part, dropped = _strip_bad_anchor_suffix(raw_file)
+        if dropped:
+            raise ReliabilityError(
+                "cannot safely recover malformed FILE-header anchor "
+                f"'{dropped}': anchored edits need `LINES <start>-<end>`, "
+                "`LINES <start>-EOF` or `SYMBOL <name>`")
     stripped = _strip_wrapping_fences(normalised)
     if stripped != normalised:
         repairs.append("stripped wrapping markdown code fence")
+    _validate_json_action_payloads(normalised)
     discards: list[str] = []
     edits = parse_edits(normalised, discards=discards)
     malformed = malformed_blocks(normalised, len(edits) + len(discards))
@@ -311,15 +477,32 @@ def _symbol_edit_span(path: Path, edit: SymbolEdit, text: str
     return (cs, ce, body), ""
 
 
+def _ast_char_offset(lines: list[str], line_starts: list[int],
+                     lineno: int, col_bytes: int) -> int | None:
+    if lineno < 1 or lineno > len(lines):
+        return None
+    raw = lines[lineno - 1].encode("utf-8")
+    if col_bytes < 0 or col_bytes > len(raw):
+        return None
+    try:
+        char_col = len(raw[:col_bytes].decode("utf-8"))
+    except UnicodeDecodeError:
+        char_col = len(raw[:col_bytes].decode("utf-8", "ignore"))
+    return line_starts[lineno - 1] + char_col
+
+
 def mechanical_rename_identifier(root: Path | str, file: str, old: str, new: str,
                                  *, within_symbol: str | None = None,
                                  revision: str | None = None
                                  ) -> tuple[ExactAnchor, ...]:
     """Deterministic Python identifier rename as revision-bound anchors.
 
-    Only real NAME tokens (never strings, comments or substrings) are renamed,
-    optionally restricted to one uniquely resolved symbol. An unknown or
-    duplicate symbol, unparsable file, or zero matches is refused.
+    Only Python files are accepted. AST-resolved ``ast.Name`` bindings/
+    references, ``ast.arg`` parameter names and ``def``/``class`` names are
+    renamed; attribute accesses (``obj.total``), keyword argument names
+    (``helper(total=...)``), strings and comments are never renamed. An
+    unknown/ambiguous symbol, unparsable file, non-Python file, or zero
+    renameable identifiers is refused.
     """
     if not old.isidentifier() or not new.isidentifier():
         raise ReliabilityError("identifier rename requires valid identifiers")
@@ -332,6 +515,10 @@ def mechanical_rename_identifier(root: Path | str, file: str, old: str, new: str
     path = resolve_inside(root_resolved, rel)
     if path is None or not path.is_file():
         raise ReliabilityError(f"{rel}: file is missing or outside root")
+    if path.suffix.lower() != ".py":
+        raise ReliabilityError(
+            f"{rel}: mechanical identifier rename only supports Python "
+            ".py source; refusing unsupported syntax")
     try:
         text, _style = fileio.read(path, errors="strict")
     except (OSError, UnicodeDecodeError) as exc:
@@ -352,39 +539,74 @@ def mechanical_rename_identifier(root: Path | str, file: str, old: str, new: str
             raise ReliabilityError(f"{rel}: symbol {within_symbol!r} is out "
                                    "of bounds")
         scope_start, scope_end = lspan
+    lines = text.splitlines(keepends=True)
     line_starts: list[int] = []
     off = 0
-    for line in text.splitlines(keepends=True):
+    for line in lines:
         line_starts.append(off)
         off += len(line)
     if not line_starts:
         line_starts.append(0)
-    anchors: list[ExactAnchor] = []
+        lines.append("")
     try:
-        tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
-    except (tokenize.TokenError, IndentationError) as exc:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError) as exc:
         raise ReliabilityError(
-            f"{rel}: cannot tokenize Python source for mechanical rename: "
+            f"{rel}: cannot parse Python source for mechanical rename: "
             f"{exc}") from exc
-    for tok in tokens:
-        if tok.type != tokenize.NAME or tok.string != old:
+
+    spans: set[tuple[int, int]] = set()
+    for node in ast.walk(tree):
+        start = end = None
+        if isinstance(node, ast.Name) and node.id == old:
+            lineno = getattr(node, "lineno", None)
+            end_lineno = getattr(node, "end_lineno", None)
+            if lineno is None or end_lineno is None:
+                continue
+            if end_lineno != lineno:
+                continue
+            start = _ast_char_offset(lines, line_starts, lineno,
+                                     node.col_offset)
+            end = _ast_char_offset(lines, line_starts, end_lineno,
+                                   node.end_col_offset)
+        elif isinstance(node, ast.arg) and node.arg == old:
+            lineno = getattr(node, "lineno", None)
+            if lineno is None:
+                continue
+            start = _ast_char_offset(lines, line_starts, lineno,
+                                     node.col_offset)
+            if start is not None and text.startswith(old, start):
+                end = start + len(old)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                               ast.ClassDef)) and node.name == old:
+            lineno = getattr(node, "lineno", None)
+            if lineno is None or lineno < 1 or lineno > len(lines):
+                continue
+            line_text = lines[lineno - 1]
+            m = re.match(r"[ \t]*(?:async[ \t]+)?(?:def|class)[ \t]+"
+                         + re.escape(old) + r"\b", line_text)
+            if not m:
+                continue
+            name_pos = line_text.index(old, m.start())
+            start = line_starts[lineno - 1] + name_pos
+            end = start + len(old)
+        if start is None or end is None or end <= start:
             continue
-        row, col = tok.start
-        end_row, end_col = tok.end
-        if row < 1 or row > len(line_starts) or end_row != row:
-            continue
-        start = line_starts[row - 1] + col
-        end = line_starts[end_row - 1] + end_col
         if start < scope_start or end > scope_end:
             continue
         if text[start:end] != old:
             continue
-        anchors.append(ExactAnchor(rel, pinned, start, end, old, new))
-    if not anchors:
+        spans.add((start, end))
+    if not spans:
         raise ReliabilityError(
-            f"{rel}: identifier {old!r} was not found as a Python NAME token"
-            + (f" inside symbol {within_symbol!r}" if within_symbol else ""))
-    return tuple(anchors)
+            f"{rel}: identifier {old!r} has no renameable Python binding or "
+            "reference"
+            + (f" inside symbol {within_symbol!r}" if within_symbol else "")
+            + " (attribute names, keyword argument names, strings and "
+            "comments are not renamed)")
+    return tuple(
+        ExactAnchor(rel, pinned, start, end, old, new)
+        for start, end in sorted(spans))
 
 
 def mechanical_replace_exact(root: Path | str, file: str, old_text: str,
@@ -646,6 +868,11 @@ class StagedBatch:
         if drift:
             self.state = "stale"
             return drift
+        try:
+            _undo_ledger_path(root_resolved)
+        except ReliabilityError as exc:
+            self.state = "failed"
+            return [Result(False, "*", str(exc))]
         expected: dict[str, str] = {}
         for entry in self.entries:
             if entry.before_raw is not None:
@@ -757,6 +984,19 @@ def stage_edits(root: Path | str, operations, *, cfg=None,
                 f"unsupported edit operation type: {type(op).__name__}")
     if errors:
         return StageOutcome(False, None, tuple(errors), ())
+    # Validate every target path consistently before reading or staging:
+    # normalise `./` and reject `..` traversal/escapes via resolve_safe_path.
+    for op in ops:
+        rel = fileio.normalise_rel(op.file)
+        if not rel:
+            errors.append(f"{op.file!r}: empty edit target path")
+            continue
+        try:
+            security.resolve_safe_path(root_resolved, rel)
+        except security.SecurityError as exc:
+            errors.append(f"{op.file}: refused: {exc}")
+    if errors:
+        return StageOutcome(False, None, tuple(errors), ())
 
     # Normalise and group: legacy Edit blocks vs revision-bound operations.
     legacy_by_file: dict[str, list[Edit]] = {}
@@ -764,7 +1004,7 @@ def stage_edits(root: Path | str, operations, *, cfg=None,
     for op in ops:
         rel = fileio.normalise_rel(op.file)
         if isinstance(op, Edit):
-            legacy_by_file.setdefault(rel, []).append(op)
+            legacy_by_file.setdefault(rel, []).append(replace(op, file=rel))
         else:
             anchor_by_file.setdefault(rel, []).append(op)
     for rel in sorted(set(legacy_by_file) & set(anchor_by_file)):
@@ -777,8 +1017,12 @@ def stage_edits(root: Path | str, operations, *, cfg=None,
     # Explicit expected revisions: check before anything else.
     for raw_rel, wanted in (expected_sha256 or {}).items():
         rel = fileio.normalise_rel(raw_rel)
-        path = resolve_inside(root_resolved, rel)
-        if path is None or not path.is_file():
+        try:
+            path = security.resolve_safe_path(root_resolved, rel)
+        except security.SecurityError as exc:
+            errors.append(f"{rel}: refused: {exc}")
+            continue
+        if not path.is_file():
             errors.append(
                 f"{rel}: stale revision: expected_sha256 file is missing")
             continue
@@ -812,9 +1056,11 @@ def stage_edits(root: Path | str, operations, *, cfg=None,
             errors.append(f"{rel}: could not read file: {exc}")
             continue
         current_rev = _sha256_text(text)
-        resolved_spans: list[tuple[int, int, str]] = []
+        resolved_edits: list[tuple[int, int, str, str]] = []
         for idx, op in enumerate(aops, 1):
-            label = f"operation {idx}"
+            kind_label = (f"ExactAnchor#{idx}" if isinstance(op, ExactAnchor)
+                          else f"SymbolEdit#{idx}({getattr(op, 'symbol', '')})")
+            label = f"operation {idx} [{kind_label}]"
             if op.revision != current_rev:
                 errors.append(
                     f"{rel}: stale anchor: {label} was pinned to revision "
@@ -837,29 +1083,32 @@ def stage_edits(root: Path | str, operations, *, cfg=None,
                 if op.replacement == op.expected:
                     errors.append(f"{rel}: {label} is a no-op edit")
                     break
-                resolved_spans.append((start, end, op.replacement))
+                resolved_edits.append(
+                    (start, end, op.replacement, kind_label))
             else:
                 span, why = _symbol_edit_span(path, op, text)
                 if span is None:
                     errors.append(f"{rel}: {label}: {why}")
                     break
                 cs, ce, repl = span
-                resolved_spans.append((cs, ce, repl))
+                resolved_edits.append((cs, ce, repl, kind_label))
         if errors:
             continue
-        overlap = _overlap_error(rel, resolved_spans)
+        overlap = _overlap_error(
+            rel, [(start, end, kind) for start, end, _repl, kind
+                  in resolved_edits])
         if overlap:
             errors.append(overlap)
             continue
         final = text
-        for start, end, repl in sorted(resolved_spans,
-                                       key=lambda t: (-t[0], -t[1])):
+        for start, end, repl, _kind in sorted(
+                resolved_edits, key=lambda t: (-t[0], -t[1])):
             final = final[:start] + repl + final[end:]
         if final == text:
             errors.append(f"{rel}: edits change no bytes (net no-op)")
             continue
         compiled_by_anchor_rel[rel] = Edit(
-            rel, "", final, exact=True, whole_file=True)
+            rel, "", final, exact=True, whole_file=True, span_verified=True)
 
     # Legacy blocks: detect overlapping target spans on the original file.
     for rel, group in legacy_by_file.items():
@@ -878,7 +1127,7 @@ def stage_edits(root: Path | str, operations, *, cfg=None,
     for op in ops:
         rel = fileio.normalise_rel(op.file)
         if isinstance(op, Edit):
-            compiled.append(op)
+            compiled.append(replace(op, file=rel))
         elif rel not in seen_anchor:
             seen_anchor.add(rel)
             compiled.append(compiled_by_anchor_rel[rel])
@@ -962,8 +1211,63 @@ def stage_edits(root: Path | str, operations, *, cfg=None,
 # ---------------------------------------------------------------------------
 # Durable selective Undo ledger
 # ---------------------------------------------------------------------------
+def _refuse_symlink_components(root_resolved: Path, parts,
+                               *, label: str) -> Path:
+    current = Path(root_resolved)
+    for part in parts:
+        if part in ("", ".", ".."):
+            raise ReliabilityError(
+                f"refusing {label}: invalid path component {part!r}")
+        current = current / part
+        if current.is_symlink() or security.is_junction_or_reparse(current):
+            raise ReliabilityError(
+                f"refusing {label} through symlink/junction: {current}")
+    return current
+
+
 def _undo_ledger_path(root_resolved: Path) -> Path:
-    return instance_paths.project_state_dir(root_resolved) / "edit_undo.json"
+    root_res = Path(root_resolved).resolve()
+    state = Path(instance_paths.project_state_dir(root_res))
+    if not state.is_absolute():
+        state = root_res / state
+    try:
+        rel_state = state.relative_to(root_res)
+    except ValueError as exc:
+        raise ReliabilityError(
+            "refusing edit undo ledger outside project root: "
+            f"{state}") from exc
+    state_dir = _refuse_symlink_components(
+        root_res, rel_state.parts, label="edit undo ledger")
+    try:
+        state_dir.resolve(strict=False).relative_to(root_res)
+    except (OSError, ValueError) as exc:
+        raise ReliabilityError(
+            f"refusing edit undo ledger escape: {state}") from exc
+    ledger = state_dir / "edit_undo.json"
+    if ledger.is_symlink() or security.is_junction_or_reparse(ledger):
+        raise ReliabilityError(
+            f"refusing edit undo ledger through symlink/junction: {ledger}")
+    return ledger
+
+
+def _safe_undo_target(root_resolved: Path, rel: str
+                      ) -> tuple[Path | None, str]:
+    raw = fileio.normalise_rel(rel)
+    if not raw:
+        return None, "refusing edit undo target: empty path"
+    posix = raw.replace("\\", "/")
+    if posix.startswith("/") or (len(posix) >= 2 and posix[1] == ":"):
+        return None, "refusing edit undo target outside project root"
+    parts = posix.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None, "refusing edit undo target with traversal component"
+    try:
+        path = _refuse_symlink_components(
+            root_resolved, tuple(parts), label="edit undo target")
+        path.resolve(strict=False).relative_to(Path(root_resolved).resolve())
+    except (ReliabilityError, OSError, ValueError) as exc:
+        return None, str(exc)
+    return path, ""
 
 
 def _load_undo_ledger(root_resolved: Path) -> dict:
@@ -972,7 +1276,7 @@ def _load_undo_ledger(root_resolved: Path) -> dict:
         return {"version": 1, "transactions": []}
     try:
         obj = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, UnicodeDecodeError):
         return {"version": 1, "transactions": []}
     if not isinstance(obj, dict) or not isinstance(obj.get("transactions"),
                                                    list):
@@ -983,19 +1287,23 @@ def _load_undo_ledger(root_resolved: Path) -> dict:
 def _write_undo_ledger(root_resolved: Path, ledger: dict) -> None:
     path = _undo_ledger_path(root_resolved)
     path.parent.mkdir(parents=True, exist_ok=True)
+    # Re-check after mkdir so a symlink swapped in cannot redirect the write.
+    path = _undo_ledger_path(root_resolved)
     data = (json.dumps(ledger, ensure_ascii=True, separators=(",", ":"))
             + "\n").encode("utf-8")
-    fileio.write_bytes(path, data)
+    journal._durable_write_bytes(path, data)
 
 
 def _record_undo_transaction(root_resolved: Path, entries,
                              results) -> str:
     root_safe = root_resolved.resolve()
+    # Guard the ledger path before touching the atomic lock (creating
+    # .pedacito/atomic through a symlinked .pedacito must not happen).
+    _undo_ledger_path(root_safe)
     records: list[dict] = []
     for entry in entries:
-        try:
-            path = security.resolve_safe_path(root_safe, entry.rel)
-        except security.SecurityError:
+        path, _why = _safe_undo_target(root_safe, entry.rel)
+        if path is None:
             continue
         post_raw = path.read_bytes() if path.is_file() else None
         records.append({
@@ -1007,15 +1315,17 @@ def _record_undo_transaction(root_resolved: Path, entries,
                             if post_raw is not None else ""),
         })
     tx_id = uuid.uuid4().hex
-    ledger = _load_undo_ledger(root_safe)
-    ledger.setdefault("transactions", []).append({
-        "id": tx_id,
-        "files": records,
-        "undone": [],
-    })
-    # Keep a bounded recent history.
-    ledger["transactions"] = ledger["transactions"][-30:]
-    _write_undo_ledger(root_safe, ledger)
+    with journal._atomic_lock(root_safe):
+        _undo_ledger_path(root_safe)
+        ledger = _load_undo_ledger(root_safe)
+        ledger.setdefault("transactions", []).append({
+            "id": tx_id,
+            "files": records,
+            "undone": [],
+        })
+        # Keep a bounded recent history.
+        ledger["transactions"] = ledger["transactions"][-30:]
+        _write_undo_ledger(root_safe, ledger)
     return tx_id
 
 
@@ -1038,79 +1348,96 @@ def selective_undo(root: Path | str, *, tx_id: str | None = None,
     """Undo selected files from one recorded edit transaction.
 
     A file is restored only when its current raw bytes still match the
-    transaction's postimage hash. A file with newer user edits is skipped
-    and left untouched; other selected files still undo cleanly.
+    transaction's postimage hash. A file with newer user edits, or a target
+    reached through any symlink/junction component, is skipped and left
+    untouched; other selected files still undo cleanly. The undo ledger is
+    guarded against symlinked ``.pedacito`` / ``edit_undo.json`` escapes and
+    updated under the per-root atomic lock with a durable fsync write.
     """
     root_resolved = Path(root).resolve()
-    ledger = _load_undo_ledger(root_resolved)
-    transactions = ledger.get("transactions") or []
-    tx = None
-    if tx_id:
-        tx = next((t for t in transactions
-                   if isinstance(t, dict) and t.get("id") == tx_id), None)
-    elif transactions:
-        tx = transactions[-1] if isinstance(transactions[-1], dict) else None
-    if tx is None or not isinstance(tx.get("files"), list):
-        return UndoReport(transaction_id=tx_id or "",
-                          error="no recorded edit transaction found")
-    tx_key = str(tx.get("id") or "")
-    records = [r for r in tx["files"] if isinstance(r, dict)
-               and isinstance(r.get("rel"), str)]
-    by_rel = {r["rel"]: r for r in records}
-    if files is None:
-        selected = [r["rel"] for r in records]
-    else:
-        selected = [fileio.normalise_rel(f) for f in files]
-    restored: list[str] = []
-    removed: list[str] = []
-    skipped: list[tuple[str, str]] = []
-    undone = set(tx.get("undone") or [])
-    for rel in selected:
-        record = by_rel.get(rel)
-        if record is None:
-            skipped.append((rel, "not part of this edit transaction"))
-            continue
-        if rel in undone:
-            skipped.append((rel, "already undone"))
-            continue
+    try:
+        _undo_ledger_path(root_resolved)
+    except ReliabilityError as exc:
+        return UndoReport(error=str(exc))
+    with journal._atomic_lock(root_resolved):
         try:
-            path = security.resolve_safe_path(root_resolved, rel)
-        except security.SecurityError as exc:
-            skipped.append((rel, f"refused: {exc}"))
-            continue
-        current = path.read_bytes() if path.is_file() else None
-        current_sha = (hashlib.sha256(current).hexdigest()
-                       if current is not None else "")
-        expected_exists = bool(record.get("post_exists"))
-        expected_sha = str(record.get("post_sha256") or "")
-        if ((current is not None) != expected_exists
-                or current_sha != expected_sha):
-            skipped.append((
-                rel,
-                "file has newer user edits (or changed since the edit); "
-                "skipped to avoid overwriting newer work"))
-            continue
-        pre_b64 = record.get("preimage_b64")
-        try:
-            if pre_b64 is None:
-                if path.is_file() or path.is_symlink():
-                    path.unlink()
-                removed.append(rel)
-            else:
-                data = base64.b64decode(str(pre_b64).encode("ascii"))
-                fileio.write_bytes(path, data)
-                restored.append(rel)
-        except (OSError, ValueError) as exc:
-            skipped.append((rel, f"undo failed: {exc}"))
-            continue
-        undone.add(rel)
-    tx["undone"] = sorted(undone)
-    if all(str(r.get("rel")) in undone for r in records):
-        ledger["transactions"] = [t for t in transactions
-                                  if t is not tx]
-    _write_undo_ledger(root_resolved, ledger)
-    return UndoReport(transaction_id=tx_key, restored=tuple(restored),
-                      removed=tuple(removed), skipped=tuple(skipped))
+            _undo_ledger_path(root_resolved)
+        except ReliabilityError as exc:
+            return UndoReport(error=str(exc))
+        ledger = _load_undo_ledger(root_resolved)
+        transactions = ledger.get("transactions") or []
+        tx = None
+        if tx_id:
+            tx = next((t for t in transactions
+                       if isinstance(t, dict) and t.get("id") == tx_id), None)
+        elif transactions:
+            tx = (transactions[-1]
+                  if isinstance(transactions[-1], dict) else None)
+        if tx is None or not isinstance(tx.get("files"), list):
+            return UndoReport(transaction_id=tx_id or "",
+                              error="no recorded edit transaction found")
+        tx_key = str(tx.get("id") or "")
+        records = [r for r in tx["files"] if isinstance(r, dict)
+                   and isinstance(r.get("rel"), str)]
+        by_rel = {r["rel"]: r for r in records}
+        if files is None:
+            selected = [r["rel"] for r in records]
+        else:
+            selected = [fileio.normalise_rel(f) for f in files]
+        restored: list[str] = []
+        removed: list[str] = []
+        skipped: list[tuple[str, str]] = []
+        undone = set(tx.get("undone") or [])
+        for rel in selected:
+            record = by_rel.get(rel)
+            if record is None:
+                skipped.append((rel, "not part of this edit transaction"))
+                continue
+            if rel in undone:
+                skipped.append((rel, "already undone"))
+                continue
+            path, why = _safe_undo_target(root_resolved, rel)
+            if path is None:
+                skipped.append((rel, why))
+                continue
+            current = path.read_bytes() if path.is_file() else None
+            current_sha = (hashlib.sha256(current).hexdigest()
+                           if current is not None else "")
+            expected_exists = bool(record.get("post_exists"))
+            expected_sha = str(record.get("post_sha256") or "")
+            if ((current is not None) != expected_exists
+                    or current_sha != expected_sha):
+                skipped.append((
+                    rel,
+                    "file has newer user edits (or changed since the edit); "
+                    "skipped to avoid overwriting newer work"))
+                continue
+            pre_b64 = record.get("preimage_b64")
+            try:
+                if pre_b64 is None:
+                    if path.is_file() or path.is_symlink():
+                        path.unlink()
+                    removed.append(rel)
+                else:
+                    # Re-check right before writing/unlinking.
+                    path, why = _safe_undo_target(root_resolved, rel)
+                    if path is None:
+                        skipped.append((rel, why))
+                        continue
+                    data = base64.b64decode(str(pre_b64).encode("ascii"))
+                    fileio.write_bytes(path, data)
+                    restored.append(rel)
+            except (OSError, ValueError) as exc:
+                skipped.append((rel, f"undo failed: {exc}"))
+                continue
+            undone.add(rel)
+        tx["undone"] = sorted(undone)
+        if all(str(r.get("rel")) in undone for r in records):
+            ledger["transactions"] = [t for t in transactions
+                                      if t is not tx]
+        _write_undo_ledger(root_resolved, ledger)
+        return UndoReport(transaction_id=tx_key, restored=tuple(restored),
+                          removed=tuple(removed), skipped=tuple(skipped))
 
 
 # ---------------------------------------------------------------------------

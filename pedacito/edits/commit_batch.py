@@ -650,13 +650,17 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
                 # Claim only sources that still exist at apply time.
                 srcs_now = tuple(o for o in srcs if (root_resolved / o).is_file())
                 gone = [o for o in srcs if o not in srcs_now]
-                if original is not None and not srcs_now:
+                trusted_span = any(
+                    getattr(e, "span_verified", False) for e in creating)
+                if original is not None and not srcs_now and not trusted_span:
                     # Overwriting an existing file with model-composed whole-file
                     # content is the edit-path twin of the `write` action, so it
                     # gets the same fragment guard (a window re-quote from a
                     # partial read would silently erase the rest of the file).
                     # A rename target is exempt: its real content arrives from
-                    # the moved source, not from the REPLACE text.
+                    # the moved source, not from the REPLACE text. A verified
+                    # revision-bound span is also exempt: it is an intentional
+                    # minimal deletion/replacement, not a partial-read rewrite.
                     refusal = fragment_refusal(rel, original, text, task=task_text)
                     if refusal:
                         results.append(Result(False, rel, refusal))

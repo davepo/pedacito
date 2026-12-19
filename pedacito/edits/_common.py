@@ -186,6 +186,11 @@ class Edit:
     # file text to count). Keeping a real (line, line) pair here means the
     # preflight coverage checks still see a sensible region, not a sentinel.
     to_eof: bool = False
+    # A revision-bound exact/symbol span compiled by the WP-9623 staged
+    # pipeline: the engine already verified the precise source span and its
+    # revision, so the whole-file fragment heuristic must not reinterpret an
+    # intentional large symbol deletion as a partial-read rewrite.
+    span_verified: bool = False
 
 
 @dataclass

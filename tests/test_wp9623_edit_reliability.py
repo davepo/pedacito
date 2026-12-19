@@ -57,6 +57,19 @@ def _write(root: Path, rel: str, text: str | bytes) -> Path:
     return path
 
 
+def _symlink_or_skip(link: Path, target: Path) -> None:
+    import errno
+    try:
+        link.symlink_to(target, target_is_directory=target.is_dir())
+    except NotImplementedError:
+        pytest.skip("symlinks unsupported on this filesystem")
+    except OSError as exc:
+        if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP) or getattr(
+                exc, "winerror", None) == 1314:
+            pytest.skip("symlinks unsupported on this filesystem")
+        raise
+
+
 def _anchor(rel: str, old: str, new: str, root: Path, *,
             occurrence: int = 0) -> ExactAnchor:
     text = fileio.read_text(root / rel)
@@ -222,6 +235,8 @@ def test_overlapping_edits_refused(tmp_path):
     out = stage_edits(root, [first, second], cfg=_cfg(), backup=False)
     assert not out.ok
     assert any("overlapping edits" in e for e in out.errors)
+    assert any("ExactAnchor#1" in e and "ExactAnchor#2" in e
+               and "value = 10" not in e for e in out.errors)
     assert (root / "app.py").read_text(encoding="utf-8") == src
 
     # Two symbol edits on the same symbol overlap.
@@ -554,3 +569,227 @@ def test_offline_method_comparison_fixture_is_not_live_model_evidence(tmp_path):
     # Live-model comparison is explicitly deferred, not claimed.
     assert "no live 4b through 35b+ model comparison" in \
         LIVE_MODEL_COMPARISON_STATUS.lower()
+
+
+# ---------------------------------------------------------------------------
+# Repair 1 regressions
+# ---------------------------------------------------------------------------
+def test_mechanical_rename_ast_aware_and_python_only(tmp_path):
+    root = tmp_path / "proj"
+    src = (
+        "class Box:\n"
+        "    def __init__(self):\n"
+        "        self.total = 0\n\n\n"
+        "def helper(total=None):\n"
+        "    return total\n\n\n"
+        "def use(obj, total):\n"
+        "    obj.total = helper(total=total)\n"
+        "    return obj.total + total\n"
+    )
+    _write(root, "mod.py", src)
+    anchors = mechanical_rename_identifier(root, "mod.py", "total", "amount")
+    out = stage_edits(root, list(anchors), cfg=_cfg(), backup=False)
+    assert out.ok, out.errors
+    assert all(r.ok for r in out.batch.commit())
+    final = (root / "mod.py").read_text(encoding="utf-8")
+    assert "self.total = 0" in final
+    assert "def helper(amount=None):\n    return amount" in final
+    assert "def use(obj, amount):" in final
+    assert "obj.total = helper(total=amount)" in final
+    assert "return obj.total + amount" in final
+    assert "helper(amount=amount)" not in final
+    assert "self.amount" not in final
+
+    # Attribute-only occurrences are not renameable identifiers.
+    _write(root, "attr_only.py", "obj = object()\nobj.total = 1\n")
+    with pytest.raises(ReliabilityError, match="no renameable Python"):
+        mechanical_rename_identifier(root, "attr_only.py", "total", "amount")
+
+    # Non-Python files are refused outright.
+    _write(root, "script.js", "const total = 1;\nobj.total = total;\n")
+    with pytest.raises(ReliabilityError, match="only supports Python"):
+        mechanical_rename_identifier(root, "script.js", "total", "amount")
+    _write(root, "notes.txt", "total\n")
+    with pytest.raises(ReliabilityError, match="only supports Python"):
+        mechanical_rename_identifier(root, "notes.txt", "total", "amount")
+
+
+def test_selective_undo_refuses_symlink_targets_and_ledger_escapes(tmp_path):
+    # Final-path symlink swap and symlinked parent directory are refused.
+    root = tmp_path / "proj"
+    _write(root, "sub/u.py", "U = 1\n")
+    out = stage_edits(root, [_anchor("sub/u.py", "U = 1", "U = 2", root)],
+                      cfg=_cfg(), backup=False)
+    assert out.ok, out.errors
+    assert all(r.ok for r in out.batch.commit())
+    victim = tmp_path / "victim.py"
+    victim.write_text("U = 2\n", encoding="utf-8")
+    target = root / "sub/u.py"
+    target.unlink()
+    _symlink_or_skip(target, victim)
+    report = selective_undo(root, files=["sub/u.py"])
+    assert not report.ok
+    assert report.skipped and "symlink" in report.skipped[0][1]
+    assert victim.read_text(encoding="utf-8") == "U = 2\n"
+    assert target.is_symlink()
+
+    # Parent-directory symlink swap is refused without touching the outside.
+    root2 = tmp_path / "proj2"
+    _write(root2, "pkg/u.py", "U = 1\n")
+    out2 = stage_edits(root2, [_anchor("pkg/u.py", "U = 1", "U = 2", root2)],
+                       cfg=_cfg(), backup=False)
+    assert out2.ok, out2.errors
+    assert all(r.ok for r in out2.batch.commit())
+    outside = tmp_path / "outside_pkg"
+    outside.mkdir()
+    (outside / "u.py").write_text("U = 2\n", encoding="utf-8")
+    (root2 / "pkg/u.py").unlink()
+    (root2 / "pkg").rmdir()
+    _symlink_or_skip(root2 / "pkg", outside)
+    report2 = selective_undo(root2, files=["pkg/u.py"])
+    assert not report2.ok
+    assert report2.skipped and "symlink" in report2.skipped[0][1]
+    assert (outside / "u.py").read_text(encoding="utf-8") == "U = 2\n"
+
+    # Symlinked .pedacito refuses commit preflight and selective_undo.
+    root3 = tmp_path / "proj3"
+    _write(root3, "a.py", "A = 1\n")
+    external = tmp_path / "external_state"
+    external.mkdir()
+    _symlink_or_skip(root3 / ".pedacito", external)
+    out3 = stage_edits(root3, [_anchor("a.py", "A = 1", "A = 2", root3)],
+                       cfg=_cfg(), backup=False)
+    assert out3.ok, out3.errors
+    results = out3.batch.commit()
+    assert results and not results[0].ok
+    assert "symlink" in results[0].message.lower()
+    assert (root3 / "a.py").read_text(encoding="utf-8") == "A = 1\n"
+    assert not (external / "edit_undo.json").exists()
+    assert not (external / "atomic").exists()
+    undo3 = selective_undo(root3)
+    assert undo3.error and "symlink" in undo3.error.lower()
+
+    # A symlinked edit_undo.json itself is refused.
+    root4 = tmp_path / "proj4"
+    _write(root4, "a.py", "A = 1\n")
+    out4 = stage_edits(root4, [_anchor("a.py", "A = 1", "A = 2", root4)],
+                       cfg=_cfg(), backup=False)
+    assert out4.ok, out4.errors
+    assert all(r.ok for r in out4.batch.commit())
+    ledger = root4 / ".pedacito" / "edit_undo.json"
+    victim_ledger = tmp_path / "victim_ledger.json"
+    victim_ledger.write_text("{\"version\":1,\"transactions\":[]}\n",
+                             encoding="utf-8")
+    ledger.unlink()
+    _symlink_or_skip(ledger, victim_ledger)
+    undo4 = selective_undo(root4, files=["a.py"])
+    assert undo4.error and "symlink" in undo4.error.lower()
+    assert (root4 / "a.py").read_text(encoding="utf-8") == "A = 2\n"
+    assert victim_ledger.read_text(encoding="utf-8") == \
+        "{\"version\":1,\"transactions\":[]}\n"
+
+
+def test_legacy_edit_dot_slash_normalized_and_traversal_refused(tmp_path):
+    root = tmp_path / "proj"
+    _write(root, "u.py", "U = 1\n")
+    out = stage_edits(root, [Edit("./u.py", "U = 1", "U = 2")],
+                      cfg=_cfg(), backup=False)
+    assert out.ok, out.errors
+    results = out.batch.commit()
+    assert all(r.ok for r in results), results
+    assert results[0].file == "u.py"
+    assert (root / "u.py").read_text(encoding="utf-8") == "U = 2\n"
+    undo1 = selective_undo(root, files=["./u.py"])
+    assert undo1.ok, undo1
+    assert "u.py" in undo1.restored
+    assert (root / "u.py").read_text(encoding="utf-8") == "U = 1\n"
+
+    out2 = stage_edits(root, [Edit("u.py", "U = 1", "U = 2")],
+                       cfg=_cfg(), backup=False)
+    assert out2.ok, out2.errors
+    assert all(r.ok for r in out2.batch.commit())
+    undo2 = selective_undo(root, files=["u.py"])
+    assert undo2.ok, undo2
+    assert "u.py" in undo2.restored
+
+    traversal = stage_edits(root, [Edit("sub/../u.py", "U = 1", "U = 3")],
+                            cfg=_cfg(), backup=False)
+    assert not traversal.ok
+    assert any("refused" in e and "traversal" in e
+               for e in traversal.errors)
+    assert (root / "u.py").read_text(encoding="utf-8") == "U = 1\n"
+
+
+def test_malformed_reply_repairs_only_structural_headers_and_refuses_bad_shapes(
+        tmp_path):
+    root = tmp_path / "proj"
+    _write(root, "app.py", "value = 1\n")
+    # Uppercase input needs no repairs and must not report header repairs.
+    upper = ("--- FILE: app.py\n<<<<<<< SEARCH\nvalue = 1\n=======\n"
+             "value = 2\n>>>>>>> REPLACE\n")
+    parsed_upper = parse_reply_with_recovery(upper)
+    assert parsed_upper.recoveries == ()
+    assert len(parsed_upper.edits) == 1
+
+    # Header-looking and marker-looking lines inside SEARCH/REPLACE bodies are
+    # content, not structural delimiters, and must stay byte-identical.
+    body_reply = (
+        "--- FILE: app.py\n"
+        "<<<<<<< SEARCH\n"
+        "--- file: keep-lower\n"
+        "<<<<<<< search\n"
+        "value = 1\n"
+        "=======\n"
+        "--- file: keep-lower\n"
+        "value = 2\n"
+        ">>>>>>> REPLACE\n"
+    )
+    parsed_body = parse_reply_with_recovery(body_reply)
+    assert parsed_body.recoveries == ()
+    assert parsed_body.edits[0].search == \
+        "--- file: keep-lower\n<<<<<<< search\nvalue = 1"
+    assert parsed_body.edits[0].replace == "--- file: keep-lower\nvalue = 2"
+
+    with pytest.raises(ReliabilityError, match="ambiguous formatting"):
+        parse_reply_with_recovery("=======\n")
+    with pytest.raises(ReliabilityError, match="ambiguous formatting"):
+        parse_reply_with_recovery(">>>>>>> REPLACE\n")
+    with pytest.raises(ReliabilityError, match="malformed FILE-header anchor"):
+        parse_reply_with_recovery(
+            "--- FILE: app.py LINES foo-bar\n<<<<<<< SEARCH\nvalue = 1\n"
+            "=======\nvalue = 2\n>>>>>>> REPLACE\n")
+    with pytest.raises(ReliabilityError, match="JSON edit_action"):
+        parse_reply_with_recovery(
+            '{"edit_action": "replace_symbol", "file": "app.py"')
+    with pytest.raises(ReliabilityError, match="JSON edit_action"):
+        parse_reply_with_recovery(
+            '{"edit_action":"replace_symbol","file":"app.py"}')
+
+
+def test_large_symbol_delete_and_exact_anchor_delete_not_fragment_refused(
+        tmp_path):
+    root = tmp_path / "proj"
+    body = "\n".join(
+        ["TOP = 1", "", "def big():"] +
+        [f"    x{i} = {i}" for i in range(23)] +
+        ["    return x22", "BOTTOM = 2", "AFTER = 3"]) + "\n"
+    assert len(body.splitlines()) == 29
+    _write(root, "sym.py", body)
+    _write(root, "exact.py", body)
+    sym_rev = file_revision(root / "sym.py")
+    exact_rev = file_revision(root / "exact.py")
+    exact_text = fileio.read_text(root / "exact.py")
+    start = exact_text.index("def big():")
+    end = exact_text.index("BOTTOM = 2")
+    ops = [
+        SymbolEdit("sym.py", "big", "", sym_rev, action="delete_symbol"),
+        ExactAnchor("exact.py", exact_rev, start, end,
+                    exact_text[start:end], ""),
+    ]
+    out = stage_edits(root, ops, cfg=_cfg(), backup=False)
+    assert out.ok, out.errors
+    results = out.batch.commit()
+    assert all(r.ok for r in results), results
+    expected = "TOP = 1\n\nBOTTOM = 2\nAFTER = 3\n"
+    assert (root / "sym.py").read_text(encoding="utf-8") == expected
+    assert (root / "exact.py").read_text(encoding="utf-8") == expected
