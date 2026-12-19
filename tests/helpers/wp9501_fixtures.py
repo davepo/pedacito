@@ -290,12 +290,16 @@ def bad_pty_backpressure(payload_mb: int = 8) -> None:
         raise RuntimeError("pty unavailable on this platform")
     master, slave = pty.openpty()
     try:
-        os.set_blocking(master, False)
+        # Write to the slave side (child stdout -> unread master): on BSD/macOS
+        # writing to the master in canonical mode silently discards overflow
+        # bytes instead of returning EAGAIN, whereas an undrained slave output
+        # queue deterministically raises BlockingIOError on both Linux & macOS.
+        os.set_blocking(slave, False)
         data = b"x" * (payload_mb * 1024 * 1024)
         written = 0
         while written < len(data):
             try:
-                written += os.write(master, data[written:])
+                written += os.write(slave, data[written:])
             except BlockingIOError as exc:
                 raise BlockingIOError(
                     exc.errno,
