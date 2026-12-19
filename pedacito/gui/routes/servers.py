@@ -165,7 +165,7 @@ def _reconcile_server_metadata(config, payload: dict) -> None:
             continue
         vision = imagegen.labels_support_vision(labels) \
             if labels is not None else None
-        from ... import isolation as _isolation
+        from pedacito import isolation as _isolation
         with _isolation.owner_config_change():
             modelcard.save_server_metadata(
                 base, model, labels=labels, recipe=recipe, vision=vision)

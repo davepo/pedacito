@@ -2987,8 +2987,12 @@ def can_continue(agent, task: str, brief: str, max_tokens: int | None
     reply_room = min(agent._answer_max_tokens(max_tokens),
                      agent.cfg.request_max_tokens_cap
                      or agent.cfg.max_tokens_answer)
+    # `answer_continue` calls preflight_context_budget(allow_shrink_reply=True,
+    # min_reply_tokens=256), so the feasibility check only needs the minimum
+    # reply floor; the full reply budget may be clamped to the free headroom.
+    reply_floor = min(reply_room, 256)
     need = (estimate_messages(msgs, est) + est(brief) + est(task)
-            + 120 + reply_room)
+            + 120 + reply_floor)
     window = ctx_tokens - max(0, int(getattr(agent.cfg, "reserve_tokens", 0) or 0)) // 2
     return need <= window
 

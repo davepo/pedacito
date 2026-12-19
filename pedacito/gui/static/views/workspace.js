@@ -700,8 +700,13 @@ function connect(seq) {
     sseReconnectAttempt = 0;
     if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = 0; }
     const wasLost = !!S.connLost;
-    if (wasLost) { S.connLost = false; emit(); }
-    refreshState(wasLost ? { full: true } : undefined);
+    if (wasLost) {
+      S.connLost = false;
+      emit();
+      // loadSnapshot already refreshed the initial state before connect(seq);
+      // only a recovered stream needs a fresh full poll to catch missed events.
+      refreshState({ full: true });
+    }
   };
   stream.onerror = () => {
     if (RT.es !== stream || epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
