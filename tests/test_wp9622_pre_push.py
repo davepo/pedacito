@@ -876,7 +876,7 @@ print(json.dumps(out))
             [PY, "-c", payload, str(real_home), str(REPO),
              str(vartmp_canary), str(home_canary or "")],
             sandbox, workdir=sandbox, env=env, timeout_s=30,
-            hide_paths=(REPO,))
+            hide_paths=(REPO,), allow_nonempty_sandbox=True)
         assert outcome["ok"], outcome
         data = json.loads(outcome["stdout"].strip().splitlines()[-1])
         assert data["ssh_blocked"] is True
@@ -954,7 +954,8 @@ def test_loopback_server_works_inside_the_sandbox(tmp_path: Path):
              "cli = socket.create_connection(('127.0.0.1', srv.getsockname()[1]), 5)\n"
              "cli.sendall(b'x'); conn, _ = srv.accept()\n"
              "assert conn.recv(1) == b'x'\nprint('ok')"],
-            sandbox, workdir=sandbox, env=env, timeout_s=30)
+            sandbox, workdir=sandbox, env=env, timeout_s=30,
+            allow_nonempty_sandbox=True)
         assert outcome["ok"], outcome
         assert "ok" in outcome["stdout"]
     finally:
@@ -1024,24 +1025,35 @@ def test_workdir_rejects_existing_nonempty_and_unsafe_paths(tmp_path: Path):
                 ppc.resolve_workdir(bad, protected_roots=(caller_repo,))
 
         # Defense in depth: isolated_argv / run_isolated refuse unsafe workdirs
-        # even if called directly without resolve_workdir.
+        # AND pre-existing non-empty directories (e.g. a venv) by default.
         bwrap_probe = ppc.IsolationProbe("bwrap", [])
-        for unsafe_wd in (
-            Path("/var/tmp"),
-            real_home,
-            real_home / "wp9622-sub",
-            REPO,
-            caller_repo,
-        ):
-            with pytest.raises(ValueError):
-                ppc.isolated_argv("bwrap", [PY, "-c", "pass"],
-                                  workdir=unsafe_wd, cpu_s=10,
-                                  fsize_bytes=1024, hide_paths=(caller_repo,))
-            blocked = ppc.run_isolated(
-                [PY, "-c", "pass"], unsafe_wd, workdir=unsafe_wd,
-                probe=bwrap_probe, hide_paths=(caller_repo,))
-            assert blocked["ok"] is False
-            assert blocked["blocked"] is True
+        fake_venv = Path("/var/tmp") / f"wp9622-venv-{os.getpid()}"
+        (fake_venv / "bin").mkdir(parents=True, exist_ok=True)
+        (fake_venv / "pyvenv.cfg").write_text("home = /usr/bin\n",
+                                              encoding="utf-8")
+        try:
+            for unsafe_wd in (
+                Path("/var/tmp"),
+                real_home,
+                real_home / "wp9622-sub",
+                REPO,
+                caller_repo,
+                nonempty,
+                fake_venv,
+                Path(sys.prefix),
+            ):
+                with pytest.raises(ValueError):
+                    ppc.isolated_argv("bwrap", [PY, "-c", "pass"],
+                                      workdir=unsafe_wd, cpu_s=10,
+                                      fsize_bytes=1024,
+                                      hide_paths=(caller_repo,))
+                blocked = ppc.run_isolated(
+                    [PY, "-c", "pass"], unsafe_wd, workdir=unsafe_wd,
+                    probe=bwrap_probe, hide_paths=(caller_repo,))
+                assert blocked["ok"] is False
+                assert blocked["blocked"] is True
+        finally:
+            shutil.rmtree(fake_venv, ignore_errors=True)
     finally:
         symlink_wd.unlink(missing_ok=True)
         shutil.rmtree(nonempty, ignore_errors=True)
@@ -1095,6 +1107,23 @@ def test_bwrap_python_mounts_rejects_prefix_overlapping_checkout_or_home_secrets
     ro_binds3 = [args3[i + 1] for i in range(len(args3) - 1)
                  if args3[i] == "--ro-bind"]
     assert str(secret_prefix) not in ro_binds3
+
+    # Case 4: prefix contains nested secret dirs (sub/.ssh/ and sub/.git/),
+    # and tolerates symlink loops without hanging.
+    for secret_name in (".ssh", ".git"):
+        nested_prefix = tmp_path / f"nested-secret-{secret_name.lstrip('.')}"
+        (nested_prefix / "bin").mkdir(parents=True)
+        (nested_prefix / "lib").mkdir(parents=True)
+        (nested_prefix / "sub" / secret_name).mkdir(parents=True)
+        (nested_prefix / "sub" / "loop").symlink_to(nested_prefix)
+        fake_py_nested = nested_prefix / "bin" / "python3"
+        fake_py_nested.write_text("#!/bin/sh\n", encoding="utf-8")
+        args_nested = ppc._bwrap_python_mounts(
+            [str(fake_py_nested)], masked, [real_home], protected_paths=[])
+        ro_binds_nested = [args_nested[i + 1]
+                           for i in range(len(args_nested) - 1)
+                           if args_nested[i] == "--ro-bind"]
+        assert str(nested_prefix) not in ro_binds_nested
 
     if (real_home / ".local" / "bin" / "python3.12").exists():
         args4 = ppc._bwrap_python_mounts(
@@ -1207,7 +1236,8 @@ def test_inherited_credentials_do_not_reach_candidate_commands(tmp_path: Path):
              "import os, json; print(json.dumps({"
              "'cred': os.environ.get('WP9622_FAKE_CREDENTIAL', ''),"
              "'home': os.environ.get('HOME', '')}))"],
-            sandbox, workdir=sandbox, env=env, timeout_s=30)
+            sandbox, workdir=sandbox, env=env, timeout_s=30,
+            allow_nonempty_sandbox=True)
         assert outcome["ok"], outcome
         payload = json.loads(outcome["stdout"].strip().splitlines()[-1])
         assert payload["cred"] == ""

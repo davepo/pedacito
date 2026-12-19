@@ -856,6 +856,22 @@ def _bwrap_mask_dirs(workdir: Path,
     return writable, ro
 
 
+def _dir_contains_secret(root: Path, *, max_dirs: int = 10000) -> bool:
+    """Return True if ``root`` or any nested subdirectory contains a secret
+    entry (or exceeds ``max_dirs``, failing closed). Does not follow symlinks.
+    """
+    visited = 0
+    for _cur, dirnames, filenames in os.walk(root, followlinks=False):
+        if (any(name in _SECRET_NAMES for name in dirnames)
+                or any(name in _SECRET_NAMES for name in filenames)):
+            return True
+        dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+        visited += 1
+        if visited > max_dirs:
+            return True
+    return False
+
+
 def _bwrap_python_mounts(executables: Sequence[str],
                          masked_paths: Sequence[Path],
                          host_homes: Sequence[Path],
@@ -898,7 +914,7 @@ def _bwrap_python_mounts(executables: Sequence[str],
                     return False
         if any(part in _SECRET_NAMES for part in resolved.parts):
             return False
-        if any((resolved / name).exists() for name in _SECRET_NAMES):
+        if _dir_contains_secret(resolved):
             return False
         return True
 
@@ -1004,7 +1020,8 @@ def isolated_argv(mechanism: str, argv: Sequence[str], *,
                   workdir: str | Path, cpu_s: int, fsize_bytes: int,
                   aspace_bytes: int = 0,
                   cwd: str | None = None,
-                  hide_paths: Sequence[str | Path] = ()) -> list[str]:
+                  hide_paths: Sequence[str | Path] = (),
+                  allow_nonempty_sandbox: bool = False) -> list[str]:
     """Wrap a candidate command in the sandbox wrapper + mechanism.
 
     For ``bwrap``: ``bwrap --unshare-all`` drops capabilities and brings
@@ -1015,10 +1032,15 @@ def isolated_argv(mechanism: str, argv: Sequence[str], *,
     ``unshare`` is rejected on Linux because ``--map-root-user`` retains
     ``CAP_SYS_ADMIN`` inside the user namespace.
     """
+    if mechanism == "unshare":
+        raise ValueError(
+            "unshare is rejected: --map-root-user retains CAP_SYS_ADMIN and "
+            "cannot enforce an unbreakable mount boundary; install bubblewrap "
+            "(bwrap)")
     workdir_raw = Path(workdir)
     unsafe = _validate_workdir_path(
         workdir_raw, protected_roots=hide_paths,
-        require_empty_if_exists=False)
+        require_empty_if_exists=not allow_nonempty_sandbox)
     if unsafe:
         raise ValueError(unsafe)
     workdir_path = workdir_raw.resolve()
@@ -1055,11 +1077,6 @@ def isolated_argv(mechanism: str, argv: Sequence[str], *,
         cmd += ["--chdir", str(Path(cwd).resolve()) if cwd else workdir_str,
                 "--", *wrapper]
         return cmd
-    if mechanism == "unshare":
-        raise ValueError(
-            "unshare is rejected: --map-root-user retains CAP_SYS_ADMIN and "
-            "cannot enforce an unbreakable mount boundary; install bubblewrap "
-            "(bwrap)")
     if mechanism == "sandbox-exec":
         profile = "(version 1)(allow default)(deny network-outbound)"
         return ["sandbox-exec", "-p", profile, *wrapper]
@@ -1082,7 +1099,8 @@ def run_isolated(argv: Sequence[str], cwd: str | Path, *,
                  fsize_bytes: int = DEFAULT_FSIZE_BYTES,
                  env: Mapping[str, str] | None = None,
                  probe: IsolationProbe | None = None,
-                 hide_paths: Sequence[str | Path] = ()) -> dict[str, Any]:
+                 hide_paths: Sequence[str | Path] = (),
+                 allow_nonempty_sandbox: bool = False) -> dict[str, Any]:
     """Run one candidate command inside the enforced boundary.
 
     Blocks (returns a blocked result) when isolation is unavailable; never
@@ -1099,10 +1117,12 @@ def run_isolated(argv: Sequence[str], cwd: str | Path, *,
             "diagnostic": "isolation unavailable: " + "; ".join(probe.reasons),
         }
     try:
-        full = isolated_argv(probe.mechanism or "", argv,
-                             workdir=workdir or cwd,
-                             cpu_s=timeout_s * 2, fsize_bytes=fsize_bytes,
-                             cwd=str(cwd), hide_paths=hide_paths)
+        full = isolated_argv(
+            probe.mechanism or "", argv,
+            workdir=workdir or cwd,
+            cpu_s=timeout_s * 2, fsize_bytes=fsize_bytes,
+            cwd=str(cwd), hide_paths=hide_paths,
+            allow_nonempty_sandbox=allow_nonempty_sandbox)
     except ValueError as exc:
         return {
             "argv": list(argv), "ok": False, "blocked": True,
@@ -1368,7 +1388,8 @@ def selftest(work_dir: str | Path | None = None,
                                   str(sandbox), canary_payload],
                                  workdir=sandbox, cpu_s=30,
                                  fsize_bytes=DEFAULT_FSIZE_BYTES,
-                                 cwd=str(sandbox))
+                                 cwd=str(sandbox),
+                                 allow_nonempty_sandbox=True)
         except ValueError as exc:
             outcome["reasons"].append(f"isolation rejected: {exc}")
             return outcome
@@ -1833,7 +1854,8 @@ def check_one_ref(repo: Path, ref: RefUpdate, options: CheckOptions,
                     break
                 outcome = run_isolated(
                     command["argv"], snapshot, timeout_s=options.timeout_s,
-                    workdir=workdir, env=env, probe=probe, hide_paths=(repo,))
+                    workdir=workdir, env=env, probe=probe, hide_paths=(repo,),
+                    allow_nonempty_sandbox=True)
                 outcome["name"] = command["name"]
                 result["checks"].append(sanitize_result(outcome))
                 spent += outcome.get("elapsed_s", 0.0)
@@ -2232,7 +2254,8 @@ def run_rehearsal(plan: Mapping[str, Any], root: str | Path,
                                            workdir=workdir,
                                            timeout_s=options.timeout_s,
                                            env=env, probe=probe,
-                                           hide_paths=(root,))
+                                           hide_paths=(root,),
+                                           allow_nonempty_sandbox=True)
             entry.update(outcome)
             entry["elapsed_s"] = round(time.monotonic() - started, 3)
             entry = sanitize_result(entry)
@@ -2277,7 +2300,7 @@ def _run_wheel_smoke(snapshot: Path, workdir: Path, probe: IsolationProbe,
          "--target", str(target), str(wheels[0])],
         workdir, workdir=workdir, timeout_s=options.timeout_s,
         env=scrubbed_env(workdir / "sandbox-env"), probe=probe,
-        hide_paths=hide_paths)
+        hide_paths=hide_paths, allow_nonempty_sandbox=True)
     if not install["ok"]:
         return install
     smoke = run_isolated(
@@ -2286,7 +2309,7 @@ def _run_wheel_smoke(snapshot: Path, workdir: Path, probe: IsolationProbe,
         workdir, workdir=workdir, timeout_s=60,
         env=scrubbed_env(workdir / "sandbox-env",
                          extra={"PYTHONPATH": str(target)}),
-        probe=probe, hide_paths=hide_paths)
+        probe=probe, hide_paths=hide_paths, allow_nonempty_sandbox=True)
     smoke["wheel"] = wheels[0].name
     return smoke
 
@@ -2310,7 +2333,8 @@ def _run_compatibility_probes(snapshot: Path, probe: IsolationProbe,
         argv = [interpreter, "-c", probe_code % str(snapshot)]
         outcome = run_isolated(argv, snapshot, workdir=workdir, timeout_s=60,
                                env=scrubbed_env(workdir / "sandbox-env"),
-                               probe=probe, hide_paths=hide_paths)
+                               probe=probe, hide_paths=hide_paths,
+                               allow_nonempty_sandbox=True)
         outcome["interpreter"] = interpreter
         results.append(sanitize_result(outcome))
         ok = ok and outcome["ok"]
