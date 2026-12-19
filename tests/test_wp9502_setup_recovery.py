@@ -1,5 +1,6 @@
 """WP-9502: cold setup, completion truth and compact calibration display."""
 import json
+from pathlib import Path
 import shlex
 from types import SimpleNamespace
 
@@ -53,7 +54,7 @@ def test_failed_local_setup_preserves_config_and_reports_recovery(
     config = tmp_path / "user.toml"
     assert config.is_file() and result["config"]["written"]
     report = setup.format_setup_report(result)
-    assert str(config) in report
+    assert config.as_posix() in report
     recovery = result["recovery"]
     assert result["next_action"] == recovery
     assert f"Next: {recovery}" in report
@@ -61,10 +62,10 @@ def test_failed_local_setup_preserves_config_and_reports_recovery(
         assert "disk full" in report and "Smoke task passed" in report
         assert "Start the local server" not in result["next_action"]
         assert result["practice"]["next_action"] == recovery
-        assert f"`pdc calibrate --recalibrate --config {shlex.quote(str(config))}`" in recovery
+        assert f"`pdc calibrate --recalibrate --config {shlex.quote(config.as_posix())}`" in recovery
     else:
         for command in ("doctor", "setup"):
-            assert f"`pdc {command} --config {shlex.quote(str(config))}`" in recovery
+            assert f"`pdc {command} --config {shlex.quote(config.as_posix())}`" in recovery
     assert "Smoke task passed" not in report or stage == "calibration"
 
 
@@ -75,7 +76,7 @@ def test_partial_setup_reports_coverage_and_accepts_4b_ack(local, monkeypatch, c
     assert cli.main(args) == 0
     report = capsys.readouterr().out
     assert "1 measured, 1 deferred, 1 unavailable" in report
-    assert f"`pdc calibrate --recalibrate --config {shlex.quote(args[-1])}`" in report
+    assert f"`pdc calibrate --recalibrate --config {shlex.quote(Path(args[-1]).as_posix())}`" in report
     assert "Smoke task passed" in report
 
 

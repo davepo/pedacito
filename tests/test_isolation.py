@@ -123,6 +123,9 @@ def test_backend_capabilities_distinguish_native_and_unsupported_modes(monkeypat
 
 def test_isolated_environment_owner_only_no_copy_and_sanitized(tmp_path,
                                                                 monkeypatch):
+    if not any(c.supports(isolation.MODE_ISOLATED)
+               for c in isolation.available_backends().values()):
+        pytest.skip("no native --isolated backend on this platform")
     home = tmp_path / "real-home"
     real_cfg_dir = home / ".config" / "pedacito"
     real_cfg_dir.mkdir(parents=True)
@@ -209,6 +212,9 @@ def test_isolated_environment_owner_only_no_copy_and_sanitized(tmp_path,
 
 
 def test_resource_allowlist_validation_and_cleanup_safety(tmp_path):
+    if not any(c.supports(isolation.MODE_ISOLATED)
+               for c in isolation.available_backends().values()):
+        pytest.skip("no native --isolated backend on this platform")
     proj = tmp_path / "proj"
     proj.mkdir()
     allowed = tmp_path / "allowed-test-resource"
@@ -248,6 +254,9 @@ def test_resource_allowlist_validation_and_cleanup_safety(tmp_path):
 
 
 def test_isolated_keep_and_force_cleanup_are_explicit(tmp_path):
+    if not any(c.supports(isolation.MODE_ISOLATED)
+               for c in isolation.available_backends().values()):
+        pytest.skip("no native --isolated backend on this platform")
     proj = tmp_path / "proj"
     proj.mkdir()
     env = _clean_env({"HOME": str(tmp_path / "home")})
@@ -726,6 +735,8 @@ def test_os_enforced_protect_config_parent_broker_and_child(tmp_path):
 
 
 def test_owner_broker_rejects_symlink_escape_and_writes_canonical(tmp_path):
+    if not hasattr(os, "fork"):
+        pytest.skip("owner settings broker requires POSIX fork")
     allowed = tmp_path / "config"
     allowed.mkdir(mode=0o700)
     outside = tmp_path / "outside"

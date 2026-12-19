@@ -146,6 +146,9 @@ def test_bounded_initial_checks_never_call_client_or_run_deep_probes():
     cfg = _cfg()
     client = _NoCallClient()
     card = _healthy_card(cfg)
+    card_path = modelcard._path()
+    card_dir = card_path.parent
+    before = set(card_dir.rglob("*")) if card_dir.exists() else set()
     evidence = calibration.bounded_initial_checks(cfg, card=card)
     assert client.calls == 0
     assert evidence["version"] == calibration.CAPABILITY_VERSION
@@ -158,8 +161,9 @@ def test_bounded_initial_checks_never_call_client_or_run_deep_probes():
         assert rec["status"] == "deferred"
         assert rec["opted_in"] is False
     # nothing was persisted by a pure bounded check
-    card_dir = modelcard._path().parent
-    assert not card_dir.exists() or not list(card_dir.glob("*"))
+    assert not card_path.exists()
+    after = set(card_dir.rglob("*")) if card_dir.exists() else set()
+    assert after == before
 
 
 def test_bounded_initial_checks_measure_every_domain_from_saved_evidence():
