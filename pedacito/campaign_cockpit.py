@@ -189,7 +189,8 @@ def wp_verdict_row(store: Any, wp_id: str, status: str) -> dict[str, Any]:
                     "stop_reasons": list(view.get("stop_reasons", [])),
                     "summary": view["summary"],
                 }
-        except CompletionVerdictError as exc:
+        except (CompletionVerdictError, AttributeError, TypeError,
+                ValueError, KeyError) as exc:
             detail = f"completion verdict store error: {type(exc).__name__}: {exc}"
             return {
                 "wp_id": wp_id,
@@ -282,7 +283,8 @@ def campaign_verdict_payload(root: Path | str, campaign_id: Any,
         store = verdict_store(root, campaign_id)
         evidence_tasks = sorted(
             tid for tid in store.list_tasks() if tid in campaign_wp_ids)
-    except CompletionVerdictError as exc:
+    except (CompletionVerdictError, AttributeError, TypeError,
+            ValueError, KeyError) as exc:
         store_error = f"{type(exc).__name__}: {exc}"
         store = None
         evidence_tasks = []
@@ -392,7 +394,41 @@ def campaign_verdict_payload(root: Path | str, campaign_id: Any,
     if budget_exceeded:
         payload["budget_exceeded"] = True
         payload["budget_reason"] = budget_detail
+    # Reconcile a stale persisted ``completed`` journal status with the
+    # canonical verdict so no surface can present completed alongside a
+    # non-Verified state (e.g. after a post-run external file change).
+    if journal is not None and str(getattr(journal, "status", "")) == "completed":
+        if overall != VERIFIED:
+            if overall == BUDGET_EXHAUSTED:
+                journal.status = "paused"
+            else:
+                journal.status = "failed"
+            try:
+                journal.save()
+            except Exception:  # noqa: BLE001 - reporting never crashes
+                pass
     return payload
+
+
+def canonical_campaign_status(journal: CampaignJournal,
+                              verdict: dict[str, Any] | None = None
+                              ) -> str:
+    """Effective campaign status aligned with the canonical verdict.
+
+    A stale persisted ``completed`` status must never be presented alongside
+    an unverified/Implemented/Failed/Budget verdict.
+    """
+    from .completion_verdict import BUDGET_EXHAUSTED, VERIFIED
+    raw = str(getattr(journal, "status", "") or "")
+    if verdict is None:
+        return raw
+    state = str(verdict.get("state") or "")
+    verified = state == VERIFIED and bool(verdict.get("verified"))
+    if raw == "completed" and not verified:
+        if state == BUDGET_EXHAUSTED:
+            return "paused"
+        return "failed"
+    return raw
 
 
 def align_run_with_verdict(summary: dict[str, Any],
@@ -409,6 +445,8 @@ def align_run_with_verdict(summary: dict[str, Any],
     state = str(verdict.get("state") or "")
     verified = state == VERIFIED and bool(verdict.get("verified"))
     summary["verdict"] = verdict
+    summary["verdict_state"] = state
+    summary["verdict_exit_code"] = verdict.get("exit_code")
     summary["ok"] = verified
     if paused:
         summary["status"] = "paused"
@@ -502,6 +540,7 @@ def list_payload(root: Path | str) -> dict[str, Any]:
                 if verdict.get("store_error"):
                     verdict_summary["store_error"] = str(verdict["store_error"])
                 item["verdict"] = verdict_summary
+                item["status"] = canonical_campaign_status(journal, verdict)
             except Exception as exc:  # noqa: BLE001 - listing never crashes
                 item["verdict"] = {
                     "state": "Failed",
@@ -535,12 +574,14 @@ def detail_payload(root: Path | str, campaign_id: Any, *,
     matched = _matched_session_ids(rows)
     unmatched = [dict(lease) for lease in snapshot.get("active_leases", [])
                  if lease.get("session_id") not in matched]
+    verdict_payload = campaign_verdict_payload(root, campaign_id,
+                                               journal=journal)
     return {
         "ok": True,
         "campaign": {
             "campaign_id": journal.campaign_id,
             "goal": plan.goal if plan else "",
-            "status": journal.status,
+            "status": canonical_campaign_status(journal, verdict_payload),
             "approved": bool(plan and plan.approved),
             "is_git": bool(plan and plan.is_git),
             "use_worktrees": bool(plan and plan.use_worktrees),
@@ -552,7 +593,7 @@ def detail_payload(root: Path | str, campaign_id: Any, *,
         },
         "budget": _budget(journal),
         "work_packages": rows,
-        "verdict": campaign_verdict_payload(root, campaign_id, journal=journal),
+        "verdict": verdict_payload,
         "mutex_locks": ({k: list(v) for k, v in plan.mutex_locks.items()}
                         if plan else {}),
         "leases": {

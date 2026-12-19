@@ -174,20 +174,24 @@ def test_multi_wp_serial_all_green_verified_exit_0_and_post_run_invalidates(
 
     # Post-run modify and delete also invalidate freshly verified multi-WP runs.
     stray.unlink()
-    for wid, target in (("WP-1", "alpha.txt"), ("WP-2", "beta.txt")):
+    for wid, target, expected in (
+            ("WP-1", "alpha.txt", "alpha=1"),
+            ("WP-2", "beta.txt", "beta=2")):
         store.record_check_result(
             wid, "campaign-verify", exit_code=0, output="re-verified",
-            command=_check_file_cmd(target), source="campaign-runner")
+            command=_check_file_cmd(target, expected), source="campaign-runner")
     assert cockpit.campaign_verdict_payload(tmp_path, cid)["state"] == VERIFIED
     (tmp_path / "alpha.txt").write_text("alpha=tampered\n", encoding="utf-8")
     mod_verdict = cockpit.campaign_verdict_payload(tmp_path, cid)
     assert mod_verdict["state"] != VERIFIED and mod_verdict["exit_code"] != 0
 
     (tmp_path / "alpha.txt").write_text("alpha=1\n", encoding="utf-8")
-    for wid, target in (("WP-1", "alpha.txt"), ("WP-2", "beta.txt")):
+    for wid, target, expected in (
+            ("WP-1", "alpha.txt", "alpha=1"),
+            ("WP-2", "beta.txt", "beta=2")):
         store.record_check_result(
             wid, "campaign-verify", exit_code=0, output="re-verified",
-            command=_check_file_cmd(target), source="campaign-runner")
+            command=_check_file_cmd(target, expected), source="campaign-runner")
     assert cockpit.campaign_verdict_payload(tmp_path, cid)["state"] == VERIFIED
     (tmp_path / "beta.txt").unlink()
     del_verdict = cockpit.campaign_verdict_payload(tmp_path, cid)

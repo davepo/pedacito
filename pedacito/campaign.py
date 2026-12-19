@@ -55,7 +55,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Literal, Iterable
+from typing import Any, Callable, Literal, Iterable, Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -2692,6 +2692,10 @@ class CampaignRunner:
         self._verdict_error = ""
         self._verdict_recorded: set[str] = set()
         self._worktree_applied_wps: set[str] = set()
+        # Current-run test execution evidence per WP id. Stale
+        # ``micro_facts['_test_output']`` values from earlier attempts must
+        # never be mistaken for a test observed during this execution.
+        self._test_executions: dict[str, dict[str, Any]] = {}
         # Branches a worktree merge must never land on. ``None`` means the
         # default ``{"main", "master"}``; an explicit empty set disables the
         # guard; any other iterable replaces the protected set.
@@ -3270,7 +3274,9 @@ class CampaignRunner:
     def _verdict_record_wp(self, wp: WorkPackage, *, ok: bool,
                            changed: Iterable[str] = (),
                            error: str = "",
-                           test_observed: bool = False) -> None:
+                           test_observed: bool = False,
+                           test_execution: Mapping[str, Any] | None = None
+                           ) -> None:
         """Persist one WP outcome (files, check result/blocker, stop reason)."""
         store = self.verdict_store
         if store is None:
@@ -3299,28 +3305,39 @@ class CampaignRunner:
                 store.record_stop(wp.wp_id, "blocked", reason, revision=rev)
             elif status in ("failed", "gated") or not ok:
                 reason = error or str(wp.error or "") or "work package failed"
-                output = str((wp.micro_facts or {}).get("_test_output")
-                             or reason)
+                output = reason
+                if isinstance(test_execution, Mapping):
+                    current = str(test_execution.get("output") or "")
+                    if current:
+                        output = current
                 for cid in check_ids:
                     store.record_check_result(
                         wp.wp_id, cid, revision=rev, exit_code=1,
                         output=output, source="campaign-runner")
-            elif explicit and test_observed:
-                output = str((wp.micro_facts or {}).get("_test_output") or "")
+            elif explicit and test_observed and isinstance(
+                    test_execution, Mapping):
+                # Only a real test execution from THIS run can record a pass;
+                # stale _test_output or a missing current-run marker cannot.
+                output = str(test_execution.get("output") or "")
+                exec_command = str(test_execution.get("command") or "")
+                snapshot = test_execution.get("snapshot")
                 targets = [cid for cid in check_ids
                            if cid == self._VERDICT_CHECK_ID]
                 if not targets:
                     targets = [
                         str(c.get("id")) for c in checks
                         if c.get("id") and str(c.get("command") or "")
-                        == str(wp.test_command or "")
+                        == exec_command
                     ]
                 for cid in targets:
                     store.record_check_result(
                         wp.wp_id, cid, revision=rev, exit_code=0,
                         output=output or "test command passed",
-                        command=str(wp.test_command or ""),
-                        source="campaign-runner")
+                        command=exec_command,
+                        source="campaign-runner",
+                        execution_snapshot=(
+                            snapshot if isinstance(snapshot, Mapping) else None
+                        ))
             self._verdict_recorded.add(wp.wp_id)
         except Exception as exc:  # noqa: BLE001 - store errors fail closed
             if isinstance(exc, CompletionVerdictError):
@@ -3409,15 +3426,23 @@ class CampaignRunner:
                 ]
                 if not targets:
                     continue
+                self._test_executions.pop(wp.wp_id, None)
                 test_ok, test_detail = self._run_wp_test_command(wp, self.root)
+                execution = self._test_executions.pop(wp.wp_id, None) or {}
                 rev = str(verdict.get("revision") or "rev-1")
+                exec_command = str(execution.get("command")
+                                   or wp.test_command or "")
+                snapshot = execution.get("snapshot")
                 if test_ok:
                     for cid in targets:
                         store.record_check_result(
                             wp.wp_id, cid, revision=rev, exit_code=0,
                             output=test_detail or "test command passed",
-                            command=str(wp.test_command or ""),
-                            source="campaign-runner")
+                            command=exec_command,
+                            source="campaign-runner",
+                            execution_snapshot=(snapshot
+                                                if isinstance(snapshot, Mapping)
+                                                else None))
                 else:
                     err = (test_detail
                            or f"test command {wp.test_command!r} failed "
@@ -3426,7 +3451,7 @@ class CampaignRunner:
                         store.record_check_result(
                             wp.wp_id, cid, revision=rev, exit_code=1,
                             output=err,
-                            command=str(wp.test_command or ""),
+                            command=exec_command,
                             source="campaign-runner")
                     wp.status = "failed"
                     wp.error = err
@@ -3609,6 +3634,33 @@ class CampaignRunner:
             wp.micro_facts = {}
         if not wp.micro_facts.get("_test_command_explicit"):
             return True, ""
+        # WP-9627: never let an executor substitute a different command for the
+        # registered protected acceptance check.
+        if self.verdict_store is not None:
+            try:
+                if wp.wp_id in self.verdict_store.list_tasks():
+                    task_snap = self.verdict_store.snapshot_task(wp.wp_id)
+                    for chk in task_snap.get("checks") or []:
+                        if str(chk.get("id") or "") != self._VERDICT_CHECK_ID:
+                            continue
+                        registered = str(chk.get("command") or "")
+                        if registered and command != registered:
+                            detail = (
+                                f"refusing substituted test command "
+                                f"{command!r}: protected acceptance check "
+                                f"requires {registered!r}"
+                            )
+                            wp.micro_facts["_test_output"] = detail
+                            return False, detail
+            except Exception as exc:  # noqa: BLE001 - store errors fail closed
+                from .completion_verdict import CompletionVerdictError
+                if isinstance(exc, CompletionVerdictError):
+                    detail = ("completion verdict store error: "
+                              f"{type(exc).__name__}: {exc}")
+                    self._verdict_capture_error(exc, wp)
+                    wp.micro_facts["_test_output"] = detail
+                    return False, detail
+                raise
         from . import policy, proc, safety, sandbox, security
         cfg = self.cfg
         # Cross-platform command tokenizer (Windows path backslashes survive),
@@ -3675,6 +3727,31 @@ class CampaignRunner:
             return False, detail
         output = (out or "").strip()
         wp.micro_facts["_test_output"] = output
+        execution: dict[str, Any] = {
+            "command": command,
+            "exit_code": rc,
+            "output": output,
+            "ok": rc == 0,
+            "kind": "executed",
+            "observed_at": time.time(),
+        }
+        if self.verdict_store is not None:
+            try:
+                if wp.wp_id in self.verdict_store.list_tasks():
+                    execution["snapshot"] = (
+                        self.verdict_store.capture_execution_snapshot(
+                            wp.wp_id, self._VERDICT_CHECK_ID,
+                            extra_paths=(wp.changed_files or ())))
+            except Exception as exc:  # noqa: BLE001 - fail closed
+                from .completion_verdict import CompletionVerdictError
+                if isinstance(exc, CompletionVerdictError):
+                    detail = ("completion verdict store error: "
+                              f"{type(exc).__name__}: {exc}")
+                    self._verdict_capture_error(exc, wp)
+                    wp.micro_facts["_test_output"] = detail
+                    return False, detail
+                raise
+        self._test_executions[wp.wp_id] = execution
         if rc != 0:
             return False, (f"test command {command!r} failed "
                            f"(exit {rc})")
@@ -3899,21 +3976,27 @@ class CampaignRunner:
         self._bind_session(wp)
         if self.verdict_store is not None:
             self._verdict_ensure_wp(wp)
+        self._test_executions.pop(wp.wp_id, None)
         if self._worktree_mode:
             result = self._execute_wp_worktree(wp)
         else:
             result = self._execute_wp_serial(wp)
+        execution = self._test_executions.pop(wp.wp_id, None)
         if self.verdict_store is not None:
             explicit_test_observed = bool(
                 wp.test_command
-                and (wp.micro_facts or {}).get("_test_command_explicit")
-                and "_test_output" in (wp.micro_facts or {})
+                and isinstance(wp.micro_facts, dict)
+                and wp.micro_facts.get("_test_command_explicit")
+                and isinstance(execution, dict)
+                and execution.get("kind") == "executed"
+                and execution.get("ok") is True
                 and result.get("ok"))
             self._verdict_record_wp(
                 wp, ok=bool(result.get("ok")),
                 changed=list(result.get("changed") or wp.changed_files or []),
                 error=str(wp.error or ""),
-                test_observed=explicit_test_observed)
+                test_observed=explicit_test_observed,
+                test_execution=execution)
             if self._verdict_error and wp.status == "failed":
                 result = dict(result)
                 result["ok"] = False
@@ -4327,6 +4410,10 @@ class CampaignRunner:
             self._emit("campaign_paused", None, summary)
             return summary
 
+        final_budget = self._budget_stop_reason()
+        if final_budget and not summary.get("budget"):
+            summary["budget"] = final_budget
+
         if summary.get("budget"):
             summary["ok"] = False
             summary["status"] = summary["budget"]
@@ -4359,6 +4446,10 @@ class CampaignRunner:
             if vstate:
                 from .completion_verdict import (BLOCKED, BUDGET_EXHAUSTED,
                                                  FAILED, VERIFIED)
+                # Canonical campaign aggregation reports budget exhaustion
+                # ahead of a Verified WP when the ledger cap is exceeded.
+                if summary.get("budget") and vstate == VERIFIED:
+                    vstate = BUDGET_EXHAUSTED
                 summary["verdict_state"] = vstate
                 if vreport is not None:
                     summary["verdict_report"] = vreport

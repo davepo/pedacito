@@ -378,6 +378,94 @@ def _empty_state() -> dict[str, Any]:
     return {"schema": SCHEMA, "schema_version": SCHEMA_VERSION, "tasks": {}}
 
 
+_RESULT_STATUSES = frozenset(
+    {
+        "passed",
+        "passed_unmapped",
+        "failed",
+        "skipped",
+        "blocked",
+        "interrupted",
+        "stale",
+        "pending",
+    }
+)
+
+
+def _validate_check_result(
+    path: Path,
+    tid: str,
+    rev: str,
+    result: Any,
+    checks_by_id: Mapping[str, Mapping[str, Any]],
+) -> None:
+    if not isinstance(result, dict):
+        raise StoreCorruptError(
+            f"store {path.name} task {tid} revision {rev} has malformed command result"
+        )
+    check_id = result.get("check_id")
+    if not isinstance(check_id, str) or not check_id:
+        raise StoreCorruptError(
+            f"store {path.name} task {tid} revision {rev} result has invalid check_id"
+        )
+    if check_id not in checks_by_id:
+        raise StoreCorruptError(
+            f"store {path.name} task {tid} revision {rev} result references unknown check {check_id!r}"
+        )
+    check = checks_by_id[check_id]
+    result_rev = result.get("revision")
+    if not isinstance(result_rev, str) or result_rev != rev:
+        raise StoreCorruptError(
+            f"store {path.name} task {tid} revision {rev} result revision mismatch: {result_rev!r}"
+        )
+    registered_command = str(check.get("command", "") or "")
+    result_command = result.get("command")
+    if not isinstance(result_command, str) or result_command != registered_command:
+        raise StoreCorruptError(
+            f"store {path.name} task {tid} revision {rev} result command mismatch "
+            f"for check {check_id!r}"
+        )
+    status = result.get("status")
+    if not isinstance(status, str) or status not in _RESULT_STATUSES:
+        raise StoreCorruptError(
+            f"store {path.name} task {tid} revision {rev} result has invalid status {status!r}"
+        )
+    exit_code = result.get("exit_code")
+    if exit_code is not None and (
+        isinstance(exit_code, bool) or not isinstance(exit_code, int)
+    ):
+        raise StoreCorruptError(
+            f"store {path.name} task {tid} revision {rev} result has invalid exit_code"
+        )
+    if status in ("passed", "passed_unmapped") and exit_code != 0:
+        raise StoreCorruptError(
+            f"store {path.name} task {tid} revision {rev} result status {status!r} "
+            "requires exit_code 0"
+        )
+    if status == "failed" and exit_code == 0:
+        raise StoreCorruptError(
+            f"store {path.name} task {tid} revision {rev} failed result has exit_code 0"
+        )
+    for key, typ in (
+        ("covered_requirement_ids", list),
+        ("bound_files", dict),
+        ("scope_snapshot", dict),
+    ):
+        if not isinstance(result.get(key, typ()), typ):
+            raise StoreCorruptError(
+                f"store {path.name} task {tid} revision {rev} result has malformed {key}"
+            )
+    if not isinstance(result.get("invalidated", False), bool):
+        raise StoreCorruptError(
+            f"store {path.name} task {tid} revision {rev} result has malformed invalidated flag"
+        )
+    for key in ("result_id", "output_sha256", "source", "observed_at"):
+        if not isinstance(result.get(key, ""), str):
+            raise StoreCorruptError(
+                f"store {path.name} task {tid} revision {rev} result has malformed {key}"
+            )
+
+
 def _validate_state(state: Any, path: Path) -> dict[str, Any]:
     if not isinstance(state, dict):
         raise StoreCorruptError(f"store {path.name} is not a JSON object")
@@ -407,6 +495,27 @@ def _validate_state(state: Any, path: Path) -> dict[str, Any]:
                 raise StoreCorruptError(f"store {path.name} task {tid} has malformed {key}")
         if not isinstance(task.get("current_revision"), str):
             raise StoreCorruptError(f"store {path.name} task {tid} has no current revision")
+        checks_by_id: dict[str, Mapping[str, Any]] = {}
+        for check in task.get("checks", []):
+            if not isinstance(check, dict):
+                raise StoreCorruptError(
+                    f"store {path.name} task {tid} has malformed check entry"
+                )
+            cid = check.get("id")
+            if not isinstance(cid, str) or not cid or cid in checks_by_id:
+                raise StoreCorruptError(
+                    f"store {path.name} task {tid} has malformed/duplicate check id"
+                )
+            if not isinstance(check.get("command", ""), str):
+                raise StoreCorruptError(
+                    f"store {path.name} task {tid} check {cid} has malformed command"
+                )
+            checks_by_id[cid] = check
+        for req in task.get("requirements", []):
+            if not isinstance(req, dict) or not isinstance(req.get("id"), str):
+                raise StoreCorruptError(
+                    f"store {path.name} task {tid} has malformed requirement"
+                )
         for rev, rec in (task.get("revisions") or {}).items():
             if not isinstance(rev, str) or not isinstance(rec, dict):
                 raise StoreCorruptError(f"store {path.name} task {tid} has malformed revision")
@@ -414,6 +523,17 @@ def _validate_state(state: Any, path: Path) -> dict[str, Any]:
                 raise StoreCorruptError(f"store {path.name} task {tid} revision {rev} results malformed")
             if not isinstance(rec.get("evidence", []), list):
                 raise StoreCorruptError(f"store {path.name} task {tid} revision {rev} evidence malformed")
+            if not isinstance(rec.get("changed_files", {}), dict):
+                raise StoreCorruptError(f"store {path.name} task {tid} revision {rev} changed_files malformed")
+            if not isinstance(rec.get("observed_files", {}), dict):
+                raise StoreCorruptError(f"store {path.name} task {tid} revision {rev} observed_files malformed")
+            for item in rec.get("evidence", []):
+                if not isinstance(item, dict):
+                    raise StoreCorruptError(
+                        f"store {path.name} task {tid} revision {rev} has malformed evidence entry"
+                    )
+            for result in rec.get("command_results", []):
+                _validate_check_result(path, tid, rev, result, checks_by_id)
     return state
 
 
@@ -1259,6 +1379,48 @@ class CompletionVerdictStore:
             return _deep(entry)
 
     # -------------------------------------------------------------- execution
+    def capture_execution_snapshot(
+        self,
+        task_id: str,
+        check_id: str,
+        *,
+        revision: str | None = None,
+        extra_paths: Iterable[str] = (),
+    ) -> dict[str, Any]:
+        """Capture the workspace state at check-execution time.
+
+        Receipts bind to this snapshot rather than to the filesystem state
+        observed later (after callbacks/journal hooks), so post-execution
+        edits invalidate the receipt instead of being hashed into it.
+        """
+        with self._lock():
+            state = self._load_unlocked()
+            task = self._require_task(state, task_id)
+            check = self._require_check(task, check_id)
+            rev = str(revision) if revision is not None else task["current_revision"]
+            rec = task.get("revisions", {}).get(rev)
+            if not isinstance(rec, dict):
+                rec = self._new_revision_record(task, rev)
+            explicit_files = list(check.get("files") or [])
+            if explicit_files:
+                scope_all = False
+                scope_paths = sorted(set(explicit_files))
+            else:
+                scope_all = True
+                scope_paths = sorted(
+                    set(rec.get("changed_files", {}).keys())
+                    | set(rec.get("observed_files", {}).keys())
+                    | {_norm_rel(p) for p in extra_paths}
+                )
+            return {
+                "revision": rev,
+                "check_id": str(check_id),
+                "scope_all": scope_all,
+                "bound_files": {p: self._hash_file(p) for p in scope_paths},
+                "scope_snapshot": self._scope_snapshot() if scope_all else {},
+                "captured_at": _now(),
+            }
+
     def record_check_result(
         self,
         task_id: str,
@@ -1277,13 +1439,16 @@ class CompletionVerdictStore:
         source: str = "runner",
         receipt_file_hashes: Mapping[str, str] | None = None,
         model_asserted: bool = False,
+        execution_snapshot: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record an independently observed check result.
 
-        A model assertion is refused outright.  A passing result is bound to
-        the check's file scope (or the whole revision when no files are
-        declared) and to the current revision SHA; stale receipts and
-        uncovered green tests never verify a requirement.
+        A model assertion is refused outright.  The receipt command is bound
+        to the exact registered check command (a substituted command is
+        refused).  A passing result is bound to the check's file scope (or the
+        whole revision when no files are declared) at execution time and to
+        the current revision SHA; stale receipts and uncovered green tests
+        never verify a requirement.
         """
         src = str(source or "").strip().casefold()
         if model_asserted or src in MODEL_SOURCES:
@@ -1296,7 +1461,17 @@ class CompletionVerdictStore:
             rev = str(revision) if revision is not None else task["current_revision"]
             rec = self._ensure_revision(task, rev)
             now = _now()
-            actual_command = str(check.get("command", "") if command is None else command)
+            registered_command = str(check.get("command", "") or "")
+            if command is None:
+                actual_command = registered_command
+            else:
+                actual_command = str(command)
+                if actual_command != registered_command:
+                    raise InvalidStoreError(
+                        f"check {check_id!r} command mismatch: receipt "
+                        f"{actual_command!r} does not match registered "
+                        f"protected command {registered_command!r}"
+                    )
             combined_output = str(output or "")
             if stdout or stderr:
                 combined_output = (
@@ -1342,18 +1517,47 @@ class CompletionVerdictStore:
                 if stale_paths and status in ("passed", "passed_unmapped"):
                     status = "stale"
                     stale_reason = "stale_file_hash"
-            explicit_files = list(check.get("files") or [])
-            if explicit_files:
-                scope_paths = sorted(set(explicit_files))
-                scope_all = False
+            if execution_snapshot is not None:
+                if not isinstance(execution_snapshot, Mapping):
+                    raise InvalidStoreError("execution_snapshot must be a mapping")
+                snap_rev = str(execution_snapshot.get("revision") or "")
+                if snap_rev and snap_rev != rev:
+                    raise InvalidStoreError(
+                        f"execution snapshot revision {snap_rev!r} does not "
+                        f"match receipt revision {rev!r}"
+                    )
+                bound_files = execution_snapshot.get("bound_files")
+                scope_snapshot = execution_snapshot.get("scope_snapshot")
+                scope_all = bool(execution_snapshot.get("scope_all", False))
+                if not isinstance(bound_files, Mapping) or not isinstance(
+                        scope_snapshot, Mapping):
+                    raise InvalidStoreError(
+                        "execution snapshot has malformed file hashes"
+                    )
+                bound_files = {
+                    str(k): {
+                        "sha256": str((v or {}).get("sha256", "")),
+                        "exists": bool((v or {}).get("exists", False)),
+                    }
+                    for k, v in bound_files.items()
+                    if isinstance(v, Mapping)
+                }
+                scope_snapshot = {
+                    str(k): str(v) for k, v in scope_snapshot.items()
+                }
             else:
-                scope_all = True
-                scope_paths = sorted(
-                    set(rec.get("changed_files", {}).keys())
-                    | set(rec.get("observed_files", {}).keys())
-                )
-            bound_files = {p: self._hash_file(p) for p in scope_paths}
-            scope_snapshot = self._scope_snapshot() if scope_all else {}
+                explicit_files = list(check.get("files") or [])
+                if explicit_files:
+                    scope_paths = sorted(set(explicit_files))
+                    scope_all = False
+                else:
+                    scope_all = True
+                    scope_paths = sorted(
+                        set(rec.get("changed_files", {}).keys())
+                        | set(rec.get("observed_files", {}).keys())
+                    )
+                bound_files = {p: self._hash_file(p) for p in scope_paths}
+                scope_snapshot = self._scope_snapshot() if scope_all else {}
             result = {
                 "result_id": f"res-{uuid.uuid4().hex[:12]}",
                 "check_id": str(check_id),

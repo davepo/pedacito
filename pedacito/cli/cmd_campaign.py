@@ -173,9 +173,11 @@ def _campaign_status_payload(journal) -> dict:
     # wall-clock elapsed so far, not the pre-completion persisted value (0.0s).
     ledger = journal.ledger.to_dict()
     ledger["elapsed_seconds"] = journal.live_elapsed_seconds()
+    from ..campaign_cockpit import canonical_campaign_status
+    verdict_payload = _campaign_verdicts(journal)[0]
     return {
         "campaign_id": journal.campaign_id,
-        "status": journal.status,
+        "status": canonical_campaign_status(journal, verdict_payload),
         "approved": bool(plan is not None and plan.approved),
         "goal": str(plan.goal if plan is not None else ""),
         "project_root": str(journal.project_root),
@@ -183,7 +185,7 @@ def _campaign_status_payload(journal) -> dict:
         "use_worktrees": bool(plan.use_worktrees if plan is not None else False),
         "journal_path": str(journal.path),
         "work_packages": _campaign_wp_rows(journal),
-        "verdict": _campaign_verdicts(journal)[0],
+        "verdict": verdict_payload,
         "ledger": ledger,
         "cooldown_seconds": round(cooldown, 3),
         "resume_reason": journal.ledger.resume_reason,
@@ -318,6 +320,8 @@ def _campaign_handoff_report(journal):
         if not branch and plan.is_git:
             from ..campaign_journal import current_git_branch
             branch = current_git_branch(journal.project_root)
+    from ..campaign_cockpit import canonical_campaign_status
+    verdict_payload = _campaign_verdicts(journal)[0]
     return HandoffReport(
         campaign_id=journal.campaign_id,
         branch=branch,
@@ -326,7 +330,7 @@ def _campaign_handoff_report(journal):
         wp_statuses=statuses,
         ledger=journal.ledger.to_dict(),
         caveats=caveats,
-        status=str(getattr(journal, "status", "") or ""),
+        status=canonical_campaign_status(journal, verdict_payload),
     )
 
 
@@ -691,7 +695,11 @@ def _campaign_resume_pending(runner, plan, event_cb) -> dict:
     elif summary["failed"]:
         summary["ok"] = False
         summary["status"] = "failed"
-    if event_cb is not None:
+    # Deferred when a verdict store is wired: the canonical verdict alignment
+    # in _campaign_execute decides ``ok``/status, and campaign_end is emitted
+    # only after that alignment so a non-verified resume never emits a false
+    # completion notification. Legacy store-less callers keep the old event.
+    if event_cb is not None and getattr(runner, "verdict_store", None) is None:
         event_cb("campaign_end", None, summary)
     return summary
 
@@ -877,6 +885,17 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
         journal.save()
     except Exception:  # noqa: BLE001 - reporting follows either way
         pass
+    if resume:
+        # Emit only after canonical verdict alignment (and never persist a
+        # temporary completed status before it is justified).
+        try:
+            event_cb("campaign_end", None, summary)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            journal.save()
+        except Exception:  # noqa: BLE001
+            pass
     report = _campaign_handoff_report(journal)
     gates_enabled = gate_hook is not None
     if _campaign_json_out(args):
