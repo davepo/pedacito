@@ -2,7 +2,7 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
-## v0.9.5 — 2026-12-18 (Prerelease)
+## v0.9.5 — 2026-12-19 (Prerelease)
 
 **v0.9.5** is a **prerelease** landing onboarding and calibration hardening, bounded skills, recipes and execution controls, Spanish command aliases, and OS-enforced instance isolation across CLI, TUI, GUI and Desktop — still 100% pure Python 3.11+ with zero Node.js, under AGPL-3.0-only.
 

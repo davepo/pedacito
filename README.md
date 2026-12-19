@@ -64,6 +64,20 @@ Machine clients can drive one warm session over stdio: `pedacito rpc` speaks
 newline-delimited JSONL-RPC, and `pedacito acp` speaks JSON-RPC 2.0 Agent
 Client Protocol for editors and agent hosts.
 
+## What's new in 0.9.5
+
+- **OS-enforced instance isolation & config protection:** Run isolated test or builder instances side by side with `pdc instance` (`create`, `list`, `inspect`, `restart`, `cleanup`) and the `--isolated` / `--protect-config` flags, with visible runtime identity badges across the CLI, TUI, GUI, and Desktop app.
+- **Guided onboarding & recovery:** `pdc setup`, discovery, and `pdc doctor` provide explained local-model recommendations, recoverable failure guidance that preserves custom config files on retries, and truthful partial calibration reporting.
+- **Versioned capability calibration:** Bounded initial checks stay fast and offline by default while opt-in deep probes measure usable context, tool/JSON fidelity, edits, and latency with conservative fallback when metadata changes.
+- **Bounded skills, recipes & small-model execution:** Bounded change-impact, failure-extraction, and completion-evidence tools back four built-in skill recipes, paired with measured small-model execution and recovery controls.
+- **Spanish command aliases:** Canonical Spanish command aliases work consistently across CLI help, TUI help, and slash-command completion.
+- **Compatibility:** No breaking configuration changes; existing v0.9.4 SQLite stores, logs, and traces load cleanly, and the five v0.9.3 optimization switches remain `false` by default.
+
+See the [changelog](CHANGELOG.md) for the full list of work packages and compatibility notes.
+
+<details>
+<summary>Previous releases (v0.3.0 – v0.9.4)</summary>
+
 ## What's new in 0.9.4
 
 - **Root-task continuity & scoped memory:** Long tasks keep their root objective across compaction and restart, with scoped memory records (`inspect_entry`, `verify_record`, `contradict_record`), revision-bound evidence, and multi-run root-task undo wired into the desktop workspace.
@@ -73,9 +87,6 @@ Client Protocol for editors and agent hosts.
 - **Compatibility:** No new opt-in flags or user-facing config fields; the five v0.9.3 optimization switches stay `false` by default, and existing v0.9.3 SQLite stores, logs, and traces load cleanly.
 
 See the [changelog](CHANGELOG.md) for the full list of work packages and compatibility notes.
-
-<details>
-<summary>Previous releases (v0.3.0 – v0.9.3)</summary>
 
 ## What's new in 0.9.3
 

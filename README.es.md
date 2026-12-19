@@ -61,6 +61,20 @@ Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para
 Gestiona instancias de ejecución aisladas del SO con `pedacito instance` y las
 banderas `--isolated` / `--protect-config`.
 
+## Novedades en 0.9.5
+
+- **Aislamiento de instancias y protección de configuración a nivel de SO:** Ejecuta instancias aisladas de prueba o construcción en paralelo con `pdc instance` (`create`, `list`, `inspect`, `restart`, `cleanup`) y las banderas `--isolated` / `--protect-config`, con indicadores visibles de identidad en CLI, TUI, GUI y escritorio.
+- **Incorporación guiada y recuperación:** `pdc setup`, el descubrimiento y `pdc doctor` ofrecen recomendaciones explicadas de modelos locales, recuperación ante fallos que conserva configuraciones personalizadas en reintentos e informes honestos de calibración parcial.
+- **Calibración de capacidades versionada:** Las comprobaciones iniciales acotadas son rápidas y sin conexión por defecto, mientras que las sondas profundas opcionales miden contexto útil, fidelidad de herramientas/JSON, ediciones y latencia con respaldo conservador ante cambios de metadatos.
+- **Habilidades acotadas, recetas y ejecución para modelos pequeños:** Herramientas acotadas de impacto de cambios, extracción de fallos y evidencia de finalización respaldan cuatro recetas integradas, junto con controles medidos de ejecución y recuperación para modelos pequeños.
+- **Alias de comandos en español:** Los alias canónicos en español funcionan de forma uniforme en la ayuda de CLI y TUI y en el autocompletado con barra.
+- **Compatibilidad:** Sin cambios incompatibles de configuración; los almacenes SQLite, registros y trazas de v0.9.4 se cargan sin problemas y los cinco interruptores de optimización de v0.9.3 siguen en `false` por defecto.
+
+Consulta el [registro de cambios](CHANGELOG.md) para ver la lista completa de paquetes de trabajo y notas de compatibilidad.
+
+<details>
+<summary>Versiones anteriores (v0.3.0 – v0.9.4)</summary>
+
 ## Novedades en 0.9.4
 
 - **Continuidad de tarea raíz y memoria con alcance:** Las tareas largas conservan su objetivo raíz tras compactaciones y reinicios, con registros de memoria con alcance (`inspect_entry`, `verify_record`, `contradict_record`), evidencia ligada a revisiones y deshacer multi-ejecución integrados en el escritorio.
@@ -70,9 +84,6 @@ banderas `--isolated` / `--protect-config`.
 - **Compatibilidad:** Sin nuevas banderas opcionales ni ajustes de usuario; los cinco interruptores de optimización de v0.9.3 siguen en `false` por defecto, y los almacenes SQLite, registros y trazas de v0.9.3 se cargan sin problemas.
 
 Consulta el [registro de cambios](CHANGELOG.md) para ver la lista completa de paquetes de trabajo y notas de compatibilidad.
-
-<details>
-<summary>Versiones anteriores (v0.3.0 – v0.9.3)</summary>
 
 ## Novedades en 0.9.3
 
