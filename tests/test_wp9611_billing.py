@@ -1789,3 +1789,325 @@ def test_repair1_advisory_missing_receipt_reconciles(tmp_path):
     assert settled[0]["actual_usd"] == 0.15
     assert settled[0]["retained_liability_usd"] == 0.0
     assert settled[0]["usage_reported"] is True
+
+
+# ---------------------------------------------------------------- Repair 2 regressions
+
+
+def test_repair2_gemini_native_function_declarations_and_tool_keys(tmp_path):
+    cfg = _cfg(model="gemini-2.5-pro", provider="gemini")
+    # Gemini native camelCase functionDeclarations and snake_case function_declarations.
+    for key in ("functionDeclarations", "function_declarations"):
+        payload = {
+            "model": "gemini-2.5-pro",
+            "contents": [{"role": "user", "parts": [{"text": "read pedacito/billing.py"}]}],
+            "tools": [
+                {
+                    key: [
+                        {
+                            "name": "read_file",
+                            "description": "Read a file from disk",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"file": {"type": "string"}},
+                            },
+                        }
+                    ]
+                }
+            ],
+            "generationConfig": {"maxOutputTokens": 64},
+        }
+        q = billing.quote_attempt(cfg, payload=payload)
+        assert q.count_confidence == billing.COUNT_DEFENSIBLE_UPPER_BOUND, key
+        assert q.upper_bound_proven is True, key
+        assert "tool:unknown" not in q.unknown_components, key
+        assert q.tool_tokens > 0
+        led = billing.BillingLedger(
+            tmp_path / f"gemini_{key}.json", root_task_id="gem", max_cost_usd=5.0, strict=True
+        )
+        rid = led.reserve(q)
+        assert rid
+
+    # Known Gemini provider-tool keys without a "type" field are recognized and priced.
+    for provider_key, expected_usd in (
+        ("google_search", 0.035),
+        ("googleSearch", 0.035),
+        ("code_execution", 0.03),
+        ("codeExecution", 0.03),
+    ):
+        p_builtin = {
+            "model": "gemini-2.5-pro",
+            "contents": [{"role": "user", "parts": [{"text": "search"}]}],
+            "tools": [{provider_key: {}}],
+            "generationConfig": {"maxOutputTokens": 32},
+        }
+        q_b = billing.quote_attempt(cfg, payload=p_builtin)
+        assert q_b.upper_bound_proven is True, provider_key
+        assert "tool:unknown" not in q_b.unknown_components, provider_key
+        assert abs(q_b.provider_tool_usd - expected_usd) < 1e-9, provider_key
+
+    # Unknown tool object without a recognized key or type is still refused.
+    p_unknown = {
+        "model": "gemini-2.5-pro",
+        "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+        "tools": [{"mysteryGeminiTool": {"enabled": True}}],
+        "generationConfig": {"maxOutputTokens": 32},
+    }
+    q_u = billing.quote_attempt(cfg, payload=p_unknown)
+    assert q_u.upper_bound_proven is False
+    assert "tool:unknown" in q_u.unknown_components
+    led_u = billing.BillingLedger(
+        tmp_path / "gemini_unknown_tool.json", root_task_id="gemu", max_cost_usd=5.0, strict=True
+    )
+    with pytest.raises(billing.StrictBudgetRefusal) as exc_u:
+        led_u.reserve(q_u)
+    assert exc_u.value.reason_code == "unknown_tool_cost"
+
+
+def test_repair2_structured_tool_blocks_and_nested_tool_result_attachments(tmp_path):
+    cfg = _cfg(model="claude-sonnet-4", provider="anthropic")
+    png_head = (
+        b"\x89PNG\r\n\x1a\n"
+        + b"\x00\x00\x00\rIHDR"
+        + struct.pack(">II", 512, 512)
+        + b"\x08\x02\x00\x00\x00"
+    )
+    png_b64 = base64.b64encode(png_head).decode()
+
+    # Anthropic tool_use + string tool_result + redacted_thinking with ordinary keys
+    # (file, url, data, source, document, media_type) must NOT trigger attachment refusal.
+    anthropic_payload = {
+        "model": "claude-sonnet-4",
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "redacted_thinking", "data": "EmwKAhgB"},
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_1",
+                        "name": "fetch_and_write",
+                        "input": {
+                            "file": "pedacito/billing.py",
+                            "url": "https://example.com/spec",
+                            "data": "payload bytes",
+                            "source": "repo",
+                            "document": "design.md",
+                            "media_type": "image/png",
+                        },
+                    },
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": '{"file": "pedacito/billing.py", "data": "ok"}',
+                    }
+                ],
+            },
+        ],
+        "max_tokens": 64,
+    }
+    q_anth = billing.quote_attempt(cfg, payload=anthropic_payload, max_tokens=64)
+    assert q_anth.count_confidence == billing.COUNT_DEFENSIBLE_UPPER_BOUND
+    assert q_anth.upper_bound_proven is True
+    assert q_anth.unknown_components == ()
+    led_a = billing.BillingLedger(
+        tmp_path / "anth_tool.json", root_task_id="anth", max_cost_usd=5.0, strict=True
+    )
+    assert led_a.reserve(q_anth)
+
+    # Gemini functionCall and functionResponse with ordinary args/response keys
+    # (file, url, data, source, document, mimeType) must NOT trigger attachment refusal.
+    gem_cfg = _cfg(model="gemini-2.5-pro", provider="gemini")
+    gemini_payload = {
+        "model": "gemini-2.5-pro",
+        "contents": [
+            {
+                "role": "model",
+                "parts": [
+                    {
+                        "functionCall": {
+                            "name": "read_file",
+                            "args": {
+                                "file": "pedacito/billing.py",
+                                "url": "https://example.com/doc",
+                                "data": "abc",
+                                "source": "local",
+                                "document": "README.md",
+                                "mimeType": "image/png",
+                            },
+                        },
+                        "thoughtSignature": "sig-001",
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "parts": [
+                    {
+                        "functionResponse": {
+                            "name": "read_file",
+                            "response": {
+                                "file": "pedacito/billing.py",
+                                "url": "https://example.com/doc",
+                                "data": "file body text",
+                                "source": "disk",
+                                "document": "README.md",
+                            },
+                        }
+                    }
+                ],
+            },
+        ],
+        "generationConfig": {"maxOutputTokens": 64},
+    }
+    q_gem = billing.quote_attempt(gem_cfg, payload=gemini_payload)
+    assert q_gem.count_confidence == billing.COUNT_DEFENSIBLE_UPPER_BOUND
+    assert q_gem.upper_bound_proven is True
+    assert q_gem.unknown_components == ()
+    led_g = billing.BillingLedger(
+        tmp_path / "gem_tool.json", root_task_id="gemt", max_cost_usd=5.0, strict=True
+    )
+    assert led_g.reserve(q_gem)
+
+    # Nested tool_result["content"] list with a PROVEN image is inspected and bounded.
+    tr_proven_img = {
+        "model": "claude-sonnet-4",
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_img",
+                        "content": [
+                            {"type": "text", "text": "captured screenshot"},
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": "image/png",
+                                    "data": png_b64,
+                                },
+                            },
+                        ],
+                    }
+                ],
+            }
+        ],
+        "max_tokens": 64,
+    }
+    q_tr_ok = billing.quote_attempt(cfg, payload=tr_proven_img, max_tokens=64)
+    assert q_tr_ok.upper_bound_proven is True
+    assert q_tr_ok.image_tokens == 1600
+    assert q_tr_ok.bound_input_tokens >= 1600
+
+    # Nested tool_result["content"] list with an UNKNOWN image URL or PDF is STILL refused.
+    for idx, nested_block in enumerate((
+        {"type": "image", "source": {"type": "url", "url": "https://example.com/unbounded.png"}},
+        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "AAAA"}},
+    )):
+        tr_bad = {
+            "model": "claude-sonnet-4",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": f"toolu_bad_{idx}",
+                            "content": [nested_block],
+                        }
+                    ],
+                }
+            ],
+            "max_tokens": 64,
+        }
+        q_bad = billing.quote_attempt(cfg, payload=tr_bad, max_tokens=64)
+        assert q_bad.count_confidence == billing.COUNT_UNKNOWN, nested_block
+        assert q_bad.upper_bound_proven is False, nested_block
+        assert any(u.startswith("attachment:") for u in q_bad.unknown_components), q_bad.unknown_components
+        led_bad = billing.BillingLedger(
+            tmp_path / f"tr_bad_{idx}.json", root_task_id="trbad", max_cost_usd=5.0, strict=True
+        )
+        with pytest.raises(billing.StrictBudgetRefusal) as exc_bad:
+            led_bad.reserve(q_bad)
+        assert exc_bad.value.reason_code == "unknown_attachment"
+
+
+def test_repair2_merge_receipt_entries_advisory_supersede(tmp_path):
+    advisory_missing = {
+        "entry_id": "ent-adv-1",
+        "reservation_id": "res-adv-1",
+        "status": "settled",
+        "billing_mode": "metered_api",
+        "reserved_usd": 0.25,
+        "actual_usd": None,
+        "retained_liability_usd": 0.25,
+        "usage_reported": False,
+        "timestamp": 1.0,
+    }
+    reconciled_same_eid = {
+        "entry_id": "ent-adv-1",
+        "reservation_id": "res-adv-1",
+        "status": "settled",
+        "billing_mode": "metered_api",
+        "reserved_usd": 0.25,
+        "actual_usd": 0.15,
+        "retained_liability_usd": 0.0,
+        "usage_reported": True,
+        "timestamp": 2.0,
+    }
+    reconciled_diff_eid = dict(reconciled_same_eid, entry_id="ent-adv-1-reconciled")
+
+    # Both same entry_id and same reservation_id (different entry_id), in both orders.
+    for settled_reconciled in (reconciled_same_eid, reconciled_diff_eid):
+        for first, second in (
+            (advisory_missing, settled_reconciled),
+            (settled_reconciled, advisory_missing),
+        ):
+            recon = billing.reconcile_receipts({"entries": [first]}, {"entries": [second]})
+            assert recon["unique_entries"] == 1
+            assert recon["totals"]["metered_api_usd"] == 0.15
+            assert recon["totals"]["unknown_usd"] == 0.0
+            assert recon["totals"]["retained_liability_usd"] == 0.0
+
+    # Also normalizes when both entries appear inside a single existing receipt list.
+    merged, imported, dup, replaced = billing._merge_receipt_entries(
+        [advisory_missing, reconciled_diff_eid], []
+    )
+    assert len(merged) == 1
+    assert merged[0]["actual_usd"] == 0.15
+    assert imported == 0 and dup == 0 and replaced == 0
+
+    # Zero-dollar actual_usd (0.0 is not None) also supersedes actual_usd=None.
+    reconciled_zero = dict(reconciled_same_eid, actual_usd=0.0)
+    merged_zero, imp_z, dup_z, rep_z = billing._merge_receipt_entries(
+        [advisory_missing], [reconciled_zero]
+    )
+    assert len(merged_zero) == 1
+    assert merged_zero[0]["actual_usd"] == 0.0
+    assert imp_z == 1 and rep_z == 1 and dup_z == 0
+
+    # BillingLedger.import_receipt: reconciled supersedes advisory, and stale advisory
+    # re-imported afterward cannot downgrade or double-count.
+    led = billing.BillingLedger(
+        tmp_path / "adv_merge.json", root_task_id="advm", max_cost_usd=5.0, strict=False
+    )
+    r1 = led.import_receipt({"entries": [advisory_missing]})
+    assert r1["imported"] == 1
+    assert led.snapshot()["spent_usd"] == 0.0
+    assert led.snapshot()["unknown_usd"] == 0.25
+    r2 = led.import_receipt({"entries": [reconciled_diff_eid]})
+    assert r2["imported"] == 1 and r2["replaced"] == 1
+    assert led.snapshot()["spent_usd"] == 0.15
+    assert led.snapshot()["unknown_usd"] == 0.0
+    r3 = led.import_receipt({"entries": [advisory_missing]})
+    assert r3["imported"] == 0 and r3["duplicates_skipped"] == 1
+    assert led.snapshot()["spent_usd"] == 0.15
+    assert led.snapshot()["unknown_usd"] == 0.0
+    assert len(led.export_receipt()["entries"]) == 1

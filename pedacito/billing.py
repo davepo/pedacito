@@ -87,7 +87,9 @@ _PROVIDER_TOOL_UPPER_USD = {
     "web_search_preview": 0.035,
     "web_search_20250305": 0.035,
     "google_search": 0.035,
+    "googlesearch": 0.035,
     "code_execution": 0.03,
+    "codeexecution": 0.03,
     "code_interpreter": 0.03,
     "file_search": 0.0025,
 }
@@ -910,6 +912,9 @@ _STRUCTURED_TEXT_PART_TYPES = {
     "web_search_call", "file_search_call", "code_interpreter_call",
     "local_shell_call", "mcp_call",
 }
+_GEMINI_TOOL_PART_KEYS = {
+    "functioncall", "function_call", "functionresponse", "function_response",
+}
 _SUPPORTED_IMAGE_MIMES = {
     "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp",
 }
@@ -922,10 +927,38 @@ _KNOWN_ATTACHMENT_MIMES = {
 }
 
 
+def _is_gemini_tool_part(part: dict[str, Any]) -> bool:
+    if str(part.get("type") or "").strip():
+        return False
+    has_tool_key = False
+    for k, v in part.items():
+        kl = str(k).lower()
+        if kl in _GEMINI_TOOL_PART_KEYS and isinstance(v, dict):
+            has_tool_key = True
+            continue
+        if kl == "cache_control":
+            continue
+        if kl in _ATTACHMENT_FIELD_KEYS and v not in (None, "", [], {}):
+            if not (isinstance(v, str) and not v.strip()):
+                return False
+    return has_tool_key
+
+
 def _part_has_attachment_fields(part: dict[str, Any], depth: int = 0) -> bool:
     if depth > 8:
         return False
     if isinstance(part, dict):
+        ptype = str(part.get("type") or "").strip().lower()
+        if ptype in _STRUCTURED_TEXT_PART_TYPES:
+            if ptype in ("tool_result", "message") and isinstance(part.get("content"), list):
+                return _part_has_attachment_fields(part["content"], depth + 1)
+            return False
+        if _is_gemini_tool_part(part):
+            for k, v in part.items():
+                if str(k).lower() in ("functionresponse", "function_response") and isinstance(v, dict):
+                    if isinstance(v.get("parts"), list):
+                        return _part_has_attachment_fields(v["parts"], depth + 1)
+            return False
         for k, v in part.items():
             kl = str(k).lower()
             if kl == "cache_control":
@@ -1042,6 +1075,57 @@ def _count_content_bounds(content: Any, est_fn) -> dict[str, Any]:
                 out["upper_text"] += u
                 continue
             ptype = str(part.get("type") or "").strip().lower()
+            is_gemini_tool = _is_gemini_tool_part(part)
+            if ptype in _STRUCTURED_TEXT_PART_TYPES or is_gemini_tool:
+                if ptype in ("tool_result", "message") and isinstance(part.get("content"), list):
+                    nested = _count_content_bounds(part["content"], est_fn)
+                    out["advisory_text"] += int(nested["advisory_text"])
+                    out["advisory_images"] += int(nested["advisory_images"])
+                    out["upper_text"] += int(nested["upper_text"])
+                    out["upper_images"] += int(nested["upper_images"])
+                    if not nested["proven"]:
+                        out["proven"] = False
+                    out["unknown"].extend(nested["unknown"])
+                    wrapper = {k: v for k, v in part.items() if k != "content"}
+                    if wrapper:
+                        a, u = _json_bytes_upper(wrapper, est_fn)
+                        out["advisory_text"] += a
+                        out["upper_text"] += u
+                elif is_gemini_tool:
+                    fn_resp_key = next(
+                        (
+                            k for k, v in part.items()
+                            if str(k).lower() in ("functionresponse", "function_response")
+                            and isinstance(v, dict)
+                            and isinstance(v.get("parts"), list)
+                        ),
+                        None,
+                    )
+                    if fn_resp_key is not None:
+                        nested = _count_content_bounds(part[fn_resp_key]["parts"], est_fn)
+                        out["advisory_text"] += int(nested["advisory_text"])
+                        out["advisory_images"] += int(nested["advisory_images"])
+                        out["upper_text"] += int(nested["upper_text"])
+                        out["upper_images"] += int(nested["upper_images"])
+                        if not nested["proven"]:
+                            out["proven"] = False
+                        out["unknown"].extend(nested["unknown"])
+                        wrapper = dict(part)
+                        wrapper[fn_resp_key] = {
+                            k: v for k, v in part[fn_resp_key].items() if k != "parts"
+                        }
+                        a, u = _json_bytes_upper(wrapper, est_fn)
+                        out["advisory_text"] += a
+                        out["upper_text"] += u
+                    else:
+                        a, u = _json_bytes_upper(part, est_fn)
+                        out["advisory_text"] += a
+                        out["upper_text"] += u
+                else:
+                    a, u = _json_bytes_upper(part, est_fn)
+                    out["advisory_text"] += a
+                    out["upper_text"] += u
+                continue
             has_attach_fields = _part_has_attachment_fields(part)
             mime = _extract_part_mime(part)
             is_image = (
@@ -1055,8 +1139,7 @@ def _count_content_bounds(content: Any, est_fn) -> dict[str, Any]:
             is_attachment = (
                 is_image
                 or ptype in _ATTACHMENT_PART_TYPES
-                or (has_attach_fields and ptype not in _TEXT_PART_TYPES)
-                or (has_attach_fields and ptype in _TEXT_PART_TYPES)
+                or has_attach_fields
             )
             if not is_attachment:
                 if isinstance(text_val, str):
@@ -1477,22 +1560,30 @@ def estimate_payload_tokens(
         tool_tokens += a
         bound_tools += u + 8 * len(tools)
         recognized_tool_types = {"function", "custom", "local", "tool"}
+        recognized_tool_keys = {
+            "function", "name", "input_schema", "parameters",
+            "functiondeclarations", "function_declarations",
+        }
         for tool in tools:
             if not isinstance(tool, dict):
                 unknown_components.append("tool:unknown")
                 continue
             ttype = str(tool.get("type") or "").strip().lower()
+            matched_provider_key = False
+            for k, v in tool.items():
+                kl = str(k).lower()
+                if kl != ttype and kl in _PROVIDER_TOOL_UPPER_USD and v is not None and v is not False:
+                    provider_tool_usd += _PROVIDER_TOOL_UPPER_USD[kl]
+                    matched_provider_key = True
             if ttype in _PROVIDER_TOOL_UPPER_USD:
                 provider_tool_usd += _PROVIDER_TOOL_UPPER_USD[ttype]
             elif not ttype:
-                if not any(k in tool for k in ("function", "name", "input_schema", "parameters")):
+                if not matched_provider_key and not any(
+                    str(k).lower() in recognized_tool_keys for k in tool
+                ):
                     unknown_components.append("tool:unknown")
             elif ttype not in recognized_tool_types:
                 unknown_components.append("tool:unknown")
-            for k in tool:
-                kl = str(k).lower()
-                if kl in _PROVIDER_TOOL_UPPER_USD:
-                    provider_tool_usd += _PROVIDER_TOOL_UPPER_USD[kl]
 
     # Schemas (response_format, text.format, generationConfig.responseSchema).
     for schema_obj in (
@@ -2206,13 +2297,22 @@ def _merge_receipt_entries(
 
     Deduplicates by ``entry_id`` and ``reservation_id``. A ``settled`` entry
     always supersedes a stale ``ambiguous_retained`` entry for the same id or
-    reservation, and stale ambiguous entries can never override or double-count
-    settled charges. Returns ``(entries, imported, duplicates_skipped, replaced)``.
+    reservation, a ``settled`` entry with ``actual_usd is not None`` supersedes
+    a ``settled`` entry with ``actual_usd is None`` (advisory missing receipt),
+    and stale entries can never override or double-count reconciled charges.
+    Returns ``(entries, imported, duplicates_skipped, replaced)``.
     """
     clean: list[dict[str, Any]] = []
     by_eid: dict[str, int] = {}
     by_rid_settled: dict[str, int] = {}
     by_rid_ambig: dict[str, int] = {}
+
+    def _supersedes(old: dict[str, Any], new: dict[str, Any]) -> bool:
+        if str(new.get("status") or "") != "settled":
+            return False
+        if str(old.get("status") or "") != "settled":
+            return True
+        return old.get("actual_usd") is None and new.get("actual_usd") is not None
 
     def _replace(idx: int, ent: dict[str, Any]) -> None:
         old = clean[idx]
@@ -2249,24 +2349,28 @@ def _merge_receipt_entries(
             elif status == "ambiguous_retained":
                 by_rid_ambig[rid] = idx
 
-    # Normalize existing entries first: settled supersedes ambiguous_retained.
+    # Normalize existing entries first: settled supersedes ambiguous_retained,
+    # and settled(actual_usd != None) supersedes settled(actual_usd == None).
     for raw in existing or []:
         if not isinstance(raw, dict):
             continue
         ent = dict(raw)
         eid = _canonical_entry_id(ent)
         rid = str(ent.get("reservation_id") or "")
-        status = str(ent.get("status") or "")
         if eid in by_eid:
             idx = by_eid[eid]
-            if status == "settled" and str(clean[idx].get("status") or "") != "settled":
+            if _supersedes(clean[idx], ent):
                 _replace(idx, ent)
             continue
         if rid and rid in by_rid_settled:
+            idx = by_rid_settled[rid]
+            if _supersedes(clean[idx], ent):
+                _replace(idx, ent)
             continue
         if rid and rid in by_rid_ambig:
-            if status == "settled":
-                _replace(by_rid_ambig[rid], ent)
+            idx = by_rid_ambig[rid]
+            if _supersedes(clean[idx], ent):
+                _replace(idx, ent)
             continue
         idx = len(clean)
         clean.append(ent)
@@ -2282,11 +2386,9 @@ def _merge_receipt_entries(
         # Compute synthetic hash BEFORE checking eid in seen ids.
         eid = _canonical_entry_id(ent)
         rid = str(ent.get("reservation_id") or "")
-        status = str(ent.get("status") or "")
         if eid in by_eid:
             idx = by_eid[eid]
-            old = clean[idx]
-            if status == "settled" and str(old.get("status") or "") != "settled":
+            if _supersedes(clean[idx], ent):
                 _replace(idx, ent)
                 imported += 1
                 replaced += 1
@@ -2294,11 +2396,18 @@ def _merge_receipt_entries(
                 duplicates += 1
             continue
         if rid and rid in by_rid_settled:
-            duplicates += 1
+            idx = by_rid_settled[rid]
+            if _supersedes(clean[idx], ent):
+                _replace(idx, ent)
+                imported += 1
+                replaced += 1
+            else:
+                duplicates += 1
             continue
         if rid and rid in by_rid_ambig:
-            if status == "settled":
-                _replace(by_rid_ambig[rid], ent)
+            idx = by_rid_ambig[rid]
+            if _supersedes(clean[idx], ent):
+                _replace(idx, ent)
                 imported += 1
                 replaced += 1
             else:
