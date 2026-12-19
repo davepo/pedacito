@@ -1060,6 +1060,33 @@ def shutdown_server() -> None:
         _SERVER.shutdown()
 
 
+_PREBOUND_SERVER: LocalHTTPServer | None = None
+
+
+def prebind_server(port: int = 0) -> LocalHTTPServer:
+    """Bind the GUI server before an OS network-bind restriction activates."""
+    global _PREBOUND_SERVER
+    if _PREBOUND_SERVER is not None:
+        return _PREBOUND_SERVER
+    srv = create_server(port)
+    _PREBOUND_SERVER = srv
+    return srv
+
+
+def close_prebound_server() -> None:
+    """Close any pre-bound server if startup aborts before `run()`."""
+    global _SERVER, _PREBOUND_SERVER
+    srv = _PREBOUND_SERVER
+    _PREBOUND_SERVER = None
+    if srv is not None:
+        try:
+            srv.server_close()
+        except Exception:
+            pass
+        if _SERVER is srv:
+            _SERVER = None
+
+
 def create_server(port: int = 0) -> LocalHTTPServer:
     """A bound (not yet serving) GUI server; `run` and the tests build on it."""
     global _SERVER
@@ -1078,8 +1105,12 @@ def run(port: int = 0, open_browser: bool = True, project: str | None = None,
     shell when `pedacito[desktop]` is installed; Tier 2 falls back to the
     default system browser (`webbrowser.open`).
     """
-    global _RUN_ARGS, DESKTOP_ACTIVE
-    srv = create_server(port)
+    global _RUN_ARGS, DESKTOP_ACTIVE, _PREBOUND_SERVER
+    if _PREBOUND_SERVER is not None:
+        srv = _PREBOUND_SERVER
+        _PREBOUND_SERVER = None
+    else:
+        srv = create_server(port)
     _RUN_ARGS = SimpleNamespace(port=srv.server_address[1],
                                 open_browser=open_browser,
                                 project=project, profile=profile,

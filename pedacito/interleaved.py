@@ -150,6 +150,7 @@ MAX_OBSERVATION_CHARS = 12000
 READ_ONLY_INTERLEAVED_TOOLS = frozenset({
     "read", "grep", "find", "outline", "callers", "context", "usages",
     "lsp", "api", "diff", "git",
+    "change_impact", "failure_extraction", "completion_evidence", "recipe",
 })
 FRONTEND_EXTS = (".html", ".htm", ".js", ".mjs", ".cjs", ".jsx", ".ts",
                  ".tsx", ".mts", ".cts", ".css")
@@ -519,7 +520,34 @@ def build_tool_schemas(cfg, *, apply: bool = True) -> list[dict]:
             "Run a saved project skill by name.",
             {"name": {**_STR, "description": "The skill name."}},
             ("name",)))
+        schemas.append(_fn(
+            "recipe",
+            "Load a read-only evidence recipe checklist (request-tracing, "
+            "bug-reproduction, api-migration, saved-ci-triage).",
+            {"name": {**_STR, "description": "The evidence recipe slug name."},
+             "variables": {"type": "object",
+                           "description": "Optional template variables (e.g. symbol, log)."}},
+            ("name",)))
     if has_root:
+        schemas.append(_fn(
+            "change_impact",
+            "Bounded, cited blast radius for a symbol or file: definitions, "
+            "callers, importers, and affected tests.",
+            {"symbol": {**_STR, "description": "Symbol name to trace."},
+             "target": {**_STR, "description": "Optional project-relative file path."}}))
+        schemas.append(_fn(
+            "failure_extraction",
+            "Extract sanitized, cited failure classes, failing assertions, "
+            "and registry repro commands from a saved log path or log text.",
+            {"log": {**_STR, "description": "Project-relative log path or log text."},
+             "repro_key": {**_STR, "description": "Optional REPRO_REGISTRY key."}}))
+        schemas.append(_fn(
+            "completion_evidence",
+            "Check requirement-to-diff/check completion evidence and "
+            "remaining obligations.",
+            {"task": {**_STR, "description": "Optional task or requirement summary."},
+             "checks": {"type": "array", "items": {"type": "object"},
+                        "description": "Optional check verdicts."}}))
         schemas.append(_fn(
             "todo",
             "Show or update the task checklist (one '- [ ]' / '- [x]' line per "
@@ -694,6 +722,42 @@ def build_first_user(agent, task: str) -> str:
     conv_ctx = str(getattr(cfg, "_conversation_context", "") or "").strip()
     if conv_ctx:
         parts.append(conv_ctx)
+
+    # WP-9504: surface trigger-matched (and manually pinned) evidence recipes
+    # for non-lean runs, honouring use_skills and small_context_tokens.
+    try:
+        from .prompts import is_lean_profile
+        from . import evidence_recipes as _er
+        if not is_lean_profile(cfg):
+            ev_root = getattr(index_or_root, "root", None) or getattr(cfg, "_root", None) or None
+            pinned_blocks: list[str] = []
+            seen_pinned: set[str] = set()
+            for raw_ref in (getattr(cfg, "_pinned_refs", ()) or ()):
+                tok = str(raw_ref or "").strip()
+                low = tok.lower()
+                rname = ""
+                if low.startswith("recipe:"):
+                    rname = tok.split(":", 1)[1].strip()
+                elif low.startswith("evidence-recipe:"):
+                    rname = tok.split(":", 1)[1].strip()
+                elif low.startswith("evidence_recipe:"):
+                    rname = tok.split(":", 1)[1].strip()
+                if not rname or rname.lower() in seen_pinned:
+                    continue
+                try:
+                    rec = _er.get_recipe(rname, ev_root)
+                except _er.RecipeError:
+                    continue
+                seen_pinned.add(rec.name.lower())
+                vars_map = {p: _er.MISSING_PARAM_TEXT for p in rec.params}
+                pinned_blocks.append(_er.render_recipe(rec, vars_map, cfg=cfg))
+            if pinned_blocks:
+                parts.append("\n\n".join(pinned_blocks))
+            ev_block = _er.render_selected(ev_root, task, cfg)
+            if ev_block:
+                parts.append(ev_block)
+    except Exception:
+        pass
 
     parts.append("TASK:\n" + task.strip())
 
@@ -2490,6 +2554,134 @@ class _ToolRunner:
                 f"ERROR: skill failed ({type(exc).__name__}: {str(exc)[:200]}).",
                 ok=False)
         return ToolOutcome(obs, ok=not obs.startswith("ERROR"))
+
+    def _evidence_limits(self) -> dict[str, int]:
+        from . import evidence, evidence_recipes
+        if evidence_recipes.resolve_variant(self.cfg) == "small":
+            return dict(evidence_recipes.SMALL_LIMITS)
+        return dict(evidence.DEFAULT_LIMITS)
+
+    def _t_recipe(self, args: dict) -> ToolOutcome:
+        name = _as_text(_arg(args, "name", "symbol")).strip()
+        if not name:
+            return ToolOutcome("ERROR: recipe needs a `name`.", ok=False)
+        try:
+            from . import evidence_recipes
+            root = getattr(self.index, "root", None) or getattr(self.ws, "root", None)
+            rec = evidence_recipes.get_recipe(name, root)
+            raw_vars = args.get("variables")
+            vars_map: dict[str, str] = {}
+            if isinstance(raw_vars, dict):
+                vars_map = {str(k): str(v) for k, v in raw_vars.items()}
+            for p in rec.params:
+                if p not in vars_map:
+                    vars_map[p] = evidence_recipes.MISSING_PARAM_TEXT
+            obs = evidence_recipes.render_recipe(rec, vars_map, cfg=self.cfg)
+        except Exception as exc:
+            return ToolOutcome(
+                f"ERROR: recipe failed ({type(exc).__name__}: {str(exc)[:200]}).",
+                ok=False)
+        return ToolOutcome(obs)
+
+    def _t_change_impact(self, args: dict) -> ToolOutcome:
+        symbol = _as_text(_arg(args, "symbol", "name")).strip()
+        target = _as_text(_arg(args, "target", "file")).strip()
+        if not symbol and not target:
+            return ToolOutcome(
+                "ERROR: change_impact needs `symbol` or `target`.", ok=False)
+        try:
+            from . import evidence
+            root = getattr(self.index, "root", None) or getattr(self.ws, "root", None)
+            lim = self._evidence_limits()
+            payload = evidence.change_impact(
+                root, target=target or None, symbol=symbol,
+                index=self.index, cfg=self.cfg,
+                max_definitions=lim["max_definitions"],
+                max_callers=lim["max_callers"],
+                max_sites_per_caller=lim["max_sites_per_caller"],
+                max_affected_files=lim["max_affected_files"],
+                max_tests=lim["max_tests"],
+            )
+            obs = json.dumps(payload, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            return ToolOutcome(
+                f"ERROR: change_impact failed ({type(exc).__name__}: {str(exc)[:200]}).",
+                ok=False)
+        return ToolOutcome(obs)
+
+    def _t_failure_extraction(self, args: dict) -> ToolOutcome:
+        log_val = _as_text(_arg(args, "log", "log_path", "file")).strip()
+        log_text = _as_text(args.get("log_text")).strip()
+        repro_key = _as_text(_arg(args, "repro_key")).strip()
+        if not log_val and not log_text:
+            return ToolOutcome(
+                "ERROR: failure_extraction needs `log` (path or text).",
+                ok=False)
+        try:
+            from . import evidence
+            root = getattr(self.index, "root", None) or getattr(self.ws, "root", None)
+            lim = self._evidence_limits()
+            kw: dict = {
+                "root": root,
+                "index": self.index,
+                "cfg": self.cfg,
+                "repro_key": repro_key,
+                "max_failures": lim["max_failures"],
+                "max_frames": lim["max_frames"],
+                "max_source_lines": lim["max_source_lines"],
+            }
+            if log_text:
+                kw["log_text"] = log_text
+            else:
+                is_file = False
+                if root is not None and "\n" not in log_val and len(log_val) < 300:
+                    try:
+                        cand = security.resolve_safe_path(root, log_val)
+                        is_file = cand.is_file()
+                    except Exception:
+                        is_file = False
+                if is_file:
+                    kw["log_path"] = log_val
+                else:
+                    kw["log_text"] = log_val
+            payload = evidence.failure_extraction(**kw)
+            obs = json.dumps(payload, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            return ToolOutcome(
+                f"ERROR: failure_extraction failed ({type(exc).__name__}: {str(exc)[:200]}).",
+                ok=False)
+        return ToolOutcome(obs)
+
+    def _t_completion_evidence(self, args: dict) -> ToolOutcome:
+        task_text = _as_text(_arg(args, "task")).strip() or str(
+            getattr(self.cfg, "_task_text", "") or "")
+        checks = args.get("checks")
+        requirements = args.get("requirements")
+        try:
+            from . import evidence
+            root = getattr(self.index, "root", None) or getattr(self.ws, "root", None)
+            lim = self._evidence_limits()
+            diffs = self.ws.to_file_diffs() if hasattr(self.ws, "to_file_diffs") else None
+            if checks is None and self.tests_run > 0:
+                checks = [{
+                    "name": self.last_test_target or "run_test",
+                    "passed": bool(self.tests_green),
+                    "output": self.last_test_output[:400],
+                }]
+            payload = evidence.completion_evidence(
+                root, task=task_text, requirements=requirements,
+                diffs=diffs, checks=checks, index=self.index,
+                max_requirements=lim["max_requirements"],
+                max_diff_files=lim["max_diff_files"],
+                max_checks=lim["max_checks"],
+                max_obligations=lim["max_obligations"],
+            )
+            obs = json.dumps(payload, ensure_ascii=False, indent=2)
+        except Exception as exc:
+            return ToolOutcome(
+                f"ERROR: completion_evidence failed ({type(exc).__name__}: {str(exc)[:200]}).",
+                ok=False)
+        return ToolOutcome(obs)
 
     def _t_remember(self, args: dict) -> ToolOutcome:
         content = _as_text(_arg(args, "content")).strip()

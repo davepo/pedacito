@@ -529,6 +529,10 @@ function writeDraft(text) {
   if (typeof RT !== 'undefined') {
     RT.composerRev = (RT.composerRev || 0) + 1;
     pendingSubmit = null;
+    if (RT.pendingNewThread) {
+      if (typeof S !== 'undefined' && S && S.drafts) S.drafts[S.mode] = val;
+      return;
+    }
     if (!RT.identityResolved) {
       RT.dirtyDraftBeforeLoad = true;
       return;
@@ -645,9 +649,12 @@ const RT = {
   GUI_DEFAULT_SESSION,
   es: null,
   sessionEpoch: 0,
+  threadEpoch: 0,
   composerRev: 0,
   identityResolved: false,
   resolvedIdentity: null,
+  pendingNewThread: null,
+  pendingNewThreadPromise: null,
   dirtyDraftBeforeLoad: false,
   dirtyOptsBeforeLoad: false,
   switchingSession: false,
@@ -922,9 +929,10 @@ function refreshState(opts) {
   const lite = !refreshNeedFull && !!RT.es && RT.es.readyState === 1;
   refreshNeedFull = false;
   const epoch = RT.sessionEpoch;
+  const threadEpoch = RT.threadEpoch || 0;
   refreshInFlight = PDC.api(lite ? '/api/state?lite=1' : '/api/state')
     .then((s) => {
-      if (epoch !== RT.sessionEpoch) return;
+      if (epoch !== RT.sessionEpoch || threadEpoch !== (RT.threadEpoch || 0)) return;
       if (s && s._status === 404 && S.activeSessionId !== GUI_DEFAULT_SESSION) {
         PDC.toast('That tab was closed.', true);
         switchGuiSession(GUI_DEFAULT_SESSION, { keep: false });
@@ -1038,6 +1046,68 @@ function _hydrateScopeState(id, overrideDraft) {
   restoreComposerEditor(inputEl);
 }
 
+RT.beginThreadSwitch = function beginThreadSwitch(kind) {
+  const prevId = RT.resolvedIdentity || scopeIdentityOf(S.status, S.activeSessionId);
+  if (RT.identityResolved && prevId) _saveScopeState(prevId);
+  RT.threadEpoch = (RT.threadEpoch || 0) + 1;
+  RT.composerRev = (RT.composerRev || 0) + 1;
+  pendingSubmit = null;
+  const revAtStart = RT.composerRev;
+  RT.pendingNewThread = {
+    kind: kind || 'new',
+    fromThread: String((S.status && S.status.active_thread_id) || ''),
+    revAtStart,
+    threadEpoch: RT.threadEpoch,
+  };
+  S.drafts = {};
+  if (inputEl && inputEl.value !== '') inputEl.value = '';
+  S.msgs = [];
+  S.msgTick++;
+  emit();
+  return { threadEpoch: RT.threadEpoch, revAtStart };
+};
+
+RT.finishThreadSwitch = function finishThreadSwitch(newTid, token) {
+  if (!token || token.threadEpoch !== RT.threadEpoch) return;
+  const tid = String(newTid || '');
+  const pending = RT.pendingNewThread;
+  const typedNow = (pending && RT.composerRev > pending.revAtStart)
+    ? (inputEl ? inputEl.value : (S.drafts[S.mode] || ''))
+    : '';
+  RT.pendingNewThread = null;
+  if (S.status && typeof S.status === 'object' && tid) {
+    S.status.active_thread_id = tid;
+  }
+  const nextId = scopeIdentityOf(S.status, S.activeSessionId);
+  RT.resolvedIdentity = nextId;
+  RT.identityResolved = true;
+  if (pending && pending.kind === 'new') {
+    _hydrateScopeState(nextId, typedNow);
+    if (typedNow) {
+      writeScopedDraft({ ...nextId, mode: S.mode }, typedNow);
+      if (S.status && !S.status.root && S.activeSessionId === GUI_DEFAULT_SESSION && !storageDenied) {
+        try { localStorage.setItem(DRAFT_KEY, typedNow); } catch (e) { markStorageDenied(); }
+      }
+    }
+  } else {
+    _hydrateScopeState(nextId, typedNow || undefined);
+  }
+  emit();
+};
+
+RT.cancelThreadSwitch = function cancelThreadSwitch(token) {
+  if (!token || token.threadEpoch !== RT.threadEpoch) return;
+  const pending = RT.pendingNewThread;
+  const typedNow = (pending && RT.composerRev > pending.revAtStart)
+    ? (inputEl ? inputEl.value : (S.drafts[S.mode] || ''))
+    : '';
+  RT.pendingNewThread = null;
+  if (RT.resolvedIdentity) {
+    _hydrateScopeState(RT.resolvedIdentity, typedNow || undefined);
+  }
+  emit();
+};
+
 function applyStatus(s) {
   const prev = S.status;
   // WP-9102 / Phase A fix: routine `/api/state?lite=1` polls omit static
@@ -1114,41 +1184,59 @@ function applyStatus(s) {
       _hydrateScopeState(nextId);
     }
   } else if (idChanged) {
-    let carry = null;
-    if (RT.pendingCarryDraft && RT.pendingCarryDraft.targetRoot === (s.root || '')) {
-      carry = RT.pendingCarryDraft.text;
-      RT.pendingCarryDraft = null;
-    }
-    if (!RT.switchingSession && prevId) {
-      _saveScopeState(prevId);
-      // New creates its target and moves the running conversation there.
-      // Carry only an unsent follow-up on that turn, never a submitted spec
-      // or a draft from an unrelated project/thread switch.
-      const creating = prev.job && prev.job.kind === 'new' && S.mode === 'new' && s.root
-        && prevId.session === nextId.session && prevId.workspace !== nextId.workspace
-        && (s.job?.id === prev.job.id || s.new_project_root === s.root);
-      if (creating && !pendingSubmit && S.drafts.new && carry == null) {
-        const target = { ...nextId, mode: 'new' };
-        if (!readScopedDraft(target)) {
-          carry = S.drafts.new;
-          rememberComposerSelection(inputEl, target);
-          writeScopedDraft(target, carry);
+    const pendingThread = RT.pendingNewThread;
+    if (pendingThread && String((s && s.active_thread_id) || '') === pendingThread.fromThread) {
+      // A pre-switch poll arrived while threads/new is still in flight; keep
+      // the in-progress draft for the upcoming thread untouched.
+    } else {
+      let carry = null;
+      if (pendingThread) {
+        if (RT.composerRev > pendingThread.revAtStart) {
+          carry = inputEl ? inputEl.value : (S.drafts[S.mode] || '');
+        } else if (pendingThread.kind === 'new') {
+          carry = '';
         }
+        RT.pendingNewThread = null;
+      } else if (RT.pendingCarryDraft && RT.pendingCarryDraft.targetRoot === (s.root || '')) {
+        carry = RT.pendingCarryDraft.text;
+        RT.pendingCarryDraft = null;
       }
-      cancelPendingAttachments(threadScopeKey(prevId));
+      if (!RT.switchingSession && !pendingThread && prevId) {
+        _saveScopeState(prevId);
+        // New creates its target and moves the running conversation there.
+        // Carry only an unsent follow-up on that turn, never a submitted spec
+        // or a draft from an unrelated project/thread switch.
+        const creating = prev.job && prev.job.kind === 'new' && S.mode === 'new' && s.root
+          && prevId.session === nextId.session && prevId.workspace !== nextId.workspace
+          && (s.job?.id === prev.job.id || s.new_project_root === s.root);
+        if (creating && !pendingSubmit && S.drafts.new && carry == null) {
+          const target = { ...nextId, mode: 'new' };
+          if (!readScopedDraft(target)) {
+            carry = S.drafts.new;
+            rememberComposerSelection(inputEl, target);
+            writeScopedDraft(target, carry);
+          }
+        }
+        cancelPendingAttachments(threadScopeKey(prevId));
+      } else if (pendingThread && prevId) {
+        cancelPendingAttachments(threadScopeKey(prevId));
+      }
+      RT.switchingSession = false;
+      RT.composerRev++;
+      pendingSubmit = null;
+      RT.resolvedIdentity = nextId;
+      S.ui.modeCheck = null;
+      S.ui.modeConfirm = null;
+      S.ui.autoAck = null;
+      S.ui.steerFailure = null;
+      S.ui.previousPrompt = null;
+      S.ui.suggest = null;
+      S.ui.slashSuggest = null;
+      _hydrateScopeState(nextId, carry);
+      if (pendingThread && pendingThread.kind === 'new' && carry) {
+        writeScopedDraft({ ...nextId, mode: S.mode }, carry);
+      }
     }
-    RT.switchingSession = false;
-    RT.composerRev++;
-    pendingSubmit = null;
-    RT.resolvedIdentity = nextId;
-    S.ui.modeCheck = null;
-    S.ui.modeConfirm = null;
-    S.ui.autoAck = null;
-    S.ui.steerFailure = null;
-    S.ui.previousPrompt = null;
-    S.ui.suggest = null;
-    S.ui.slashSuggest = null;
-    _hydrateScopeState(nextId, carry);
   }
   if (PDC.syncSettingsFromState) PDC.syncSettingsFromState(s);
   if (Array.isArray(s.gui_sessions)) S.guiSessions = s.gui_sessions;
@@ -1157,10 +1245,12 @@ function applyStatus(s) {
     S.msgs = [];
     S.msgTick++;
   }
-  if (Array.isArray(s.messages)) reconcileMessages(s.messages);
-  else if (typeof s.messages_count === 'number'
-      && (s.messages_count > S.msgs.length || (s.messages_count === 0 && S.msgs.length))) {
-    refreshState({ full: true });
+  if (!RT.pendingNewThread) {
+    if (Array.isArray(s.messages)) reconcileMessages(s.messages);
+    else if (typeof s.messages_count === 'number'
+        && (s.messages_count > S.msgs.length || (s.messages_count === 0 && S.msgs.length))) {
+      refreshState({ full: true });
+    }
   }
   if (s.error && s.error !== RT.lastErr && !s.job) PDC.toast(s.error.split('\n')[0], true);
   RT.lastErr = s.error || '';
@@ -1573,6 +1663,9 @@ function retrySteer() {
 }
 
 async function send(forceAuto) {
+  if (RT.pendingNewThreadPromise) {
+    try { await RT.pendingNewThreadPromise; } catch (_) {}
+  }
   const s = S.status, j = s.job;
   const submittedDraft = S.drafts[S.mode] || '';
   const text = submittedDraft.trim();

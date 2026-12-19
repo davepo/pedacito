@@ -128,6 +128,14 @@ generate_image - draw one image and save it into the project. args: prompt
              (what to draw), file (optional output path), size (optional,
              e.g. "1024x1024"). Opt-in: needs an image profile and
              allow_image_gen (or the user's permission through the broker).
+change_impact - bounded, cited blast radius for a symbol or file: definitions,
+             callers, importers, and affected tests. args: symbol (and/or file)
+failure_extraction - sanitized, cited failure classes, assertions, and registry
+             repro commands from a saved log path or text. args: file (path) or
+             pattern (log text), optional symbol (repro_key)
+completion_evidence - requirement-to-diff/check completion verdict and remaining
+             obligations. args: optional pattern (task/requirements)
+recipe   - load a read-only evidence recipe checklist by name. args: symbol
 done     - stop gathering; you have enough.  args: none"""
 
 # Field order is load-bearing: grammar-constrained decoding emits keys in
@@ -148,7 +156,9 @@ STEP_SCHEMA = {
                      "run_test",
                      "screenshot", "browser",
                      "todo",
-                     "remember", "skill", "task", "fetch", "fetch_url",
+                     "remember", "skill", "recipe", "change_impact",
+                     "failure_extraction", "completion_evidence", "task",
+                     "fetch", "fetch_url",
                      "web_search", "question", "mcp", "mcp_call", "lsp", "api",
                      "codemod", "done"],
         },
@@ -1101,6 +1111,13 @@ def _offer_rows(cfg) -> list[tuple[str, str | None]]:
     gate("skill", skills_ok,
          "config_disabled" if not use_skills
          else "policy_denied" if pack != "full" else "missing_dependency")
+    has_root = bool(getattr(cfg, "_root", ""))
+    gate("recipe", has_root and use_skills and not tiny,
+         "config_disabled" if not use_skills
+         else "policy_denied" if tiny else "missing_dependency")
+    for ev_action in ("change_impact", "failure_extraction", "completion_evidence"):
+        gate(ev_action, has_root and not tiny,
+             "policy_denied" if tiny else "missing_dependency")
     allow_subagents = bool(getattr(cfg, "allow_subagents", False))
     # `fork_subagents` (default on) enables the READ-ONLY `task` helper even
     # when `allow_subagents` (which also unlocks writing `general` workers) is

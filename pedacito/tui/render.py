@@ -1016,9 +1016,12 @@ class RenderMixin:
         line1 = self._compose_header_line(line1_segs, width)
 
         from ..instance_ui import label
+        inst_text = label(compact=True)
+        inst_w = _display_width(inst_text)
         line2_parts = [
-            {"id": "instance", "text": self._style(label(compact=True), "accent"),
-             "priority": 100, "flex": True, "min_width": min(44, width // 2)},
+            {"id": "instance", "text": self._style(inst_text, "accent"),
+             "priority": 100, "flex": True,
+             "min_width": min(inst_w, max(16, width - 20))},
             {"id": "auto", "text": (f"{self._style(line2_auto_route + ':', 'muted')} "
                                     f"{self._style(routing, 'success' if routing.startswith('ON') else 'muted')}"),
              "priority": 55, "flex": True,

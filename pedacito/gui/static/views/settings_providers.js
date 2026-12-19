@@ -141,7 +141,11 @@ function wizardLocal(ctx) {
     status.textContent = 'Testing\u2026';
     PDC.api('/api/settings/models', { base_url: url.value, api_key: '' }).then((j) => {
       if (id !== probeId) return;
-      if (!j || !j.ok) { status.textContent = '\u2717 ' + ((j && j.error) || 'probe failed'); return; }
+      if (!j || !j.ok) {
+        status.style.whiteSpace = 'pre-wrap';
+        status.textContent = '\u2717 ' + ((j && j.error) || 'probe failed');
+        return;
+      }
       setModels(j.models || []);
       if (!offered.length) status.textContent = 'Reachable, but no models were reported.';
     }).catch(() => {

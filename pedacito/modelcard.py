@@ -123,7 +123,6 @@ def save_card(card: dict) -> Path:
         p = _path()
         data = _load_all()
         data[card["key"]] = card
-        p.parent.mkdir(parents=True, exist_ok=True)
         fileio.write_bytes(p, json.dumps(data, indent=1).encode("utf-8"))
         return p
 
@@ -168,7 +167,6 @@ def save_server_metadata(base_url: str, model: str, *, labels=None,
         data[key] = card
         try:
             p = _path()
-            p.parent.mkdir(parents=True, exist_ok=True)
             fileio.write_bytes(p, json.dumps(data, indent=1).encode("utf-8"))
         except OSError:
             return card

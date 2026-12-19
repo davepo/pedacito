@@ -280,6 +280,10 @@ def _compact_tool_help(cfg) -> str:
         "todo": "todo content - short '- [ ]' checklist",
         "remember": "remember content - save one durable fact about this project",
         "skill": "skill symbol - load a named procedure",
+        "recipe": "recipe symbol - load a read-only evidence recipe checklist",
+        "change_impact": "change_impact symbol [file] - bounded cited definitions, callers, tests",
+        "failure_extraction": "failure_extraction file|pattern [symbol] - cited failure classes from log",
+        "completion_evidence": "completion_evidence [pattern] - requirement-to-diff/check verdict",
         "task": "task content - a helper agent researches a question (read-only)",
         "fetch": "fetch pattern - URL to text (external, untrusted)",
         "fetch_url": "fetch_url url - Fetch and read the text content of an "

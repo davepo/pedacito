@@ -508,13 +508,15 @@ def _cmd_calibrate(args, cfg) -> int:
         print("\nA fresh card exists; pass --recalibrate to measure again.")
         return 0
     if imagegen.profile_is_image_model(cfg):
+        from .. import isolation as _isolation
         card = modelcard.calibrate_image_model(cfg, verbose=True)
-        path = modelcard.save_card(card)
+        with _isolation.owner_config_change():
+            path = modelcard.save_card(card)
         print()
         print(modelcard.render(card))
         print(f"\nSaved to {path}.")
         return 0
-    from .. import leases
+    from .. import isolation as _isolation, leases
     lease = leases.default_lease_manager().acquire(
         "cli", cfg.base_url, cfg.model, cfg=cfg, exclusive=True,
         priority=leases.LeasePriority.EXCLUSIVE, timeout_s=0.0)
@@ -525,7 +527,8 @@ def _cmd_calibrate(args, cfg) -> int:
         client.warmup()
         card = modelcard.calibrate(client, cfg, verbose=True, quick=args.quick,
                                    repeats=getattr(args, "repeats", None))
-        path = modelcard.save_card(card)
+        with _isolation.owner_config_change():
+            path = modelcard.save_card(card)
     finally:
         lease.release()
     print()
@@ -581,8 +584,10 @@ def _calibrate_all(args) -> int:
                 print(f"\n=== probing image profile '{n}' ({cfg.model}) [image] ===",
                       file=sys.stderr)
                 try:
+                    from .. import isolation as _isolation
                     card = modelcard.calibrate_image_model(cfg, verbose=True)
-                    path = modelcard.save_card(card)
+                    with _isolation.owner_config_change():
+                        path = modelcard.save_card(card)
                     done += 1
                     m = card.get("measured") or {}
                     status = (f"verified ({m.get('latency_s', '?')}s)"
@@ -595,7 +600,7 @@ def _calibrate_all(args) -> int:
                 continue
             print(f"\n=== calibrating profile '{n}' ({cfg.model}) ===",
                   file=sys.stderr)
-            from .. import leases
+            from .. import isolation as _isolation, leases
             lease = leases.default_lease_manager().acquire(
                 "cli", cfg.base_url, cfg.model, cfg=cfg, exclusive=True,
                 priority=leases.LeasePriority.EXCLUSIVE, timeout_s=0.0)
@@ -606,7 +611,8 @@ def _calibrate_all(args) -> int:
                 card = modelcard.calibrate(
                     client, cfg, verbose=True, quick=args.quick,
                     repeats=getattr(args, "repeats", None))
-                path = modelcard.save_card(card)
+                with _isolation.owner_config_change():
+                    path = modelcard.save_card(card)
                 done += 1
                 score = (card.get("measured") or {}).get("overall")
                 print(f"Saved card for '{n}'"
@@ -847,12 +853,13 @@ def _scan_calibrate(models: list[dict], quick: bool) -> None:
     print(f"\nCalibrating {len(todo)} model(s) "
           f"({'quick' if quick else 'full'}); this can take a few minutes each.")
     done = 0
-    from .. import leases
+    from .. import isolation as _isolation, leases
     try:
         for cfg in todo:
             if imagegen.profile_is_image_model(cfg):
                 card = modelcard.calibrate_image_model(cfg, verbose=True)
-                modelcard.save_card(card)
+                with _isolation.owner_config_change():
+                    modelcard.save_card(card)
                 done += 1
                 continue
             lease = leases.default_lease_manager().acquire(
@@ -864,7 +871,8 @@ def _scan_calibrate(models: list[dict], quick: bool) -> None:
                 client.warmup()
                 card = modelcard.calibrate(client, cfg, verbose=True,
                                            quick=quick)
-                modelcard.save_card(card)
+                with _isolation.owner_config_change():
+                    modelcard.save_card(card)
                 done += 1
             finally:
                 lease.release()
@@ -1012,12 +1020,14 @@ def _cmd_models_scan(args) -> int:
         labels = m.get("labels")
         recipe = m.get("recipe")
         if labels is not None or recipe:
-            modelcard.save_server_metadata(
-                str(m.get("base_url") or ""), str(m.get("id") or ""),
-                labels=labels, recipe=recipe,
-                vision=(m.get("vision")
-                        if isinstance(m.get("vision"), bool)
-                        else modelcard.vision_from_labels(labels)))
+            from .. import isolation as _isolation
+            with _isolation.owner_config_change():
+                modelcard.save_server_metadata(
+                    str(m.get("base_url") or ""), str(m.get("id") or ""),
+                    labels=labels, recipe=recipe,
+                    vision=(m.get("vision")
+                            if isinstance(m.get("vision"), bool)
+                            else modelcard.vision_from_labels(labels)))
     entries = [_to_scan_entry(m) for m in selected]
     new = config_editor.upsert_profiles(text, entries)
     if new == text:

@@ -1082,6 +1082,7 @@ def _control(q, body):
             enqueue=enqueue, branch=branch,
             cancel=lambda: jobs.stop_job(force=bool(body.get("force"))), retry=retry)
 
+@get("/api/control/snapshot")
 @post("/api/control/snapshot")
 def _control_snapshot(q, body=None):
     """WP-9316: the session's control-plane snapshot (commands + drafts)."""

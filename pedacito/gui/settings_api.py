@@ -1346,8 +1346,78 @@ def probe_server(base_url: str, api_key: str, which: str = "user",
             _clean_model_id(m.get("id") or m.get("name") or "?")
             for m in raw_items if isinstance(m, dict)
         })
+    except (ImportError, ModuleNotFoundError) as e:
+        return {
+            "ok": False,
+            "error": (
+                f"HTTP client dependency missing ({e}). "
+                "Install the required runtime dependencies (`pip install requests`) "
+                "and retry."
+            ),
+        }
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {str(e)[:200]}"}
+        cls = type(e).__name__
+        if cls in ("ConnectionError", "ConnectTimeout", "NewConnectionError") \
+                or "ConnectionError" in cls or "NewConnectionError" in str(e):
+            return {
+                "ok": False,
+                "error": (
+                    f"Could not connect to {base_url}. "
+                    "Start your local model server (e.g. LM Studio on :1234, "
+                    "Ollama on :11434, Lemonade on :8000, or llama-server on "
+                    ":8080), verify the Server URL, or click Find servers."
+                ),
+                "recovery": [
+                    "Start your local model server or verify the Server URL and port.",
+                    "Click Find servers (or run `pdc models scan`) to detect running local servers.",
+                    "Or switch to Hosted API provider if you want to use a cloud API key.",
+                ],
+            }
+        if cls in ("Timeout", "ReadTimeout") or "Timeout" in cls:
+            return {
+                "ok": False,
+                "error": (
+                    f"Timed out connecting to {base_url} after 8s. "
+                    "Check that the server is running and responsive, or verify the Server URL."
+                ),
+                "recovery": [
+                    "Check that the server is running and not blocked by a firewall.",
+                    "Verify the Server URL and port, or click Find servers.",
+                ],
+            }
+        resp = getattr(e, "response", None)
+        status_code = getattr(resp, "status_code", None)
+        if status_code in (401, 403):
+            return {
+                "ok": False,
+                "error": (
+                    f"Authentication failed (HTTP {status_code}) at {base_url}. "
+                    "Check your API key or environment variable."
+                ),
+            }
+        if status_code == 404:
+            return {
+                "ok": False,
+                "error": (
+                    f"Endpoint not found (HTTP 404) at {base_url}/models. "
+                    "Check that the Server URL includes /v1 if required."
+                ),
+            }
+        if status_code is not None:
+            return {
+                "ok": False,
+                "error": (
+                    f"Server at {base_url} returned HTTP {status_code}. "
+                    "Check the server status and URL."
+                ),
+            }
+        return {
+            "ok": False,
+            "error": (
+                f"Could not reach {base_url} ({cls}). "
+                "Verify the Server URL and that the server is running, or click Find servers."
+            ),
+        }
     return {"ok": True, "models": ids}
 
 
@@ -2497,9 +2567,10 @@ def scan_models(urls=(), vram_gb=0, budget=20.0) -> dict:
                 modality=rec.get("modality"))
             vision = modelcard.vision_from_labels(labels)
             if labels is not None or recipe:
-                modelcard.save_server_metadata(
-                    base_url, mid, labels=labels, recipe=recipe,
-                    vision=vision)
+                with _isolation.owner_config_change():
+                    modelcard.save_server_metadata(
+                        base_url, mid, labels=labels, recipe=recipe,
+                        vision=vision)
             row = {"server_url": base_url, "provider": label, "model_id": mid,
                    "base_url": base_url, "loaded": rec.get("loaded"),
                    "context_length": int(rec.get("context_length") or 0),
@@ -2603,11 +2674,12 @@ def import_models(models) -> dict:
         labels = sel.get("labels")
         recipe = sel.get("recipe")
         if labels is not None or recipe:
-            modelcard.save_server_metadata(
-                base, mid, labels=labels, recipe=recipe,
-                vision=(sel.get("vision")
-                        if isinstance(sel.get("vision"), bool)
-                        else modelcard.vision_from_labels(labels)))
+            with _isolation.owner_config_change():
+                modelcard.save_server_metadata(
+                    base, mid, labels=labels, recipe=recipe,
+                    vision=(sel.get("vision")
+                            if isinstance(sel.get("vision"), bool)
+                            else modelcard.vision_from_labels(labels)))
         sel_modality = str(sel.get("modality") or "").strip().lower()
         if labels or recipe or sel_modality:
             effective_modality = imagegen.profile_modality(

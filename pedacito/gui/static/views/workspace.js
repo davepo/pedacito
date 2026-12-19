@@ -753,17 +753,43 @@ function swapTranscript(clearMsgs) {
   refreshState();
 }
 function newThread() {
-  PDC.api('/api/threads/new', { profile: S.status.profile || '' }).then((j) => {
-    if (!j.ok) { PDC.toast(j.detail || 'could not start a new chat', true); return; }
-    swapTranscript(true);
+  const token = RT.beginThreadSwitch ? RT.beginThreadSwitch('new') : null;
+  const req = PDC.api('/api/threads/new', { profile: S.status.profile || '' }).then((j) => {
+    if (!j || !j.ok) {
+      if (RT.cancelThreadSwitch) RT.cancelThreadSwitch(token);
+      PDC.toast((j && j.detail) || 'could not start a new chat', true);
+      return;
+    }
+    if (RT.finishThreadSwitch) RT.finishThreadSwitch(j.id, token);
+    swapTranscript(!RT.finishThreadSwitch);
+  }, () => {
+    if (RT.cancelThreadSwitch) RT.cancelThreadSwitch(token);
+    PDC.toast('could not start a new chat', true);
+  }).finally(() => {
+    if (RT.pendingNewThreadPromise === req) RT.pendingNewThreadPromise = null;
   });
+  RT.pendingNewThreadPromise = req;
+  return req;
 }
 function selectThread(id) {
   if (!id || id === S.status.active_thread_id) return;
-  PDC.api('/api/threads/select', { id }).then((j) => {
-    if (!j.ok) { PDC.toast(j.detail || 'could not open that chat', true); return; }
-    swapTranscript(true);
+  const token = RT.beginThreadSwitch ? RT.beginThreadSwitch('select') : null;
+  const req = PDC.api('/api/threads/select', { id }).then((j) => {
+    if (!j || !j.ok) {
+      if (RT.cancelThreadSwitch) RT.cancelThreadSwitch(token);
+      PDC.toast((j && j.detail) || 'could not open that chat', true);
+      return;
+    }
+    if (RT.finishThreadSwitch) RT.finishThreadSwitch(j.id || id, token);
+    swapTranscript(!RT.finishThreadSwitch);
+  }, () => {
+    if (RT.cancelThreadSwitch) RT.cancelThreadSwitch(token);
+    PDC.toast('could not open that chat', true);
+  }).finally(() => {
+    if (RT.pendingNewThreadPromise === req) RT.pendingNewThreadPromise = null;
   });
+  RT.pendingNewThreadPromise = req;
+  return req;
 }
 
 function askHow(query) {

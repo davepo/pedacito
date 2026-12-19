@@ -678,13 +678,26 @@ def gate_campaign(root: Path | str, campaign_id: Any, wp_id: Any,
 def restore_campaign_checkpoint(root: Path | str, campaign_id: Any,
                                 wp_id: Any) -> dict[str, Any]:
     """Roll the workspace back to the checkpoint taken before this package
-    ran, then mark the package pending so a resume runs it again."""
+    ran, then mark the package (and any downstream or later-checkpointed
+    packages whose outputs were rolled back) pending so a resume runs them."""
     journal = _load(root, campaign_id)
     wp = _find_wp(journal, wp_id)
     checkpoint_id = wp.checkpoint_id or (
         journal.wp_records.get(str(wp.wp_id)) or {}).get("checkpoint_id")
     if not checkpoint_id:
         raise CockpitError(409, f"{wp.wp_id} has no checkpoint to restore.")
+
+    after_cp_ids: set[str] = set()
+    try:
+        cp_list = checkpoints_mod.list_checkpoints(root)
+        cp_ids = [str(getattr(c, "id", "") or (c.get("id") if isinstance(c, dict) else ""))
+                  for c in cp_list]
+        if str(checkpoint_id) in cp_ids:
+            idx = cp_ids.index(str(checkpoint_id))
+            after_cp_ids = {cid for cid in cp_ids[idx + 1:] if cid}
+    except Exception:
+        after_cp_ids = set()
+
     try:
         result = checkpoints_mod.restore_checkpoint(root, str(checkpoint_id))
     except checkpoints_mod.CheckpointError as exc:
@@ -693,10 +706,64 @@ def restore_campaign_checkpoint(root: Path | str, campaign_id: Any,
         raise CockpitError(500, f"restore failed: {exc}") from exc
     if not result.get("ok", True):
         raise CockpitError(409, str(result.get("detail") or "restore refused"))
-    wp.status = "pending"
-    wp.error = None
-    journal.record_wp(wp)
-    rec = journal.wp_records[str(wp.wp_id)]
+
+    target_wid = str(wp.wp_id)
+    reset_ids: set[str] = {target_wid}
+    if after_cp_ids:
+        if journal.plan is not None:
+            for pkg in journal.plan.work_packages:
+                pkg_id = str(pkg.wp_id)
+                pkg_cp = str(
+                    pkg.checkpoint_id
+                    or (journal.wp_records.get(pkg_id) or {}).get("checkpoint_id")
+                    or ""
+                )
+                if pkg_cp and pkg_cp in after_cp_ids:
+                    reset_ids.add(pkg_id)
+        for rec_id, rec in journal.wp_records.items():
+            rec_cp = str((rec or {}).get("checkpoint_id") or "")
+            if rec_cp and rec_cp in after_cp_ids:
+                reset_ids.add(str(rec_id))
+
+    if journal.plan is not None:
+        changed_set = True
+        while changed_set:
+            changed_set = False
+            for pkg in journal.plan.work_packages:
+                pkg_id = str(pkg.wp_id)
+                if pkg_id in reset_ids:
+                    continue
+                if any(str(dep) in reset_ids for dep in (pkg.dependencies or ())):
+                    reset_ids.add(pkg_id)
+                    changed_set = True
+
+    reset_wps: list[str] = []
+    if journal.plan is not None:
+        for pkg in journal.plan.work_packages:
+            pkg_id = str(pkg.wp_id)
+            if pkg_id not in reset_ids:
+                continue
+            pkg.status = "pending"
+            pkg.error = None
+            pkg.repair_attempts = 0
+            pkg.escalated = False
+            if pkg_id != target_wid:
+                pkg.checkpoint_id = None
+            journal.record_wp(pkg)
+            rec = journal.wp_records[pkg_id]
+            rec["finished_at"] = None
+            rec["gate_decision"] = None
+            if pkg_id != target_wid:
+                rec["checkpoint_id"] = None
+            reset_wps.append(pkg_id)
+    else:
+        wp.status = "pending"
+        wp.error = None
+        journal.record_wp(wp)
+        journal.wp_records[target_wid]["finished_at"] = None
+        reset_wps.append(target_wid)
+
+    rec = journal.wp_records[target_wid]
     rec["restored_checkpoint"] = str(checkpoint_id)
     # R8-NEW-05: a restored WP re-opens a completed/failed campaign so the
     # GUI/TUI Resume/Run controls can execute the pending package again.
@@ -706,10 +773,11 @@ def restore_campaign_checkpoint(root: Path | str, campaign_id: Any,
     return {
         "ok": True,
         "campaign_id": journal.campaign_id,
-        "wp_id": str(wp.wp_id),
+        "wp_id": target_wid,
         "checkpoint_id": str(checkpoint_id),
         "restored_files": list(result.get("restored_files") or []),
         "deleted": list(result.get("deleted") or []),
+        "reset_wps": reset_wps,
         "status": wp.status,
         "campaign_status": journal.status,
     }

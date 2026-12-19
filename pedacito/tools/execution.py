@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
 import re
 import shutil
@@ -3651,6 +3652,69 @@ def _dispatch_impl(index, cfg, step: dict, client=None, agent=None,
     if action == "skill":
         from .. import skills
         return skills.tool_skill(index, cfg, step.get("symbol", ""))
+    if action == "recipe":
+        from .. import evidence_recipes
+        root = getattr(index, "root", None)
+        name = _as_text(step.get("symbol") or step.get("pattern")).strip()
+        if not name:
+            return "ERROR: recipe needs a recipe name in `symbol`."
+        try:
+            rec = evidence_recipes.get_recipe(name, root)
+            vars_map = {p: evidence_recipes.MISSING_PARAM_TEXT for p in rec.params}
+            return evidence_recipes.render_recipe(rec, vars_map, cfg=cfg)
+        except evidence_recipes.RecipeError as exc:
+            return f"ERROR: {exc}"
+    if action == "change_impact":
+        from .. import evidence, evidence_recipes
+        root = getattr(index, "root", None)
+        sym = _as_text(step.get("symbol") or step.get("pattern")).strip()
+        tgt = _as_text(step.get("file")).strip()
+        if not sym and not tgt:
+            return "ERROR: change_impact needs `symbol` or `file`."
+        lim = (evidence_recipes.SMALL_LIMITS
+               if evidence_recipes.resolve_variant(cfg) == "small"
+               else evidence.DEFAULT_LIMITS)
+        payload = evidence.change_impact(
+            root, target=tgt or None, symbol=sym, index=index, cfg=cfg,
+            max_definitions=lim["max_definitions"],
+            max_callers=lim["max_callers"],
+            max_sites_per_caller=lim["max_sites_per_caller"],
+            max_affected_files=lim["max_affected_files"],
+            max_tests=lim["max_tests"])
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+    if action == "failure_extraction":
+        from .. import evidence, evidence_recipes
+        root = getattr(index, "root", None)
+        log_path = _as_text(step.get("file")).strip()
+        log_text = _as_text(step.get("pattern") or step.get("content")).strip()
+        repro_key = _as_text(step.get("symbol")).strip()
+        if not log_path and not log_text:
+            return "ERROR: failure_extraction needs `file` (log path) or `pattern` (log text)."
+        lim = (evidence_recipes.SMALL_LIMITS
+               if evidence_recipes.resolve_variant(cfg) == "small"
+               else evidence.DEFAULT_LIMITS)
+        payload = evidence.failure_extraction(
+            log_text=log_text or None, log_path=log_path or None,
+            root=root, index=index, cfg=cfg, repro_key=repro_key,
+            max_failures=lim["max_failures"],
+            max_frames=lim["max_frames"],
+            max_source_lines=lim["max_source_lines"])
+        return json.dumps(payload, ensure_ascii=False, indent=2)
+    if action == "completion_evidence":
+        from .. import evidence, evidence_recipes
+        root = getattr(index, "root", None)
+        t_text = _as_text(step.get("pattern") or step.get("content")).strip() or str(
+            getattr(cfg, "_task_text", "") or "")
+        lim = (evidence_recipes.SMALL_LIMITS
+               if evidence_recipes.resolve_variant(cfg) == "small"
+               else evidence.DEFAULT_LIMITS)
+        payload = evidence.completion_evidence(
+            root, task=t_text, index=index,
+            max_requirements=lim["max_requirements"],
+            max_diff_files=lim["max_diff_files"],
+            max_checks=lim["max_checks"],
+            max_obligations=lim["max_obligations"])
+        return json.dumps(payload, ensure_ascii=False, indent=2)
     if action == "task":
         owner = parent if parent is not None else (
             agent if agent is not None else getattr(cfg, "_agent", None))

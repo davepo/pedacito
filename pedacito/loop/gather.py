@@ -1922,8 +1922,13 @@ def run_gather(agent, task: str, verbose: bool = True,
         # precedence applies.
         skill_refs = [ref for ref in refs
                       if ref.lower().startswith("skill:")]
+        recipe_refs = [ref for ref in refs
+                       if ref.lower().startswith(
+                           ("recipe:", "evidence-recipe:", "evidence_recipe:"))]
         file_refs = [ref for ref in refs
-                     if not ref.lower().startswith("skill:")]
+                     if not ref.lower().startswith(
+                         ("skill:", "recipe:", "evidence-recipe:",
+                          "evidence_recipe:"))]
         resolution = select_mod.resolve_prompt_pins(
             task, agent.index,
             explicit_refs=file_refs,
@@ -1949,6 +1954,23 @@ def run_gather(agent, task: str, verbose: bool = True,
                 path=str(info.get("source") or ""),
                 symbol_name=name.strip().lower(), content=body,
                 source="skill"))
+        if recipe_refs:
+            from .. import evidence_recipes as _er
+            for ref in recipe_refs:
+                rname = ref.split(":", 1)[1].strip()
+                if not rname:
+                    continue
+                try:
+                    rec = _er.get_recipe(rname, agent.index.root)
+                except _er.RecipeError:
+                    continue
+                vars_map = {p: _er.MISSING_PARAM_TEXT for p in rec.params}
+                rendered = _er.render_recipe(rec, vars_map, cfg=agent.cfg)
+                pins.append(select_mod.PinnedContext(
+                    raw_token=ref, kind="skill",
+                    path=f"evidence-recipe:{rec.source}",
+                    symbol_name=rec.name, content=rendered,
+                    source="skill"))
         agent.pinned_items = select_mod._dedupe_pins(pins)
     except Exception:
         agent.pinned_items = []
@@ -2160,6 +2182,15 @@ def run_gather(agent, task: str, verbose: bool = True,
         if _seeds:
             dep_links = _gather_dep_links(agent, _seeds)
             dep_links_section = _format_dep_links_section(dep_links)
+    evidence_section = ""
+    if not lean:
+        try:
+            from .. import evidence_recipes as _er
+            ev_block = _er.render_selected(root, task, agent.cfg)
+            if ev_block:
+                evidence_section = ev_block + "\n\n"
+        except Exception:
+            evidence_section = ""
     user0 = (lead + "\n\n" if lead else "") \
         + pinned_section \
         + dep_links_section \
@@ -2167,6 +2198,7 @@ def run_gather(agent, task: str, verbose: bool = True,
         + (examples + "\n\n" if examples else "") \
         + nested_section \
         + conv_section \
+        + evidence_section \
         + f"TASK\n{task}"
     # E-03: a follow-up turn in the same thread carries the prior turn's
     # failure ledger as a compact `[Prior turn outcome]` note. It is redacted

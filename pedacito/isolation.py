@@ -2526,75 +2526,112 @@ def enforce_after_parse(args, raw_argv, *, isolated_env=None,
     if iso is None and str(env_map.get(ENV_ISOLATED, "")) in ("1", "true", "yes", "on"):
         iso = load_isolated_from_env(env_map)
         _CLI_ENV = iso
-    if iso is not None:
-        roots = _project_roots_from_args(args)
-        if roots:
-            iso.project_roots = _dedupe_paths([*iso.project_roots, *roots])
-        for root in _explicit_project_roots(args, raw_argv):
-            enforce_external_bootstrap(root, mode=MODE_ISOLATED)
-        # Rebuild sanitized env with updated project roots? env unaffected.
-        info = enforce_isolated(iso, project_roots=(), env=env_map)
-        result["isolated"] = True
-        result["isolation"] = info
-        if info.get("reexec"):
-            if protect_config or str(env_map.get(ENV_PROTECT_CONFIG, "")) in (
-                    "1", "true", "yes", "on"):
-                iso.environment[ENV_PROTECT_CONFIG] = "1"
-            target = [sys.executable, "-m", "pedacito", *[str(a) for a in raw_argv]]
-            reexec_isolated(iso, target, env=env_map, cwd=os.getcwd())
-    if protect_config or str(env_map.get(ENV_PROTECT_CONFIG, "")) in (
-            "1", "true", "yes", "on"):
-        try:
-            ident = instances.frozen_identity()
-            if ident is None:
-                ident = instances.get_instance_identity()
+    prebound_gui = False
+    try:
+        if iso is not None:
+            roots = _project_roots_from_args(args)
+            if roots:
+                iso.project_roots = _dedupe_paths([*iso.project_roots, *roots])
             for root in _explicit_project_roots(args, raw_argv):
-                enforce_external_bootstrap(root, mode=MODE_PROTECT_CONFIG)
-            extra = [ident.config_dir, ident.user_config, ident.themes_file]
-            explicit = getattr(args, "config", None)
-            if explicit:
-                extra.append(Path(str(explicit)).expanduser())
-            paths = configure_protect_config(extra)
-            result["protect_config"] = True
-            result["protected_paths"] = [str(p) for p in paths]
-            # OS-enforced parent write denial + owner broker.  Keep writable
-            # roots for the project/state, never the config dir.  This also
-            # applies when --isolated is active: the isolated private tree and
-            # its mounted root must not leave protected config writable.
-            project_roots = _project_roots_from_args(args)
-            cwd = _real(os.getcwd())
-            if not project_roots and not _looks_like_pedacito_source(cwd):
-                project_roots = (cwd,)
-            write_roots = [
-                *project_roots,
-                ident.state_dir, ident.cache_dir, ident.logs_dir,
-                ident.locks_dir, ident.sockets_dir, ident.workers_dir,
-                ident.tmp_dir,
-            ]
-            if iso is not None:
-                write_roots.extend([
-                    *iso.project_roots, *iso.allowed_paths,
-                    iso.home, iso.state_dir, iso.cache_dir, iso.data_dir,
-                    iso.tmp_dir, iso.logs_dir, iso.instances_dir,
-                ])
-            roots = _filter_write_roots(write_roots, paths)
-            if not roots:
-                roots = _filter_write_roots((cwd,), paths)
-            protect_backend = None
-            if iso is not None:
-                # In an isolated child ENV_ISOLATION_BACKEND records the
-                # isolation backend (e.g. bwrap), which need not support
-                # protect-config; select the parent-boundary backend normally.
-                protect_backend = select_backend(
-                    MODE_PROTECT_CONFIG,
-                    env={k: v for k, v in env_map.items()
-                         if k != ENV_ISOLATION_BACKEND}).backend
-            info = activate_protect_config(
-                paths, apply_os=True, write_roots=roots,
-                backend=protect_backend)
-            result["protection"] = info
-        except IsolationError:
-            raise
+                enforce_external_bootstrap(root, mode=MODE_ISOLATED)
+            if getattr(args, "cmd", None) == "gui":
+                caps_iso = select_backend(MODE_ISOLATED, requested=iso.backend,
+                                          env=env_map)
+                child = str(env_map.get(ENV_ISOLATION_CHILD, "")).strip().lower() in (
+                    "1", "true", "yes", "on")
+                if caps_iso.backend == "landlock" or child:
+                    from .gui import server as _gui_server
+                    _gui_server.prebind_server(int(getattr(args, "port", 0) or 0))
+                    prebound_gui = True
+            # Rebuild sanitized env with updated project roots? env unaffected.
+            info = enforce_isolated(iso, project_roots=(), env=env_map)
+            result["isolated"] = True
+            result["isolation"] = info
+            if info.get("reexec"):
+                if protect_config or str(env_map.get(ENV_PROTECT_CONFIG, "")) in (
+                        "1", "true", "yes", "on"):
+                    iso.environment[ENV_PROTECT_CONFIG] = "1"
+                target = [sys.executable, "-m", "pedacito", *[str(a) for a in raw_argv]]
+                reexec_isolated(iso, target, env=env_map, cwd=os.getcwd())
+        if protect_config or str(env_map.get(ENV_PROTECT_CONFIG, "")) in (
+                "1", "true", "yes", "on"):
+            try:
+                ident = instances.frozen_identity()
+                if ident is None:
+                    ident = instances.get_instance_identity()
+                for root in _explicit_project_roots(args, raw_argv):
+                    enforce_external_bootstrap(root, mode=MODE_PROTECT_CONFIG)
+                extra = [ident.config_dir, ident.user_config, ident.themes_file]
+                explicit = getattr(args, "config", None)
+                if explicit:
+                    extra.append(Path(str(explicit)).expanduser())
+                paths = configure_protect_config(extra)
+                result["protect_config"] = True
+                result["protected_paths"] = [str(p) for p in paths]
+                # Ensure non-protected per-instance runtime dirs exist before
+                # `_filter_write_roots` builds the Landlock write allowlist, so a
+                # fresh absent `$XDG_STATE_HOME/pedacito` never makes `leases` fail.
+                runtime_dirs = [
+                    ident.state_dir, ident.cache_dir, ident.logs_dir,
+                    ident.locks_dir, ident.sockets_dir, ident.workers_dir,
+                    ident.tmp_dir,
+                ]
+                for rt_dir in runtime_dirs:
+                    rp = _real(rt_dir)
+                    if any(_within(protected, rp) or _within(rp, protected)
+                           for protected in paths):
+                        continue
+                    if not rp.exists():
+                        try:
+                            rp.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        except OSError:
+                            pass
+                # OS-enforced parent write denial + owner broker.  Keep writable
+                # roots for the project/state, never the config dir.  This also
+                # applies when --isolated is active: the isolated private tree and
+                # its mounted root must not leave protected config writable.
+                project_roots = _project_roots_from_args(args)
+                cwd = _real(os.getcwd())
+                if not project_roots and not _looks_like_pedacito_source(cwd):
+                    project_roots = (cwd,)
+                write_roots = [
+                    *project_roots,
+                    ident.state_dir, ident.cache_dir, ident.logs_dir,
+                    ident.locks_dir, ident.sockets_dir, ident.workers_dir,
+                    ident.tmp_dir,
+                ]
+                if iso is not None:
+                    write_roots.extend([
+                        *iso.project_roots, *iso.allowed_paths,
+                        iso.home, iso.state_dir, iso.cache_dir, iso.data_dir,
+                        iso.tmp_dir, iso.logs_dir, iso.instances_dir,
+                    ])
+                roots = _filter_write_roots(write_roots, paths)
+                if not roots:
+                    roots = _filter_write_roots((cwd,), paths)
+                protect_backend = None
+                if iso is not None:
+                    # In an isolated child ENV_ISOLATION_BACKEND records the
+                    # isolation backend (e.g. bwrap), which need not support
+                    # protect-config; select the parent-boundary backend normally.
+                    protect_backend = select_backend(
+                        MODE_PROTECT_CONFIG,
+                        env={k: v for k, v in env_map.items()
+                             if k != ENV_ISOLATION_BACKEND}).backend
+                info = activate_protect_config(
+                    paths, apply_os=True, write_roots=roots,
+                    backend=protect_backend)
+                result["protection"] = info
+            except IsolationError:
+                raise
+    except Exception:
+        if prebound_gui:
+            try:
+                from .gui import server as _gui_server
+                _gui_server.close_prebound_server()
+            except Exception:
+                pass
+        raise
     return result
 
 

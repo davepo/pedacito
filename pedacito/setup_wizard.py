@@ -2452,11 +2452,13 @@ def _calibrate_and_smoke(
     cal_deadline = time.monotonic() + cal_budget
 
     try:
+        from . import isolation as _isolation
         card = modelcard.calibrate(
             client, cfg, verbose=False, quick=True,
             budget_seconds=cal_budget, deadline=cal_deadline,
             bounded=True, source="setup_first_use")
-        card_path = modelcard.save_card(card)
+        with _isolation.owner_config_change():
+            card_path = modelcard.save_card(card)
         prov = card.get("provenance") if isinstance(card, dict) else {}
         prov = prov if isinstance(prov, dict) else {}
         cal_info = {
