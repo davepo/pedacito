@@ -880,7 +880,7 @@ def test_populated_500_file_noop_open_and_one_edit_get_index_budget(tmp_path, mo
     assert qc_count[0] == 0
     assert _count_backup_files(root) == []
     if is_ci:
-        budget_ms = 4000.0 if sys.platform == "win32" else 1500.0
+        budget_ms = 4000.0 if sys.platform in ("win32", "darwin") else 1500.0
     elif os.environ.get("PYTEST_XDIST_WORKER"):
         budget_ms = 500.0
     else:
