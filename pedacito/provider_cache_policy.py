@@ -275,18 +275,19 @@ def _normalize_endpoint(endpoint: str) -> str:
     text = str(endpoint or "").strip().rstrip("/")
     if not text:
         raise ValueError("endpoint must be non-empty")
-    # Lower-case scheme+host while keeping path/query case intact.
+    # Lower-case scheme+host while keeping path/query/fragment case intact.
     scheme_sep = text.find("://")
     if scheme_sep > 0:
         scheme = text[:scheme_sep].lower()
         rest = text[scheme_sep + 3:]
-        slash = rest.find("/")
-        if slash < 0:
+        delims = [i for i in (rest.find("/"), rest.find("?"), rest.find("#")) if i >= 0]
+        split_at = min(delims) if delims else -1
+        if split_at < 0:
             host = rest.lower()
             tail = ""
         else:
-            host = rest[:slash].lower()
-            tail = rest[slash:]
+            host = rest[:split_at].lower()
+            tail = rest[split_at:]
         return f"{scheme}://{host}{tail}"
     return text
 
@@ -457,15 +458,10 @@ class PriceRecord:
             if i_m is None or o_m is None:
                 raise ValueError("context tier multipliers cannot be None")
             parsed_multipliers.append((t_i, i_m, o_m))
-        merged_explicit: list[tuple[int, Decimal, Decimal]] = []
-        seen: set[int] = set()
+        by_threshold: dict[int, tuple[int, Decimal, Decimal]] = {}
         for pair in implied_multipliers + parsed_multipliers:
-            if pair[0] not in seen:
-                merged_explicit.append(pair)
-                seen.add(pair[0])
-        # If thresholds were given as plain ints, pair them with the long-context
-        # multiplier fields (default 1) so a threshold still selects its tier.
-        plain_thresholds = [t for t in self.context_tiers if t not in seen]
+            if pair[0] not in by_threshold:
+                by_threshold[pair[0]] = pair
         lc_threshold = self.long_context_threshold_tokens
         if lc_threshold is not None:
             lc_threshold = _to_nonneg_int(int(lc_threshold),
@@ -477,16 +473,13 @@ class PriceRecord:
         if lc_in is None or lc_out is None:
             raise ValueError("long_context multipliers cannot be None")
         if lc_threshold is not None:
-            lc_pair = (lc_threshold, lc_in, lc_out)
-            if lc_threshold not in seen:
-                merged_explicit.append(lc_pair)
-                seen.add(lc_threshold)
-            else:
-                merged_explicit = [p if p[0] != lc_threshold else lc_pair for p in merged_explicit]
-        for t_i in plain_thresholds:
-            merged_explicit.append((t_i, lc_in, lc_out))
-            seen.add(t_i)
-        merged_explicit.sort(key=lambda pair: pair[0])
+            by_threshold[lc_threshold] = (lc_threshold, lc_in, lc_out)
+        # If thresholds were given as plain ints, pair them with the long-context
+        # multiplier fields (default 1) so a threshold still selects its tier.
+        for t_i in self.context_tiers:
+            if t_i not in by_threshold:
+                by_threshold[t_i] = (t_i, lc_in, lc_out)
+        merged_explicit = sorted(by_threshold.values(), key=lambda pair: pair[0])
         object.__setattr__(self, "context_tier_multipliers", tuple(merged_explicit))
         object.__setattr__(self, "long_context_threshold_tokens", lc_threshold)
         object.__setattr__(self, "long_context_input_multiplier", lc_in)
@@ -778,6 +771,29 @@ _DOCUMENTED_SOURCE = (
     "documentation and live response fields before enabling any optimization")
 
 
+def _record_is_effective(record: PriceRecord | CapabilityRecord, cutoff: str) -> bool:
+    return record.effective_from <= cutoff and record.observed_at <= cutoff
+
+
+def aggregator_billing_route(requested_route: Route, upstream_route: Route) -> Route:
+    """Build the aggregator-scoped billing route for an actual upstream route.
+
+    Keeps aggregator identity (``requested_route.provider`` and
+    ``requested_route.endpoint``) while encoding ``upstream_route.provider``
+    and ``upstream_route.endpoint`` so distinct upstreams never collide and
+    aggregator lookups never inherit direct-API prices or capabilities.
+    """
+    return Route(
+        provider=requested_route.provider,
+        endpoint=(f"{requested_route.endpoint}#upstream="
+                  f"{upstream_route.provider}|{upstream_route.endpoint}"),
+        model=upstream_route.model,
+        version=upstream_route.version,
+        region=upstream_route.region,
+        service_tier=upstream_route.service_tier,
+    )
+
+
 def _r(provider: str, endpoint: str, model: str, version: str = "2026-12",
        region: str = "global", service_tier: str = "standard") -> Route:
     return Route(provider=provider, endpoint=endpoint, model=model,
@@ -889,6 +905,10 @@ def documented_catalog() -> PolicyCatalog:
         gm_batch, input_per_mtok="0.15", output_per_mtok="1.25",
         cache_write_per_mtok="0.15", cache_read_per_mtok="0.0375",
         cache_storage_per_mtok_hour="1.00", reasoning_per_mtok="1.25",
+        context_tiers=(128000, 1000000),
+        long_context_threshold_tokens=128000,
+        long_context_input_multiplier="2.00",
+        long_context_output_multiplier="1.50",
         source=_DOCUMENTED_SOURCE + " [google_ai_studio batch]"))
     gm_cap_kwargs = dict(
         cache_mode=CACHE_MODE_BOTH,
@@ -1000,6 +1020,10 @@ def documented_catalog() -> PolicyCatalog:
         cache_write_per_mtok="9.375", cache_read_per_mtok="0.75",
         cache_storage_per_mtok_hour="0", reasoning_per_mtok="37.50",
         ttl_rates=((300, "9.375"), (3600, "15.00")),
+        context_tiers=(200000,),
+        long_context_threshold_tokens=200000,
+        long_context_input_multiplier="2.00",
+        long_context_output_multiplier="1.50",
         source=_DOCUMENTED_SOURCE + " [anthropic batch]"))
     an_cap_kwargs = dict(
         cache_mode=CACHE_MODE_EXPLICIT,
@@ -1105,13 +1129,17 @@ def documented_catalog() -> PolicyCatalog:
         instance_boundary="upstream_affinity",
         notes="aggregator: track actual upstream route, affinity, price, retention and fallback")
     cat.register_capability(or_cap)
-    # Aggregator-priced route for the documented upstream example.  Billing is
-    # keyed by the actual upstream provider/endpoint so distinct upstreams
-    # serving the same model ID never collide.
-    or_upstream_billing_route = Route(
-        provider="deepseek", endpoint="https://api.deepseek.com",
-        model="deepseek/deepseek-v4-flash", version="2026-12",
-        region="global", service_tier="standard")
+    # Aggregator-priced route for the documented upstream example.  Billing
+    # preserves aggregator identity while encoding the actual upstream
+    # provider/endpoint so distinct upstreams never collide and aggregator
+    # lookups never inherit direct-API prices or capabilities.
+    or_upstream_billing_route = aggregator_billing_route(
+        or_route,
+        Route(
+            provider="deepseek", endpoint="https://api.deepseek.com",
+            model="deepseek/deepseek-v4-flash", version="2026-12",
+            region="global", service_tier="standard"),
+    )
     cat.register_price(_price(
         or_upstream_billing_route, input_per_mtok="0.32", output_per_mtok="0.48",
         cache_write_per_mtok="0", cache_read_per_mtok="0.032",
@@ -1856,6 +1884,9 @@ def settle_usage(
         # Exact-route pricing only: never accept a record for another route.
         reasons.append("price_record_route_mismatch")
         price_record = None
+    if price_record is not None and not _record_is_effective(price_record, cutoff):
+        reasons.append("price_not_effective_as_of")
+        price_record = None
 
     usage = normalize_usage(route.provider, raw_usage or {}, upstream_provider=upstream_provider)
     unknown: list[str] = []
@@ -2071,6 +2102,9 @@ def authorize_storage(
     if capability is not None and capability.route != route:
         return _deny("capability_route_mismatch",
                      "capability record does not match the exact route")
+    if capability is not None and not _record_is_effective(capability, cutoff):
+        return _deny("capability_not_effective_as_of",
+                     f"capability record is not effective at {cutoff}")
     if authorization is None:
         return _deny("remote_storage_unauthorized",
                      "explicit remote cache storage requires an authorization")
@@ -2311,9 +2345,14 @@ def evaluate_cache_economics(
                 auth_required: bool = False, auth_ok: bool | None = None,
                 evidence: str = DOCUMENTED) -> CacheEconomics:
         if strict and strict_raise:
-            reason_cls = UnauthorizedStorageRefusal if reason.startswith(
-                ("remote_storage", "storage_scope", "instance_boundary",
-                 "authorization_expired")) else CachePolicyRefusal
+            if reason.startswith(
+                    ("remote_storage", "storage_scope", "instance_boundary",
+                     "authorization_expired")):
+                reason_cls = UnauthorizedStorageRefusal
+            elif reason in ("unknown_price", "price_not_effective_as_of"):
+                reason_cls = UnknownPricingRefusal
+            else:
+                reason_cls = CachePolicyRefusal
             raise reason_cls(reason, reason_code=reason)
         return _make(decision=decision, mode_used=mode_used, ttl=ttl,
                      no_cache=None, cache_total=None,
@@ -2331,6 +2370,11 @@ def evaluate_cache_economics(
         return _refuse("no-cache", "capability_route_mismatch",
                        requested_mode or "unknown", ttl_seconds,
                        ("capability record does not match the exact route",),
+                       evidence=UNSUPPORTED)
+    if not _record_is_effective(capability, cutoff):
+        return _refuse("no-cache", "capability_not_effective_as_of",
+                       requested_mode or "unknown", ttl_seconds,
+                       (f"capability record is not effective at {cutoff}",),
                        evidence=UNSUPPORTED)
     active_mode = requested_mode or _default_mode(capability)
     if active_mode == "unknown":
@@ -2367,6 +2411,10 @@ def evaluate_cache_economics(
     if price_record.route != route:
         return _refuse("no-cache", "price_route_mismatch", active_mode, ttl_seconds,
                        ("price record does not match exact route",),
+                       evidence=UNSUPPORTED)
+    if not _record_is_effective(price_record, cutoff):
+        return _refuse("no-cache", "price_not_effective_as_of", active_mode, ttl_seconds,
+                       (f"price record is not effective at {cutoff}",),
                        evidence=UNSUPPORTED)
     if price_record.input_per_mtok is None or price_record.output_per_mtok is None:
         return _refuse("no-cache", "unknown_price", active_mode, ttl_seconds,
@@ -2796,6 +2844,11 @@ def reserve_liability(
         return _refuse("unknown", "price_route_mismatch",
                        ("price record does not match the exact standard route",),
                        price_record=price_record, tier_dec=tier_dec)
+    if price_record is not None and not _record_is_effective(price_record, cutoff):
+        return _refuse("unknown", "price_not_effective_as_of",
+                       (f"price record is not effective at {cutoff}",),
+                       exc_cls=UnknownPricingRefusal, tier_dec=tier_dec,
+                       price_record=None)
     if (price_record is None or price_record.input_per_mtok is None
             or price_record.output_per_mtok is None):
         return _refuse("unknown", "unknown_price",
@@ -2952,7 +3005,8 @@ def reserve_liability(
 
     input_miss = token_cost_exact_usd(input_reserved, p_in) * attempts_i
     if reasoning_info and price_record.reasoning_per_mtok is not None:
-        reasoning_rate = price_record.reasoning_per_mtok * ctx_pricing.output_multiplier
+        reasoning_rate = max(
+            p_out, price_record.reasoning_per_mtok * ctx_pricing.output_multiplier)
         reasoning_unit_cost = token_cost_exact_usd(reasoning_info, reasoning_rate)
         non_reasoning_unit_cost = token_cost_exact_usd(max_out - reasoning_info, p_out)
         output_cost = (non_reasoning_unit_cost + reasoning_unit_cost) * attempts_i
@@ -3242,16 +3296,11 @@ def resolve_aggregator_route(
                      route_changed=route_changed,
                      exc_cls=FallbackDeniedRefusal)
 
-    # Billing route includes the actual upstream provider and endpoint so two
-    # upstreams serving the same model ID never collide, while remaining keyed
-    # by exact provider/endpoint/model/version/region/service-tier fields.
-    billing_route = Route(
-        provider=upstream.provider,
-        endpoint=upstream.endpoint,
-        model=upstream.model,
-        version=upstream.version,
-        region=upstream.region,
-        service_tier=upstream.service_tier)
+    # Billing route preserves aggregator identity while encoding the actual
+    # upstream provider and endpoint so distinct upstreams serving the same
+    # model ID never collide and aggregator lookups never inherit direct-API
+    # prices or capabilities.
+    billing_route = aggregator_billing_route(requested_route, upstream)
     price_record = catalog.lookup_price(billing_route, as_of=cutoff) if catalog else None
     capability = catalog.lookup_capability(billing_route, as_of=cutoff) if catalog else None
     price_status = price_record.price_status if price_record else PRICE_STATUS_UNKNOWN

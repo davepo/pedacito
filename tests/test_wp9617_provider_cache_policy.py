@@ -835,12 +835,12 @@ def test_aggregator_upstream_tracking_affinity_price_retention_and_fallback():
     # Fallback to another authorized upstream is denied unless authorized.
     auth2 = pcp.Route(
         provider="anthropic", endpoint="https://api.anthropic.com/v1",
-        model="claude-opus-4-6", version="2025-01", region="global")
+        model="claude-opus-4-6", version="2026-12", region="global")
     meta2 = {
         "upstream_provider": "anthropic",
         "upstream_model": "claude-opus-4-6",
         "upstream_endpoint": "https://api.anthropic.com/v1",
-        "upstream_version": "2025-01",
+        "upstream_version": "2026-12",
         "upstream_region": "global",
         "upstream_service_tier": "standard",
         "affinity_key": "aff-9", "retention_seconds": 300,
@@ -1380,8 +1380,9 @@ def test_repair1_aggregator_ambiguity_provider_collision_and_retention_fail_clos
             requested, ambiguous_meta, authorized_upstreams=(shared_a, shared_b),
             pinned_upstream=shared_a, max_retention_seconds=3600, strict=True)
 
-    # Two upstream providers serving the same model ID have distinct billing
-    # routes including upstream provider and endpoint, with distinct prices.
+    # Two upstream providers serving the same model ID have distinct
+    # aggregator-scoped billing routes encoding upstream provider and endpoint,
+    # with distinct prices and no inheritance of direct-API prices.
     up_a = pcp.Route(
         provider="prov-a", endpoint="https://a.upstream.test/v1",
         model="shared-model", version="2026-12", region="global")
@@ -1389,10 +1390,15 @@ def test_repair1_aggregator_ambiguity_provider_collision_and_retention_fail_clos
         provider="prov-b", endpoint="https://b.upstream.test/v1",
         model="shared-model", version="2026-12", region="global")
     cat = pcp.PolicyCatalog()
-    for up, rate in ((up_a, "1.00"), (up_b, "2.00")):
+    for up, direct_rate, agg_rate in ((up_a, "0.50", "1.00"), (up_b, "0.75", "2.00")):
         cat.register_price(pcp.PriceRecord(
             route=up, effective_from="2026-01-01", observed_at="2026-01-01",
-            input_per_mtok=rate, output_per_mtok="0",
+            input_per_mtok=direct_rate, output_per_mtok="0",
+            evidence="documented"))
+        cat.register_price(pcp.PriceRecord(
+            route=pcp.aggregator_billing_route(requested, up),
+            effective_from="2026-01-01", observed_at="2026-01-01",
+            input_per_mtok=agg_rate, output_per_mtok="0",
             evidence="documented"))
     meta_a = {
         "upstream_provider": "prov-a", "upstream_model": "shared-model",
@@ -1418,10 +1424,12 @@ def test_repair1_aggregator_ambiguity_provider_collision_and_retention_fail_clos
         max_retention_seconds=3600, require_price=True)
     assert res_a.decision == "allow" and res_b.decision == "allow"
     assert res_a.billing_route is not None and res_b.billing_route is not None
-    assert res_a.billing_route.provider == "prov-a"
-    assert res_a.billing_route.endpoint == "https://a.upstream.test/v1"
-    assert res_b.billing_route.provider == "prov-b"
-    assert res_b.billing_route.endpoint == "https://b.upstream.test/v1"
+    assert res_a.billing_route.provider == requested.provider
+    assert res_a.billing_route.endpoint == (
+        f"{requested.endpoint}#upstream={up_a.provider}|{up_a.endpoint}")
+    assert res_b.billing_route.provider == requested.provider
+    assert res_b.billing_route.endpoint == (
+        f"{requested.endpoint}#upstream={up_b.provider}|{up_b.endpoint}")
     assert res_a.billing_route != res_b.billing_route
     assert res_a.price_record.input_per_mtok == Decimal("1.00")
     assert res_b.price_record.input_per_mtok == Decimal("2.00")
@@ -1565,3 +1573,299 @@ def test_repair1_exact_route_as_of_negative_ttl_and_tier_edges():
     assert priority.discount_applied is False
     # 1000*5 + 100*30 = 8000 / 1e6
     assert priority.total_exact_usd == Decimal("0.008")
+
+
+# ---------------------------------------------------------------------------
+# WP-9617 REPAIR 2 regression tests (4 gate items)
+# ---------------------------------------------------------------------------
+
+
+def test_repair2_aggregator_billing_route_preserves_identity_and_never_inherits_direct_api():
+    cat = pcp.documented_catalog()
+    requested = pcp.tier2_routes()["openrouter"]
+    direct_anthropic = _routes()["anthropic"]["native"]
+    assert cat.lookup_price(direct_anthropic, as_of=AS_OF) is not None
+    assert cat.lookup_capability(direct_anthropic, as_of=AS_OF) is not None
+
+    meta_an = {
+        "upstream_provider": direct_anthropic.provider,
+        "upstream_model": direct_anthropic.model,
+        "upstream_endpoint": direct_anthropic.endpoint,
+        "upstream_version": direct_anthropic.version,
+        "upstream_region": direct_anthropic.region,
+        "upstream_service_tier": direct_anthropic.service_tier,
+        "affinity_key": "aff-an",
+        "retention_seconds": 300,
+    }
+    res = pcp.resolve_aggregator_route(
+        requested, meta_an, catalog=cat, as_of=AS_OF,
+        authorized_upstreams=(direct_anthropic,),
+        pinned_upstream=direct_anthropic,
+        max_retention_seconds=3600)
+    assert res.decision == "allow"
+    assert res.billing_route is not None
+    assert res.billing_route.provider == requested.provider
+    assert res.billing_route.endpoint == (
+        f"{requested.endpoint}#upstream={direct_anthropic.provider}|{direct_anthropic.endpoint}")
+    assert res.billing_route != direct_anthropic
+    # Must NEVER inherit direct-API Anthropic price or capability.
+    assert res.price_record is None
+    assert res.price_status == "unknown"
+    assert res.capability is None
+    with pytest.raises(pcp.UnknownPricingRefusal):
+        pcp.resolve_aggregator_route(
+            requested, meta_an, catalog=cat, as_of=AS_OF,
+            authorized_upstreams=(direct_anthropic,),
+            pinned_upstream=direct_anthropic,
+            max_retention_seconds=3600, require_price=True, strict=True)
+
+    # Documented OpenRouter->DeepSeek billing route preserves aggregator identity
+    # and resolves the aggregator-specific price (0.32), never direct DeepSeek (0.28).
+    ds_up = pcp.Route(
+        provider="deepseek", endpoint="https://api.deepseek.com",
+        model="deepseek/deepseek-v4-flash", version="2026-12", region="global")
+    meta_ds = {
+        "upstream_provider": ds_up.provider,
+        "upstream_model": ds_up.model,
+        "upstream_endpoint": ds_up.endpoint,
+        "upstream_version": ds_up.version,
+        "upstream_region": ds_up.region,
+        "upstream_service_tier": ds_up.service_tier,
+        "affinity_key": "aff-ds",
+        "retention_seconds": 600,
+    }
+    res_ds = pcp.resolve_aggregator_route(
+        requested, meta_ds, catalog=cat, as_of=AS_OF,
+        authorized_upstreams=(ds_up,), pinned_upstream=ds_up,
+        max_retention_seconds=3600, require_price=True)
+    assert res_ds.decision == "allow"
+    assert res_ds.billing_route == pcp.aggregator_billing_route(requested, ds_up)
+    assert res_ds.billing_route.provider == "openrouter"
+    assert res_ds.price_record is not None
+    assert res_ds.price_record.input_per_mtok == Decimal("0.32")
+
+
+def test_repair2_as_of_cutoff_enforced_on_directly_passed_price_and_capability():
+    route = pcp.Route("dated", "https://api.dated.test/v1", "m", "1", "global")
+    cutoff = "2026-06-01"
+    usage = {"prompt_tokens": 1000, "completion_tokens": 100}
+    valid_price = pcp.PriceRecord(
+        route=route, effective_from="2026-06-01", observed_at="2026-06-01",
+        input_per_mtok="1.00", output_per_mtok="2.00",
+        cache_read_per_mtok="0.10", cache_write_per_mtok="1.00",
+        cache_storage_per_mtok_hour="0", evidence="documented")
+    valid_cap = pcp.CapabilityRecord(
+        route=route, effective_from="2026-06-01", observed_at="2026-06-01",
+        evidence="documented", cache_mode="implicit",
+        supports_automatic_cache=True, min_prefix_tokens=1,
+        cache_storage_billing="none", max_retention_seconds=3600)
+
+    # Boundary equality (effective_from == observed_at == cutoff) is accepted.
+    assert pcp.settle_usage(
+        route, usage, price=valid_price, as_of=cutoff,
+        requested_tier="standard", delivered_tier="standard",
+        strict=True).status == "settled"
+    assert pcp.reserve_liability(
+        route, price=valid_price, as_of=cutoff, input_tokens_max=1000,
+        max_output_tokens=100, strict=True).status == "reserved"
+    assert pcp.evaluate_cache_economics(
+        route, valid_cap, valid_price, as_of=cutoff, prefix_tokens=1000,
+        expected_calls=5, inter_call_seconds=10, mode="implicit",
+        strict=True).decision == "cache"
+
+    # Both future effective_from and future observed_at are rejected across all
+    # direct-record entry points.
+    future_cases = (
+        ("2026-06-02", "2026-06-01"),
+        ("2026-06-01", "2026-06-02"),
+    )
+    for eff, obs in future_cases:
+        future_price = pcp.PriceRecord(
+            route=route, effective_from=eff, observed_at=obs,
+            input_per_mtok="1.00", output_per_mtok="2.00",
+            cache_read_per_mtok="0.10", cache_write_per_mtok="1.00",
+            cache_storage_per_mtok_hour="0", evidence="documented")
+        future_cap = pcp.CapabilityRecord(
+            route=route, effective_from=eff, observed_at=obs,
+            evidence="documented", cache_mode="implicit",
+            supports_automatic_cache=True, min_prefix_tokens=1,
+            cache_storage_billing="none", max_retention_seconds=3600)
+
+        # settle_usage with directly passed future price
+        s = pcp.settle_usage(
+            route, usage, price=future_price, as_of=cutoff,
+            requested_tier="standard", delivered_tier="standard", strict=False)
+        assert s.status == "unknown"
+        assert s.total_exact_usd is None
+        assert "price_unknown" in s.unknown_components
+        assert "price_not_effective_as_of" in s.reasons
+        with pytest.raises(pcp.UnknownPricingRefusal):
+            pcp.settle_usage(
+                route, usage, price=future_price, as_of=cutoff,
+                requested_tier="standard", delivered_tier="standard",
+                strict=True)
+
+        # reserve_liability with directly passed future price
+        r = pcp.reserve_liability(
+            route, price=future_price, as_of=cutoff, input_tokens_max=1000,
+            max_output_tokens=100, strict=False)
+        assert r.status == "unknown"
+        assert r.reason_code == "price_not_effective_as_of"
+        assert r.total_exact_usd is None
+        with pytest.raises(pcp.UnknownPricingRefusal) as exc_r:
+            pcp.reserve_liability(
+                route, price=future_price, as_of=cutoff, input_tokens_max=1000,
+                max_output_tokens=100, strict=True)
+        assert exc_r.value.reason_code == "price_not_effective_as_of"
+
+        # evaluate_cache_economics with future capability
+        ec_cap = pcp.evaluate_cache_economics(
+            route, future_cap, valid_price, as_of=cutoff, prefix_tokens=1000,
+            expected_calls=5, inter_call_seconds=10, mode="implicit",
+            strict=False)
+        assert ec_cap.decision == "no-cache"
+        assert ec_cap.refusal_reason == "capability_not_effective_as_of"
+        with pytest.raises(pcp.CachePolicyRefusal) as exc_ec_cap:
+            pcp.evaluate_cache_economics(
+                route, future_cap, valid_price, as_of=cutoff,
+                prefix_tokens=1000, expected_calls=5, inter_call_seconds=10,
+                mode="implicit", strict=True)
+        assert exc_ec_cap.value.reason_code == "capability_not_effective_as_of"
+
+        # evaluate_cache_economics with future price
+        ec_pr = pcp.evaluate_cache_economics(
+            route, valid_cap, future_price, as_of=cutoff, prefix_tokens=1000,
+            expected_calls=5, inter_call_seconds=10, mode="implicit",
+            strict=False)
+        assert ec_pr.decision == "no-cache"
+        assert ec_pr.refusal_reason == "price_not_effective_as_of"
+        with pytest.raises(pcp.UnknownPricingRefusal) as exc_ec_pr:
+            pcp.evaluate_cache_economics(
+                route, valid_cap, future_price, as_of=cutoff,
+                prefix_tokens=1000, expected_calls=5, inter_call_seconds=10,
+                mode="implicit", strict=True)
+        assert exc_ec_pr.value.reason_code == "price_not_effective_as_of"
+
+        # authorize_storage with future capability
+        auth = _auth(route, max_retention=3600)
+        ad = pcp.authorize_storage(
+            route, future_cap, ttl_seconds=300, authorization=auth,
+            instance_id="inst-1", max_retention_seconds=3600, as_of=cutoff)
+        assert ad.allowed is False
+        assert ad.reason_code == "capability_not_effective_as_of"
+
+
+def test_repair2_cheaper_reasoning_rate_never_reduces_worst_case_reservation():
+    route = pcp.Route("cheap-reason", "https://api.cheap.test/v1", "m", "1", "global")
+    price = pcp.PriceRecord(
+        route=route, effective_from="2026-01-01", observed_at="2026-01-01",
+        input_per_mtok="1.00", output_per_mtok="10.00",
+        reasoning_per_mtok="2.00",
+        context_tiers=(1000,), long_context_threshold_tokens=1000,
+        long_context_input_multiplier="2.00",
+        long_context_output_multiplier="1.50",
+        evidence="documented")
+    cat = pcp.PolicyCatalog(prices=[price])
+
+    # Standard context: output rate is $10/Mtok, reasoning rate is $2/Mtok.
+    # Worst-case output liability MUST remain 100 * $10/Mtok (never discounted).
+    no_reasoning_bound = pcp.reserve_liability(
+        route, catalog=cat, as_of=AS_OF, input_tokens_max=100,
+        max_output_tokens=100, reasoning_tokens_max=0,
+        requested_tier="standard")
+    with_reasoning_bound = pcp.reserve_liability(
+        route, catalog=cat, as_of=AS_OF, input_tokens_max=100,
+        max_output_tokens=100, reasoning_tokens_max=60,
+        requested_tier="standard")
+    assert with_reasoning_bound.status == "reserved"
+    assert with_reasoning_bound.output_exact_usd == Decimal("0.001")
+    assert with_reasoning_bound.total_exact_usd == no_reasoning_bound.total_exact_usd
+    assert with_reasoning_bound.total_exact_usd == Decimal("0.0011")
+
+    # Long context: output rate is $15/Mtok, scaled reasoning is $3/Mtok ->
+    # worst-case still prices all 100 output tokens at $15/Mtok.
+    lc_res = pcp.reserve_liability(
+        route, catalog=cat, as_of=AS_OF, input_tokens_max=1001,
+        max_output_tokens=100, reasoning_tokens_max=60,
+        requested_tier="standard")
+    assert lc_res.context_tier == "long_context"
+    # input: 1001 * 2 = 2002; output: 100 * 15 = 1500 -> 3502 / 1e6
+    assert lc_res.output_exact_usd == Decimal("0.0015")
+    assert lc_res.total_exact_usd == Decimal("0.003502")
+
+    # Settlement still bills actual reasoning tokens at their actual $2/Mtok rate.
+    settled = pcp.settle_usage(
+        route,
+        {"prompt_tokens": 100, "completion_tokens": 100,
+         "completion_tokens_details": {"reasoning_tokens": 60}},
+        catalog=cat, as_of=AS_OF, requested_tier="standard",
+        delivered_tier="standard")
+    # input 100*1 + non-reasoning 40*10 + reasoning 60*2 = 620 / 1e6
+    assert settled.status == "settled"
+    assert settled.total_exact_usd == Decimal("0.00062")
+
+
+def test_repair2_deduplicated_context_tier_multipliers_and_batch_long_context():
+    cat = pcp.documented_catalog()
+    routes = _routes()
+
+    # Every documented catalog PriceRecord has strictly unique, sorted thresholds.
+    for rec in cat.prices:
+        thresholds = [thr for thr, _, _ in rec.context_tier_multipliers]
+        assert thresholds == sorted(set(thresholds)), rec.route
+
+    # Explicit duplicate threshold inputs are deduplicated cleanly.
+    r = pcp.Route("dedup", "https://api.dedup.test/v1", "m", "1", "global")
+    pr = pcp.PriceRecord(
+        route=r, effective_from="2026-01-01", observed_at="2026-01-01",
+        input_per_mtok="1.00", output_per_mtok="2.00",
+        context_tiers=(128000, 128000, 1000000),
+        context_tier_multipliers=((128000, "1.25", "1.25"), (128000, "9.00", "9.00")),
+        long_context_threshold_tokens=128000,
+        long_context_input_multiplier="2.00",
+        long_context_output_multiplier="1.50",
+        evidence="documented")
+    assert pr.context_tier_multipliers == (
+        (128000, Decimal("2.00"), Decimal("1.50")),
+        (1000000, Decimal("2.00"), Decimal("1.50")),
+    )
+
+    # gm_batch and an_batch carry context_tiers and long-context multipliers.
+    gm_batch = routes["google_ai_studio"]["native"].with_tier("batch")
+    gm_batch_price = cat.lookup_price(gm_batch, as_of=AS_OF)
+    assert gm_batch_price is not None
+    assert gm_batch_price.context_tiers == (128000, 1000000)
+    assert gm_batch_price.long_context_threshold_tokens == 128000
+    assert gm_batch_price.context_tier_multipliers == (
+        (128000, Decimal("2.00"), Decimal("1.50")),
+        (1000000, Decimal("2.00"), Decimal("1.50")),
+    )
+    gm_batch_over = pcp.settle_usage(
+        gm_batch,
+        {"usageMetadata": {"promptTokenCount": 128_001, "candidatesTokenCount": 1000}},
+        catalog=cat, as_of=AS_OF, requested_tier="batch", delivered_tier="batch")
+    assert gm_batch_over.status == "settled"
+    assert gm_batch_over.context_tier == "long_context"
+    assert gm_batch_over.tier_input_multiplier == Decimal("2.00")
+    assert gm_batch_over.tier_output_multiplier == Decimal("1.50")
+    # 128001 * (0.15 * 2.00) + 1000 * (1.25 * 1.50) = 38400.3 + 1875 = 40275.3 / 1e6
+    assert gm_batch_over.total_exact_usd == Decimal("0.0402753")
+
+    an_batch = routes["anthropic"]["native"].with_tier("batch")
+    an_batch_price = cat.lookup_price(an_batch, as_of=AS_OF)
+    assert an_batch_price is not None
+    assert an_batch_price.context_tiers == (200000,)
+    assert an_batch_price.long_context_threshold_tokens == 200000
+    assert an_batch_price.context_tier_multipliers == (
+        (200000, Decimal("2.00"), Decimal("1.50")),
+    )
+    an_batch_over = pcp.settle_usage(
+        an_batch,
+        {"input_tokens": 200_001, "output_tokens": 1000},
+        catalog=cat, as_of=AS_OF, requested_tier="batch", delivered_tier="batch")
+    assert an_batch_over.status == "settled"
+    assert an_batch_over.context_tier == "long_context"
+    assert an_batch_over.tier_input_multiplier == Decimal("2.00")
+    assert an_batch_over.tier_output_multiplier == Decimal("1.50")
+    # 200001 * (7.50 * 2.00) + 1000 * (37.50 * 1.50) = 3000015 + 56250 = 3056265 / 1e6
+    assert an_batch_over.total_exact_usd == Decimal("3.056265")
