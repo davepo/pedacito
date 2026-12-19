@@ -725,6 +725,327 @@ def test_v095_closeout_is_an_evidence_gap_fixture():
 # 5. CLI end-to-end
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# 6. REPAIR-1 regressions: manifest↔plan binding, verify gates, traversal,
+#    silent-bypass fixes
+# ---------------------------------------------------------------------------
+
+def test_promotion_refuses_manifest_plan_commit_mismatch(tmp_path):
+    dist = _make_dist(tmp_path)
+    manifest = _base_manifest(dist)
+    plan = _base_plan(dist["wheel_sha"], dist["sdist_sha"])
+    observed = _base_observed(dist["wheel_sha"], dist["sdist_sha"])
+    dest = tmp_path / "promoted"
+
+    manifest["commit"] = "f" * 40
+    report = ev.promote_dry_run(
+        manifest, dist["dir"], dest, plan, observed, approval=_approval())
+    assert report["verdict"] == "REFUSED"
+    assert report["code"] == "manifest_plan_mismatch"
+    assert _findings_with(report, "manifest_plan_commit_mismatch")
+    assert not dest.exists()
+
+
+def test_promotion_refuses_manifest_plan_wheel_mismatch(tmp_path):
+    dist = _make_dist(tmp_path)
+    manifest = _base_manifest(dist)
+    plan = _base_plan(dist["wheel_sha"], dist["sdist_sha"])
+    observed = _base_observed(dist["wheel_sha"], dist["sdist_sha"])
+    dest = tmp_path / "promoted"
+
+    for artifact in manifest["artifacts"]:
+        if artifact["kind"] == "wheel":
+            artifact["sha256"] = "e" * 64
+    report = ev.promote_dry_run(
+        manifest, dist["dir"], dest, plan, observed, approval=_approval())
+    assert report["verdict"] == "REFUSED"
+    assert report["code"] == "manifest_plan_mismatch"
+    assert _findings_with(report, "manifest_plan_distribution_mismatch")
+    assert not dest.exists()
+
+
+def test_promotion_forwards_frozen_base_to_evidence(tmp_path):
+    dist = _make_dist(tmp_path)
+    manifest = _base_manifest(dist)
+    doc = tmp_path / "frozen-plan.md"
+    doc.write_text("# frozen\n", encoding="utf-8")
+    plan = _base_plan(dist["wheel_sha"], dist["sdist_sha"],
+                      frozen_documents=[{"path": "frozen-plan.md",
+                                         "sha256": _sha_file(doc)}])
+    observed = _base_observed(dist["wheel_sha"], dist["sdist_sha"])
+    dest = tmp_path / "promoted"
+
+    # Without the frozen base, the document resolves against cwd and fails.
+    refused = ev.promote_dry_run(
+        manifest, dist["dir"], dest, plan, observed, approval=_approval())
+    assert refused["verdict"] == "REFUSED"
+    assert "frozen_document_mismatch" in _codes(
+        {"findings": refused["findings"]})
+
+    ok = ev.promote_dry_run(
+        manifest, dist["dir"], dest, plan, observed, approval=_approval(),
+        frozen_base=tmp_path)
+    assert ok["verdict"] == ev.VERDICT_PASS
+
+
+def test_verify_requires_exactly_one_wheel_and_sdist(tmp_path):
+    dist = _make_dist(tmp_path)
+    manifest = _base_manifest(dist)
+
+    duplicated = json.loads(json.dumps(manifest))
+    wheel = next(a for a in duplicated["artifacts"] if a["kind"] == "wheel")
+    duplicated["artifacts"].append(json.loads(json.dumps(wheel)))
+    report = ev.verify_manifest(duplicated, dist["dir"])
+    assert report["verdict"] == ev.VERDICT_FAIL
+    assert _findings_with(report, "artifact_count_invalid")
+
+    emptied = json.loads(json.dumps(manifest))
+    emptied["artifacts"] = []
+    report = ev.verify_manifest(emptied, dist["dir"])
+    assert report["verdict"] == ev.VERDICT_FAIL
+    assert len(_findings_with(report, "artifact_count_invalid")) == 2
+
+
+def test_verify_rejects_empty_commit_and_non_immutable_storage(tmp_path):
+    dist = _make_dist(tmp_path)
+
+    empty_commit = _base_manifest(dist)
+    empty_commit["commit"] = ""
+    report = ev.verify_manifest(empty_commit, dist["dir"])
+    assert report["verdict"] == ev.VERDICT_FAIL
+    assert _findings_with(report, "manifest_schema_invalid")
+
+    mutable = _base_manifest(dist)
+    mutable["storage"]["immutable"] = False
+    report = ev.verify_manifest(mutable, dist["dir"])
+    assert report["verdict"] == ev.VERDICT_FAIL
+    assert _findings_with(report, "storage_not_immutable")
+
+
+def test_verify_rejects_untracked_dist_files(tmp_path):
+    dist = _make_dist(tmp_path)
+    manifest = _base_manifest(dist)
+
+    clean = ev.verify_manifest(manifest, dist["dir"])
+    assert clean["verdict"] == ev.VERDICT_PASS
+
+    # The manifest file itself is an allowed extra...
+    (dist["dir"] / "artifact-manifest.json").write_text("{}")
+    with_manifest = ev.verify_manifest(manifest, dist["dir"])
+    assert with_manifest["verdict"] == ev.VERDICT_PASS
+
+    # ...but any other untracked file (or subdirectory) is refused.
+    (dist["dir"] / "stowaway.bin").write_bytes(b"x")
+    report = ev.verify_manifest(manifest, dist["dir"])
+    assert report["verdict"] == ev.VERDICT_FAIL
+    untracked = _findings_with(report, "untracked_dist_file")
+    assert [f["ref"] for f in untracked] == ["stowaway.bin"]
+    (dist["dir"] / "stowaway.bin").unlink()
+    (dist["dir"] / "artifact-manifest.json").unlink()
+
+
+def test_verify_rejects_unsafe_artifact_names(tmp_path):
+    dist = _make_dist(tmp_path)
+    manifest = _base_manifest(dist)
+
+    for bad_name in ("../evil.whl", "sub/evil.whl", "/abs/evil.whl",
+                     "a\\b.whl", ""):
+        mutated = json.loads(json.dumps(manifest))
+        mutated["artifacts"][0]["name"] = bad_name
+        report = ev.verify_manifest(mutated, dist["dir"])
+        assert report["verdict"] == ev.VERDICT_FAIL, bad_name
+        assert _findings_with(report, "unsafe_artifact_name"), bad_name
+
+
+def test_verify_rejects_symlink_artifact(tmp_path):
+    dist = _make_dist(tmp_path)
+    manifest = _base_manifest(dist)
+    outside = tmp_path / "outside.whl"
+    outside.write_bytes(dist["wheel"].read_bytes())
+    link = dist["dir"] / "link.whl"
+    link.symlink_to(outside)
+    for artifact in manifest["artifacts"]:
+        if artifact["kind"] == "wheel":
+            artifact["name"] = "link.whl"
+    report = ev.verify_manifest(manifest, dist["dir"])
+    assert report["verdict"] == ev.VERDICT_FAIL
+    assert _findings_with(report, "unsafe_artifact_path")
+    assert _findings_with(report, "untracked_dist_file")
+
+
+def test_sealed_sums_traversal_rejected(tmp_path):
+    dist = _make_dist(tmp_path)
+    plan = _base_plan(dist["wheel_sha"], dist["sdist_sha"])
+    observed = _base_observed(dist["wheel_sha"], dist["sdist_sha"])
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir()
+    victim = tmp_path / "escape.md"
+    victim.write_text("outside the evidence dir", encoding="utf-8")
+    observed["sealed_sums"] = {"../escape.md": _sha_file(victim)}
+
+    report = ev.validate_evidence(plan, observed, evidence_dir=evidence_dir)
+    assert report["verdict"] == ev.VERDICT_FAIL
+    unsafe = _findings_with(report, "unsafe_evidence_path")
+    assert unsafe and unsafe[0]["ref"] == "../escape.md"
+    assert victim.is_file(), "traversal target must never be touched"
+
+
+def test_sha256sums_traversal_rejected(tmp_path):
+    dist = _make_dist(tmp_path)
+    plan = _base_plan(dist["wheel_sha"], dist["sdist_sha"])
+    observed = _base_observed(dist["wheel_sha"], dist["sdist_sha"])
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir()
+    victim = tmp_path / "outside.txt"
+    victim.write_text("do not read", encoding="utf-8")
+    (evidence_dir / "SHA256SUMS").write_text(
+        f"{_sha_file(victim)}  ../outside.txt\n", encoding="utf-8")
+
+    report = ev.validate_evidence(plan, observed, evidence_dir=evidence_dir)
+    assert report["verdict"] == ev.VERDICT_FAIL
+    assert _findings_with(report, "unsafe_evidence_path")
+    assert victim.is_file()
+
+
+def test_promote_recover_never_unlinks_outside_dest(tmp_path):
+    dest = tmp_path / "promoted"
+    dest.mkdir()
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me", encoding="utf-8")
+
+    staging = tmp_path / ".wp9628-staging-1"
+    staging.mkdir()
+    (staging / "transaction.json").write_text(json.dumps({
+        "dest": str(dest), "moved": ["../victim.txt"], "created_dest": False,
+    }), encoding="utf-8")
+    report = ev.promote_recover(staging)
+    assert report["rolled_back"] == []
+    assert report["skipped"] == ["../victim.txt"]
+    assert victim.is_file(), "recover must never unlink outside dest"
+    assert not staging.exists()
+
+    # Transaction without an explicit dest: no file rollback at all.
+    staging2 = tmp_path / ".wp9628-staging-2"
+    staging2.mkdir()
+    (staging2 / "transaction.json").write_text(json.dumps({
+        "moved": ["anything.bin"],
+    }), encoding="utf-8")
+    report2 = ev.promote_recover(staging2)
+    assert report2["rolled_back"] == []
+    assert report2["note"]
+
+
+def test_promote_disjointness_resolves_symlinked_dest(tmp_path):
+    dist = _make_dist(tmp_path)
+    manifest = _base_manifest(dist)
+    plan = _base_plan(dist["wheel_sha"], dist["sdist_sha"])
+    observed = _base_observed(dist["wheel_sha"], dist["sdist_sha"])
+    alias = tmp_path / "alias"
+    alias.symlink_to(dist["dir"])
+
+    report = ev.promote_dry_run(
+        manifest, dist["dir"], alias, plan, observed, approval=_approval())
+    assert report["verdict"] == "REFUSED"
+    assert report["code"] == "invalid_destination"
+
+
+def test_missing_timestamp_with_freeze_is_incomplete(tmp_path):
+    dist = _make_dist(tmp_path)
+    plan = _base_plan(dist["wheel_sha"], dist["sdist_sha"],
+                      evidence_freeze_after="2026-06-01T00:00:00Z")
+    observed = _base_observed(dist["wheel_sha"], dist["sdist_sha"])
+    # No record carries a timestamp while a freeze window is configured.
+    report = ev.validate_evidence(plan, observed)
+    assert report["verdict"] == ev.VERDICT_INCOMPLETE
+    missing_ts = _findings_with(report, "missing_evidence_timestamp")
+    assert len(missing_ts) == len(observed["records"])
+
+
+def test_sha256sums_checked_even_without_sealed_sums(tmp_path):
+    dist = _make_dist(tmp_path)
+    plan = _base_plan(dist["wheel_sha"], dist["sdist_sha"])
+    observed = _base_observed(dist["wheel_sha"], dist["sdist_sha"])
+    observed.pop("sealed_sums", None)
+    evidence_dir = tmp_path / "evidence"
+    evidence_dir.mkdir()
+
+    # No SHA256SUMS at all -> incomplete, never pass.
+    report = ev.validate_evidence(plan, observed, evidence_dir=evidence_dir)
+    assert report["verdict"] == ev.VERDICT_INCOMPLETE
+    assert "sha256sums_missing" in _codes(report)
+
+    # SHA256SUMS present but the listed file is missing.
+    (evidence_dir / "SHA256SUMS").write_text(
+        f"{'0' * 64}  R01/report.md\n", encoding="utf-8")
+    report = ev.validate_evidence(plan, observed, evidence_dir=evidence_dir)
+    assert report["verdict"] == ev.VERDICT_FAIL
+    assert "sealed_integrity_failed" in _codes(report)
+
+    # SHA256SUMS present, file exists, bytes changed.
+    report_file = evidence_dir / "R01" / "report.md"
+    report_file.parent.mkdir()
+    report_file.write_text("changed", encoding="utf-8")
+    (evidence_dir / "SHA256SUMS").write_text(
+        f"{_sha_bytes(b'original')}  R01/report.md\n", encoding="utf-8")
+    report = ev.validate_evidence(plan, observed, evidence_dir=evidence_dir)
+    assert report["verdict"] == ev.VERDICT_FAIL
+    assert "changed_report_bytes" in _codes(report)
+
+    # Matching bytes -> no integrity findings.
+    (evidence_dir / "SHA256SUMS").write_text(
+        f"{_sha_file(report_file)}  R01/report.md\n", encoding="utf-8")
+    report = ev.validate_evidence(plan, observed, evidence_dir=evidence_dir)
+    assert report["verdict"] == ev.VERDICT_PASS
+
+
+def test_unassessed_stages_are_not_assessed_as_pass(tmp_path):
+    dist = _make_dist(tmp_path)
+
+    # Empty required_ci_jobs -> remote_ci NOT_ASSESSED (never PASS).
+    plan = _base_plan(dist["wheel_sha"], dist["sdist_sha"],
+                      required_ci_jobs=[])
+    observed = _base_observed(dist["wheel_sha"], dist["sdist_sha"])
+    report = ev.validate_evidence(plan, observed)
+    assert report["verdict"] == ev.VERDICT_PASS
+    assert report["stage_verdicts"]["remote_ci"] == ev.VERDICT_NOT_ASSESSED
+
+    # Approval omitted from required stages -> approval NOT_ASSESSED.
+    plan = _base_plan(dist["wheel_sha"], dist["sdist_sha"],
+                      required_stages=["local_readiness", "remote_ci",
+                                       "qualification"])
+    report = ev.validate_evidence(plan, observed)
+    assert report["stage_verdicts"]["approval"] == ev.VERDICT_NOT_ASSESSED
+
+    # Early schema failure -> everything but the failing stage NOT_ASSESSED.
+    broken_plan = _base_plan(dist["wheel_sha"], dist["sdist_sha"])
+    del broken_plan["candidate_commit"]
+    report = ev.validate_evidence(broken_plan, observed)
+    assert report["verdict"] == ev.VERDICT_FAIL
+    stages = report["stage_verdicts"]
+    assert stages["local_readiness"] == ev.VERDICT_FAIL
+    for stage in ("remote_ci", "qualification", "approval",
+                  "post_publication"):
+        assert stages[stage] == ev.VERDICT_NOT_ASSESSED, stage
+
+
+def test_duplicate_ci_job_names_cannot_be_overwritten(tmp_path):
+    dist = _make_dist(tmp_path)
+    plan = _base_plan(dist["wheel_sha"], dist["sdist_sha"])
+    observed = _base_observed(dist["wheel_sha"], dist["sdist_sha"])
+    observed["ci_jobs"] = [
+        {"name": "preflight", "status": "failure"},
+        {"name": "preflight", "status": "success"},
+        {"name": "quality-gates", "status": "success"},
+        {"name": "browser-layout", "status": "success"},
+    ]
+    report = ev.validate_evidence(plan, observed)
+    assert report["verdict"] == ev.VERDICT_FAIL
+    duplicates = _findings_with(report, "duplicate_ci_job")
+    assert [f["ref"] for f in duplicates] == ["preflight"]
+    not_green = _findings_with(report, "ci_job_not_green")
+    assert [f["ref"] for f in not_green] == ["preflight"]
+
+
 def test_cli_record_verify_and_promote(tmp_path):
     dist = _make_dist(tmp_path)
     original_wheel = dist["wheel"].read_bytes()

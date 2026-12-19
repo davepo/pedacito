@@ -1,14 +1,17 @@
 name: Release
 
 # WP-9628: build once from the exact integrated commit, freeze the artifact
-# integrity manifest, and promote the *same verified bytes* under explicit
-# owner approval. Publication never edits source and never rebuilds.
+# integrity manifest (after signing, so signatures are covered), and promote
+# the *same verified bytes* under explicit owner approval. Publication never
+# edits source and never rebuilds.
 #
-# - Tag push (v*)           -> freeze + build + verify only. No publication.
+# - Tag push (v*)           -> freeze + build + sign + verify only. No
+#   publication.
 # - workflow_dispatch       -> manual, approval-gated promotion of the exact
-#   prebuilt bundle for a tag. The bundle is downloaded as-is and its hashes
-#   are re-verified against the approved manifest before publication; any
-#   mismatch refuses publication.
+#   prebuilt bundle for a tag. The bundle is downloaded cross-run from the
+#   tag's build run, re-verified against the approved manifest, and its
+#   release/commit binding is checked before publication; any mismatch
+#   refuses publication.
 #
 # The `release-publication` environment must be configured in repository
 # settings with required reviewers (manual approval gate).
@@ -34,8 +37,6 @@ on:
 
 permissions:
   contents: read
-  id-token: write
-  attestations: write
 
 jobs:
   build:
@@ -107,20 +108,6 @@ jobs:
           cyclonedx-py environment --of JSON -o dist/sbom.cyclonedx.json
           cyclonedx-py environment --of XML -o dist/sbom.cyclonedx.xml
 
-      - name: Record release artifact integrity manifest
-        run: |
-          python scripts/evidence_validator.py manifest record \
-            --dist dist \
-            --commit "${{ github.sha }}" \
-            --release "${{ github.ref_name }}" \
-            --out dist/artifact-manifest.json
-
-      - name: Verify built bytes and independent sdist validation
-        run: |
-          python scripts/evidence_validator.py manifest verify \
-            --manifest dist/artifact-manifest.json \
-            --dist dist
-
       - name: Publish build provenance (SLSA attestation)
         uses: actions/attest-build-provenance@v4
         with:
@@ -139,6 +126,25 @@ jobs:
             dist/sbom.cyclonedx.json
             dist/sbom.cyclonedx.xml
 
+      # Recorded AFTER signing so the .sigstore.json bundles are covered by
+      # the frozen manifest.
+      - name: Record release artifact integrity manifest
+        env:
+          COMMIT: ${{ github.sha }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          python scripts/evidence_validator.py manifest record \
+            --dist dist \
+            --commit "${COMMIT}" \
+            --release "${TAG}" \
+            --out dist/artifact-manifest.json
+
+      - name: Verify built bytes and independent sdist validation
+        run: |
+          python scripts/evidence_validator.py manifest verify \
+            --manifest dist/artifact-manifest.json \
+            --dist dist
+
       - name: Upload verified release bundle
         uses: actions/upload-artifact@v4
         with:
@@ -149,14 +155,16 @@ jobs:
 
   publish:
     # Manual, approval-gated promotion of the exact prebuilt verified bytes.
-    # No source edits and no rebuilds: the bundle downloaded from the tag's
-    # build run is re-verified against the approved manifest, then promoted.
+    # No source edits and no rebuilds: the bundle is downloaded cross-run
+    # from the tag's build run, its manifest binding is verified, and only
+    # manifest-listed filenames are uploaded.
     if: github.event_name == 'workflow_dispatch' && inputs.approve_publication == 'approve'
     runs-on: ubuntu-latest
     environment: release-publication
     permissions:
       contents: write
       id-token: write
+      actions: read
     steps:
       - uses: actions/checkout@v6
 
@@ -165,11 +173,73 @@ jobs:
           python-version: "3.12"
           cache: pip
 
+      - name: Validate promotion tag
+        env:
+          TAG: ${{ inputs.promote_tag }}
+        run: |
+          python - <<'PY'
+          import os, re, sys
+
+          tag = os.environ.get("TAG", "")
+          pattern = r"v[0-9]+\.[0-9]+\.[0-9]+([a-zA-Z0-9._-]*)?"
+          if not re.fullmatch(pattern, tag):
+              sys.exit(
+                  f"invalid promote_tag {tag!r}: expected e.g. v0.9.6 or "
+                  f"v0.9.6-rc1")
+          print(f"promote_tag ok: {tag}")
+          PY
+
+      - name: Resolve verified build run for the tag
+        id: resolve
+        env:
+          TAG: ${{ inputs.promote_tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          COMMIT="$(git rev-list -n1 "${TAG}")"
+          RUN_ID="$(gh run list --workflow release.yml --event push --limit 100 \
+            --json databaseId,headSha \
+            --jq "[.[] | select(.headSha == \"${COMMIT}\")][0].databaseId // empty")"
+          if [ -z "${RUN_ID}" ]; then
+            echo "no verified build run found for tag ${TAG} (commit ${COMMIT})" >&2
+            exit 1
+          fi
+          {
+            echo "run_id=${RUN_ID}"
+            echo "commit=${COMMIT}"
+          } >> "$GITHUB_OUTPUT"
+          echo "build run ${RUN_ID} for ${TAG} @ ${COMMIT}"
+
       - name: Download verified bundle (exact prebuilt bytes, no rebuild)
         uses: actions/download-artifact@v4
         with:
           name: release-bundle-${{ inputs.promote_tag }}
           path: dist
+          run-id: ${{ steps.resolve.outputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify manifest binding to promotion tag
+        env:
+          TAG: ${{ inputs.promote_tag }}
+          COMMIT: ${{ steps.resolve.outputs.commit }}
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, sys
+
+          tag = os.environ["TAG"]
+          commit = os.environ["COMMIT"]
+          manifest = json.loads(
+              pathlib.Path("dist/artifact-manifest.json").read_text(
+                  encoding="utf-8"))
+          if manifest.get("release") != tag:
+              sys.exit(f"manifest release {manifest.get('release')!r} != "
+                       f"promote tag {tag!r}")
+          if manifest.get("commit") != commit:
+              sys.exit(f"manifest commit {manifest.get('commit')!r} != tag "
+                       f"commit {commit!r}")
+          print(f"manifest bound to {tag} @ {commit[:12]}…")
+          PY
 
       - name: Re-verify exact bytes against approved manifest
         run: |
@@ -199,7 +269,7 @@ jobs:
           packages-dir: pypi-dist/
           skip-existing: true
 
-      - name: Create GitHub Release (same verified bytes)
+      - name: Create GitHub Release (same verified bytes, manifest-listed only)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.promote_tag }}
@@ -215,15 +285,28 @@ jobs:
           notes += f"\n\n**PyPI:** https://pypi.org/project/pedacito/{ver}/\n"
           pathlib.Path("release_notes.md").write_text(notes, encoding="utf-8")
           PY
+          python - <<'PY' > release_files.txt
+          import json, pathlib
+
+          manifest = json.loads(
+              pathlib.Path("dist/artifact-manifest.json").read_text(
+                  encoding="utf-8"))
+          for artifact in manifest["artifacts"]:
+              print(pathlib.Path(artifact["name"]).name)
+          PY
+          mapfile -t RELEASE_FILES < release_files.txt
+          if [ "${#RELEASE_FILES[@]}" -eq 0 ]; then
+            echo "manifest lists no artifacts; refusing to publish" >&2
+            exit 1
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/*.whl dist/*.tar.gz dist/sbom.cyclonedx.json dist/sbom.cyclonedx.xml dist/*.sigstore.json dist/artifact-manifest.json --clobber
+            gh release upload "$TAG" "${RELEASE_FILES[@]}" --clobber
           else
             REL_FLAGS=(--latest)
             if [[ "$TAG" == v0.* ]]; then
               REL_FLAGS=(--prerelease)
             fi
-            gh release create "$TAG" \
-              dist/*.whl dist/*.tar.gz dist/sbom.cyclonedx.json dist/sbom.cyclonedx.xml dist/*.sigstore.json dist/artifact-manifest.json \
+            gh release create "$TAG" "${RELEASE_FILES[@]}" \
               --title "Pedacito $TAG" \
               --notes-file release_notes.md \
               "${REL_FLAGS[@]}"

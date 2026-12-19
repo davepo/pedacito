@@ -81,6 +81,9 @@ STAGES = (
 
 _METADATA_FREEZE_FILES = ("pyproject.toml", "README.md", "CHANGELOG.md")
 
+# Files allowed to sit in dist without being manifest-listed artifacts.
+_ALLOWED_DIST_EXTRAS = frozenset({"artifact-manifest.json"})
+
 
 class ValidatorError(Exception):
     """Usage or I/O error (exit code 2)."""
@@ -100,6 +103,54 @@ def sha256_file(path: Path) -> str:
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _is_plain_basename(name) -> bool:
+    """True only for a plain single-path-component name (no traversal,
+    separators, absolute paths or drive letters)."""
+    if not isinstance(name, str) or not name:
+        return False
+    if name in (".", ".."):
+        return False
+    if "/" in name or "\\" in name:
+        return False
+    if os.path.isabs(name) or os.path.splitdrive(name)[0]:
+        return False
+    if Path(name).name != name:
+        return False
+    return True
+
+
+def _inside(base: Path, target: Path) -> bool:
+    """True when target resolves strictly inside base (base included only
+    for the base itself, which callers reject separately)."""
+    try:
+        resolved_target = target.resolve()
+        resolved_base = base.resolve()
+    except OSError:
+        return False
+    return resolved_target != resolved_base and resolved_target.is_relative_to(
+        resolved_base)
+
+
+def _safe_evidence_path(evidence_dir: Path, relpath) -> Path | None:
+    """Join relpath under evidence_dir, returning None when the result would
+    escape the directory (absolute path, traversal, drive letter, backslash
+    separator or symlink escape)."""
+    if not isinstance(relpath, str) or not relpath.strip():
+        return None
+    if "\\" in relpath or os.path.isabs(relpath) or os.path.splitdrive(
+            relpath)[0]:
+        return None
+    candidate = evidence_dir / relpath
+    try:
+        resolved = candidate.resolve()
+        base_resolved = evidence_dir.resolve()
+    except OSError:
+        return None
+    if resolved == base_resolved or not resolved.is_relative_to(base_resolved):
+        return None
+    return candidate
 
 
 def load_json(path: Path) -> dict:
@@ -190,6 +241,15 @@ def validate_structural(instance, schema: dict, path: str = "$") -> list[str]:
         errors.append(f"{path}: expected const {schema['const']!r}")
     if "enum" in schema and instance not in schema["enum"]:
         errors.append(f"{path}: {instance!r} not in enum {schema['enum']}")
+    if isinstance(instance, str):
+        if "minLength" in schema and len(instance) < schema["minLength"]:
+            errors.append(
+                f"{path}: string shorter than minLength "
+                f"{schema['minLength']} (got {len(instance)})")
+        if "maxLength" in schema and len(instance) > schema["maxLength"]:
+            errors.append(
+                f"{path}: string longer than maxLength "
+                f"{schema['maxLength']} (got {len(instance)})")
     if isinstance(instance, dict):
         for required in schema.get("required", []):
             if required not in instance:
@@ -305,11 +365,12 @@ def build_manifest(dist, commit: str, repo=None, storage_uri: str | None = None,
             }
         artifacts.append(entry)
 
-    kinds_present = {a["kind"] for a in artifacts}
-    if "wheel" not in kinds_present or "sdist" not in kinds_present:
+    wheel_count = sum(1 for a in artifacts if a["kind"] == "wheel")
+    sdist_count = sum(1 for a in artifacts if a["kind"] == "sdist")
+    if wheel_count != 1 or sdist_count != 1:
         raise ValidatorError(
             "dist must contain exactly one wheel and one sdist "
-            f"(found kinds: {sorted(kinds_present) or 'none'})")
+            f"(found {wheel_count} wheel(s), {sdist_count} sdist(s))")
 
     version = _version_from_wheel(dist) or _version_from_pyproject(repo)
     if not version:
@@ -349,8 +410,16 @@ def _validate_sdist_independently(manifest: dict, dist: Path,
                                  sdist_entry: dict,
                                  findings: list[dict]) -> dict:
     """Extract the sdist and check its metadata without trusting the wheel."""
-    path = dist / sdist_entry["name"]
     result = {"performed": True, "passed": False, "files": 0, "detail": ""}
+    name = sdist_entry.get("name", "")
+    if not _is_plain_basename(name):
+        findings.append(finding(
+            "unsafe_artifact_name", SEV_FAIL, "local_readiness",
+            ref=str(name),
+            message="sdist name is not a plain basename; refusing to open it"))
+        result["detail"] = "unsafe sdist name"
+        return result
+    path = dist / name
     tmp = tempfile.mkdtemp(prefix="wp9628-sdist-")
     try:
         with tarfile.open(path, "r:*") as archive:
@@ -361,9 +430,12 @@ def _validate_sdist_independently(manifest: dict, dist: Path,
             except TypeError:  # Python < 3.11.4 without filter support
                 archive.extractall(tmp)
         pkginfo = None
+        tmp_resolved = Path(tmp).resolve()
         for root, _dirs, names in os.walk(tmp):
             if "PKG-INFO" in names:
-                pkginfo = Path(root) / "PKG-INFO"
+                candidate = Path(root) / "PKG-INFO"
+                if _inside(tmp_resolved, candidate):
+                    pkginfo = candidate
                 break
         if pkginfo is None:
             result["detail"] = "PKG-INFO missing from sdist"
@@ -420,48 +492,107 @@ def verify_manifest(manifest: dict, dist, published: dict | None = None) -> dict
         }
 
     artifacts = manifest.get("artifacts", [])
+    dist_resolved = Path(dist).resolve()
+
+    # Exactly one wheel and one sdist must be listed.
+    wheel_entries = [a for a in artifacts if a.get("kind") == "wheel"]
+    sdist_entries = [a for a in artifacts if a.get("kind") == "sdist"]
+    if len(wheel_entries) != 1:
+        findings.append(finding(
+            "artifact_count_invalid", SEV_FAIL, "local_readiness",
+            message=f"manifest must list exactly one wheel (found "
+                    f"{len(wheel_entries)})"))
+    if len(sdist_entries) != 1:
+        findings.append(finding(
+            "artifact_count_invalid", SEV_FAIL, "local_readiness",
+            message=f"manifest must list exactly one sdist (found "
+                    f"{len(sdist_entries)})"))
+
+    # Immutable storage identity is mandatory.
+    storage = manifest.get("storage") or {}
+    if storage.get("immutable") is not True:
+        findings.append(finding(
+            "storage_not_immutable", SEV_FAIL, "local_readiness",
+            message="manifest storage is not recorded as immutable; "
+                    "promotion requires immutable storage identity"))
+
+    # No untracked files (or symlinks/subdirectories) may hide in dist.
+    tracked_names = {str(a.get("name")) for a in artifacts}
+    for entry in sorted(Path(dist).iterdir()):
+        if entry.is_symlink():
+            findings.append(finding(
+                "untracked_dist_file", SEV_FAIL, "local_readiness",
+                ref=entry.name,
+                message="symlink inside dist; artifact bytes must be plain "
+                        "files"))
+        elif entry.is_dir():
+            findings.append(finding(
+                "untracked_dist_file", SEV_FAIL, "local_readiness",
+                ref=entry.name,
+                message="unexpected subdirectory inside dist"))
+        elif entry.is_file() and entry.name not in tracked_names \
+                and entry.name not in _ALLOWED_DIST_EXTRAS:
+            findings.append(finding(
+                "untracked_dist_file", SEV_FAIL, "local_readiness",
+                ref=entry.name,
+                message="file inside dist is not listed in the approved "
+                        "manifest"))
+
     for artifact in artifacts:
-        path = dist / artifact["name"]
+        name = artifact.get("name", "")
+        if not _is_plain_basename(name):
+            findings.append(finding(
+                "unsafe_artifact_name", SEV_FAIL, "local_readiness",
+                ref=str(name),
+                message="artifact name is not a plain basename (traversal, "
+                        "separator or absolute path); refusing to open it"))
+            continue
+        path = Path(dist) / name
+        if path.is_symlink() or not _inside(dist_resolved, path):
+            findings.append(finding(
+                "unsafe_artifact_path", SEV_FAIL, "local_readiness",
+                ref=str(name),
+                message="artifact path is a symlink or escapes dist"))
+            continue
         if not path.is_file():
             findings.append(finding(
                 "artifact_missing", SEV_FAIL, "local_readiness",
-                ref=artifact["name"],
-                message=f"approved artifact missing from dist: "
-                        f"{artifact['name']}"))
+                ref=str(name),
+                message=f"approved artifact missing from dist: {name}"))
             continue
         actual = sha256_file(path)
         if actual != artifact["sha256"]:
             code = ("substituted_wheel" if artifact["kind"] == "wheel"
                     else "artifact_hash_mismatch")
             findings.append(finding(
-                code, SEV_FAIL, "local_readiness", ref=artifact["name"],
+                code, SEV_FAIL, "local_readiness", ref=str(name),
                 message=(
                     f"{artifact['kind']} bytes differ from approved manifest "
-                    f"(approved {artifact['sha256'][:12]}…, found "
+                    f"(approved {str(artifact['sha256'])[:12]}…, found "
                     f"{actual[:12]}…); possible substitution or rebuild")))
 
-    sdist_entry = next(
-        (a for a in artifacts if a["kind"] == "sdist"), None)
     sdist_check = {"performed": False, "passed": False, "detail": ""}
-    if sdist_entry is not None:
-        sdist_ok = any(
-            f["code"] == "artifact_missing" and f["ref"] == sdist_entry["name"]
-            for f in findings) or any(
-            f["code"] in ("substituted_wheel", "artifact_hash_mismatch")
-            and f["ref"] == sdist_entry["name"] for f in findings)
-        if not sdist_ok:
+    if len(sdist_entries) == 1:
+        sdist_entry = sdist_entries[0]
+        sdist_name = str(sdist_entry.get("name"))
+        sdist_unverifiable = any(
+            f["code"] in ("artifact_missing", "artifact_hash_mismatch",
+                          "substituted_wheel", "unsafe_artifact_name",
+                          "unsafe_artifact_path") and f["ref"] == sdist_name
+            for f in findings)
+        if not sdist_unverifiable:
             sdist_check = _validate_sdist_independently(
                 manifest, dist, sdist_entry, findings)
 
     if published is not None:
         for artifact in artifacts:
-            if artifact["kind"] not in ("wheel", "sdist"):
+            if artifact.get("kind") not in ("wheel", "sdist"):
                 continue
             published_hash = published.get(artifact["kind"])
             if published_hash is None:
                 findings.append(finding(
                     "published_hash_missing", SEV_INCOMPLETE,
-                    "post_publication", ref=artifact["name"],
+                    "post_publication", ref=str(artifact.get("name")),
                     message=f"no published hash recorded for "
                             f"{artifact['kind']}"))
             elif published_hash != artifact["sha256"]:
@@ -469,7 +600,8 @@ def verify_manifest(manifest: dict, dist, published: dict | None = None) -> dict
                         if artifact["kind"] == "wheel"
                         else "published_hash_mismatch")
                 findings.append(finding(
-                    code, SEV_FAIL, "post_publication", ref=artifact["name"],
+                    code, SEV_FAIL, "post_publication",
+                    ref=str(artifact.get("name")),
                     message=(
                         f"published {artifact['kind']} hash differs from the "
                         f"approved manifest; promote only the approved "
@@ -508,10 +640,24 @@ def validate_evidence(plan: dict, observed: dict, evidence_dir=None,
             "observed_schema_invalid", SEV_FAIL, "local_readiness",
             message=error))
     if any(f["severity"] == SEV_FAIL for f in findings):
-        return _evidence_report(plan, findings, published)
+        # Schema failure: nothing downstream was assessed; every stage
+        # without findings stays NOT_ASSESSED (never PASS).
+        return _evidence_report(plan, findings, published, assessed=set())
 
     candidate_commit = plan.get("candidate_commit")
     records = observed.get("records", [])
+
+    # Stages actually exercised by this plan; unexercised stages must never
+    # be reported as PASS.
+    assessed: set[str] = {"qualification"}
+    if plan.get("frozen_documents") or plan.get("require_cleanup"):
+        assessed.add("local_readiness")
+    if plan.get("required_ci_jobs"):
+        assessed.add("remote_ci")
+    if "approval" in plan.get("required_stages", []):
+        assessed.add("approval")
+    if published is not None:
+        assessed.add("post_publication")
 
     # --- duplicate IDs ----------------------------------------------------
     seen: set[str] = set()
@@ -621,12 +767,22 @@ def validate_evidence(plan: dict, observed: dict, evidence_dir=None,
                     f"{str(record_commit)[:12]}…; requalify on the "
                     f"candidate commit")))
         ts = _parse_iso(record.get("timestamp"))
-        if freeze_dt is not None and ts is not None and ts < freeze_dt:
-            findings.append(finding(
-                "stale_evidence", SEV_INCOMPLETE, "qualification", ref=rid,
-                message=(
-                    f"evidence for {rid} predates the evidence freeze "
-                    f"({plan.get('evidence_freeze_after')})")))
+        if freeze_dt is not None:
+            if ts is None:
+                findings.append(finding(
+                    "missing_evidence_timestamp", SEV_INCOMPLETE,
+                    "qualification", ref=rid,
+                    message=(
+                        f"evidence for {rid} carries no timestamp while an "
+                        f"evidence freeze is configured; staleness cannot "
+                        f"be ruled out")))
+            elif ts < freeze_dt:
+                findings.append(finding(
+                    "stale_evidence", SEV_INCOMPLETE, "qualification",
+                    ref=rid,
+                    message=(
+                        f"evidence for {rid} predates the evidence freeze "
+                        f"({plan.get('evidence_freeze_after')})")))
 
     # --- distribution hashes -------------------------------------------------
     approved = plan.get("approved_distribution", {})
@@ -669,50 +825,78 @@ def validate_evidence(plan: dict, observed: dict, evidence_dir=None,
     # --- sealed artifacts (SHA256SUMS integrity) -------------------------------
     sealed = observed.get("sealed_sums") or {}
     ed = Path(evidence_dir) if evidence_dir else None
-    if sealed:
-        if ed is None:
+    if sealed and ed is None:
+        findings.append(finding(
+            "sealed_unverified", SEV_INCOMPLETE, "qualification",
+            message="sealed sums recorded but no evidence directory was "
+                    "provided; sealed artifacts cannot be verified"))
+    if ed is not None:
+        # SHA256SUMS existence and integrity are always checked when an
+        # evidence directory is provided, even if sealed_sums is absent.
+        sums_path = ed / "SHA256SUMS"
+        if not sums_path.is_file():
             findings.append(finding(
-                "sealed_unverified", SEV_INCOMPLETE, "qualification",
-                message="sealed sums recorded but no evidence directory was "
-                        "provided; sealed artifacts cannot be verified"))
+                "sha256sums_missing", SEV_INCOMPLETE, "qualification",
+                message="evidence directory provided but SHA256SUMS is "
+                        "missing; sealed integrity cannot be verified"))
         else:
-            sums_path = ed / "SHA256SUMS"
-            if sums_path.is_file():
-                for line in sums_path.read_text(
-                        encoding="utf-8").splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    parts = line.split()
-                    if len(parts) < 2:
-                        continue
-                    listed_hash, relpath = parts[0], parts[-1].lstrip("*")
-                    if relpath in sealed and sealed[relpath] != listed_hash:
-                        findings.append(finding(
-                            "changed_report_bytes", SEV_FAIL,
-                            "qualification", ref=relpath,
-                            message="SHA256SUMS file disagrees with the "
-                                    "sealed sums recorded in the evidence"))
-                    target = ed / relpath
-                    if target.is_file() and sha256_file(target) != listed_hash:
-                        findings.append(finding(
-                            "changed_report_bytes", SEV_FAIL,
-                            "qualification", ref=relpath,
-                            message="report bytes differ from the sealed "
-                                    "SHA256SUMS entry"))
-            for relpath, expected in sorted(sealed.items()):
-                target = ed / relpath
+            for line in sums_path.read_text(
+                    encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                parts = line.split()
+                if len(parts) < 2:
+                    findings.append(finding(
+                        "sha256sums_malformed", SEV_FAIL, "qualification",
+                        message=f"malformed SHA256SUMS line: {line!r}"))
+                    continue
+                listed_hash, relpath = parts[0], parts[-1].lstrip("*")
+                target = _safe_evidence_path(ed, relpath)
+                if target is None:
+                    findings.append(finding(
+                        "unsafe_evidence_path", SEV_FAIL, "qualification",
+                        ref=str(relpath),
+                        message="SHA256SUMS entry escapes the evidence "
+                                "directory; refusing to read it"))
+                    continue
+                if relpath in sealed and sealed[relpath] != listed_hash:
+                    findings.append(finding(
+                        "changed_report_bytes", SEV_FAIL,
+                        "qualification", ref=str(relpath),
+                        message="SHA256SUMS file disagrees with the sealed "
+                                "sums recorded in the evidence"))
                 if not target.is_file():
                     findings.append(finding(
                         "sealed_integrity_failed", SEV_FAIL,
-                        "qualification", ref=relpath,
-                        message="sealed evidence file is missing"))
-                elif sha256_file(target) != expected:
+                        "qualification", ref=str(relpath),
+                        message="file listed in SHA256SUMS is missing"))
+                elif sha256_file(target) != listed_hash:
                     findings.append(finding(
                         "changed_report_bytes", SEV_FAIL, "qualification",
-                        ref=relpath,
+                        ref=str(relpath),
                         message="report bytes differ from the sealed "
                                 "SHA256SUMS entry"))
+        for relpath, expected in sorted(sealed.items()):
+            target = _safe_evidence_path(ed, relpath)
+            if target is None:
+                findings.append(finding(
+                    "unsafe_evidence_path", SEV_FAIL, "qualification",
+                    ref=str(relpath),
+                    message="sealed sums entry escapes the evidence "
+                            "directory; refusing to read it"))
+                continue
+            if not target.is_file():
+                findings.append(finding(
+                    "sealed_integrity_failed", SEV_FAIL, "qualification",
+                    ref=str(relpath),
+                    message="sealed evidence file is missing"))
+            elif sha256_file(target) != expected:
+                findings.append(finding(
+                    "changed_report_bytes", SEV_FAIL, "qualification",
+                    ref=str(relpath),
+                    message="report bytes differ from the sealed "
+                            "SHA256SUMS entry"))
         for record in records:
             evidence_file = record.get("evidence_file")
             if not evidence_file:
@@ -731,20 +915,28 @@ def validate_evidence(plan: dict, observed: dict, evidence_dir=None,
                     message="record hash differs from the sealed sum"))
 
     # --- required CI jobs ------------------------------------------------------
-    ci_status = {
-        str(job.get("name")): job.get("status")
-        for job in observed.get("ci_jobs", [])
-    }
+    ci_statuses: dict[str, list] = {}
+    for job in observed.get("ci_jobs", []):
+        ci_statuses.setdefault(str(job.get("name")), []).append(
+            job.get("status"))
+    for name in sorted(ci_statuses):
+        if len(ci_statuses[name]) > 1:
+            findings.append(finding(
+                "duplicate_ci_job", SEV_FAIL, "remote_ci", ref=name,
+                message=(f"CI job {name} was observed "
+                         f"{len(ci_statuses[name])} times; a later result "
+                         f"cannot overwrite an earlier one")))
     for job in plan.get("required_ci_jobs", []):
-        if job not in ci_status:
+        statuses = ci_statuses.get(job)
+        if statuses is None:
             findings.append(finding(
                 "missing_ci_shard", SEV_INCOMPLETE, "remote_ci", ref=job,
                 message=f"required CI job {job} has no observed result"))
-        elif ci_status[job] != "success":
+        elif any(status != "success" for status in statuses):
             findings.append(finding(
                 "ci_job_not_green", SEV_FAIL, "remote_ci", ref=job,
                 message=f"required CI job {job} finished with status "
-                        f"{ci_status[job]!r}"))
+                        f"{statuses!r}"))
 
     # --- cleanup -----------------------------------------------------------------
     if plan.get("require_cleanup"):
@@ -787,18 +979,21 @@ def validate_evidence(plan: dict, observed: dict, evidence_dir=None,
             "post_publication",
             message="post-publication verification was not performed"))
 
-    return _evidence_report(plan, findings, published)
+    return _evidence_report(plan, findings, published, assessed=assessed)
 
 
-def _stage_verdicts(findings: list[dict], published: dict | None) -> dict:
+def _stage_verdicts(findings: list[dict], published: dict | None,
+                    assessed: set[str]) -> dict:
     stages = {}
     for stage in STAGES:
         stage_findings = [f for f in findings if f["stage"] == stage]
         if not stage_findings:
-            if stage == "post_publication" and published is None:
-                stages[stage] = VERDICT_NOT_ASSESSED
-            else:
+            # Stages that were never exercised are NOT_ASSESSED, never PASS.
+            if stage in assessed or (stage == "post_publication"
+                                     and published is not None):
                 stages[stage] = VERDICT_PASS
+            else:
+                stages[stage] = VERDICT_NOT_ASSESSED
             continue
         severities = {f["severity"] for f in stage_findings}
         if SEV_FAIL in severities:
@@ -813,21 +1008,30 @@ def _stage_verdicts(findings: list[dict], published: dict | None) -> dict:
 
 
 def _evidence_report(plan: dict, findings: list[dict],
-                     published: dict | None) -> dict:
+                     published: dict | None, assessed: set[str]) -> dict:
     ordered = sorted(
         findings, key=lambda f: (f["stage"], f["code"], str(f["ref"])))
+    # Deduplicate identical findings raised by overlapping checks.
+    unique: list[dict] = []
+    seen: set[tuple] = set()
+    for f in ordered:
+        key = (f["code"], str(f["ref"]), f["message"])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(f)
     return {
-        "verdict": _verdict_from_findings(ordered),
-        "stage_verdicts": _stage_verdicts(ordered, published),
-        "findings": ordered,
+        "verdict": _verdict_from_findings(unique),
+        "stage_verdicts": _stage_verdicts(unique, published, assessed),
+        "findings": unique,
         "exceptions": plan.get("exceptions", []),
         "counts": {
-            "fail": sum(1 for f in ordered if f["severity"] == SEV_FAIL),
+            "fail": sum(1 for f in unique if f["severity"] == SEV_FAIL),
             "incomplete": sum(
-                1 for f in ordered if f["severity"] == SEV_INCOMPLETE),
+                1 for f in unique if f["severity"] == SEV_INCOMPLETE),
             "exception": sum(
-                1 for f in ordered if f["severity"] == SEV_EXCEPTION),
-            "info": sum(1 for f in ordered if f["severity"] == SEV_INFO),
+                1 for f in unique if f["severity"] == SEV_EXCEPTION),
+            "info": sum(1 for f in unique if f["severity"] == SEV_INFO),
         },
     }
 
@@ -855,16 +1059,16 @@ def _refusal_report(code: str, message: str, findings: list[dict]) -> dict:
 
 
 def promote_dry_run(manifest: dict, dist, dest, plan: dict, observed: dict,
-                    evidence_dir=None, approval: dict | None = None) -> dict:
+                    evidence_dir=None, approval: dict | None = None,
+                    frozen_base=None) -> dict:
     """Rehearse promotion into a disposable local directory.
 
     Every check runs BEFORE any write.  Refusals leave the destination
     untouched.  PyPI and GitHub are never contacted.
     """
-    dist = Path(dist).resolve()
-    dest = Path(dest)
-
-    # 1. Destination sanity: local directory only, disjoint from dist.
+    # 1. Destination sanity: local directory only.  Both paths are resolved
+    #    before the disjointness check so symlink aliases of dist cannot slip
+    #    through.
     dest_text = str(dest)
     if ("://" in dest_text
             or dest_text.startswith(("pypi:", "git+", "http:", "https:",
@@ -875,6 +1079,8 @@ def promote_dry_run(manifest: dict, dist, dest, plan: dict, observed: dict,
             "publication is never exercised by the dry run",
             [finding("invalid_destination", SEV_FAIL, "approval",
                      message=dest_text)])
+    dist = Path(dist).resolve()
+    dest = Path(dest).resolve()
     if dest == dist or dest in dist.parents or dist in dest.parents:
         return _refusal_report(
             "invalid_destination",
@@ -900,13 +1106,52 @@ def promote_dry_run(manifest: dict, dist, dest, plan: dict, observed: dict,
             [finding("incomplete_plan", SEV_FAIL, "qualification",
                      message="plan/observed evidence not supplied")])
     evidence_report = validate_evidence(plan, observed,
-                                        evidence_dir=evidence_dir)
+                                        evidence_dir=evidence_dir,
+                                        frozen_base=frozen_base)
     if evidence_report["verdict"] in (VERDICT_FAIL, VERDICT_INCOMPLETE):
         return _refusal_report(
             "incomplete_plan",
             "promotion refused: evidence reconciliation verdict is "
             f"{evidence_report['verdict']}",
             evidence_report["findings"])
+
+    # 3b. Manifest <-> plan binding: the manifest must record the planned
+    #     commit and the plan's approved distribution hashes.
+    approved = plan.get("approved_distribution", {})
+    manifest_artifacts = manifest.get("artifacts", [])
+    manifest_wheel = next(
+        (a for a in manifest_artifacts if a.get("kind") == "wheel"), None)
+    manifest_sdist = next(
+        (a for a in manifest_artifacts if a.get("kind") == "sdist"), None)
+    binding_findings: list[dict] = []
+    if manifest.get("commit") != plan.get("candidate_commit"):
+        binding_findings.append(finding(
+            "manifest_plan_commit_mismatch", SEV_FAIL, "qualification",
+            message=(
+                f"manifest commit "
+                f"{str(manifest.get('commit'))[:12]}… differs from the "
+                f"planned candidate commit "
+                f"{str(plan.get('candidate_commit'))[:12]}…")))
+    if (manifest_wheel is None
+            or manifest_wheel.get("sha256") != approved.get("wheel_sha256")):
+        binding_findings.append(finding(
+            "manifest_plan_distribution_mismatch", SEV_FAIL,
+            "qualification",
+            message="manifest wheel hash is not the plan's approved wheel "
+                    "hash"))
+    if (manifest_sdist is None
+            or manifest_sdist.get("sha256") != approved.get("sdist_sha256")):
+        binding_findings.append(finding(
+            "manifest_plan_distribution_mismatch", SEV_FAIL,
+            "qualification",
+            message="manifest sdist hash is not the plan's approved sdist "
+                    "hash"))
+    if binding_findings:
+        return _refusal_report(
+            "manifest_plan_mismatch",
+            "promotion refused: the manifest is not bound to the frozen "
+            "plan",
+            binding_findings)
 
     # 4. Exact bytes: manifest verification incl. independent sdist check.
     manifest_report = verify_manifest(manifest, dist)
@@ -919,7 +1164,15 @@ def promote_dry_run(manifest: dict, dist, dest, plan: dict, observed: dict,
 
     # 5. Stage, then promote atomically.
     artifacts = [a for a in manifest["artifacts"]
-                 if a["kind"] in ("wheel", "sdist", "sbom", "signature")]
+                 if a.get("kind") in ("wheel", "sdist", "sbom", "signature")]
+    for artifact in artifacts:
+        if not _is_plain_basename(artifact.get("name")):
+            return _refusal_report(
+                "unsafe_artifact",
+                "promotion refused: artifact name is not a plain basename",
+                [finding("unsafe_artifact_name", SEV_FAIL, "local_readiness",
+                         ref=str(artifact.get("name")),
+                         message="refusing to promote a non-basename path")])
     staging = dest.parent / f".wp9628-staging-{os.getpid()}"
     transaction: dict = {"dest": str(dest), "moved": [], "created_dest": False}
     moved_any = False
@@ -949,12 +1202,13 @@ def promote_dry_run(manifest: dict, dist, dest, plan: dict, observed: dict,
             json.dumps(manifest, indent=2, sort_keys=True) + "\n",
             encoding="utf-8")
 
-        if dest.exists() and any(dest.iterdir()):
+        dest_existed_before = dest.exists()
+        if dest_existed_before and any(dest.iterdir()):
             raise _PromotionRefused(
                 "destination_not_empty",
                 f"refusing to overwrite non-empty destination: {dest}", [])
         dest.mkdir(parents=True, exist_ok=True)
-        transaction["created_dest"] = True
+        transaction["created_dest"] = not dest_existed_before
 
         for staged_file in sorted(staging.iterdir()):
             if staged_file.name == "transaction.json":
@@ -1029,34 +1283,59 @@ def promote_dry_run(manifest: dict, dist, dest, plan: dict, observed: dict,
 
 
 def promote_recover(staging) -> dict:
-    """Roll back an interrupted dry run: remove moved files and staging."""
+    """Roll back an interrupted dry run: remove moved files and staging.
+
+    Files are only unlinked when the transaction records an explicit dest
+    and every moved path resolves strictly inside that dest.  Anything
+    else is skipped (and reported), never unlinked.
+    """
     staging = Path(staging)
     if not staging.is_dir():
         raise ValidatorError(f"staging directory not found: {staging}")
     transaction_path = staging / "transaction.json"
     rolled_back: list[str] = []
+    skipped: list[str] = []
+    note = ""
     if transaction_path.is_file():
         try:
             transaction = json.loads(
                 transaction_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
             transaction = {}
-        dest = Path(transaction.get("dest", ""))
-        for name in transaction.get("moved", []):
-            target = dest / name
-            if target.is_file():
-                target.unlink()
-                rolled_back.append(name)
-        if transaction.get("created_dest"):
-            try:
-                dest.rmdir()
-            except OSError:
-                pass
+        dest_text = str(transaction.get("dest") or "")
+        if not dest_text:
+            note = ("transaction log carries no explicit dest; refusing to "
+                    "roll back files")
+        else:
+            dest = Path(dest_text).resolve()
+            dest_resolved = dest.resolve()
+            for name in transaction.get("moved", []):
+                name = str(name)
+                if not _is_plain_basename(name):
+                    skipped.append(name)
+                    continue
+                target = dest / name
+                if not _inside(dest_resolved, target):
+                    skipped.append(name)
+                    continue
+                if target.is_file() and not target.is_symlink():
+                    target.unlink()
+                    rolled_back.append(name)
+                elif target.is_symlink():
+                    skipped.append(name)
+            if transaction.get("created_dest"):
+                try:
+                    if dest.is_dir() and not any(dest.iterdir()):
+                        dest.rmdir()
+                except OSError:
+                    pass
     shutil.rmtree(staging, ignore_errors=True)
     return {
         "verdict": VERDICT_PASS,
         "staging_removed": str(staging),
         "rolled_back": rolled_back,
+        "skipped": skipped,
+        "note": note,
     }
 
 
@@ -1130,7 +1409,8 @@ def _cmd_promote_dry_run(args) -> int:
     approval = load_json(Path(args.approval)) if args.approval else None
     report = promote_dry_run(
         manifest, args.dist, args.dest, plan, observed,
-        evidence_dir=args.evidence_dir, approval=approval)
+        evidence_dir=args.evidence_dir, approval=approval,
+        frozen_base=args.frozen_base)
     print(f"promotion dry-run: {report['verdict']}"
           + (f" ({report['code']})" if report.get("code") else ""))
     if report["verdict"] != VERDICT_PASS:
@@ -1147,6 +1427,10 @@ def _cmd_promote_recover(args) -> int:
     report = promote_recover(args.staging)
     print(f"recovery: removed {report['staging_removed']}; rolled back "
           f"{len(report['rolled_back'])} file(s)")
+    if report.get("skipped"):
+        print(f"  skipped (unsafe): {', '.join(report['skipped'])}")
+    if report.get("note"):
+        print(f"  note: {report['note']}")
     return 0
 
 
@@ -1201,6 +1485,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dry.add_argument("--observed", required=True)
     p_dry.add_argument("--evidence-dir", default=None)
     p_dry.add_argument("--approval", required=True)
+    p_dry.add_argument("--frozen-base", default=None)
     p_dry.add_argument("--json-out", default=None)
     p_dry.set_defaults(func=_cmd_promote_dry_run)
     p_recover = pr_sub.add_parser("recover")
