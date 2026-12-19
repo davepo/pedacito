@@ -166,9 +166,12 @@ def test_inventory_real_repo_pyproject(harness):
 # --------------------------------------------------------------------------- #
 def test_network_guard_blocks_and_records(harness):
     import socket
-    orig_connect = socket.socket.connect
-    orig_create = socket.create_connection
-    orig_gai = socket.getaddrinfo
+    orig = {
+        "connect": socket.socket.connect,
+        "connect_ex": socket.socket.connect_ex,
+        "create_connection": socket.create_connection,
+        "getaddrinfo": socket.getaddrinfo,
+    }
     attempts = harness._install_network_guard()
     try:
         attempts.clear()
@@ -178,13 +181,25 @@ def test_network_guard_blocks_and_records(harness):
         assert len(attempts) == 1
         assert attempts[0][0] == "connect"
         with pytest.raises(OSError):
-            socket.create_connection(("example.invalid", 80))
+            sock.connect_ex(("example.invalid", 80))
         assert len(attempts) == 2
+        assert attempts[1][0] == "connect_ex"
+        with pytest.raises(OSError):
+            socket.create_connection(("example.invalid", 80))
+        assert len(attempts) == 3
     finally:
-        socket.socket.connect = orig_connect
-        socket.create_connection = orig_create
-        socket.getaddrinfo = orig_gai
+        # Restore ALL FOUR patched callables so the guard never leaks into
+        # later tests in the same process.
+        socket.socket.connect = orig["connect"]
+        socket.socket.connect_ex = orig["connect_ex"]
+        socket.create_connection = orig["create_connection"]
+        socket.getaddrinfo = orig["getaddrinfo"]
         attempts.clear()
+    # Post-conditions: every patched callable is back to its original object.
+    assert socket.socket.connect is orig["connect"]
+    assert socket.socket.connect_ex is orig["connect_ex"]
+    assert socket.create_connection is orig["create_connection"]
+    assert socket.getaddrinfo is orig["getaddrinfo"]
 
 
 def test_stub_client_refuses_inference(harness):
@@ -287,3 +302,28 @@ def test_worker_subprocess_smoke(tmp_path):
         assert s["session_recovery"]["wall_p50_ms"] >= 0
         assert s["coordinator_wakeup"]["cold_ms"] >= 0
         assert s["context_assembly_v2"]["op"] == "context_assembly_v2"
+        # Measurement accuracy: full rep counts, no cut-down passes, and the
+        # legacy context path carries its own memory measurement.
+        assert s["index_build_cold"]["reps"] >= 2
+        assert s["session_write"]["reps"] >= 2
+        assert s["context_assembly_legacy"].get("mem", {}).get(
+            "tracemalloc_peak_mib") is not None
+
+
+@pytest.mark.slow
+def test_verify_zero_network_offline_edit():
+    """The guarded workload must exercise the real edit engine offline.
+
+    Environment-aware: skipped when the disposable baseline venv is absent
+    (e.g. CI without the WP-9615 install stage).
+    """
+    venv_python = Path("/tmp/opencode/wp9615-core-venv/bin/python")
+    if not venv_python.exists():
+        pytest.skip("baseline venv not provisioned")
+    harness = _load_harness()
+    result = harness.verify_zero_network(venv_python)
+    assert result["returncode"] == 0, result["stderr_tail"]
+    assert result["attempts"] == []
+    assert result["offline_edit_ok"] is True
+    assert result["offline_edit_content_ok"] is True
+    assert result["zero_network"] is True

@@ -6,6 +6,12 @@ Harness: `scripts/bench_baseline_profile.py` (NEW, this WP). Tests:
 `tests/test_wp9615_baseline_profile.py` (NEW). Machine-readable report:
 `/mnt/hdd/projects/reference/v096-runs/run-001/bench/wp9615_baseline.{json,md}`.
 
+Repair 1 (acceptance gate) applied: offline local edit-engine check added to
+the guarded workload, test monkeypatch-leak fixed, measurement accuracy fixed
+(no pre-warm before timed ops, full rep counts, venv interpreter recorded,
+`--only-binary=:all:`, legacy-path memory measurement, dynamic baseline-diff
+file list), and this document re-synced to the regenerated report.
+
 No file under `pedacito/` was modified. No change to `scripts/ci_preflight.py`,
 `scripts/pre_push_check.py`, `scripts/evidence_validator.py`, `.github/` or
 `main`.
@@ -16,14 +22,14 @@ No file under `pedacito/` was modified. No change to `scripts/ci_preflight.py`,
 |---|---|
 | Baseline artifact | `pedacito-0.9.5-py3-none-any.whl` (published) |
 | Wheel SHA-256 | `1e799d09838d4056159137e5729d95c77370067885f7a6e924c6abf6c585acb0` — **matches the pinned verified hash** |
-| Baseline source revision | `5eb40df` (v0.9.5 release commit; `git describe` → `v0.9.5-7-g…`) |
-| Profiling worktree | `wp-9615` @ `1381e3e` (`v0.9.6-dev` lineage; `5eb40df` is an ancestor) |
+| Baseline source revision | `5eb40df` (v0.9.5 release commit) |
+| Profiling worktree | `wp-9615` (v0.9.6-dev lineage; `5eb40df` is an ancestor; regeneration run recorded HEAD `4b0aaa7`) |
 | Worktree `pedacito/` state | clean (`git status --porcelain -- pedacito/` empty) |
-| Delta vs baseline | `pedacito/fileio.py` (+9/−…) and `pedacito/memory.py` differ between `5eb40df` and `1381e3e` |
+| Delta vs baseline | `git diff --name-only 5eb40df..HEAD -- pedacito/` → `pedacito/fileio.py`, `pedacito/memory.py` (derived dynamically by the harness) |
 
-Because the dev tree already carries committed changes vs `5eb40df`, the
-profiled code is the **published wheel itself**, installed into a disposable
-venv — the worker asserts `pedacito.__file__` resolves inside the venv's
+Because the dev tree carries committed changes vs `5eb40df`, the profiled code
+is the **published wheel itself**, installed into a disposable venv — the
+worker asserts `pedacito.__file__` resolves inside the venv's
 `site-packages`, never a checkout.
 
 ## 2. Hardware & baseline identity
@@ -34,8 +40,8 @@ venv — the worker asserts `pedacito.__file__` resolves inside the venv's
 | RAM | 47,268 MiB |
 | OS / kernel | Linux x86_64, `7.3.8-1-cachyos` |
 | Harness interpreter | Python 3.14.10 (stdlib only) |
-| Baseline venv interpreter | Python 3.12.12 (`/tmp/opencode/wp9615-core-venv`) |
-| Load average at run | 0.40 / 0.21 / 0.20 |
+| Baseline venv interpreter | Python **3.12.12** (`/tmp/opencode/wp9615-core-venv`; recorded from the venv interpreter itself) |
+| Load average at run | 0.40 / 0.21 / 0.20 (first run) |
 | Disk | local ext4 (`/tmp/opencode` fixtures) |
 
 ## 3. Dependency & asset inventory (criterion 1)
@@ -70,63 +76,79 @@ after specifier normalization (harness `inventory` stage, exit 0).
 ## 4. Clean offline core install (criterion 2)
 
 Disposable venv `/tmp/opencode/wp9615-core-venv`, created with Python 3.12.12
-and installed with `pip install --no-index --find-links=/tmp/opencode/wp9615-wheelhouse`:
+and installed with
+`pip install --no-index --find-links=/tmp/opencode/wp9615-wheelhouse --only-binary=:all:`:
 
-* **Result: rc=0, 15 packages installed, fully offline.** No sdist build, no
+* **Result: rc=0. 14 packages listed in the install record (the 5 declared
+  core deps + their transitive closure + pedacito itself: certifi,
+  charset_normalizer, idna, iniconfig, packaging, pedacito-0.9.5, pluggy,
+  pygments, pytest, requests, ruff, tree-sitter, tree-sitter-language-pack,
+  urllib3) plus the pip bundled by `ensurepip` = 15 total in the venv.**
+  Fully offline; `--only-binary=:all:` refused any sdist, so there is no
   `Building wheel`/`setup.py` step → **no compiler invoked**. Node.js exists
   on the host but is not required or used by anything in the install or core
   runtime (recorded as `host_tools_present_but_unused`).
 * **Network-free boundary (documented):** the only network step of the whole
   harness is a one-time wheelhouse provisioning (`pip download` of the wheel +
-  its declared deps, binary-only, from PyPI). The definitive run below reused
-  the completed cache (`method: cache-complete (no network)`,
+  its declared deps, binary-only, from PyPI). The regeneration run below
+  reused the completed cache (`method: cache-complete (no network)`,
   `network_used: false`); everything after provisioning is `--no-index`.
 * **Cold imports (median of 5 fresh interpreters, neutral cwd):**
-  `import pedacito` **0.089 ms** (budget 250 ms ✓), `import pedacito.cli`
-  **9.06 ms**, `pedacito --version` cold start **74.7 ms** (budget 300 ms ✓).
+  `import pedacito` **0.087 ms** (budget 250 ms ✓), `import pedacito.cli`
+  **9.15 ms**, `pedacito --version` cold start **75.7 ms** (budget 300 ms ✓).
   Import resolves to the venv's `site-packages` (the wheel), asserted.
-* **Zero external network requests:** a socket-guarded workload
-  (`connect`/`connect_ex`/`create_connection`/`getaddrinfo` all trapped) ran
-  index build + search + session store against the installed wheel:
-  **0 attempts, rc=0**. The profiling worker runs under the same guard for
-  its entire run: **0 attempts** recorded in the final report.
+* **Zero external network requests + offline local edit check:** a
+  socket-guarded workload (`connect`/`connect_ex`/`create_connection`/
+  `getaddrinfo` all trapped) ran, against the installed wheel: index build +
+  search, session store create/append/get, **and Pedacito's real edit engine
+  (`pedacito.edits.apply_edits`) on a disposable file** — the exact-anchoring
+  edit was applied and the post-edit content asserted (`edit_ok: true`,
+  `edit_content_ok: true`: replacement present, original gone, unrelated
+  function intact). **0 network attempts, rc=0.** The profiling worker runs
+  under the same guard for its entire run: **0 attempts** recorded in the
+  final report.
 
 ## 5. Baseline timings (criterion 3 & 4)
 
 Synthetic deterministic fixtures (harness-generated, reproducible):
 **small** = 25 files / 59,870 chars, **large** = 400 files / 963,770 chars.
 Conversations: 92-message assembly fixture, 182-message compaction fixture,
-300-turn session fixture. Timing pass (7 reps, no tracer) is separate from the
-memory pass (tracemalloc, 2 reps) so wall/CPU numbers stay clean. Cold =
-first call in a fresh worker; warm = remaining reps. **Inference, network and
-model loading are excluded by construction**: a stub client that raises on any
-use (0 calls), socket guard (0 attempts), no model ever loaded — the harness
-measures CPU/memory/wall time of the Python core only.
+300-turn session fixture. **Measurement protocol (repair 1):** every timed op
+runs **7 reps with no pre-warm call outside the timing pass** — sample 0 is a
+true cold first run (lazy caches unbuilt, first store/schema creation),
+samples 1–6 are warm; `wall_p50_ms`/`wall_p95_ms` are computed over the 6
+warm samples. Op metadata (compaction reclaim, session id, estimated token
+count) is read from captured results of the measured calls, never from a
+separate priming call. The memory pass (tracemalloc, 2 reps) is separate so
+wall/CPU numbers stay clean. **Inference, network and model loading are
+excluded by construction**: a stub client that raises on any use (0 calls),
+socket guard (0 attempts), no model ever loaded — the harness measures
+CPU/memory/wall time of the Python core only.
 
 | Size | Operation | Cold ms | Warm p50 ms | Warm p95 ms | CPU p95 ms | Peak MiB |
 |---|---|---:|---:|---:|---:|---:|
-| small | index_build (cold) | 73.6 | 69.3 | 69.3 | 69.1 | 0.78 |
-| small | index_load (warm) | 0.47 | 0.40 | 0.42 | 0.42 | 0.02 |
-| small | retrieval_bm25 (4-query batch) | 0.36 | 0.26 | 0.27 | 0.27 | 0.04 |
-| small | retrieval_fts (4-query batch) | 1.24 | 1.17 | 1.18 | 1.18 | 0.03 |
-| small | token_count (59.9 KB corpus) | 0.003 | 0.002 | 0.002 | 0.002 | ~0 |
-| small | context_assembly (v2 budget) | 0.86 | 0.70 | 0.72 | 0.72 | 0.05 |
-| small | context_assembly (legacy path) | 0.02 | 0.02 | 0.02 | 0.02 | — |
-| small | coordinator_wakeup | 0.04 | 0.005 | 0.01 | 0.01 | ~0 |
-| small | compaction (fold_middle) | 0.34 | 0.29 | 0.30 | 0.29 | 0.05 |
-| small | session_write (300 turns) | 48.9 | 48.2 | 48.2 | 48.1 | 0.03 |
-| small | session_recovery (300 turns) | 1.98 | 1.85 | 1.88 | 1.87 | 0.02 |
-| large | index_build (cold) | 1196.1 | 1185.7 | 1185.7 | 1182.6 | 10.7 |
-| large | index_load (warm) | 1.34 | 1.10 | 1.12 | 1.12 | 0.36 |
-| large | retrieval_bm25 (4-query batch) | 5.25 | 5.12 | 17.5 | 17.5 | 1.26 |
-| large | retrieval_fts (4-query batch) | 7.46 | 7.16 | 7.32 | 7.29 | 0.03 |
-| large | token_count (963.8 KB corpus) | 0.02 | 0.02 | 0.02 | 0.02 | ~0 |
-| large | context_assembly (v2 budget) | 0.76 | 0.70 | 0.71 | 0.71 | 0.05 |
-| large | context_assembly (legacy path) | 0.02 | 0.02 | 0.02 | 0.02 | — |
-| large | coordinator_wakeup | 0.03 | 0.005 | 0.01 | 0.01 | ~0 |
-| large | compaction (fold_middle) | 0.30 | 0.28 | 0.29 | 0.29 | 0.05 |
-| large | session_write (300 turns) | 49.4 | 49.1 | 49.1 | 48.9 | 0.03 |
-| large | session_recovery (300 turns) | 1.90 | 1.83 | 1.85 | 1.84 | 0.02 |
+| small | index_build (cold) | 62.591 | 71.635 | 76.037 | 75.788 | 0.78 |
+| small | index_load (warm) | 0.577 | 0.395 | 0.426 | 0.426 | 0.02 |
+| small | retrieval_bm25 (4-query batch) | 0.393 | 0.264 | 0.279 | 0.275 | 0.04 |
+| small | retrieval_fts (4-query batch) | 1.244 | 0.970 | 0.990 | 0.987 | 0.03 |
+| small | token_count (59.8 KB corpus) | 0.006 | 0.002 | 0.002 | 0.002 | ~0 |
+| small | context_assembly (v2 budget) | 0.879 | 0.710 | 0.729 | 0.727 | 0.05 |
+| small | context_assembly (legacy path) | 0.021 | 0.018 | 0.018 | 0.018 | 0.003 |
+| small | coordinator_wakeup | 0.036 | 0.006 | 0.010 | 0.010 | 0.002 |
+| small | compaction (fold_middle) | 3.007 | 0.291 | 0.317 | 0.317 | 0.047 |
+| small | session_write (300 turns) | 48.430 | 49.837 | 51.851 | 51.653 | 0.031 |
+| small | session_recovery (300 turns) | 3.008 | 2.632 | 2.693 | 2.681 | 0.025 |
+| large | index_build (cold) | 1122.316 | 1230.156 | 1237.022 | 1233.487 | 10.754 |
+| large | index_load (warm) | 1.302 | 1.068 | 1.131 | 1.128 | 0.363 |
+| large | retrieval_bm25 (4-query batch) | 5.376 | 5.106 | 5.117 | 5.105 | 1.258 |
+| large | retrieval_fts (4-query batch) | 4.496 | 4.203 | 4.246 | 4.231 | 0.034 |
+| large | token_count (963.8 KB corpus) | 0.025 | 0.022 | 0.022 | 0.022 | ~0 |
+| large | context_assembly (v2 budget) | 0.772 | 0.706 | 0.717 | 0.716 | 0.054 |
+| large | context_assembly (legacy path) | 0.021 | 0.017 | 0.018 | 0.018 | 0.003 |
+| large | coordinator_wakeup | 0.030 | 0.005 | 0.008 | 0.008 | 0.002 |
+| large | compaction (fold_middle) | 0.358 | 0.291 | 0.303 | 0.303 | 0.047 |
+| large | session_write (300 turns) | 47.940 | 50.320 | 52.694 | 52.504 | 0.031 |
+| large | session_recovery (300 turns) | 3.093 | 2.655 | 2.773 | 2.761 | 0.025 |
 
 Supporting facts:
 
@@ -134,61 +156,73 @@ Supporting facts:
   reclaimed **40,834 of 43,682 tokens (93.5%)**, 182 → 12 messages, and the
   stable prefix hash was **preserved** (`prefix_preserved: true`) — the
   KV-prefix invariant holds through compaction. Deterministic digest path
-  (no summary model involved).
+  (no summary model involved). The ~3.0 ms small-fixture cold sample is the
+  lazy `pedacito.fold` module import on first compaction; warm is 0.291 ms.
 * **Long-session recovery (criterion 4):** reopen + `get_session` + FTS search
-  + turn search on a 300-turn session costs **~1.85 ms p95**; writing 300 turns
-  costs ~49 ms (~0.16 ms/turn, SQLite WAL, one transaction per turn).
-* **BM25 lazy build** after warm load: 7.3 ms (small) / 170.7 ms (large) —
-  one-time per process; FTS5 path avoids it entirely.
-* **perf_budget.json cross-checks — all pass:** `cold_import_pedacito_ms`
-  0.089 ≤ 250; `cold_import_cli_ms` 74.7 ≤ 300; `index_fts_query_ms` 1.2
-  (small) / 7.3 (large) ≤ 50; `session_fts_search_ms` 1.9 ≤ 100;
-  `index_fixture_50_files_ms` ≈ 147 (25-file build scaled ×2) ≤ 750.
+  + turn search on a 300-turn session costs **2.693 ms (small) / 2.773 ms
+  (large) p95**, cold 3.0 ms. Writing 300 turns costs ~50–53 ms p95
+  (~0.17 ms/turn, SQLite WAL, one transaction per turn). Recovery runs after
+  the write pass, so the store already holds several 300-turn sessions — a
+  realistic (slightly conservative) restart condition.
+* **BM25 lazy build** after warm load: 7.5 ms (small) / 164.1 ms (large) —
+  one-time per process; the FTS5 path avoids it entirely. With the repair-1
+  protocol (no pre-warm, 7 true samples) the earlier large-repo BM25 p95
+  variance disappeared (p50 5.106 ≈ p95 5.117 ms): the old 17.5 ms outlier
+  was a pre-warm/ordering artifact, not a stable bottleneck.
+* **perf_budget.json cross-checks — all 7 pass:** `cold_import_pedacito_ms`
+  0.087 ≤ 250; `cold_import_cli_ms` 75.654 ≤ 300; `index_fts_query_ms` 0.99
+  (small) / 4.246 (large) ≤ 50; `session_fts_search_ms` 2.693 / 2.773 ≤ 100;
+  `index_fixture_50_files_ms` ≈ 125.2 (62.591 ms on 25 files scaled ×2) ≤ 750.
 
 ### Ranked bottlenecks (evidence for WP-9602)
 
-| # | Size | Operation | p95 ms | Share of measured | Peak MiB |
-|---:|---|---|---:|---:|---:|
-| 1 | large | index_build (cold, one-time) | 1185.7 | 93.8% | 10.7 |
-| 2 | small | index_build (cold, one-time) | 69.3 | 59.1% | 0.8 |
-| 3 | small | session_write (300 turns) | 48.2 | 37.3% | 0.03 |
-| 4 | large | session_write (300 turns) | 49.1 | 3.8% | 0.03 |
-| 5 | large | retrieval_bm25 batch | 17.5 | 1.4% | 1.3 |
-| 6 | large | retrieval_fts batch | 7.3 | 0.6% | 0.03 |
-| 7 | small | session_recovery | 1.9 | 1.4% | 0.02 |
-| 8 | large | session_recovery | 1.8 | 0.1% | 0.02 |
+Values match `wp9615_baseline.json` `bottlenecks[]` exactly (descending p95).
+
+| # | Size | Operation | p50 ms | p95 ms | Cold ms | Share of measured | Peak MiB |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 1 | large | index_build | 1230.156 | 1237.022 | 1122.316 | 94.86% | 10.754 |
+| 2 | small | index_build | 71.635 | 76.037 | 62.591 | 57.02% | 0.779 |
+| 3 | large | session_write | 50.320 | 52.694 | 47.940 | 4.04% | 0.031 |
+| 4 | small | session_write | 49.837 | 51.851 | 48.430 | 38.88% | 0.031 |
+| 5 | large | retrieval_bm25 | 5.106 | 5.117 | 5.376 | 0.39% | 1.258 |
+| 6 | large | retrieval_fts | 4.203 | 4.246 | 4.496 | 0.33% | 0.034 |
+| 7 | large | session_recovery | 2.655 | 2.773 | 3.093 | 0.21% | 0.025 |
+| 8 | small | session_recovery | 2.632 | 2.693 | 3.008 | 2.02% | 0.025 |
 
 **Verdict (roadmap acceptance rule: retain Python absent a measurable
-problem).** Every per-step harness path is sub-millisecond to single-digit
-milliseconds — coordinator wake-up (~0.01 ms), context assembly (~0.7 ms),
-token counting (~0.02 ms on ~1 MB), compaction (~0.3 ms), session recovery
-(~1.9 ms). These are orders of magnitude below one local-model inference
-(hundreds of ms to seconds), so inference dominates end-to-end time and there
-is **no measurable Python-side problem that would justify native
-acceleration**. The only size-scaling item is the one-time cold index build
-(~3 ms/file, 1.19 s at 400 files, 10.7 MiB peak); it is amortized by
-`Index.load` (1.1 ms warm) and incremental refresh, so it is a candidate to
-*watch*, not to rewrite. BM25 large-repo p95 shows sampling variance
-(p50 5.1 → p95 17.5 ms over 7 reps) — worth re-sampling with more reps before
-any conclusion. **Retention of the Python core is the evidence-backed result.**
+problem).** Every per-step harness path is sub-millisecond to
+single-digit-milliseconds — coordinator wake-up (0.008–0.010 ms p95), context
+assembly (~0.72 ms), token counting (0.022 ms on ~1 MB), compaction
+(0.30–0.32 ms), session recovery (2.7 ms). These are orders of magnitude
+below one local-model inference (hundreds of ms to seconds), so inference
+dominates end-to-end time and there is **no measurable Python-side problem
+that would justify native acceleration**. The only size-scaling item is the
+one-time cold index build (~3 ms/file; 1,237 ms p95 at 400 files, 10.754 MiB
+peak); it is amortized by `Index.load` (1.1 ms warm) and incremental refresh,
+so it is a candidate to *watch*, not to rewrite. **Retention of the Python
+core is the evidence-backed result.**
 
 ## 6. Exact commands and exit codes
 
 ```bash
-# Definitive run (this report's numbers): inventory + offline install check +
-# profile + report. Exit code 0.
+# Definitive run (this report's numbers, repair-1 regeneration): inventory +
+# offline install check (incl. offline edit-engine check) + profile + report.
+# Exit code 0.
 python3 scripts/bench_baseline_profile.py all
 #   -> /tmp/opencode/wp9615-out/wp9615_baseline.{json,md}
 #   -> /mnt/hdd/projects/reference/v096-runs/run-001/bench/wp9615_baseline.{json,md}
 
-# One-time wheelhouse provisioning (the only network step; the definitive run
-# above used the completed cache and made zero network requests):
+# One-time wheelhouse provisioning (the only network step; the runs above used
+# the completed cache and made zero network requests):
 python3 -m pip download "pedacito @ file:///tmp/opencode/v095-published/pedacito-0.9.5-py3-none-any.whl" \
     --dest /tmp/opencode/wp9615-wheelhouse --only-binary=:all: \
     --python-version 3.12 --implementation cp
 
-# Targeted tests (AGENTS.md: python -m pytest, targeted only): 14 passed, exit 0.
-/mnt/hdd/projects/pedacito/.venv/bin/python -m pytest tests/test_wp9615_baseline_profile.py -q
+# Targeted tests (AGENTS.md: python -m pytest, targeted only): 15 passed, exit 0.
+/mnt/hdd/projects/pedacito/.venv/bin/python -m pytest tests/test_wp9615_baseline_profile.py -x -q
+
+# Lint contract: exit 0.
+/mnt/hdd/projects/pedacito/.venv/bin/python -m ruff check scripts/bench_baseline_profile.py tests/test_wp9615_baseline_profile.py
 
 # Smoke-scale rerun (fast): exit 0.
 python3 scripts/bench_baseline_profile.py profile --quick
@@ -197,15 +231,21 @@ python3 scripts/bench_baseline_profile.py profile --quick
 Worker provenance in the final report: `pedacito.__file__` =
 `/tmp/opencode/wp9615-core-venv/lib/python3.12/site-packages/pedacito/__init__.py`,
 Python 3.12.12, `network_attempts: []`, `inference_calls: 0`,
-`model_loads: 0`, worker bootstrap 0.17 ms, full profile wall 17.3 s.
+`model_loads: 0`, worker bootstrap 0.171 ms, full profile wall 22.8 s,
+offline edit check `edit_ok: true` / `edit_content_ok: true`.
 
 ## 7. Method notes & residual risks
 
-* **Cold vs warm semantics:** "cold" = first invocation in a fresh interpreter
-  (lazy caches unbuilt); OS page-cache state was not dropped (no root), so
-  file-cache warmth is a shared constant across cold/warm samples. Cold-import
-  numbers use fresh subprocesses (median of 5), matching `perf_budget.json`
-  semantics.
+* **Cold vs warm semantics:** "cold" = first invocation of the op's timing
+  pass (no pre-warm calls anywhere; lazy caches unbuilt, first store/schema
+  creation included for session ops). OS page-cache state was not dropped (no
+  root), so file-cache warmth is a shared constant across cold/warm samples.
+  Cold-import numbers use fresh subprocesses (median of 5), matching
+  `perf_budget.json` semantics.
+* **Recovery/search ordering:** session recovery and retrieval run after the
+  write/build passes, so SQLite stores already contain multiple sessions / a
+  written index — realistic restart conditions, slightly conservative vs a
+  virgin store.
 * **Fixtures are Python-only and AST-heavy.** Mixed-language repos exercise
   the tree-sitter chunker path (`chunker_ts`), which is lazy and outside these
   measurements; a follow-up with a polyglot fixture would close that gap.
@@ -213,7 +253,7 @@ Python 3.12.12, `network_attempts: []`, `inference_calls: 0`,
   (SQLite pages) are only partially reflected — process RSS high-water is
   recorded alongside (`rss_highwater_mib`).
 * **Session numbers are host-disk-bound** (SQLite WAL fsync behavior on this
-  machine); treat ~0.16 ms/turn as this-host evidence, not a universal bound.
+  machine); treat ~0.17 ms/turn as this-host evidence, not a universal bound.
 * **Coordinator wake-up** measures the non-inference scaffold (construct +
   `prepare` budget binding + phase gates + finalize tally). The full `run()`
   loop includes inference by design and is out of scope for this baseline.
@@ -233,9 +273,9 @@ Python 3.12.12, `network_attempts: []`, `inference_calls: 0`,
 
 | Requirement | Evidence |
 |---|---|
-| `pip install pedacito` on Python 3.11+, no Node/toolchains/CDN/cloud | Offline `--no-index` install rc=0 on 3.12.12; binary wheels only; no compiler step (§4) |
+| `pip install pedacito` on Python 3.11+, no Node/toolchains/CDN/cloud | Offline `--no-index --only-binary=:all:` install rc=0 on 3.12.12; binary wheels only; no compiler step (§4) |
 | Runtime assets bundled | 435-entry wheel: locales, starter packs, data JSON, GUI static, share docs (§3) |
-| Optional components isolated + lazy | 12 extras never imported by core; core import 0.089 ms (§3–4) |
-| Cold startup recorded | 0.089 ms package / 9.1 ms cli / 74.7 ms CLI cold start (§4) |
-| Zero external requests / offline operation | Socket-guarded install workload + full profile run: 0 attempts (§4–5) |
+| Optional components isolated + lazy | 12 extras never imported by core; core import 0.087 ms (§3–4) |
+| Cold startup recorded | 0.087 ms package / 9.15 ms cli / 75.7 ms CLI cold start (§4) |
+| Zero external requests / offline operation | Socket-guarded install workload (index + search + session + **real edit engine**) + full profile run: 0 attempts (§4–5) |
 | Prebuilt deps for core installs | tree-sitter + language-pack cp312/abi3 manylinux wheels (§3) |

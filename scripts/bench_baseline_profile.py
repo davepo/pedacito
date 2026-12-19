@@ -383,12 +383,19 @@ def create_core_venv(venv: Path, python_exe: str, wheel_path: Path,
     if proc.returncode != 0:
         raise RuntimeError(f"venv creation failed: {proc.stderr[-500:]}")
     venv_python = venv / "bin" / "python"
+    # Record the interpreter INSIDE the venv, not the outer harness python.
+    ver = _run([str(venv_python), "-c",
+                "import platform; print(platform.python_version())"],
+               timeout=60, cwd=str(venv))
+    venv_python_version = (ver.stdout.strip() if ver.returncode == 0
+                           else platform.python_version())
     env = dict(os.environ,
                PIP_NO_INDEX="1",
                PIP_DISABLE_PIP_VERSION_CHECK="1")
     proc = _run([
         str(venv_python), "-m", "pip", "install",
         "--no-index", "--find-links", str(wheelhouse),
+        "--only-binary=:all:",
         str(wheel_path),
     ], env=env, timeout=600, cwd=str(venv))
     out = (proc.stdout or "") + (proc.stderr or "")
@@ -401,7 +408,7 @@ def create_core_venv(venv: Path, python_exe: str, wheel_path: Path,
             installed.extend(t for t in line.split()[1:] if "-" in t)
     result = {
         "venv": str(venv),
-        "python": platform.python_version(),
+        "python": venv_python_version,
         "install_returncode": proc.returncode,
         "offline": True,
         "no_index": True,
@@ -525,6 +532,25 @@ try:
             sess = store.create_session(title="netcheck", git_branch="x")
             store.append_turn(sess.session_id, "user", "hello")
             report["session_ok"] = store.get_session(sess.session_id) is not None
+        # Offline local edit check: the real edit engine (pedacito.edits) on a
+        # disposable file under the socket guard. Exact anchoring only (no
+        # cfg fuzzy matching), no model involved.
+        from pedacito.edits import _common as edits_common
+        from pedacito.edits.commit_batch import apply_edits
+        target = root / "edit_target.py"
+        target.write_text(
+            "def alpha(x):\n    return x + 1\n\n\n"
+            "def beta(x):\n    return alpha(x) * 2\n",
+            encoding="utf-8")
+        edit = edits_common.Edit(file="edit_target.py",
+                                 search="return x + 1",
+                                 replace="return x + 2")
+        edit_results = apply_edits(root, [edit], cfg=cfg)
+        report["edit_ok"] = bool(edit_results) and bool(edit_results[0].ok)
+        after = target.read_text(encoding="utf-8")
+        report["edit_content_ok"] = ("return x + 2" in after
+                                     and "return x + 1" not in after
+                                     and "return alpha(x) * 2" in after)
 finally:
     report["attempts"] = _ATTEMPTS
     print(json.dumps(report))
@@ -534,13 +560,16 @@ finally:
     ok = proc.returncode == 0
     attempts = []
     pedacito_file = ""
+    parsed = {}
     if ok:
         try:
             parsed = json.loads(proc.stdout.strip().splitlines()[-1])
             attempts = parsed.get("attempts", [])
             pedacito_file = parsed.get("pedacito_file", "")
             ok = (not attempts
-                  and "site-packages" in pedacito_file)
+                  and "site-packages" in pedacito_file
+                  and parsed.get("edit_ok") is True
+                  and parsed.get("edit_content_ok") is True)
         except (json.JSONDecodeError, IndexError):
             ok = False
     return {
@@ -549,6 +578,8 @@ finally:
         "stderr_tail": (proc.stderr or "").strip()[-2000:],
         "attempts": attempts,
         "pedacito_file": pedacito_file,
+        "offline_edit_ok": parsed.get("edit_ok"),
+        "offline_edit_content_ok": parsed.get("edit_content_ok"),
         "zero_network": bool(ok),
     }
 
@@ -686,14 +717,20 @@ def _conversation(n_turns: int, corpus_snippet: str) -> list[dict]:
     return messages
 
 
-def _bench_op(name: str, fn, reps: int) -> dict:
-    """Timing pass: no tracemalloc (keeps wall/CPU clean). Sample 0 = cold."""
+def _bench_op(name: str, fn, reps: int,
+              results_out: list | None = None) -> dict:
+    """Timing pass: no tracemalloc (keeps wall/CPU clean). Sample 0 = true
+    cold first run (no pre-warm outside this pass). When ``results_out`` is
+    given, every call's return value is collected so metadata can be read
+    from a real measured run instead of a separate pre-warm call."""
     wall: list[float] = []
     cpu: list[float] = []
     for i in range(reps):
         t0 = time.perf_counter()
         c0 = time.process_time()
-        fn()
+        value = fn()
+        if results_out is not None:
+            results_out.append(value)
         wall.append((time.perf_counter() - t0) * 1000.0)
         cpu.append((time.process_time() - c0) * 1000.0)
     warm_wall = wall[1:] or wall
@@ -781,15 +818,16 @@ def run_suite(small_files: int, large_files: int, reps: int, mem_reps: int,
             for k, v in base_cfg_kwargs.items():
                 setattr(cfg, k, v)
 
-            # ---- retrieval: cold build, save, warm load, FTS + BM25 -------
+            # ---- retrieval: cold build, warm load, FTS + BM25 -------------
+            # No pre-warm call: sample 0 of the timing pass is the true cold
+            # build. build() writes .pedacito/index.db itself, so the later
+            # load/search operations find a valid store after the first rep.
             def _build():
                 return index_mod.build([str(root)], cfg, root=root,
                                        summarise=False, verbose=False)
 
-            built = _build()
-            built.save()
             size_res["index_build_cold"] = _bench_op("index_build", _build,
-                                                     max(2, reps // 3))
+                                                     reps)
             size_res["index_build_cold"]["mem"] = _bench_mem(
                 "index_build", _build, mem_reps)
 
@@ -840,12 +878,15 @@ def run_suite(small_files: int, large_files: int, reps: int, mem_reps: int,
                     total += llm_mod.estimate_tokens(c)
                 return total
 
-            tok = _token_count()
-            size_res["token_count_corpus"] = _bench_op("token_count",
-                                                       _token_count, reps)
+            # No pre-warm: sample 0 is the true cold run; the estimated-token
+            # count is read from the first measured call.
+            tok_samples: list[int] = []
+            size_res["token_count_corpus"] = _bench_op(
+                "token_count", _token_count, reps, results_out=tok_samples)
             size_res["token_count_corpus"]["mem"] = _bench_mem(
                 "token_count", _token_count, mem_reps)
-            size_res["token_count_corpus"]["corpus_tokens_estimated"] = tok
+            size_res["token_count_corpus"]["corpus_tokens_estimated"] = (
+                tok_samples[0] if tok_samples else None)
 
             conv = _conversation(conv_turns, corpus_snippet)
 
@@ -884,6 +925,8 @@ def run_suite(small_files: int, large_files: int, reps: int, mem_reps: int,
 
             size_res["context_assembly_legacy"] = _bench_op(
                 "context_assembly_legacy", _assemble_legacy, reps)
+            size_res["context_assembly_legacy"]["mem"] = _bench_mem(
+                "context_assembly_legacy", _assemble_legacy, mem_reps)
 
             # ---- coordinator wake-up (no inference) ----------------------
             plan_path = root / "PLAN.md"
@@ -917,7 +960,14 @@ def run_suite(small_files: int, large_files: int, reps: int, mem_reps: int,
                 work = [dict(m) for m in long_conv]
                 return cm_compact.compact(work, mode="fold_middle")
 
-            comp = _compact_once()
+            # No pre-warm: the timing pass runs first and its captured results
+            # feed the metadata block (sample 0 = true cold compaction).
+            comp_results: list = []
+            size_res["compaction_timed"] = _bench_op(
+                "compaction", _compact_once, reps, results_out=comp_results)
+            size_res["compaction_timed"]["mem"] = _bench_mem(
+                "compaction", _compact_once, mem_reps)
+            comp = comp_results[0]
             size_res["compaction"] = {
                 "mode": "fold_middle",
                 "turns_before": compaction_turns * 3 + 2,
@@ -929,13 +979,11 @@ def run_suite(small_files: int, large_files: int, reps: int, mem_reps: int,
                 "tokens_reclaimed": comp.tokens_reclaimed,
                 "prefix_preserved": bool(comp.prefix_preserved),
             }
-            size_res["compaction_timed"] = _bench_op(
-                "compaction", _compact_once, reps)
-            size_res["compaction_timed"]["mem"] = _bench_mem(
-                "compaction", _compact_once, mem_reps)
 
             # Long-session recovery: write a long session, then "restart"
-            # (close + reopen) and recover it.
+            # (close + reopen) and recover it. No pre-warm: the first timing
+            # rep is the true cold write (store creation + schema DDL + first
+            # session) and its captured session id feeds the recovery pass.
             def _session_write():
                 with SessionStore(root) as store:
                     sess = store.create_session(title="wp9615 long session",
@@ -949,11 +997,13 @@ def run_suite(small_files: int, large_files: int, reps: int, mem_reps: int,
                             model="stub-baseline", profile="baseline")
                     return sid
 
-            sid = _session_write()
-            size_res["session_write"] = _bench_op("session_write", _session_write,
-                                                  max(2, reps // 3))
+            write_sids: list[str] = []
+            size_res["session_write"] = _bench_op(
+                "session_write", _session_write, reps,
+                results_out=write_sids)
             size_res["session_write"]["mem"] = _bench_mem(
                 "session_write", _session_write, mem_reps)
+            sid = write_sids[0]
 
             def _session_recover():
                 with SessionStore(root) as store:
@@ -1020,6 +1070,17 @@ def collect_git_identity(repo_root: Path) -> dict:
     ancestor_rc, _ = _git("merge-base", "--is-ancestor",
                           BASELINE_SOURCE_REVISION, "HEAD")
     _, dirty = _git("status", "--porcelain", "--", "pedacito/")
+    _, changed_raw = _git("diff", "--name-only",
+                          f"{BASELINE_SOURCE_REVISION}..HEAD", "--", "pedacito/")
+    changed = [ln.strip() for ln in changed_raw.splitlines() if ln.strip()]
+    changed_note = (
+        f"pedacito/ differs between {BASELINE_SOURCE_REVISION} (v0.9.5) and "
+        f"this v0.9.6-dev HEAD in: {', '.join(changed)}; the profiled "
+        "baseline is therefore the published v0.9.5 wheel itself."
+        if changed else
+        f"pedacito/ is identical between {BASELINE_SOURCE_REVISION} (v0.9.5) "
+        "and this HEAD; the published v0.9.5 wheel is still the profiled "
+        "baseline artifact.")
     return {
         "head": head if head_rc == 0 else "",
         "head_short": head_short if head_rc == 0 else "",
@@ -1029,9 +1090,8 @@ def collect_git_identity(repo_root: Path) -> dict:
         "baseline_is_ancestor_of_head": ancestor_rc == 0,
         "worktree_dirty_pedacito": dirty,
         "worktree_pedacito_clean": dirty == "",
-        "note": "pedacito/fileio.py and pedacito/memory.py differ between "
-                "5eb40df (v0.9.5) and this v0.9.6-dev HEAD; the profiled "
-                "baseline is therefore the published v0.9.5 wheel itself.",
+        "changed_files_vs_baseline": changed,
+        "note": changed_note,
     }
 
 
