@@ -2343,6 +2343,12 @@ def is_host_denylisted(path) -> tuple[bool, str]:
     raw = str(path or "").strip().strip("`\"'")
     if not raw:
         return False, ""
+    try:
+        from . import isolation as _isolation
+        if _isolation.protected_config_blocked(raw):
+            return True, "protected configuration"
+    except Exception:
+        pass
     norm_raw = raw.replace("\\", "/").strip()
     # Overly broad roots, judged cross-platform so a Windows spelling is caught
     # on any host.
@@ -2514,8 +2520,8 @@ def resolve_external_read_path(
 def _external_read_roots_store() -> Path:
     """The per-user Always-Allow external read store (``USER_STATE_DIR /
     "external_read_roots.json"``), never a project file."""
-    from .config import USER_STATE_DIR
-    return Path(USER_STATE_DIR) / "external_read_roots.json"
+    from . import instance_paths
+    return instance_paths.user_state_dir() / "external_read_roots.json"
 
 
 def load_trusted_external_roots(project_root: Path) -> tuple[Path, ...]:
@@ -2595,8 +2601,8 @@ def save_trusted_external_root(project_root: Path, external_root: Path) -> None:
 def _external_write_roots_store() -> Path:
     """The per-user Always-Allow external write store (``USER_STATE_DIR /
     "external_write_roots.json"``), never a project file."""
-    from .config import USER_STATE_DIR
-    return Path(USER_STATE_DIR) / "external_write_roots.json"
+    from . import instance_paths
+    return instance_paths.user_state_dir() / "external_write_roots.json"
 
 
 def load_trusted_external_write_roots(project_root: Path) -> tuple[Path, ...]:

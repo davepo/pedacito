@@ -900,18 +900,10 @@ def _preparse_lang(argv=None) -> str:
     localized descriptions and help text."""
     import tomllib
 
+    from ..command_aliases import extract_cli_lang
+
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    cli_lang = None
-    i = 0
-    while i < len(raw_argv):
-        tok = str(raw_argv[i])
-        if tok == "--lang" and i + 1 < len(raw_argv):
-            cli_lang = raw_argv[i + 1]
-            i += 2
-            continue
-        if tok.startswith("--lang="):
-            cli_lang = tok.split("=", 1)[1]
-        i += 1
+    cli_lang = extract_cli_lang(raw_argv)
     cfg_stub = None
     if cli_lang is None and not os.environ.get("PEDACITO_LANG") \
             and not os.environ.get("PEDACITO_LANGUAGE"):

@@ -1213,7 +1213,8 @@ def _open_popout(url: str, title: str, *, debug: bool = False,
             del_attr = getattr(Qt, "WA_DeleteOnClose", None)
         if del_attr is not None:
             win.setAttribute(del_attr, True)
-        win.setWindowTitle(title)
+        from ..instance_ui import window_title
+        win.setWindowTitle(window_title(title))
         icon_path = _desktop_icon_path()
         if icon_path:
             win.setWindowIcon(QIcon(icon_path))
@@ -1672,7 +1673,8 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
         _ACTIVE_BRIDGE = bridge
 
         window = QMainWindow()
-        window.setWindowTitle("Pedacito")
+        from ..instance_ui import window_title
+        window.setWindowTitle(window_title("Pedacito"))
 
         view = QWebEngineView(window)
         page = _install_desktop_page(

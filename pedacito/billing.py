@@ -1943,12 +1943,13 @@ def create_task_ledger(
     if ledger_path is not None:
         path = Path(ledger_path)
     else:
+        from . import instance_paths
         if budget_dir is not None:
             bdir = Path(budget_dir)
         elif workspace_root is not None:
-            bdir = Path(workspace_root) / ".pedacito" / "billing"
+            bdir = instance_paths.project_state_dir(Path(workspace_root)) / "billing"
         else:
-            bdir = Path.cwd() / ".pedacito" / "billing"
+            bdir = instance_paths.project_state_dir(Path.cwd()) / "billing"
         safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", task_id).strip("_") or "default"
         path = bdir / f"{safe_id}.json"
     return BillingLedger(

@@ -14,6 +14,80 @@ _common = _import_module(".common", __package__)
 globals().update({key: value for key, value in vars(_common).items()
                   if not (key.startswith("__") and key.endswith("__"))})
 
+def _cmd_instance(args) -> int:
+    """Manage stored instances without changing this process's selection."""
+    import json
+
+    from .. import instance_ui, instances
+
+    action, name = args.action, args.name
+    try:
+        active = instance_ui.current()
+        directory = active.instances_dir
+        if args.temporary and action != "create":
+            raise instances.InstanceError("--temporary requires create")
+        if action in ("status", "list") and name:
+            raise instances.InstanceError(f"{action} takes no name")
+        if action in ("inspect", "cleanup", "restart") and not name:
+            raise instances.InstanceError(f"{action} requires an explicit name")
+
+        def public(info):
+            record = info.to_dict()
+            record.pop("owner_token", None)
+            record["active"] = info.name == active.name
+            record["cleanup_protected"] = info.live or record["active"]
+            return record
+
+        runtime = instance_ui.runtime_status()
+        result = {"active": {**active.to_dict(), "cleanup_protected": True, **runtime}}
+        if action == "list":
+            result["instances"] = [public(i) for i in instances.list_instances(
+                instances_dir=directory)]
+        elif action == "create":
+            result["instance"] = public(instances.create_instance(
+                name, temporary=args.temporary, instances_dir=directory))
+        elif action == "inspect":
+            result["instance"] = public(instances.inspect_instance(
+                name, instances_dir=directory))
+        elif action in ("cleanup", "restart"):
+            if name == active.name:
+                raise instances.InstanceError(f"active instance {name!r} is protected")
+            info = instances.inspect_instance(name, instances_dir=directory)
+            if not args.yes and (action == "cleanup" or info.temporary):
+                raise instances.InstanceError(
+                    f"{action} can delete {info.identity.root}; confirm with --yes")
+            if action == "cleanup":
+                result.update(instances.cleanup_instance(
+                    name, instances_dir=directory).to_dict())
+            else:
+                result["instance"] = public(instances.restart_instance(
+                    name, instances_dir=directory))
+    except (instances.InstanceError, OSError) as exc:
+        if args.json:
+            print(json.dumps({"error": str(exc)}))
+        else:
+            print(f"instance: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(result))
+        return 0
+    print(f"Active: {active.name} ({active.kind}) · protected from cleanup here")
+    print(f"Runtime: {instance_ui.runtime_label(runtime)}")
+    if action == "status":
+        print(f"Config: {active.user_config}\nState: {active.state_dir}")
+    records = [result["instance"]] if "instance" in result else result.get("instances", [])
+    for item in records:
+        status = "cleanup protected" if item["cleanup_protected"] else "idle"
+        print(f"{item['name']} ({item['kind']}, generation {item['generation']}) "
+              f"· {status} · {item['root']}")
+        for reason in item["live_reasons"]:
+            print(f"  {reason}")
+    for removed in result.get("removed", []):
+        print(f"Removed: {removed}")
+    return 0
+
+
 def _cmd_worktree(args) -> int:
     """`pedacito worktree create|list|remove`."""
     from .. import worktree
@@ -994,9 +1068,11 @@ def _cmd_daemon(args) -> int:
             cmd += ["--state-dir", str(state_dir)]
         if channels_arg:
             cmd += ["--channels", str(channels_arg)]
+        from .. import instance_paths as _instance_paths
         kwargs: dict = {"shell": False, "stdin": subprocess.DEVNULL,
                         "stdout": subprocess.DEVNULL,
-                        "stderr": subprocess.DEVNULL}
+                        "stderr": subprocess.DEVNULL,
+                        "env": _instance_paths.apply_identity_env(os.environ)}
         if os.name == "nt":
             kwargs["creationflags"] = (0x00000008 | 0x00000200)  # detached
         else:
@@ -1884,9 +1960,11 @@ def _submit_background(args, cfg) -> int:
         import subprocess
         cmd = [sys.executable, "-m", "pedacito", "daemon", "start",
                "--foreground"]
+        from .. import instance_paths as _instance_paths
         kwargs: dict = {"shell": False, "stdin": subprocess.DEVNULL,
                         "stdout": subprocess.DEVNULL,
-                        "stderr": subprocess.DEVNULL}
+                        "stderr": subprocess.DEVNULL,
+                        "env": _instance_paths.apply_identity_env(os.environ)}
         if os.name == "nt":
             kwargs["creationflags"] = (0x00000008 | 0x00000200)
         else:
@@ -2040,6 +2118,6 @@ def _cmd_procs(args) -> int:
 
 
 
-__all__ = ['_cmd_worktree', '_workflow_root', '_workflow_spec', '_print_workflow_run', '_cmd_workflow', '_workspace_root', '_workspace_roots_to_dicts', '_cmd_workspace', '_gitops_client', '_confirm_git_action', '_cmd_commit', '_cmd_pr', '_cmd_issue', '_cmd_review', '_cmd_fix_ci', '_cmd_pr_watch', '_cmd_daemon', '_cmd_schedule', '_cmd_watch', '_session_summary', '_cmd_agents', '_cmd_sessions', '_submit_background', '_cmd_serve', '_cmd_connect', '_cmd_procs']
+__all__ = ['_cmd_instance', '_cmd_worktree', '_workflow_root', '_workflow_spec', '_print_workflow_run', '_cmd_workflow', '_workspace_root', '_workspace_roots_to_dicts', '_cmd_workspace', '_gitops_client', '_confirm_git_action', '_cmd_commit', '_cmd_pr', '_cmd_issue', '_cmd_review', '_cmd_fix_ci', '_cmd_pr_watch', '_cmd_daemon', '_cmd_schedule', '_cmd_watch', '_session_summary', '_cmd_agents', '_cmd_sessions', '_submit_background', '_cmd_serve', '_cmd_connect', '_cmd_procs']
 
 _common.forward_handlers(globals(), __all__)

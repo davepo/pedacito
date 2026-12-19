@@ -544,6 +544,7 @@ def _cmd_context(args) -> int:
     from .. import brief as brief_mod, instructions as instructions_mod
     from .. import memory as memory_mod, prompts as prompts_mod
     from .. import skills as skills_mod
+    from .. import evidence_recipes as evidence_recipes_mod
     from ..export import scrub
     root = _root(args)
     if not root.is_dir():
@@ -566,6 +567,9 @@ def _cmd_context(args) -> int:
     matched = [s["name"] for s in skills_mod.select_skills(root, task, cfg)] \
         if task else []
     available = skills_mod.names(root, cfg)
+    ev_matched = [r["name"] for r in evidence_recipes_mod.select_recipes(root, task, cfg)] \
+        if task else []
+    ev_available = [r.name for r in evidence_recipes_mod.list_recipes(root)]
     profile = str(getattr(cfg, "prompt_profile", "standard") or "standard")
     # WP-8106: surface the effective prompt pack and any user override of a
     # prompt section, so the report shows which prompt-profile overrides are
@@ -595,6 +599,7 @@ def _cmd_context(args) -> int:
         "rules": {"file": ".pedacito/rules.md" if rules_text else "",
                   "tokens": tokens["rules"]},
         "skills": {"matched": matched, "available": available},
+        "evidence_recipes": {"matched": ev_matched, "available": ev_available},
         "memory": {"tokens": tokens["memory"]},
         "tokens_total": sum(tokens.values()) + nested_tokens,
         "safe_mode": bool(getattr(cfg, "safe_mode", False)),

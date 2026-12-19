@@ -340,6 +340,8 @@ def build_wrapper_argv(
     allowed_loopback_ports: tuple[int, ...] = (),
     net_only: bool = False,
     private_tmp: str | Path | None = None,
+    read_roots: list[Path] | tuple[Path, ...] | None = None,
+    shared_tmp: bool = True,
 ) -> list[str]:
     """Return `[sys.executable, '-m', 'pedacito.sandbox_linux', ... , '--',
     *argv]` so Landlock restrictions apply inside the fresh child process
@@ -364,6 +366,10 @@ def build_wrapper_argv(
         args += ["--rw", str(p)]
     for name in guarded:
         args += ["--guarded", str(name)]
+    for path in read_roots or ():
+        args += ["--read-root", str(path)]
+    if not shared_tmp:
+        args.append("--no-shared-tmp")
     if network:
         args.append("--network")
     for port in allowed_loopback_ports:
@@ -444,6 +450,8 @@ class _Parsed(NamedTuple):
     allowed_ports: list[int]
     net_only: bool
     private_tmp: str | None
+    read_roots: list[str] = []
+    shared_tmp: bool = True
 
 
 def _parse_argv(argv: list[str]) -> _Parsed:
@@ -457,6 +465,8 @@ def _parse_argv(argv: list[str]) -> _Parsed:
     net_only = False
     network = False
     private_tmp: str | None = None
+    read_roots: list[str] = []
+    shared_tmp = True
     target: list[str] = []
     i = 0
     n = len(argv)
@@ -499,6 +509,13 @@ def _parse_argv(argv: list[str]) -> _Parsed:
         if a == "--private-tmp":
             private_tmp = _value("--private-tmp")
             continue
+        if a == "--read-root":
+            read_roots.append(_value("--read-root"))
+            continue
+        if a == "--no-shared-tmp":
+            shared_tmp = False
+            i += 1
+            continue
         if a == "--allow-tcp-port":
             raw = _value("--allow-tcp-port")
             try:
@@ -513,7 +530,7 @@ def _parse_argv(argv: list[str]) -> _Parsed:
             _fail(f"unknown flag {a!r}")
         _fail(f"unexpected argument {a!r}")
     return _Parsed(mode, root, extra_rw, guarded, network, target,
-                   allowed_ports, net_only, private_tmp)
+                   allowed_ports, net_only, private_tmp, read_roots, shared_tmp)
 
 
 def _private_tmp_path(private_tmp: str | Path | None) -> Path:
@@ -538,6 +555,8 @@ def apply_landlock(
     *,
     net_only: bool = False,
     private_tmp: str | Path | None = None,
+    read_roots: list[str | Path] | tuple[str | Path, ...] | None = None,
+    shared_tmp: bool = True,
 ) -> None:
     """Apply Landlock restrictions in-process: `PR_SET_NO_NEW_PRIVS`, a
     ruleset, the filesystem rules (unless `net_only`), the loopback TCP port
@@ -573,8 +592,23 @@ def apply_landlock(
     try:
         if not net_only:
             read_exec = _ACCESS_FS_READ | LANDLOCK_ACCESS_FS_EXECUTE
-            if _add_path_rule(ruleset, "/", read_exec) < 0:
-                _fail("landlock_add_rule(/) failed")
+            if read_roots is None:
+                if _add_path_rule(ruleset, "/", read_exec) < 0:
+                    _fail("landlock_add_rule(/) failed")
+            else:
+                seen_read: set[str] = set()
+                for raw in read_roots:
+                    rpath = Path(str(raw))
+                    key = str(rpath)
+                    if key in seen_read:
+                        continue
+                    seen_read.add(key)
+                    if not rpath.exists():
+                        continue
+                    if _add_path_rule(ruleset, key, read_exec) < 0:
+                        _fail(f"landlock_add_rule({key}) failed")
+                if not seen_read:
+                    _fail("--read-root requires at least one path")
             writable = [] if mode == "read-only" \
                 else [root, *[Path(p) for p in extra_rw]]
             for path in writable:
@@ -592,7 +626,15 @@ def apply_landlock(
                 os.environ["TMPDIR"] = str(tmp)
                 os.environ["TMP"] = str(tmp)
                 os.environ["TEMP"] = str(tmp)
-            else:
+            elif private_tmp is not None:
+                tmp = Path(str(private_tmp)).resolve()
+                if not any(Path(p).resolve() == tmp for p in writable):
+                    if _add_path_rule(ruleset, str(tmp), handled_fs) < 0:
+                        _fail(f"landlock_add_rule({tmp}) failed")
+                os.environ["TMPDIR"] = str(tmp)
+                os.environ["TMP"] = str(tmp)
+                os.environ["TEMP"] = str(tmp)
+            elif shared_tmp:
                 tmp = Path(tempfile.gettempdir()).resolve()
                 if tmp == Path("/"):
                     _fail("private temp directory resolves to '/', refusing")
@@ -673,7 +715,9 @@ def main(argv: list[str] | None = None) -> None:
             # parent's cleanup path.
             try:
                 apply_landlock(root_path, mode, extra_rw, network, allowed_ports,
-                               private_tmp=private_tmp)
+                               private_tmp=private_tmp,
+                               read_roots=(parsed.read_roots or None),
+                               shared_tmp=parsed.shared_tmp)
                 os.execvp(target[0], target)
             except OSError:
                 os._exit(126)
@@ -689,7 +733,9 @@ def main(argv: list[str] | None = None) -> None:
             sys.exit(code if code >= 0 else 128 - code)
 
     apply_landlock(root_path, mode, extra_rw, network, allowed_ports,
-                   private_tmp=private_tmp)
+                   private_tmp=parsed.private_tmp,
+                   read_roots=(parsed.read_roots or None),
+                   shared_tmp=parsed.shared_tmp)
     os.execvp(target[0], target)
 
 

@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
-from . import config, fileio, packages, pkg_manifest, safety, security, webfetch
+from . import fileio, packages, pkg_manifest, safety, security, webfetch
 
 SCHEMA_VERSION = 1
 INDEX_FILENAME = "registry.json"
@@ -214,12 +214,15 @@ def parse_index(data, *, origin: str, base: Path | None = None) -> Registry:
 
 
 def _state_path() -> Path:
-    return Path(config.USER_STATE_DIR) / STATE_FILENAME
+    from . import instance_paths
+    return instance_paths.user_state_dir() / STATE_FILENAME
 
 
 def _cache_path(source: str) -> Path:
+    from . import instance_paths
     digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:24]
-    return Path(config.USER_STATE_DIR) / CACHE_DIRNAME / f"{digest}.json"
+    return (instance_paths.user_state_dir() / CACHE_DIRNAME
+            / f"{digest}.json")
 
 
 def user_sources() -> list[str]:

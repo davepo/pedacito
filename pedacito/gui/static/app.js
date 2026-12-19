@@ -25,7 +25,7 @@ import { WorkspaceFilesView, openFileViewer } from './views/file_viewer.js';
 import { RunnerTabView, loadRunnerTargets, openRunnerDrawer, runnerSrc } from './views/runner_drawer.js';
 import { applyThemeTokens, buildThemeManagerUI, clearThemeTokens, openThemeManagerModal, restoreThemeSnapshot, showThemeConflictDialog, snapshotThemeState, toHighContrast } from './views/themes.js';
 import { Term, askBtw, browseDialog, btwClear, btwClose, btwToggle, calibrateAllProfiles, calibrateProfile, checksDialog, collectImageProfiles, consolidateSession, copyText, createSkillsBrowser, deleteCurrentThread, diffMode, fireWebNotification, initRemote, isNewerVersion, openMemoryDialog, openPreviewTab, openPruneDialog, openRenameSymbolDialog, openResetDialog, openSetting, openSkillsDialog, organizeProfiles, paintImageGenProfiles, promptDialog, renameThread, restoreDialog, securityPreflight, setTitleAttention, stopGuiServer, terminalStatusAlert, toggleWebAlerts } from './views/dialogs.js';
-import { LAYOUT_MINS, LiveStreamDrawer, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, reconcileMessages, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer, useForceStopReady } from './views/workspace.js';
+import { LAYOUT_MINS, LiveStreamDrawer, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab, WorkspacePromptTab, askHow, buildIndex, collapseDone, composerHeightNow, connect, deliverSteer, dragChat, dragComposer, dragRight, dragTerm, handleTablistKeyDown, helpClose, helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles, loadPreview, loadSnapshot, newThread, openProject, peek, pendingSubmitSignature, reconcileMessages, retrySteer, runAsTaskFromConfirm, runAutoAnyway, scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents, setAutoRoute, setComposerH, setPostEditVerify, setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject, startRun, stop, stopButtonLabel, stopButtonTitle, switchSessionProfile, switchToTaskMode, syncResponsiveLayout, toggleComposer, useForceStopReady } from './views/workspace.js';
 
 import { openDiagnostics } from './views/diagnostics.js';
 
@@ -529,6 +529,10 @@ function writeDraft(text) {
   if (typeof RT !== 'undefined') {
     RT.composerRev = (RT.composerRev || 0) + 1;
     pendingSubmit = null;
+    if (RT.pendingNewThread) {
+      if (typeof S !== 'undefined' && S && S.drafts) S.drafts[S.mode] = val;
+      return;
+    }
     if (!RT.identityResolved) {
       RT.dirtyDraftBeforeLoad = true;
       return;
@@ -645,9 +649,12 @@ const RT = {
   GUI_DEFAULT_SESSION,
   es: null,
   sessionEpoch: 0,
+  threadEpoch: 0,
   composerRev: 0,
   identityResolved: false,
   resolvedIdentity: null,
+  pendingNewThread: null,
+  pendingNewThreadPromise: null,
   dirtyDraftBeforeLoad: false,
   dirtyOptsBeforeLoad: false,
   switchingSession: false,
@@ -922,9 +929,10 @@ function refreshState(opts) {
   const lite = !refreshNeedFull && !!RT.es && RT.es.readyState === 1;
   refreshNeedFull = false;
   const epoch = RT.sessionEpoch;
+  const threadEpoch = RT.threadEpoch || 0;
   refreshInFlight = PDC.api(lite ? '/api/state?lite=1' : '/api/state')
     .then((s) => {
-      if (epoch !== RT.sessionEpoch) return;
+      if (epoch !== RT.sessionEpoch || threadEpoch !== (RT.threadEpoch || 0)) return;
       if (s && s._status === 404 && S.activeSessionId !== GUI_DEFAULT_SESSION) {
         PDC.toast('That tab was closed.', true);
         switchGuiSession(GUI_DEFAULT_SESSION, { keep: false });
@@ -1038,6 +1046,68 @@ function _hydrateScopeState(id, overrideDraft) {
   restoreComposerEditor(inputEl);
 }
 
+RT.beginThreadSwitch = function beginThreadSwitch(kind) {
+  const prevId = RT.resolvedIdentity || scopeIdentityOf(S.status, S.activeSessionId);
+  if (RT.identityResolved && prevId) _saveScopeState(prevId);
+  RT.threadEpoch = (RT.threadEpoch || 0) + 1;
+  RT.composerRev = (RT.composerRev || 0) + 1;
+  pendingSubmit = null;
+  const revAtStart = RT.composerRev;
+  RT.pendingNewThread = {
+    kind: kind || 'new',
+    fromThread: String((S.status && S.status.active_thread_id) || ''),
+    revAtStart,
+    threadEpoch: RT.threadEpoch,
+  };
+  S.drafts = {};
+  if (inputEl && inputEl.value !== '') inputEl.value = '';
+  S.msgs = [];
+  S.msgTick++;
+  emit();
+  return { threadEpoch: RT.threadEpoch, revAtStart };
+};
+
+RT.finishThreadSwitch = function finishThreadSwitch(newTid, token) {
+  if (!token || token.threadEpoch !== RT.threadEpoch) return;
+  const tid = String(newTid || '');
+  const pending = RT.pendingNewThread;
+  const typedNow = (pending && RT.composerRev > pending.revAtStart)
+    ? (inputEl ? inputEl.value : (S.drafts[S.mode] || ''))
+    : '';
+  RT.pendingNewThread = null;
+  if (S.status && typeof S.status === 'object' && tid) {
+    S.status.active_thread_id = tid;
+  }
+  const nextId = scopeIdentityOf(S.status, S.activeSessionId);
+  RT.resolvedIdentity = nextId;
+  RT.identityResolved = true;
+  if (pending && pending.kind === 'new') {
+    _hydrateScopeState(nextId, typedNow);
+    if (typedNow) {
+      writeScopedDraft({ ...nextId, mode: S.mode }, typedNow);
+      if (S.status && !S.status.root && S.activeSessionId === GUI_DEFAULT_SESSION && !storageDenied) {
+        try { localStorage.setItem(DRAFT_KEY, typedNow); } catch (e) { markStorageDenied(); }
+      }
+    }
+  } else {
+    _hydrateScopeState(nextId, typedNow || undefined);
+  }
+  emit();
+};
+
+RT.cancelThreadSwitch = function cancelThreadSwitch(token) {
+  if (!token || token.threadEpoch !== RT.threadEpoch) return;
+  const pending = RT.pendingNewThread;
+  const typedNow = (pending && RT.composerRev > pending.revAtStart)
+    ? (inputEl ? inputEl.value : (S.drafts[S.mode] || ''))
+    : '';
+  RT.pendingNewThread = null;
+  if (RT.resolvedIdentity) {
+    _hydrateScopeState(RT.resolvedIdentity, typedNow || undefined);
+  }
+  emit();
+};
+
 function applyStatus(s) {
   const prev = S.status;
   // WP-9102 / Phase A fix: routine `/api/state?lite=1` polls omit static
@@ -1114,41 +1184,59 @@ function applyStatus(s) {
       _hydrateScopeState(nextId);
     }
   } else if (idChanged) {
-    let carry = null;
-    if (RT.pendingCarryDraft && RT.pendingCarryDraft.targetRoot === (s.root || '')) {
-      carry = RT.pendingCarryDraft.text;
-      RT.pendingCarryDraft = null;
-    }
-    if (!RT.switchingSession && prevId) {
-      _saveScopeState(prevId);
-      // New creates its target and moves the running conversation there.
-      // Carry only an unsent follow-up on that turn, never a submitted spec
-      // or a draft from an unrelated project/thread switch.
-      const creating = prev.job && prev.job.kind === 'new' && S.mode === 'new' && s.root
-        && prevId.session === nextId.session && prevId.workspace !== nextId.workspace
-        && (s.job?.id === prev.job.id || s.new_project_root === s.root);
-      if (creating && !pendingSubmit && S.drafts.new && carry == null) {
-        const target = { ...nextId, mode: 'new' };
-        if (!readScopedDraft(target)) {
-          carry = S.drafts.new;
-          rememberComposerSelection(inputEl, target);
-          writeScopedDraft(target, carry);
+    const pendingThread = RT.pendingNewThread;
+    if (pendingThread && String((s && s.active_thread_id) || '') === pendingThread.fromThread) {
+      // A pre-switch poll arrived while threads/new is still in flight; keep
+      // the in-progress draft for the upcoming thread untouched.
+    } else {
+      let carry = null;
+      if (pendingThread) {
+        if (RT.composerRev > pendingThread.revAtStart) {
+          carry = inputEl ? inputEl.value : (S.drafts[S.mode] || '');
+        } else if (pendingThread.kind === 'new') {
+          carry = '';
         }
+        RT.pendingNewThread = null;
+      } else if (RT.pendingCarryDraft && RT.pendingCarryDraft.targetRoot === (s.root || '')) {
+        carry = RT.pendingCarryDraft.text;
+        RT.pendingCarryDraft = null;
       }
-      cancelPendingAttachments(threadScopeKey(prevId));
+      if (!RT.switchingSession && !pendingThread && prevId) {
+        _saveScopeState(prevId);
+        // New creates its target and moves the running conversation there.
+        // Carry only an unsent follow-up on that turn, never a submitted spec
+        // or a draft from an unrelated project/thread switch.
+        const creating = prev.job && prev.job.kind === 'new' && S.mode === 'new' && s.root
+          && prevId.session === nextId.session && prevId.workspace !== nextId.workspace
+          && (s.job?.id === prev.job.id || s.new_project_root === s.root);
+        if (creating && !pendingSubmit && S.drafts.new && carry == null) {
+          const target = { ...nextId, mode: 'new' };
+          if (!readScopedDraft(target)) {
+            carry = S.drafts.new;
+            rememberComposerSelection(inputEl, target);
+            writeScopedDraft(target, carry);
+          }
+        }
+        cancelPendingAttachments(threadScopeKey(prevId));
+      } else if (pendingThread && prevId) {
+        cancelPendingAttachments(threadScopeKey(prevId));
+      }
+      RT.switchingSession = false;
+      RT.composerRev++;
+      pendingSubmit = null;
+      RT.resolvedIdentity = nextId;
+      S.ui.modeCheck = null;
+      S.ui.modeConfirm = null;
+      S.ui.autoAck = null;
+      S.ui.steerFailure = null;
+      S.ui.previousPrompt = null;
+      S.ui.suggest = null;
+      S.ui.slashSuggest = null;
+      _hydrateScopeState(nextId, carry);
+      if (pendingThread && pendingThread.kind === 'new' && carry) {
+        writeScopedDraft({ ...nextId, mode: S.mode }, carry);
+      }
     }
-    RT.switchingSession = false;
-    RT.composerRev++;
-    pendingSubmit = null;
-    RT.resolvedIdentity = nextId;
-    S.ui.modeCheck = null;
-    S.ui.modeConfirm = null;
-    S.ui.autoAck = null;
-    S.ui.steerFailure = null;
-    S.ui.previousPrompt = null;
-    S.ui.suggest = null;
-    S.ui.slashSuggest = null;
-    _hydrateScopeState(nextId, carry);
   }
   if (PDC.syncSettingsFromState) PDC.syncSettingsFromState(s);
   if (Array.isArray(s.gui_sessions)) S.guiSessions = s.gui_sessions;
@@ -1157,10 +1245,12 @@ function applyStatus(s) {
     S.msgs = [];
     S.msgTick++;
   }
-  if (Array.isArray(s.messages)) reconcileMessages(s.messages);
-  else if (typeof s.messages_count === 'number'
-      && (s.messages_count > S.msgs.length || (s.messages_count === 0 && S.msgs.length))) {
-    refreshState({ full: true });
+  if (!RT.pendingNewThread) {
+    if (Array.isArray(s.messages)) reconcileMessages(s.messages);
+    else if (typeof s.messages_count === 'number'
+        && (s.messages_count > S.msgs.length || (s.messages_count === 0 && S.msgs.length))) {
+      refreshState({ full: true });
+    }
   }
   if (s.error && s.error !== RT.lastErr && !s.job) PDC.toast(s.error.split('\n')[0], true);
   RT.lastErr = s.error || '';
@@ -1499,80 +1589,10 @@ let sendSeq = 0;
 let sendInFlight = null;
 let pendingSubmit = null;
 
-function pendingSubmitSignature(capturedScope, capturedRev, forceAuto, body) {
-  const sigAttachments = (body.attachments || []).map((a) => (
-    a && a.kind === 'image'
-      ? { kind: a.kind, name: a.name, mime: a.mime, bytes: a.bytes, b64Len: (a.data_b64 || '').length, b64Head: (a.data_b64 || '').slice(0, 64) }
-      : a
-  ));
-  return JSON.stringify({
-    scope: scopeKey(capturedScope),
-    rev: capturedRev,
-    forceAuto: !!forceAuto,
-    body: Object.assign({}, body, { attachments: sigAttachments }),
-  });
-}
-
-function deliverSteer(text) {
-  if (!text || S.ui.steeringBusy) return Promise.resolve(false);
-  const capturedScope = currentScope();
-  const capturedEpoch = RT.sessionEpoch;
-  const capturedRev = RT.composerRev;
-  S.ui.steeringBusy = true;
-  emit();
-  return (composerControl('steer', { text }) || PDC.api('/api/steer', { text: text })).then((r) => {
-    if (r && r.ok) {
-      if (RT.sessionEpoch === capturedEpoch && RT.composerRev === capturedRev) {
-        clearScopedDraft(capturedScope);
-        S.drafts[S.mode] = '';
-        if (inputEl) inputEl.value = '';
-      }
-      S.ui.steerFailure = null;
-      PDC.toast(r.detail || PDC.t('gui.composer.steer_delivered', null, 'Steering note delivered.'));
-      return true;
-    }
-    const detail = (r && r.detail) || PDC.t('gui.composer.steer_failed', null, 'Steering note was not delivered.');
-    S.ui.steerFailure = {
-      text: text,
-      detail: detail,
-      jobEnded: !(S.status && S.status.job),
-      epoch: RT.sessionEpoch,
-    };
-    PDC.toast(detail, true);
-    return false;
-  }, () => {
-    const detail = PDC.t('errors.connection_failed', null, 'Could not reach the server.');
-    S.ui.steerFailure = {
-      text: text,
-      detail: detail,
-      jobEnded: !(S.status && S.status.job),
-      epoch: RT.sessionEpoch,
-    };
-    PDC.toast(detail, true);
-    return false;
-  }).finally(() => {
-    S.ui.steeringBusy = false;
-    emit();
-  });
-}
-
-function retrySteer() {
-  const f = S.ui.steerFailure;
-  const note = (f && f.text) || (S.drafts[S.mode] || '').trim();
-  if (!note) { S.ui.steerFailure = null; emit(); return; }
-  S.drafts[S.mode] = note;
-  if (inputEl) inputEl.value = note;
-  const j = S.status && S.status.job;
-  if (j && j.kind === 'task' && S.status.allow_steering) {
-    deliverSteer(note);
-  } else {
-    S.ui.steerFailure = null;
-    emit();
-    send();
-  }
-}
-
 async function send(forceAuto) {
+  if (RT.pendingNewThreadPromise) {
+    try { await RT.pendingNewThreadPromise; } catch (_) {}
+  }
   const s = S.status, j = s.job;
   const submittedDraft = S.drafts[S.mode] || '';
   const text = submittedDraft.trim();
@@ -2736,6 +2756,10 @@ function TopBar() {
     <header id="topbar" data-tb-expanded=${S.ui.mobileTopbarExpanded ? '1' : '0'}>
       <div class="tb-row" id="tbRow1">
         <div class="brand"><img class="brand-icon" src="/static/icons/pedacito.svg" alt="" width="20" height="20" /><span class="brand-word">pe<span>da</span>cito</span></div>
+        <small title=${document.body.dataset.instance}
+               style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:32ch">
+          ${document.body.dataset.instance}
+        </small>
         <button id="mobileTopbarToggle" type="button" class="ghost small"
                 aria-expanded=${S.ui.mobileTopbarExpanded ? 'true' : 'false'}
                 title=${PDC.t('gui.topbar.toggle', null, 'Show/hide toolbar controls')}
@@ -3372,4 +3396,4 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
 }
 
 
-export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, rememberComposerSelection, resolveTerminalStatus, restoreComposerEditor, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, selectComposerMode, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft, writeUpdateDismissed };
+export { $, BASE_DOC_TITLE, HOW_TOPICS, HowPane, LiveStreamDrawer, MODES, MODE_ORDER, OPTS, PDC, PLAN_HINT, RT, S, add, applyStatus, askHow, btwClose, btwToggle, buildIndex, callSettings, cancelPendingAttachments, captureComposerOrigin, clear, clearHow, clearScopedDraft, composerHeightNow, consolidateSession, consumeCancelledAttachNotice, copyText, currentScope, diffMode, dismissUpdateReminder, dragComposer, emit, eventsUrl, fireWebNotification, h, handleSideCommand, helpClose, helpToggle, imageGenDialog, inputEl, isComposerOriginMatch, isForceStopReady, isNewerVersion, isReminderDismissed, job, jobActive, loadFiles, loadPlan, loadSettingsModule, loadPromptReport, loadReview, loadRunnerTargets, loadSnapshot, lsGet, lsSet, md, newGuiSession, newThread, openPreviewTab, openProject, openSetting, opt, refreshState, registerPendingAttach, rememberComposerSelection, resolveTerminalStatus, restoreComposerEditor, retrySteer, sanitizeDesktopBody, runAsTaskFromConfirm, runAutoAnyway, saveOpts, scheduleModeCheck, scopeKey, selectComposerMode, send, setAllowSubagents, setAutoRoute, setComposerH, setHighContrast, setPostEditVerify, setPromptDraft, setReasoningEffort, setThinkingLevel, setTitleAttention, setView, ssGet, ssSet, stop, stopButtonLabel, stopButtonTitle, switchGuiSession, switchProfile, switchToTaskMode, toggleComposer, toggleWebAlerts, unregisterPendingAttach, useForceStopReady, writeDraft, writeUpdateDismissed };

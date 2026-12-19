@@ -123,7 +123,6 @@ def save_card(card: dict) -> Path:
         p = _path()
         data = _load_all()
         data[card["key"]] = card
-        p.parent.mkdir(parents=True, exist_ok=True)
         fileio.write_bytes(p, json.dumps(data, indent=1).encode("utf-8"))
         return p
 
@@ -168,7 +167,6 @@ def save_server_metadata(base_url: str, model: str, *, labels=None,
         data[key] = card
         try:
             p = _path()
-            p.parent.mkdir(parents=True, exist_ok=True)
             fileio.write_bytes(p, json.dumps(data, indent=1).encode("utf-8"))
         except OSError:
             return card
@@ -326,6 +324,15 @@ def card_meta(card: dict | None) -> dict:
             # edit-format cleanliness measured by `pedacito calibrate`.
             "tok_per_s": float(measured.get("tok_per_s") or 0.0),
             "edit_format": float(measured.get("edit_format") or 0.0)}
+    if not is_image:
+        meta["score_measured"] = measured.get("overall") is not None
+        provenance = card.get("provenance")
+        if isinstance(provenance, dict) and provenance.get("status") == "partial":
+            meta["calibration_partial"] = True
+            meta["calibration_counts"] = {
+                key: len(values) if isinstance(values := provenance.get(key), list) else 0
+                for key in ("measured", "deferred", "unavailable")
+            }
     labels = _clean_labels(card.get("labels"))
     if labels is not None:
         meta["labels"] = labels
@@ -444,6 +451,18 @@ def card_fingerprint(info: dict | None = None, cfg=None) -> dict:
     resolved = str(info.get("resolved_model") or info.get("canonical_model") or "").strip()
     if resolved:
         fp["resolved_model"] = resolved
+    server_build = str(
+        info.get("server_build") or info.get("build")
+        or info.get("runtime_version") or info.get("server_version") or ""
+    ).strip()
+    if not server_build and cfg is not None:
+        server_build = str(
+            getattr(cfg, "server_build", "")
+            or getattr(cfg, "server_version", "")
+            or getattr(cfg, "runtime_version", "") or ""
+        ).strip()
+    if server_build:
+        fp["server_build"] = server_build
     return fp
 
 
@@ -462,6 +481,7 @@ def _legacy_card_fingerprint(card) -> dict:
         "tokenizer": measured.get("tokenizer") or card.get("tokenizer"),
         "template": measured.get("template") or card.get("template"),
         "resolved_model": card.get("resolved_model"),
+        "server_build": measured.get("server_build") or card.get("server_build"),
     }
     return card_fingerprint(pseudo_info, None)
 
@@ -475,6 +495,7 @@ _FINGERPRINT_FIELDS = (
     "tokenizer",
     "template",
     "resolved_model",
+    "server_build",
 )
 
 
@@ -592,6 +613,96 @@ def verify_card_identity(card, info: dict | None = None, cfg=None, *,
     }
 
 
+def compat_invalidation(card, cfg=None, *, info=None) -> dict:
+    """Check a card's saved compatibility fingerprint against current evidence.
+
+    Missing compatibility metadata on a legacy card is left alone (``valid``
+    is None) so old cards keep loading; a card that *claims* compatibility
+    metadata but is structurally incomplete, version-mismatched or changed on
+    a versioned dimension (weights, quantization, template, server build,
+    hardware, context) is invalidated. Pure data: no probes, no writes.
+    """
+    if not isinstance(card, dict):
+        return {"valid": None, "stale": False, "reason": "no model card",
+                "changed": [], "incomplete": [], "saved_incomplete": []}
+    saved = card.get("compat")
+    if not isinstance(saved, dict) or not saved:
+        return {"valid": None, "stale": False,
+                "reason": "no compatibility metadata on card",
+                "changed": [], "incomplete": [], "saved_incomplete": []}
+    try:
+        from . import inference_opt
+    except Exception:
+        return {"valid": None, "stale": False,
+                "reason": "compatibility probe unavailable",
+                "changed": [], "incomplete": [], "saved_incomplete": []}
+    saved_fields = inference_opt._compat_fields_of(saved)
+    saved_digest = inference_opt._compat_digest_of(saved)
+    saved_incomplete = inference_opt._compat_missing_dimensions(saved)
+    if not saved_fields and not saved_digest:
+        return {"valid": False, "stale": True,
+                "reason": "incomplete compatibility metadata: missing "
+                          "fingerprint fields and digest",
+                "changed": [], "incomplete": list(inference_opt.COMPAT_DIMENSIONS),
+                "saved_incomplete": saved_incomplete}
+    if not saved_fields:
+        return {"valid": False, "stale": True,
+                "reason": "incomplete compatibility metadata: missing "
+                          "fingerprint fields",
+                "changed": [], "incomplete": list(inference_opt.COMPAT_DIMENSIONS),
+                "saved_incomplete": saved_incomplete}
+    current_info = dict(info) if isinstance(info, dict) else {}
+    if not current_info:
+        fp = card.get("fingerprint")
+        if isinstance(fp, dict):
+            current_info = dict(fp)
+    # The card's stored fingerprint must not shadow a changed configuration
+    # field behind the same endpoint: a changed template, quantization, weight
+    # identity or server build is current evidence and must flip the digest.
+    if cfg is not None and current_info:
+        if str(getattr(cfg, "chat_template", "") or "").strip() \
+                or str(getattr(cfg, "template", "") or "").strip():
+            current_info.pop("template", None)
+            current_info.pop("chat_template", None)
+        if str(getattr(cfg, "model_quant", "") or "").strip():
+            current_info.pop("quantization", None)
+            current_info.pop("quant", None)
+        if str(getattr(cfg, "model_digest", "") or "").strip():
+            current_info.pop("model_digest", None)
+            current_info.pop("digest", None)
+            current_info.pop("weights_digest", None)
+            current_info.pop("weights_sha256", None)
+        if int(getattr(cfg, "model_size_bytes", 0) or 0) > 0:
+            current_info.pop("size_bytes", None)
+        if str(getattr(cfg, "server_build", "") or "").strip() \
+                or str(getattr(cfg, "server_version", "") or "").strip() \
+                or str(getattr(cfg, "runtime_version", "") or "").strip():
+            current_info.pop("server_build", None)
+            current_info.pop("build", None)
+            current_info.pop("server_version", None)
+            current_info.pop("runtime_version", None)
+        cfg_model = str(getattr(cfg, "model", "") or "").strip()
+        card_model = str(card.get("model") or "").strip()
+        if cfg_model and card_model and cfg_model != card_model:
+            current_info.pop("resolved_model", None)
+            current_info.pop("canonical_model", None)
+            current_info.pop("model", None)
+    try:
+        current = inference_opt.compatibility_diagnostics(
+            cfg, info=current_info, card=card, thinking=card)
+    except Exception as exc:
+        return {"valid": False, "stale": True,
+                "reason": f"compatibility metadata could not be checked: "
+                          f"{type(exc).__name__}",
+                "changed": [], "incomplete": saved_incomplete,
+                "saved_incomplete": saved_incomplete}
+    status = inference_opt.recommendation_status(saved, current)
+    status["stale"] = not bool(status.get("valid"))
+    status["saved_incomplete"] = saved_incomplete
+    status.setdefault("incomplete", [])
+    return status
+
+
 def load(cfg, allow_stale: bool = False) -> dict | None:
     """The saved card for the configured server+model, or None when there is
     none, it is from an unknown card version, or it has expired. A v1 card is
@@ -616,6 +727,17 @@ def load(cfg, allow_stale: bool = False) -> dict | None:
         card["_needs_recalibrate"] = True
         card["_fingerprint_drift"] = drift
         card["_requires_reprobe"] = True
+    compat_state = compat_invalidation(card, cfg)
+    if compat_state.get("stale"):
+        card["_needs_recalibrate"] = True
+        card["_requires_reprobe"] = True
+        card["_compat_invalidated"] = compat_state
+        changed = [str(x) for x in (compat_state.get("changed") or ())]
+        if changed or not drift:
+            card["_fingerprint_drift"] = sorted(set(
+                list(drift or ()) + changed)) if changed else list(drift or ())
+            if not card["_fingerprint_drift"]:
+                card["_fingerprint_drift"] = ["compatibility_metadata"]
     age_days = (time.time() - float(card.get("ts", 0))) / 86400
     if age_days > CARD_TTL_DAYS and not allow_stale:
         return None
@@ -808,6 +930,63 @@ def _soft_apply_arch_defaults(cfg) -> None:
         pass                    # best-effort: never break a run over defaults
 
 
+def _manual_capability_overrides(cfg) -> dict:
+    """Manual capability overrides from cfg or the active profile body.
+
+    An override is an explicit user decision: it survives stale probe
+    invalidation and conservative fallback, exactly like an explicit config
+    value beats a model-card choice.
+    """
+    out: dict = {}
+    direct = getattr(cfg, "capability_overrides", None)
+    if isinstance(direct, dict):
+        out.update(direct)
+    try:
+        profiles = getattr(cfg, "profiles", None) or {}
+        active = str(getattr(cfg, "active_profile", "") or "")
+        body = profiles.get(active) if isinstance(profiles, dict) else None
+        if isinstance(body, dict):
+            for key in ("capability_overrides", "calibration_overrides"):
+                value = body.get(key)
+                if isinstance(value, dict):
+                    out.update(value)
+    except Exception:
+        pass
+    return out
+
+
+def _apply_manual_overrides(cfg, overrides: dict) -> None:
+    """Apply manual override settings/config values and record provenance."""
+    from .config.schema import _FIELDS
+    if not isinstance(overrides, dict):
+        return
+    sources = getattr(cfg, "sources", None)
+    if not isinstance(sources, dict):
+        sources = {}
+        cfg.sources = sources
+    applied: dict = {}
+    for key, value in overrides.items():
+        name = str(key or "").strip()
+        if not name:
+            continue
+        if name not in _FIELDS:
+            # Domain-level overrides (usable_context_tokens, edits...) stay on
+            # the capability evidence; keep a record for callers.
+            applied[name] = value
+            continue
+        try:
+            setattr(cfg, name, value)
+        except Exception:
+            continue
+        sources[name] = "manual override"
+        applied[name] = value
+    if applied:
+        try:
+            cfg._manual_overrides = applied
+        except Exception:
+            pass
+
+
 def apply(cfg) -> dict | None:
     """Attach the card to `cfg` and let its choices fill settings the user
     left at their built-in defaults. Returns the card (or None)."""
@@ -824,10 +1003,13 @@ def apply(cfg) -> dict | None:
         # are not the means `choose()` now reads.
         card = None
     cfg._card = card
+    manual_overrides = _manual_capability_overrides(cfg)
     if not card:
         # ARCH-26: no card yet -- the family library still soft-fills the
         # sampler/temperature defaults for a local model (never hosted).
         _soft_apply_arch_defaults(cfg)
+        if manual_overrides:
+            _apply_manual_overrides(cfg, manual_overrides)
         return None
     if card.get("modality") == "image":
         return None
@@ -933,6 +1115,29 @@ def apply(cfg) -> dict | None:
         else:
             print("[model card] warning: semantic_search is on, but this model "
                   "reported no embeddings support", file=sys.stderr)
+    # WP-9503 03a: conservative fallback when probe evidence failed/stale,
+    # then explicit manual overrides always win (including over fallback).
+    try:
+        from .config.schema import _FIELDS as _card_fields
+        caps = card.get("capabilities") if isinstance(
+            card.get("capabilities"), dict) else {}
+        fallback = caps.get("fallback") if isinstance(
+            caps.get("fallback"), dict) else {}
+        reasons = [str(r) for r in fallback.get("reasons") or ()]
+        hard_failure = bool(caps.get("stale")) or any(
+            "failed" in reason for reason in reasons)
+        if fallback.get("applied") and hard_failure:
+            for name, value in (fallback.get("choices") or {}).items():
+                if name in _card_fields and not explicit_override(name):
+                    src = sources.get(name, "default")
+                    if src == "default" or src == "model card" \
+                            or src.startswith("model card"):
+                        setattr(cfg, name, value)
+                        sources[name] = "model card (conservative fallback)"
+    except Exception:
+        pass
+    if manual_overrides:
+        _apply_manual_overrides(cfg, manual_overrides)
     return card
 
 
@@ -3505,7 +3710,7 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
     try:
         from . import inference_opt
         card["compat"] = inference_opt.compatibility_diagnostics(
-            cfg, info=info, thinking=thinking_fields or None)
+            cfg, info=info, card=card, thinking=thinking_fields or None)
     except Exception:
         pass
     # Explicit calibration records the same per-probe provenance vocabulary
@@ -3546,6 +3751,15 @@ def calibrate(client, cfg, verbose: bool = True, quick: bool = False,
         elapsed_seconds=float(card.get("seconds") or 0.0))
     card["provenance"] = prov
     card["probe_status"] = metric_status
+    try:
+        from . import calibration
+        compat = card.get("compat") if isinstance(card.get("compat"),
+                                                   dict) else {}
+        card["capabilities"] = calibration.bounded_initial_checks(
+            cfg, card=card, info=info,
+            metadata_incomplete=bool(compat.get("required_missing")))
+    except Exception:
+        pass
     return card
 
 
@@ -4149,7 +4363,16 @@ def _calibrate_bounded(client, cfg, *, verbose: bool = False,
     try:
         from . import inference_opt
         card["compat"] = inference_opt.compatibility_diagnostics(
-            cfg, info=info)
+            cfg, info=info, card=card)
+    except Exception:
+        pass
+    try:
+        from . import calibration
+        compat = card.get("compat") if isinstance(card.get("compat"),
+                                                   dict) else {}
+        card["capabilities"] = calibration.bounded_initial_checks(
+            cfg, card=card, info=info,
+            metadata_incomplete=bool(compat.get("required_missing")))
     except Exception:
         pass
     return card
@@ -4173,6 +4396,13 @@ def calibrate_first_use(client, cfg, *, budget_seconds: float | None = None,
 
 # Backwards/alias-friendly name for callers that prefer the bounded wording.
 calibrate_bounded = calibrate_first_use
+
+
+def run_deep_probes(client, cfg, **kwargs):
+    """Opt-in deep capability probes (thin wrapper over
+    :func:`calibration.run_deep_probes`); never runs automatically."""
+    from . import calibration
+    return calibration.run_deep_probes(client, cfg, **kwargs)
 
 
 # ------------------------------------------------- Tier-0 micro-calibration
@@ -4221,17 +4451,25 @@ def _micro_timing(client) -> dict:
         rec = None
     src = rec if rec is not None else client
 
+    def _raw(name):
+        if isinstance(src, dict):
+            return src.get(name)
+        return getattr(src, name, None)
+
     def _f(name) -> float:
         try:
-            return float(getattr(src, name, 0) or 0)
+            return float(_raw(name) or 0)
         except (TypeError, ValueError):
             return 0.0
 
     started = _f("request_started_at")
     first = _f("first_token_at")
     ttft = first - started if (started > 0 and first > started) else 0.0
+    raw_timings = _raw("timings")
+    if not isinstance(raw_timings, dict):
+        raw_timings = _raw("last_timings")
     return {
-        "timings": dict(getattr(src, "last_timings", {}) or {}),
+        "timings": dict(raw_timings or {}),
         "prompt_tokens": int(_f("prompt_tokens")
                              or _f("last_prompt_tokens")),
         "completion_tokens": int(_f("completion_tokens")
@@ -4486,12 +4724,27 @@ def micro_calibrate(client, cfg, *, verbose: bool = False) -> dict:
     compat: dict = {}
     try:
         from . import inference_opt
+        pseudo_card = {"model": cfg.model, "measured": measured,
+                       "fingerprint": fp}
+        if thinking:
+            pseudo_card.update(thinking)
         compat = inference_opt.compatibility_diagnostics(
-            cfg, info=info, thinking=thinking or None)
+            cfg, info=info, card=pseudo_card, thinking=thinking or None)
     except Exception:
         pass
+    capabilities: dict = {}
+    try:
+        from . import calibration
+        capabilities = calibration.bounded_initial_checks(
+            cfg, info=info, measurements=measured,
+            card=({"thinking_mode": thinking.get("thinking_mode"),
+                   "thinking_verified": thinking.get("thinking_verified")}
+                  if thinking else None),
+            metadata_incomplete=bool(compat.get("required_missing")))
+    except Exception:
+        capabilities = {}
     return {"measured": measured, "thinking": thinking, "fingerprint": fp,
-            "compat": compat,
+            "compat": compat, "capabilities": capabilities,
             "info": info, "seconds": round(time.time() - t0, 2),
             "probes": probes, "chats_ok": chats_ok}
 
@@ -4558,7 +4811,8 @@ def auto_micro_calibrate(cfg, client=None, *, verbose: bool = False) -> dict | N
                 "tier": 0, "fingerprint": micro.get("fingerprint") or {},
                 # WP-9317 P1: the versioned compatibility fingerprint from the
                 # Tier-0 probe rides on the card (data-only).
-                "compat": micro.get("compat") or {}}
+                "compat": micro.get("compat") or {},
+                "capabilities": micro.get("capabilities") or {}}
         if thinking:
             card.update(thinking)
         save_card(card)
@@ -4672,7 +4926,10 @@ def render(card: dict) -> str:
     c = card.get("choices", {})
     age = (time.time() - float(card.get("ts", 0))) / 86400
     lines = [f"model card for {card.get('model')}  ({age:.1f} days old, "
-             f"overall {m.get('overall', '?')})"]
+             f"overall {m.get('overall', 'not measured')})"]
+    provenance = card.get("provenance")
+    if isinstance(provenance, dict) and provenance.get("status") == "partial":
+        lines.append("  Partial calibration; run `pdc calibrate --recalibrate` for a full measurement.")
     if card.get("_needs_recalibrate"):
         lines.append("  (v1 card: re-calibrate to record per-probe means)")
     if _card_missing_temperatures(card):

@@ -454,22 +454,24 @@ def test_playwright_hidden_tab_terminal_status_notifications_w089_and_w020(gui, 
                 ({"terminal_status": "done", "error": ""}, "Run finished"),
             ]
 
-            state_queue: list[dict] = []
+            # Serve a single controlled state rather than a FIFO queue: boot
+            # and SSE-driven background /api/state polls must not steal the
+            # scripted active/ended payloads out from under the test.
+            current_state = [{
+                "session_id": "gui-default",
+                "root": str(tmp_path / "proj"),
+                "job": None,
+                "error": "",
+                "engine": {"phase": "done"},
+                "threads": [],
+                "gui_sessions": [],
+            }]
 
             def _serve_state(route):
-                payload = state_queue.pop(0) if state_queue else {
-                    "session_id": "gui-default",
-                    "root": str(tmp_path / "proj"),
-                    "job": None,
-                    "error": "",
-                    "engine": {"phase": "done"},
-                    "threads": [],
-                    "gui_sessions": [],
-                }
                 route.fulfill(
                     status=200,
                     content_type="application/json",
-                    body=json.dumps(payload),
+                    body=json.dumps(current_state[0]),
                 )
 
             page.route("**/api/state*", _serve_state)
@@ -499,7 +501,7 @@ def test_playwright_hidden_tab_terminal_status_notifications_w089_and_w020(gui, 
                     "engine": {"phase": "done"},
                     **term_fields,
                 }
-                state_queue[:] = [active_state, ended_state]
+                current_state[0] = active_state
                 page.evaluate("() => window.PDC.refreshState()")
                 page.wait_for_function(
                     "(id) => window.PDC.S.status.job && window.PDC.S.status.job.id === id",
@@ -507,6 +509,7 @@ def test_playwright_hidden_tab_terminal_status_notifications_w089_and_w020(gui, 
                     timeout=5000,
                 )
                 before_n = page.evaluate("() => window.__NOTIFS__.length")
+                current_state[0] = ended_state
                 page.evaluate("() => window.PDC.refreshState()")
                 page.wait_for_function(
                     "(n) => window.__NOTIFS__.length > n",
@@ -522,39 +525,37 @@ def test_playwright_hidden_tab_terminal_status_notifications_w089_and_w020(gui, 
                     assert doc_title.startswith("\u26A0 "), doc_title
 
             # W020: raw error paths & permission action_summary must NEVER leak to desktop Notification
-            state_queue[:] = [
-                {
-                    "session_id": "gui-default",
-                    "root": str(tmp_path / "proj"),
-                    "job": {
-                        "id": 999, "kind": "task", "title": "Edit /Users/alice/secret/.env",
-                        "started": time.time(), "cancelled": False, "cancelled_at": 0,
-                        "live_reasoning": "", "live_content": "",
-                        "live_tokens": 0, "live_tok_per_sec": 0,
-                        "stream_phase": "", "tool_timeline": [], "subagents": [],
-                    },
-                    "error": "",
-                    "engine": {"phase": "gather"},
-                    "threads": [],
-                    "gui_sessions": [],
+            current_state[0] = {
+                "session_id": "gui-default",
+                "root": str(tmp_path / "proj"),
+                "job": {
+                    "id": 999, "kind": "task", "title": "Edit /Users/alice/secret/.env",
+                    "started": time.time(), "cancelled": False, "cancelled_at": 0,
+                    "live_reasoning": "", "live_content": "",
+                    "live_tokens": 0, "live_tok_per_sec": 0,
+                    "stream_phase": "", "tool_timeline": [], "subagents": [],
                 },
-                {
-                    "session_id": "gui-default",
-                    "root": str(tmp_path / "proj"),
-                    "job": None,
-                    "error": "/Users/alice/secret/repo.py: Token sk-secret-123456 failed",
-                    "terminal_status": "failed",
-                    "engine": {"phase": "done"},
-                    "threads": [],
-                    "gui_sessions": [],
-                },
-            ]
+                "error": "",
+                "engine": {"phase": "gather"},
+                "threads": [],
+                "gui_sessions": [],
+            }
             page.evaluate("() => window.PDC.refreshState()")
             page.wait_for_function(
                 "() => window.PDC.S.status.job && window.PDC.S.status.job.id === 999",
                 timeout=5000,
             )
             before_n = page.evaluate("() => window.__NOTIFS__.length")
+            current_state[0] = {
+                "session_id": "gui-default",
+                "root": str(tmp_path / "proj"),
+                "job": None,
+                "error": "/Users/alice/secret/repo.py: Token sk-secret-123456 failed",
+                "terminal_status": "failed",
+                "engine": {"phase": "done"},
+                "threads": [],
+                "gui_sessions": [],
+            }
             page.evaluate("() => window.PDC.refreshState()")
             page.wait_for_function(
                 "(n) => window.__NOTIFS__.length > n",
@@ -569,7 +570,8 @@ def test_playwright_hidden_tab_terminal_status_notifications_w089_and_w020(gui, 
             assert "repo.py" not in combined
 
             # Permission request W020 check
-            state_queue[:] = [{
+            before_n = page.evaluate("() => window.__NOTIFS__.length")
+            current_state[0] = {
                 "session_id": "gui-default",
                 "root": str(tmp_path / "proj"),
                 "job": None,
@@ -582,8 +584,7 @@ def test_playwright_hidden_tab_terminal_status_notifications_w089_and_w020(gui, 
                 "engine": {"phase": "idle"},
                 "threads": [],
                 "gui_sessions": [],
-            }]
-            before_n = page.evaluate("() => window.__NOTIFS__.length")
+            }
             page.evaluate("() => window.PDC.refreshState()")
             page.wait_for_function(
                 "(n) => window.__NOTIFS__.length > n",

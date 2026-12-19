@@ -635,7 +635,10 @@ def _restart_process(argv: list[str], ready=None, outcome=None, *,
                 ready.set()
             return result
         try:
-            subprocess.Popen(argv)
+            from pedacito import instance_paths
+            subprocess.Popen(
+                argv,
+                env=instance_paths.apply_identity_env(os.environ))
         except OSError as exc:
             result.update(ok=False,
                           detail="Could not start the restarted Pedacito: "
@@ -1079,6 +1082,7 @@ def _control(q, body):
             enqueue=enqueue, branch=branch,
             cancel=lambda: jobs.stop_job(force=bool(body.get("force"))), retry=retry)
 
+@get("/api/control/snapshot")
 @post("/api/control/snapshot")
 def _control_snapshot(q, body=None):
     """WP-9316: the session's control-plane snapshot (commands + drafts)."""

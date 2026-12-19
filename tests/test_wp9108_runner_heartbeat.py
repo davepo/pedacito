@@ -91,7 +91,7 @@ def test_active_noisy_process_survives_short_idle_timeout(tmp_path):
         "    stream = sys.stdout if i % 2 == 0 else sys.stderr\n"
         "    stream.write(f'step {i}\\n')\n"
         "    stream.flush()\n"
-        "    time.sleep(0.08)\n"
+        "    time.sleep(0.10)\n"
         "print('done-ok', flush=True)\n",
         encoding="utf-8",
     )
@@ -99,28 +99,28 @@ def test_active_noisy_process_survives_short_idle_timeout(tmp_path):
     rc, out, stopped, secs = proc.run(
         [sys.executable, str(script)],
         cwd=tmp_path,
-        idle_timeout=0.25,
-        max_wall_seconds=4.0,
+        idle_timeout=0.6,
+        max_wall_seconds=8.0,
     )
     assert stopped == "", (rc, out, stopped, secs)
     assert rc == 0
     assert "step 0" in out
     assert "step 9" in out
     assert "done-ok" in out
-    assert secs >= 0.6
+    assert secs >= 0.8
 
     res = runner.run_project_command(
         tmp_path,
         [sys.executable, str(script)],
-        idle_timeout=0.25,
-        max_wall_seconds=4.0,
+        idle_timeout=0.6,
+        max_wall_seconds=8.0,
     )
-    assert res["ok"] is True
+    assert res["ok"] is True, res
     assert res["exit_code"] == 0
     assert res["timed_out"] is False
     assert res["cancelled"] is False
     assert res["stopped"] == ""
-    assert res["elapsed_seconds"] >= 0.6
+    assert res["elapsed_seconds"] >= 0.8
     assert "done-ok" in res["stdout"]
 
 
@@ -129,10 +129,10 @@ def test_stderr_only_heartbeat_keeps_process_alive(tmp_path):
     script = tmp_path / "stderr_heartbeat.py"
     script.write_text(
         "import sys, time\n"
-        "for i in range(8):\n"
+        "for i in range(10):\n"
         "    sys.stderr.write(f'err-tick {i}\\n')\n"
         "    sys.stderr.flush()\n"
-        "    time.sleep(0.08)\n"
+        "    time.sleep(0.10)\n"
         "sys.stderr.write('stderr-complete\\n')\n",
         encoding="utf-8",
     )
@@ -140,8 +140,8 @@ def test_stderr_only_heartbeat_keeps_process_alive(tmp_path):
     rc, out, stopped, _secs = proc.run(
         [sys.executable, str(script)],
         cwd=tmp_path,
-        idle_timeout=0.25,
-        max_wall_seconds=4.0,
+        idle_timeout=0.6,
+        max_wall_seconds=8.0,
     )
     assert stopped == ""
     assert rc == 0

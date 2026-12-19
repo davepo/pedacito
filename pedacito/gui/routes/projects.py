@@ -318,13 +318,134 @@ def _memory_post(q, body):
     return 200, out
 
 def _skills_payload(root, task: str = "") -> dict:
-    from .. import skills
-    out: dict = {"ok": True, "skills": skills.list_skills(root)}
+    from pedacito import evidence_recipes, skills
+    out: dict = {
+        "ok": True,
+        "skills": skills.list_skills(root),
+        "evidence_recipes": [r.as_dict() for r in evidence_recipes.list_recipes(root)],
+    }
     if task.strip():
         out["matches"] = [
             {"name": r["name"], "score": r["score"]}
             for r in skills.select_skills(root, task)]
+        out["evidence_matches"] = [
+            {"name": r["name"], "score": r["score"], "variant": r["variant"]}
+            for r in evidence_recipes.select_recipes(root, task)]
     return out
+
+
+@get("/api/evidence/recipes")
+def _evidence_recipes_get(q, body=None):
+    """List WP-9504 evidence recipes and optional trigger matches for `task`."""
+    from pedacito import evidence_recipes
+    root = _effective_root()
+    task = str((q.get("task") or [""])[0] or "")
+    variant = str((q.get("variant") or ["auto"])[0] or "auto")
+    with STATE.lock:
+        cfg = STATE.cfg
+    try:
+        items = evidence_recipes.list_recipes(root)
+        chosen = evidence_recipes.resolve_variant(cfg, variant)
+    except ValueError as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    payload: dict = {
+        "ok": True,
+        "schema": evidence_recipes.EVIDENCE_SCHEMA,
+        "variant": chosen,
+        "recipes": [r.as_dict() for r in items],
+    }
+    if task.strip():
+        payload["matches"] = evidence_recipes.select_recipes(
+            root, task, cfg, variant=variant)
+        payload["rendered"] = evidence_recipes.render_selected(root, task, cfg)
+    return 200, payload
+
+
+@post("/api/evidence/impact")
+def _evidence_impact_post(q, body):
+    """Run bounded WP-9504 change_impact over the open project."""
+    from pedacito import evidence, evidence_recipes
+    root = _effective_root()
+    target = str(body.get("target") or "").strip()
+    symbol = str(body.get("symbol") or "").strip()
+    variant = str(body.get("variant") or "auto").strip()
+    if not target and not symbol:
+        return 400, {"ok": False, "detail": "Pass `symbol` or `target`."}
+    with STATE.lock:
+        cfg, idx = STATE.cfg, STATE.index
+    try:
+        chosen = evidence_recipes.resolve_variant(cfg, variant)
+    except ValueError as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    lim = (evidence_recipes.SMALL_LIMITS if chosen == "small"
+           else evidence.DEFAULT_LIMITS)
+    res = evidence.change_impact(
+        root, target=target or None, symbol=symbol, index=idx, cfg=cfg,
+        max_definitions=lim["max_definitions"],
+        max_callers=lim["max_callers"],
+        max_sites_per_caller=lim["max_sites_per_caller"],
+        max_affected_files=lim["max_affected_files"],
+        max_tests=lim["max_tests"],
+    )
+    return 200, res
+
+
+@post("/api/evidence/failure")
+def _evidence_failure_post(q, body):
+    """Run bounded WP-9504 failure_extraction on a saved log or text."""
+    from pedacito import evidence, evidence_recipes
+    root = _effective_root()
+    log_path = str(body.get("log_path") or "").strip()
+    log_text = str(body.get("log_text") or "")
+    repro_key = str(body.get("repro_key") or "").strip()
+    variant = str(body.get("variant") or "auto").strip()
+    if not log_path and not log_text.strip():
+        return 400, {"ok": False, "detail": "Pass `log_path` or `log_text`."}
+    with STATE.lock:
+        cfg, idx = STATE.cfg, STATE.index
+    try:
+        chosen = evidence_recipes.resolve_variant(cfg, variant)
+    except ValueError as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    lim = (evidence_recipes.SMALL_LIMITS if chosen == "small"
+           else evidence.DEFAULT_LIMITS)
+    res = evidence.failure_extraction(
+        log_text=log_text if log_text else None,
+        log_path=log_path if log_path else None,
+        root=root, index=idx, cfg=cfg, repro_key=repro_key,
+        max_failures=lim["max_failures"],
+        max_frames=lim["max_frames"],
+        max_source_lines=lim["max_source_lines"],
+    )
+    return 200, res
+
+
+@post("/api/evidence/completion")
+def _evidence_completion_post(q, body):
+    """Run bounded WP-9504 completion_evidence for a task/checks."""
+    from pedacito import evidence, evidence_recipes
+    root = _effective_root()
+    task_text = str(body.get("task") or "").strip()
+    checks = body.get("checks")
+    requirements = body.get("requirements")
+    variant = str(body.get("variant") or "auto").strip()
+    with STATE.lock:
+        cfg, idx = STATE.cfg, STATE.index
+    try:
+        chosen = evidence_recipes.resolve_variant(cfg, variant)
+    except ValueError as exc:
+        return 400, {"ok": False, "detail": str(exc)}
+    lim = (evidence_recipes.SMALL_LIMITS if chosen == "small"
+           else evidence.DEFAULT_LIMITS)
+    res = evidence.completion_evidence(
+        root, task=task_text, requirements=requirements, checks=checks,
+        index=idx,
+        max_requirements=lim["max_requirements"],
+        max_diff_files=lim["max_diff_files"],
+        max_checks=lim["max_checks"],
+        max_obligations=lim["max_obligations"],
+    )
+    return 200, res
 
 @get("/api/skills")
 def _skills_get(q, body=None):

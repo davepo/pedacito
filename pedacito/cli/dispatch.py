@@ -43,6 +43,7 @@ class _TelemetrySuppressingStream:
         return getattr(self._inner, name)
 
 from .. import i18n
+from ..command_aliases import extract_cli_lang, normalize_cli_argv
 from . import registry as _registry
 
 
@@ -619,6 +620,13 @@ def _stdio_is_interactive() -> bool:
 
 def _user_config_path_light() -> Path:
     """Resolve USER_CONFIG without eagerly importing pedacito.config.loader."""
+    try:
+        from .. import instances as _instances_mod
+        identity = _instances_mod.frozen_identity()
+        if identity is not None and not identity.is_personal:
+            return identity.user_config
+    except Exception:
+        pass
     cli_mod = sys.modules.get("pedacito.cli")
     if cli_mod is not None and "USER_CONFIG" in vars(cli_mod):
         return Path(vars(cli_mod)["USER_CONFIG"])
@@ -632,17 +640,7 @@ def _user_config_path_light() -> Path:
 def _preparse_lang_light(argv=None) -> str:
     """Resolve CLI language lightly (no full config load) before build_parser()."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    cli_lang = None
-    i = 0
-    while i < len(raw_argv):
-        tok = str(raw_argv[i])
-        if tok == "--lang" and i + 1 < len(raw_argv):
-            cli_lang = raw_argv[i + 1]
-            i += 2
-            continue
-        if tok.startswith("--lang="):
-            cli_lang = tok.split("=", 1)[1]
-        i += 1
+    cli_lang = extract_cli_lang(raw_argv)
     cfg_stub = None
     if cli_lang is None and not os.environ.get("PEDACITO_LANG") \
             and not os.environ.get("PEDACITO_LANGUAGE"):
@@ -665,6 +663,7 @@ def _preparse_lang_light(argv=None) -> str:
 
 def _default_codemod_action_light(argv: list[str]) -> list[str]:
     """Insert `preview` when the codemod action is omitted (stdlib-only)."""
+    argv = normalize_cli_argv(argv)
     i = 0
     while i < len(argv):
         token = argv[i]
@@ -899,6 +898,11 @@ def main(argv=None) -> int:
             pass
         return 130
     finally:
+        try:
+            from .. import isolation as _isolation_mod
+            _isolation_mod.finish_cli_isolation()
+        except Exception:
+            pass
         if not broken_pipe:
             sys.stdout = real_stdout
         if _RUNTIME is not None:
@@ -1137,10 +1141,47 @@ def _restore_tty_broker() -> None:
     _cli_broker_prev = None
 
 
+def env_iso_flag(name: str) -> bool:
+    return str(os.environ.get(name, "")).strip().lower() in (
+        "1", "true", "yes", "on")
+
+
 def _dispatch_main(argv=None) -> int:
-    _configure_stdio_light()
-    active_lang = _preparse_lang_light(argv)
     raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Freeze the instance identity BEFORE language/config path lookup and
+    # before importing pedacito.config or anything that logs.  Fail closed
+    # with exit 2 rather than silently falling back to personal paths.
+    from .. import instances as _instances_mod
+    from .. import isolation as _isolation
+    isolated_env = None
+    protect_config = False
+    try:
+        raw_argv, explicit_instance = _instances_mod.extract_instance_flag(
+            raw_argv)
+        raw_argv, isolated, protect_config = (
+            _isolation.extract_isolation_flags(raw_argv))
+        env_iso = env_iso_flag(_isolation.ENV_ISOLATED)
+        if isolated or env_iso:
+            isolated_env = _isolation.begin_isolated_cli(
+                raw_argv, instance_name=explicit_instance)
+            # The isolated private instance already carries the selected
+            # name; do not resolve a name from the outer registry again.
+            explicit_instance = None
+        else:
+            # Personal paths are environment-dynamic by contract; a fresh CLI
+            # invocation in the same process (tests, embedded callers) must
+            # not be stuck on an earlier personal resolution. Named/frozen
+            # non-personal identities still fail closed on a mismatch.
+            frozen = _instances_mod.frozen_identity()
+            if frozen is not None and frozen.is_personal:
+                _instances_mod.reset_instance_identity()
+        _instances_mod.freeze_for_cli(explicit_name=explicit_instance)
+    except (_instances_mod.InstanceError, _isolation.IsolationError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    _configure_stdio_light()
+    raw_argv = normalize_cli_argv(raw_argv)
+    active_lang = _preparse_lang_light(raw_argv)
     from .parser import (_HELP_FLAGS, _command_position,
                          _normalize_package_alias, build_parser)
     raw_argv = _normalize_package_alias(raw_argv)
@@ -1155,6 +1196,14 @@ def _dispatch_main(argv=None) -> int:
         _default_codemod_action_light(raw_argv))
     if wait_lock_timeout is not None:
         args.wait_lock = wait_lock_timeout
+    try:
+        _isolation.enforce_after_parse(
+            args, raw_argv, isolated_env=isolated_env,
+            protect_config=protect_config or bool(
+                env_iso_flag(_isolation.ENV_PROTECT_CONFIG)))
+    except (_instances_mod.InstanceError, _isolation.IsolationError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     # `pedacito rpc --describe` is a pure protocol-introspection command: no
     # runtime, model, config or index is needed (and none must be touched).
     if args.cmd == "rpc" and getattr(args, "describe", False):

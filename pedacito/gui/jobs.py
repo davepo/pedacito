@@ -142,8 +142,9 @@ class _JobBudgetScope:
             self.root_task_id = str(
                 getattr(self.ledger, "root_task_id", "") or "")
             if self.root is not None and self.root_task_id:
+                from .. import instance_paths
                 self.receipt_path = (
-                    self.root / ".pedacito" / "receipts"
+                    instance_paths.project_state_dir(self.root) / "receipts"
                     / f"{self.root_task_id}.json")
             self.preflight_error = self._preflight_strict_unknown_pricing()
         if self.job is not None:
@@ -3530,13 +3531,15 @@ def run_calibrate(job: Job, opts: dict) -> None:
                           require_hardware=False, warn_budgets=False)
     label = name or cfg.active_profile or "the current config"
     if imagegen.profile_is_image_model(cfg):
+        from .. import isolation as _isolation
         cfg._cancel_event = job.cancel_event
         STATE.add_message(
             "system", f"Probing image profile '{label}' \u2014 {cfg.model} at "
             f"{cfg.base_url} (1-call image check).", kind="calibrating")
         card = modelcard.calibrate_image_model(
             cfg, verbose=True, cancel_event=job.cancel_event)
-        path = modelcard.save_card(card)
+        with _isolation.owner_config_change():
+            path = modelcard.save_card(card)
         m = card.get("measured") or {}
         if m.get("image_ok"):
             STATE.add_message(
@@ -3564,10 +3567,12 @@ def run_calibrate(job: Job, opts: dict) -> None:
         priority=leases_mod.LeasePriority.EXCLUSIVE, timeout_s=0.0,
         cancel_event=job.cancel_event)
     try:
+        from .. import isolation as _isolation
         client.check(warn=False)
         client.warmup()
         card = modelcard.calibrate(client, cfg, verbose=True, quick=quick)
-        path = modelcard.save_card(card)
+        with _isolation.owner_config_change():
+            path = modelcard.save_card(card)
     finally:
         lease.release()
     m = card.get("measured") or {}
@@ -3663,9 +3668,11 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
                             cfg.base_url, cfg.model, cfg)
                     except Exception:
                         pass
+                    from .. import isolation as _isolation
                     card = modelcard.calibrate_image_model(
                         cfg, verbose=True, cancel_event=job.cancel_event)
-                    path = modelcard.save_card(card)
+                    with _isolation.owner_config_change():
+                        path = modelcard.save_card(card)
                     done += 1
                     m = card.get("measured") or {}
                     status = (f"verified ({m.get('latency_s', '?')}s)"
@@ -3717,11 +3724,13 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
                         cfg.base_url, cfg.model, cfg)
                 except Exception:
                     pass
+                from .. import isolation as _isolation
                 client.check(warn=False)
                 client.warmup()
                 card = modelcard.calibrate(client, cfg, verbose=True,
                                            quick=quick)
-                path = modelcard.save_card(card)
+                with _isolation.owner_config_change():
+                    path = modelcard.save_card(card)
                 done += 1
                 m = card.get("measured") or {}
                 STATE.add_message(

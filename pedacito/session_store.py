@@ -1839,7 +1839,9 @@ class SessionStore(SQLiteStore):
         self.redact = bool(redact)
         if root is None:
             self.root: Path | None = None
-            db_path = config_mod.USER_STATE_DIR / GLOBAL_SESSIONS_SUBDIR / DB_NAME
+            from . import instance_paths
+            db_path = (instance_paths.user_state_dir()
+                       / GLOBAL_SESSIONS_SUBDIR / DB_NAME)
         else:
             self.root = Path(root).resolve()
             db_path = state_dir(self.root, DB_NAME)
@@ -4635,7 +4637,8 @@ class SessionStore(SQLiteStore):
         turns = self._all_turns(sid)
         if out_path is None:
             if self.root is None:
-                base = config_mod.USER_STATE_DIR / GLOBAL_SESSIONS_SUBDIR
+                from . import instance_paths
+                base = instance_paths.user_state_dir() / GLOBAL_SESSIONS_SUBDIR
             else:
                 base = state_dir(self.root, "sessions")
             base.mkdir(parents=True, exist_ok=True)

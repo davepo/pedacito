@@ -30,6 +30,7 @@ COMMAND_HANDLERS = {
     "recover": ("cmd_state", "_cmd_recover"),
     "import": ("cmd_tools", "_cmd_import"),
     "daemon": ("cmd_ops", "_cmd_daemon"),
+    "instance": ("cmd_ops", "_cmd_instance"),
     "agents": ("cmd_ops", "_cmd_agents"),
     "sessions": ("cmd_ops", "_cmd_sessions"),
     "worktree": ("cmd_ops", "_cmd_worktree"),
@@ -65,6 +66,7 @@ COMMAND_HANDLERS = {
     "webcheck": ("cmd_tools", "_cmd_webcheck"),
     "domcheck": ("cmd_tools", "_cmd_domcheck"),
     "skills": ("cmd_tools", "_cmd_skills"),
+    "evidence": ("cmd_tools", "_cmd_evidence"),
     "plan": ("cmd_run", "_cmd_plan"),
     "autopsy": ("cmd_tools", "_cmd_autopsy"),
     "debug-report": ("cmd_tools", "_cmd_debug_report"),
@@ -129,7 +131,7 @@ COMMAND_HANDLERS = {
 # Early plain dispatch order (before any config load). The command sets are
 # disjoint, so this only documents the historical sequence.
 EARLY_COMMANDS = (
-    "recover", "import", "daemon", "sessions", "agents", "worktree",
+    "recover", "import", "daemon", "instance", "sessions", "agents", "worktree",
     "update", "deps", "dataset", "train", "distill", "bundle", "setup",
     "init", "profile",
 )
@@ -141,7 +143,7 @@ GUARDED_EARLY_COMMANDS = ("workflow", "workspace", "diagnose", "diag")
 # `workflow` also appears here but is caught by the guarded early branch.
 LIGHT_COMMANDS = frozenset({
     "prune", "reset", "memory", "trust", "pkg", "create-skill", "tests",
-    "webcheck", "domcheck", "skills", "plan", "autopsy", "debug-report",
+    "webcheck", "domcheck", "skills", "evidence", "plan", "autopsy", "debug-report",
     "tools", "prompt", "codemod", "workflow", "redteam", "artifacts",
     "rename", "undo", "checkpoints", "checkout", "tree", "export",
     "context", "history", "parsers", "serve", "procs", "lsp", "connect",

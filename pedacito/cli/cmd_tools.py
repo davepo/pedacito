@@ -536,6 +536,11 @@ def _cmd_setup(args) -> int:
               if getattr(args, "root", None) else None),
         offline=(Path(args.offline).expanduser()
                  if getattr(args, "offline", None) else None),
+        lan_consent=bool(getattr(args, "lan", False)),
+        lan_hosts=tuple(getattr(args, "lan_host", None) or ()),
+        lan_urls=tuple(getattr(args, "lan_url", None) or ()),
+        manual=bool(getattr(args, "manual", False)),
+        practice=not bool(getattr(args, "no_practice", False)),
     )
     if getattr(args, "json", False):
         print(json.dumps(res, indent=1, default=str))
@@ -759,7 +764,8 @@ def _cmd_init(args, root=None) -> int:
     Never overwrites an existing user `AGENTS.md` or `.pedacito.toml` unless
     `--force` is passed. `--dry-run` prints the plan and writes nothing.
     """
-    raw = root if root is not None else getattr(args, "project", ".") or "."
+    raw = (root if root is not None
+           else getattr(args, "root", None) or getattr(args, "project", ".") or ".")
     target_root = Path(str(raw)).expanduser().resolve()
     if not target_root.is_dir():
         print(f"init: not a directory: {target_root}", file=sys.stderr)
@@ -4048,6 +4054,162 @@ def _cmd_config(args, cfg) -> int:
     return 0
 
 
-__all__ = ['_cmd_autopsy', '_cmd_debug_report', '_cmd_redteam', '_cmd_artifacts', '_cmd_tools', '_cmd_prompt', '_cmd_diagnose', '_cmd_parsers', '_cmd_bundle', '_cmd_setup', '_cmd_init', '_cmd_update', '_cmd_deps', '_cmd_lsp', '_cmd_mcp', '_cmd_mcp_add', '_cmd_mcp_remove', '_cmd_memory', '_cmd_trust', '_cmd_pkg', '_cmd_create_skill', '_cmd_tests', '_bench_current_root', '_bench_result_ok', '_bench_summary', '_finite_fraction', '_reject_nonfinite', '_cmd_bench_compare', '_cmd_bench', '_cmd_webcheck', '_cmd_domcheck', '_cmd_skills', '_cmd_rename', '_cmd_codemod', '_rename_docs_advisory', '_cmd_rpc', 'cmd_acp', '_cmd_import', '_default_codemod_action', '_cmd_doctor_bundle', '_cmd_doctor_fix', '_cmd_config']
+def _cmd_evidence(args) -> int:
+    """`pdc evidence impact|failure|completion|recipes`: WP-9504 bounded
+    evidence primitives and evidence recipes (offline, model-free)."""
+    from .. import evidence as evidence_mod
+    from .. import evidence_recipes as er_mod
+
+    action = str(getattr(args, "evidence_action", "") or "").strip()
+    root = _root(args)
+    cfg = _light_config(args)
+    variant = str(getattr(args, "variant", "auto") or "auto")
+    chosen_variant = er_mod.resolve_variant(cfg, variant)
+    lim = (er_mod.SMALL_LIMITS if chosen_variant == "small"
+           else evidence_mod.DEFAULT_LIMITS)
+    want_json = bool(getattr(args, "json", False))
+
+    if action == "impact":
+        target = str(getattr(args, "target", "") or "").strip()
+        symbol = str(getattr(args, "symbol", "") or "").strip()
+        if not target and not symbol:
+            print("evidence impact: pass a target file or --symbol NAME",
+                  file=sys.stderr)
+            return 2
+        idx = _get_index(args, cfg, None, rebuild=False, summarise=False)
+        payload = evidence_mod.change_impact(
+            root, target=target or None, symbol=symbol, index=idx, cfg=cfg,
+            max_definitions=lim["max_definitions"],
+            max_callers=lim["max_callers"],
+            max_sites_per_caller=lim["max_sites_per_caller"],
+            max_affected_files=lim["max_affected_files"],
+            max_tests=lim["max_tests"],
+        )
+        if want_json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(payload.get("summary") or "")
+        return 0
+
+    if action == "failure":
+        log_path = str(getattr(args, "log", "") or "").strip()
+        log_text = str(getattr(args, "log_text", "") or "")
+        repro_key = str(getattr(args, "repro_key", "") or "").strip()
+        if not log_path and not log_text.strip():
+            print("evidence failure: pass a log path or --log-text",
+                  file=sys.stderr)
+            return 2
+        payload = evidence_mod.failure_extraction(
+            log_text=log_text if log_text else None,
+            log_path=log_path if log_path else None,
+            root=root, cfg=cfg, repro_key=repro_key,
+            max_failures=lim["max_failures"],
+            max_frames=lim["max_frames"],
+            max_source_lines=lim["max_source_lines"],
+        )
+        if want_json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(payload.get("summary") or "")
+        return 0
+
+    if action == "completion":
+        task_text = str(getattr(args, "task", "") or "").strip()
+        idx = _get_index(args, cfg, None, rebuild=False, summarise=False)
+        payload = evidence_mod.completion_evidence(
+            root, task=task_text, index=idx,
+            max_requirements=lim["max_requirements"],
+            max_diff_files=lim["max_diff_files"],
+            max_checks=lim["max_checks"],
+            max_obligations=lim["max_obligations"],
+        )
+        if want_json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(payload.get("summary") or "")
+        return 0
+
+    if action == "recipes":
+        op = str(getattr(args, "recipe_op", "list") or "list").strip()
+        try:
+            if op == "list":
+                items = er_mod.list_recipes(root)
+                if want_json:
+                    print(json.dumps({
+                        "ok": True,
+                        "schema": er_mod.EVIDENCE_SCHEMA,
+                        "variant": chosen_variant,
+                        "recipes": [r.as_dict() for r in items],
+                    }, indent=2, ensure_ascii=False))
+                    return 0
+                for rec in items:
+                    print(f"{rec.name:<20} [{rec.source}] ({', '.join(rec.evidence_kinds)}) -- {rec.description}")
+                return 0
+            if op == "select":
+                task_text = str(getattr(args, "task", "") or "").strip()
+                picked = er_mod.select_recipes(root, task_text, cfg, variant=variant)
+                block = er_mod.render_selected(root, task_text, cfg)
+                if want_json:
+                    print(json.dumps({
+                        "ok": True,
+                        "schema": er_mod.EVIDENCE_SCHEMA,
+                        "variant": chosen_variant,
+                        "selected": picked,
+                        "rendered": block,
+                    }, indent=2, ensure_ascii=False))
+                else:
+                    print(block or "(no matching evidence recipes)")
+                return 0
+            name = str(getattr(args, "name", "") or "").strip()
+            if not name:
+                print(f"evidence recipes {op}: recipe name is required",
+                      file=sys.stderr)
+                return 2
+            rec = er_mod.get_recipe(name, root)
+            if op == "show":
+                if want_json:
+                    print(json.dumps({
+                        "ok": True,
+                        "variant": chosen_variant,
+                        "recipe": rec.as_dict(),
+                        "limits": er_mod.recipe_limits(rec, variant=variant, cfg=cfg),
+                    }, indent=2, ensure_ascii=False))
+                else:
+                    print(f"{rec.name} [{rec.source}|{rec.mode}|variant={chosen_variant}]")
+                    print(f"  evidence: {', '.join(rec.evidence_kinds)}")
+                    print(f"  params:   {', '.join(rec.params) or '-'}")
+                    print(f"  triggers: {', '.join(rec.triggers) or '-'}")
+                    print()
+                    print(rec.small_body if chosen_variant == "small" else rec.body)
+                return 0
+            if op == "render":
+                variables: dict[str, str] = {}
+                for spec in getattr(args, "var", ()) or ():
+                    k, sep, v = str(spec or "").partition("=")
+                    k = k.strip()
+                    if not sep or not k:
+                        raise er_mod.RecipeError(f"--var must be K=V, got {spec!r}")
+                    variables[k] = v
+                rendered = er_mod.render_recipe(
+                    rec, variables, variant=variant, cfg=cfg)
+                if want_json:
+                    print(json.dumps({
+                        "ok": True,
+                        "variant": chosen_variant,
+                        "recipe": rec.as_dict(),
+                        "rendered": rendered,
+                    }, indent=2, ensure_ascii=False))
+                else:
+                    print(rendered)
+                return 0
+        except er_mod.RecipeError as exc:
+            print(f"evidence recipes: {exc}", file=sys.stderr)
+            return 2
+
+    print(f"evidence: unknown action {action!r}", file=sys.stderr)
+    return 2
+
+
+__all__ = ['_cmd_autopsy', '_cmd_debug_report', '_cmd_redteam', '_cmd_artifacts', '_cmd_tools', '_cmd_prompt', '_cmd_diagnose', '_cmd_parsers', '_cmd_bundle', '_cmd_setup', '_cmd_init', '_cmd_update', '_cmd_deps', '_cmd_lsp', '_cmd_mcp', '_cmd_mcp_add', '_cmd_mcp_remove', '_cmd_memory', '_cmd_trust', '_cmd_pkg', '_cmd_create_skill', '_cmd_tests', '_bench_current_root', '_bench_result_ok', '_bench_summary', '_finite_fraction', '_reject_nonfinite', '_cmd_bench_compare', '_cmd_bench', '_cmd_webcheck', '_cmd_domcheck', '_cmd_skills', '_cmd_evidence', '_cmd_rename', '_cmd_codemod', '_rename_docs_advisory', '_cmd_rpc', 'cmd_acp', '_cmd_import', '_default_codemod_action', '_cmd_doctor_bundle', '_cmd_doctor_fix', '_cmd_config']
 
 _common.forward_handlers(globals(), __all__)

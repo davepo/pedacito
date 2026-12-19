@@ -687,10 +687,11 @@ def test_real_pty_rewind_restores_workspace_files(tmp_path, monkeypatch):
             assert target.checkpoint_id, "TUI assistant turn lacks checkpoint_id"
             turn_id = target.turn_id
         h.send_line(f"/rewind {turn_id}")
-        # The PTY redraws each character of the long turn ID on busy CI hosts.
-        assert h.wait_canvas("rewound to", 20), h.canvas()
+        # The PTY redraws each character of the long turn ID on busy CI hosts
+        # (especially Intel macOS under xdist).
+        assert h.wait_canvas("rewound to", 45), h.canvas()
         assert (tmp_path / "beta.py").read_text(encoding="utf-8") == "BETA = 2\n"
-        assert h.wait_canvas("restored beta.py", 10), h.canvas()
+        assert h.wait_canvas("restored beta.py", 15), h.canvas()
         h.send_line("/quit")
         assert h.wait_exit(10.0), h.raw_text()[-500:]
         assert h.result.get("rc") == 0

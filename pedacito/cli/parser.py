@@ -6,6 +6,7 @@ import argparse
 import sys
 
 from .. import __version__, i18n
+from ..command_aliases import ALIAS_PAIRS, normalize_cli_argv
 from .specs import COMMAND_GROUPS, COMMAND_SPECS, _Marker
 
 __doc__ = """Command line interface: argument parsing and the pedacito subcommands.
@@ -41,7 +42,8 @@ def _normalize_package_alias(argv: list[str]) -> list[str]:
         if token == "--lang":
             i += 2
             continue
-        if token in ("--safe-mode", "--attach-daemon") \
+        if token in ("--safe-mode", "--attach-daemon", "--isolated",
+                     "--protect-config") \
                 or token.startswith("--lang="):
             i += 1
             continue
@@ -180,6 +182,14 @@ def _add_common(p, paths_nargs="+", dest="paths", include_no_think: bool = True)
     p.add_argument("--safe-mode", action="store_true",
                    default=argparse.SUPPRESS,
                    help=i18n.t("cli.opt.safe_mode"))
+    p.add_argument("--isolated", action="store_true",
+                   default=argparse.SUPPRESS,
+                   help="run a disposable OS-isolated instance with a fresh "
+                        "owner-only home/settings path and denied boundary")
+    p.add_argument("--protect-config", action="store_true",
+                   default=argparse.SUPPRESS,
+                   help="protect the instance configuration from agent, "
+                        "helper and child-process writes/reads")
     p.add_argument("--lang", choices=i18n.SUPPORTED_LANGUAGES,
                    default=argparse.SUPPRESS,
                    help=i18n.t("cli.opt.lang"))
@@ -352,7 +362,8 @@ def _add_spec_items(p, items, t, active_lang):
 
 # Root-level options that take no command and may precede it.
 _ROOT_VALUE_OPTS = frozenset({"--lang"})
-_ROOT_FLAGS = frozenset({"--safe-mode", "--attach-daemon"})
+_ROOT_FLAGS = frozenset({"--safe-mode", "--attach-daemon", "--isolated",
+                         "--protect-config"})
 _HELP_FLAGS = frozenset({"-h", "--help", "--version"})
 _CODEMOD_VALUE_OPTS = frozenset({
     "--file", "--symbol", "--option", "--root",
@@ -524,7 +535,8 @@ class _PedacitoArgumentParser(argparse.ArgumentParser):
             self._reattach_shadows(saved)
 
     def parse_args(self, args=None, namespace=None):
-        argv = list(sys.argv[1:] if args is None else args)
+        argv = normalize_cli_argv(
+            list(sys.argv[1:] if args is None else args))
         shadow = self._shadow_invocation(argv)
         if shadow is not None:
             head, child, tail = shadow
@@ -549,6 +561,27 @@ class _PedacitoArgumentParser(argparse.ArgumentParser):
             else:
                 argv = _reorder_codemod_argv(argv)
         return super().parse_args(argv, namespace)
+
+
+def _alias_help(parser, lang, command=None):
+    """Show only aliases available at this command, without adding choices."""
+    lines = []
+    for surface, alias, target in ALIAS_PAIRS:
+        if surface == "cli.option":
+            if target not in parser._option_string_actions:
+                continue
+        elif surface in ("cli.command", "cli.nested"):
+            if command and target.split()[0] != command:
+                continue
+        else:
+            continue
+        lines.append(f"{alias} = {target}")
+    if not lines:
+        return None
+    title = "Alias en español" if lang == "es" else "Spanish aliases"
+    if command:  # Subcommand formatters reflow the epilog as one paragraph.
+        return title + ": " + "; ".join(lines)
+    return title + ":\n  " + "\n  ".join(lines)
 
 
 def _build_subcommand(sub, spec, t, active_lang):
@@ -588,13 +621,26 @@ def build_parser(lang: str | None = None) -> argparse.ArgumentParser:
                          "workspace sessions (off by default)")
     ap.add_argument("--safe-mode", action="store_true",
                     help=t("cli.opt.safe_mode"))
+    ap.add_argument("--isolated", action="store_true",
+                    default=argparse.SUPPRESS,
+                    help="run a disposable OS-isolated instance with a fresh "
+                         "owner-only home/settings path, sanitized environment "
+                         "and a default-denied boundary (fails closed if the "
+                         "native backend is unavailable)")
+    ap.add_argument("--protect-config", action="store_true",
+                    default=argparse.SUPPRESS,
+                    help="protect the active instance configuration from "
+                         "agent tools, helpers, path aliases and child "
+                         "processes; owner settings still persist")
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND",
                             title="Commands")
     sub._pedacito_groups = COMMAND_GROUPS
 
     for spec in COMMAND_SPECS:
-        _build_subcommand(sub, spec, t, active_lang)
+        parser = _build_subcommand(sub, spec, t, active_lang)
+        parser.epilog = _alias_help(parser, active_lang, spec["name"])
 
+    ap.epilog = _alias_help(ap, active_lang)
     ap._pedacito_inject_default = True
     return ap
 

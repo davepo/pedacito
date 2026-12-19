@@ -1126,7 +1126,9 @@ def _checkpoint_path(root: Path | None, run_id: str,
         return Path(checkpoint_dir) / f"{run_id}.json"
     if root is None:
         return None
-    return Path(root) / ".pedacito" / "subagent_runs" / f"{run_id}.json"
+    from . import instance_paths
+    return (instance_paths.project_state_dir(Path(root)) / "subagent_runs"
+            / f"{run_id}.json")
 
 
 class SchedulerCommitAuthority:

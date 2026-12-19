@@ -825,6 +825,109 @@
     "common": true
   },
   {
+    "name": "evidence",
+    "usage": "pedacito evidence impact [TARGET] [--symbol NAME] | pedacito evidence failure [LOG] [--log-text TEXT] | pedacito evidence completion [--task TEXT] | pedacito evidence recipes list|show|select|render [NAME] [--task TEXT] [--var K=V ...] [PROJECT] [--variant auto|full|small] [--root DIR] [--json]",
+    "summary": "Bounded, cited, read-only evidence primitives over the frozen pedacito/evidence-v1 schema. impact lists definitions, callers, importers and affected tests; failure extracts sanitized failure classes, assertions and registry-only repro commands from a saved log or text; completion maps task requirements to diffs and covering checks with remaining obligations; recipes lists, shows, selects or renders bundled and project read-only evidence checklists. Offline and model-free; every citation is bounded and every secret is redacted.",
+    "keywords": [
+      "evidence",
+      "bounded evidence",
+      "change impact",
+      "blast radius",
+      "failure extraction",
+      "completion evidence",
+      "evidence recipes",
+      "evidence-v1",
+      "cited",
+      "callers",
+      "affected tests",
+      "repro key",
+      "sanitized log",
+      "requirements"
+    ],
+    "examples": [
+      "pedacito evidence impact --symbol parse --json",
+      "pedacito evidence impact pkg/core.py .",
+      "pedacito evidence failure ci.log --json",
+      "pedacito evidence failure --log-text 'AssertionError: boom' --json",
+      "pedacito evidence completion --task 'add retry backoff' --json",
+      "pedacito evidence recipes list --json",
+      "pedacito evidence recipes show request-tracing",
+      "pedacito evidence recipes select --task 'trace the request flow'",
+      "pedacito evidence recipes render request-tracing --var symbol=pkg.core.parse"
+    ],
+    "flags": [
+      {
+        "flag": "impact",
+        "help": "cited definitions, callers, importers and affected tests for a file or --symbol"
+      },
+      {
+        "flag": "failure",
+        "help": "sanitized, cited failure classes and assertions from a saved log path or --log-text"
+      },
+      {
+        "flag": "completion",
+        "help": "requirement-to-diff/check completion verdict with remaining obligations"
+      },
+      {
+        "flag": "recipes",
+        "help": "list, show, select or render read-only evidence recipes (default op: list)"
+      },
+      {
+        "flag": "TARGET",
+        "help": "impact: optional project-relative file path"
+      },
+      {
+        "flag": "LOG",
+        "help": "failure: saved log path (project-relative or inside root)"
+      },
+      {
+        "flag": "--symbol NAME",
+        "help": "impact: symbol name to trace"
+      },
+      {
+        "flag": "--log-text TEXT",
+        "help": "failure: raw log text when not reading a file"
+      },
+      {
+        "flag": "--repro-key KEY",
+        "help": "failure: optional REPRO_REGISTRY key for a vetted repro command"
+      },
+      {
+        "flag": "--task TEXT",
+        "help": "completion: task or requirement text; recipes select: task text"
+      },
+      {
+        "flag": "--var K=V",
+        "help": "recipes render: template variable; repeatable"
+      },
+      {
+        "flag": "--variant auto|full|small",
+        "help": "evidence cap variant (default: auto)"
+      },
+      {
+        "flag": "--root DIR",
+        "help": "project root"
+      },
+      {
+        "flag": "--config FILE",
+        "help": "use this config file as well"
+      },
+      {
+        "flag": "--profile NAME",
+        "help": "apply a [profiles.NAME] block"
+      },
+      {
+        "flag": "--json",
+        "help": "print the evidence envelope or structured recipe data as JSON"
+      }
+    ],
+    "notes": [
+      "Evidence is read-only and model-free: no files are written, no commands from logs are executed, and repro commands come only from REPRO_REGISTRY.",
+      "The agent exposes the same primitives as change_impact, failure_extraction and completion_evidence, plus read-only recipe checklists through the recipe action."
+    ],
+    "common": true
+  },
+  {
     "name": "prompt",
     "usage": "pedacito prompt --explain [--last] [--compare RUN_ID] [PROJECT]",
     "summary": "Report the last run's prompt assembly: section order, token counts, counting method, hashes and dispositions. --compare RUN_ID diffs ids, hashes and counts against an earlier run -- never prompt or source text.",
@@ -1238,6 +1341,18 @@
       "zero duplicated engine logic: it is pedacito/rpc.py underneath"
     ],
     "common": true
+  },
+  {
+    "name": "instance",
+    "usage": "pedacito instance [status|list|inspect|create|restart|cleanup] [NAME] [--temporary] [--yes] [--json]",
+    "summary": "Show the active runtime identity and manage stored instances. Restart preserves named state but recreates stale temporary instances. Cleanup removes the instance root. Active and live resources are protected.",
+    "keywords": ["instance", "temporary", "cleanup", "isolation"],
+    "examples": ["pedacito instance create demo", "pedacito instance inspect demo --json", "pedacito instance cleanup demo --yes"],
+    "flags": [
+      {"flag": "--temporary", "help": "Create a process-owned instance that becomes stale when the command exits."},
+      {"flag": "--yes", "help": "Confirm deletion or temporary recreation."},
+      {"flag": "--json", "help": "Print a JSON object."}
+    ]
   },
   {
     "name": "daemon",

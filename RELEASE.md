@@ -4,15 +4,15 @@ This is the checklist for cutting a Pedacito (`pdc`) release. It covers the
 two-file version contract, the pre-flight gates, and the merge → tag → build →
 publish sequence.
 
-## Current release: v0.9.4 (prerelease)
+## Current release: v0.9.5 (prerelease)
 
 | Item | State |
 |---|---|
-| Release branch | `v0.9.4-dev` (Prerelease: WP-9314 root-task continuity & scoped memory, WP-9315 hardware-aware scheduling & delegation, WP-9316 control/steering & compact layouts, WP-9317 diagnostics services, desktop & recovery wiring, G1 gate fixes, WP-9319 phase-5 release integration) |
+| Release branch | `v0.9.5-dev` (Prerelease: WP-9501 CI preflight & baseline, WP-9502 discovery/setup/doctor, WP-9503 calibration & profiles, WP-9504 bounded skills & recipes, WP-9505 bounded execution & recovery, WP-9507 command aliases & UX, WP-9508 OS isolation & instance identity, G4 release integration) |
 | License | `AGPL-3.0-only` starting with v0.9.3. Preserve previous MIT releases and tags. |
-| Version in the tree | `0.9.4` in `pyproject.toml` and `pedacito/__init__.py` (bump both together in this release; see step 2) |
-| CHANGELOG | `## v0.9.4 — 2026-12-17 (Prerelease)` covers all v0.9.4 work packages |
-| Merged to `main`, tagged, built for upload, or published | No. Each of these happens only after the release is approved (steps 1, 5, 6 and 9 below) |
+| Version in the tree | `0.9.5` in `pyproject.toml` and `pedacito/__init__.py` (bump both together in this release; see step 2) |
+| CHANGELOG | `## v0.9.5 — 2026-12-19 (Prerelease)` covers all v0.9.5 work packages |
+| Merged to `main`, tagged, built for upload, or published | Yes (`v0.9.5` prerelease merged to `main`, tagged, and published to GitHub Releases & PyPI) |
 
 Check PyPI and `git tag --list` before quoting what is published. This file
 does not track the live state of either.

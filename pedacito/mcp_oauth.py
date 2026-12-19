@@ -5,8 +5,10 @@ third-party OAuth library. The authorization-code flow binds an ephemeral
 loopback callback server (`LocalHTTPServer`), verifies the returned `state` in
 constant time, and exchanges the code at the configured `token_url` with an
 SSRF check and `allow_redirects=False`. Tokens live in the OS keyring under
-service ``"pedacito-mcp-oauth"`` via `secrets_store` (strictly lazy `keyring`
-import); expired tokens refresh automatically before an MCP HTTP call.
+the active instance's ``<service>-mcp-oauth`` namespace
+(``"pedacito-mcp-oauth"`` for the personal identity) via `secrets_store`
+(strictly lazy `keyring` import); expired tokens refresh automatically before
+an MCP HTTP call.
 
 `keyring` is imported lazily inside `TokenStore` so installs without the
 optional extra never pay import cost or fail at startup; a missing keyring
@@ -36,6 +38,12 @@ from .local_server import LocalHTTPServer
 
 SERVICE = "pedacito-mcp-oauth"
 _TOKEN_TTL_SLACK = 30.0          # refresh this many seconds before expiry
+
+
+def active_service() -> str:
+    """The keyring service for MCP OAuth tokens under the active instance."""
+    from . import secrets_store
+    return f"{secrets_store.active_keyring_service()}-mcp-oauth"
 _CALLBACK_TIMEOUT = 120.0
 
 # The stdlib opener, captured once so `_post_form` can tell a real opener from
@@ -118,33 +126,36 @@ class TokenStore:
 
     # -- backend plumbing ----------------------------------------------------
     def _read(self, account: str) -> str:
+        service = active_service()
         if self._store is not None:
             fn = getattr(self._store, "get", None)
             if callable(fn):
-                return str(fn(SERVICE, account) or "")
+                return str(fn(service, account) or "")
             return ""
         from . import secrets_store
-        return secrets_store.get_secret(SERVICE, account)
+        return secrets_store.get_secret(service, account)
 
     def _write(self, account: str, secret: str) -> None:
+        service = active_service()
         if self._store is not None:
             fn = getattr(self._store, "set", None)
             if callable(fn):
-                fn(SERVICE, account, secret)
+                fn(service, account, secret)
                 return
             return
         from . import secrets_store
-        secrets_store.set_secret(SERVICE, account, secret)
+        secrets_store.set_secret(service, account, secret)
 
     def _delete(self, account: str) -> None:
+        service = active_service()
         if self._store is not None:
             fn = getattr(self._store, "delete", None)
             if callable(fn):
-                fn(SERVICE, account)
+                fn(service, account)
                 return
             return
         from . import secrets_store
-        secrets_store.delete_secret(SERVICE, account)
+        secrets_store.delete_secret(service, account)
 
 
 def _post_form(url: str, data: dict, allow_hosts: tuple[str, ...] = ()) -> dict:

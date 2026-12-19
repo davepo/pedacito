@@ -22,9 +22,23 @@ def _is_windows() -> bool:
     return os.name == "nt" or sys.platform == "win32"
 
 
+def _selected_instance():
+    """Frozen non-personal instance identity, if one is selected.
+
+    The resolver is stdlib-only and fail-closed; importing it here keeps the
+    instance identity frozen before config constants are built.  Personal
+    (unselected) lookups stay environment-dynamic for XDG/HOME parity.
+    """
+    from .. import instances as _instances
+    return _instances.active_instance_for_paths()
+
+
 def _user_config_dir() -> Path:
     """%APPDATA%\\pedacito on Windows, $XDG_CONFIG_HOME/pedacito (or
-    ~/.config/pedacito) elsewhere."""
+    ~/.config/pedacito) elsewhere; the instance config dir when selected."""
+    selected = _selected_instance()
+    if selected is not None:
+        return selected.config_dir
     if _is_windows():
         base = os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming")
         return Path(base) / "pedacito"
@@ -43,7 +57,11 @@ def user_config_dir() -> Path:
 def _user_state_dir() -> Path:
     """Per-user state that is not tied to a project (session logs and chat
     threads opened with no folder): $XDG_STATE_HOME/pedacito on Linux/macOS
-    (or ~/.local/state/pedacito), %LOCALAPPDATA%\\pedacito on Windows."""
+    (or ~/.local/state/pedacito), %LOCALAPPDATA%\\pedacito on Windows; the
+    instance state dir when an instance is selected."""
+    selected = _selected_instance()
+    if selected is not None:
+        return selected.state_dir
     if _is_windows():
         base = os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")
         return Path(base) / "pedacito"
@@ -79,6 +97,8 @@ def xdg_shadow_note() -> str:
     then prints an empty table with no reason, which reads as "my config is
     broken" rather than "the config lives somewhere else now". Empty when
     nothing is shadowed."""
+    if _selected_instance() is not None:
+        return ""
     if os.name == "nt" or not os.environ.get("XDG_CONFIG_HOME"):
         return ""
     home_cfg = Path.home() / ".config" / "pedacito" / "config.toml"

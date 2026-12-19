@@ -375,8 +375,8 @@ _LIVE_EVENT_KINDS = ("step", "gather_done", "call", "llm_start", "answer")
 def _state_path(state_dir: Path | str | None = None) -> Path:
     if state_dir is not None:
         return Path(state_dir).expanduser()
-    from . import config as config_mod
-    return Path(config_mod.USER_STATE_DIR)
+    from . import instance_paths
+    return instance_paths.user_state_dir()
 
 
 def _discovery_path(state_dir: Path | str | None = None) -> Path:
@@ -463,8 +463,9 @@ class _DaemonBudgetScope:
             self.root_task_id = str(
                 getattr(self.ledger, "root_task_id", "") or "")
             if self.root is not None and self.root_task_id:
+                from . import instance_paths
                 self.receipt_path = (
-                    self.root / ".pedacito" / "receipts"
+                    instance_paths.project_state_dir(self.root) / "receipts"
                     / f"{self.root_task_id}.json")
             self.ws.receipt_path = (
                 str(self.receipt_path) if self.receipt_path else "")
@@ -1833,6 +1834,8 @@ class DaemonServer:
         return out
 
     def _info(self) -> dict[str, Any]:
+        from . import instance_paths
+        ident = instance_paths.current_identity()
         info = {
             "protocol_version": DAEMON_PROTOCOL_VERSION,
             "pid": os.getpid(),
@@ -1842,6 +1845,9 @@ class DaemonServer:
             "port": int(self.port or 0),
             "token": self._token,
             "started_at": time.time(),
+            "instance": instance_paths.identity_payload(ident),
+            "instance_name": ident.name,
+            "instance_kind": ident.kind,
         }
         if self._http is not None:
             host, port = self._http.server_address[:2]
@@ -1965,12 +1971,16 @@ class DaemonServer:
     def _route(self, method: str, path: str, query: dict[str, list[str]],
                body: dict[str, Any]) -> tuple[int, Any]:
         if path == "/v1/health" and method == "GET":
+            from . import instance_paths
+            ident = instance_paths.current_identity()
             return 200, {
                 "ok": True,
                 "protocol_version": DAEMON_PROTOCOL_VERSION,
                 "pid": os.getpid(),
                 "sessions": len([ws for ws in self._all_sessions()
                                  if ws.state != "closed"]),
+                "instance": instance_paths.identity_payload(ident),
+                "instance_name": ident.name,
             }
         if path.rstrip("/") == "/v1/sessions/resolve" \
                 and method in ("GET", "POST"):
@@ -3504,8 +3514,34 @@ class DaemonServer:
 # client discovery helpers
 # --------------------------------------------------------------------------- #
 
+def _discovery_identity_matches(data: dict[str, Any]) -> bool:
+    """False when a discovery record names a different instance identity."""
+    from . import instance_paths
+    try:
+        ident = instance_paths.current_identity()
+    except Exception:
+        return False
+    raw = data.get("instance")
+    raw_name = ""
+    raw_kind = ""
+    if isinstance(raw, dict):
+        raw_name = str(raw.get("name") or "")
+        raw_kind = str(raw.get("kind") or "")
+    elif isinstance(raw, str):
+        raw_name = raw
+    name = raw_name or str(data.get("instance_name") or "")
+    kind = raw_kind or str(data.get("instance_kind") or "")
+    if not name:
+        # Legacy discovery files predate instance identity; only the personal
+        # identity may consume them.
+        return ident.is_personal
+    if name != ident.name:
+        return False
+    return not kind or kind == ident.kind
+
+
 def read_daemon_info(state_dir: Path | str | None = None) -> dict[str, Any] | None:
-    """The live daemon's discovery record, or None when absent/stale."""
+    """The live daemon's discovery record, or None when absent/stale/mismatched."""
     path = _discovery_path(state_dir)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -3527,6 +3563,8 @@ def read_daemon_info(state_dir: Path | str | None = None) -> dict[str, Any] | No
         current = workspace._process_start_time(pid)
         if current > 0.0 and abs(current - recorded) > 2.0:
             return None
+    if not _discovery_identity_matches(data):
+        return None
     return data
 
 

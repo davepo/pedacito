@@ -167,6 +167,24 @@ def test_main_parent_translates_signal_to_128_plus_sig(monkeypatch, tmp_path):
     assert exits == [137]                       # 128 + 9
 
 
+def test_main_workspace_write_passes_none_for_empty_read_roots(monkeypatch,
+                                                               tmp_path):
+    parsed = sandbox_linux._Parsed(
+        "workspace-write", str(tmp_path), [], [], False, ["true"], [],
+        False, None)
+    monkeypatch.setattr(sandbox_linux, "_parse_argv", lambda a: parsed)
+    applied = []
+    monkeypatch.setattr(sandbox_linux, "apply_landlock",
+                        lambda *a, **k: applied.append(k))
+    execed = []
+    monkeypatch.setattr(sandbox_linux.os, "execvp",
+                        lambda prog, args: execed.append((prog, tuple(args))),
+                        raising=False)
+    sandbox_linux.main(["x"])
+    assert applied and applied[0]["read_roots"] is None
+    assert execed == [("true", ("true",))]
+
+
 def test_main_child_applies_landlock_and_execs(monkeypatch):
     parsed = _read_only_parsed("/proj")
     monkeypatch.setattr(sandbox_linux, "_parse_argv", lambda a: parsed)

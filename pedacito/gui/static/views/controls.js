@@ -108,7 +108,7 @@ export function RunControls({ agent, turn }) {
       clearTimeout(timer);
       const stamp = ++seq;
       try {
-        const reply = await (agent ? PDC.api(path) : PDC.api(path + '/snapshot', {}));
+        const reply = await PDC.api(agent ? path : path + '/snapshot');
         if (closed || stamp !== seq || !current()) return;
         if (reply.control) {
           latest.current = controlKey(reply.control);

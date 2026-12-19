@@ -58,9 +58,25 @@ Start a model server first (LM Studio, Ollama, Lemonade or llama.cpp) — or add
 **Docs ownership.** `docs/` (INSTALLATION, ARCHITECTURE, USAGE, CONFIG, SKILLS_AND_TOOLS, SECURITY and CONTRIBUTING) is the canonical reference for settings, commands and guarantees. The three root guides, [QUICKSTART.md](QUICKSTART.md), [MODEL_GUIDE.md](MODEL_GUIDE.md) and [TECHNIQUES.md](TECHNIQUES.md), remain the canonical task-oriented guides: first runs, model pairing and tuning, and small-model techniques. This README is the index, and [CHANGELOG.md](CHANGELOG.md) is the history. New reference prose goes to `docs/`, new walkthroughs go to the root guides, and each set links to the other instead of copying text.
 
 Run `pdc --help` for every command, or `pdc how "your question"` for built-in help.
+Manage OS-isolated runtime instances with `pedacito instance` and the
+`--isolated` / `--protect-config` run flags.
 Machine clients can drive one warm session over stdio: `pedacito rpc` speaks
 newline-delimited JSONL-RPC, and `pedacito acp` speaks JSON-RPC 2.0 Agent
 Client Protocol for editors and agent hosts.
+
+## What's new in 0.9.5
+
+- **OS-enforced instance isolation & config protection:** Run isolated test or builder instances side by side with `pdc instance` (`create`, `list`, `inspect`, `restart`, `cleanup`) and the `--isolated` / `--protect-config` flags, with visible runtime identity badges across the CLI, TUI, GUI, and Desktop app.
+- **Guided onboarding & recovery:** `pdc setup`, discovery, and `pdc doctor` provide explained local-model recommendations, recoverable failure guidance that preserves custom config files on retries, and truthful partial calibration reporting.
+- **Versioned capability calibration:** Bounded initial checks stay fast and offline by default while opt-in deep probes measure usable context, tool/JSON fidelity, edits, and latency with conservative fallback when metadata changes.
+- **Bounded skills, recipes & small-model execution:** Bounded change-impact, failure-extraction, and completion-evidence tools back four built-in skill recipes, paired with measured small-model execution and recovery controls.
+- **Spanish command aliases:** Canonical Spanish command aliases work consistently across CLI help, TUI help, and slash-command completion.
+- **Compatibility:** No breaking configuration changes; existing v0.9.4 SQLite stores, logs, and traces load cleanly, and the five v0.9.3 optimization switches remain `false` by default.
+
+See the [changelog](CHANGELOG.md) for the full list of work packages and compatibility notes.
+
+<details>
+<summary>Previous releases (v0.3.0 – v0.9.4)</summary>
 
 ## What's new in 0.9.4
 
@@ -71,9 +87,6 @@ Client Protocol for editors and agent hosts.
 - **Compatibility:** No new opt-in flags or user-facing config fields; the five v0.9.3 optimization switches stay `false` by default, and existing v0.9.3 SQLite stores, logs, and traces load cleanly.
 
 See the [changelog](CHANGELOG.md) for the full list of work packages and compatibility notes.
-
-<details>
-<summary>Previous releases (v0.3.0 – v0.9.3)</summary>
 
 ## What's new in 0.9.3
 
@@ -229,6 +242,7 @@ Full notes: [CHANGELOG.md](CHANGELOG.md#v052--2026-11-29).
 | **Multi-repo & monorepo workspaces** | `pedacito workspace init\|list\|status\|index` discovers in-tree monorepo members (`pyproject.toml`, `package.json`, `Cargo.toml`, `go.work`) and trusted external roots from `.pedacito/workspace.toml`, indexes each root separately, and resolves cross-repo imports/symbols through repo-qualified `alias::rel` keys. Per-package policies can only narrow the workspace policy. | [USAGE.md](docs/USAGE.md#the-cli-at-a-glance) |
 | **Desktop & webhook notifications** | `notify_desktop`, `notify_bell`, `notify_gui` and `notify_webhook_url` fire on done/failed/permission/budget events (redacted, desktop tools only). | [CONFIG.md](docs/CONFIG.md) |
 | **Prompt recipes** | `pedacito recipe list\|show\|run` runs bundled `review-pr`, `add-tests`, `fix-lint` and `explain-arch` prompts, or your own `.pedacito/recipes/*.toml`; `--var K=V` fills placeholders and `--dry-run` prints offline. | [USAGE.md](docs/USAGE.md#prompt-recipes) |
+| **Bounded evidence & recipes** | `pedacito evidence impact\|failure\|completion\|recipes` produces cited, read-only evidence over `pedacito/evidence-v1`: change impact, sanitized failure extraction, completion checks, and selectable evidence recipes. The agent gets the same primitives as gated actions. | [USAGE.md](docs/USAGE.md) |
 | **Redacted doctor bundle** | `pedacito doctor --bundle [OUT_ZIP]` writes a deterministic diagnostic ZIP with the environment, sandbox, extras, profiler snapshot and last five events, all redacted; no source, `.env` or raw secret is included. | [SECURITY.md](docs/SECURITY.md#prompt-recipes-doctor-bundles-and-safe-mode-v042) |
 | **Safe mode** | `pdc --safe-mode <command>` forces plan permissions and disables shell, writes, MCP, web, hooks, skills and project instructions; config files and `PEDACITO_*` cannot weaken it. | [CONFIG.md](docs/CONFIG.md#safe-mode-safe_mode---safe-mode) |
 | **Lean prompts & idle compaction** | `prompt_profile = "lean"` keeps the system prompt and tool schema small (about 490 to 830 tokens against a 1,450-token budget in the quality gate); `idle_compact_seconds` compacts an idle session's context. | [CONFIG.md](docs/CONFIG.md) |

@@ -1170,7 +1170,6 @@ def _session_pin(raw_token: str, session_ref: str, root: Path | None
     project-less mode), always through `distill_summary(max_chars=2400)` so a
     pin can never import a raw transcript or exceed the hard 4,000-char cap.
     """
-    from . import config as config_mod
     from . import session_store
     roots: list[Path | None] = [root] if root is not None else [None]
     if root is not None:
@@ -1179,7 +1178,8 @@ def _session_pin(raw_token: str, session_ref: str, root: Path | None
         if base is None:
             # Do not create an empty global store just to discover a missing
             # session; the fallback only matters when the file already exists.
-            global_db = (config_mod.USER_STATE_DIR
+            from . import instance_paths
+            global_db = (instance_paths.user_state_dir()
                          / session_store.GLOBAL_SESSIONS_SUBDIR
                          / session_store.DB_NAME)
             if not global_db.exists():

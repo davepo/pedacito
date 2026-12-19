@@ -2287,8 +2287,8 @@ class CrossProcessDeviceLease:
                  heartbeat_ttl_s: float = DEFAULT_HEARTBEAT_TTL_S,
                  poll_interval_s: float = LEASE_POLL_INTERVAL_S) -> None:
         if lease_dir is None:
-            from .config import USER_STATE_DIR
-            lease_dir = Path(USER_STATE_DIR) / "leases"
+            from . import instance_paths
+            lease_dir = instance_paths.user_state_dir() / "leases"
         self.lease_dir = Path(lease_dir)
         self.lease_dir.mkdir(parents=True, exist_ok=True)
         self.heartbeat_ttl_s = float(heartbeat_ttl_s)

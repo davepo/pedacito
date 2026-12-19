@@ -213,10 +213,19 @@ class AcpServer:
     # ACP capabilities
     # ------------------------------------------------------------------ #
     def _initialize(self, params: dict) -> dict:
+        from . import instance_paths as _instance_paths
+        try:
+            _instance_paths.check_requested_instance(
+                params.get("instance", params.get("pedacitoInstance")),
+                source="acp initialize")
+        except _instance_paths.instances.InstanceError as exc:
+            raise AcpError(-32002, str(exc)) from exc
         self._initialized = True
+        ident = _instance_paths.current_identity()
         pedacito_meta = {
             "protocolVersion": rpc.PROTOCOL_VERSION,
             "capabilities": dict(rpc.CAPABILITIES),
+            "instance": _instance_paths.identity_payload(ident),
             "session": {
                 "tree": True,
                 "fork": True,
@@ -246,6 +255,8 @@ class AcpServer:
             "_meta": {
                 "pedacitoProtocolVersion": rpc.PROTOCOL_VERSION,
                 "capabilities": dict(rpc.CAPABILITIES),
+                "instance": _instance_paths.identity_payload(ident),
+                "instanceName": ident.name,
             },
         }
 
@@ -253,6 +264,13 @@ class AcpServer:
     # sessions
     # ------------------------------------------------------------------ #
     def _session_new(self, params: dict) -> dict:
+        from . import instance_paths as _instance_paths
+        try:
+            _instance_paths.check_requested_instance(
+                params.get("instance", params.get("pedacitoInstance")),
+                source="acp session/new")
+        except _instance_paths.instances.InstanceError as exc:
+            raise AcpError(-32002, str(exc)) from exc
         cwd = params.get("cwd") or params.get("project")
         root = self.project_root
         if cwd:

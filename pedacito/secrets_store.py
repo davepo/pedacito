@@ -53,6 +53,47 @@ def _is_pedacito_service(service: str) -> bool:
         or svc.startswith("pedacito."))
 
 
+def active_keyring_service() -> str:
+    """The OS keyring service for this process's active instance identity.
+
+    Personal/unselected keeps the historical ``"pedacito"`` service; a named
+    or temporary instance uses its frozen ``keyring_service`` namespace. A
+    selected-but-invalid instance fails closed (never falls back to personal).
+    """
+    try:
+        from . import instances
+        frozen = instances.frozen_identity()
+        if frozen is not None:
+            return frozen.keyring_service
+        raw = os.environ.get(instances.ENV_INSTANCE, "")
+        if raw == "":
+            return DEFAULT_SERVICE
+        return instances.resolve_instance(raw).keyring_service
+    except SecretStoreError:
+        raise
+    except Exception as exc:
+        raise SecretStoreError(f"cannot resolve instance keyring namespace: {exc}") from exc
+
+
+def _require_active_service(service: str) -> None:
+    """Validate a service name against the active instance's keyring namespace."""
+    _require_pedacito_service(service)
+    active = active_keyring_service()
+    svc = str(service or "").strip().lower()
+    act = str(active or "").strip().lower()
+    if act != DEFAULT_SERVICE:
+        allowed = (svc == act or svc.startswith(f"{act}.")
+                   or svc.startswith(f"{act}-"))
+        if not allowed:
+            raise SecretStoreError(
+                f"keyring service {service!r} is outside this instance's "
+                f"namespace {active!r}")
+    elif svc.startswith("pedacito.instance."):
+        raise SecretStoreError(
+            f"keyring service {service!r} belongs to another pedacito "
+            "instance; the active identity is personal")
+
+
 def parse_keyring_ref(ref: str | None, *, allow_bare: bool = False) -> tuple[str, str] | None:
     """Parse ``keyring:<service>/<account>`` (or ``<service>/<account>`` when
     ``allow_bare=True``) into ``(service, account)``.
@@ -74,12 +115,13 @@ def parse_keyring_ref(ref: str | None, *, allow_bare: bool = False) -> tuple[str
         return None
     if not spec:
         return None
+    default_service = active_keyring_service()
     if "/" in spec:
         service, account = spec.split("/", 1)
-        service = service.strip() or DEFAULT_SERVICE
+        service = service.strip() or default_service
         account = account.strip()
     else:
-        service, account = DEFAULT_SERVICE, spec
+        service, account = default_service, spec
     if not account:
         return None
     if not _is_pedacito_service(service):
@@ -87,6 +129,7 @@ def parse_keyring_ref(ref: str | None, *, allow_bare: bool = False) -> tuple[str
             f"keyring service {service!r} is outside the pedacito namespace; "
             "only services scoped to 'pedacito' (e.g. 'pedacito', "
             "'pedacito-mcp-oauth') may be read via a keyring reference")
+    _require_active_service(service)
     return (service, account)
 
 
@@ -160,7 +203,7 @@ def _require_pedacito_service(service: str) -> None:
 
 def get_secret(service: str, account: str) -> str:
     """Read a secret from the OS keyring; returns ``""`` if not stored."""
-    _require_pedacito_service(service)
+    _require_active_service(service)
     # Resolve the backend first (a cheap import once loaded) so a cache hit can
     # never mask a keyring that is missing/uninstalled; only the *blocking IPC*
     # (`get_password`) is short-circuited by the cache.
@@ -183,7 +226,7 @@ def get_secret(service: str, account: str) -> str:
 
 def set_secret(service: str, account: str, secret: str) -> None:
     """Store a secret in the OS keyring."""
-    _require_pedacito_service(service)
+    _require_active_service(service)
     kr = _load_keyring()
     try:
         _call_with_timeout(kr.set_password, service, account, secret)
@@ -198,7 +241,7 @@ def set_secret(service: str, account: str, secret: str) -> None:
 
 def delete_secret(service: str, account: str) -> None:
     """Delete a secret from the OS keyring (missing entries are ignored)."""
-    _require_pedacito_service(service)
+    _require_active_service(service)
     kr = _load_keyring()
     not_found = getattr(getattr(kr, "errors", None), "PasswordDeleteError", None)
     try:
@@ -272,7 +315,7 @@ def store_named_credential(cred_id: str, secret: str) -> str:
     ``"pedacito"``). Returns the keyring account used. The secret value is
     never written to a config file."""
     account = credential_keyring_account(cred_id)
-    set_secret(DEFAULT_SERVICE, account, str(secret or ""))
+    set_secret(active_keyring_service(), account, str(secret or ""))
     return account
 
 
@@ -288,12 +331,13 @@ def resolve_named_credential(cred_id: str, spec: dict | None = None) -> str:
     kr = str(spec.get("api_key_keyring") or "").strip()
     if kr:
         return resolve_keyring_ref(kr, allow_bare=True)
-    return get_secret(DEFAULT_SERVICE, credential_keyring_account(cred_id))
+    return get_secret(active_keyring_service(),
+                      credential_keyring_account(cred_id))
 
 
 def delete_named_credential(cred_id: str) -> None:
     """Delete a named credential's secret from the OS keyring (missing is ok)."""
-    delete_secret(DEFAULT_SERVICE, credential_keyring_account(cred_id))
+    delete_secret(active_keyring_service(), credential_keyring_account(cred_id))
 
 
 def list_named_credentials(credentials=None) -> list[dict]:
@@ -318,7 +362,8 @@ def list_named_credentials(credentials=None) -> list[dict]:
             row["kind"] = "env" if os.environ.get(env) else "missing_env"
         else:
             try:
-                if get_secret(DEFAULT_SERVICE, credential_keyring_account(cred_id)):
+                if get_secret(active_keyring_service(),
+                              credential_keyring_account(cred_id)):
                     row["kind"] = "keyring"
             except SecretStoreError:
                 row["kind"] = "missing"

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Sequence
 from urllib.parse import urlparse
 
-from . import config, fileio, pkg_manifest, safety, security
+from . import fileio, pkg_manifest, safety, security
 
 LOCK_FILENAME = "packages.lock.json"
 STARTER_PACKS_DIRNAME = "starter_packs"
@@ -323,7 +323,8 @@ def _packages_root(scope: str, root: Path | str | None) -> Path:
                 explicit, Path(".pedacito") / "packages")
         return explicit
     if scope == "user":
-        return Path(config.USER_STATE_DIR) / "packages"
+        from . import instance_paths
+        return instance_paths.user_state_dir() / "packages"
     project_root = Path.cwd().resolve()
     return security.resolve_safe_path(
         project_root, Path(".pedacito") / "packages")

@@ -44,6 +44,7 @@ from .. import themes as themes_mod
 from .. import update as update_mod
 from .. import workspace
 from .. import agent as agent_mod
+from ..command_aliases import TUI_COMMAND_ALIASES, resolve_tui_command
 from . import common as _tui_common
 from .common import sr_rows
 from .common import _ALT_SCREEN_OFF, _ALT_SCREEN_ON, _MOUSE_SGR_ON, _FILES_LIMIT, _MAP_FILE_LIMIT, _MAP_SYMBOL_KINDS, _MAP_SYMBOL_LIMIT, _SWAP_ARROW, _active_label, _as_int, _meter, _safe_glyph
@@ -435,6 +436,12 @@ Enter: enviar | PgUp/PgDn/Rueda: desplazar | Up/Down: historial | Tab: completar
 F2: ratón | F3: [en|ES] | Shift+Tab: Plan/Código | Esc/End: final | Ctrl+C: cancelar | /help | /quit
 El texto normal se enruta automáticamente (Ask/Task/Auto/Plan) salvo que /chat-mode fije un modo.
 Web: https://www.pedacito.dev · Contact: contact@pedacito.dev"""
+
+
+_ALIAS_HELP = "\n".join(f"  {alias} = {target}"
+                        for alias, target in TUI_COMMAND_ALIASES.items())
+HELP_TEXT += "\n\nSpanish aliases:\n" + _ALIAS_HELP
+HELP_TEXT_ES += "\n\nAlias en español:\n" + _ALIAS_HELP
 
 
 def help_text(lang: str = "en") -> str:
@@ -2531,7 +2538,9 @@ class CommandsMixin:
 
     def _slash(self, line: str) -> None:
         parts = line[1:].split(None, 1)
-        cmd = parts[0].lower() if parts else ""
+        raw_cmd = parts[0] if parts else ""
+        resolved = resolve_tui_command("/" + raw_cmd)
+        cmd = resolved[1:] if resolved.startswith("/") else resolved
         arg = parts[1].strip() if len(parts) > 1 else ""
         # Check before echoing, mirroring a turn, switching roots or consuming
         # attachments. Inspection and live controls remain available.
@@ -4478,7 +4487,6 @@ class CommandsMixin:
     def _import_context(self, wanted: str) -> None:
         """Resolve `wanted` in the project store, then the global store, and
         pin its distilled summary. Never copies raw turns or tool output."""
-        from .. import config as config_mod
         from .. import session_store
 
         ref_id = str(wanted or "").strip().lstrip("@").strip()
@@ -4500,7 +4508,8 @@ class CommandsMixin:
         if record is None:
             # Global store (the GUI's project-less mode). Only open it when it
             # already exists: importing a missing id must not create state.
-            global_db = (config_mod.USER_STATE_DIR
+            from .. import instance_paths
+            global_db = (instance_paths.user_state_dir()
                          / session_store.GLOBAL_SESSIONS_SUBDIR
                          / session_store.DB_NAME)
             if global_db.exists():

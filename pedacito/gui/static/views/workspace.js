@@ -2,10 +2,12 @@
 // layout splitters, dropdown menus & workspace/thread/mode actions (extracted from app.js).
 import { html, useEffect, useRef, useState } from '../vendor.js';
 import {
-  $, MODES, OPTS, PDC, RT, S, applyStatus, emit, eventsUrl, fireWebNotification,
-  inputEl, job, loadPlan, loadPromptReport, loadReview, openPreviewTab, opt,
-  refreshState, send, setTitleAttention, switchGuiSession, writeDraft, writeUpdateDismissed,
+  $, MODES, OPTS, PDC, RT, S, applyStatus, clearScopedDraft, currentScope, emit,
+  eventsUrl, fireWebNotification, inputEl, job, loadPlan, loadPromptReport,
+  loadReview, openPreviewTab, opt, refreshState, scopeKey, send,
+  setTitleAttention, switchGuiSession, writeDraft, writeUpdateDismissed,
 } from '../app.js';
+import { composerControl } from './controls.js';
 import { isNewerVersion, stopGuiServer } from './dialogs.js';
 import { syncPermissionModal } from './permission.js';
 import { loadRunnerTargets } from './runner_drawer.js';
@@ -72,6 +74,79 @@ function nonLlmPhaseLabel(kind) {
       es ? 'Ejecutando benchmark\u2026' : 'Running benchmark...');
   }
   return '';
+}
+
+function pendingSubmitSignature(capturedScope, capturedRev, forceAuto, body) {
+  const sigAttachments = (body.attachments || []).map((a) => (
+    a && a.kind === 'image'
+      ? { kind: a.kind, name: a.name, mime: a.mime, bytes: a.bytes, b64Len: (a.data_b64 || '').length, b64Head: (a.data_b64 || '').slice(0, 64) }
+      : a
+  ));
+  return JSON.stringify({
+    scope: scopeKey(capturedScope),
+    rev: capturedRev,
+    forceAuto: !!forceAuto,
+    body: Object.assign({}, body, { attachments: sigAttachments }),
+  });
+}
+
+function deliverSteer(text) {
+  if (!text || S.ui.steeringBusy) return Promise.resolve(false);
+  const capturedScope = currentScope();
+  const capturedEpoch = RT.sessionEpoch;
+  const capturedRev = RT.composerRev;
+  S.ui.steeringBusy = true;
+  emit();
+  return (composerControl('steer', { text }) || PDC.api('/api/steer', { text: text })).then((r) => {
+    if (r && r.ok) {
+      if (RT.sessionEpoch === capturedEpoch && RT.composerRev === capturedRev) {
+        clearScopedDraft(capturedScope);
+        S.drafts[S.mode] = '';
+        if (inputEl) inputEl.value = '';
+      }
+      S.ui.steerFailure = null;
+      PDC.toast(r.detail || PDC.t('gui.composer.steer_delivered', null, 'Steering note delivered.'));
+      return true;
+    }
+    const detail = (r && r.detail) || PDC.t('gui.composer.steer_failed', null, 'Steering note was not delivered.');
+    S.ui.steerFailure = {
+      text: text,
+      detail: detail,
+      jobEnded: !(S.status && S.status.job),
+      epoch: RT.sessionEpoch,
+    };
+    PDC.toast(detail, true);
+    return false;
+  }, () => {
+    const detail = PDC.t('errors.connection_failed', null, 'Could not reach the server.');
+    S.ui.steerFailure = {
+      text: text,
+      detail: detail,
+      jobEnded: !(S.status && S.status.job),
+      epoch: RT.sessionEpoch,
+    };
+    PDC.toast(detail, true);
+    return false;
+  }).finally(() => {
+    S.ui.steeringBusy = false;
+    emit();
+  });
+}
+
+function retrySteer() {
+  const f = S.ui.steerFailure;
+  const note = (f && f.text) || (S.drafts[S.mode] || '').trim();
+  if (!note) { S.ui.steerFailure = null; emit(); return; }
+  S.drafts[S.mode] = note;
+  if (inputEl) inputEl.value = note;
+  const j = S.status && S.status.job;
+  if (j && j.kind === 'task' && S.status.allow_steering) {
+    deliverSteer(note);
+  } else {
+    S.ui.steerFailure = null;
+    emit();
+    send();
+  }
 }
 
 // ---- live stream drawer -----------------------------------------------------
@@ -625,8 +700,13 @@ function connect(seq) {
     sseReconnectAttempt = 0;
     if (sseReconnectTimer) { clearTimeout(sseReconnectTimer); sseReconnectTimer = 0; }
     const wasLost = !!S.connLost;
-    if (wasLost) { S.connLost = false; emit(); }
-    refreshState(wasLost ? { full: true } : undefined);
+    if (wasLost) {
+      S.connLost = false;
+      emit();
+      // loadSnapshot already refreshed the initial state before connect(seq);
+      // only a recovered stream needs a fresh full poll to catch missed events.
+      refreshState({ full: true });
+    }
   };
   stream.onerror = () => {
     if (RT.es !== stream || epoch !== RT.sessionEpoch || sid !== S.activeSessionId) return;
@@ -753,17 +833,43 @@ function swapTranscript(clearMsgs) {
   refreshState();
 }
 function newThread() {
-  PDC.api('/api/threads/new', { profile: S.status.profile || '' }).then((j) => {
-    if (!j.ok) { PDC.toast(j.detail || 'could not start a new chat', true); return; }
-    swapTranscript(true);
+  const token = RT.beginThreadSwitch ? RT.beginThreadSwitch('new') : null;
+  const req = PDC.api('/api/threads/new', { profile: S.status.profile || '' }).then((j) => {
+    if (!j || !j.ok) {
+      if (RT.cancelThreadSwitch) RT.cancelThreadSwitch(token);
+      PDC.toast((j && j.detail) || 'could not start a new chat', true);
+      return;
+    }
+    if (RT.finishThreadSwitch) RT.finishThreadSwitch(j.id, token);
+    swapTranscript(!RT.finishThreadSwitch);
+  }, () => {
+    if (RT.cancelThreadSwitch) RT.cancelThreadSwitch(token);
+    PDC.toast('could not start a new chat', true);
+  }).finally(() => {
+    if (RT.pendingNewThreadPromise === req) RT.pendingNewThreadPromise = null;
   });
+  RT.pendingNewThreadPromise = req;
+  return req;
 }
 function selectThread(id) {
   if (!id || id === S.status.active_thread_id) return;
-  PDC.api('/api/threads/select', { id }).then((j) => {
-    if (!j.ok) { PDC.toast(j.detail || 'could not open that chat', true); return; }
-    swapTranscript(true);
+  const token = RT.beginThreadSwitch ? RT.beginThreadSwitch('select') : null;
+  const req = PDC.api('/api/threads/select', { id }).then((j) => {
+    if (!j || !j.ok) {
+      if (RT.cancelThreadSwitch) RT.cancelThreadSwitch(token);
+      PDC.toast((j && j.detail) || 'could not open that chat', true);
+      return;
+    }
+    if (RT.finishThreadSwitch) RT.finishThreadSwitch(j.id || id, token);
+    swapTranscript(!RT.finishThreadSwitch);
+  }, () => {
+    if (RT.cancelThreadSwitch) RT.cancelThreadSwitch(token);
+    PDC.toast('could not open that chat', true);
+  }).finally(() => {
+    if (RT.pendingNewThreadPromise === req) RT.pendingNewThreadPromise = null;
   });
+  RT.pendingNewThreadPromise = req;
+  return req;
 }
 
 function askHow(query) {
@@ -1747,14 +1853,14 @@ function ShellAlerts({ dm, isNarrow }) {
 export {
   LAYOUT_MINS, LiveStreamDrawer, Menu, MenuItem, ShellAlerts, UpdateBanner, WorkspaceBackupsTab, WorkspacePreviewTab,
   WorkspacePromptTab, addMsg, askHow, buildIndex, captureScrollAnchor,
-  collapseDone, composerHeightNow, computeEffectiveLayout, computeVirtualWindow, connect, dragChat,
+  collapseDone, composerHeightNow, computeEffectiveLayout, computeVirtualWindow, connect, deliverSteer, dragChat,
   dragComposer, dragRight, dragTerm, ensureIndexVisible, fmtTime,
   getPreferredLayout, handleTablistKeyDown, helpClose,
   helpOpen, helpToggle, isForceStopReady, jobActive, loadBackups, loadFiles,
   loadPreview, loadSnapshot, markPlanGenerating, newThread, openProject, peek,
-  placeDropdown, planIsComplete, previewSrc, reconcileMessages,
+  pendingSubmitSignature, placeDropdown, planIsComplete, previewSrc, reconcileMessages,
   reconcileTreeRename, refreshLiveAgents, remapTreePath, renameWorkspaceFile,
-  resolveAnchoredScrollTop, restoreBackup, runAsTaskFromConfirm, runAutoAnyway,
+  resolveAnchoredScrollTop, restoreBackup, retrySteer, runAsTaskFromConfirm, runAutoAnyway,
   scheduleModeCheck, selectThread, sessionPickItems, setAllowSubagents,
   setAutoRoute, setComposerH, setPostEditVerify, setPreviewPage,
   setPromptDraft, setReasoningEffort, setView, setWsTab, startNewProject,
