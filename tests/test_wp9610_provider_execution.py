@@ -519,24 +519,44 @@ def test_fixture_cannot_promote_evidence_to_live_verified():
             fixture_id="bad", route_id="value/gemini-3-flash",
             path="native", protocol="gemini",
             source=pe.LIVE_VERIFIED)
+    with pytest.raises(ValueError):
+        pe.SanitizedFixture(
+            fixture_id="bad-alias", route_id="value/gemini-3-flash",
+            path="native", protocol="gemini",
+            source="LIVE-VERIFIED")
+    with pytest.raises(ValueError):
+        pe.SanitizedFixture(
+            fixture_id="bad-meta", route_id="value/gemini-3-flash",
+            path="native", protocol="gemini",
+            metadata={"capabilities": {
+                "long_context_tiers": {"supported": True,
+                                       "evidence": pe.LIVE_VERIFIED,
+                                       "detail": "pretend live"},
+            }},
+        )
+    with pytest.raises(ValueError):
+        pe.SanitizedFixture(
+            fixture_id="bad-meta-alias", route_id="value/gemini-3-flash",
+            path="native", protocol="gemini",
+            metadata={"capabilities": {
+                "long_context_tiers": {"supported": True,
+                                       "evidence": "live_verified"},
+            }},
+        )
+    # Mutating metadata after construction is still validated at qualification.
     fixture = pe.SanitizedFixture(
-        fixture_id="downgrade",
+        fixture_id="mutated-meta",
         route_id="value/gemini-3-flash",
         path="native",
         protocol="gemini",
         sse_lines=tuple(_gemini_native_lines()),
-        metadata={"capabilities": {
-            "long_context_tiers": {"supported": True,
-                                   "evidence": pe.LIVE_VERIFIED,
-                                   "detail": "pretend live"},
-        }},
     )
-    qual = pe.qualify_fixture(fixture)
-    assert qual["evidence"] == pe.SIMULATED
-    dim = qual["dimensions"]["long_context_tiers"]
-    assert dim["evidence"] == pe.SIMULATED
-    assert "downgraded from live-verified" in dim["detail"]
-    assert qual["dimensions"]["streaming"]["evidence"] == pe.SIMULATED
+    fixture.metadata["capabilities"] = {
+        "long_context_tiers": {"supported": True,
+                               "evidence": pe.LIVE_VERIFIED},
+    }
+    with pytest.raises(ValueError):
+        pe.qualify_fixture(fixture)
 
 
 def test_unresolved_billing_reported_per_endpoint_for_missing_usage_fixture():
@@ -860,6 +880,21 @@ class _ScriptHandler(BaseHTTPRequestHandler):
             for k, v in extra.items():
                 self.send_header(k, v)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            try:
+                self.wfile.write(payload)
+                self.wfile.flush()
+            except OSError:
+                pass
+            return
+        if "json_body" in spec:
+            payload = json.dumps(spec["json_body"]).encode("utf-8")
+            self.send_response(status)
+            for k, v in extra.items():
+                self.send_header(k, v)
+            self.send_header("Content-Type",
+                             spec.get("content_type", "application/json"))
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             try:
@@ -1340,8 +1375,10 @@ def test_partial_marker_roundtrip_digest_and_required_resume_cursor():
     header = pe.encode_marker_header(marker)
     assert pe.decode_marker_header(header)["request_key"] == "rk"
     assert pe.build_resume_headers(marker)["X-Pedacito-Resume-Cursor"] == "cur-6"
+    unsigned = restored.unsigned()
+    unsigned["resume_cursor"] = ""
     no_cursor = pe.PartialAcceptanceMarker.from_dict({
-        **data, "resume_cursor": "", "digest": ""})
+        **unsigned, "digest": pe._sha256_json(unsigned)})
     with pytest.raises(pe.BlindReplayRefused):
         pe.build_resume_headers(no_cursor)
 
@@ -1426,3 +1463,453 @@ def test_matrix_declares_every_compared_dimension_for_named_routes():
     assert gem["paths"]["native"]["dimensions"]["cancellation"]["supported"] is True
     assert gem["paths"]["native"]["dimensions"]["interrupted_responses"]["supported"] is True
     assert gem["paths"]["native"]["dimensions"]["usage_receipts"]["supported"] is True
+
+
+# ---------------------------------------------------------------------------
+# WP-9610 REPAIR 1 regressions (all 8 acceptance-gate findings)
+# ---------------------------------------------------------------------------
+
+def test_repair1_unobserved_documented_baselines_are_not_downgraded_to_simulated():
+    # A text-only fixture observes streaming/text but does not exercise tools,
+    # caching, cancellation or long-context tiers: those documented baseline
+    # claims must stay documented, never be marked simulated.
+    fixture = pe.SanitizedFixture(
+        fixture_id="gemini-text-only",
+        route_id="value/gemini-3-flash",
+        path="native",
+        protocol="gemini",
+        sse_lines=tuple(_blocks(
+            _sse({"responseId": "resp", "candidates": [{
+                "content": {"parts": [{"text": "hello"}]}}]}, eid="g-1"),
+            _sse({"responseId": "resp", "candidates": [{
+                "content": {"parts": [{"text": " world"}]},
+                "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 10,
+                                  "candidatesTokenCount": 2}}, eid="g-2"),
+        )),
+    )
+    qual = pe.qualify_fixture(fixture)
+    dims = qual["dimensions"]
+    # Actually observed in the fixture -> simulated.
+    assert dims["streaming"]["evidence"] == pe.SIMULATED
+    assert dims["usage_receipts"]["evidence"] == pe.SIMULATED
+    # Unobserved baseline dimensions remain documented (or unsupported) and
+    # are NOT relabelled simulated.
+    assert dims["parallel_tools"]["evidence"] == pe.DOCUMENTED
+    assert dims["caching"]["evidence"] == pe.DOCUMENTED
+    assert dims["long_context_tiers"]["evidence"] == pe.DOCUMENTED
+    assert dims["reasoning_continuity"]["evidence"] == pe.DOCUMENTED
+    assert dims["cancellation"]["evidence"] == pe.DOCUMENTED if dims["cancellation"]["supported"] is None else dims["cancellation"]["evidence"] in (pe.DOCUMENTED, pe.SIMULATED)
+    for dim in dims.values():
+        assert dim["evidence"] in pe.EVIDENCE_LEVELS
+
+
+def test_repair1_evidence_aliases_rejected_and_live_verified_derived():
+    qual = pe.qualify_fixture(_gemini_native_fixture())
+    alias = dict(qual)
+    alias["evidence"] = "LIVE-VERIFIED"
+    with pytest.raises(ValueError):
+        pe.build_capability_matrix([alias])
+    alias_dim = dict(qual)
+    alias_dim["dimensions"] = dict(qual["dimensions"])
+    alias_dim["dimensions"]["streaming"] = {
+        **qual["dimensions"]["streaming"], "evidence": "live_verified"}
+    with pytest.raises(ValueError):
+        pe.build_capability_matrix([alias_dim])
+    # A canonical live-verified authoritative mapping is reflected both on the
+    # route and in the matrix top-level list (never hardcoded []).
+    live = pe.copy.deepcopy(qual)
+    live["evidence"] = pe.LIVE_VERIFIED
+    live["dimensions"]["streaming"]["evidence"] = pe.LIVE_VERIFIED
+    matrix = pe.build_capability_matrix([live])
+    route = matrix["routes"]["value/gemini-3-flash"]
+    assert route["live_verified"] == ["native"]
+    assert matrix["live_verified"] == ["value/gemini-3-flash:native"]
+    # Documented default matrices derive [] honestly.
+    assert "live_verified" in pe.documented_matrix()
+    assert pe.documented_matrix()["live_verified"] == []
+    # Sanitized fixtures remain simulated and produce no live entries.
+    fixture_matrix = pe.build_capability_matrix([_gemini_native_fixture()])
+    assert fixture_matrix["live_verified"] == []
+    assert fixture_matrix["routes"]["value/gemini-3-flash"]["live_verified"] == []
+
+
+def test_repair1_marker_integrity_frozen_header_digest_and_field_checks():
+    marker = pe.make_partial_marker(
+        pe.parse_sse_lines("anthropic", _resume_partial_lines()),
+        request_key="rk-integrity", idempotency_key="ik-integrity")
+    with pytest.raises(Exception):
+        marker.accepted_text = "mutated"  # frozen dataclass
+    header = pe.encode_marker_header(marker)
+    raw = json.loads(__import__("base64").urlsafe_b64decode(header.encode()).decode())
+    assert raw["digest"] == marker.digest
+    assert pe.decode_marker_header(header)["digest"] == marker.digest
+    # Missing digest rejected.
+    no_digest = dict(raw)
+    no_digest.pop("digest")
+    with pytest.raises(ValueError):
+        pe.PartialAcceptanceMarker.from_dict(no_digest)
+    # Tampered header digest rejected by decode_marker_header.
+    bad_digest = dict(raw, digest="0" * 64)
+    bad_header = __import__("base64").urlsafe_b64encode(
+        json.dumps(bad_digest).encode()).decode()
+    with pytest.raises(ValueError):
+        pe.decode_marker_header(bad_header)
+    # Tampered text with old hash/chars rejected.
+    bad_text = dict(raw, accepted_text="other text")
+    with pytest.raises(ValueError):
+        pe.PartialAcceptanceMarker.from_dict(bad_text)
+    # Hash/length must independently match accepted_text.
+    with pytest.raises(ValueError):
+        pe.PartialAcceptanceMarker.from_dict(
+            dict(raw, accepted_text_sha256="0" * 64))
+    with pytest.raises(ValueError):
+        pe.PartialAcceptanceMarker.from_dict(dict(raw, accepted_chars=999))
+    # Encoding/using a mutated marker validates digest/text integrity.
+    object.__setattr__(marker, "accepted_text", "mutated without rehash")
+    with pytest.raises(ValueError):
+        pe.encode_marker_header(marker)
+    with pytest.raises(ValueError):
+        pe.build_continuation_headers(marker)
+
+
+def test_repair1_merge_never_joins_distinct_tool_ids_by_index():
+    prior = pe.ParsedStream(
+        protocol="openai_chat", path="compatibility",
+        tool_calls=[{
+            "id": "call_a", "name": "write_file",
+            "arguments_json": '{"path":"a.txt","content":"A"}',
+            "complete": True, "index": 0, "extra": {}}])
+    new = pe.ParsedStream(
+        protocol="openai_chat", path="compatibility", terminal=True,
+        tool_calls=[{
+            "id": "call_b", "name": "write_file",
+            "arguments_json": '{"path":"b.txt","content":"B"}',
+            "complete": True, "index": 0, "extra": {}}])
+    merged = pe.merge_parsed(prior, new)
+    assert [c["id"] for c in merged.tool_calls] == ["call_a", "call_b"]
+    assert json.loads(merged.tool_calls[0]["arguments_json"]) == {
+        "path": "a.txt", "content": "A"}
+    assert json.loads(merged.tool_calls[1]["arguments_json"]) == {
+        "path": "b.txt", "content": "B"}
+    assert all(c["complete"] for c in merged.tool_calls)
+
+
+def test_repair1_gemini_continuation_calls_get_non_colliding_indices():
+    prior = pe.parse_sse_lines("gemini", _gemini_native_lines())
+    assert [c["index"] for c in prior.tool_calls] == [0, 1]
+    # A resumed Gemini fixture's fresh parser starts its local indices at 0;
+    # distinct atomic continuation calls must not merge into/drop prior calls.
+    continuation = pe.parse_sse_lines("gemini", _blocks(
+        _sse({"responseId": "gem-native", "candidates": [{
+            "content": {"parts": [
+                {"functionCall": {"name": "read_file",
+                                  "args": {"path": "a.txt"}}},
+            ]},
+        }]}, eid="g-new-1"),
+        _sse({"responseId": "gem-native", "candidates": [{
+            "content": {"parts": [
+                {"functionCall": {"name": "read_file",
+                                  "args": {"path": "b.txt"}}},
+            ]},
+            "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 1,
+                              "candidatesTokenCount": 1}}, eid="g-new-2"),
+    ))
+    assert [c["index"] for c in continuation.tool_calls] == [0, 1]
+    merged = pe.merge_parsed(prior, continuation)
+    assert len(merged.tool_calls) == 4
+    names = [c["name"] for c in merged.tool_calls]
+    assert names == ["write_file", "write_file", "read_file", "read_file"]
+    indices = [c["index"] for c in merged.tool_calls]
+    assert len(set(indices)) == 4
+    assert json.loads(merged.tool_calls[2]["arguments_json"]) == {
+        "path": "a.txt"}
+    assert json.loads(merged.tool_calls[3]["arguments_json"]) == {
+        "path": "b.txt"}
+    # All prior call argument JSON stays valid (never concatenated).
+    for call in merged.tool_calls:
+        assert json.loads(call["arguments_json"]) is not None
+
+
+def test_repair1_anthropic_mid_tool_call_cursor_resume_completes_call(
+        loopback, tmp_path):
+    base, srv = loopback
+    first_lines = _blocks(
+        _sse({"type": "message_start", "cursor": "cur-mid",
+              "message": {"id": "msg_mid",
+                          "usage": {"input_tokens": 30, "output_tokens": 1}}},
+             event="message_start", eid="mid-0"),
+        _sse({"type": "content_block_start", "index": 2,
+              "content_block": {"type": "tool_use", "id": "toolu_mid",
+                                "name": "write_file", "input": {}}},
+             event="content_block_start", eid="mid-1"),
+        _sse({"type": "content_block_delta", "index": 2,
+              "delta": {"type": "input_json_delta",
+                        "partial_json": '{"path":"mid.txt","content":"M'}},
+             event="content_block_delta", eid="mid-2"),
+        # disconnect before the remaining delta and content_block_stop
+    )
+    resume_lines = _blocks(
+        # Only the remaining fragment + stop for the already-open block index.
+        _sse({"type": "content_block_delta", "index": 2,
+              "delta": {"type": "input_json_delta",
+                        "partial_json": '"}'}},
+             event="content_block_delta", eid="mid-10"),
+        _sse({"type": "content_block_stop", "index": 2,
+              "cursor": "cur-mid-done"},
+             event="content_block_stop", eid="mid-11"),
+        _sse({"type": "message_delta", "cursor": "cur-mid-done",
+              "delta": {"stop_reason": "tool_use"},
+              "usage": {"output_tokens": 10}},
+             event="message_delta", eid="mid-12"),
+        _sse({"type": "message_stop"}, event="message_stop", eid="mid-13"),
+    )
+
+    def script(idx, headers, body, server):
+        if idx == 0:
+            return {"lines": first_lines}
+        if idx == 1:
+            if headers.get("x-pedacito-resume-cursor") != "cur-mid":
+                return _error_spec("wrong mid-tool cursor")
+            return {"lines": resume_lines}
+        return _error_spec("extra reconnect")
+
+    srv.script = script
+    ledger = pe.CommittedEffectLedger(tmp_path / "mid-effects.json")
+    writes = []
+    outcome = pe.stream_with_recovery(
+        base + "/v1/messages",
+        {"model": "claude-opus-4-6", "stream": True},
+        protocol="anthropic", path="native", request_key="mid-req",
+        idempotency_supported=True, stream_resume=True,
+        ledger=ledger,
+        executor=lambda c: writes.append(json.loads(c["arguments_json"])) or {"ok": True})
+    assert outcome.status == "complete"
+    assert outcome.mode == "resume_cursor"
+    assert len(outcome.parsed.tool_calls) == 1
+    call = outcome.parsed.tool_calls[0]
+    assert call["id"] == "toolu_mid"
+    assert call["complete"] is True
+    assert json.loads(call["arguments_json"]) == {
+        "path": "mid.txt", "content": "M"}
+    assert writes == [{"path": "mid.txt", "content": "M"}]
+    assert outcome.results[1].used_resume_cursor == "cur-mid"
+
+
+def test_repair1_ledger_corrupt_or_unreadable_fails_closed(tmp_path, monkeypatch):
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{not json", encoding="utf-8")
+    with pytest.raises(pe.LedgerCorruptError):
+        pe.CommittedEffectLedger(corrupt)
+    wrong_shape = tmp_path / "wrong.json"
+    wrong_shape.write_text(json.dumps({"entries": []}), encoding="utf-8")
+    with pytest.raises(pe.LedgerCorruptError):
+        pe.CommittedEffectLedger(wrong_shape)
+    bad_entry = tmp_path / "bad_entry.json"
+    bad_entry.write_text(json.dumps({"version": 1, "entries": {"x": 5}}),
+                         encoding="utf-8")
+    with pytest.raises(pe.LedgerCorruptError):
+        pe.CommittedEffectLedger(bad_entry)
+    unreadable = tmp_path / "unreadable.json"
+    unreadable.write_text(json.dumps({"version": 1, "entries": {}}),
+                          encoding="utf-8")
+    orig_read_text = pe.Path.read_text
+
+    def deny_read(self, *args, **kwargs):
+        if self == unreadable:
+            raise PermissionError("denied")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(pe.Path, "read_text", deny_read)
+    with pytest.raises(pe.LedgerCorruptError):
+        pe.CommittedEffectLedger(unreadable)
+    # A genuinely missing ledger still starts empty.
+    fresh = pe.CommittedEffectLedger(tmp_path / "does-not-exist-yet.json")
+    assert fresh.entries() == []
+
+
+def test_repair1_non_finite_liability_values_are_refused():
+    for bad_liability, bad_cap in (
+        (float("nan"), pe.MAX_LIABILITY_USD),
+        (float("inf"), pe.MAX_LIABILITY_USD),
+        (float("-inf"), pe.MAX_LIABILITY_USD),
+        (1.0, float("nan")),
+        (1.0, float("inf")),
+    ):
+        with pytest.raises(pe.LiabilityExceeded) as exc:
+            pe.post_stream_sse(
+                "https://api.openai.com/v1/chat/completions",
+                {"model": "gpt-5.4", "stream": True},
+                request_key="req-nonfinite",
+                allow_hosted=True,
+                liability_usd=bad_liability,
+                max_liability_usd=bad_cap)
+        assert isinstance(exc.value, pe.HostedCallRefused)
+        assert exc.value.reason == "liability_non_finite"
+
+
+def test_repair1_application_json_one_shot_body_is_parsed(loopback):
+    base, srv = loopback
+    body = {
+        "id": "chatcmpl-json",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "content": "One shot reply",
+                "reasoning_content": "one shot thought",
+                "tool_calls": [{
+                    "id": "call_json",
+                    "type": "function",
+                    "function": {"name": "write_file",
+                                 "arguments": '{"path":"j.txt","content":"J"}'},
+                }],
+            },
+            "finish_reason": "tool_calls",
+        }],
+        "usage": {"prompt_tokens": 20, "completion_tokens": 5,
+                  "prompt_tokens_details": {"cached_tokens": 4}},
+    }
+    srv.script = lambda idx, headers, b, server: {
+        "json_body": body, "content_type": "application/json; charset=utf-8",
+    }
+    result = pe.post_stream_sse(
+        base + "/v1/chat/completions",
+        {"model": "gpt-5.4", "stream": False},
+        protocol="openai_chat", path="compatibility",
+        request_key="req-json")
+    assert result.status_code == 200
+    assert result.interrupted is False
+    assert result.cancelled is False
+    assert result.marker is None
+    parsed = result.parsed
+    assert parsed.terminal is True
+    assert parsed.text == "One shot reply"
+    assert parsed.reasoning == "one shot thought"
+    assert parsed.tool_calls[0]["id"] == "call_json"
+    assert parsed.tool_calls[0]["complete"] is True
+    assert parsed.usage.resolved and parsed.usage.prompt_tokens == 20
+    assert parsed.usage.cached_tokens == 4
+    assert parsed.protocol_meta["json_body_bytes"] > 0
+
+
+def test_repair1_application_json_one_shot_anthropic_and_responses(loopback):
+    base, srv = loopback
+    srv.script = lambda idx, headers, b, server: {
+        "json_body": {
+            "id": "msg_json", "type": "message",
+            "content": [
+                {"type": "thinking", "thinking": "hmm", "signature": "sig-j"},
+                {"type": "redacted_thinking", "data": "opaque-json"},
+                {"type": "text", "text": "Anthropic one shot"},
+                {"type": "tool_use", "id": "toolu_json",
+                 "name": "write_file", "input": {"path": "a.txt"}},
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 3,
+                      "cache_read_input_tokens": 2},
+        },
+    }
+    res = pe.post_stream_sse(
+        base + "/v1/messages", {"model": "claude-opus-4-6"},
+        protocol="anthropic", path="native", request_key="req-ajson")
+    assert not res.interrupted and res.parsed.terminal
+    assert res.parsed.text == "Anthropic one shot"
+    assert res.parsed.reasoning == "hmm"
+    assert res.parsed.thought_signatures == ["sig-j"]
+    assert res.parsed.reasoning_items == [
+        {"type": "redacted_thinking", "data": "opaque-json"}]
+    assert res.parsed.tool_calls[0]["id"] == "toolu_json"
+    assert res.parsed.tool_calls[0]["complete"] is True
+    assert res.parsed.usage.prompt_tokens == 12
+
+    srv.script = lambda idx, headers, b, server: {
+        "json_body": {
+            "id": "resp_json", "status": "completed",
+            "output": [
+                {"type": "reasoning", "id": "rs_j",
+                 "encrypted_content": "enc-j"},
+                {"type": "message", "role": "assistant",
+                 "content": [{"type": "output_text", "text": "Responses one shot"}]},
+                {"type": "function_call", "call_id": "call_resp_json",
+                 "name": "write_file",
+                 "arguments": '{"path":"r.txt","content":"R"}'},
+            ],
+            "usage": {"input_tokens": 30, "output_tokens": 4,
+                      "input_tokens_details": {"cached_tokens": 1}},
+        },
+    }
+    res2 = pe.post_stream_sse(
+        base + "/v1/responses", {"model": "gpt-5.4"},
+        protocol="openai_responses", path="native", request_key="req-rjson")
+    assert not res2.interrupted and res2.parsed.terminal
+    assert res2.parsed.text == "Responses one shot"
+    assert res2.parsed.reasoning_items[0]["encrypted_content"] == "enc-j"
+    assert res2.parsed.tool_calls[0]["id"] == "call_resp_json"
+    assert res2.parsed.tool_calls[0]["complete"] is True
+    assert res2.parsed.usage.prompt_tokens == 30
+    assert res2.parsed.usage.cached_tokens == 1
+
+
+def test_repair1_responses_incomplete_tool_call_never_completed_or_executed():
+    lines = _blocks(
+        _sse({"type": "response.created", "response": {"id": "resp_inc"}},
+             eid="inc-0"),
+        _sse({"type": "response.output_item.added", "output_index": 1,
+              "item": {"type": "function_call", "call_id": "call_trunc",
+                       "name": "write_file", "id": "fc_t"}},
+             eid="inc-1"),
+        _sse({"type": "response.incomplete", "cursor": "inc-2",
+              "response": {
+                  "id": "resp_inc", "status": "incomplete",
+                  "incomplete_details": {"reason": "max_output_tokens"},
+                  "usage": {"input_tokens": 10, "output_tokens": 2},
+              }}, eid="inc-2"),
+    )
+    parsed = pe.parse_sse_lines("openai_responses", lines)
+    assert parsed.terminal is True
+    assert parsed.finish_reason == "length"
+    assert parsed.incomplete_reason == "max_output_tokens"
+    call = parsed.tool_calls[0]
+    assert call["id"] == "call_trunc"
+    assert call["complete"] is False
+    assert call["arguments_json"] == ""  # never invented "{}"
+    writes = []
+    effects = pe.apply_tool_effects(
+        parsed, request_key="req-incomplete",
+        ledger=pe.CommittedEffectLedger(),
+        executor=lambda c: writes.append(c["name"]))
+    assert effects[0]["status"] == "deferred_incomplete"
+    assert writes == []
+
+
+def test_repair1_anthropic_redacted_thinking_block_is_preserved():
+    lines = _blocks(
+        _sse({"type": "message_start", "cursor": "rt-0",
+              "message": {"id": "msg_rt",
+                          "usage": {"input_tokens": 5, "output_tokens": 1}}},
+             event="message_start", eid="rt-0"),
+        _sse({"type": "content_block_start", "index": 0,
+              "content_block": {"type": "redacted_thinking",
+                                "data": "opaque-redacted-blob"}},
+             event="content_block_start", eid="rt-1"),
+        _sse({"type": "content_block_stop", "index": 0},
+             event="content_block_stop", eid="rt-2"),
+        _sse({"type": "content_block_start", "index": 1,
+              "content_block": {"type": "text", "text": ""}},
+             event="content_block_start", eid="rt-3"),
+        _sse({"type": "content_block_delta", "index": 1,
+              "delta": {"type": "text_delta", "text": "done"}},
+             event="content_block_delta", eid="rt-4"),
+        _sse({"type": "content_block_stop", "index": 1},
+             event="content_block_stop", eid="rt-5"),
+        _sse({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+              "usage": {"output_tokens": 2}},
+             event="message_delta", eid="rt-6"),
+        _sse({"type": "message_stop"}, event="message_stop", eid="rt-7"),
+    )
+    parsed = pe.parse_sse_lines("anthropic", lines)
+    assert parsed.terminal
+    assert parsed.text == "done"
+    assert parsed.reasoning_items == [{
+        "type": "redacted_thinking", "data": "opaque-redacted-blob"}]

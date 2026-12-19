@@ -42,6 +42,7 @@ import copy
 import hashlib
 import http.client
 import json
+import math
 import os
 import socket
 import ssl
@@ -64,6 +65,24 @@ DOCUMENTED = "documented"
 UNSUPPORTED = "unsupported"
 LIVE_VERIFIED = "live-verified"
 EVIDENCE_LEVELS = (SIMULATED, DOCUMENTED, UNSUPPORTED, LIVE_VERIFIED)
+
+
+def _validate_evidence(value: Any, *, allow_live: bool = False,
+                       context: str = "evidence") -> str:
+    """Validate an evidence label against the canonical lowercase set.
+
+    Aliases such as ``"LIVE-VERIFIED"`` or ``"live_verified"`` are rejected
+    rather than guessed.  Sanitized fixture inputs are never allowed to claim
+    ``live-verified`` (authoritative live evidence must enter separately).
+    """
+    if not isinstance(value, str) or value not in EVIDENCE_LEVELS:
+        raise ValueError(
+            f"invalid {context}: {value!r}; expected one of {EVIDENCE_LEVELS}")
+    if value == LIVE_VERIFIED and not allow_live:
+        raise ValueError(
+            f"invalid {context}: sanitized fixture input cannot claim "
+            "'live-verified'")
+    return value
 
 PATHS = ("native", "compatibility")
 PROTOCOLS = ("openai_chat", "anthropic", "gemini", "openai_responses",
@@ -484,12 +503,26 @@ _ANTHROPIC_STOP_MAP = {
 def _valid_json_args(raw: str) -> bool:
     text = (raw or "").strip()
     if not text:
-        return True
+        return False
     try:
         json.loads(text)
         return True
     except (TypeError, ValueError):
         return False
+
+
+def _append_tool_args(existing: str, delta: str) -> str:
+    """Append a partial tool-argument fragment, collapsing a full replay."""
+    old = str(existing or "")
+    new = str(delta or "")
+    if not new:
+        return old
+    if not old:
+        return new
+    if new.startswith(old) and len(new) > len(old):
+        # A reconnect replayed a full arguments string after a partial one.
+        return new
+    return old + new
 
 
 def _canonical_args(arguments_json: str) -> str:
@@ -512,7 +545,8 @@ class StreamAccumulator:
     """
 
     def __init__(self, protocol: str, *, path: str = "",
-                 seen_event_ids: Iterable[str] = ()):
+                 seen_event_ids: Iterable[str] = (),
+                 prior_tool_calls: Iterable[Mapping[str, Any]] = ()):
         if protocol not in PROTOCOL_BASELINE or protocol == "dashscope_native":
             raise ValueError(f"unsupported stream protocol: {protocol!r}")
         self.protocol = protocol
@@ -547,6 +581,32 @@ class StreamAccumulator:
         self._block_index: dict[Any, Any] = {}
         self._anthropic_blocks: dict[Any, dict] = {}
         self._anthropic_tool_tc: dict[Any, Any] = {}
+        self._seed_open_tool_calls(prior_tool_calls)
+
+    def _seed_open_tool_calls(self, prior_tool_calls: Iterable[Mapping[str, Any]]) -> None:
+        """Seed only incomplete tool calls so cursor-resumed deltas complete them."""
+        count = 0
+        for pos, raw in enumerate(prior_tool_calls or ()):
+            if not isinstance(raw, Mapping) or raw.get("complete"):
+                continue
+            idx = raw.get("index", pos)
+            if idx in self._tool_map:
+                continue
+            entry = {
+                "id": str(raw.get("id") or ""),
+                "name": str(raw.get("name") or ""),
+                "arguments_json": str(raw.get("arguments_json") or ""),
+                "complete": False,
+                "index": idx,
+                "extra": dict(raw.get("extra") or {}),
+            }
+            self._tool_map[idx] = entry
+            self._tool_order.append(idx)
+            if self.protocol == "anthropic":
+                self._anthropic_tool_tc[idx] = idx
+            count += 1
+        if count:
+            self._meta["seeded_open_tool_calls"] = count
 
     # -- SSE framing -----------------------------------------------------
     def feed_sse_line(self, line: str) -> None:
@@ -583,6 +643,32 @@ class StreamAccumulator:
         for line in lines:
             self.feed_sse_line(line)
         self._dispatch()
+
+    def feed_json_body(self, obj: Mapping[str, Any]) -> None:
+        """Normalize one non-streaming JSON response body into this stream."""
+        if not isinstance(obj, Mapping):
+            raise ValueError("JSON response body must be an object")
+        data = dict(obj)
+        self._raw_event_count += 1
+        if self.protocol == "openai_chat":
+            self._handle_openai_chat(data)
+            if not self._terminal and not self._error:
+                self._finish_reason = self._finish_reason or (
+                    "tool_calls" if any(
+                        c.get("name") for c in self._tool_map.values()) else "stop")
+                self._terminal = True
+            self._finalize_open_openai_calls()
+        elif self.protocol == "anthropic":
+            self._handle_anthropic_json(data)
+        elif self.protocol == "gemini":
+            self._handle_gemini(data)
+            if not self._terminal and not self._error:
+                self._finish_reason = self._finish_reason or "stop"
+                self._terminal = True
+        elif self.protocol == "openai_responses":
+            self._handle_openai_responses_json(data)
+        else:
+            self._error = f"protocol {self.protocol!r} cannot parse JSON body"
 
     def _dispatch(self) -> None:
         if not self._data_lines:
@@ -733,7 +819,8 @@ class StreamAccumulator:
                     if isinstance(args, dict):
                         args = json.dumps(args, sort_keys=True)
                     if isinstance(args, str):
-                        entry["arguments_json"] += args
+                        entry["arguments_json"] = _append_tool_args(
+                            entry["arguments_json"], args)
                     for extra_key in ("thought_signature", "signature", "extra"):
                         if tc.get(extra_key) is not None:
                             entry["extra"][extra_key] = tc[extra_key]
@@ -783,7 +870,8 @@ class StreamAccumulator:
                 if isinstance(initial, dict) and initial:
                     tc["arguments_json"] = json.dumps(initial, sort_keys=True)
                 self._tool_map[idx] = tc
-                self._tool_order.append(idx)
+                if idx not in self._tool_order:
+                    self._tool_order.append(idx)
                 self._anthropic_tool_tc[idx] = idx
             else:
                 self._anthropic_blocks[idx] = {"type": btype, "text": []}
@@ -797,6 +885,12 @@ class StreamAccumulator:
                     if block.get("redacted_thinking"):
                         self._reasoning_items.append(
                             {"type": "redacted_thinking", "data": block["redacted_thinking"]})
+                elif btype == "redacted_thinking":
+                    data = block.get("data")
+                    if data is None:
+                        data = block.get("redacted_thinking")
+                    self._reasoning_items.append(
+                        {"type": "redacted_thinking", "data": str(data or "")})
             return
         if etype == "content_block_delta":
             idx = obj.get("index", 0)
@@ -813,7 +907,8 @@ class StreamAccumulator:
             elif dtype == "input_json_delta":
                 tc = self._tool_map.get(idx)
                 if tc is not None:
-                    tc["arguments_json"] += str(delta.get("partial_json") or "")
+                    tc["arguments_json"] = _append_tool_args(
+                        tc["arguments_json"], str(delta.get("partial_json") or ""))
             return
         if etype == "content_block_stop":
             idx = obj.get("index", 0)
@@ -1041,7 +1136,9 @@ class StreamAccumulator:
                 if isinstance(outd, dict) and outd.get("reasoning_tokens") is not None:
                     self._set_usage("reasoning_tokens", outd.get("reasoning_tokens"),
                                     "output_tokens_details.reasoning_tokens")
-            if status == "incomplete":
+            is_incomplete = (status == "incomplete"
+                             or etype == "response.incomplete")
+            if is_incomplete:
                 self._finish_reason = self._finish_reason or "length"
             elif status == "failed":
                 self._error = self._error or "response failed"
@@ -1050,11 +1147,112 @@ class StreamAccumulator:
             self._terminal = status != "failed"
             for key in self._tool_order:
                 entry = self._tool_map[key]
+                if is_incomplete:
+                    # Never invent "{}" arguments or mark truncated calls
+                    # complete on an incomplete response.
+                    if not entry.get("complete"):
+                        entry["complete"] = False
+                    continue
                 if not entry["arguments_json"].strip():
                     entry["arguments_json"] = "{}"
                 if entry["name"] and _valid_json_args(entry["arguments_json"]):
                     entry["complete"] = True
             return
+
+    def _handle_anthropic_json(self, obj: Mapping[str, Any]) -> None:
+        if obj.get("error"):
+            err = obj.get("error") if isinstance(obj.get("error"), dict) else {}
+            self._error = str(err.get("message") or err.get("type") or "response error")
+            return
+        if obj.get("id"):
+            self._response_id = str(obj["id"])
+        content = obj.get("content")
+        if isinstance(content, list):
+            for idx, block in enumerate(content):
+                if not isinstance(block, dict):
+                    continue
+                btype = str(block.get("type") or "")
+                if btype == "text":
+                    if block.get("text"):
+                        self._text.append(str(block["text"]))
+                elif btype == "thinking":
+                    if block.get("thinking"):
+                        self._reasoning.append(str(block["thinking"]))
+                    if block.get("signature"):
+                        self._thought_signatures.append(str(block["signature"]))
+                    if block.get("redacted_thinking"):
+                        self._reasoning_items.append({
+                            "type": "redacted_thinking",
+                            "data": str(block["redacted_thinking"]),
+                        })
+                elif btype == "redacted_thinking":
+                    data = block.get("data")
+                    if data is None:
+                        data = block.get("redacted_thinking")
+                    self._reasoning_items.append({
+                        "type": "redacted_thinking",
+                        "data": str(data or ""),
+                    })
+                elif btype == "tool_use":
+                    tc = {
+                        "id": str(block.get("id") or ""),
+                        "name": str(block.get("name") or ""),
+                        "arguments_json": json.dumps(
+                            block.get("input") if isinstance(block.get("input"), dict)
+                            else {}, sort_keys=True),
+                        "complete": True,
+                        "index": idx,
+                        "extra": {},
+                    }
+                    self._tool_map[idx] = tc
+                    if idx not in self._tool_order:
+                        self._tool_order.append(idx)
+        stop = obj.get("stop_reason")
+        if stop:
+            self._finish_reason = _ANTHROPIC_STOP_MAP.get(str(stop), str(stop))
+        elif not self._finish_reason:
+            self._finish_reason = "stop"
+        usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+        self._merge_anthropic_usage(usage)
+        self._terminal = True
+
+    def _handle_openai_responses_json(self, obj: Mapping[str, Any]) -> None:
+        if obj.get("error"):
+            err = obj.get("error") if isinstance(obj.get("error"), dict) else {}
+            self._error = str(err.get("message") or err.get("code") or "response error")
+            return
+        rid = obj.get("id")
+        if rid:
+            self._response_id = str(rid)
+        output = obj.get("output")
+        if isinstance(output, list):
+            for idx, item in enumerate(output):
+                if not isinstance(item, dict):
+                    continue
+                itype = str(item.get("type") or "")
+                if itype == "reasoning":
+                    self._handle_openai_responses({
+                        "type": "response.output_item.done",
+                        "output_index": idx, "item": item,
+                    })
+                elif itype == "message":
+                    parts = item.get("content")
+                    if isinstance(parts, list):
+                        for part in parts:
+                            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                                self._text.append(part["text"])
+                    elif isinstance(parts, str):
+                        self._text.append(parts)
+                elif itype == "function_call":
+                    self._handle_openai_responses({
+                        "type": "response.output_item.done",
+                        "output_index": idx, "item": item,
+                    })
+        status = str(obj.get("status") or "completed")
+        etype = ("response.failed" if status == "failed"
+                 else "response.incomplete" if status == "incomplete"
+                 else "response.completed")
+        self._handle_openai_responses({"type": etype, "response": dict(obj)})
 
     # -- finalization ----------------------------------------------------
     def finish(self) -> None:
@@ -1143,7 +1341,7 @@ def _sha256_json(value: Any) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-@dataclass
+@dataclass(frozen=True)
 class PartialAcceptanceMarker:
     """What a client accepted before an interrupted/cancelled stream."""
 
@@ -1187,13 +1385,42 @@ class PartialAcceptanceMarker:
             "interrupted_at": self.interrupted_at,
         }
 
+    def validate(self) -> "PartialAcceptanceMarker":
+        """Verify digest, text hash and length against current fields."""
+        if not isinstance(self.accepted_text, str):
+            raise ValueError("partial acceptance marker accepted_text must be str")
+        text = self.accepted_text
+        actual_chars = len(text)
+        if int(self.accepted_chars) != actual_chars:
+            raise ValueError(
+                "partial acceptance marker accepted_chars mismatch: "
+                f"{self.accepted_chars} != {actual_chars}")
+        expected_text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if self.accepted_text_sha256 != expected_text_hash:
+            raise ValueError("partial acceptance marker accepted_text_sha256 mismatch")
+        digest = self.digest
+        if not isinstance(digest, str) or len(digest) != 64 or any(
+                c not in "0123456789abcdef" for c in digest):
+            raise ValueError(
+                "partial acceptance marker missing or invalid digest")
+        expected_digest = _sha256_json(self.unsigned())
+        if digest != expected_digest:
+            raise ValueError("partial acceptance marker digest mismatch")
+        return self
+
     def to_dict(self) -> dict:
+        self.validate()
         data = self.unsigned()
-        data["digest"] = self.digest or _sha256_json(self.unsigned())
+        data["digest"] = self.digest
         return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "PartialAcceptanceMarker":
+        if not isinstance(data, Mapping):
+            raise ValueError("partial acceptance marker must be an object")
+        digest = data.get("digest")
+        if not isinstance(digest, str) or not digest.strip():
+            raise ValueError("partial acceptance marker missing digest")
         marker = cls(
             request_key=str(data.get("request_key") or ""),
             idempotency_key=str(data.get("idempotency_key") or ""),
@@ -1210,12 +1437,9 @@ class PartialAcceptanceMarker:
             finish_reason=str(data.get("finish_reason") or ""),
             usage=dict(data.get("usage") or {}),
             interrupted_at=float(data.get("interrupted_at") or 0.0),
-            digest=str(data.get("digest") or ""),
+            digest=digest.strip(),
         )
-        expected = _sha256_json(marker.unsigned())
-        if marker.digest and marker.digest != expected:
-            raise ValueError("partial acceptance marker digest mismatch")
-        marker.digest = marker.digest or expected
+        marker.validate()
         return marker
 
 
@@ -1239,11 +1463,14 @@ def make_partial_marker(parsed: ParsedStream, *, request_key: str,
         "usage": parsed.usage.to_dict(),
         "interrupted_at": time.time(),
     }
-    return PartialAcceptanceMarker(digest=_sha256_json(unsigned), **unsigned)
+    marker = PartialAcceptanceMarker(
+        digest=_sha256_json(unsigned), **unsigned)
+    return marker.validate()
 
 
 def encode_marker_header(marker: PartialAcceptanceMarker) -> str:
-    raw = json.dumps(marker.unsigned(), sort_keys=True,
+    payload = marker.to_dict()
+    raw = json.dumps(payload, sort_keys=True,
                      separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii")
 
@@ -1254,7 +1481,8 @@ def decode_marker_header(value: str) -> dict:
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("marker header is not an object")
-        return data
+        marker = PartialAcceptanceMarker.from_dict(data)
+        return marker.to_dict()
     except Exception as exc:
         raise ValueError(f"invalid partial acceptance marker header: {exc}") from exc
 
@@ -1300,27 +1528,35 @@ def merge_parsed(prior: ParsedStream, new: ParsedStream) -> ParsedStream:
 
     calls: list[dict] = [copy.deepcopy(c) for c in prior.tool_calls]
     by_id: dict[str, int] = {}
-    by_idx: dict[Any, int] = {}
+    noid_by_idx: dict[Any, int] = {}
+    used_indices: set[Any] = set()
+    max_index = -1
     for i, c in enumerate(calls):
-        if c.get("id"):
-            by_id[str(c["id"])] = i
-        by_idx[c.get("index", i)] = i
-    for new_c in new.tool_calls:
-        pos = None
-        cid = str(new_c.get("id") or "")
-        if cid and cid in by_id:
-            pos = by_id[cid]
-        elif new_c.get("index") in by_idx:
-            pos = by_idx.get(new_c.get("index"))
-        if pos is None:
-            merged_c = copy.deepcopy(new_c)
-            calls.append(merged_c)
-            pos = len(calls) - 1
-            if cid:
-                by_id[cid] = pos
-            by_idx[new_c.get("index", pos)] = pos
-            continue
-        old = calls[pos]
+        cid = str(c.get("id") or "")
+        if cid:
+            by_id[cid] = i
+        else:
+            noid_by_idx[c.get("index", i)] = i
+        idx = c.get("index", i)
+        used_indices.add(idx)
+        if isinstance(idx, int) and idx > max_index:
+            max_index = idx
+
+    def _track_index(idx: Any) -> None:
+        nonlocal max_index
+        used_indices.add(idx)
+        if isinstance(idx, int) and idx > max_index:
+            max_index = idx
+
+    def _next_unique_index(preferred: Any) -> Any:
+        nonlocal max_index
+        nxt = max_index + 1 if max_index >= 0 else 0
+        while nxt in used_indices:
+            nxt += 1
+        _track_index(nxt)
+        return nxt
+
+    def _merge_call_into(old: dict, new_c: dict, cid: str) -> None:
         args_old = str(old.get("arguments_json") or "")
         args_new = str(new_c.get("arguments_json") or "")
         if old.get("complete") and not new_c.get("complete"):
@@ -1348,6 +1584,59 @@ def merge_parsed(prior: ParsedStream, new: ParsedStream) -> ParsedStream:
             "complete": complete,
             "extra": extra,
         })
+
+    def _same_noid_call(old: dict, new_c: dict) -> bool:
+        old_args = str(old.get("arguments_json") or "")
+        new_args = str(new_c.get("arguments_json") or "")
+        if not old.get("complete"):
+            if not old_args or not new_args:
+                return True
+            if new_args.startswith(old_args) or old_args.startswith(new_args):
+                return True
+            if new_c.get("complete") and _valid_json_args(old_args + new_args):
+                return True
+            return False
+        # Both complete and no provider id: only an exact same-action replay
+        # is the same call.  A distinct Gemini continuation call must NOT be
+        # merged by its local index.
+        return (old.get("name") == new_c.get("name")
+                and _canonical_args(old_args) == _canonical_args(new_args))
+
+    for new_c in new.tool_calls:
+        cid = str(new_c.get("id") or "")
+        pos = None
+        if cid:
+            if cid in by_id:
+                pos = by_id[cid]
+            else:
+                merged_c = copy.deepcopy(new_c)
+                preferred = new_c.get("index", len(calls))
+                if preferred in used_indices:
+                    merged_c["index"] = _next_unique_index(preferred)
+                else:
+                    _track_index(preferred)
+                calls.append(merged_c)
+                by_id[cid] = len(calls) - 1
+                continue
+        else:
+            idx = new_c.get("index")
+            if idx in noid_by_idx:
+                candidate = calls[noid_by_idx[idx]]
+                if _same_noid_call(candidate, new_c):
+                    pos = noid_by_idx[idx]
+            if pos is None:
+                merged_c = copy.deepcopy(new_c)
+                preferred = idx if idx is not None else len(calls)
+                if preferred in used_indices or preferred in noid_by_idx:
+                    new_idx = _next_unique_index(preferred)
+                else:
+                    _track_index(preferred)
+                    new_idx = preferred
+                merged_c["index"] = new_idx
+                calls.append(merged_c)
+                noid_by_idx[new_idx] = len(calls) - 1
+                continue
+        _merge_call_into(calls[pos], new_c, cid)
 
     usage = new.usage if new.usage.resolved or not prior.usage.resolved else prior.usage
     if usage is prior.usage and new.usage.fields_seen:
@@ -1420,6 +1709,10 @@ class EffectConflictError(EffectError):
 
 class EffectUncertainError(EffectError):
     """A prior attempt is pending/uncertain; replaying could duplicate a write."""
+
+
+class LedgerCorruptError(EffectError):
+    """An existing committed-effect ledger could not be read or parsed."""
 
 
 @dataclass
@@ -1515,20 +1808,46 @@ class CommittedEffectLedger:
         self.path = Path(path) if path is not None else None
         self._lock = threading.RLock()
         self._entries: dict[str, EffectReceipt] = {}
-        if self.path is not None and self.path.exists():
+        if self.path is not None:
+            try:
+                self.path.stat()
+            except FileNotFoundError:
+                return
+            except OSError as exc:
+                raise LedgerCorruptError(
+                    f"cannot access effect ledger {self.path}: {exc}") from exc
             self._load()
 
     def _load(self) -> None:
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            text = self.path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            # The file genuinely did not exist yet.
             return
-        entries = data.get("entries") if isinstance(data, dict) else None
-        if not isinstance(entries, dict):
-            return
+        except (OSError, UnicodeError) as exc:
+            raise LedgerCorruptError(
+                f"cannot read effect ledger {self.path}: {exc}") from exc
+        try:
+            data = json.loads(text)
+        except (TypeError, ValueError) as exc:
+            raise LedgerCorruptError(
+                f"corrupt effect ledger {self.path}: {exc}") from exc
+        if not isinstance(data, dict) or not isinstance(
+                data.get("entries"), dict):
+            raise LedgerCorruptError(
+                f"corrupt effect ledger {self.path}: expected object with entries mapping")
+        entries = data["entries"]
+        loaded: dict[str, EffectReceipt] = {}
         for key, raw in entries.items():
-            if isinstance(raw, dict):
-                self._entries[str(key)] = EffectReceipt.from_dict(raw)
+            if not isinstance(raw, dict):
+                raise LedgerCorruptError(
+                    f"corrupt effect ledger {self.path}: entry {key!r} is not an object")
+            try:
+                loaded[str(key)] = EffectReceipt.from_dict(raw)
+            except (TypeError, ValueError) as exc:
+                raise LedgerCorruptError(
+                    f"corrupt effect ledger {self.path}: entry {key!r}: {exc}") from exc
+        self._entries = loaded
 
     def _persist(self) -> None:
         if self.path is None:
@@ -1810,6 +2129,7 @@ def post_stream_sse(
     idempotency_key: str | None = None,
     resume_cursor: str | None = None,
     partial_marker: PartialAcceptanceMarker | dict | None = None,
+    prior: ParsedStream | None = None,
     seen_event_ids: Iterable[str] = (),
     allow_hosted: bool = False,
     liability_usd: float = 0.0,
@@ -1832,21 +2152,34 @@ def post_stream_sse(
                 "loopback/sanitized fixtures only",
                 reason="hosted_call_refused",
             )
-        cap = min(float(max_liability_usd), MAX_LIABILITY_USD)
-        if liability_usd <= 0.0:
+        try:
+            liability_val = float(liability_usd)
+            max_cap_val = float(max_liability_usd)
+        except (TypeError, ValueError) as exc:
+            raise LiabilityExceeded(
+                f"invalid liability reservation: {liability_usd!r}",
+                reason="liability_invalid",
+            ) from exc
+        if not math.isfinite(liability_val) or not math.isfinite(max_cap_val):
+            raise LiabilityExceeded(
+                "liability reservation and cap must be finite numbers",
+                reason="liability_non_finite",
+            )
+        cap = min(max_cap_val, MAX_LIABILITY_USD)
+        if liability_val <= 0.0:
             raise LiabilityExceeded(
                 "a hosted qualification call requires a positive liability reservation",
                 reason="liability_reservation_missing",
             )
-        if liability_usd > cap + 1e-9:
+        if liability_val > cap + 1e-9:
             raise LiabilityExceeded(
-                f"liability reservation ${liability_usd:.2f} exceeds cap ${cap:.2f}",
+                f"liability reservation ${liability_val:.2f} exceeds cap ${cap:.2f}",
                 reason="liability_cap_exceeded",
             )
 
     marker_obj: PartialAcceptanceMarker | None = None
     if isinstance(partial_marker, PartialAcceptanceMarker):
-        marker_obj = partial_marker
+        marker_obj = partial_marker.validate()
     elif isinstance(partial_marker, Mapping):
         marker_obj = PartialAcceptanceMarker.from_dict(partial_marker)
 
@@ -1875,7 +2208,14 @@ def post_stream_sse(
     else:
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
 
-    acc = StreamAccumulator(protocol, path=path, seen_event_ids=seen_event_ids)
+    seed_calls: list[dict] = []
+    if prior is not None:
+        seed_calls.extend(dict(c) for c in prior.tool_calls if not c.get("complete"))
+    if marker_obj is not None:
+        seed_calls.extend(dict(c) for c in marker_obj.partial_tool_calls)
+    acc = StreamAccumulator(
+        protocol, path=path, seen_event_ids=seen_event_ids,
+        prior_tool_calls=seed_calls)
     result = HttpStreamResult(
         status_code=0,
         parsed=None,
@@ -1902,34 +2242,48 @@ def post_stream_sse(
             result.parsed = acc.build_parsed()
             result.parsed.rate_limit_headers = _rate_limit_headers(result.headers)
             return result
-        if not (result.headers.get("content-type", "").startswith("text/event-stream")):
-            # A JSON response is accepted as a one-shot sanitized fixture but
-            # still parsed through the same protocol normalizer when possible.
-            if result.headers.get("content-type", "").startswith("application/json"):
-                raw = resp.read()
-                acc._meta["json_body_bytes"] = len(raw)
-        while True:
-            if cancel_check is not None and cancel_check():
-                acc.mark_cancelled()
-                result.cancelled = True
-                break
+        ctype = result.headers.get("content-type", "").split(";")[0].strip().lower()
+        json_body_used = False
+        if ctype == "application/json":
+            json_body_used = True
+            raw = resp.read()
+            acc._meta["json_body_bytes"] = len(raw)
             try:
-                raw_line = resp.readline()
-            except (http.client.HTTPException, OSError, socket.timeout) as exc:
-                acc.mark_interrupted(
-                    f"connection error: {type(exc).__name__}")
-                result.error = f"{type(exc).__name__}: {exc}"
-                break
-            if not raw_line:
-                break
-            line = raw_line.decode("utf-8", "replace").rstrip("\r\n")
-            acc.feed_sse_line(line)
-            if on_event is not None:
-                on_event(acc)
-            if cancel_check is not None and cancel_check():
-                acc.mark_cancelled()
-                result.cancelled = True
-                break
+                body_obj = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                acc._meta["json_parse_error"] = type(exc).__name__
+                acc._error = f"invalid JSON response body: {exc}"
+                result.error = acc._error
+            else:
+                if isinstance(body_obj, dict):
+                    acc.feed_json_body(body_obj)
+                else:
+                    acc._meta["json_parse_error"] = "non_object"
+                    acc._error = "JSON response body must be an object"
+                    result.error = acc._error
+        if not json_body_used:
+            while True:
+                if cancel_check is not None and cancel_check():
+                    acc.mark_cancelled()
+                    result.cancelled = True
+                    break
+                try:
+                    raw_line = resp.readline()
+                except (http.client.HTTPException, OSError, socket.timeout) as exc:
+                    acc.mark_interrupted(
+                        f"connection error: {type(exc).__name__}")
+                    result.error = f"{type(exc).__name__}: {exc}"
+                    break
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", "replace").rstrip("\r\n")
+                acc.feed_sse_line(line)
+                if on_event is not None:
+                    on_event(acc)
+                if cancel_check is not None and cancel_check():
+                    acc.mark_cancelled()
+                    result.cancelled = True
+                    break
         acc.finish()
         if not acc._terminal and not acc._cancelled:
             acc.mark_interrupted(
@@ -2149,7 +2503,8 @@ def stream_with_recovery(
                 timeout=timeout, cancel_check=cancel_check,
                 on_event=on_event, idempotency_key=server_key,
                 resume_cursor=marker.resume_cursor,
-                partial_marker=marker, seen_event_ids=marker.seen_event_ids,
+                partial_marker=marker, prior=parsed,
+                seen_event_ids=marker.seen_event_ids,
                 allow_hosted=allow_hosted, liability_usd=liability_usd,
                 max_liability_usd=max_liability_usd,
             )
@@ -2168,7 +2523,8 @@ def stream_with_recovery(
                 request_key=request_key, headers=send_headers,
                 timeout=timeout, cancel_check=cancel_check,
                 on_event=on_event, idempotency_key=server_key,
-                partial_marker=marker, seen_event_ids=marker.seen_event_ids,
+                partial_marker=marker, prior=parsed,
+                seen_event_ids=marker.seen_event_ids,
                 allow_hosted=allow_hosted, liability_usd=liability_usd,
                 max_liability_usd=max_liability_usd,
             )
@@ -2263,14 +2619,21 @@ class SanitizedFixture:
     source: str = SIMULATED
 
     def __post_init__(self) -> None:
-        if self.source not in EVIDENCE_LEVELS:
-            raise ValueError(f"invalid evidence source: {self.source!r}")
+        _validate_evidence(self.source, allow_live=False,
+                           context="fixture source")
         if self.source == LIVE_VERIFIED:
             raise ValueError(
                 "sanitized fixtures cannot claim live-verified evidence; "
                 "supply explicit live evidence separately")
         if self.path not in PATHS:
             raise ValueError(f"path must be one of {PATHS}: {self.path!r}")
+        caps = self.metadata.get("capabilities") if isinstance(
+            self.metadata.get("capabilities"), dict) else {}
+        for dim, val in caps.items():
+            if isinstance(val, Mapping) and "evidence" in val:
+                _validate_evidence(
+                    val.get("evidence"), allow_live=False,
+                    context=f"fixture capability {dim} evidence")
 
 
 def _split_sse_events(lines: Iterable[str]) -> list[list[str]]:
@@ -2296,9 +2659,16 @@ def _fixture_metadata_dimension(fixture: SanitizedFixture, dim: str,
     if dim in caps:
         val = caps[dim]
         if isinstance(val, dict):
+            if val.get("evidence") is not None:
+                _validate_evidence(
+                    val.get("evidence"), allow_live=False,
+                    context=f"fixture capability {dim} evidence")
+            # Fixture metadata is simulated input, never documented/live
+            # evidence (unobserved documented baseline claims stay untouched
+            # because this branch only runs for explicitly declared dims).
             return {
                 "supported": val.get("supported"),
-                "evidence": val.get("evidence", fixture.source),
+                "evidence": fixture.source,
                 "detail": str(val.get("detail") or ""),
             }
         return {
@@ -2502,17 +2872,6 @@ def qualify_fixture(fixture: SanitizedFixture) -> dict:
             False, fixture.source,
             f"HTTP {fixture.http_status} fixture returned no SSE stream")
 
-    # Sanitized fixtures can never promote an observation to live-verified or
-    # documented: those evidence levels require separate authoritative input.
-    for dim in CAPABILITY_DIMENSIONS:
-        claimed = dims[dim].get("evidence")
-        if claimed in (LIVE_VERIFIED, DOCUMENTED) and claimed != fixture.source:
-            dims[dim] = dict(dims[dim])
-            dims[dim]["evidence"] = fixture.source
-            dims[dim]["detail"] = (
-                f"{dims[dim].get('detail', '')} (downgraded from {claimed}: "
-                "sanitized fixture evidence)").strip()
-
     # Explicit fixture-declared unsupported dimensions win.
     for dim in fixture.metadata.get("unsupported") or []:
         if dim in dims:
@@ -2619,6 +2978,51 @@ def qualify_fixture(fixture: SanitizedFixture) -> dict:
     }
 
 
+def _path_live_verified(path_entry: Mapping[str, Any]) -> bool:
+    if path_entry.get("evidence") == LIVE_VERIFIED:
+        return True
+    for spec in (path_entry.get("dimensions") or {}).values():
+        if isinstance(spec, Mapping) and spec.get("evidence") == LIVE_VERIFIED:
+            return True
+    pc = path_entry.get("path_capabilities") or {}
+    for key in ("stream_resume_evidence", "idempotency_evidence",
+                "partial_acceptance_evidence"):
+        if pc.get(key) == LIVE_VERIFIED:
+            return True
+    return False
+
+
+def _collect_live_verified(routes: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    live: list[str] = []
+    for route_id in sorted(routes):
+        entry = routes[route_id]
+        paths = entry.get("paths") or {}
+        route_live = []
+        for path in sorted(paths):
+            if _path_live_verified(paths[path]):
+                route_live.append(path)
+                live.append(f"{route_id}:{path}")
+        entry["live_verified"] = route_live
+    return live
+
+
+def _validate_matrix_evidence(route_id: str, path: str, path_entry: dict) -> None:
+    _validate_evidence(path_entry.get("evidence", SIMULATED), allow_live=True,
+                       context=f"matrix {route_id}:{path} evidence")
+    for dim, spec in (path_entry.get("dimensions") or {}).items():
+        if isinstance(spec, Mapping) and "evidence" in spec:
+            _validate_evidence(
+                spec.get("evidence"), allow_live=True,
+                context=f"matrix {route_id}:{path}:{dim} evidence")
+    pc = path_entry.get("path_capabilities") or {}
+    for key in ("stream_resume_evidence", "idempotency_evidence",
+                "partial_acceptance_evidence"):
+        if key in pc and pc.get(key) is not None:
+            _validate_evidence(
+                pc.get(key), allow_live=True,
+                context=f"matrix {route_id}:{path} {key}")
+
+
 def _merge_qualifications(items: list[dict]) -> dict:
     if len(items) == 1:
         return items[0]
@@ -2687,6 +3091,9 @@ def build_capability_matrix(
             raise TypeError("qualification must be SanitizedFixture or mapping")
         route_id = str(qual.get("route_id") or "")
         path = str(qual.get("path") or "")
+        _validate_evidence(
+            qual.get("evidence", SIMULATED), allow_live=True,
+            context=f"qualification {route_id}:{path} evidence")
         grouped.setdefault((route_id, path), []).append(qual)
         route_meta.setdefault(route_id, {
             "provider": qual.get("provider", ""),
@@ -2710,7 +3117,7 @@ def build_capability_matrix(
             "paths": {},
             "live_verified": [],
         })
-        entry["paths"][path] = {
+        path_entry = {
             "protocol": merged.get("protocol", ""),
             "evidence": merged.get("evidence", SIMULATED),
             "fixture_ids": merged.get("fixture_ids", [merged.get("fixture_id")]),
@@ -2721,8 +3128,8 @@ def build_capability_matrix(
             "usage": merged.get("usage"),
             "stream": merged.get("stream", {}),
         }
-        if entry["paths"][path]["evidence"] == LIVE_VERIFIED:
-            entry["live_verified"].append(path)
+        _validate_matrix_evidence(route_id, path, path_entry)
+        entry["paths"][path] = path_entry
 
     for entry in out.values():
         paths = entry["paths"]
@@ -2747,11 +3154,12 @@ def build_capability_matrix(
         else:
             entry["comparison"] = {}
             entry["differences"] = []
+    live_verified = _collect_live_verified(out)
     return {
         "version": VERSION,
         "basis": "sanitized fixtures + documented protocol baselines; no live hosted calls",
         "evidence_levels": list(EVIDENCE_LEVELS),
-        "live_verified": [],
+        "live_verified": live_verified,
         "capability_dimensions": list(CAPABILITY_DIMENSIONS),
         "routes": out,
     }
@@ -2772,7 +3180,7 @@ def documented_matrix(routes: Iterable[RouteProfile] = DEFAULT_ROUTES) -> dict:
             for key in ("idempotency", "stream_resume"):
                 if not path_caps.get(key) and key not in unsupported:
                     unsupported.append(key)
-            paths[path] = {
+            path_entry = {
                 "protocol": protocol,
                 "evidence": DOCUMENTED if protocol in PROTOCOL_BASELINE
                 and protocol != "dashscope_native" else UNSUPPORTED,
@@ -2786,6 +3194,8 @@ def documented_matrix(routes: Iterable[RouteProfile] = DEFAULT_ROUTES) -> dict:
                 "usage": None,
                 "stream": {},
             }
+            _validate_matrix_evidence(route.route_id, path, path_entry)
+            paths[path] = path_entry
         out[route.route_id] = {
             "route_id": route.route_id,
             "provider": route.provider,
@@ -2810,11 +3220,12 @@ def documented_matrix(routes: Iterable[RouteProfile] = DEFAULT_ROUTES) -> dict:
                 != paths["compatibility"]["dimensions"][dim].get("supported")),
             "live_verified": [],
         }
+    live_verified = _collect_live_verified(out)
     return {
         "version": VERSION,
         "basis": "documented protocol baselines only; no live hosted calls",
         "evidence_levels": list(EVIDENCE_LEVELS),
-        "live_verified": [],
+        "live_verified": live_verified,
         "capability_dimensions": list(CAPABILITY_DIMENSIONS),
         "routes": out,
     }
@@ -2997,6 +3408,7 @@ __all__ = [
     "PartialAcceptanceMarker", "make_partial_marker", "encode_marker_header",
     "decode_marker_header", "build_continuation_headers", "build_resume_headers",
     "merge_parsed", "EffectError", "EffectConflictError", "EffectUncertainError",
+    "LedgerCorruptError",
     "EffectReceipt", "CommittedEffectLedger", "call_effect_key",
     "call_fingerprint", "apply_tool_effects", "parse_retry_after",
     "HttpStreamResult", "post_stream_sse", "RecoveryOutcome",
