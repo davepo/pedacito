@@ -32,16 +32,32 @@ import json
 import math
 import os
 import re
+import base64
+import binascii
 import threading
 import time
 import uuid
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 SCHEMA_VERSION = 1
-RATE_VERSION = "v0.9.3"
+RATE_VERSION = "v0.9.4"
+# WP-9611 conservative liability controls.
+MICRO_USD = Decimal("0.000001")
+NANO_USD = Decimal("0.000000001")
+MILLION = Decimal("1000000")
+MAX_LIABILITY_RESERVATION_USD = 2.00
+
+COUNT_EXACT = "exact"
+COUNT_DEFENSIBLE_UPPER_BOUND = "defensible_upper_bound"
+COUNT_ADVISORY_ESTIMATE = "advisory_estimate"
+COUNT_UNKNOWN = "unknown"
+COUNT_ADVISORY = COUNT_ADVISORY_ESTIMATE
+COUNT_UPPER_BOUND = COUNT_DEFENSIBLE_UPPER_BOUND
 
 BILLING_METERED_API = "metered_api"
 BILLING_FLAT_RATE_QUOTA = "flat_rate_quota"
@@ -108,6 +124,56 @@ class StrictBudgetRefusal(BillingError):
         self.reason_code = str(reason_code or "strict_cost")
 
 
+def to_decimal(value: Any) -> Decimal | None:
+    """Convert a numeric/string amount to Decimal without binary-float drift."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    try:
+        d = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return d if d.is_finite() else None
+
+
+def usd_to_micro(value: Any, *, rounding: str = "half_up") -> int | None:
+    """Convert USD to integer micro-USD using Decimal rounding."""
+    d = to_decimal(value)
+    if d is None:
+        return None
+    mode = ROUND_CEILING if str(rounding) in ("ceil", "ceiling") else ROUND_HALF_UP
+    try:
+        micro = (d / MICRO_USD).quantize(Decimal("1"), rounding=mode)
+    except InvalidOperation:
+        return None
+    return int(micro)
+
+
+def micro_to_usd(micro: int | None) -> float | None:
+    if micro is None:
+        return None
+    return float(Decimal(int(micro)) * MICRO_USD)
+
+
+def _ceil_micro_usd(amount: Decimal) -> Decimal:
+    """Conservative reservation rounding: round liability UP to 1e-6 USD."""
+    if amount <= 0:
+        return Decimal("0")
+    return (amount.quantize(MICRO_USD, rounding=ROUND_CEILING))
+
+
+def _round_nano_usd(amount: Decimal) -> Decimal:
+    if amount <= 0:
+        return Decimal("0")
+    return amount.quantize(NANO_USD, rounding=ROUND_HALF_UP)
+
+
+def _day_key(timestamp: float | None = None) -> str:
+    ts = time.time() if timestamp is None else float(timestamp)
+    return datetime.fromtimestamp(ts, tz=timezone.utc).date().isoformat()
+
+
 @dataclass(frozen=True)
 class ResolvedRates:
     """Immutable resolved per-million-token rates and provenance for one model."""
@@ -129,6 +195,8 @@ class ResolvedRates:
     currency: str = "USD"
     rate_version: str = RATE_VERSION
     resolved_at: float = 0.0
+    cache_storage_per_mtok_hour: float | None = None
+    storage_source: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -168,9 +236,26 @@ class Quote:
     cache_storage_usd: float
     upper_bound_usd: float | None
     payload_digest: str
+    # WP-9611 strict counting + context fields (defaults preserve old receipts).
+    count_confidence: str = COUNT_ADVISORY_ESTIMATE
+    upper_bound_proven: bool = False
+    defensible_upper_bound_usd: float | None = None
+    bound_input_tokens: int = 0
+    bound_output_tokens: int = 0
+    reasoning_bound_tokens: int = 0
+    storage_bound_usd: float = 0.0
+    unknown_components: tuple[str, ...] = ()
+    project_id: str = ""
+    role: str = ""
+    client_id: str = ""
+    scheduled_task_id: str = ""
+    retry_of: str = ""
+    attempt_index: int = 1
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["unknown_components"] = list(self.unknown_components)
+        return d
 
 
 @dataclass(frozen=True)
@@ -190,6 +275,13 @@ class AttemptCost:
     provider_tool_usd: float
     billing_mode: str
     price_status: str
+    input_cost_usd: float = 0.0
+    output_cost_usd: float = 0.0
+    cached_cost_usd: float = 0.0
+    cache_write_cost_usd: float = 0.0
+    reasoning_cost_usd: float = 0.0
+    actual_micro_usd: int | None = None
+    estimated_micro_usd: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -391,6 +483,23 @@ def resolve_rates(
     is_local = _is_cfg_local(cfg)
     billing_mode = resolve_billing_mode(cfg)
 
+    storage_rate: float | None = None
+    storage_source = ""
+    for _sk in ("price_cache_storage_per_mtok_hour", "price_storage_per_mtok_hour", "price_storage_per_mtok"):
+        raw_s = getattr(cfg, _sk, None)
+        if raw_s is None:
+            continue
+        if _is_invalid_negative_or_nan(raw_s):
+            storage_rate = None
+            storage_source = "invalid_storage_price"
+            break
+        sv = _finite_nonneg(raw_s)
+        if sv is not None:
+            src_s = str((getattr(cfg, "sources", None) or {}).get(_sk, "config") or "config")
+            storage_rate = sv
+            storage_source = src_s
+            break
+
     p_in, exp_in, src_in, inv_in = _extract_cfg_price(
         cfg, "price_input_per_mtok", wire_model=model, is_local=is_local
     )
@@ -419,6 +528,8 @@ def resolve_rates(
             cache_write_per_mtok=None,
             rate_source="invalid_price",
             resolved_at=now,
+            cache_storage_per_mtok_hour=storage_rate,
+            storage_source=storage_source,
         )
 
     if billing_mode == BILLING_FLAT_RATE_QUOTA:
@@ -434,6 +545,8 @@ def resolve_rates(
             cache_write_per_mtok=0.0,
             rate_source="flat_rate_quota",
             resolved_at=now,
+            cache_storage_per_mtok_hour=storage_rate,
+            storage_source=storage_source,
         )
 
     if billing_mode == BILLING_LOCAL_GPU and not (exp_in or exp_out):
@@ -449,6 +562,8 @@ def resolve_rates(
             cache_write_per_mtok=0.0,
             rate_source="local_gpu",
             resolved_at=now,
+            cache_storage_per_mtok_hour=storage_rate,
+            storage_source=storage_source,
         )
 
     # If the user explicitly configured per-token prices on a local endpoint
@@ -532,6 +647,8 @@ def resolve_rates(
             cache_write_per_mtok=p_write,
             rate_source="unknown",
             resolved_at=now,
+            cache_storage_per_mtok_hour=storage_rate,
+            storage_source=storage_source,
         )
 
     # Apply long-context pricing tier multiplier when prompt crosses threshold.
@@ -565,6 +682,8 @@ def resolve_rates(
         tier_output_multiplier=out_mult,
         rate_source=rate_source or "config",
         resolved_at=now,
+            cache_storage_per_mtok_hour=storage_rate,
+            storage_source=storage_source,
     )
 
 
@@ -572,45 +691,328 @@ def resolve_rates(
 
 
 def _default_estimate_tokens(text: str) -> int:
+    """Advisory chars/4 heuristic only -- NEVER a proven token bound."""
     if not text:
         return 0
     return max(1, (len(text) + 3) // 4)
 
 
+def _utf8_len(text: Any) -> int:
+    try:
+        return len(str(text or "").encode("utf-8"))
+    except Exception:
+        return len(str(text or "").encode("utf-8", "replace"))
+
+
+def _text_advisory_upper(text: str, est) -> tuple[int, int]:
+    advisory = max(0, int(est(text) or 0)) if text else 0
+    # A defensible universal upper bound for byte-level BPE tokenizers: every
+    # emitted token consumes at least one UTF-8 byte. This covers multilingual
+    # text and arbitrary Unicode where chars/4 can badly undercount.
+    upper = max(advisory, _utf8_len(text)) if text else 0
+    return advisory, upper
+
+
+def _json_bytes_upper(obj: Any, est) -> tuple[int, int]:
+    try:
+        raw = json.dumps(obj, ensure_ascii=False, sort_keys=True)
+    except Exception:
+        raw = str(obj)
+    return _text_advisory_upper(raw, est)
+
+
+def _parse_image_dimensions(data: bytes) -> tuple[int, int] | None:
+    if not data:
+        return None
+    try:
+        if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+            w = int.from_bytes(data[16:20], "big")
+            h = int.from_bytes(data[20:24], "big")
+            return (w, h) if w > 0 and h > 0 else None
+        if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+            w = int.from_bytes(data[6:8], "little")
+            h = int.from_bytes(data[8:10], "little")
+            return (w, h) if w > 0 and h > 0 else None
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP" and len(data) >= 30:
+            chunk = data[12:16]
+            if chunk == b"VP8X":
+                w = 1 + int.from_bytes(data[24:27], "little")
+                h = 1 + int.from_bytes(data[27:30], "little")
+                return (w, h)
+            if chunk == b"VP8 " and len(data) >= 30 and data[23:26] == b"\x9d\x01\x2a":
+                w = int.from_bytes(data[26:28], "little") & 0x3FFF
+                h = int.from_bytes(data[28:30], "little") & 0x3FFF
+                return (w, h) if w and h else None
+            if chunk == b"VP8L" and len(data) >= 25 and data[20] == 0x2F:
+                bits = int.from_bytes(data[21:25], "little")
+                w = (bits & 0x3FFF) + 1
+                h = ((bits >> 14) & 0x3FFF) + 1
+                return (w, h)
+        if data[:2] == b"\xff\xd8":
+            i = 2
+            while i + 9 < len(data):
+                if data[i] != 0xFF:
+                    i += 1
+                    continue
+                marker = data[i + 1]
+                i += 2
+                if marker in (0xD8, 0xD9) or 0xD0 <= marker <= 0xD7:
+                    continue
+                if i + 2 > len(data):
+                    break
+                seglen = int.from_bytes(data[i:i + 2], "big")
+                if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                              0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    if i + 7 <= len(data):
+                        h = int.from_bytes(data[i + 3:i + 5], "big")
+                        w = int.from_bytes(data[i + 5:i + 7], "big")
+                        return (w, h) if w and h else None
+                    return None
+                if seglen < 2:
+                    break
+                i += seglen
+    except Exception:
+        return None
+    return None
+
+
+def _image_bytes_from_part(part: dict[str, Any]) -> bytes | None:
+    try:
+        candidates: list[Any] = []
+        for key in ("image_url", "url", "image", "source"):
+            if key in part:
+                val = part[key]
+                if isinstance(val, dict):
+                    for k2 in ("url", "data", "bytes", "base64"):
+                        if k2 in val:
+                            candidates.append(val[k2])
+                else:
+                    candidates.append(val)
+        for key in ("data", "b64_json", "base64"):
+            if key in part:
+                candidates.append(part[key])
+        for raw in candidates:
+            if not isinstance(raw, str):
+                continue
+            if raw.startswith("data:"):
+                if "," not in raw:
+                    return None
+                head, payload = raw.split(",", 1)
+                if ";base64" not in head:
+                    return payload.encode("utf-8", "replace")
+                raw = payload
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                return base64.b64decode(raw, validate=False)
+            except (binascii.Error, ValueError):
+                try:
+                    return base64.b64decode(raw + "=" * (-len(raw) % 4))
+                except Exception:
+                    return None
+    except Exception:
+        return None
+    return None
+
+
+def _image_upper_bound_tokens(dimensions: tuple[int, int] | None, part: dict[str, Any]) -> int | None:
+    explicit = None
+    for k in ("token_bound", "token_count", "tokens"):
+        if k in part and isinstance(part[k], (int, float)) and not isinstance(part[k], bool):
+            try:
+                explicit = max(0, int(part[k]))
+            except Exception:
+                explicit = None
+    if explicit is not None:
+        return explicit
+    if dimensions is None:
+        return None
+    w, h = dimensions
+    # Conservative provider-patch upper bound: one token per full 28x28 patch
+    # (ceil) plus 64 framing tokens; never below the 1600 default image bound.
+    tiles = ((w + 27) // 28) * ((h + 27) // 28)
+    return max(_DEFAULT_IMAGE_TOKENS, tiles + 64)
+
+
 def _count_content_tokens(content: Any, est_fn) -> tuple[int, int]:
-    """Return ``(text_tokens, image_tokens)`` for OpenAI/Anthropic/Gemini content."""
+    """Return ``(text_tokens, image_tokens)`` advisory counts (legacy API)."""
+    b = _count_content_bounds(content, est_fn)
+    return int(b["advisory_text"]), int(b["advisory_images"])
+
+
+def _count_content_bounds(content: Any, est_fn) -> dict[str, Any]:
+    """Return advisory and proven-upper bounds for one content field."""
+    out: dict[str, Any] = {
+        "advisory_text": 0,
+        "advisory_images": 0,
+        "upper_text": 0,
+        "upper_images": 0,
+        "unknown": [],
+        "proven": True,
+    }
     if content is None:
-        return 0, 0
+        return out
     if isinstance(content, str):
-        return int(est_fn(content)), 0
+        a, u = _text_advisory_upper(content, est_fn)
+        out["advisory_text"] += a
+        out["upper_text"] += u
+        return out
     if isinstance(content, list):
-        txt = 0
-        img = 0
         for part in content:
             if isinstance(part, str):
-                txt += int(est_fn(part))
+                a, u = _text_advisory_upper(part, est_fn)
+                out["advisory_text"] += a
+                out["upper_text"] += u
                 continue
             if not isinstance(part, dict):
+                a, u = _text_advisory_upper(str(part), est_fn)
+                out["advisory_text"] += a
+                out["upper_text"] += u
                 continue
             ptype = str(part.get("type") or "").lower()
-            if ptype in ("image_url", "image", "input_image") or "inlineData" in part or "inline_data" in part:
-                img += _DEFAULT_IMAGE_TOKENS
-            elif "text" in part and isinstance(part["text"], str):
-                txt += int(est_fn(part["text"]))
+            is_image = (
+                ptype in ("image_url", "image", "input_image")
+                or "inlineData" in part or "inline_data" in part
+            )
+            if is_image:
+                out["advisory_images"] += _DEFAULT_IMAGE_TOKENS
+                dims = _parse_image_dimensions(_image_bytes_from_part(part) or b"")
+                upper = _image_upper_bound_tokens(dims, part)
+                if upper is None:
+                    out["proven"] = False
+                    out["unknown"].append("attachment:image_dimensions_unknown")
+                else:
+                    out["upper_images"] += int(upper)
+                continue
+            if ptype in ("document", "file", "pdf", "attachment", "audio", "input_audio", "video"):
+                if isinstance(part.get("text"), str):
+                    a, u = _text_advisory_upper(part["text"], est_fn)
+                    out["advisory_text"] += a
+                    out["upper_text"] += u
+                else:
+                    explicit = None
+                    for k in ("token_bound", "token_count", "tokens"):
+                        v = part.get(k)
+                        if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0:
+                            explicit = int(v)
+                    if explicit is None:
+                        out["proven"] = False
+                        out["unknown"].append(f"attachment:{ptype}_unknown")
+                    else:
+                        out["upper_text"] += explicit
+                        out["advisory_text"] += explicit
+                continue
+            if "text" in part and isinstance(part["text"], str):
+                a, u = _text_advisory_upper(part["text"], est_fn)
+                out["advisory_text"] += a
+                out["upper_text"] += u
             else:
-                try:
-                    txt += int(est_fn(json.dumps(part, ensure_ascii=False)))
-                except Exception:
-                    txt += int(est_fn(str(part)))
-        return txt, img
+                a, u = _json_bytes_upper(part, est_fn)
+                out["advisory_text"] += a
+                out["upper_text"] += u
+        return out
     if isinstance(content, dict):
         if "parts" in content and isinstance(content["parts"], list):
-            return _count_content_tokens(content["parts"], est_fn)
-        try:
-            return int(est_fn(json.dumps(content, ensure_ascii=False))), 0
-        except Exception:
-            return int(est_fn(str(content))), 0
-    return int(est_fn(str(content))), 0
+            return _count_content_bounds(content["parts"], est_fn)
+        a, u = _json_bytes_upper(content, est_fn)
+        out["advisory_text"] += a
+        out["upper_text"] += u
+        return out
+    a, u = _text_advisory_upper(str(content), est_fn)
+    out["advisory_text"] += a
+    out["upper_text"] += u
+    return out
+
+
+def _extract_reasoning_config(payload: dict[str, Any]) -> tuple[int, bool, int]:
+    """Return ``(explicit_reasoning_budget_tokens, reasoning_requested, invalid)``."""
+    budget = 0
+    requested = False
+    invalid = 0
+    for key in ("reasoning", "thinking"):
+        obj = payload.get(key)
+        if isinstance(obj, dict):
+            if obj:
+                requested = True
+            for k in ("max_tokens", "max_completion_tokens", "budget_tokens", "token_budget"):
+                if k in obj and obj[k] is not None:
+                    requested = True
+                    try:
+                        n = int(obj[k])
+                        if n < 0:
+                            invalid += 1
+                        else:
+                            budget = max(budget, n)
+                    except (TypeError, ValueError):
+                        invalid += 1
+        elif isinstance(obj, (str, bool, int)):
+            if obj not in (False, "", None):
+                requested = True
+                if isinstance(obj, int) and obj > 0:
+                    budget = max(budget, int(obj))
+    for key in ("reasoning_effort", "effort"):
+        v = payload.get(key)
+        if isinstance(v, str) and v.strip() and v.strip().lower() not in ("none", "off", "default"):
+            requested = True
+    gen_cfg = payload.get("generationConfig")
+    if isinstance(gen_cfg, dict):
+        tcfg = gen_cfg.get("thinkingConfig")
+        if isinstance(tcfg, dict):
+            if tcfg:
+                requested = True
+            tb = tcfg.get("thinkingBudget")
+            if tb is not None:
+                try:
+                    n = int(tb)
+                    if n < 0:
+                        invalid += 1
+                    else:
+                        budget = max(budget, n)
+                except (TypeError, ValueError):
+                    invalid += 1
+    return budget, requested, invalid
+
+
+def _payload_cache_ttl_hours(payload: dict[str, Any]) -> tuple[bool, float]:
+    """Detect explicit cache markers and a conservative max TTL in hours."""
+    has_cache = False
+    ttl_hours = 0.0
+
+    def _scan(obj: Any) -> None:
+        nonlocal has_cache, ttl_hours
+        if isinstance(obj, dict):
+            if "cache_control" in obj and obj.get("cache_control"):
+                has_cache = True
+                cc = obj.get("cache_control")
+                if isinstance(cc, dict):
+                    ttl = str(cc.get("ttl") or "").strip().lower()
+                    if ttl.endswith("h"):
+                        try:
+                            ttl_hours = max(ttl_hours, float(ttl[:-1]))
+                        except ValueError:
+                            pass
+                    elif ttl.endswith("m"):
+                        try:
+                            ttl_hours = max(ttl_hours, float(ttl[:-1]) / 60.0)
+                        except ValueError:
+                            pass
+            for v in obj.values():
+                _scan(v)
+        elif isinstance(obj, list):
+            for v in obj:
+                _scan(v)
+
+    _scan(payload)
+    for k in ("cache_ttl_hours", "cache_retention_hours", "storage_hours"):
+        if payload.get(k) is not None:
+            try:
+                ttl_hours = max(ttl_hours, float(payload[k]))
+            except (TypeError, ValueError):
+                pass
+    if has_cache and ttl_hours <= 0.0:
+        ttl_hours = 1.0
+    return has_cache, ttl_hours
 
 
 def estimate_payload_tokens(
@@ -620,7 +1022,13 @@ def estimate_payload_tokens(
     max_tokens: int = 0,
     estimate_fn=None,
 ) -> dict[str, Any]:
-    """Conservatively estimate token/tool/image/schema bounds of a rendered payload."""
+    """Estimate token/tool/image/schema bounds of a rendered payload.
+
+    ``input_tokens`` remains the advisory chars-per-token estimate for legacy
+    callers. ``upper_bound_input_tokens`` is a defensible upper bound (UTF-8
+    bytes, conservative framing, proven attachment dimensions); ``None`` when
+    any component is unknown. Strict limits must only use the proven bound.
+    """
     est = estimate_fn or _default_estimate_tokens
     payload = payload if isinstance(payload, dict) else {}
 
@@ -630,18 +1038,25 @@ def estimate_payload_tokens(
     schema_tokens = 0
     provider_tool_usd = 0.0
     cache_storage_usd = 0.0
+    bound_msg = 0
+    bound_images = 0
+    bound_tools = 0
+    bound_schemas = 0
+    unknown_components: list[str] = []
 
     # Messages / system / contents / input across all 4 wire formats.
-    if "system" in payload and payload["system"]:
-        t, i = _count_content_tokens(payload["system"], est)
-        msg_tokens += t
-        image_tokens += i
-    if "systemInstruction" in payload and payload["systemInstruction"]:
-        t, i = _count_content_tokens(payload["systemInstruction"], est)
-        msg_tokens += t
-        image_tokens += i
-    if "instructions" in payload and isinstance(payload["instructions"], str):
-        msg_tokens += int(est(payload["instructions"]))
+    for key in ("system", "systemInstruction"):
+        if payload.get(key):
+            b = _count_content_bounds(payload[key], est)
+            msg_tokens += int(b["advisory_text"])
+            image_tokens += int(b["advisory_images"])
+            bound_msg += int(b["upper_text"])
+            bound_images += int(b["upper_images"])
+            unknown_components.extend(b["unknown"])
+    if isinstance(payload.get("instructions"), str):
+        a, u = _text_advisory_upper(payload["instructions"], est)
+        msg_tokens += a
+        bound_msg += u
 
     wire_msgs = (
         payload.get("messages")
@@ -651,40 +1066,57 @@ def estimate_payload_tokens(
         or []
     )
     if isinstance(wire_msgs, str):
-        msg_tokens += int(est(wire_msgs))
+        a, u = _text_advisory_upper(wire_msgs, est)
+        msg_tokens += a
+        bound_msg += u
     elif isinstance(wire_msgs, list):
         for m in wire_msgs:
-            msg_tokens += 4  # role/framing overhead
+            msg_tokens += 4  # legacy advisory framing
             if isinstance(m, dict):
+                role = str(m.get("role") or m.get("type") or "")
+                bound_msg += 8 + _utf8_len(role)
                 if "content" in m:
-                    t, i = _count_content_tokens(m["content"], est)
-                    msg_tokens += t
-                    image_tokens += i
+                    b = _count_content_bounds(m["content"], est)
+                    msg_tokens += int(b["advisory_text"])
+                    image_tokens += int(b["advisory_images"])
+                    bound_msg += int(b["upper_text"])
+                    bound_images += int(b["upper_images"])
+                    unknown_components.extend(b["unknown"])
                 elif "parts" in m:
-                    t, i = _count_content_tokens(m["parts"], est)
-                    msg_tokens += t
-                    image_tokens += i
+                    b = _count_content_bounds(m["parts"], est)
+                    msg_tokens += int(b["advisory_text"])
+                    image_tokens += int(b["advisory_images"])
+                    bound_msg += int(b["upper_text"])
+                    bound_images += int(b["upper_images"])
+                    unknown_components.extend(b["unknown"])
                 if m.get("tool_calls"):
-                    try:
-                        msg_tokens += int(est(json.dumps(m["tool_calls"], ensure_ascii=False)))
-                    except Exception:
-                        pass
+                    a, u = _json_bytes_upper(m["tool_calls"], est)
+                    msg_tokens += a
+                    bound_msg += u
             else:
-                msg_tokens += int(est(str(m)))
+                a, u = _text_advisory_upper(str(m), est)
+                msg_tokens += a
+                bound_msg += 8 + u
 
     # Tools (OpenAI, Anthropic, Gemini, Responses) + billable provider tools.
     tools = payload.get("tools")
     if isinstance(tools, list) and tools:
-        try:
-            tool_tokens += int(est(json.dumps(tools, ensure_ascii=False)))
-        except Exception:
-            tool_tokens += int(est(str(tools)))
+        a, u = _json_bytes_upper(tools, est)
+        tool_tokens += a
+        bound_tools += u + 8 * len(tools)
+        known_builtin_prefixes = (
+            "web_search", "google_search", "code_", "file_search",
+            "computer_", "image_generation", "text_editor", "shell", "bash",
+        )
         for tool in tools:
             if not isinstance(tool, dict):
                 continue
             ttype = str(tool.get("type") or "").strip().lower()
             if ttype in _PROVIDER_TOOL_UPPER_USD:
                 provider_tool_usd += _PROVIDER_TOOL_UPPER_USD[ttype]
+            elif ttype and ttype not in ("function", "custom", "local", "tool"):
+                if ttype.startswith(known_builtin_prefixes) or ttype == "mcp":
+                    unknown_components.append(f"provider_tool:{ttype}")
             for k in tool:
                 kl = str(k).lower()
                 if kl in _PROVIDER_TOOL_UPPER_USD:
@@ -699,40 +1131,71 @@ def estimate_payload_tokens(
         (payload.get("generationConfig") or {}).get("responseSchema")
         if isinstance(payload.get("generationConfig"), dict)
         else None,
+        payload.get("json_schema"),
     ):
         if schema_obj:
-            try:
-                schema_tokens += int(est(json.dumps(schema_obj, ensure_ascii=False)))
-            except Exception:
-                schema_tokens += int(est(str(schema_obj)))
+            a, u = _json_bytes_upper(schema_obj, est)
+            schema_tokens += a
+            bound_schemas += u + 8
 
     # Output + reasoning upper bound from rendered payload.
     out_cap = 0
+    out_invalid = False
     for key in ("max_completion_tokens", "max_tokens", "max_output_tokens"):
         if key in payload and payload[key] is not None:
             try:
-                out_cap = max(out_cap, int(payload[key]))
+                n = int(payload[key])
+                if n < 0:
+                    out_invalid = True
+                out_cap = max(out_cap, n)
             except (TypeError, ValueError):
-                pass
+                out_invalid = True
     gen_cfg = payload.get("generationConfig")
     if isinstance(gen_cfg, dict) and gen_cfg.get("maxOutputTokens") is not None:
         try:
-            out_cap = max(out_cap, int(gen_cfg["maxOutputTokens"]))
+            n = int(gen_cfg["maxOutputTokens"])
+            if n < 0:
+                out_invalid = True
+            out_cap = max(out_cap, n)
         except (TypeError, ValueError):
-            pass
+            out_invalid = True
     if out_cap <= 0 and max_tokens:
         try:
-            out_cap = int(max_tokens)
+            n = int(max_tokens)
+            if n < 0:
+                out_invalid = True
+            out_cap = max(out_cap, n)
         except (TypeError, ValueError):
-            out_cap = 0
+            out_invalid = True
 
-    # Gemini thinkingBudget may add to output tokens if explicitly configured.
+    reasoning_budget, reasoning_requested, reasoning_invalid = _extract_reasoning_config(payload)
+    if out_invalid or reasoning_invalid:
+        unknown_components.append("output:invalid_bound")
+    if reasoning_requested and reasoning_budget <= 0:
+        unknown_components.append("reasoning:budget_unknown")
+    if out_cap <= 0:
+        unknown_components.append("output:unbounded")
+        bound_output = 0
+    else:
+        # Conservative: reasoning budget is ADDED to the output cap in case a
+        # provider bills it outside max_tokens (prevents under-reservation).
+        bound_output = out_cap + max(0, reasoning_budget)
+    reasoning_bound = reasoning_budget if reasoning_budget > 0 else (bound_output if reasoning_requested else 0)
+
+    # Gemini thinkingBudget compatibility for legacy max_output_tokens display.
+    legacy_out_cap = out_cap
     if isinstance(gen_cfg, dict):
         tcfg = gen_cfg.get("thinkingConfig")
         if isinstance(tcfg, dict):
-            tb = int(tcfg.get("thinkingBudget") or 0)
-            if tb > 0 and out_cap > 0 and tb > out_cap:
-                out_cap = tb
+            try:
+                tb = int(tcfg.get("thinkingBudget") or 0)
+            except (TypeError, ValueError):
+                tb = 0
+            if tb > 0 and legacy_out_cap > 0 and tb > legacy_out_cap:
+                legacy_out_cap = tb
+
+    has_cache_markers, cache_ttl_hours = _payload_cache_ttl_hours(payload)
+    storage_requested = bool(payload.get("store") is True or payload.get("storage"))
 
     # Hash of rendered payload structure/size (no raw prompt stored).
     try:
@@ -741,17 +1204,59 @@ def estimate_payload_tokens(
         raw_bytes = repr(payload).encode("utf-8", "replace")
     digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
 
-    total_input = max(0, msg_tokens + image_tokens + tool_tokens + schema_tokens)
+    advisory_input = max(0, msg_tokens + image_tokens + tool_tokens + schema_tokens)
+    fallback_input = max(0, bound_msg + bound_images + bound_tools + bound_schemas)
+    # Deduplicate unknown component labels deterministically.
+    unknown_components = list(dict.fromkeys(unknown_components))
+    proven_input = max(0, bound_msg + bound_images + bound_tools + bound_schemas)
+    input_token_unknown = [
+        u for u in unknown_components
+        if u.startswith(("attachment:", "messages:", "tools:", "schemas:"))
+    ]
+    input_confidence = (
+        COUNT_UNKNOWN if input_token_unknown else COUNT_DEFENSIBLE_UPPER_BOUND
+    )
+    count_confidence = (
+        COUNT_UNKNOWN
+        if (unknown_components or out_invalid or reasoning_invalid)
+        else COUNT_DEFENSIBLE_UPPER_BOUND
+    )
     return {
-        "input_tokens": total_input,
+        "input_tokens": advisory_input,
         "message_tokens": msg_tokens,
         "tool_tokens": tool_tokens,
         "image_tokens": image_tokens,
         "schema_tokens": schema_tokens,
-        "max_output_tokens": max(0, out_cap),
+        "max_output_tokens": max(0, bound_output if bound_output > 0 else legacy_out_cap),
         "provider_tool_usd": round(provider_tool_usd, 6),
         "cache_storage_usd": round(cache_storage_usd, 6),
         "payload_digest": digest,
+        # WP-9611 strict counting fields
+        "advisory_input_tokens": advisory_input,
+        "upper_bound_input_tokens": proven_input if input_confidence != COUNT_UNKNOWN else None,
+        "fallback_upper_bound_input_tokens": fallback_input,
+        "bound_message_tokens": bound_msg,
+        "bound_tool_tokens": bound_tools,
+        "bound_image_tokens": bound_images,
+        "bound_schema_tokens": bound_schemas,
+        "bound_output_tokens": bound_output,
+        "reasoning_bound_tokens": reasoning_bound,
+        "reasoning_requested": reasoning_requested,
+        "output_cap_tokens": out_cap,
+        "count_confidence": count_confidence,
+        "input_confidence": input_confidence,
+        "unknown_components": unknown_components,
+        "has_cache_markers": has_cache_markers,
+        "cache_ttl_hours": cache_ttl_hours,
+        "storage_requested": storage_requested,
+        "components": {
+            "messages": {"advisory_tokens": msg_tokens, "upper_bound_tokens": bound_msg, "confidence": COUNT_DEFENSIBLE_UPPER_BOUND},
+            "tools": {"advisory_tokens": tool_tokens, "upper_bound_tokens": bound_tools, "confidence": COUNT_DEFENSIBLE_UPPER_BOUND},
+            "schemas": {"advisory_tokens": schema_tokens, "upper_bound_tokens": bound_schemas, "confidence": COUNT_DEFENSIBLE_UPPER_BOUND},
+            "images": {"advisory_tokens": image_tokens, "upper_bound_tokens": bound_images if not any(u.startswith("attachment:") for u in unknown_components) else None, "confidence": COUNT_UNKNOWN if any(u.startswith("attachment:") for u in unknown_components) else COUNT_DEFENSIBLE_UPPER_BOUND},
+            "output": {"advisory_tokens": legacy_out_cap, "upper_bound_tokens": bound_output, "confidence": COUNT_UNKNOWN if out_cap <= 0 or out_invalid else COUNT_DEFENSIBLE_UPPER_BOUND},
+            "reasoning": {"advisory_tokens": reasoning_bound, "upper_bound_tokens": reasoning_bound if reasoning_bound > 0 else (bound_output if reasoning_requested else 0), "confidence": COUNT_UNKNOWN if reasoning_invalid or (reasoning_requested and bound_output <= 0) else COUNT_DEFENSIBLE_UPPER_BOUND},
+        },
     }
 
 
@@ -770,8 +1275,20 @@ def quote_attempt(
     attempt_id: str = "",
     request_id: str = "",
     estimate_fn=None,
+    project_id: str = "",
+    role: str = "",
+    client_id: str = "",
+    scheduled_task_id: str = "",
+    retry_of: str = "",
+    attempt_index: int = 1,
 ) -> Quote:
-    """Create an immutable per-attempt :class:`Quote` from the complete rendered payload."""
+    """Create an immutable per-attempt :class:`Quote` from the complete rendered payload.
+
+    The reservation uses a defensible upper bound (UTF-8 bytes for text/tools/
+    schemas, conservative attachment bounds, output+reasoning, storage), never
+    the advisory chars/4 heuristic. Any unproven component marks the quote
+    ``count_confidence='unknown'`` so strict mode refuses before dispatch.
+    """
     now = time.time()
     est = estimate_payload_tokens(
         payload, messages=messages, max_tokens=max_tokens, estimate_fn=estimate_fn
@@ -782,34 +1299,82 @@ def quote_attempt(
         or getattr(cfg, "model", "")
         or ""
     ).strip()
+
+    input_upper = est["upper_bound_input_tokens"]
+    proven_input_tokens = int(input_upper) if input_upper is not None else int(est["fallback_upper_bound_input_tokens"])
+    pricing_prompt_tokens = max(int(est["input_tokens"]), proven_input_tokens)
     rates = resolve_rates(
         cfg,
         wire_model=model,
         endpoint=endpoint,
-        prompt_tokens=est["input_tokens"],
+        prompt_tokens=pricing_prompt_tokens,
     )
 
+    bound_output_tokens = int(est["bound_output_tokens"] or 0)
+    if bound_output_tokens <= 0:
+        bound_output_tokens = int(est["max_output_tokens"] or 0)
+
+    # Storage: explicit priced TTL bound when configured; otherwise unbounded
+    # provider-side storage is unknown exposure (strict mode refuses).
+    storage_unknown = False
+    storage_bound = Decimal("0")
+    storage_bound_usd = 0.0
+    if rates.storage_source == "invalid_storage_price":
+        storage_unknown = True
+    elif rates.cache_storage_per_mtok_hour is not None:
+        srate = to_decimal(rates.cache_storage_per_mtok_hour) or Decimal("0")
+        ttl_hours = Decimal(str(est.get("cache_ttl_hours") or 0))
+        if ttl_hours <= 0 and (est.get("has_cache_markers") or est.get("storage_requested")):
+            ttl_hours = Decimal("1")
+        if srate > 0 and ttl_hours > 0 and proven_input_tokens > 0:
+            storage_bound = (Decimal(proven_input_tokens) * srate * ttl_hours) / MILLION
+            storage_bound_usd = float(_ceil_micro_usd(storage_bound))
+    elif est.get("storage_requested") or est.get("has_cache_markers"):
+        # Provider-side storage/beyond-standard charges cannot be proven zero
+        # unless an explicit storage price (including explicit 0) is configured.
+        storage_unknown = True
+
+    unknown_components = list(est["unknown_components"])
+    if storage_unknown:
+        unknown_components.append("storage:unknown")
+
     upper_bound: float | None
+    defensible_upper: float | None = None
+    upper_bound_proven = False
     if rates.billing_mode != BILLING_METERED_API:
         upper_bound = 0.0
+        defensible_upper = 0.0
+        upper_bound_proven = True
     elif rates.price_status == PRICE_STATUS_UNKNOWN or rates.input_per_mtok is None or rates.output_per_mtok is None:
         upper_bound = None
-    elif est["max_output_tokens"] <= 0:
+    elif bound_output_tokens <= 0:
         upper_bound = None
     else:
-        # Conservative worst-case input rate: max(input, cache_write, cached)
-        # using explicit values only (None falls back to input, 0.0 stays 0.0).
-        in_rates = [rates.input_per_mtok]
+        # Conservative worst-case input rate (Decimal, no binary float drift).
+        p_in_d = to_decimal(rates.input_per_mtok) or Decimal("0")
+        p_out_d = to_decimal(rates.output_per_mtok) or Decimal("0")
+        in_rates = [p_in_d]
         if rates.cache_write_per_mtok is not None:
-            in_rates.append(rates.cache_write_per_mtok)
+            in_rates.append(to_decimal(rates.cache_write_per_mtok) or Decimal("0"))
         if rates.cached_per_mtok is not None:
-            in_rates.append(rates.cached_per_mtok)
+            in_rates.append(to_decimal(rates.cached_per_mtok) or Decimal("0"))
         worst_in = max(in_rates)
-        upper_bound = (
-            est["input_tokens"] * worst_in
-            + est["max_output_tokens"] * rates.output_per_mtok
-        ) / 1_000_000.0 + est["provider_tool_usd"] + est["cache_storage_usd"]
-        upper_bound = round(max(0.0, upper_bound), 9)
+        tool_usd_d = to_decimal(est["provider_tool_usd"]) or Decimal("0")
+        # Provider tool bounds in the table are liability upper bounds; unknown
+        # provider tools were flagged in unknown_components above.
+        exact_bound = (
+            Decimal(proven_input_tokens) * worst_in
+            + Decimal(bound_output_tokens) * p_out_d
+        ) / MILLION + tool_usd_d + storage_bound
+        rounded = _ceil_micro_usd(exact_bound)
+        upper_bound = float(rounded)
+        if not unknown_components:
+            defensible_upper = upper_bound
+            upper_bound_proven = True
+
+    count_confidence = COUNT_UNKNOWN if unknown_components else COUNT_DEFENSIBLE_UPPER_BOUND
+    if not unknown_components and upper_bound is not None and upper_bound_proven:
+        count_confidence = COUNT_DEFENSIBLE_UPPER_BOUND
 
     return Quote(
         quote_id=f"qt_{uuid.uuid4().hex[:16]}",
@@ -838,14 +1403,28 @@ def quote_attempt(
         cached_per_mtok=rates.cached_per_mtok,
         cache_write_per_mtok=rates.cache_write_per_mtok,
         estimated_input_tokens=est["input_tokens"],
-        max_output_tokens=est["max_output_tokens"],
+        max_output_tokens=bound_output_tokens,
         tool_tokens=est["tool_tokens"],
         image_tokens=est["image_tokens"],
         schema_tokens=est["schema_tokens"],
         provider_tool_usd=est["provider_tool_usd"],
-        cache_storage_usd=est["cache_storage_usd"],
+        cache_storage_usd=storage_bound_usd,
         upper_bound_usd=upper_bound,
         payload_digest=est["payload_digest"],
+        count_confidence=count_confidence,
+        upper_bound_proven=upper_bound_proven,
+        defensible_upper_bound_usd=defensible_upper,
+        bound_input_tokens=proven_input_tokens,
+        bound_output_tokens=bound_output_tokens,
+        reasoning_bound_tokens=int(est["reasoning_bound_tokens"] or 0),
+        storage_bound_usd=storage_bound_usd,
+        unknown_components=tuple(unknown_components),
+        project_id=str(project_id or ""),
+        role=str(role or ""),
+        client_id=str(client_id or ""),
+        scheduled_task_id=str(scheduled_task_id or ""),
+        retry_of=str(retry_of or ""),
+        attempt_index=int(attempt_index or 1),
     )
 
 
@@ -884,11 +1463,9 @@ def compute_actual_cost(
 ) -> AttemptCost:
     """Compute exact reconciled cost from a :class:`Quote` and provider ``usage``.
 
-    - Explicitly distinguishes ``cached_per_mtok == 0.0`` (free cached reads!)
-      from ``cached_per_mtok is None`` (falls back to ``input_per_mtok``).
-    - Avoids double-counting cached input tokens and reasoning tokens.
-    - Returns ``actual_usd=None, usage_reported=False`` when provider usage is
-      missing or pricing is unknown.
+    Uses Decimal arithmetic (no binary float drift) with conservative liability
+    fields. Provider-reported usage counts are exact; estimates are labelled
+    advisory and never guaranteed.
     """
     usage = usage if isinstance(usage, dict) else {}
     pt_raw = int(usage.get("prompt_tokens") or 0)
@@ -904,6 +1481,11 @@ def compute_actual_cost(
         if isinstance(details, dict)
         else 0
     )
+    if not reasoning:
+        try:
+            reasoning = int(usage.get("reasoning_tokens") or 0)
+        except (TypeError, ValueError):
+            reasoning = 0
     cached = _usage_int(
         usage, "cached_tokens", "prompt_cache_hit_tokens", "cache_read_input_tokens"
     )
@@ -932,6 +1514,8 @@ def compute_actual_cost(
             provider_tool_usd=0.0,
             billing_mode=quote.billing_mode,
             price_status=quote.price_status,
+            actual_micro_usd=0,
+            estimated_micro_usd=0,
         )
 
     if (
@@ -953,28 +1537,47 @@ def compute_actual_cost(
             provider_tool_usd=quote.provider_tool_usd,
             billing_mode=quote.billing_mode,
             price_status=PRICE_STATUS_UNKNOWN,
+            actual_micro_usd=None,
+            estimated_micro_usd=0,
         )
 
-    p_in = quote.input_per_mtok
-    p_out = quote.output_per_mtok
+    p_in = to_decimal(quote.input_per_mtok) or Decimal("0")
+    p_out = to_decimal(quote.output_per_mtok) or Decimal("0")
     # CRITICAL: explicit 0.0 stays 0.0; only None falls back to p_in!
-    p_cached = quote.cached_per_mtok if quote.cached_per_mtok is not None else p_in
-    p_write = quote.cache_write_per_mtok if quote.cache_write_per_mtok is not None else p_in
+    p_cached_d = to_decimal(quote.cached_per_mtok) if quote.cached_per_mtok is not None else p_in
+    p_write_d = to_decimal(quote.cache_write_per_mtok) if quote.cache_write_per_mtok is not None else p_in
+    if p_cached_d is None:
+        p_cached_d = p_in
+    if p_write_d is None:
+        p_write_d = p_in
 
-    # Reasoning tokens are already included in ct across OpenAI, Anthropic,
-    # and normalized Gemini usage -- never double-count them.
-    computed = (
-        fresh * p_in
-        + cached * p_cached
-        + written * p_write
-        + ct * p_out
-    ) / 1_000_000.0 + float(quote.provider_tool_usd or 0.0)
-    computed = round(max(0.0, computed), 9)
+    input_cost_d = Decimal(fresh) * p_in / MILLION
+    cached_cost_d = Decimal(cached) * p_cached_d / MILLION
+    cache_write_cost_d = Decimal(written) * p_write_d / MILLION
+    output_cost_d = Decimal(ct) * p_out / MILLION
+    reasoning_cost_d = Decimal(reasoning) * p_out / MILLION
+    provider_tool_d = to_decimal(quote.provider_tool_usd) or Decimal("0")
+    # Reasoning tokens are already included in ct across providers; never
+    # double-count them in the total; reasoning_cost is informational.
+    total_d = input_cost_d + cached_cost_d + cache_write_cost_d + output_cost_d + provider_tool_d
+    rounded = _round_nano_usd(max(Decimal("0"), total_d))
+    rounded_usd = float(rounded)
+    rounded_micro = usd_to_micro(rounded, rounding="half_up")
+
+    def _fields():
+        return {
+            "input_cost_usd": float(_round_nano_usd(max(Decimal("0"), input_cost_d))),
+            "output_cost_usd": float(_round_nano_usd(max(Decimal("0"), output_cost_d))),
+            "cached_cost_usd": float(_round_nano_usd(max(Decimal("0"), cached_cost_d))),
+            "cache_write_cost_usd": float(_round_nano_usd(max(Decimal("0"), cache_write_cost_d))),
+            "reasoning_cost_usd": float(_round_nano_usd(max(Decimal("0"), reasoning_cost_d))),
+        }
 
     if not usage_reported:
+        cost_fields = _fields()
         return AttemptCost(
             actual_usd=None,
-            estimated_usd=computed,
+            estimated_usd=rounded_usd,
             usage_reported=False,
             is_estimated=True,
             prompt_tokens=pt,
@@ -986,11 +1589,15 @@ def compute_actual_cost(
             provider_tool_usd=quote.provider_tool_usd,
             billing_mode=quote.billing_mode,
             price_status=quote.price_status,
+            actual_micro_usd=None,
+            estimated_micro_usd=int(rounded_micro or 0),
+            **cost_fields,
         )
 
+    cost_fields = _fields()
     return AttemptCost(
-        actual_usd=computed,
-        estimated_usd=computed,
+        actual_usd=rounded_usd,
+        estimated_usd=rounded_usd,
         usage_reported=True,
         is_estimated=False,
         prompt_tokens=pt,
@@ -1002,6 +1609,9 @@ def compute_actual_cost(
         provider_tool_usd=quote.provider_tool_usd,
         billing_mode=quote.billing_mode,
         price_status=quote.price_status,
+        actual_micro_usd=int(rounded_micro or 0),
+        estimated_micro_usd=int(rounded_micro or 0),
+        **cost_fields,
     )
 
 
@@ -1125,6 +1735,40 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
 # ------------------------------------------------------- durable ledger
 
 
+def _dec(value: Any) -> Decimal:
+    d = to_decimal(value)
+    return d if d is not None else Decimal("0")
+
+
+def _is_coordinator_entry(ent: dict[str, Any]) -> bool:
+    role = str(ent.get("role") or "").strip().lower()
+    if role in ("coordinator", "lead", "root", "orchestrator"):
+        return True
+    if role:
+        return False
+    child = str(ent.get("child_id") or "").strip().lower()
+    return child in ("", "root", "coordinator", "lead")
+
+
+def _bucket_template() -> dict[str, Any]:
+    return {
+        "attempts": 0,
+        "metered_api_usd": 0.0,
+        "ambiguous_liability_usd": 0.0,
+        "unknown_usd": 0.0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "cached_tokens": 0,
+        "cache_write_tokens": 0,
+        "reasoning_tokens": 0,
+        "cache_read_usd": 0.0,
+        "cache_write_usd": 0.0,
+        "cache_cost_usd": 0.0,
+        "coordinator_usd": 0.0,
+        "accepted_outcomes": 0,
+    }
+
+
 class BillingLedger:
     """Durable, cross-process atomic reservation & liability ledger.
 
@@ -1132,6 +1776,10 @@ class BillingLedger:
     and an OS-level exclusive lock on ``<ledger_path>.lock``, reloads the
     latest persisted state, enforces invariants, and atomically writes the
     updated JSON to disk before releasing the lock.
+
+    WP-9611 extends the ledger across roots, projects, daily limits (UTC day
+    rollover), nested agents/children, retries, scheduled tasks, clients,
+    provider switches and restarts while keeping the WP-9208 receipt contract.
     """
 
     def __init__(
@@ -1143,29 +1791,87 @@ class BillingLedger:
         strict: bool = False,
         budget_mode: str | None = None,
         currency: str = "USD",
+        project_id: str = "",
+        daily_limit_usd: float = 0.0,
+        daily_cap_usd: float | None = None,
+        max_reservation_usd: float | None = None,
+        max_liability_usd: float | None = None,
+        project_limits_usd: dict[str, float] | None = None,
+        clock=None,
     ) -> None:
         self.ledger_path = Path(ledger_path)
         self._lock_path = self.ledger_path.with_suffix(self.ledger_path.suffix + ".lock")
         self._thread_lock = threading.RLock()
+        self._clock = clock
 
         mode = str(budget_mode or "").strip().lower()
         if mode not in (BUDGET_MODE_STRICT, BUDGET_MODE_ADVISORY):
-            mode = BUDGET_MODE_STRICT if (strict or float(max_cost_usd or 0.0) > 0.0 and strict) else BUDGET_MODE_ADVISORY
+            mode = BUDGET_MODE_STRICT if strict else BUDGET_MODE_ADVISORY
             if strict:
                 mode = BUDGET_MODE_STRICT
         requested_cap = max(0.0, float(max_cost_usd or 0.0))
         requested_task_id = str(root_task_id or "").strip() or f"task_{uuid.uuid4().hex[:16]}"
+        requested_project = str(project_id or "").strip()
+        if daily_limit_usd <= 0.0 and daily_cap_usd is not None:
+            daily_limit_usd = float(daily_cap_usd)
+        if max_reservation_usd is None and max_liability_usd is not None:
+            max_reservation_usd = float(max_liability_usd)
+        requested_daily = max(0.0, float(daily_limit_usd or 0.0))
+        if max_reservation_usd is None:
+            requested_max_res = None
+        else:
+            requested_max_res = max(0.0, float(max_reservation_usd))
+        requested_proj_limits = {
+            str(k): max(0.0, float(v))
+            for k, v in (project_limits_usd or {}).items()
+            if str(k)
+        }
 
         with self._locked_state(
             init_root_task_id=requested_task_id,
             init_max_cost_usd=requested_cap,
             init_budget_mode=mode,
             init_currency=currency,
+            init_project_id=requested_project,
+            init_daily_limit_usd=requested_daily,
+            init_max_reservation_usd=requested_max_res,
+            init_project_limits_usd=requested_proj_limits,
         ) as state:
-            self._root_task_id = str(state["root_task_id"])
+            # If a shared ledger is reopened by another root, keep the primary
+            # state root for legacy receipts but expose the caller's root.
+            existing_root = str(state.get("root_task_id") or "")
+            if requested_task_id and existing_root and requested_task_id != existing_root:
+                self._root_task_id = requested_task_id
+                roots = state.setdefault("root_task_ids", {})
+                roots.setdefault(requested_task_id, {
+                    "first_seen": self._now(None),
+                    "project_id": requested_project or str(state.get("project_id") or ""),
+                })
+                roots[requested_task_id]["last_seen"] = self._now(None)
+            else:
+                self._root_task_id = existing_root or requested_task_id
+                roots = state.setdefault("root_task_ids", {})
+                roots.setdefault(self._root_task_id, {
+                    "first_seen": self._now(None),
+                    "project_id": requested_project or str(state.get("project_id") or ""),
+                })
             self._budget_mode = str(state["budget_mode"])
             self._max_cost_usd = float(state["max_cost_usd"])
             self._currency = str(state.get("currency") or "USD")
+            self._project_id = requested_project or str(state.get("project_id") or "")
+            self._daily_limit_usd = float(state.get("daily_limit_usd") or 0.0)
+            self._max_reservation_usd = float(state.get("max_reservation_usd") or 0.0)
+            self._project_limits_usd = dict(state.get("project_limits_usd") or {})
+
+    def _now(self, now: float | None) -> float:
+        if now is not None:
+            return float(now)
+        if self._clock is not None:
+            try:
+                return float(self._clock())
+            except Exception:
+                pass
+        return time.time()
 
     @property
     def root_task_id(self) -> str:
@@ -1183,15 +1889,51 @@ class BillingLedger:
     def max_cost_usd(self) -> float:
         return self._max_cost_usd
 
+    @property
+    def project_id(self) -> str:
+        return self._project_id
+
+    @property
+    def daily_limit_usd(self) -> float:
+        return self._daily_limit_usd
+
+    @property
+    def max_reservation_usd(self) -> float:
+        return self._max_reservation_usd
+
+    @property
+    def max_liability_usd(self) -> float:
+        return self._max_reservation_usd
+
+    @property
+    def daily_cap_usd(self) -> float:
+        return self._daily_limit_usd
+
     def _empty_state(
-        self, root_task_id: str, max_cost_usd: float, budget_mode: str, currency: str
+        self,
+        root_task_id: str,
+        max_cost_usd: float,
+        budget_mode: str,
+        currency: str,
+        project_id: str = "",
+        daily_limit_usd: float = 0.0,
+        max_reservation_usd: float | None = None,
+        project_limits_usd: dict[str, float] | None = None,
     ) -> dict[str, Any]:
-        now = time.time()
+        now = self._now(None)
         return {
             "schema_version": SCHEMA_VERSION,
             "root_task_id": root_task_id,
+            "root_task_ids": {root_task_id: {"first_seen": now, "last_seen": now, "project_id": project_id}},
+            "project_id": project_id,
+            "projects": [project_id] if project_id else [],
             "budget_mode": budget_mode,
             "max_cost_usd": float(max_cost_usd),
+            "daily_limit_usd": float(daily_limit_usd or 0.0),
+            "max_reservation_usd": float(
+                MAX_LIABILITY_RESERVATION_USD if max_reservation_usd is None else max_reservation_usd
+            ),
+            "project_limits_usd": dict(project_limits_usd or {}),
             "currency": str(currency or "USD"),
             "poisoned": False,
             "poison_reason": "",
@@ -1222,6 +1964,10 @@ class BillingLedger:
         init_max_cost_usd: float = 0.0,
         init_budget_mode: str = BUDGET_MODE_ADVISORY,
         init_currency: str = "USD",
+        init_project_id: str = "",
+        init_daily_limit_usd: float = 0.0,
+        init_max_reservation_usd: float | None = None,
+        init_project_limits_usd: dict[str, float] | None = None,
     ):
         with self._thread_lock:
             with _exclusive_file_lock(self._lock_path):
@@ -1233,6 +1979,10 @@ class BillingLedger:
                         init_max_cost_usd if init_root_task_id else getattr(self, "_max_cost_usd", 0.0),
                         init_budget_mode if init_root_task_id else getattr(self, "_budget_mode", BUDGET_MODE_ADVISORY),
                         init_currency,
+                        project_id=init_project_id,
+                        daily_limit_usd=init_daily_limit_usd,
+                        max_reservation_usd=init_max_reservation_usd,
+                        project_limits_usd=init_project_limits_usd,
                     )
                     created = True
                 elif init_root_task_id:
@@ -1246,25 +1996,75 @@ class BillingLedger:
                             state["max_cost_usd"] = min(existing_cap, float(init_max_cost_usd))
                     if init_budget_mode == BUDGET_MODE_STRICT:
                         state["budget_mode"] = BUDGET_MODE_STRICT
+                    if init_project_id and not state.get("project_id"):
+                        state["project_id"] = init_project_id
+                    if init_project_id:
+                        projects = state.setdefault("projects", [])
+                        if init_project_id not in projects:
+                            projects.append(init_project_id)
+                    if init_daily_limit_usd > 0.0:
+                        existing_daily = float(state.get("daily_limit_usd") or 0.0)
+                        if existing_daily <= 0.0:
+                            state["daily_limit_usd"] = float(init_daily_limit_usd)
+                        else:
+                            state["daily_limit_usd"] = min(existing_daily, float(init_daily_limit_usd))
+                    if init_max_reservation_usd is not None:
+                        existing_mr = state.get("max_reservation_usd")
+                        if existing_mr is None or float(existing_mr) <= 0.0:
+                            state["max_reservation_usd"] = float(init_max_reservation_usd)
+                        else:
+                            state["max_reservation_usd"] = min(float(existing_mr), float(init_max_reservation_usd))
+                    for pk, pv in (init_project_limits_usd or {}).items():
+                        pl = state.setdefault("project_limits_usd", {})
+                        if pk not in pl or float(pl[pk]) <= 0.0:
+                            pl[pk] = float(pv)
+                        else:
+                            pl[pk] = min(float(pl[pk]), float(pv))
+                    # Track additional roots without overwriting the primary.
+                    if init_root_task_id:
+                        roots = state.setdefault("root_task_ids", {})
+                        if init_root_task_id not in roots:
+                            roots[init_root_task_id] = {
+                                "first_seen": self._now(None),
+                                "last_seen": self._now(None),
+                                "project_id": init_project_id or str(state.get("project_id") or ""),
+                            }
+                        else:
+                            roots[init_root_task_id]["last_seen"] = self._now(None)
 
                 state.setdefault("active_reservations", {})
                 state.setdefault("entries", [])
+                state.setdefault("max_reservation_usd", MAX_LIABILITY_RESERVATION_USD)
+                state.setdefault("daily_limit_usd", 0.0)
+                state.setdefault("project_limits_usd", {})
                 yield state
                 if mutate or created:
-                    state["updated_at"] = time.time()
+                    state["updated_at"] = self._now(None)
                     _atomic_write_json(self.ledger_path, state)
 
     @staticmethod
-    def _compute_totals(state: dict[str, Any]) -> dict[str, Any]:
-        metered_spent = 0.0
-        ambiguous_retained = 0.0
-        estimated_unreported = 0.0
+    def _compute_totals(
+        state: dict[str, Any],
+        *,
+        day: str | None = None,
+        project_id: str | None = None,
+        root_task_id: str | None = None,
+        include_active: bool = True,
+    ) -> dict[str, Any]:
+        metered_spent = Decimal("0")
+        ambiguous_retained = Decimal("0")
+        unknown_retained = Decimal("0")
+        estimated_unreported = Decimal("0")
+        coordinator_usd = Decimal("0")
+        cache_read_usd = Decimal("0")
+        cache_write_usd = Decimal("0")
+        cache_saved_usd = Decimal("0")
         flat_calls = 0
         flat_tokens = 0
         local_calls = 0
-        local_seconds = 0.0
-        elec_kwh = 0.0
-        elec_usd = 0.0
+        local_seconds = Decimal("0")
+        elec_kwh = Decimal("0")
+        elec_usd = Decimal("0")
         prompt_tok = 0
         comp_tok = 0
         cached_tok = 0
@@ -1274,8 +2074,21 @@ class BillingLedger:
         released_n = 0
         ambiguous_n = 0
         refused_n = 0
+        refused_unknown_pricing = 0
+        missing_receipts = 0
+        accepted_outcomes = 0
         wire_posts = 0
         seen_entries: set[str] = set()
+        provider_sequence: list[tuple[float, str, str, str]] = []
+
+        def _in_scope(ent: dict[str, Any]) -> bool:
+            if project_id and str(ent.get("project_id") or "") != str(project_id):
+                return False
+            if root_task_id and str(ent.get("root_task_id") or "") != str(root_task_id):
+                return False
+            if day and _day_key(float(ent.get("timestamp") or 0.0)) != day:
+                return False
+            return True
 
         for ent in state.get("entries") or ():
             if not isinstance(ent, dict):
@@ -1285,70 +2098,154 @@ class BillingLedger:
                 continue
             if eid:
                 seen_entries.add(eid)
+            if not _in_scope(ent):
+                continue
             status = str(ent.get("status") or "")
             mode = str(ent.get("billing_mode") or BILLING_METERED_API)
+            actual_d = _dec(ent.get("actual_usd")) if ent.get("actual_usd") is not None else None
+            retained_d = _dec(ent.get("retained_liability_usd"))
+            cached_cost_d = _dec(ent.get("cached_cost_usd"))
+            write_cost_d = _dec(ent.get("cache_write_cost_usd"))
+
             if status == "settled":
                 settled_n += 1
                 if mode == BILLING_METERED_API:
-                    if ent.get("actual_usd") is not None:
-                        metered_spent += float(ent["actual_usd"])
-                    elif ent.get("estimated_usd"):
-                        estimated_unreported += float(ent["estimated_usd"])
+                    if actual_d is not None:
+                        metered_spent += actual_d
+                        if ent.get("accepted_outcome", True):
+                            accepted_outcomes += 1
+                        if _is_coordinator_entry(ent):
+                            coordinator_usd += actual_d
+                        cache_read_usd += cached_cost_d
+                        cache_write_usd += write_cost_d
+                        cache_saved_usd += _dec(ent.get("cache_saved_usd"))
+                    else:
+                        if ent.get("estimated_usd"):
+                            estimated_unreported += _dec(ent.get("estimated_usd"))
+                        # Retain maximum liability for missing receipts/unknowns.
+                        if retained_d > 0:
+                            unknown_retained += retained_d
+                        if not ent.get("usage_reported", False) or str(ent.get("price_status")) == PRICE_STATUS_UNKNOWN:
+                            missing_receipts += 1
                 elif mode == BILLING_FLAT_RATE_QUOTA:
                     flat_calls += 1
                     flat_tokens += int(ent.get("prompt_tokens") or 0) + int(ent.get("completion_tokens") or 0)
                 elif mode == BILLING_LOCAL_GPU:
                     local_calls += 1
-                    local_seconds += float(ent.get("local_gpu_seconds") or 0.0)
-                    elec_kwh += float(ent.get("electricity_kwh_est") or 0.0)
-                    elec_usd += float(ent.get("electricity_usd_est") or 0.0)
+                    local_seconds += _dec(ent.get("local_gpu_seconds"))
+                    elec_kwh += _dec(ent.get("electricity_kwh_est"))
+                    elec_usd += _dec(ent.get("electricity_usd_est"))
             elif status == "released_unbilled":
                 released_n += 1
             elif status == "ambiguous_retained":
                 ambiguous_n += 1
-                ambiguous_retained += float(ent.get("retained_liability_usd") or 0.0)
+                ambiguous_retained += retained_d
+                missing_receipts += 1
             elif status == "refused":
                 refused_n += 1
+                if str(ent.get("reason") or "") == "unknown_pricing":
+                    refused_unknown_pricing += 1
 
-            # WP04/R07 audit: every recorded wire dispatch maps onto an
-            # entry; a total above the entry count means a hidden replay.
+            if status in ("settled", "ambiguous_retained"):
+                ts = float(ent.get("timestamp") or 0.0)
+                provider_sequence.append((
+                    ts,
+                    str(ent.get("root_task_id") or ""),
+                    str(ent.get("child_id") or ""),
+                    str(ent.get("provider") or ""),
+                ))
+
             wire_posts += int(ent.get("wire_posts") or 0)
-
             prompt_tok += int(ent.get("prompt_tokens") or 0)
             comp_tok += int(ent.get("completion_tokens") or 0)
             cached_tok += int(ent.get("cached_tokens") or 0)
             write_tok += int(ent.get("cache_write_tokens") or 0)
             reason_tok += int(ent.get("reasoning_tokens") or 0)
 
-        active_reserved = 0.0
+        active_reserved = Decimal("0")
         for res in (state.get("active_reservations") or {}).values():
-            if isinstance(res, dict):
-                active_reserved += max(0.0, float(res.get("upper_bound_usd") or 0.0))
+            if not isinstance(res, dict):
+                continue
+            if project_id and str(res.get("project_id") or "") != str(project_id):
+                continue
+            if root_task_id and str(res.get("root_task_id") or "") != str(root_task_id):
+                continue
+            if include_active:
+                # Outstanding reservations always count against daily exposure:
+                # crossing UTC midnight must not allow double spend while a
+                # day-1 reservation can still settle.
+                active_reserved += _dec(res.get("upper_bound_usd"))
 
-        total_committed = metered_spent + active_reserved + ambiguous_retained
+        unknown_usd = ambiguous_retained + unknown_retained
+        total_committed = metered_spent + active_reserved + unknown_usd
+        cache_cost_usd = cache_read_usd + cache_write_usd
+        denom = metered_spent + unknown_retained + ambiguous_retained
+        coordinator_share = float(coordinator_usd / denom) if denom > 0 else 0.0
+        cache_share = float(cache_cost_usd / denom) if denom > 0 else 0.0
+        cost_per_accepted = (
+            (metered_spent / Decimal(accepted_outcomes)) if accepted_outcomes > 0 else None
+        )
+
+        # Provider switch count: transitions of provider within each
+        # root/child stream in timestamp order.
+        provider_sequence.sort(key=lambda t: t[0])
+        last_provider: dict[tuple[str, str], str] = {}
+        provider_switches = 0
+        for _ts, root_id, child_id, provider in provider_sequence:
+            key = (root_id, child_id)
+            if key in last_provider and last_provider[key] != provider:
+                provider_switches += 1
+            last_provider[key] = provider
+
+        def _f(d: Decimal) -> float:
+            return float(_round_nano_usd(max(Decimal("0"), d)))
+
         return {
-            "metered_api_usd": round(metered_spent, 9),
-            "reserved_usd": round(active_reserved, 9),
-            "ambiguous_liability_usd": round(ambiguous_retained, 9),
-            "total_committed_usd": round(total_committed, 9),
-            "estimated_unreported_usd": round(estimated_unreported, 9),
+            "metered_api_usd": _f(metered_spent),
+            "settled_usd": _f(metered_spent),
+            "reserved_usd": _f(active_reserved),
+            "outstanding_usd": _f(active_reserved),
+            "ambiguous_liability_usd": _f(ambiguous_retained),
+            "unknown_usd": _f(unknown_usd),
+            "unknown_exposure_usd": _f(unknown_usd),
+            "retained_liability_usd": _f(ambiguous_retained + unknown_retained),
+            "total_committed_usd": _f(total_committed),
+            "estimated_unreported_usd": _f(estimated_unreported),
             "flat_rate_quota_calls": flat_calls,
             "flat_rate_quota_tokens": flat_tokens,
             "local_gpu_calls": local_calls,
-            "local_gpu_seconds": round(local_seconds, 3),
-            "electricity_kwh_est": round(elec_kwh, 9),
-            "electricity_usd_est": round(elec_usd, 9),
+            "local_gpu_seconds": float(local_seconds.quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)),
+            "electricity_kwh_est": _f(elec_kwh),
+            "electricity_usd_est": _f(elec_usd),
             "attempts": len(seen_entries) if seen_entries else len(state.get("entries") or ()),
             "settled_attempts": settled_n,
             "released_unbilled_attempts": released_n,
             "ambiguous_attempts": ambiguous_n,
             "refused_attempts": refused_n,
+            "refused_unknown_pricing": refused_unknown_pricing,
+            "missing_receipts": missing_receipts,
+            "accepted_outcomes": accepted_outcomes,
+            "cost_per_accepted_outcome_usd": (
+                _f_usd(cost_per_accepted) if cost_per_accepted is not None else None
+            ),
             "wire_posts": wire_posts,
             "prompt_tokens": prompt_tok,
             "completion_tokens": comp_tok,
             "cached_tokens": cached_tok,
             "cache_write_tokens": write_tok,
             "reasoning_tokens": reason_tok,
+            "coordinator_usd": _f(coordinator_usd),
+            "coordinator_share": round(coordinator_share, 9),
+            "cache_read_usd": _f(cache_read_usd),
+            "cache_write_usd": _f(cache_write_usd),
+            "cache_cost_usd": _f(cache_cost_usd),
+            "cache_share": round(cache_share, 9),
+            "cache_saved_usd": _f(cache_saved_usd),
+            "provider_switches": provider_switches,
+            "metered_api_micro_usd": usd_to_micro(_round_nano_usd(metered_spent), rounding="half_up") or 0,
+            "reserved_micro_usd": usd_to_micro(_round_nano_usd(active_reserved), rounding="ceil") or 0,
+            "unknown_micro_usd": usd_to_micro(_round_nano_usd(unknown_usd), rounding="ceil") or 0,
+            "total_committed_micro_usd": usd_to_micro(_round_nano_usd(total_committed), rounding="ceil") or 0,
         }
 
     @staticmethod
@@ -1366,11 +2263,11 @@ class BillingLedger:
                 reason_code="poisoned",
             )
         totals = BillingLedger._compute_totals(state)
-        cap = float(state.get("max_cost_usd") or 0.0)
-        if totals["total_committed_usd"] >= cap - 1e-12:
+        cap = _dec(state.get("max_cost_usd"))
+        if _dec(totals["total_committed_usd"]) >= cap - Decimal("1e-12"):
             raise StrictBudgetRefusal(
                 f"Strict cost cap exhausted (${totals['total_committed_usd']:.4f} "
-                f"committed of ${cap:.4f}).",
+                f"committed of ${float(cap):.4f}).",
                 reason_code="cap_exceeded",
             )
 
@@ -1378,8 +2275,34 @@ class BillingLedger:
         with self._locked_state(mutate=False) as state:
             self._check_state_strict(state)
 
-    def reserve(self, quote: Quote) -> str:
-        """Atomically reserve ``quote.upper_bound_usd`` across processes before sending."""
+    def _entry_context(self, state: dict[str, Any], res: dict[str, Any], q: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "root_task_id": res.get("root_task_id") or state["root_task_id"],
+            "child_id": str(res.get("child_id") or ""),
+            "attempt_id": str(res.get("attempt_id") or ""),
+            "request_id": str(res.get("request_id") or ""),
+            "project_id": str(q.get("project_id") or res.get("project_id") or state.get("project_id") or ""),
+            "role": str(q.get("role") or res.get("role") or ""),
+            "client_id": str(q.get("client_id") or res.get("client_id") or ""),
+            "scheduled_task_id": str(q.get("scheduled_task_id") or res.get("scheduled_task_id") or ""),
+            "retry_of": str(q.get("retry_of") or res.get("retry_of") or ""),
+            "attempt_index": int(q.get("attempt_index") or res.get("attempt_index") or 1),
+            "model": str(q.get("model") or ""),
+            "endpoint": str(q.get("endpoint") or ""),
+            "provider": str(q.get("provider") or ""),
+            "billing_mode": str(q.get("billing_mode") or BILLING_METERED_API),
+            "price_status": str(q.get("price_status") or PRICE_STATUS_UNKNOWN),
+            "rate_source": str(q.get("rate_source") or ""),
+            "currency": str(q.get("currency") or "USD"),
+            "rate_version": str(q.get("rate_version") or RATE_VERSION),
+            "context_tier": str(q.get("context_tier") or "standard"),
+            "count_confidence": str(q.get("count_confidence") or COUNT_ADVISORY_ESTIMATE),
+            "unknown_components": list(q.get("unknown_components") or []),
+        }
+
+    def reserve(self, quote: Quote, *, now: float | None = None) -> str:
+        """Atomically reserve ``quote`` maximum liability across processes before sending."""
+        ts = self._now(now)
         res_id = f"res_{uuid.uuid4().hex[:16]}"
         refusal: tuple[str, str] | None = None
         with self._locked_state(mutate=True) as state:
@@ -1387,16 +2310,30 @@ class BillingLedger:
                 str(state.get("budget_mode")) == BUDGET_MODE_STRICT
                 and float(state.get("max_cost_usd") or 0.0) > 0.0
             )
-            cap = float(state.get("max_cost_usd") or 0.0)
+            cap_d = _dec(state.get("max_cost_usd"))
+            project_id = str(
+                quote.project_id
+                or getattr(self, "_project_id", "")
+                or state.get("project_id")
+                or ""
+            )
+            role = str(quote.role or "")
 
-            def _record_refusal(reason_code: str, msg: str) -> None:
+            def _record_refusal(reason_code: str, msg: str, *, bound_usd: float = 0.0) -> None:
                 nonlocal refusal
                 state["entries"].append({
                     "entry_id": f"ent_{uuid.uuid4().hex[:16]}",
+                    "reservation_id": "",
                     "root_task_id": quote.root_task_id or state["root_task_id"],
                     "child_id": quote.child_id,
                     "attempt_id": quote.attempt_id,
                     "request_id": quote.request_id,
+                    "project_id": project_id,
+                    "role": role,
+                    "client_id": quote.client_id,
+                    "scheduled_task_id": quote.scheduled_task_id,
+                    "retry_of": quote.retry_of,
+                    "attempt_index": int(quote.attempt_index or 1),
                     "site": "reserve",
                     "model": quote.model,
                     "endpoint": quote.endpoint,
@@ -1404,19 +2341,27 @@ class BillingLedger:
                     "billing_mode": quote.billing_mode,
                     "status": "refused",
                     "reason": reason_code,
+                    "message": str(msg),
                     "reserved_usd": 0.0,
+                    "reserved_micro_usd": 0,
                     "actual_usd": 0.0,
+                    "actual_micro_usd": 0,
                     "retained_liability_usd": 0.0,
                     "estimated_usd": 0.0,
                     "usage_reported": False,
                     "price_status": quote.price_status,
                     "rate_source": quote.rate_source,
+                    "currency": quote.currency,
                     "prompt_tokens": 0,
                     "completion_tokens": 0,
                     "cached_tokens": 0,
                     "cache_write_tokens": 0,
                     "reasoning_tokens": 0,
-                    "timestamp": time.time(),
+                    "count_confidence": quote.count_confidence,
+                    "unknown_components": list(quote.unknown_components),
+                    "accepted_outcome": False,
+                    "wire_posts": 0,
+                    "timestamp": ts,
                 })
                 refusal = (str(reason_code), str(msg))
 
@@ -1442,29 +2387,103 @@ class BillingLedger:
                             "Strict cost cap: output token bound is unknown or "
                             "non-positive, so worst-case cost cannot be reserved.",
                         )
+                    elif not quote.upper_bound_proven or quote.count_confidence not in (COUNT_DEFENSIBLE_UPPER_BOUND, COUNT_EXACT):
+                        unk = [str(u) for u in quote.unknown_components]
+                        if any(u.startswith("attachment:") for u in unk):
+                            code, detail = "unknown_attachment", "attachment token bound is not proven"
+                        elif any(u.startswith("storage:") for u in unk):
+                            code, detail = "unknown_storage", "storage cost bound is unknown"
+                        elif any(u.startswith("provider_tool:") for u in unk):
+                            code, detail = "unknown_tool_cost", "provider tool cost upper bound is unknown"
+                        elif any(u.startswith("reasoning:") for u in unk):
+                            code, detail = "unbounded_reasoning", "reasoning token bound is unknown"
+                        elif any(u.startswith("output:") for u in unk):
+                            code, detail = "unbounded_output", "output token bound is unknown"
+                        else:
+                            code, detail = "unproven_bound", "strict limit requires a proven token bound"
+                        _record_refusal(
+                            code,
+                            f"Strict cost cap: {detail} for model '{quote.model}'"
+                            + (f" ({', '.join(unk)})" if unk else "")
+                            + ".",
+                        )
                     else:
+                        bound_d = _ceil_micro_usd(_dec(quote.defensible_upper_bound_usd if quote.defensible_upper_bound_usd is not None else quote.upper_bound_usd))
+                        max_res_d = _dec(state.get("max_reservation_usd"))
                         totals = self._compute_totals(state)
-                        if totals["total_committed_usd"] + quote.upper_bound_usd > cap + 1e-12:
+                        committed_d = _dec(totals["total_committed_usd"])
+                        daily_limit_d = _dec(state.get("daily_limit_usd"))
+                        project_limits = state.get("project_limits_usd") or {}
+                        if max_res_d > 0 and bound_d > max_res_d + Decimal("1e-12"):
+                            _record_refusal(
+                                "max_reservation_exceeded",
+                                f"Strict cost cap: maximum liability reservation "
+                                f"${float(bound_d):.6f} exceeds per-call bound "
+                                f"${float(max_res_d):.4f}.",
+                            )
+                        elif committed_d + bound_d > cap_d + Decimal("1e-12"):
                             _record_refusal(
                                 "cap_exceeded",
                                 f"Strict cost cap: reserving this call "
-                                f"(~${quote.upper_bound_usd:.6f}) would exceed the "
-                                f"${cap:.4f} cap (${totals['total_committed_usd']:.4f} "
+                                f"(~${float(bound_d):.6f}) would exceed the "
+                                f"${float(cap_d):.4f} cap (${float(committed_d):.4f} "
                                 "already spent, reserved, or retained).",
                             )
+                        elif daily_limit_d > 0 and (
+                            _dec(self._compute_totals(state, day=_day_key(ts))["total_committed_usd"]) + bound_d
+                            > daily_limit_d + Decimal("1e-12")
+                        ):
+                            day_tot = self._compute_totals(state, day=_day_key(ts))
+                            _record_refusal(
+                                "daily_cap_exceeded",
+                                f"Daily cost cap: reserving this call "
+                                f"(~${float(bound_d):.6f}) would exceed the "
+                                f"${float(daily_limit_d):.4f} daily cap on {_day_key(ts)} "
+                                f"(${day_tot['total_committed_usd']:.4f} committed today).",
+                            )
+                        elif project_id in project_limits and _dec(project_limits.get(project_id)) > 0:
+                            pl_d = _dec(project_limits.get(project_id))
+                            proj_tot = self._compute_totals(state, project_id=project_id)
+                            if _dec(proj_tot["total_committed_usd"]) + bound_d > pl_d + Decimal("1e-12"):
+                                _record_refusal(
+                                    "project_cap_exceeded",
+                                    f"Project cost cap: reserving this call "
+                                    f"(~${float(bound_d):.6f}) would exceed the "
+                                    f"${float(pl_d):.4f} cap for project '{project_id}'.",
+                                )
 
             if refusal is None:
-                bound = float(quote.upper_bound_usd or 0.0) if quote.billing_mode == BILLING_METERED_API else 0.0
+                if quote.billing_mode == BILLING_METERED_API:
+                    if is_strict:
+                        bound_d = _ceil_micro_usd(_dec(
+                            quote.defensible_upper_bound_usd
+                            if quote.defensible_upper_bound_usd is not None
+                            else quote.upper_bound_usd
+                        ))
+                        if bound_d <= 0 and quote.upper_bound_usd:
+                            bound_d = _ceil_micro_usd(_dec(quote.upper_bound_usd))
+                    else:
+                        raw_bound = quote.upper_bound_usd
+                        bound_d = _ceil_micro_usd(_dec(raw_bound)) if raw_bound is not None else Decimal("0")
+                else:
+                    bound_d = Decimal("0")
                 state["active_reservations"][res_id] = {
                     "reservation_id": res_id,
                     "attempt_id": quote.attempt_id,
                     "request_id": quote.request_id,
                     "root_task_id": quote.root_task_id or state["root_task_id"],
                     "child_id": quote.child_id,
+                    "project_id": project_id,
+                    "role": role,
+                    "client_id": quote.client_id,
+                    "scheduled_task_id": quote.scheduled_task_id,
+                    "retry_of": quote.retry_of,
+                    "attempt_index": int(quote.attempt_index or 1),
                     "pid": os.getpid(),
-                    "upper_bound_usd": round(bound, 9),
+                    "upper_bound_usd": float(bound_d),
+                    "upper_bound_micro_usd": usd_to_micro(bound_d, rounding="ceil") or 0,
                     "state": "reserved",
-                    "reserved_at": time.time(),
+                    "reserved_at": ts,
                     "dispatched_at": None,
                     "wire_posts": 0,
                     "quote": quote.to_dict(),
@@ -1474,28 +2493,16 @@ class BillingLedger:
         assert refusal is not None
         raise StrictBudgetRefusal(refusal[1], reason_code=refusal[0])
 
-    def mark_dispatched(self, reservation_id: str) -> None:
+    def mark_dispatched(self, reservation_id: str, *, now: float | None = None) -> None:
         """Persist that request bytes are leaving the process."""
         with self._locked_state(mutate=True) as state:
             res = state["active_reservations"].get(str(reservation_id))
             if isinstance(res, dict):
                 res["state"] = "dispatched"
-                res["dispatched_at"] = time.time()
+                res["dispatched_at"] = self._now(now)
 
     def record_wire_post(self, reservation_id: str) -> int:
-        """Count one wire POST against the active reservation (WP04/R07).
-
-        The transport calls this at the socket-level dispatch point of every
-        reserved attempt -- streaming and non-streaming, every provider branch
-        alike -- so a receipt can prove wire dispatches map onto ledger
-        entries: a settled, released or retained entry carries ``wire_posts``,
-        and more than one dispatch on a reservation means a provably
-        unaccepted pre-connect retry. Hidden replay of a potentially accepted
-        POST beneath the billing boundary is prohibited, so recorded wire
-        dispatches can never exceed the ledger entries that account for them.
-
-        Returns the new count, or 0 when the reservation is unknown.
-        """
+        """Count one wire POST against the active reservation (WP04/R07)."""
         with self._locked_state(mutate=True) as state:
             res = state["active_reservations"].get(str(reservation_id))
             if not isinstance(res, dict):
@@ -1510,42 +2517,48 @@ class BillingLedger:
         *,
         reason: str = "",
         status_code: int | None = None,
+        now: float | None = None,
     ) -> None:
         """Release a reservation at ``$0`` ONLY when known unbilled."""
+        ts = self._now(now)
         with self._locked_state(mutate=True) as state:
             res = state["active_reservations"].pop(str(reservation_id), None)
             if not isinstance(res, dict):
                 return
+            # Exactly-once: never release an already settled reservation.
+            if any(
+                isinstance(e, dict)
+                and e.get("reservation_id") == str(reservation_id)
+                and e.get("status") == "settled"
+                for e in state.get("entries") or ()
+            ):
+                return
             q = res.get("quote") or {}
+            ctx = self._entry_context(state, res, q)
+            bound_d = _ceil_micro_usd(_dec(res.get("upper_bound_usd")))
             state["entries"].append({
                 "entry_id": f"ent_{uuid.uuid4().hex[:16]}",
                 "reservation_id": str(reservation_id),
-                "root_task_id": res.get("root_task_id") or state["root_task_id"],
-                "child_id": str(res.get("child_id") or ""),
-                "attempt_id": str(res.get("attempt_id") or ""),
-                "request_id": str(res.get("request_id") or ""),
                 "site": "release_unbilled",
-                "model": str(q.get("model") or ""),
-                "endpoint": str(q.get("endpoint") or ""),
-                "provider": str(q.get("provider") or ""),
-                "billing_mode": str(q.get("billing_mode") or BILLING_METERED_API),
                 "status": "released_unbilled",
                 "reason": str(reason or ""),
                 "status_code": status_code,
-                "reserved_usd": float(res.get("upper_bound_usd") or 0.0),
+                "reserved_usd": float(bound_d),
+                "reserved_micro_usd": usd_to_micro(bound_d, rounding="ceil") or 0,
                 "wire_posts": int(res.get("wire_posts") or 0),
                 "actual_usd": 0.0,
+                "actual_micro_usd": 0,
                 "retained_liability_usd": 0.0,
                 "estimated_usd": 0.0,
                 "usage_reported": False,
-                "price_status": str(q.get("price_status") or PRICE_STATUS_UNKNOWN),
-                "rate_source": str(q.get("rate_source") or ""),
                 "prompt_tokens": 0,
                 "completion_tokens": 0,
                 "cached_tokens": 0,
                 "cache_write_tokens": 0,
                 "reasoning_tokens": 0,
-                "timestamp": time.time(),
+                "accepted_outcome": False,
+                "timestamp": ts,
+                **ctx,
             })
 
     def retain_ambiguous(
@@ -1554,42 +2567,47 @@ class BillingLedger:
         *,
         reason: str = "",
         poison: bool = False,
+        now: float | None = None,
     ) -> None:
         """Retain the upper-bound liability on an ambiguous post-accept failure."""
+        ts = self._now(now)
         with self._locked_state(mutate=True) as state:
             res = state["active_reservations"].pop(str(reservation_id), None)
             if not isinstance(res, dict):
                 return
+            if any(
+                isinstance(e, dict)
+                and e.get("reservation_id") == str(reservation_id)
+                and e.get("status") in ("settled", "ambiguous_retained")
+                for e in state.get("entries") or ()
+            ):
+                return
             q = res.get("quote") or {}
-            bound = max(0.0, float(res.get("upper_bound_usd") or 0.0))
+            ctx = self._entry_context(state, res, q)
+            bound_d = max(Decimal("0"), _ceil_micro_usd(_dec(res.get("upper_bound_usd"))))
             state["entries"].append({
                 "entry_id": f"ent_{uuid.uuid4().hex[:16]}",
                 "reservation_id": str(reservation_id),
-                "root_task_id": res.get("root_task_id") or state["root_task_id"],
-                "child_id": str(res.get("child_id") or ""),
-                "attempt_id": str(res.get("attempt_id") or ""),
-                "request_id": str(res.get("request_id") or ""),
                 "site": "ambiguous",
-                "model": str(q.get("model") or ""),
-                "endpoint": str(q.get("endpoint") or ""),
-                "provider": str(q.get("provider") or ""),
-                "billing_mode": str(q.get("billing_mode") or BILLING_METERED_API),
                 "status": "ambiguous_retained",
                 "reason": str(reason or "ambiguous post-accept disconnect"),
-                "reserved_usd": bound,
+                "reserved_usd": float(bound_d),
+                "reserved_micro_usd": usd_to_micro(bound_d, rounding="ceil") or 0,
                 "wire_posts": int(res.get("wire_posts") or 0),
                 "actual_usd": None,
-                "retained_liability_usd": bound,
+                "actual_micro_usd": None,
+                "retained_liability_usd": float(bound_d),
+                "retained_liability_micro_usd": usd_to_micro(bound_d, rounding="ceil") or 0,
                 "estimated_usd": 0.0,
                 "usage_reported": False,
-                "price_status": str(q.get("price_status") or PRICE_STATUS_UNKNOWN),
-                "rate_source": str(q.get("rate_source") or ""),
                 "prompt_tokens": 0,
                 "completion_tokens": 0,
                 "cached_tokens": 0,
                 "cache_write_tokens": 0,
                 "reasoning_tokens": 0,
-                "timestamp": time.time(),
+                "accepted_outcome": False,
+                "timestamp": ts,
+                **ctx,
             })
             if poison:
                 state["poisoned"] = True
@@ -1601,42 +2619,47 @@ class BillingLedger:
         actual_usd: float,
         *,
         note: str = "",
+        now: float | None = None,
     ) -> bool:
         """Reconcile a previously retained ambiguous reservation with known actual cost."""
-        usd = max(0.0, float(actual_usd))
+        ts = self._now(now)
+        usd_d = _round_nano_usd(max(Decimal("0"), _dec(actual_usd)))
         with self._locked_state(mutate=True) as state:
-            # Check active reservations first (e.g. recovered after SIGKILL).
+            # Already settled: exactly-once, never double count.
+            if any(
+                isinstance(e, dict)
+                and e.get("reservation_id") == str(reservation_id)
+                and e.get("status") == "settled"
+                for e in state.get("entries") or ()
+            ):
+                return False
             res = state["active_reservations"].pop(str(reservation_id), None)
             if isinstance(res, dict):
                 q = res.get("quote") or {}
+                ctx = self._entry_context(state, res, q)
                 state["entries"].append({
                     "entry_id": f"ent_{uuid.uuid4().hex[:16]}",
                     "reservation_id": str(reservation_id),
-                    "root_task_id": res.get("root_task_id") or state["root_task_id"],
-                    "child_id": str(res.get("child_id") or ""),
-                    "attempt_id": str(res.get("attempt_id") or ""),
-                    "request_id": str(res.get("request_id") or ""),
                     "site": "reconciled",
-                    "model": str(q.get("model") or ""),
-                    "endpoint": str(q.get("endpoint") or ""),
-                    "provider": str(q.get("provider") or ""),
-                    "billing_mode": str(q.get("billing_mode") or BILLING_METERED_API),
                     "status": "settled",
                     "reason": str(note or "manual reconciliation"),
-                    "reserved_usd": float(res.get("upper_bound_usd") or 0.0),
+                    "reserved_usd": float(_ceil_micro_usd(_dec(res.get("upper_bound_usd")))),
+                    "reserved_micro_usd": usd_to_micro(res.get("upper_bound_usd"), rounding="ceil") or 0,
                     "wire_posts": int(res.get("wire_posts") or 0),
-                    "actual_usd": round(usd, 9),
+                    "actual_usd": float(usd_d),
+                    "actual_micro_usd": usd_to_micro(usd_d, rounding="half_up") or 0,
                     "retained_liability_usd": 0.0,
-                    "estimated_usd": round(usd, 9),
+                    "estimated_usd": float(usd_d),
                     "usage_reported": True,
-                    "price_status": str(q.get("price_status") or PRICE_STATUS_KNOWN),
-                    "rate_source": str(q.get("rate_source") or ""),
                     "prompt_tokens": 0,
                     "completion_tokens": 0,
                     "cached_tokens": 0,
                     "cache_write_tokens": 0,
                     "reasoning_tokens": 0,
-                    "timestamp": time.time(),
+                    "accepted_outcome": True,
+                    "reconciled_at": ts,
+                    "timestamp": ts,
+                    **ctx,
                 })
                 return True
 
@@ -1647,10 +2670,13 @@ class BillingLedger:
                     and ent.get("status") == "ambiguous_retained"
                 ):
                     ent["status"] = "settled"
-                    ent["actual_usd"] = round(usd, 9)
+                    ent["actual_usd"] = float(usd_d)
+                    ent["actual_micro_usd"] = usd_to_micro(usd_d, rounding="half_up") or 0
                     ent["retained_liability_usd"] = 0.0
+                    ent["retained_liability_micro_usd"] = 0
                     ent["usage_reported"] = True
-                    ent["reconciled_at"] = time.time()
+                    ent["accepted_outcome"] = True
+                    ent["reconciled_at"] = ts
                     if note:
                         ent["reason"] = str(note)
                     return True
@@ -1664,14 +2690,26 @@ class BillingLedger:
         seconds: float = 0.0,
         site: str = "call",
         finish_reason: str = "",
+        accepted: bool = True,
+        now: float | None = None,
     ) -> dict[str, Any]:
         """Settle a completed attempt, enforcing strict fail-closed on missing usage."""
+        ts = self._now(now)
         pending_refusal: tuple[str, str] | None = None
         with self._locked_state(mutate=True) as state:
             is_strict = (
                 str(state.get("budget_mode")) == BUDGET_MODE_STRICT
                 and float(state.get("max_cost_usd") or 0.0) > 0.0
             )
+            # Exactly-once: repeated settle of an already finalized reservation
+            # returns the existing receipt entry without double counting.
+            for ent in state.get("entries") or ():
+                if (
+                    isinstance(ent, dict)
+                    and ent.get("reservation_id") == str(reservation_id)
+                    and ent.get("status") in ("settled", "ambiguous_retained", "released_unbilled")
+                ):
+                    return dict(ent)
             res = state["active_reservations"].pop(str(reservation_id), None)
             if not isinstance(res, dict):
                 if is_strict:
@@ -1685,7 +2723,12 @@ class BillingLedger:
                     return {}
             else:
                 q = res.get("quote") or {}
-                bound = max(0.0, float(res.get("upper_bound_usd") or 0.0))
+                ctx = self._entry_context(state, res, q)
+                bound_d = max(Decimal("0"), _ceil_micro_usd(_dec(res.get("upper_bound_usd"))))
+                usage_count_conf = (
+                    COUNT_EXACT if cost.usage_reported
+                    else (COUNT_ADVISORY_ESTIMATE if cost.estimated_usd else COUNT_UNKNOWN)
+                )
 
                 if (
                     is_strict
@@ -1697,33 +2740,39 @@ class BillingLedger:
                     entry = {
                         "entry_id": f"ent_{uuid.uuid4().hex[:16]}",
                         "reservation_id": str(reservation_id),
-                        "root_task_id": res.get("root_task_id") or state["root_task_id"],
-                        "child_id": str(res.get("child_id") or ""),
-                        "attempt_id": str(res.get("attempt_id") or ""),
-                        "request_id": str(res.get("request_id") or ""),
                         "site": str(site or "call"),
-                        "model": str(q.get("model") or ""),
-                        "endpoint": str(q.get("endpoint") or ""),
-                        "provider": str(q.get("provider") or ""),
-                        "billing_mode": cost.billing_mode,
                         "status": "ambiguous_retained",
                         "reason": "missing_usage_strict",
-                        "reserved_usd": bound,
+                        "reserved_usd": float(bound_d),
+                        "reserved_micro_usd": usd_to_micro(bound_d, rounding="ceil") or 0,
                         "wire_posts": int(res.get("wire_posts") or 0),
                         "actual_usd": None,
-                        "retained_liability_usd": bound,
+                        "actual_micro_usd": None,
+                        "retained_liability_usd": float(bound_d),
+                        "retained_liability_micro_usd": usd_to_micro(bound_d, rounding="ceil") or 0,
                         "estimated_usd": cost.estimated_usd,
                         "usage_reported": False,
-                        "price_status": cost.price_status,
-                        "rate_source": str(q.get("rate_source") or ""),
+                        "is_estimated": True,
                         "prompt_tokens": cost.prompt_tokens,
                         "completion_tokens": cost.completion_tokens,
+                        "fresh_input_tokens": cost.fresh_input_tokens,
                         "cached_tokens": cost.cached_tokens,
                         "cache_write_tokens": cost.cache_write_tokens,
                         "reasoning_tokens": cost.reasoning_tokens,
+                        "input_cost_usd": cost.input_cost_usd,
+                        "output_cost_usd": cost.output_cost_usd,
+                        "cached_cost_usd": cost.cached_cost_usd,
+                        "cache_write_cost_usd": cost.cache_write_cost_usd,
+                        "reasoning_cost_usd": cost.reasoning_cost_usd,
+                        "accepted_outcome": False,
+                        "usage_count_confidence": COUNT_UNKNOWN,
+                        "count_confidence": str(q.get("count_confidence") or COUNT_ADVISORY_ESTIMATE),
+                        "unknown_components": list(q.get("unknown_components") or []),
                         "finish_reason": str(finish_reason or ""),
-                        "timestamp": time.time(),
+                        "timestamp": ts,
+                        **ctx,
                     }
+                    entry["price_status"] = cost.price_status
                     state["entries"].append(entry)
                     state["poisoned"] = True
                     state["poison_reason"] = "provider reported no usage under strict cap"
@@ -1739,31 +2788,44 @@ class BillingLedger:
                         if cost.billing_mode == BILLING_LOCAL_GPU
                         else (0.0, 0.0)
                     )
+                    actual_d = (
+                        _round_nano_usd(max(Decimal("0"), _dec(cost.actual_usd)))
+                        if cost.actual_usd is not None else None
+                    )
+                    # Retain maximum liability for missing receipts / unknown
+                    # exposure even in advisory mode.
+                    retained_d = Decimal("0")
+                    if cost.billing_mode == BILLING_METERED_API and actual_d is None:
+                        retained_d = bound_d
+                    # Cache savings: cached tokens priced below fresh input.
+                    cache_saved = Decimal("0")
+                    try:
+                        p_in = to_decimal(quote_value(q, "input_per_mtok"))
+                        p_cached = to_decimal(quote_value(q, "cached_per_mtok"))
+                        if p_in is not None and p_cached is not None and cost.cached_tokens > 0:
+                            diff = max(Decimal("0"), p_in - p_cached)
+                            cache_saved = Decimal(int(cost.cached_tokens)) * diff / MILLION
+                    except Exception:
+                        cache_saved = Decimal("0")
+                    actual_micro = (
+                        usd_to_micro(actual_d, rounding="half_up") if actual_d is not None else None
+                    )
                     entry = {
                         "entry_id": f"ent_{uuid.uuid4().hex[:16]}",
                         "reservation_id": str(reservation_id),
-                        "root_task_id": res.get("root_task_id") or state["root_task_id"],
-                        "child_id": str(res.get("child_id") or ""),
-                        "attempt_id": str(res.get("attempt_id") or ""),
-                        "request_id": str(res.get("request_id") or ""),
                         "site": str(site or "call"),
-                        "model": str(q.get("model") or ""),
-                        "endpoint": str(q.get("endpoint") or ""),
-                        "provider": str(q.get("provider") or ""),
-                        "billing_mode": cost.billing_mode,
                         "status": "settled",
-                        "reserved_usd": bound,
+                        "reserved_usd": float(bound_d),
+                        "reserved_micro_usd": usd_to_micro(bound_d, rounding="ceil") or 0,
                         "wire_posts": int(res.get("wire_posts") or 0),
-                        "actual_usd": cost.actual_usd,
-                        "retained_liability_usd": 0.0,
+                        "actual_usd": float(actual_d) if actual_d is not None else None,
+                        "actual_micro_usd": actual_micro,
+                        "retained_liability_usd": float(_round_nano_usd(retained_d)),
+                        "retained_liability_micro_usd": usd_to_micro(retained_d, rounding="ceil") or 0,
                         "estimated_usd": cost.estimated_usd,
                         "usage_reported": cost.usage_reported,
                         "is_estimated": cost.is_estimated,
                         "price_status": cost.price_status,
-                        "rate_source": str(q.get("rate_source") or ""),
-                        "currency": str(q.get("currency") or "USD"),
-                        "rate_version": str(q.get("rate_version") or RATE_VERSION),
-                        "context_tier": str(q.get("context_tier") or "standard"),
                         "prompt_tokens": cost.prompt_tokens,
                         "completion_tokens": cost.completion_tokens,
                         "fresh_input_tokens": cost.fresh_input_tokens,
@@ -1771,68 +2833,402 @@ class BillingLedger:
                         "cache_write_tokens": cost.cache_write_tokens,
                         "reasoning_tokens": cost.reasoning_tokens,
                         "provider_tool_usd": cost.provider_tool_usd,
+                        "input_cost_usd": cost.input_cost_usd,
+                        "output_cost_usd": cost.output_cost_usd,
+                        "cached_cost_usd": cost.cached_cost_usd,
+                        "cache_write_cost_usd": cost.cache_write_cost_usd,
+                        "reasoning_cost_usd": cost.reasoning_cost_usd,
+                        "cache_saved_usd": float(_round_nano_usd(cache_saved)),
+                        "accepted_outcome": bool(accepted),
+                        "usage_count_confidence": usage_count_conf,
                         "local_gpu_seconds": round(float(seconds or 0.0), 3) if cost.billing_mode == BILLING_LOCAL_GPU else 0.0,
                         "electricity_kwh_est": kwh,
                         "electricity_usd_est": elec_usd,
                         "flat_rate_quota_units": (cost.prompt_tokens + cost.completion_tokens) if cost.billing_mode == BILLING_FLAT_RATE_QUOTA else 0,
                         "finish_reason": str(finish_reason or ""),
-                        "timestamp": time.time(),
+                        "timestamp": ts,
+                        **ctx,
                     }
+                    # Cost-mode specific status fields from AttemptCost override.
+                    entry["billing_mode"] = cost.billing_mode
+                    entry["price_status"] = cost.price_status
                     state["entries"].append(entry)
                     return entry
         # Raise only AFTER the locked state has been atomically persisted.
         assert pending_refusal is not None
         raise StrictBudgetRefusal(pending_refusal[1], reason_code=pending_refusal[0])
 
-    def snapshot(self) -> dict[str, Any]:
+    def import_receipt(
+        self,
+        source: "BillingLedger | str | Path | dict[str, Any]",
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Idempotently merge an exported receipt's entries (restart reconcile).
+
+        Deduplicates by ``entry_id`` and by settled ``reservation_id`` so
+        re-importing the same export or reconciling after restart never double
+        counts charges or retained liabilities.
+        """
+        if isinstance(source, BillingLedger):
+            receipt = source.export_receipt()
+        elif isinstance(source, (str, Path)):
+            receipt = json.loads(Path(source).read_text(encoding="utf-8"))
+        elif isinstance(source, dict):
+            receipt = source
+        else:
+            raise BillingError("import_receipt requires a ledger, path, or receipt dict")
+        entries = receipt.get("entries") if isinstance(receipt, dict) else None
+        if not isinstance(entries, list):
+            entries = []
+        ts = self._now(now)
+        with self._locked_state(mutate=True) as state:
+            seen_ids = {
+                str(e.get("entry_id") or "")
+                for e in state.get("entries") or ()
+                if isinstance(e, dict) and e.get("entry_id")
+            }
+            settled_res = {
+                str(e.get("reservation_id") or "")
+                for e in state.get("entries") or ()
+                if isinstance(e, dict)
+                and e.get("status") == "settled"
+                and e.get("reservation_id")
+            }
+            imported = 0
+            duplicates = 0
+            for raw in entries:
+                if not isinstance(raw, dict):
+                    continue
+                ent = dict(raw)
+                eid = str(ent.get("entry_id") or "")
+                rid = str(ent.get("reservation_id") or "")
+                if eid and eid in seen_ids:
+                    duplicates += 1
+                    continue
+                if rid and rid in settled_res and str(ent.get("status") or "") == "settled":
+                    duplicates += 1
+                    continue
+                if not eid:
+                    eid = "ent_" + hashlib.sha256(
+                        json.dumps(ent, sort_keys=True, default=str).encode("utf-8")
+                    ).hexdigest()[:16]
+                    ent["entry_id"] = eid
+                ent.setdefault("timestamp", ts)
+                ent.setdefault("project_id", str(receipt.get("project_id") or state.get("project_id") or ""))
+                state["entries"].append(ent)
+                seen_ids.add(eid)
+                if rid and ent.get("status") == "settled":
+                    settled_res.add(rid)
+                imported += 1
+            if receipt.get("poisoned") and str(state.get("budget_mode")) == BUDGET_MODE_STRICT:
+                state["poisoned"] = True
+                state["poison_reason"] = str(
+                    state.get("poison_reason") or receipt.get("poison_reason") or "imported poisoned receipt"
+                )
+            totals = self._compute_totals(state)
+        return {
+            "imported": imported,
+            "duplicates_skipped": duplicates,
+            "totals": totals,
+        }
+
+    # Common aliases used by reconciliation callers.
+    reconcile_export = import_receipt
+    merge_export = import_receipt
+
+    def _summary_from_state(
+        self,
+        state: dict[str, Any],
+        *,
+        now: float | None = None,
+        remaining_attempts: int | None = None,
+        project_id: str | None = None,
+        root_task_id: str | None = None,
+    ) -> dict[str, Any]:
+        ts = self._now(now)
+        day = _day_key(ts)
+        totals = self._compute_totals(state, project_id=project_id, root_task_id=root_task_id)
+        daily = self._compute_totals(
+            state, day=day, project_id=project_id, root_task_id=root_task_id
+        )
+        cap = float(state.get("max_cost_usd") or 0.0)
+        cap_d = _dec(cap)
+        committed_d = _dec(totals["total_committed_usd"])
+        is_strict = str(state.get("budget_mode")) == BUDGET_MODE_STRICT and cap > 0.0
+        poisoned = bool(state.get("poisoned"))
+        ok = True
+        reason = ""
+        if is_strict and poisoned:
+            ok = False
+            reason = str(state.get("poison_reason") or "poisoned")
+        elif is_strict and committed_d >= cap_d - Decimal("1e-12"):
+            ok = False
+            reason = "cap_exceeded"
+        remaining = _f_usd(max(Decimal("0"), cap_d - committed_d)) if cap > 0 else None
+        daily_limit_d = _dec(state.get("daily_limit_usd"))
+        daily_limit = float(daily_limit_d)
+        daily_committed_d = _dec(daily["total_committed_usd"])
+        if daily_limit > 0:
+            daily_remaining = _f_usd(max(Decimal("0"), daily_limit_d - daily_committed_d))
+            if ok and daily_committed_d >= daily_limit_d - Decimal("1e-12"):
+                ok = False
+                reason = reason or "daily_cap_exceeded"
+        else:
+            daily_remaining = None
+
+        # Advisory forecast: observed average settled cost times expected
+        # remaining attempts (default 1) or the largest recent call bound.
+        settled_n = int(totals.get("settled_attempts") or 0)
+        expected_remaining = int(remaining_attempts) if remaining_attempts is not None else 1
+        avg = (
+            _dec(totals["metered_api_usd"]) / Decimal(settled_n)
+            if settled_n > 0 else Decimal("0")
+        )
+        forecast = _round_nano_usd(max(Decimal("0"), avg * Decimal(max(0, expected_remaining))))
+        by_root: dict[str, dict[str, Any]] = {}
+        by_project: dict[str, dict[str, Any]] = {}
+        by_provider: dict[str, dict[str, Any]] = {}
+        by_client: dict[str, dict[str, Any]] = {}
+        by_scheduled: dict[str, dict[str, Any]] = {}
+        by_role: dict[str, dict[str, Any]] = {}
+        by_child: dict[str, dict[str, Any]] = {}
+        by_model: dict[str, dict[str, Any]] = {}
+        by_site: dict[str, dict[str, Any]] = {}
+        for ent in state.get("entries") or ():
+            if not isinstance(ent, dict):
+                continue
+            eb = _bucket_accumulate(ent)
+            keys = [
+                (by_root, str(ent.get("root_task_id") or state.get("root_task_id") or "root")),
+                (by_project, str(ent.get("project_id") or state.get("project_id") or "default")),
+                (by_provider, str(ent.get("provider") or "unknown")),
+                (by_client, str(ent.get("client_id") or "local")),
+                (by_scheduled, str(ent.get("scheduled_task_id") or "interactive")),
+                (by_role, str(ent.get("role") or ("coordinator" if _is_coordinator_entry(ent) else "worker"))),
+                (by_child, str(ent.get("child_id") or "root")),
+                (by_model, str(ent.get("model") or "unknown")),
+                (by_site, str(ent.get("site") or "call")),
+            ]
+            for bucket_map, key in keys:
+                _bucket_add(bucket_map.setdefault(key, _bucket_template()), eb)
+
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "root_task_id": str(state["root_task_id"]),
+            "root_task_ids": sorted((state.get("root_task_ids") or {}).keys()),
+            "project_id": str(state.get("project_id") or ""),
+            "projects": list(state.get("projects") or []),
+            "ledger_path": str(self.ledger_path),
+            "budget_mode": str(state["budget_mode"]),
+            "strict": is_strict,
+            "max_cost_usd": cap,
+            "max_reservation_usd": float(state.get("max_reservation_usd") or 0.0),
+            "daily_limit_usd": daily_limit,
+            "currency": str(state.get("currency") or "USD"),
+            "spent_usd": totals["metered_api_usd"],
+            "settled_usd": totals["metered_api_usd"],
+            "reserved_usd": totals["reserved_usd"],
+            "outstanding_usd": totals["reserved_usd"],
+            "ambiguous_liability_usd": totals["ambiguous_liability_usd"],
+            "unknown_usd": totals["unknown_usd"],
+            "unknown_exposure_usd": totals["unknown_exposure_usd"],
+            "committed_usd": totals["total_committed_usd"],
+            "remaining_usd": remaining,
+            "headroom_usd": remaining,
+            "daily_spent_usd": daily["metered_api_usd"],
+            "daily_reserved_usd": daily["reserved_usd"],
+            "daily_unknown_usd": daily["unknown_usd"],
+            "daily_committed_usd": daily["total_committed_usd"],
+            "daily_remaining_usd": daily_remaining,
+            "daily_headroom_usd": daily_remaining,
+            "day": day,
+            "daily_limit_active": daily_limit > 0,
+            "forecast_usd": float(forecast),
+            "forecast_advisory": True,
+            "forecast_basis": {
+                "observed_settled_attempts": settled_n,
+                "observed_avg_attempt_usd": _f_usd(avg) if settled_n else 0.0,
+                "expected_remaining_attempts": max(0, expected_remaining),
+                "kind": "advisory_observed_average_not_guarantee",
+            },
+            "coordinator_usd": totals["coordinator_usd"],
+            "coordinator_share": totals["coordinator_share"],
+            "cache_read_usd": totals["cache_read_usd"],
+            "cache_write_usd": totals["cache_write_usd"],
+            "cache_cost_usd": totals["cache_cost_usd"],
+            "cache_share": totals["cache_share"],
+            "cache_saved_usd": totals["cache_saved_usd"],
+            "cache_costs": {
+                "read_usd": totals["cache_read_usd"],
+                "write_usd": totals["cache_write_usd"],
+                "total_usd": totals["cache_cost_usd"],
+                "share": totals["cache_share"],
+                "saved_advisory_usd": totals["cache_saved_usd"],
+            },
+            "accepted_outcomes": totals["accepted_outcomes"],
+            "cost_per_accepted_outcome_usd": totals["cost_per_accepted_outcome_usd"],
+            "provider_switches": totals["provider_switches"],
+            "missing_receipts": totals["missing_receipts"],
+            "refused_unknown_pricing": totals["refused_unknown_pricing"],
+            "poisoned": poisoned,
+            "poison_reason": str(state.get("poison_reason") or ""),
+            "ok": ok,
+            "reason": reason,
+            "active_reservations": len(state.get("active_reservations") or {}),
+            "totals": totals,
+            "by_root": _finalize_buckets(by_root),
+            "by_project": _finalize_buckets(by_project),
+            "by_provider": _finalize_buckets(by_provider),
+            "by_client": _finalize_buckets(by_client),
+            "by_scheduled_task": _finalize_buckets(by_scheduled),
+            "by_role": _finalize_buckets(by_role),
+            "by_child": _finalize_buckets(by_child),
+            "by_model": _finalize_buckets(by_model),
+            "by_site": _finalize_buckets(by_site),
+            "provider_estimate_is_guarantee": False,
+            "disclaimer": (
+                "Provider usage/cost figures are estimates until reconciled with "
+                "provider invoices; only durable local receipt entries are exact."
+            ),
+            "outside_control": {
+                "flat_rate_quota_calls": totals["flat_rate_quota_calls"],
+                "flat_rate_quota_tokens": totals["flat_rate_quota_tokens"],
+                "local_gpu_calls": totals["local_gpu_calls"],
+                "local_gpu_seconds": totals["local_gpu_seconds"],
+                "electricity_usd_est": totals["electricity_usd_est"],
+                "unreconciled_unknown_usd": totals["unknown_usd"],
+                "provider_invoice_variance": "unknown (requires provider invoice)",
+                "external_product_calls": "not in Pedacito ledger unless explicitly recorded",
+                "note": (
+                    "Local GPU/electricity, flat-rate quotas, external/hosted product "
+                    "calls outside Pedacito, provider discounts/invoices and separate "
+                    "planning chats are outside this ledger's metered total."
+                ),
+            },
+        }
+
+    def snapshot(
+        self,
+        *,
+        now: float | None = None,
+        remaining_attempts: int | None = None,
+        project_id: str | None = None,
+        root_task_id: str | None = None,
+    ) -> dict[str, Any]:
         """Return a JSON-safe live summary reloaded from disk under lock."""
         with self._locked_state(mutate=False) as state:
-            totals = self._compute_totals(state)
-            cap = float(state.get("max_cost_usd") or 0.0)
-            is_strict = str(state.get("budget_mode")) == BUDGET_MODE_STRICT and cap > 0.0
-            poisoned = bool(state.get("poisoned"))
-            ok = True
-            reason = ""
-            if is_strict and poisoned:
-                ok = False
-                reason = str(state.get("poison_reason") or "poisoned")
-            elif is_strict and totals["total_committed_usd"] >= cap - 1e-12:
-                ok = False
-                reason = "cap_exceeded"
-            return {
-                "schema_version": SCHEMA_VERSION,
-                "root_task_id": str(state["root_task_id"]),
-                "ledger_path": str(self.ledger_path),
-                "budget_mode": str(state["budget_mode"]),
-                "strict": is_strict,
-                "max_cost_usd": cap,
-                "currency": str(state.get("currency") or "USD"),
-                "spent_usd": totals["metered_api_usd"],
-                "reserved_usd": totals["reserved_usd"],
-                "ambiguous_liability_usd": totals["ambiguous_liability_usd"],
-                "committed_usd": totals["total_committed_usd"],
-                "remaining_usd": round(max(0.0, cap - totals["total_committed_usd"]), 9) if cap > 0.0 else None,
-                "poisoned": poisoned,
-                "poison_reason": str(state.get("poison_reason") or ""),
-                "ok": ok,
-                "reason": reason,
-                "active_reservations": len(state.get("active_reservations") or {}),
-            }
+            return self._summary_from_state(
+                state,
+                now=now,
+                remaining_attempts=remaining_attempts,
+                project_id=project_id,
+                root_task_id=root_task_id,
+            )
 
-    def export_receipt(self, *, output_path: str | Path | None = None) -> dict[str, Any]:
-        """Export one redacted machine-readable receipt for this task ledger."""
+    def summary(
+        self,
+        *,
+        now: float | None = None,
+        remaining_attempts: int | None = None,
+        project_id: str | None = None,
+        root_task_id: str | None = None,
+    ) -> dict[str, Any]:
+        return self.snapshot(
+            now=now,
+            remaining_attempts=remaining_attempts,
+            project_id=project_id,
+            root_task_id=root_task_id,
+        )
+
+    def export_receipt(
+        self,
+        *,
+        output_path: str | Path | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Export one redacted machine-readable receipt for this ledger."""
         with self._locked_state(mutate=False) as state:
-            receipt = _build_receipt_from_state(state)
+            receipt = _build_receipt_from_state(state, now=self._now(now))
         if output_path is not None:
             _atomic_write_json(Path(output_path), receipt)
         return receipt
 
 
-def _build_receipt_from_state(state: dict[str, Any]) -> dict[str, Any]:
+def quote_value(q: dict[str, Any], key: str) -> Any:
+    if isinstance(q, dict):
+        return q.get(key)
+    return getattr(q, key, None)
+
+
+def _f_usd(value: Decimal) -> float:
+    return float(_round_nano_usd(max(Decimal("0"), value)))
+
+
+def _bucket_accumulate(ent: dict[str, Any]) -> dict[str, Any]:
+    b = _bucket_template()
+    b["attempts"] = 1
+    status = str(ent.get("status") or "")
+    mode = str(ent.get("billing_mode") or BILLING_METERED_API)
+    if status == "settled" and mode == BILLING_METERED_API:
+        if ent.get("actual_usd") is not None:
+            b["metered_api_usd"] = _dec(ent.get("actual_usd"))
+            if ent.get("accepted_outcome", True):
+                b["accepted_outcomes"] = 1
+            if _is_coordinator_entry(ent):
+                b["coordinator_usd"] = _dec(ent.get("actual_usd"))
+            b["cache_read_usd"] = _dec(ent.get("cached_cost_usd"))
+            b["cache_write_usd"] = _dec(ent.get("cache_write_cost_usd"))
+            b["cache_cost_usd"] = b["cache_read_usd"] + b["cache_write_usd"]
+        else:
+            b["unknown_usd"] = _dec(ent.get("retained_liability_usd"))
+    elif status == "ambiguous_retained":
+        b["ambiguous_liability_usd"] = _dec(ent.get("retained_liability_usd"))
+        b["unknown_usd"] = b["ambiguous_liability_usd"]
+    b["prompt_tokens"] = int(ent.get("prompt_tokens") or 0)
+    b["completion_tokens"] = int(ent.get("completion_tokens") or 0)
+    b["cached_tokens"] = int(ent.get("cached_tokens") or 0)
+    b["cache_write_tokens"] = int(ent.get("cache_write_tokens") or 0)
+    b["reasoning_tokens"] = int(ent.get("reasoning_tokens") or 0)
+    return b
+
+
+def _bucket_add(dst: dict[str, Any], src: dict[str, Any]) -> None:
+    for k, v in src.items():
+        if isinstance(v, Decimal) or isinstance(dst.get(k), Decimal):
+            dst[k] = _dec(dst.get(k)) + _dec(v)
+        else:
+            dst[k] = (dst.get(k) or 0) + v
+
+
+def _finalize_buckets(bucket_map: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for key, b in bucket_map.items():
+        row: dict[str, Any] = {}
+        for k, v in b.items():
+            if isinstance(v, Decimal):
+                row[k] = _f_usd(v)
+            else:
+                row[k] = v
+        row["cost_per_accepted_outcome_usd"] = (
+            _f_usd(_dec(row["metered_api_usd"]) / Decimal(row["accepted_outcomes"]))
+            if row.get("accepted_outcomes") else None
+        )
+        out[key] = row
+    return out
+
+
+def _build_receipt_from_state(state: dict[str, Any], *, now: float | None = None) -> dict[str, Any]:
     totals = BillingLedger._compute_totals(state)
     by_child: dict[str, dict[str, Any]] = {}
     by_model: dict[str, dict[str, Any]] = {}
     by_site: dict[str, dict[str, Any]] = {}
+    by_root: dict[str, dict[str, Any]] = {}
+    by_project: dict[str, dict[str, Any]] = {}
+    by_provider: dict[str, dict[str, Any]] = {}
+    by_client: dict[str, dict[str, Any]] = {}
+    by_scheduled: dict[str, dict[str, Any]] = {}
+    by_role: dict[str, dict[str, Any]] = {}
 
     seen_ids: set[str] = set()
     entries: list[dict[str, Any]] = []
@@ -1846,36 +3242,20 @@ def _build_receipt_from_state(state: dict[str, Any]) -> dict[str, Any]:
             seen_ids.add(eid)
         entries.append(dict(ent))
 
-        child_key = str(ent.get("child_id") or "root")
-        model_key = str(ent.get("model") or "unknown")
-        site_key = str(ent.get("site") or "call")
-        for bucket_map, key in ((by_child, child_key), (by_model, model_key), (by_site, site_key)):
-            b = bucket_map.setdefault(
-                key,
-                {
-                    "attempts": 0,
-                    "metered_api_usd": 0.0,
-                    "ambiguous_liability_usd": 0.0,
-                    "prompt_tokens": 0,
-                    "completion_tokens": 0,
-                    "cached_tokens": 0,
-                    "cache_write_tokens": 0,
-                    "reasoning_tokens": 0,
-                },
-            )
-            b["attempts"] += 1
-            if ent.get("status") == "settled" and ent.get("billing_mode") == BILLING_METERED_API:
-                if ent.get("actual_usd") is not None:
-                    b["metered_api_usd"] = round(b["metered_api_usd"] + float(ent["actual_usd"]), 9)
-            elif ent.get("status") == "ambiguous_retained":
-                b["ambiguous_liability_usd"] = round(
-                    b["ambiguous_liability_usd"] + float(ent.get("retained_liability_usd") or 0.0), 9
-                )
-            b["prompt_tokens"] += int(ent.get("prompt_tokens") or 0)
-            b["completion_tokens"] += int(ent.get("completion_tokens") or 0)
-            b["cached_tokens"] += int(ent.get("cached_tokens") or 0)
-            b["cache_write_tokens"] += int(ent.get("cache_write_tokens") or 0)
-            b["reasoning_tokens"] += int(ent.get("reasoning_tokens") or 0)
+        eb = _bucket_accumulate(ent)
+        key_tuples = [
+            (by_child, str(ent.get("child_id") or "root")),
+            (by_model, str(ent.get("model") or "unknown")),
+            (by_site, str(ent.get("site") or "call")),
+            (by_root, str(ent.get("root_task_id") or state.get("root_task_id") or "root")),
+            (by_project, str(ent.get("project_id") or state.get("project_id") or "default")),
+            (by_provider, str(ent.get("provider") or "unknown")),
+            (by_client, str(ent.get("client_id") or "local")),
+            (by_scheduled, str(ent.get("scheduled_task_id") or "interactive")),
+            (by_role, str(ent.get("role") or ("coordinator" if _is_coordinator_entry(ent) else "worker"))),
+        ]
+        for bucket_map, key in key_tuples:
+            _bucket_add(bucket_map.setdefault(key, _bucket_template()), eb)
 
     active = [
         {
@@ -1883,30 +3263,118 @@ def _build_receipt_from_state(state: dict[str, Any]) -> dict[str, Any]:
             "attempt_id": str(r.get("attempt_id") or ""),
             "request_id": str(r.get("request_id") or ""),
             "child_id": str(r.get("child_id") or ""),
+            "root_task_id": str(r.get("root_task_id") or ""),
+            "project_id": str(r.get("project_id") or ""),
             "pid": r.get("pid"),
             "state": str(r.get("state") or "reserved"),
             "upper_bound_usd": float(r.get("upper_bound_usd") or 0.0),
+            "upper_bound_micro_usd": int(r.get("upper_bound_micro_usd") or usd_to_micro(r.get("upper_bound_usd") or 0.0, rounding="ceil") or 0),
             "model": str((r.get("quote") or {}).get("model") or ""),
         }
         for k, r in (state.get("active_reservations") or {}).items()
         if isinstance(r, dict)
     ]
 
+    cap = float(state.get("max_cost_usd") or 0.0)
+    cap_d = _dec(cap)
+    remaining = _f_usd(max(Decimal("0"), cap_d - _dec(totals["total_committed_usd"]))) if cap > 0 else None
+    day = _day_key(now)
+    daily = BillingLedger._compute_totals(state, day=day)
+    daily_limit = float(state.get("daily_limit_usd") or 0.0)
+    daily_remaining = (
+        _f_usd(max(Decimal("0"), _dec(daily_limit) - _dec(daily["total_committed_usd"])))
+        if daily_limit > 0 else None
+    )
     return {
         "schema_version": SCHEMA_VERSION,
         "root_task_id": str(state.get("root_task_id") or ""),
+        "root_task_ids": sorted((state.get("root_task_ids") or {}).keys()),
+        "project_id": str(state.get("project_id") or ""),
+        "projects": list(state.get("projects") or []),
         "budget_mode": str(state.get("budget_mode") or BUDGET_MODE_ADVISORY),
-        "max_cost_usd": float(state.get("max_cost_usd") or 0.0),
+        "max_cost_usd": cap,
+        "max_reservation_usd": float(state.get("max_reservation_usd") or 0.0),
+        "daily_limit_usd": daily_limit,
         "currency": str(state.get("currency") or "USD"),
         "poisoned": bool(state.get("poisoned")),
         "poison_reason": str(state.get("poison_reason") or ""),
         "totals": totals,
-        "by_child": by_child,
-        "by_model": by_model,
-        "by_site": by_site,
+        "settled_usd": totals["metered_api_usd"],
+        "outstanding_usd": totals["reserved_usd"],
+        "unknown_usd": totals["unknown_usd"],
+        "headroom_usd": remaining,
+        "remaining_usd": remaining,
+        "daily": {
+            "day": day,
+            "limit_usd": daily_limit,
+            "spent_usd": daily["metered_api_usd"],
+            "reserved_usd": daily["reserved_usd"],
+            "unknown_usd": daily["unknown_usd"],
+            "committed_usd": daily["total_committed_usd"],
+            "remaining_usd": daily_remaining,
+            "rollover": daily["total_committed_usd"] == 0.0 and daily["metered_api_usd"] == 0.0,
+        },
+        "coordinator_usd": totals["coordinator_usd"],
+        "coordinator_share": totals["coordinator_share"],
+        "cache_read_usd": totals["cache_read_usd"],
+        "cache_write_usd": totals["cache_write_usd"],
+        "cache_cost_usd": totals["cache_cost_usd"],
+        "cache_share": totals["cache_share"],
+        "cache_costs": {
+            "read_usd": totals["cache_read_usd"],
+            "write_usd": totals["cache_write_usd"],
+            "total_usd": totals["cache_cost_usd"],
+            "share": totals["cache_share"],
+            "saved_advisory_usd": totals["cache_saved_usd"],
+        },
+        "accepted_outcomes": totals["accepted_outcomes"],
+        "cost_per_accepted_outcome_usd": totals["cost_per_accepted_outcome_usd"],
+        "provider_switches": totals["provider_switches"],
+        "missing_receipts": totals["missing_receipts"],
+        "by_child": _finalize_buckets(by_child),
+        "by_model": _finalize_buckets(by_model),
+        "by_site": _finalize_buckets(by_site),
+        "by_root": _finalize_buckets(by_root),
+        "by_project": _finalize_buckets(by_project),
+        "by_provider": _finalize_buckets(by_provider),
+        "by_client": _finalize_buckets(by_client),
+        "by_scheduled_task": _finalize_buckets(by_scheduled),
+        "by_role": _finalize_buckets(by_role),
         "active_reservations": active,
         "entries": entries,
-        "exported_at": time.time(),
+        "settled_attempts": totals["settled_attempts"],
+        "provider_estimate_is_guarantee": False,
+        "forecast_usd": float(
+            _round_nano_usd(
+                _dec(totals["metered_api_usd"]) / Decimal(totals["settled_attempts"])
+                if totals["settled_attempts"] else Decimal("0")
+            )
+        ),
+        "forecast_advisory": True,
+        "forecast_basis": {
+            "observed_settled_attempts": totals["settled_attempts"],
+            "expected_remaining_attempts": 1,
+            "kind": "advisory_observed_average_not_guarantee",
+        },
+        "disclaimer": (
+            "Provider usage/cost figures are estimates until reconciled with "
+            "provider invoices; only durable local receipt entries are exact."
+        ),
+        "outside_control": {
+            "flat_rate_quota_calls": totals["flat_rate_quota_calls"],
+            "flat_rate_quota_tokens": totals["flat_rate_quota_tokens"],
+            "local_gpu_calls": totals["local_gpu_calls"],
+            "local_gpu_seconds": totals["local_gpu_seconds"],
+            "electricity_usd_est": totals["electricity_usd_est"],
+            "unreconciled_unknown_usd": totals["unknown_usd"],
+            "provider_invoice_variance": "unknown (requires provider invoice)",
+            "note": (
+                "Local GPU/electricity, flat-rate quotas, external/hosted product "
+                "calls outside Pedacito, provider discounts/invoices and separate "
+                "planning chats are outside this ledger's metered total."
+            ),
+        },
+        "exported_at": now if now is not None else time.time(),
     }
 
 
@@ -1914,16 +3382,112 @@ def export_receipt(
     source: BillingLedger | str | Path,
     *,
     output_path: str | Path | None = None,
+    now: float | None = None,
 ) -> dict[str, Any]:
     """Export a machine-readable JSON receipt from a :class:`BillingLedger` or file path."""
     if isinstance(source, BillingLedger):
-        return source.export_receipt(output_path=output_path)
+        return source.export_receipt(output_path=output_path, now=now)
     path = Path(source)
     state = json.loads(path.read_text(encoding="utf-8"))
-    receipt = _build_receipt_from_state(state)
+    receipt = _build_receipt_from_state(state, now=now)
     if output_path is not None:
         _atomic_write_json(Path(output_path), receipt)
     return receipt
+
+
+def reconcile_receipts(
+    *sources: BillingLedger | str | Path | dict[str, Any],
+    provider_total_usd: float | None = None,
+) -> dict[str, Any]:
+    """Reconcile multiple exports/ledgers into unique totals without double count."""
+    entries: dict[str, dict[str, Any]] = {}
+    settled_reservations: set[str] = set()
+    duplicates = 0
+    for source in sources:
+        if isinstance(source, BillingLedger):
+            receipt = source.export_receipt()
+        elif isinstance(source, (str, Path)):
+            receipt = json.loads(Path(source).read_text(encoding="utf-8"))
+        elif isinstance(source, dict):
+            receipt = source
+        else:
+            continue
+        for ent in receipt.get("entries") or ():
+            if not isinstance(ent, dict):
+                continue
+            eid = str(ent.get("entry_id") or "")
+            rid = str(ent.get("reservation_id") or "")
+            if eid and eid in entries:
+                duplicates += 1
+                continue
+            if rid and rid in settled_reservations and str(ent.get("status") or "") == "settled":
+                duplicates += 1
+                continue
+            if not eid:
+                eid = "ent_" + hashlib.sha256(
+                    json.dumps(ent, sort_keys=True, default=str).encode("utf-8")
+                ).hexdigest()[:16]
+            entries[eid] = dict(ent)
+            if rid and ent.get("status") == "settled":
+                settled_reservations.add(rid)
+    state = {"entries": list(entries.values()), "active_reservations": {}}
+    totals = BillingLedger._compute_totals(state)
+    provider_d = to_decimal(provider_total_usd)
+    variance = None
+    if provider_d is not None:
+        variance = float(_round_nano_usd(provider_d - _dec(totals["metered_api_usd"])))
+    return {
+        "unique_entries": len(entries),
+        "duplicates_skipped": duplicates,
+        "totals": totals,
+        "provider_total_usd": float(provider_d) if provider_d is not None else None,
+        "variance_usd": variance,
+        "reconciled": (abs(variance) < 1e-9) if variance is not None else None,
+    }
+
+
+reconcile_totals = reconcile_receipts
+
+
+def aggregate_ledgers(
+    sources: list[BillingLedger | str | Path],
+) -> dict[str, Any]:
+    """Aggregate totals across ledgers/roots/projects without double counting."""
+    return reconcile_receipts(*sources)
+
+
+def outside_control_summary(
+    source: BillingLedger | str | Path | dict[str, Any],
+    *,
+    external_product_calls_usd: float = 0.0,
+) -> dict[str, Any]:
+    """Report traffic/spend outside Pedacito's metered ledger control."""
+    if isinstance(source, BillingLedger):
+        receipt = source.export_receipt()
+    elif isinstance(source, (str, Path)):
+        receipt = json.loads(Path(source).read_text(encoding="utf-8"))
+    elif isinstance(source, dict):
+        receipt = source
+    else:
+        receipt = {}
+    totals = receipt.get("totals") or {}
+    ext = max(0.0, float(external_product_calls_usd or 0.0))
+    pedacito_usd = float(totals.get("metered_api_usd") or 0.0)
+    return {
+        "pedacito_metered_usd": pedacito_usd,
+        "external_product_calls_usd": ext,
+        "reconstructed_total_usd": round(pedacito_usd + ext, 9),
+        "outside_pedacito_control": {
+            "external_product_calls_usd": ext,
+            "local_gpu_calls": int(totals.get("local_gpu_calls") or 0),
+            "local_gpu_seconds": float(totals.get("local_gpu_seconds") or 0.0),
+            "electricity_usd_est": float(totals.get("electricity_usd_est") or 0.0),
+            "flat_rate_quota_calls": int(totals.get("flat_rate_quota_calls") or 0),
+            "unreconciled_unknown_usd": float(totals.get("unknown_usd") or 0.0),
+            "provider_invoice_or_discount_variance": "unknown (requires provider invoice)",
+            "separate_planning_chats_audit_future_work": "excluded",
+        },
+    }
 
 
 # ------------------------------------------------------- context binding
@@ -1937,6 +3501,13 @@ def create_task_ledger(
     budget_dir: str | Path | None = None,
     workspace_root: str | Path | None = None,
     ledger_path: str | Path | None = None,
+    project_id: str = "",
+    daily_limit_usd: float = 0.0,
+    daily_cap_usd: float | None = None,
+    max_reservation_usd: float | None = None,
+    max_liability_usd: float | None = None,
+    project_limits_usd: dict[str, float] | None = None,
+    clock=None,
 ) -> BillingLedger:
     """Create or reopen a durable :class:`BillingLedger` for a task or shared cap."""
     task_id = str(root_task_id or "").strip() or f"task_{uuid.uuid4().hex[:16]}"
@@ -1957,6 +3528,45 @@ def create_task_ledger(
         root_task_id=task_id,
         max_cost_usd=max_cost_usd,
         strict=strict,
+        project_id=project_id,
+        daily_limit_usd=daily_limit_usd,
+        daily_cap_usd=daily_cap_usd,
+        max_reservation_usd=max_reservation_usd,
+        max_liability_usd=max_liability_usd,
+        project_limits_usd=project_limits_usd,
+        clock=clock,
+    )
+
+
+def create_project_ledger(
+    project_id: str,
+    *,
+    max_cost_usd: float = 0.0,
+    strict: bool = False,
+    daily_limit_usd: float = 0.0,
+    max_reservation_usd: float | None = None,
+    budget_dir: str | Path | None = None,
+    workspace_root: str | Path | None = None,
+    ledger_path: str | Path | None = None,
+) -> BillingLedger:
+    """Create/reopen a durable ledger shared by all roots in one project."""
+    pid = str(project_id or "").strip() or "default"
+    safe_pid = re.sub(r"[^A-Za-z0-9_.-]+", "_", pid).strip("_") or "default"
+    if ledger_path is None:
+        if budget_dir is not None:
+            bdir = Path(budget_dir)
+        else:
+            from . import instance_paths
+            bdir = instance_paths.project_state_dir(Path(workspace_root or Path.cwd())) / "billing"
+        ledger_path = bdir / f"project_{safe_pid}.json"
+    return BillingLedger(
+        ledger_path,
+        root_task_id=f"project:{pid}",
+        max_cost_usd=max_cost_usd,
+        strict=strict,
+        project_id=pid,
+        daily_limit_usd=daily_limit_usd,
+        max_reservation_usd=max_reservation_usd,
     )
 
 
@@ -2021,6 +3631,14 @@ __all__ = [
     "BUDGET_MODE_STRICT",
     "BillingError",
     "BillingLedger",
+    "COUNT_ADVISORY",
+    "COUNT_ADVISORY_ESTIMATE",
+    "COUNT_DEFENSIBLE_UPPER_BOUND",
+    "COUNT_EXACT",
+    "COUNT_UNKNOWN",
+    "COUNT_UPPER_BOUND",
+    "MAX_LIABILITY_RESERVATION_USD",
+    "MICRO_USD",
     "PRICE_STATUS_EXPLICIT_ZERO",
     "PRICE_STATUS_KNOWN",
     "PRICE_STATUS_UNKNOWN",
@@ -2029,15 +3647,23 @@ __all__ = [
     "ResolvedRates",
     "SCHEMA_VERSION",
     "StrictBudgetRefusal",
+    "aggregate_ledgers",
     "bind_ledger",
     "compute_actual_cost",
+    "create_project_ledger",
     "create_task_ledger",
     "current_ledger",
     "estimate_local_electricity",
     "estimate_payload_tokens",
     "export_receipt",
+    "micro_to_usd",
+    "outside_control_summary",
     "quote_attempt",
+    "reconcile_receipts",
+    "reconcile_totals",
     "resolve_billing_mode",
     "resolve_rates",
+    "to_decimal",
+    "usd_to_micro",
     "use_ledger",
 ]
