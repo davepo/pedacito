@@ -212,26 +212,36 @@ class ContextManager:
         if not self.requirements:
             return
         from . import fold as _fold_mod
-        heads = (
-            _fold_mod.STATE_HEAD,
-            _fold_mod.EOCC_HANDOFF_HEAD,
-            getattr(_fold_mod, "SAC_STATE_HEAD", "STATE:\nSingle-action"),
-        )
+        state_head = _fold_mod.STATE_HEAD
+        eocc_head = _fold_mod.EOCC_HANDOFF_HEAD
+        sac_head = getattr(_fold_mod, "SAC_STATE_HEAD",
+                           "STATE:\nSingle-action")
         head = "REQUIREMENTS (preserved across compaction):"
         block = head + "\n" + "\n".join(f"- {r}" for r in self.requirements)
-        for msg in list(messages or ())[2:]:
+        tail = list(messages or ())[2:]
+        # Already present anywhere after the immutable prefix: never duplicate.
+        for msg in tail:
+            if isinstance(msg, dict) and isinstance(msg.get("content"), str) \
+                    and head in msg["content"]:
+                return
+        # Fold/EoCC state messages accept the block as trailing text.  The SAC
+        # state payload is JSON, so never append non-JSON text to it.
+        for msg in tail:
             if not isinstance(msg, dict):
                 continue
             content = msg.get("content")
-            if not isinstance(content, str) or head in content:
+            if not isinstance(content, str) or content.startswith(sac_head):
                 continue
-            if any(content.startswith(item) for item in heads):
+            if content.startswith(state_head) or content.startswith(eocc_head):
                 msg["content"] = content.rstrip() + "\n\n" + block
                 return
-        if len(messages) > 2 and isinstance(messages[-1], dict) \
-                and messages[-1].get("role") == "user" \
-                and isinstance(messages[-1].get("content"), str):
-            messages[-1]["content"] =                 messages[-1]["content"].rstrip() + "\n\n" + block
+        last = messages[-1] if messages else None
+        last_content = last.get("content") if isinstance(last, dict) else None
+        if (len(messages) > 2 and isinstance(last, dict)
+                and last.get("role") == "user"
+                and isinstance(last_content, str)
+                and not last_content.startswith(sac_head)):
+            last["content"] = last_content.rstrip() + "\n\n" + block
         else:
             messages.append({"role": "user", "content": block})
 
@@ -273,12 +283,13 @@ class ContextManager:
     ) -> dict[str, Any]:
         """Structured adaptive occupancy diagnostics for this conversation."""
         from . import adaptive_context
+        provided_window = kwargs.pop("context_window", None)
         window = int(getattr(self.cfg, "context_tokens", 0) or 0)
-        if window <= 0 and kwargs.get("context_window") is not None:
-            window = int(kwargs.pop("context_window"))
+        if provided_window is not None:
+            window = int(provided_window)
         diag = adaptive_context.assemble_adaptive_context(
             messages,
-            context_window=window or kwargs.pop("context_window", None),
+            context_window=window or None,
             cfg=self.cfg,
             task=task,
             tools=tools,

@@ -9,7 +9,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -730,3 +729,209 @@ def test_two_phase_and_interleaved_loop_compatibility(tmp_path):
     assert diag_il["occupancy"]["remaining_capacity"] >= 0
     assert diag_il["prefix"]["sha256"] == prefix_sha256(
         client_il.requests[0][0], tools=client_il.requests[0][1])
+
+
+# ---------------------------------------------------------------------------
+# 9. Repair findings: hosted detection, fixed model, occupancy kwargs,
+#    repeated-key normalization, SAC requirements, dropped kwargs/overrides
+# ---------------------------------------------------------------------------
+
+def test_hosted_provider_public_ip_offer_and_fixed_model_field():
+    # Known hosted providers are hosted even with no base_url/tier.
+    for provider in ("anthropic", "openai", "deepseek", "google", "gemini",
+                     "alibaba", "mistral", "xai", "openrouter", "azure",
+                     "bedrock", "vertex"):
+        cand = {"name": f"{provider}-profile",
+                "provider": provider,
+                "model": f"{provider}-model"}
+        assert ac._looks_hosted(cand) is True, provider
+        decision = ac.authorize_profile(cand, _cfg())
+        assert decision["hosted"] is True and decision["authorized"] is False
+        assert any("WP-9613" in r for r in decision["reasons"])
+    # Model-id/name forms without an explicit provider key.
+    assert ac._looks_hosted(
+        {"name": "work", "model": "deepseek/deepseek-chat"}) is True
+    assert ac._looks_hosted(
+        {"name": "anthropic-claude", "model": "claude-3"}) is True
+
+    # Public 172.2/172.200 addresses are hosted; RFC1918/loopback stay local.
+    for url in ("http://172.2.0.1:8080/v1", "http://172.200.0.1:8080/v1",
+                "https://8.8.8.8/v1"):
+        cand = {"name": "remote", "model": "local-looking-model",
+                "base_url": url}
+        assert ac._looks_hosted(cand) is True, url
+        assert ac.authorize_profile(cand, _cfg())["authorized"] is False
+    for url in ("http://127.0.0.1:8080/v1", "http://localhost:11434/v1",
+                "http://10.0.0.5:8080/v1", "http://172.16.0.5:8080/v1",
+                "http://172.31.255.1:8080/v1", "http://192.168.1.10:8080/v1"):
+        cand = {"name": "local", "model": "qwen3:14b", "base_url": url}
+        assert ac._looks_hosted(cand) is False, url
+
+    # select_stronger_local_profile NEVER returns hosted; offer marks it.
+    cfg = _cfg(model="local-a", hybrid_consent=True)
+    hosted = {"cloud": {"name": "cloud", "model": "cloud-600b",
+                        "provider": "openai", "model_params_b": 600,
+                        "score": 0.99}}
+    assert ac.select_stronger_local_profile(
+        cfg, current_model="local-a", candidates=hosted) is None
+    offer = ac.offer_stronger_profile(
+        cfg, current_model="local-a", candidates=hosted)
+    assert offer["available"] is True
+    assert offer["profile"]["hosted"] is True
+    assert offer["profile"]["local"] is False
+    assert offer["profile"]["requires_hybrid_consent"] is True
+    assert "hosted" in offer["reason"] and "consent" in offer["reason"]
+    assert "local profile" not in offer["reason"]
+    # With both, the local profile is selected and offered as local.
+    both = dict(hosted)
+    both["local-big"] = {"name": "local-big", "model": "local-32b",
+                         "base_url": "http://127.0.0.1:8080/v1",
+                         "model_params_b": 32, "score": 0.9}
+    picked = ac.select_stronger_local_profile(
+        cfg, current_model="local-a", candidates=both)
+    assert picked["name"] == "local-big" and picked["hosted"] is False
+    offer_both = ac.offer_stronger_profile(
+        cfg, current_model="local-a", candidates=both)
+    assert offer_both["profile"]["name"] == "local-big"
+    assert offer_both["profile"]["local"] is True
+
+    # Fixed-model must compare the actual model field, not a matching name.
+    fixed_cfg = _cfg(model="local-a", fixed_model="local-a")
+    masked = {"name": "local-a", "model": "other-model-32b",
+              "base_url": "http://127.0.0.1:8080/v1"}
+    decision = ac.authorize_profile(masked, fixed_cfg)
+    assert decision["authorized"] is False
+    assert decision["fixed_model"] is True
+    assert any("fixed model" in r for r in decision["reasons"])
+    assert ac.authorize_profile(
+        {"name": "renamed-profile", "model": "local-a",
+         "base_url": "http://127.0.0.1:8080/v1"}, fixed_cfg)["authorized"] is True
+
+
+def test_occupancy_context_window_override_sac_json_and_no_requirement_dup():
+    cfg = _cfg(context_tokens=8192)
+    manager = ContextManager(cfg)
+    msgs = _messages(turns=2)
+    diag = manager.occupancy(
+        msgs, context_window=16384, task="fix pricing.py")
+    assert diag["occupancy"]["context_window"] == 16384
+    assert diag["occupancy"]["feasible"] is True
+    # context_window is consumed even when cfg.context_tokens is non-zero.
+    diag2 = manager.occupancy(msgs, context_window=16384)
+    assert diag2["occupancy"]["context_window"] == 16384
+
+    # SAC state payload remains valid JSON; requirements live separately.
+    manager.set_requirements(["Preserve public API", "Stay local"])
+    sac_msgs = _messages(turns=8)
+    res = manager.compact(sac_msgs, mode="sac")
+    assert res.compacted and res.prefix_preserved
+    from pedacito import fold
+    sac_msgs_after = [m for m in sac_msgs[2:]
+                      if isinstance(m.get("content"), str)
+                      and m["content"].startswith(fold.SAC_STATE_HEAD)]
+    assert len(sac_msgs_after) == 1
+    payload = sac_msgs_after[0]["content"][len(fold.SAC_STATE_HEAD):].strip()
+    parsed = json.loads(payload)           # must remain valid JSON
+    assert isinstance(parsed, dict)
+    all_text = "\n".join(str(m.get("content") or "") for m in sac_msgs[2:])
+    assert "Preserve public API" in all_text and "Stay local" in all_text
+    head = "REQUIREMENTS (preserved across compaction):"
+    assert all_text.count(head) == 1
+    # Calling ensure again (or compacting again) never duplicates the block.
+    manager._ensure_requirements_block(sac_msgs)
+    assert "\n".join(str(m.get("content") or "")
+                     for m in sac_msgs[2:]).count(head) == 1
+
+    # Fold middle: requirements preserved once, never duplicated on repeat.
+    fold_msgs = _messages(turns=8)
+    res2 = manager.compact(fold_msgs, mode="fold_middle", keep_pairs=2)
+    assert res2.compacted
+    manager._ensure_requirements_block(fold_msgs)
+    text = "\n".join(str(m.get("content") or "") for m in fold_msgs[2:])
+    assert text.count(head) == 1
+    assert "Preserve public API" in text
+
+
+def test_repeated_evidence_normalized_keys_source_path_and_casing():
+    cfg = _cfg(adaptive_focus_evidence=10)
+    pool = [
+        {"source": "docs-alias", "path": "README.md", "tokens": 30,
+         "content_sha": "readme-sha", "text": "readme"},
+        {"source": "agent-guide", "path": "AGENTS.md", "tokens": 30,
+         "content_sha": "agents-sha", "text": "agents"},
+        {"source": "build", "path": "Makefile", "tokens": 30,
+         "content_sha": "make-sha", "text": "all:"},
+        {"source": "src/app.py", "path": "src/app.py", "tokens": 30,
+         "content_sha": "app-sha", "text": "app"},
+    ]
+    session = ac.AdaptiveContextSession(
+        cfg, task="update README.md AGENTS.md Makefile src/app.py",
+        evidence=pool)
+    first = session.assemble(_messages())
+    first_included = {e["source"] for e in first["evidence"]["included"]}
+    assert first_included == {"docs-alias", "agent-guide", "build", "src/app.py"}
+
+    # Same logical files again, with casing/./ variations and source != path.
+    variant_pool = [
+        {"source": "docs-alias", "path": "./readme.md", "tokens": 30,
+         "content_sha": "readme-sha", "text": "readme"},
+        {"source": "agent-guide", "path": "AGENTS.MD", "tokens": 30,
+         "content_sha": "agents-sha", "text": "agents"},
+        {"source": "build", "path": "./Makefile", "tokens": 30,
+         "content_sha": "make-sha", "text": "all:"},
+        {"source": "src/app.py", "path": "./SRC/App.PY", "tokens": 30,
+         "content_sha": "app-sha", "text": "app"},
+    ]
+    session.add_evidence(variant_pool)
+    second = session.assemble(_messages())
+    repeated = {e["source"] for e in second["evidence"]["repeated"]}
+    assert {"docs-alias", "agent-guide", "build", "src/app.py"} <= repeated
+    assert second["evidence"]["included"] == []
+
+    # Direct classify_evidence also normalizes seen keys (source != path).
+    classified = ac.classify_evidence(
+        [{"source": "alias", "path": "docs/Guide.MD", "content_sha": "g",
+          "tokens": 5}],
+        seen={("DOCS/GUIDE.md", "g")},
+    )
+    assert classified[0]["status"] == "repeated"
+
+
+def test_dropped_kwargs_and_override_preservation():
+    cfg = _cfg()
+    # conversation_tokens is forwarded from session.assemble.
+    session = ac.AdaptiveContextSession(cfg, task="fix pricing.py")
+    diag = session.assemble(_messages(), conversation_tokens=777)
+    assert diag["occupancy"]["conversation"] == 777
+    # tools_tokens is respected even when no tools schema is present.
+    plain = ac.assemble_adaptive_context(
+        _messages(), cfg=cfg, tools=None, tools_tokens=321)
+    assert plain["occupancy"]["tools"] == 321
+
+    # __init__ overrides survive observe_failure(..., overrides=...) merges.
+    capabilities = calibration.bounded_initial_checks(
+        cfg, card={"thinking_verified": True, "thinking_mode": "toggle"},
+        measurements={"thinking_on_ok": 1.0, "thinking_off_ok": 0.0})
+    init_session = ac.AdaptiveContextSession(
+        cfg, task="fix pricing.py", capabilities=capabilities,
+        overrides={"thinking_level": "off"})
+    merged = init_session.observe_failure(
+        "anchor_failure", "pricing.py mismatch",
+        overrides={"edit_method": "exact_anchor"})
+    assert merged["kind"] == "adapt_local"
+    assert merged["edit_method"]["method"] == "exact_anchor"
+    assert merged["reasoning"]["thinking_level"] == "off"
+    assert merged["reasoning"]["override"] is True
+    assert {"thinking_level", "edit_method"} <= set(merged["manual_overrides"])
+    assert init_session.overrides["thinking_level"] == "off"
+    assert init_session.overrides["edit_method"] == "exact_anchor"
+
+    # When overrides is omitted, __init__ overrides stay intact.
+    kept_session = ac.AdaptiveContextSession(
+        cfg, task="fix pricing.py", capabilities=capabilities,
+        overrides={"thinking_level": "off"})
+    kept = kept_session.observe_failure(
+        "anchor_failure", "pricing.py mismatch", overrides=None)
+    assert kept["reasoning"]["thinking_level"] == "off"
+    assert kept["reasoning"]["override"] is True
+    assert kept_session.overrides == {"thinking_level": "off"}

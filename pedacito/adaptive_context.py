@@ -383,28 +383,77 @@ def hosted_consent(cfg: Any = None, overrides: dict | None = None) -> bool:
     return False
 
 
+_KNOWN_HOSTED_PROVIDER_TOKENS = frozenset({
+    "anthropic", "openai", "deepseek", "google", "gemini", "alibaba",
+    "dashscope", "mistral", "xai", "grok", "openrouter", "azure", "bedrock",
+    "vertex", "cohere", "groq", "together", "fireworks", "perplexity",
+    "moonshot", "kimi", "zhipu", "siliconflow", "novita", "replicate",
+    "huggingface", "hf", "cloudflare", "watsonx", "databricks", "sambanova",
+})
+_HOSTED_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _provider_tokens(value: Any) -> set[str]:
+    text = _norm_str(value).lower()
+    if not text:
+        return set()
+    return {tok for tok in _HOSTED_TOKEN_SPLIT_RE.split(text) if tok}
+
+
+def _looks_hosted_provider(candidate: dict) -> bool:
+    """True when a provider/profile/model label names a known cloud API."""
+    for key in ("provider", "api", "provider_kind", "server_kind", "runtime",
+                "server", "name", "model", "active_profile"):
+        value = candidate.get(key)
+        if not value:
+            continue
+        tokens = _provider_tokens(value)
+        if tokens & _KNOWN_HOSTED_PROVIDER_TOKENS:
+            return True
+        # Also recognize vendor-prefixed ids such as "deepseek/deepseek-chat"
+        # or "openai:gpt-4o" even if the separator split produced extras.
+        head = _HOSTED_TOKEN_SPLIT_RE.split(_norm_str(value).lower())[0]
+        if head in _KNOWN_HOSTED_PROVIDER_TOKENS:
+            return True
+    return False
+
+
+def _endpoint_is_local_url(url: str) -> bool:
+    try:
+        from .config.endpoints import _endpoint_is_local
+        return bool(_endpoint_is_local(url))
+    except Exception:
+        pass
+    try:
+        from urllib.parse import urlparse
+        import ipaddress
+        host = (urlparse(url).hostname or "").lower()
+        if not host:
+            return False
+        if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0",
+                    "host.docker.internal") or host.endswith(".local"):
+            return True
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return bool(addr.is_loopback or addr.is_link_local or addr.is_private)
+    except Exception:
+        return False
+
+
 def _looks_hosted(candidate: dict) -> bool:
     tier = _norm_str(candidate.get("tier")).lower()
     if tier == "hosted" or candidate.get("hosted") is True:
         return True
     if candidate.get("local") is False:
         return True
-    url = _norm_str(candidate.get("base_url") or candidate.get("endpoint")).lower()
+    if _looks_hosted_provider(candidate):
+        return True
+    url = _norm_str(candidate.get("base_url") or candidate.get("endpoint"))
     if not url:
         return False
-    try:
-        from urllib.parse import urlparse
-        host = (urlparse(url).hostname or "").lower()
-    except Exception:
-        host = ""
-    if not host:
-        return False
-    if host in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal"):
-        return False
-    if host.startswith(("10.", "192.168.", "172.16.", "172.17.", "172.18.",
-                        "172.19.", "172.2", "172.30.", "172.31.")):
-        return False
-    return True
+    return not _endpoint_is_local_url(url)
 
 
 def authorize_profile(
@@ -433,7 +482,7 @@ def authorize_profile(
     hosted = _looks_hosted(cand)
     consent = hosted_consent(cfg, overrides)
     reasons: list[str] = []
-    if fixed and fixed_name and fixed_name not in (model, name):
+    if fixed and fixed_name and model != fixed_name:
         reasons.append(f"fixed model pinned to '{fixed_name}'; refusing '{model or name}'")
     if hosted and not consent:
         reasons.append(
@@ -556,18 +605,27 @@ def offer_stronger_profile(
         _looks_hosted(item[2]), -item[0], -item[1], item[2].get("index", 0)))
     chosen = dict(eligible[0][2])
     decision = authorize_profile(chosen, cfg, overrides=overrides)
+    hosted = bool(decision["hosted"])
+    reason = (
+        "stronger authorized hosted profile requires explicit WP-9613 "
+        "hybrid consent and explicit acceptance"
+        if hosted else
+        "stronger authorized local profile offered for explicit acceptance"
+    )
     return {
         "available": True,
         "profile": {
             "name": _norm_str(chosen.get("name")),
             "model": _norm_str(chosen.get("model") or chosen.get("name")),
-            "hosted": decision["hosted"],
-            "model_params_b": _profile_param_b(chosen),
+            "hosted": hosted,
+            "local": not hosted,
+            "requires_hybrid_consent": hosted,
             "requires_acceptance": True,
             "authorized": decision["authorized"],
+            "model_params_b": _profile_param_b(chosen),
         },
         "rejected": rejected,
-        "reason": "stronger authorized local profile offered for explicit acceptance",
+        "reason": reason,
     }
 
 
@@ -578,10 +636,17 @@ def select_stronger_local_profile(
     candidates: Any = None,
     overrides: dict | None = None,
 ) -> dict | None:
+    """Return a stronger authorized LOCAL profile, or None.
+
+    Hosted profiles are never returned here even under hybrid consent.
+    """
     offer = offer_stronger_profile(
         cfg, current_model=current_model, candidates=candidates,
         overrides=overrides)
-    return offer.get("profile") if offer.get("available") else None
+    profile = offer.get("profile") if offer.get("available") else None
+    if not isinstance(profile, dict) or profile.get("hosted"):
+        return None
+    return profile
 
 
 # ---------------------------------------------------------------------------
@@ -811,16 +876,22 @@ def classify_evidence(
 ) -> list[dict]:
     """Classify each evidence item as fresh/stale/repeated with reasons."""
     shas = {
-        _norm_str(k).replace("\\", "/").lstrip("./"): _norm_str(v)
+        _norm_evidence_location(k): _norm_str(v)
         for k, v in (current_content_shas or {}).items()
     }
     current_rev = _norm_revision(current_workspace_revision)
     if isinstance(seen, dict):
-        seen_keys = set(seen.keys())
+        raw_seen = list(seen.keys())
     elif isinstance(seen, (set, list, tuple)):
-        seen_keys = set(seen)
+        raw_seen = list(seen)
     else:
-        seen_keys = set()
+        raw_seen = []
+    seen_keys: set = set()
+    for item in raw_seen:
+        if isinstance(item, tuple) and len(item) >= 2:
+            seen_keys.add(_evidence_identity(None, item[0], item[1]))
+        else:
+            seen_keys.add(item)
     local_keys: set = set()
     out: list[dict] = []
     for idx, raw in enumerate(candidates or ()):
@@ -833,7 +904,8 @@ def classify_evidence(
         if not norm["valid"]:
             stale_reasons.append(norm["stale_reason"] or "marked invalid")
         path = norm["path"]
-        current_sha = shas.get(path)
+        current_sha = shas.get(_norm_evidence_location(path) or
+                               _norm_evidence_location(norm["source"]))
         if current_sha and norm["content_sha"] and current_sha != norm["content_sha"]:
             stale_reasons.append("content_sha changed")
         if current_rev and norm["workspace_revision"] \
@@ -841,8 +913,7 @@ def classify_evidence(
             stale_reasons.append("workspace_revision changed")
         identity = norm["content_sha"] or _sha256_text(norm["text"]) if (
             norm["content_sha"] or norm["text"]) else ""
-        key = (path or norm["source"].replace("\\", "/").lstrip("./").lower(),
-               identity)
+        key = _evidence_identity(norm["path"], norm["source"], identity)
         repeated_reason = ""
         if key in local_keys:
             repeated_reason = "duplicate evidence in current selection"
@@ -862,11 +933,24 @@ def classify_evidence(
     return out
 
 
+def _norm_evidence_location(value: Any) -> str:
+    """Canonical lowercase POSIX path/source used for evidence identity."""
+    text = _norm_str(value).replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    text = text.lstrip("/")
+    return text.lower()
+
+
+def _evidence_identity(path: Any, source: Any, identity: Any) -> tuple:
+    location = (_norm_evidence_location(path)
+                or _norm_evidence_location(source))
+    return (location, _norm_str(identity))
+
+
 def _seen_key(entry: dict) -> tuple:
-    return entry.get("identity") or (
-        _norm_str(entry.get("source")),
-        _norm_str(entry.get("content_sha")),
-    )
+    return entry.get("identity") or _evidence_identity(
+        entry.get("path"), entry.get("source"), entry.get("content_sha"))
 
 
 # ---------------------------------------------------------------------------
@@ -936,15 +1020,14 @@ def assemble_adaptive_context(
     if conversation_tokens is not None:
         conv_est = max(0, int(conversation_tokens))
     tool_est = 0
-    if tools is not None:
-        if tools_tokens is not None:
-            tool_est = max(0, int(tools_tokens))
-        else:
-            try:
-                tool_est = _estimate_text_tokens(
-                    json.dumps(tools, sort_keys=True, default=str), token_estimator)
-            except Exception:
-                tool_est = 0
+    if tools_tokens is not None:
+        tool_est = max(0, int(tools_tokens))
+    elif tools is not None:
+        try:
+            tool_est = _estimate_text_tokens(
+                json.dumps(tools, sort_keys=True, default=str), token_estimator)
+        except Exception:
+            tool_est = 0
     gen = generation_reserve
     if gen is None:
         gen = max(256, int(
@@ -1745,6 +1828,7 @@ class AdaptiveContextSession:
                 current_workspace_revision
                 if current_workspace_revision is not None
                 else self.workspace_revision),
+            conversation_tokens=conversation_tokens,
             generation_reserve=generation_reserve,
             tool_result_reserve=tool_result_reserve,
             measured_tokens=measured_tokens,
@@ -1764,18 +1848,24 @@ class AdaptiveContextSession:
         # repeated evidence; only fresh included items are recorded.
         for item in diag["evidence"]["included"]:
             source = _norm_str(item.get("source") or item.get("path"))
+            item_path = _norm_str(item.get("path") or item.get("source"))
+            target_loc = (_norm_evidence_location(item_path)
+                          or _norm_evidence_location(source))
             sha = _norm_str(item.get("content_sha"))
             if not sha:
-                # derive from pool text if available
+                # derive from pool text if available (match normalized path or
+                # source so source != path still resolves consistently).
                 for cand in self._active_evidence():
-                    if _norm_str(cand.get("source") or cand.get("path")) == source:
+                    cand_loc = (_norm_evidence_location(cand.get("path"))
+                                or _norm_evidence_location(cand.get("source")))
+                    if cand_loc == target_loc:
                         text = _evidence_text(cand)
                         sha = _norm_str(cand.get("content_sha")) or (
                             _sha256_text(text) if text else "")
                         break
             if self.focused:
                 self.expanded_sources.add(source)
-            key = (source.replace("\\", "/").lstrip("./").lower(), sha)
+            key = _evidence_identity(item_path, source, sha)
             self.seen_evidence[key] = {"source": source, "sha": sha}
         self.last_diagnostics = diag
         return diag
@@ -1880,7 +1970,8 @@ class AdaptiveContextSession:
         if edit_capability is not None:
             self.edit_capability = edit_capability
         if overrides is not None:
-            self.overrides = resolve_adaptive_overrides(self.cfg, overrides)
+            merged_explicit = resolve_adaptive_overrides(self.cfg, overrides)
+            self.overrides = {**self.overrides, **merged_explicit}
         self.repair_attempts += 1
         self.failure_count += 1
         failure_targets = self._targets_from(targets, detail)
@@ -1891,7 +1982,7 @@ class AdaptiveContextSession:
             self.focused = False
             self.phase = "expanded"
             manual_ov = dict(resolve_adaptive_overrides(self.cfg, overrides))
-            merged_ov = {**self.overrides, **manual_ov}
+            merged_ov = {**manual_ov, **self.overrides}
             prof = task_profile(self.task)
             baseline = _norm_str(
                 merged_ov.get("baseline_edit_method")
@@ -1956,7 +2047,7 @@ class AdaptiveContextSession:
                 cands = getattr(self.cfg, "profiles", None)
         offer = offer_stronger_profile(
             self.cfg, current_model=model, candidates=cands,
-            overrides={**self.overrides, **(overrides or {})},
+            overrides=self.overrides,
         )
         if offer.get("available"):
             action = {
