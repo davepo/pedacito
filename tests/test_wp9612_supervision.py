@@ -15,13 +15,15 @@ local counter and the clock is injected, so every run is deterministic.
 
 from __future__ import annotations
 
+import json
+import stat
 from pathlib import Path
 
 import pytest
 
+from pedacito import supervision
 from pedacito.supervision import (
     Event,
-    IngestResult,
     RecoveryReport,
     SupervisionEngine,
     TimerSpec,
@@ -237,9 +239,14 @@ def test_compact_wake_state_and_history_retrieval(tmp_path):
     ])
     wake = decide.calls[0]
     compact = wake.to_compact_dict()
-    assert set(compact) == {"wake_id", "generated_at", "task", "obligations",
-                            "changed_evidence", "relevant_failures", "history_ref"}
+    assert set(compact) == {"wake_id", "generated_at", "task", "constraints",
+                            "obligations", "changed_evidence", "relevant_failures",
+                            "history_ref"}
     assert compact["task"] == "test campaign"
+    # Stable fields serialize before volatile ones (prefix-cache friendly).
+    assert list(compact) == ["task", "constraints", "obligations", "history_ref",
+                             "wake_id", "generated_at", "relevant_failures",
+                             "changed_evidence"]
     assert compact["relevant_failures"][0]["summary"] == "CI lint: failure"
     evidence_payload = compact["changed_evidence"][-1]["payload"]
     assert len(evidence_payload["log"]) <= 161  # bounded, not the full log
@@ -291,20 +298,23 @@ def _run_short(tmp_path: Path) -> tuple[SupervisionEngine, DecisionCounter]:
                                clock=clock, task="short run",
                                cost_per_token=COST_PER_TOKEN)
     for minute in range(11):  # a short 10-minute window
-        engine.ingest(Event("ci_status", {"check": "lint", "status": "pending"}))
+        engine.ingest(Event("ci_status", {"check": "lint", "status": "pending"},
+                               event_id=f"poll-{minute}"))
         engine.tick(now=float(minute * 60))
-    engine.ingest(Event("dependency", {"name": "pkg", "version": "1.1"}))
-    engine.ingest(Event("worker_result", {"agent": "w1", "result": "ok",
-                                          "event_id": "wr-1"}))
-    engine.ingest(Event("worker_result", {"agent": "w1", "result": "ok",
-                                          "event_id": "wr-1"}))  # duplicate
+    engine.ingest(Event("dependency", {"name": "pkg", "version": "1.1"},
+                        event_id="dep-short"))
+    engine.ingest(Event("worker_result", {"agent": "w1", "result": "ok"},
+                        event_id="wr-1"))
+    engine.ingest(Event("worker_result", {"agent": "w1", "result": "ok"},
+                        event_id="wr-1"))  # duplicate delivery
     return engine, decide
 
 
 def _run_workday(tmp_path: Path) -> tuple[SupervisionEngine, DecisionCounter,
-                                          RecoveryReport, list[Event]]:
-    """Eight hours of routine polling plus four actionable transitions, with a
-    restart (forced cache loss) halfway through and a full event replay."""
+                                          RecoveryReport, list[dict]]:
+    """Eight hours of routine polling plus actionable transitions, with a
+    restart and a forced cache loss on the *active* engine, then a full event
+    replay (every event carries an explicit event_id, as real sources do)."""
     clock = FakeClock(0.0)
     decide = DecisionCounter(outcome="defer")
     kwargs = dict(task="workday run", cost_per_token=COST_PER_TOKEN, clock=clock)
@@ -314,29 +324,34 @@ def _run_workday(tmp_path: Path) -> tuple[SupervisionEngine, DecisionCounter,
     events: list[Event] = []
     for minute in range(481):  # 8 hours, polled every minute
         clock.advance(60.0)
-        poll = Event("ci_status", {"check": "lint", "status": "pending"})
+        poll = Event("ci_status", {"check": "lint", "status": "pending"},
+                     event_id=f"poll-{minute}")
         engine.ingest(poll)
         events.append(poll)
         engine.tick(now=float(minute * 60))
 
         if minute == 30:
-            dep = Event("dependency", {"name": "pkg", "version": "1.1"})
+            dep = Event("dependency", {"name": "pkg", "version": "1.1"},
+                        event_id="dep-30")
             engine.ingest(dep)
             events.append(dep)
         if minute == 90:
-            wr = Event("worker_result", {"agent": "w1", "result": "ok"})
+            wr = Event("worker_result", {"agent": "w1", "result": "ok"},
+                       event_id="wr-90")
             engine.ingest(wr)
             events.append(wr)
         if minute == 150:
-            ci = Event("ci_status", {"check": "lint", "status": "failure"})
+            ci = Event("ci_status", {"check": "lint", "status": "failure"},
+                       event_id="ci-150")
             engine.ingest(ci)
             events.append(ci)
 
-    # Interruption + restart mid-run: cold cache, persisted obligations.
-    engine.drop_cache()
+    # Interruption + restart mid-run: persisted obligations, and the forced
+    # cache loss acts on the engine that is actually active afterwards.
     wakes_before_restart = len(engine.wake_log())
     engine_b = SupervisionEngine(state_dir=tmp_path / "workday", decide=decide,
                                  **kwargs)
+    engine_b.drop_cache()
     report = engine_b.recover()
 
     # Replay the entire pre-restart stream: every event must deduplicate.
@@ -344,8 +359,10 @@ def _run_workday(tmp_path: Path) -> tuple[SupervisionEngine, DecisionCounter,
     assert replay.wakes == 0
 
     # Back to work: two more transitions after the restart.
-    engine_b.ingest(Event("dependency", {"name": "pkg", "version": "1.2"}))
-    engine_b.ingest(Event("ci_status", {"check": "lint", "status": "success"}))
+    engine_b.ingest(Event("dependency", {"name": "pkg", "version": "1.2"},
+                          event_id="dep-480"))
+    engine_b.ingest(Event("ci_status", {"check": "lint", "status": "success"},
+                          event_id="ci-480"))
     post_restart_wakes = engine_b.wake_log()[wakes_before_restart:]
     return engine_b, decide, report, post_restart_wakes
 
@@ -375,16 +392,294 @@ def test_short_vs_workday_forced_cache_loss_metrics(tmp_path):
     assert report.lost_obligations == 0
     assert report.rearmed == len(report.pending) >= 1
 
-    # --- Proof 4 metrics: forced cache loss mid-run, tokens per wake, cost.
+    # --- Proof 4 metrics: input tokens per wake, cache reuse, forced loss, cost.
+    short_per_wake = short_metrics["input_tokens_per_wake"]
+    workday_per_wake = workday_metrics["input_tokens_per_wake"]
+    assert short_per_wake == [w["input_tokens"] for w in short_engine.wake_log()]
+    assert workday_per_wake == [w["input_tokens"] for w in workday_engine.wake_log()]
+    assert len(short_per_wake) == 2 and len(workday_per_wake) == 5
+    # Wakes stay compact in both runs (< 1000 estimated tokens each).
+    assert all(tokens < 1000 for tokens in short_per_wake + workday_per_wake)
+    # Cache reuse on the stable prefix while the cache is warm...
+    assert workday_engine.wake_log()[1]["cached_tokens"] > 0
+    assert short_engine.wake_log()[1]["cached_tokens"] > 0
+    # ...and forced cache loss bills the next wake in full.
     assert len(post_restart_wakes) == 2
     assert post_restart_wakes[0]["cached_tokens"] == 0  # cold cache after restart
 
-    cost = workday_metrics["estimated_cost"]
-    assert cost == pytest.approx(
+    short_cost = short_metrics["estimated_cost"]
+    workday_cost = workday_metrics["estimated_cost"]
+    assert workday_cost == pytest.approx(
         workday_metrics["new_tokens_total"] * COST_PER_TOKEN
     )
-    assert 0 < cost < 1.50  # simulated liability stays far under the cap
+    assert 0 < short_cost < workday_cost < 1.50  # under the liability cap
 
     # Full history stays retrievable and includes the deduplicated replays.
     assert workday_metrics["events_deduplicated"] >= len(report.pending)
     assert workday_engine.history(include_duplicates=False)
+
+
+# --------------------------------------------------------------------------- #
+# Repair 1 regression: CRITICAL #1 — resolved obligation reopens on new evidence
+# --------------------------------------------------------------------------- #
+def test_resolved_obligation_reopens_on_new_actionable_evidence(tmp_path):
+    outcomes = iter(["resolved", "defer"])
+
+    def decide(wake):
+        return {"outcome": next(outcomes)}
+
+    engine = make_engine(tmp_path, decide=decide)
+    engine.ingest(Event("dependency", {"name": "pkg", "version": "1.0"}))
+    assert engine.metrics()["obligations_resolved"] == 1
+    assert engine.pending_obligations() == []
+
+    # New actionable evidence for the SAME scope must reopen the obligation.
+    engine.ingest(Event("dependency", {"name": "pkg", "version": "2.0"}))
+    pending = engine.pending_obligations()
+    assert len(pending) == 1
+    assert pending[0].status == "pending"
+    assert engine.metrics()["obligations_resolved"] == 0
+
+    # And it stays pending across a restart (defer keeps it pending).
+    engine_b = make_engine(tmp_path, decide=DecisionCounter(outcome="defer"))
+    report = engine_b.recover()
+    assert report.lost_obligations == 0
+    assert len(report.pending) == 1
+
+
+# --------------------------------------------------------------------------- #
+# Repair 1 regression: CRITICAL #2 — crash mid-wake loses no obligation
+# --------------------------------------------------------------------------- #
+class _SimulatedCrash(BaseException):
+    """Not an Exception subclass: mimics KeyboardInterrupt / hard crash."""
+
+
+def test_crash_mid_wake_preserves_pending_obligations(tmp_path):
+    def crash(wake):
+        raise _SimulatedCrash
+
+    engine = make_engine(tmp_path, decide=crash)
+    with pytest.raises(_SimulatedCrash):
+        engine.ingest([
+            Event("worker_result", {"agent": "w1", "result": "ok"}),
+            Event("ci_status", {"check": "lint", "status": "failure"}),
+        ])
+
+    # Write-ahead checkpoint: the state file already exists with the ingested
+    # events and pending obligations BEFORE the model was invoked.
+    state_file = tmp_path / "state" / "supervision_state.json"
+    assert state_file.exists()
+
+    engine_b = make_engine(tmp_path, decide=DecisionCounter(outcome="defer"))
+    report = engine_b.recover()
+    assert report.status == "ok"
+    assert report.lost_obligations == 0
+    assert report.rearmed == 2  # both obligations were persisted pre-crash
+    assert len(engine_b.pending_obligations()) == 2
+    assert len(engine_b.history()) == 2
+
+
+# --------------------------------------------------------------------------- #
+# Repair 1 regression: HIGH #3 — unsafe persistence (symlinks, perms, temp)
+# --------------------------------------------------------------------------- #
+def test_save_refuses_symlinked_state_dir(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        SupervisionEngine(state_dir=link, decide=DecisionCounter())
+
+
+def test_save_refuses_symlinked_state_file(tmp_path):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_text("{}", encoding="utf-8")
+    (state_dir / "supervision_state.json").symlink_to(elsewhere)
+    with pytest.raises(ValueError, match="symlink"):
+        SupervisionEngine(state_dir=state_dir, decide=DecisionCounter())
+
+
+def test_state_file_is_private_and_temp_is_unique(tmp_path):
+    engine = make_engine(tmp_path, decide=DecisionCounter())
+    engine.ingest(Event("worker_result", {"agent": "w1", "result": "ok"}))
+    state_file = tmp_path / "state" / "supervision_state.json"
+    mode = stat.S_IMODE(state_file.stat().st_mode)
+    assert mode == 0o600  # private: no group/other access
+    # No leftover temp files in the state dir (unique PID/UUID temps cleaned up).
+    leftovers = [p.name for p in (tmp_path / "state").iterdir()
+                 if p.name != "supervision_state.json"]
+    assert leftovers == []
+
+
+# --------------------------------------------------------------------------- #
+# Repair 1 regression: HIGH #4 — corrupt state file must not crash startup
+# --------------------------------------------------------------------------- #
+def test_corrupt_state_file_is_quarantined_not_fatal(tmp_path):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "supervision_state.json").write_text(
+        '{"version": 1, "obligations": [truncated', encoding="utf-8"
+    )
+    engine = SupervisionEngine(state_dir=state_dir, decide=DecisionCounter())
+    report = engine.recover()
+    assert report.status == "degraded"
+    assert "quarantined" in report.note
+    # The corrupt file was moved aside, not left in place.
+    assert not (state_dir / "supervision_state.json").exists()
+    quarantined = list(state_dir.glob("supervision_state.corrupt.*.json"))
+    assert len(quarantined) == 1
+    # Startup continues and the engine is usable.
+    engine.ingest(Event("worker_result", {"agent": "w1", "result": "ok"}))
+    assert engine.metrics()["model_calls"] == 1
+
+
+def test_bad_schema_state_is_quarantined_not_fatal(tmp_path):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    (state_dir / "supervision_state.json").write_text(
+        json.dumps({"version": 1, "obligations": "not-a-list"}), encoding="utf-8"
+    )
+    engine = SupervisionEngine(state_dir=state_dir, decide=DecisionCounter())
+    report = engine.recover()
+    assert report.status == "degraded"
+    assert report.obligations_total == 0
+    assert len(list(state_dir.glob("supervision_state.corrupt.*.json"))) == 1
+
+
+# --------------------------------------------------------------------------- #
+# Repair 1 regression: HIGH #5 — no permanent fingerprint blacklist
+# --------------------------------------------------------------------------- #
+def test_ci_failure_success_failure_wakes_each_transition(tmp_path):
+    decide = DecisionCounter()
+    engine = make_engine(tmp_path, decide=decide)
+    statuses = ["pending", "failure", "success", "failure"]
+    for status in statuses:
+        engine.ingest(Event("ci_status", {"check": "lint", "status": status}))
+    # pending (baseline) + failure + success + failure-regression = 3 wakes.
+    assert len(decide.calls) == 3
+
+
+def test_dependency_revert_wakes_each_transition(tmp_path):
+    decide = DecisionCounter()
+    engine = make_engine(tmp_path, decide=decide)
+    for version in ["1.0", "1.1", "1.0"]:  # revert must wake again
+        engine.ingest(Event("dependency", {"name": "pkg", "version": version}))
+    assert len(decide.calls) == 3
+
+
+# --------------------------------------------------------------------------- #
+# Repair 1 regression: HIGH #6 — dependency version key consistency
+# --------------------------------------------------------------------------- #
+def test_dependency_metadata_only_change_does_not_wake(tmp_path):
+    decide = DecisionCounter()
+    engine = make_engine(tmp_path, decide=decide)
+    engine.ingest(Event("dependency", {"name": "pkg", "version": "1.0",
+                                       "source": "registry"}))
+    assert len(decide.calls) == 1
+    # Same version, new metadata => consecutive-state duplicate, no wake.
+    engine.ingest(Event("dependency", {"name": "pkg", "version": "1.0",
+                                       "source": "mirror"}))
+    assert len(decide.calls) == 1
+    # A real version change wakes and reports [old, new] versions.
+    engine.ingest(Event("dependency", {"name": "pkg", "version": "1.1",
+                                       "source": "mirror"}))
+    assert len(decide.calls) == 2
+    changed = decide.calls[1].changed_evidence[-1]["changed"]
+    assert changed == {"version": ["1.0", "1.1"]}
+
+
+# --------------------------------------------------------------------------- #
+# Repair 1 regression: HIGH #7 — compact wake bounding & determinism
+# --------------------------------------------------------------------------- #
+def test_compact_payload_recursively_bounded_and_deterministic():
+    deep = {"level3": {"level4": {"level5": {"leaf": "x" * 5000}}}}
+    payload_a = {"z": 1, "a": deep, "m": list(range(100)), "s": "y" * 5000}
+    payload_b = {"a": deep, "m": list(range(100)), "s": "y" * 5000, "z": 1}
+    compact_a = supervision._compact_payload(payload_a)
+    compact_b = supervision._compact_payload(payload_b)
+    assert compact_a == compact_b  # insertion order does not leak out
+    assert list(compact_a) == sorted(compact_a)  # keys sorted before slicing
+    assert len(compact_a["s"]) <= 161
+    assert len(compact_a["m"]) <= supervision._MAX_PAYLOAD_ITEMS + 1
+    # Deep nesting is cut off, not carried whole.
+    leaf_text = json.dumps(compact_a["a"])
+    assert "x" * 5000 not in leaf_text
+    assert len(leaf_text) < 2000
+
+
+def test_wake_obligations_deduplicated_and_byte_bounded(tmp_path):
+    decide = DecisionCounter()
+    engine = make_engine(tmp_path, decide=decide)
+    # Two actionable events in one batch hitting the SAME obligation scope.
+    events = [
+        Event("worker_result", {"agent": "w1", "result": "ok"}),
+        Event("worker_result", {"agent": "w1", "result": "done"}),
+    ]
+    result = engine.ingest(events)
+    assert result.wakes == 1
+    wake = decide.calls[0]
+    ids = [o["id"] for o in wake.obligations]
+    assert len(ids) == len(set(ids)) == 1  # no duplicate obligation entries
+
+    # Many fat evidence items in one wake: the total byte budget bounds the
+    # compact state even before per-payload truncation kicks in.
+    decide2 = DecisionCounter()
+    engine2 = make_engine(tmp_path, decide=decide2)
+    fat = [
+        Event("alert", {"key": f"k{i}", "blob": "z" * 5000,
+                        "extra": list(range(50))})
+        for i in range(10)
+    ]
+    engine2.ingest(fat)
+    compact = json.dumps(decide2.calls[0].to_compact_dict(), default=str)
+    assert len(compact) <= supervision._MAX_WAKE_BYTES + 2048
+
+
+# --------------------------------------------------------------------------- #
+# Repair 1 regression: MEDIUM #8 — metrics layout + prefix-cache reuse
+# --------------------------------------------------------------------------- #
+def test_metrics_expose_input_tokens_per_wake(tmp_path):
+    engine = make_engine(tmp_path, decide=DecisionCounter())
+    engine.ingest(Event("worker_result", {"agent": "w1", "result": "ok"}))
+    engine.ingest(Event("worker_result", {"agent": "w2", "result": "ok"}))
+    metrics = engine.metrics()
+    assert "input_tokens_per_wake" in metrics
+    assert metrics["input_tokens_per_wake"] == [
+        w["input_tokens"] for w in engine.wake_log()
+    ]
+    assert len(metrics["input_tokens_per_wake"]) == 2
+    # Stable-prefix layout: the second wake reuses the task/constraints prefix.
+    assert engine.wake_log()[1]["cached_tokens"] > 0
+
+
+# --------------------------------------------------------------------------- #
+# Repair 1 regression: LOW #10 — rearmed bookkeeping + explicit now pass-through
+# --------------------------------------------------------------------------- #
+def test_recover_rearmed_excludes_lost_obligations(tmp_path):
+    engine = make_engine(tmp_path, decide=DecisionCounter(outcome="defer"))
+    engine.ingest(Event("worker_result", {"agent": "w1", "result": "ok"}))
+    # Simulate ledger loss for the pending obligation's evidence.
+    obligation = engine.pending_obligations()[0]
+    engine._seen.pop(f"fp:{obligation.last_fingerprint}", None)
+    engine._seen.pop(obligation.last_fingerprint, None)
+    report = engine.recover()
+    assert report.lost_obligations == 1
+    assert report.rearmed == 0  # max(0, pending - lost)
+    assert report.status == "degraded"
+
+
+def test_tick_and_ingest_honor_explicit_now(tmp_path):
+    engine = make_engine(tmp_path, decide=DecisionCounter(outcome="ack"))
+    engine.register_timer(TimerSpec("review", 60, "review", actionable=True))
+    result = engine.tick(now=5000.0)
+    assert result.wakes == 1
+    # The wake and the recorded event both honor the explicit `now`.
+    assert engine.wake_log()[0]["at"] == 5000.0
+    timer_rows = engine.history(kind="timer", include_duplicates=False)
+    assert timer_rows[-1]["at"] == 5000.0
+    # ingest() also accepts an explicit now.
+    engine.ingest(Event("worker_result", {"agent": "w9", "result": "ok"}),
+                  now=7777.0)
+    assert engine.wake_log()[-1]["at"] == 7777.0
