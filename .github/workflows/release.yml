@@ -198,9 +198,10 @@ jobs:
           set -euo pipefail
           git fetch --quiet origin "refs/tags/${TAG}:refs/tags/${TAG}"
           COMMIT="$(git rev-list -n1 "${TAG}")"
-          RUN_ID="$(gh run list --workflow release.yml --event push --limit 100 \
-            --json databaseId,headSha \
-            --jq "[.[] | select(.headSha == \"${COMMIT}\")][0].databaseId // empty")"
+          RUN_ID="$(gh run list --workflow release.yml --event push \
+            --status success --limit 100 \
+            --json databaseId,headSha,conclusion \
+            --jq "[.[] | select(.headSha == \"${COMMIT}\" and .conclusion == \"success\")][0].databaseId // empty")"
           if [ -z "${RUN_ID}" ]; then
             echo "no verified build run found for tag ${TAG} (commit ${COMMIT})" >&2
             exit 1
@@ -286,13 +287,22 @@ jobs:
           pathlib.Path("release_notes.md").write_text(notes, encoding="utf-8")
           PY
           python - <<'PY' > release_files.txt
-          import json, pathlib
+          import json, pathlib, sys
 
           manifest = json.loads(
               pathlib.Path("dist/artifact-manifest.json").read_text(
                   encoding="utf-8"))
-          for artifact in manifest["artifacts"]:
-              print(pathlib.Path(artifact["name"]).name)
+          artifacts = manifest.get("artifacts") or []
+          if not artifacts:
+              sys.exit("manifest lists no artifacts; refusing to publish")
+          paths = [
+              f"dist/{pathlib.Path(artifact['name']).name}"
+              for artifact in artifacts
+          ]
+          if "dist/artifact-manifest.json" not in paths:
+              paths.append("dist/artifact-manifest.json")
+          for path in paths:
+              print(path)
           PY
           mapfile -t RELEASE_FILES < release_files.txt
           if [ "${#RELEASE_FILES[@]}" -eq 0 ]; then
