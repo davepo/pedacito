@@ -137,7 +137,7 @@ def _campaign_verdicts(journal):
     return payload, {row["wp_id"]: row for row in payload["work_packages"]}
 
 
-def _campaign_wp_rows(journal) -> list[dict]:
+def _campaign_wp_rows(journal, verdicts=None) -> list[dict]:
     plan = journal.plan
     ordered: list[str] = []
     titles: dict[str, str] = {}
@@ -146,7 +146,8 @@ def _campaign_wp_rows(journal) -> list[dict]:
         titles = {wp.wp_id: wp.title for wp in plan.work_packages}
     rows: list[dict] = []
     seen: set[str] = set()
-    _, verdicts = _campaign_verdicts(journal)
+    if verdicts is None:
+        _, verdicts = _campaign_verdicts(journal)
     for wid in [*ordered, *sorted(journal.wp_records)]:
         if wid in seen:
             continue
@@ -298,10 +299,13 @@ def _campaign_print_status(journal) -> None:
           f"{int(ledger.get('tokens_out') or 0)}")
 
 
-def _campaign_handoff_report(journal):
+def _campaign_handoff_report(journal, verdict_payload=None):
     from ..campaign_journal import HandoffReport
     plan = journal.plan
-    rows = _campaign_wp_rows(journal)
+    if verdict_payload is None:
+        verdict_payload = _campaign_verdicts(journal)[0]
+    rows = _campaign_wp_rows(journal, {
+        r["wp_id"]: r for r in verdict_payload["work_packages"]})
     statuses = {row["wp_id"]: row["status"] for row in rows}
     checkpoints = [row["checkpoint_id"] for row in rows if row["checkpoint_id"]]
     caveats: list[str] = []
@@ -321,7 +325,6 @@ def _campaign_handoff_report(journal):
             from ..campaign_journal import current_git_branch
             branch = current_git_branch(journal.project_root)
     from ..campaign_cockpit import canonical_campaign_status
-    verdict_payload = _campaign_verdicts(journal)[0]
     return HandoffReport(
         campaign_id=journal.campaign_id,
         branch=branch,
@@ -413,7 +416,8 @@ def _campaign_make_alert_callback(channels_spec, cfg, journal):
             if summary.get("ok"):
                 _campaign_notify(channels_spec, cfg, "campaign_completed", {
                     "campaign_id": journal.campaign_id,
-                    "status": str(summary.get("status") or "done"),
+                    "status": "verified_at_dispatch",
+                    "reason": "Acceptance checks passed at dispatch; final status follows delivery.",
                     "applied": len(summary.get("applied") or ()),
                     "failed": len(summary.get("failed") or ()),
                     "blocked": len(summary.get("blocked") or ()),
@@ -797,6 +801,9 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
     alert_cb = _campaign_make_alert_callback(channels, cfg, journal)
 
     def event_cb(name: str, wp, data=None) -> None:
+        if name == "campaign_end":
+            # Both run and resume finalize here after elapsed time is charged.
+            return
         journal_events(name, wp, data)
         if alert_cb is not None:
             alert_cb(name, wp, data)
@@ -831,6 +838,11 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
         print(f"campaign: completion verdict store error: {store_error}",
               file=sys.stderr)
     else:
+        # A prior completion belongs to an earlier execution. In particular,
+        # resume may skip every WP and therefore emit no wp_start event.
+        if journal.status == "completed":
+            journal.status = "running"
+            journal.save()
         with _run_stdout:
             index = load_or_build_index(root, cfg)
             wp_executor = build_agent_wp_executor(cfg, index=index)
@@ -879,24 +891,22 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
                   or (journal.status == "paused"
                       and not budget.exceeded
                       and not (summary or {}).get("budget")))
-    align_run_with_verdict(summary, journal, verdict_payload,
-                           paused=paused)
+    if alert_cb is not None and not paused:
+        # Dispatch only for a canonical pass (or a budget alert). The
+        # transport itself may modify files, so never reuse its input as the
+        # returned verdict or publish a completed journal before it returns.
+        try:
+            alert_cb("campaign_end", None, {
+                **summary, "ok": verdict_payload["verified"]})
+        except Exception:  # noqa: BLE001
+            pass
+        verdict_payload, _verdict_rows = _campaign_verdicts(journal)
+    align_run_with_verdict(summary, journal, verdict_payload, paused=paused)
     try:
         journal.save()
     except Exception:  # noqa: BLE001 - reporting follows either way
         pass
-    if resume:
-        # Emit only after canonical verdict alignment (and never persist a
-        # temporary completed status before it is justified).
-        try:
-            event_cb("campaign_end", None, summary)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            journal.save()
-        except Exception:  # noqa: BLE001
-            pass
-    report = _campaign_handoff_report(journal)
+    report = _campaign_handoff_report(journal, verdict_payload)
     gates_enabled = gate_hook is not None
     if _campaign_json_out(args):
         payload = {

@@ -249,9 +249,20 @@ class CampaignPlan:
     created_at: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
     thinking_policy: dict[str, Any] = field(default_factory=dict)
+    approved_commands: tuple[tuple[str, str], ...] = ()
+
+    def acceptance_commands(self) -> dict[str, str]:
+        # Old journals have no separate approval record. Freeze their plan
+        # before handing any mutable WP to an executor.
+        if self.approved_commands:
+            return dict(self.approved_commands)
+        return {w.wp_id: (str(w.test_command or "").strip()
+                          if (w.micro_facts or {}).get("_test_command_explicit")
+                          else "") for w in self.work_packages}
 
     def approve(self) -> "CampaignPlan":
         """Approve this plan (mirrors :func:`approve_plan`)."""
+        self.approved_commands = tuple(self.acceptance_commands().items())
         self.approved = True
         return self
 
@@ -263,6 +274,7 @@ class CampaignPlan:
             "is_git": bool(self.is_git),
             "use_worktrees": bool(self.use_worktrees),
             "approved": bool(self.approved),
+            "approved_commands": dict(self.approved_commands),
             "work_packages": [wp.to_dict() for wp in self.work_packages],
             "mutex_locks": {k: list(v) for k, v in self.mutex_locks.items()},
             "max_cost": self.max_cost,
@@ -283,6 +295,10 @@ class CampaignPlan:
         locks = data.get("mutex_locks") or {}
         meta = data.get("metadata") or {}
         tpol = data.get("thinking_policy") or data.get("thinking_directive") or {}
+        commands = data.get("approved_commands", {})
+        if not isinstance(commands, dict) or any(
+                not isinstance(cmd, str) for cmd in commands.values()):
+            raise CampaignError("invalid approved acceptance commands")
         return cls(
             campaign_id=campaign_id,
             goal=str(data.get("goal") or ""),
@@ -290,6 +306,7 @@ class CampaignPlan:
             is_git=bool(data.get("is_git") or False),
             use_worktrees=bool(data.get("use_worktrees") or False),
             approved=bool(data.get("approved") or False),
+            approved_commands=tuple(commands.items()),
             work_packages=[WorkPackage.from_dict(w) for w in wps],
             mutex_locks={str(k): [str(x) for x in v]
                          for k, v in locks.items()},
@@ -1764,8 +1781,7 @@ class CampaignPlanner:
 
 def approve_plan(plan: CampaignPlan) -> CampaignPlan:
     """Approve a campaign plan, unlocking ``CampaignRunner`` execution."""
-    plan.approved = True
-    return plan
+    return plan.approve()
 
 
 # --------------------------------------------------------------------------- #
@@ -2689,6 +2705,10 @@ class CampaignRunner:
         # result, changed files and invalidations so campaign verdicts reflect
         # observed evidence rather than model claims.
         self.verdict_store = verdict_store
+        self._approved_commands = plan.acceptance_commands()
+        if plan.approved and not plan.approved_commands:
+            plan.approved_commands = tuple(self._approved_commands.items())
+        self._registered_tasks: set[str] = set()
         self._verdict_error = ""
         self._verdict_recorded: set[str] = set()
         self._worktree_applied_wps: set[str] = set()
@@ -2731,7 +2751,6 @@ class CampaignRunner:
         # plan.max_cost, checked before launching each WP/wave.
         self._started_monotonic = time.monotonic()
         self._spent_usd = 0.0
-        self._wp_cost: dict[str, float] = {}
 
     def _read_on_disk_pause(self) -> tuple[bool, str]:
         """Return ``(paused, takeover_wp_id)`` from the on-disk campaign journal."""
@@ -3238,12 +3257,16 @@ class CampaignRunner:
         if store is None:
             return False
         try:
+            from .completion_verdict import InvalidStoreError, validate_campaign_check
+            command = self._approved_commands.get(wp.wp_id)
+            if command is None:
+                raise InvalidStoreError("work package missing from approved plan")
             if wp.wp_id in store.list_tasks():
+                validate_campaign_check(store.snapshot_task(wp.wp_id), command)
+                self._registered_tasks.add(wp.wp_id)
                 return True
-            explicit = bool(
-                wp.test_command
-                and isinstance(wp.micro_facts, dict)
-                and wp.micro_facts.get("_test_command_explicit"))
+            if wp.wp_id in self._registered_tasks:
+                raise InvalidStoreError("registered acceptance task disappeared")
             store.create_task(
                 wp.wp_id,
                 objective=wp.description or wp.title or wp.wp_id,
@@ -3255,7 +3278,7 @@ class CampaignRunner:
                 checks=[{
                     "id": self._VERDICT_CHECK_ID,
                     "requirement_ids": ["R1"],
-                    "command": wp.test_command if explicit else "",
+                    "command": command,
                     "files": [],
                     "mandatory": True,
                     "protected": True,
@@ -3263,6 +3286,7 @@ class CampaignRunner:
                 revision="rev-1",
                 changed_files=[],
             )
+            self._registered_tasks.add(wp.wp_id)
             return True
         except Exception as exc:  # CompletionVerdictError + IO validation
             from .completion_verdict import CompletionVerdictError
@@ -3283,9 +3307,8 @@ class CampaignRunner:
             return
         from .completion_verdict import CompletionVerdictError
         try:
-            if wp.wp_id not in store.list_tasks():
-                if not self._verdict_ensure_wp(wp):
-                    return
+            if not self._verdict_ensure_wp(wp):
+                return
             task = store.snapshot_task(wp.wp_id)
             rev = str(task.get("current_revision") or "rev-1")
             paths = self._safe_changed_paths(changed)
@@ -3498,7 +3521,7 @@ class CampaignRunner:
             return self._reverify_invalidated_wps(items)
         return []
 
-    def verdict_summary_state(self) -> tuple[str, dict[str, Any] | None]:
+    def verdict_summary_state(self, *, budget_reason: str = "") -> tuple[str, dict[str, Any] | None]:
         """Aggregate store state across the plan's WPs (fail closed)."""
         store = self.verdict_store
         if store is None:
@@ -3508,7 +3531,8 @@ class CampaignRunner:
             return FAILED, None
         try:
             report = store.campaign_report(
-                [str(w.wp_id) for w in self.plan.work_packages])
+                [str(w.wp_id) for w in self.plan.work_packages],
+                approved_commands=self._approved_commands, budget_reason=budget_reason)
             return str(report.get("state") or ""), report
         except Exception as exc:  # noqa: BLE001
             from .completion_verdict import CompletionVerdictError, FAILED
@@ -3580,24 +3604,26 @@ class CampaignRunner:
     def _record_usage(self, wp: WorkPackage, usage: dict[str, Any]) -> None:
         """Stash a WP's token/cost usage on ``micro_facts['_usage']`` so the
         ``journal_hook(plan, wp, event)`` callback can add it to the ledger, and
-        accumulate the cumulative dollar spend (idempotent per WP id) for
+        accumulate the cumulative dollar spend for
         ``plan.max_cost`` enforcement (ARCH-03)."""
         if not usage or not any(usage.values()):
             return
         if not isinstance(wp.micro_facts, dict):
             wp.micro_facts = {}
-        wp.micro_facts["_usage"] = dict(usage)
+        # A terminal hook may replay this batch, e.g. on re-verification.
+        # Aggregate genuine repair executions until the batch is journaled.
+        previous = wp.micro_facts.get("_usage") or {}
+        wp.micro_facts["_usage"] = {
+            k: previous.get(k, 0) + v for k, v in usage.items()}
+        wp.micro_facts["_usage_id"] = uuid.uuid4().hex
         try:
             cost = float((usage or {}).get("cost_usd") or 0.0)
         except (TypeError, ValueError):
             cost = 0.0
         if cost <= 0:
             return
-        wid = str(getattr(wp, "wp_id", "") or "")
-        if not wid:
-            return
-        self._wp_cost[wid] = max(self._wp_cost.get(wid, 0.0), cost)
-        self._spent_usd = sum(self._wp_cost.values())
+        with self._step_lock:
+            self._spent_usd += cost
 
     @staticmethod
     def _refuse_silent_noop(ok: bool, error: str, changed: list[str],
@@ -3612,7 +3638,8 @@ class CampaignRunner:
                 "work package applied with no file changes and did not set "
                 "no_change_needed; refusing to mark it applied", [])
 
-    def _run_wp_test_command(self, wp: WorkPackage, work_root: Path
+    def _run_wp_test_command(self, wp: WorkPackage, work_root: Path,
+                             changed: Iterable[str] = ()
                              ) -> tuple[bool, str]:
         """Run a WP's *author-declared* test command in ``work_root`` after its
         edits land (CLI-11), capturing the output into
@@ -3628,39 +3655,14 @@ class CampaignRunner:
         if not self._run_test_commands:
             return True, ""
         command = str(wp.test_command or "").strip()
-        if not command:
-            return True, ""
         if not isinstance(wp.micro_facts, dict):
             wp.micro_facts = {}
         if not wp.micro_facts.get("_test_command_explicit"):
+            command = ""
+        if self.verdict_store is not None and command != self._approved_commands.get(wp.wp_id):
+            return False, "refusing substituted test command"
+        if not command:
             return True, ""
-        # WP-9627: never let an executor substitute a different command for the
-        # registered protected acceptance check.
-        if self.verdict_store is not None:
-            try:
-                if wp.wp_id in self.verdict_store.list_tasks():
-                    task_snap = self.verdict_store.snapshot_task(wp.wp_id)
-                    for chk in task_snap.get("checks") or []:
-                        if str(chk.get("id") or "") != self._VERDICT_CHECK_ID:
-                            continue
-                        registered = str(chk.get("command") or "")
-                        if registered and command != registered:
-                            detail = (
-                                f"refusing substituted test command "
-                                f"{command!r}: protected acceptance check "
-                                f"requires {registered!r}"
-                            )
-                            wp.micro_facts["_test_output"] = detail
-                            return False, detail
-            except Exception as exc:  # noqa: BLE001 - store errors fail closed
-                from .completion_verdict import CompletionVerdictError
-                if isinstance(exc, CompletionVerdictError):
-                    detail = ("completion verdict store error: "
-                              f"{type(exc).__name__}: {exc}")
-                    self._verdict_capture_error(exc, wp)
-                    wp.micro_facts["_test_output"] = detail
-                    return False, detail
-                raise
         from . import policy, proc, safety, sandbox, security
         cfg = self.cfg
         # Cross-platform command tokenizer (Windows path backslashes survive),
@@ -3711,11 +3713,32 @@ class CampaignRunner:
             detail = f"test command {command!r} sandbox refused: {exc}"
             wp.micro_facts["_test_output"] = detail
             return False, detail
+        from .completion_verdict import CompletionVerdictError
+
+        paths = self._safe_changed_paths(changed or wp.changed_files or ())
+
+        def snapshot():
+            return self.verdict_store.capture_execution_snapshot(
+                wp.wp_id, self._VERDICT_CHECK_ID, extra_paths=paths, work_root=work_root)
+
         try:
+            if self.verdict_store is not None:
+                if not self._verdict_ensure_wp(wp):
+                    return False, self._verdict_error
+                before = snapshot()
             rc, out, stopped, _elapsed = proc.run(
                 run_argv, cwd=work_root, timeout=600, max_output=8000, env=env,
                 windows_sandbox=sandbox.windows_sandbox_active(cfg, root=work_root),
                 sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=work_root))
+            if self.verdict_store is not None and rc == 0:
+                after = snapshot()
+                if any(before[k] != after[k] for k in before if k != "captured_at"):
+                    detail = "workspace changed during acceptance command"
+                    wp.micro_facts["_test_output"] = detail
+                    return False, detail
+        except CompletionVerdictError as exc:
+            self._verdict_capture_error(exc, wp)
+            return False, self._verdict_error
         except (OSError, ValueError) as exc:
             detail = (f"test command {command!r} could not run: "
                       f"{type(exc).__name__}: {exc}")
@@ -3735,22 +3758,8 @@ class CampaignRunner:
             "kind": "executed",
             "observed_at": time.time(),
         }
-        if self.verdict_store is not None:
-            try:
-                if wp.wp_id in self.verdict_store.list_tasks():
-                    execution["snapshot"] = (
-                        self.verdict_store.capture_execution_snapshot(
-                            wp.wp_id, self._VERDICT_CHECK_ID,
-                            extra_paths=(wp.changed_files or ())))
-            except Exception as exc:  # noqa: BLE001 - fail closed
-                from .completion_verdict import CompletionVerdictError
-                if isinstance(exc, CompletionVerdictError):
-                    detail = ("completion verdict store error: "
-                              f"{type(exc).__name__}: {exc}")
-                    self._verdict_capture_error(exc, wp)
-                    wp.micro_facts["_test_output"] = detail
-                    return False, detail
-                raise
+        if self.verdict_store is not None and rc == 0:
+            execution["snapshot"] = before
         self._test_executions[wp.wp_id] = execution
         if rc != 0:
             return False, (f"test command {command!r} failed "
@@ -3826,7 +3835,26 @@ class CampaignRunner:
             thinking_decision=tdec,
         )
         executor = self.wp_executor or self._default_executor
-        return executor(wp, ctx)
+        wid = wp.wp_id
+        approved = self._approved_commands.get(wid, "")
+        try:
+            result = executor(wp, ctx)
+        finally:
+            explicit = isinstance(wp.micro_facts, dict) and bool(
+                wp.micro_facts.get("_test_command_explicit"))
+            substituted = (wp.wp_id != wid or
+                           (str(wp.test_command or "").strip() if explicit else "")
+                           != approved)
+            if substituted and self.verdict_store is not None:
+                wp.wp_id = wid
+                wp.test_command = approved
+                if not isinstance(wp.micro_facts, dict):
+                    wp.micro_facts = {}
+                wp.micro_facts["_test_command_explicit"] = bool(approved)
+        if substituted and self.verdict_store is not None:
+            return {**(result if isinstance(result, dict) else {}),
+                    "ok": False, "error": "refusing substituted test command"}
+        return result
 
     def _mark_applied(self, wp: WorkPackage, root: Path, step: int,
                       changed: list[str], summary: str) -> None:
@@ -3893,7 +3921,7 @@ class CampaignRunner:
             if not ok:
                 w.error = err or error
                 return False
-            test_ok, detail = self._run_wp_test_command(w, work_root)
+            test_ok, detail = self._run_wp_test_command(w, work_root, changed)
             if not test_ok:
                 w.error = detail or f"test command {w.test_command!r} failed"
                 return False
@@ -3974,8 +4002,14 @@ class CampaignRunner:
         if not self._wp_by_id:
             self._wp_by_id = {w.wp_id: w for w in self.plan.work_packages}
         self._bind_session(wp)
-        if self.verdict_store is not None:
-            self._verdict_ensure_wp(wp)
+        if isinstance(wp.micro_facts, dict):
+            wp.micro_facts.pop("_usage", None)
+            wp.micro_facts.pop("_usage_id", None)
+        if self.verdict_store is not None and not self._verdict_ensure_wp(wp):
+            wp.status, wp.error = "failed", self._verdict_error
+            self._journal_hook(wp, False)
+            return {"ok": False, "wp_id": wp.wp_id, "status": "failed",
+                    "changed": []}
         self._test_executions.pop(wp.wp_id, None)
         if self._worktree_mode:
             result = self._execute_wp_worktree(wp)
@@ -4041,7 +4075,7 @@ class CampaignRunner:
                     f"{type(exc).__name__}: {exc}", list(ws.changed_files())
 
             if ok:
-                test_ok, test_detail = self._run_wp_test_command(wp, root)
+                test_ok, test_detail = self._run_wp_test_command(wp, root, changed)
                 if not test_ok:
                     ok = False
                     error = test_detail or \
@@ -4188,8 +4222,7 @@ class CampaignRunner:
             # Run the WP's declared test command in the worktree BEFORE commit:
             # a red suite must never be merged back into the root.
             if ok:
-                test_ok, test_detail = self._run_wp_test_command(wp,
-                                                                 handle.path)
+                test_ok, test_detail = self._run_wp_test_command(wp, handle.path, changed)
                 if not test_ok:
                     ok = False
                     error = test_detail or \
@@ -4439,20 +4472,25 @@ class CampaignRunner:
                 if wid not in summary["failed"]:
                     summary["failed"].append(wid)
                 summary["statuses"][wid] = "failed"
-            vstate, vreport = self.verdict_summary_state()
-            if self._verdict_error:
-                from .completion_verdict import FAILED
-                vstate = FAILED
+            # End-of-execution observers can still edit the workspace. Defer
+            # terminal journal publication until after those observers return.
+            from .campaign_journal import PendingCampaignEnd
+            pending = PendingCampaignEnd(summary, ok=False, status="verifying")
+            self._emit("campaign_end", None, pending)
+            final_budget = self._budget_stop_reason() or pending.budget_reason()
+            if final_budget:
+                summary["budget"] = final_budget
+            vstate, vreport = self.verdict_summary_state(
+                budget_reason=summary.get("budget") or "")
             if vstate:
                 from .completion_verdict import (BLOCKED, BUDGET_EXHAUSTED,
-                                                 FAILED, VERIFIED)
-                # Canonical campaign aggregation reports budget exhaustion
-                # ahead of a Verified WP when the ledger cap is exceeded.
-                if summary.get("budget") and vstate == VERIFIED:
-                    vstate = BUDGET_EXHAUSTED
+                                                 FAILED, VERIFIED, exit_code_for)
                 summary["verdict_state"] = vstate
-                if vreport is not None:
-                    summary["verdict_report"] = vreport
+                summary["verdict_exit_code"] = exit_code_for(vstate)
+                summary["verdict_report"] = vreport or {
+                    "store_error": self._verdict_error, "state": FAILED,
+                    "exit_code": exit_code_for(FAILED), "verified": False,
+                    "completed_success": False, "summary": FAILED}
                 summary["ok"] = vstate == VERIFIED and summary.get("ok", False)
                 if not summary["ok"]:
                     if vstate == FAILED:
@@ -4464,7 +4502,9 @@ class CampaignRunner:
                         summary["status"] = "budget_exhausted"
                     elif summary.get("status") == "done":
                         summary["status"] = "incomplete"
-        self._emit("campaign_end", None, summary)
+            pending.publish(summary)
+        else:
+            self._emit("campaign_end", None, summary)
         return summary
 
 

@@ -158,7 +158,8 @@ def verdict_store(root: Path | str, campaign_id: Any):
                                   root=root)
 
 
-def wp_verdict_row(store: Any, wp_id: str, status: str) -> dict[str, Any]:
+def wp_verdict_row(store: Any, wp_id: str, status: str, *,
+                   approved_command: str | None = None) -> dict[str, Any]:
     """One canonical six-state verdict row for a work package.
 
     Independent verdict-store evidence wins when the task is registered;
@@ -173,7 +174,17 @@ def wp_verdict_row(store: Any, wp_id: str, status: str) -> dict[str, Any]:
     if store is not None:
         try:
             if wp_id in store.list_tasks():
-                view = client_view(store.evaluate(wp_id), "campaign")
+                evaluated = store.evaluate(wp_id)
+                if approved_command is not None:
+                    from .completion_verdict import validate_campaign_check
+                    # Compare the same snapshot being presented. Independently
+                    # registered manual checks can specify a narrower scope.
+                    generated = any(r["source"] == "campaign-runner"
+                                    for r in evaluated["command_results"])
+                    if approved_command or generated or status == "failed":
+                        validate_campaign_check(
+                            evaluated, approved_command, runner=generated or status == "failed")
+                view = client_view(evaluated, "campaign")
                 return {
                     "wp_id": wp_id,
                     "state": view["state"],
@@ -314,10 +325,12 @@ def campaign_verdict_payload(root: Path | str, campaign_id: Any,
                 "store_error": store_error,
             })
     else:
+        approved = journal.plan.acceptance_commands() if journal.plan is not None else {}
         for wid in wids:
             rec = journal.wp_records.get(wid) or {}
-            rows.append(wp_verdict_row(store, wid,
-                                       str(rec.get("status") or "pending")))
+            rows.append(wp_verdict_row(
+                store, wid, str(rec.get("status") or "pending"),
+                approved_command=approved.get(wid)))
     store_error_detail = store_error or next(
         (str(row.get("store_error") or "") for row in rows
          if row.get("store_error")), "")
@@ -441,10 +454,19 @@ def align_run_with_verdict(summary: dict[str, Any],
     Failed/Blocked/Budget/partial states never claim ``ok`` or ``completed``.
     """
     from .completion_verdict import (BLOCKED, BUDGET_EXHAUSTED, FAILED,
-                                     VERIFIED)
+                                     SCHEMA, SCHEMA_VERSION, STATES, VERIFIED)
     state = str(verdict.get("state") or "")
     verified = state == VERIFIED and bool(verdict.get("verified"))
     summary["verdict"] = verdict
+    # Keep the report contract but derive every aggregate and WP row from
+    # this evaluation, including invalidations discovered during delivery.
+    rows = {row["wp_id"]: row for row in verdict.get("work_packages", ())}
+    summary["verdict_report"] = {
+        **verdict, "kind": "campaign_report", "schema": SCHEMA,
+        "schema_version": SCHEMA_VERSION, "tasks": list(rows), "verdicts": rows,
+        "state_counts": {s: sum(row["state"] == s for row in rows.values()) for s in STATES},
+        "summary": f"{state} ({len(rows)} task(s))",
+    }
     summary["verdict_state"] = state
     summary["verdict_exit_code"] = verdict.get("exit_code")
     summary["ok"] = verified

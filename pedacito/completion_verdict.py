@@ -392,6 +392,102 @@ _RESULT_STATUSES = frozenset(
 )
 
 
+def validate_campaign_check(task: Mapping[str, Any], command: str, *,
+                            runner: bool = True) -> None:
+    """Check the store against the separately approved campaign definition."""
+    check = next((c for c in task["checks"] if c["id"] == "campaign-verify"), None)
+    if not command and check is None:
+        # A plan without an executable acceptance command may have separate
+        # independent checks. They never authorize executing a command.
+        return
+    if (not check or check["command"] != command or not check["protected"]
+            or not check["mandatory"] or (runner and check["files"]) or check["kind"] != "test"
+            or check["requirement_ids"] != ["R1"]
+            or not any(r["id"] == "R1" and r["mandatory"] for r in task["requirements"])):
+        raise InvalidStoreError("protected acceptance check differs from approved plan")
+
+
+def _fields(row: Any, strings: str, flags: str = "") -> None:
+    if (not isinstance(row, dict)
+            or any(not isinstance(row.get(k), str) for k in strings.split())
+            or any(type(row.get(k)) is not bool for k in flags.split())):
+        raise StoreCorruptError(f"malformed verdict record ({strings} {flags})")
+
+
+def _strings(values: Any) -> None:
+    if not isinstance(values, list) or any(not isinstance(v, str) or not v for v in values):
+        raise StoreCorruptError("malformed verdict string list")
+
+
+def _digest(value: Any) -> bool:
+    return (isinstance(value, str) and len(value) == 64
+            and all(c in "0123456789abcdef" for c in value))
+
+
+def _validate_path(name: Any) -> None:
+    try:
+        if not isinstance(name, str) or "\0" in name or _norm_rel(name) != name:
+            raise InvalidStoreError("invalid path")
+        name.encode("utf-8")
+    except (InvalidStoreError, UnicodeError) as exc:
+        raise StoreCorruptError("malformed file path") from exc
+
+
+def _validate_files(files: Any, *, scope: bool = False) -> None:
+    if not isinstance(files, dict):
+        raise StoreCorruptError("malformed file table")
+    for name, value in files.items():
+        _validate_path(name)
+        if scope:
+            if not _digest(value):
+                raise StoreCorruptError("invalid workspace digest")
+        else:
+            _fields(value, "sha256", "exists")
+            if not (_digest(value["sha256"]) if value["exists"] else value["sha256"] == ""):
+                raise StoreCorruptError("invalid file digest")
+
+
+def _validate_scope(row: Mapping[str, Any], check: Mapping[str, Any]) -> None:
+    _validate_files(row.get("bound_files"))
+    _validate_files(row.get("scope_snapshot"), scope=True)
+    scope_all = not check["files"]
+    if row.get("scope_all") is not scope_all:
+        raise StoreCorruptError("receipt scope differs from check")
+    if check["files"] and (set(row["bound_files"]) != set(check["files"])
+                           or row["scope_snapshot"]):
+        raise StoreCorruptError("incomplete check file binding")
+
+
+def _validate_records(owner: dict[str, Any], risk_key: str) -> None:
+    for key in ("checks", "requirements", risk_key, "lifecycle_events"):
+        if not isinstance(owner.get(key), list):
+            raise StoreCorruptError(f"malformed {key}")
+    for risk in owner[risk_key]:
+        _fields(risk, "id description severity revision created_at resolution", "blocking resolved")
+    for event in owner["lifecycle_events"]:
+        _fields(event, "event detail provider child_task_id revision recorded_at")
+        if event["event"] not in LIFECYCLE_EVENTS:
+            raise StoreCorruptError("invalid lifecycle event")
+    ids: set[str] = set()
+    for req in owner["requirements"]:
+        _fields(req, "id text", "mandatory")
+        if (not req["id"] or req["id"] in ids or type(req.get("unmet", False)) is not bool
+                or not isinstance(req.get("failed_reason", ""), str)):
+            raise StoreCorruptError("invalid requirement")
+        ids.add(req["id"])
+    checks = set()
+    for check in owner["checks"]:
+        _fields(check, "id command kind description", "mandatory protected")
+        _strings(check.get("files"))
+        for name in check["files"]:
+            _validate_path(name)
+        _strings(check.get("requirement_ids"))
+        if (not check["id"] or check["id"] in checks
+                or not ids.issuperset(check["requirement_ids"])):
+            raise StoreCorruptError("invalid acceptance check")
+        checks.add(check["id"])
+
+
 def _validate_check_result(
     path: Path,
     tid: str,
@@ -446,24 +542,27 @@ def _validate_check_result(
         raise StoreCorruptError(
             f"store {path.name} task {tid} revision {rev} failed result has exit_code 0"
         )
-    for key, typ in (
-        ("covered_requirement_ids", list),
-        ("bound_files", dict),
-        ("scope_snapshot", dict),
-    ):
-        if not isinstance(result.get(key, typ()), typ):
-            raise StoreCorruptError(
-                f"store {path.name} task {tid} revision {rev} result has malformed {key}"
-            )
-    if not isinstance(result.get("invalidated", False), bool):
-        raise StoreCorruptError(
-            f"store {path.name} task {tid} revision {rev} result has malformed invalidated flag"
-        )
-    for key in ("result_id", "output_sha256", "source", "observed_at"):
-        if not isinstance(result.get(key, ""), str):
-            raise StoreCorruptError(
-                f"store {path.name} task {tid} revision {rev} result has malformed {key}"
-            )
+    _fields(result, "result_id kind output_sha256 output_excerpt source observed_at "
+            "blocked_reason stale_reason invalidated_reason invalidated_at",
+            "invalidated skipped scope_all")
+    _strings(result.get("covered_requirement_ids"))
+    _strings(result.get("stale_paths"))
+    _validate_scope(result, check)
+    src = result["source"].strip().casefold()
+    if (not src or src in MODEL_SOURCES or not result["result_id"]
+            or not result["observed_at"] or not _digest(result["output_sha256"])
+            or result["kind"] != check["kind"] or "exit_code" not in result
+            or result.get("model_asserted", False) is not False
+            or result["invalidated"] != bool(result["invalidated_reason"])
+            or result["invalidated"] != bool(result["invalidated_at"])):
+        raise StoreCorruptError("invalid command receipt provenance")
+    if status in ("passed", "passed_unmapped"):
+        mapped = not check["requirement_ids"] or bool(
+            set(check["requirement_ids"]).intersection(result["covered_requirement_ids"]))
+        if (result["skipped"] or result["blocked_reason"] or result["stale_reason"]
+                or result["stale_paths"] or result.get("interrupted", False) is not False
+                or mapped != (status == "passed")):
+            raise StoreCorruptError("contradictory passing receipt")
 
 
 def _validate_state(state: Any, path: Path) -> dict[str, Any]:
@@ -473,7 +572,7 @@ def _validate_state(state: Any, path: Path) -> dict[str, Any]:
         raise StoreCorruptError(
             f"store {path.name} has unexpected schema {state.get('schema')!r}"
         )
-    if state.get("schema_version") != SCHEMA_VERSION:
+    if type(state.get("schema_version")) is not int or state["schema_version"] != SCHEMA_VERSION:
         raise StoreCorruptError(
             f"store {path.name} has unsupported version {state.get('schema_version')!r}"
         )
@@ -483,57 +582,57 @@ def _validate_state(state: Any, path: Path) -> dict[str, Any]:
     for tid, task in tasks.items():
         if not isinstance(tid, str) or not isinstance(task, dict):
             raise StoreCorruptError(f"store {path.name} has malformed task entry")
-        for key, typ in (
-            ("requirements", list),
-            ("checks", list),
-            ("revisions", dict),
-            ("risks", list),
-            ("stop_reasons", list),
-            ("lifecycle_events", list),
-        ):
-            if not isinstance(task.get(key, [] if typ is list else {}), typ):
-                raise StoreCorruptError(f"store {path.name} task {tid} has malformed {key}")
-        if not isinstance(task.get("current_revision"), str):
-            raise StoreCorruptError(f"store {path.name} task {tid} has no current revision")
-        checks_by_id: dict[str, Mapping[str, Any]] = {}
-        for check in task.get("checks", []):
-            if not isinstance(check, dict):
-                raise StoreCorruptError(
-                    f"store {path.name} task {tid} has malformed check entry"
-                )
-            cid = check.get("id")
-            if not isinstance(cid, str) or not cid or cid in checks_by_id:
-                raise StoreCorruptError(
-                    f"store {path.name} task {tid} has malformed/duplicate check id"
-                )
-            if not isinstance(check.get("command", ""), str):
-                raise StoreCorruptError(
-                    f"store {path.name} task {tid} check {cid} has malformed command"
-                )
-            checks_by_id[cid] = check
-        for req in task.get("requirements", []):
-            if not isinstance(req, dict) or not isinstance(req.get("id"), str):
-                raise StoreCorruptError(
-                    f"store {path.name} task {tid} has malformed requirement"
-                )
+        _fields(task, "task_id objective created_at current_revision", "budget_exhausted")
+        if (not tid or task["task_id"] != tid or not isinstance(task.get("revisions"), dict)
+                or task["current_revision"] not in task["revisions"]
+                or not isinstance(task.get("stop_reasons"), list)):
+            raise StoreCorruptError(f"malformed task {tid}")
+        _validate_records(task, "risks")
+        if task.get("legacy_status") is not None:
+            _fields(task["legacy_status"], "raw mapped")
+        for stop in task["stop_reasons"]:
+            _fields(stop, "code detail revision recorded_at")
+            if not stop["code"]:
+                raise StoreCorruptError("empty stop code")
+        checks_by_id = {c["id"]: c for c in task["checks"]}
         for rev, rec in (task.get("revisions") or {}).items():
             if not isinstance(rev, str) or not isinstance(rec, dict):
                 raise StoreCorruptError(f"store {path.name} task {tid} has malformed revision")
-            if not isinstance(rec.get("command_results", []), list):
-                raise StoreCorruptError(f"store {path.name} task {tid} revision {rev} results malformed")
-            if not isinstance(rec.get("evidence", []), list):
-                raise StoreCorruptError(f"store {path.name} task {tid} revision {rev} evidence malformed")
-            if not isinstance(rec.get("changed_files", {}), dict):
-                raise StoreCorruptError(f"store {path.name} task {tid} revision {rev} changed_files malformed")
-            if not isinstance(rec.get("observed_files", {}), dict):
-                raise StoreCorruptError(f"store {path.name} task {tid} revision {rev} observed_files malformed")
-            for item in rec.get("evidence", []):
-                if not isinstance(item, dict):
-                    raise StoreCorruptError(
-                        f"store {path.name} task {tid} revision {rev} has malformed evidence entry"
-                    )
-            for result in rec.get("command_results", []):
+            _fields(rec, "revision created_at")
+            if (not rev or rec["revision"] != rev or any(not isinstance(rec.get(k), list)
+                    for k in ("command_results", "evidence", "invalidations"))):
+                raise StoreCorruptError(f"malformed revision {rev}")
+            _validate_records(rec, "unresolved_risks")
+            _validate_files(rec.get("changed_files"))
+            _validate_files(rec.get("observed_files"))
+            invalidated = set()
+            for item in rec["invalidations"]:
+                _fields(item, "check_id result_id reason at")
+                _strings(item.get("paths"))
+                if not item["paths"] or not item["reason"] or not item["at"]:
+                    raise StoreCorruptError("incomplete invalidation")
+                invalidated.add((item["result_id"], item["check_id"], item["reason"], item["at"]))
+            for item in rec["evidence"]:
+                _fields(item, "id kind summary source revision artifact_path artifact_sha256 "
+                        "check_id observed_at")
+                if (item["revision"] != rev or item["source"].strip().casefold() in MODEL_SOURCES
+                        or not item["source"].strip() or "passed" not in item
+                        or (item["passed"] is not None and type(item["passed"]) is not bool)):
+                    raise StoreCorruptError("invalid evidence record")
+            ids = set()
+            for result in rec["command_results"]:
                 _validate_check_result(path, tid, rev, result, checks_by_id)
+                if result["result_id"] in ids:
+                    raise StoreCorruptError("duplicate command receipt")
+                ids.add(result["result_id"])
+                if result["invalidated"]:
+                    key = (result["result_id"], result["check_id"],
+                           result["invalidated_reason"], result["invalidated_at"])
+                    if key not in invalidated:
+                        raise StoreCorruptError("missing receipt invalidation")
+                    invalidated.remove(key)
+            if invalidated:
+                raise StoreCorruptError("orphaned receipt invalidation")
     return state
 
 
@@ -903,11 +1002,12 @@ class CompletionVerdictStore:
                 return req
         raise UnknownRequirementError(f"unknown requirement {req_id!r}")
 
-    def _hash_file(self, rel: str) -> dict[str, Any]:
+    def _hash_file(self, rel: str, *, root: Path | None = None) -> dict[str, Any]:
         rel = _norm_rel(rel)
-        if self.root is None:
+        root = root or self.root
+        if root is None:
             return {"sha256": "", "exists": False}
-        p = self.root / rel
+        p = root / rel
         try:
             if not p.is_file():
                 return {"sha256": "", "exists": False}
@@ -966,52 +1066,47 @@ class CompletionVerdictStore:
                 rec.setdefault("observed_files", {})[norm] = _deep(h)
         return rec
 
-    def _scope_snapshot(self) -> dict[str, str]:
+    def _scope_snapshot(self, root: Path | None = None) -> dict[str, str]:
         """Hash every tracked-looking file under root for whole-revision checks.
 
         Used to detect newly added (including untracked) files and changed
         files after a whole-revision check passed. Excludes VCS and tooling
         metadata directories so the snapshot stays bounded.
         """
-        if self.root is None:
+        root = root or self.root
+        if root is None:
             return {}
         out: dict[str, str] = {}
-        root = self.root
+        root = root.resolve()
         store_path = self.path.expanduser().resolve()
         lock_path = store_path.with_name(store_path.name + ".lock")
         tmp_prefix = f".{store_path.name}."
-        try:
-            walker = os.walk(str(root), followlinks=False)
-        except OSError:
-            return {}
+        def unreadable(exc: OSError) -> None:
+            raise InvalidStoreError(f"cannot snapshot workspace: {exc}") from exc
+
+        walker = os.walk(str(root), followlinks=False, onerror=unreadable)
         for dirpath, dirnames, filenames in walker:
             dirnames[:] = sorted(
                 d for d in dirnames
                 if d not in _SCOPE_EXCLUDED_DIRS and not d.endswith(".egg-info")
             )
-            for name in sorted(filenames):
+            links = [d for d in dirnames if (Path(dirpath) / d).is_symlink()]
+            for name in sorted(filenames + links):
                 full = Path(dirpath) / name
-                try:
-                    resolved = full.expanduser().resolve()
-                except OSError:
-                    resolved = full
-                if resolved in (store_path, lock_path) or name.startswith(tmp_prefix):
+                if full in (store_path, lock_path) or (
+                        full.parent == store_path.parent and name.startswith(tmp_prefix)):
                     continue
-                try:
-                    rel = full.relative_to(root).as_posix()
-                except ValueError:
-                    continue
+                rel = full.relative_to(root).as_posix()
                 try:
                     st = os.lstat(str(full))
-                except OSError:
-                    continue
-                if not stat.S_ISREG(st.st_mode):
-                    continue
-                try:
-                    digest = hashlib.sha256(full.read_bytes()).hexdigest()
-                except OSError:
-                    continue
-                out[rel] = digest
+                    if stat.S_ISLNK(st.st_mode):
+                        out[rel] = _sha256_text("symlink\0" + os.readlink(full))
+                    elif stat.S_ISREG(st.st_mode):
+                        out[rel] = hashlib.sha256(full.read_bytes()).hexdigest()
+                    else:
+                        out[rel] = _sha256_text(f"special\0{st.st_mode}:{st.st_rdev}")
+                except OSError as exc:
+                    unreadable(exc)
         return out
 
     def _scope_diff(
@@ -1386,6 +1481,7 @@ class CompletionVerdictStore:
         *,
         revision: str | None = None,
         extra_paths: Iterable[str] = (),
+        work_root: Path | None = None,
     ) -> dict[str, Any]:
         """Capture the workspace state at check-execution time.
 
@@ -1416,8 +1512,8 @@ class CompletionVerdictStore:
                 "revision": rev,
                 "check_id": str(check_id),
                 "scope_all": scope_all,
-                "bound_files": {p: self._hash_file(p) for p in scope_paths},
-                "scope_snapshot": self._scope_snapshot() if scope_all else {},
+                "bound_files": {p: self._hash_file(p, root=work_root) for p in scope_paths},
+                "scope_snapshot": self._scope_snapshot(work_root) if scope_all else {},
                 "captured_at": _now(),
             }
 
@@ -1520,31 +1616,21 @@ class CompletionVerdictStore:
             if execution_snapshot is not None:
                 if not isinstance(execution_snapshot, Mapping):
                     raise InvalidStoreError("execution_snapshot must be a mapping")
-                snap_rev = str(execution_snapshot.get("revision") or "")
-                if snap_rev and snap_rev != rev:
-                    raise InvalidStoreError(
-                        f"execution snapshot revision {snap_rev!r} does not "
-                        f"match receipt revision {rev!r}"
-                    )
-                bound_files = execution_snapshot.get("bound_files")
-                scope_snapshot = execution_snapshot.get("scope_snapshot")
-                scope_all = bool(execution_snapshot.get("scope_all", False))
-                if not isinstance(bound_files, Mapping) or not isinstance(
-                        scope_snapshot, Mapping):
-                    raise InvalidStoreError(
-                        "execution snapshot has malformed file hashes"
-                    )
-                bound_files = {
-                    str(k): {
-                        "sha256": str((v or {}).get("sha256", "")),
-                        "exists": bool((v or {}).get("exists", False)),
-                    }
-                    for k, v in bound_files.items()
-                    if isinstance(v, Mapping)
-                }
-                scope_snapshot = {
-                    str(k): str(v) for k, v in scope_snapshot.items()
-                }
+                if (execution_snapshot.get("revision") != rev
+                        or execution_snapshot.get("check_id") != check_id
+                        or not isinstance(execution_snapshot.get("captured_at"), str)
+                        or not execution_snapshot["captured_at"]):
+                    raise InvalidStoreError("execution snapshot identity mismatch")
+                try:
+                    _validate_scope(execution_snapshot, check)
+                except StoreCorruptError as exc:
+                    raise InvalidStoreError(f"invalid execution snapshot: {exc}") from exc
+                bound_files = _deep(execution_snapshot["bound_files"])
+                scope_snapshot = _deep(execution_snapshot["scope_snapshot"])
+                scope_all = execution_snapshot["scope_all"]
+                if scope_all and (not set(rec["changed_files"]).issubset(bound_files)
+                                  or (not scope_snapshot and self._scope_snapshot())):
+                    raise InvalidStoreError("incomplete execution snapshot")
             else:
                 explicit_files = list(check.get("files") or [])
                 if explicit_files:
@@ -2057,7 +2143,9 @@ class CompletionVerdictStore:
     def verdict_json(self, task_id: str, *, indent: int | None = 2) -> str:
         return to_json(self.evaluate(task_id), indent=indent)
 
-    def campaign_report(self, task_ids: Iterable[str] | None = None) -> dict[str, Any]:
+    def campaign_report(self, task_ids: Iterable[str] | None = None, *,
+                        approved_commands: Mapping[str, str] | None = None,
+                        budget_reason: str = "") -> dict[str, Any]:
         """Build a consistent campaign report across tasks with six-state aggregation."""
         with self._lock():
             state = self._load_unlocked()
@@ -2070,6 +2158,10 @@ class CompletionVerdictStore:
             verdicts: dict[str, dict[str, Any]] = {}
             for tid in ids:
                 task = self._require_task(state, tid)
+                if approved_commands is not None:
+                    if tid not in approved_commands:
+                        raise InvalidStoreError("work package missing from approved plan")
+                    validate_campaign_check(task, approved_commands[tid])
                 rec = self._ensure_revision(task, task["current_revision"])
                 if self._refresh_invalidations(rec):
                     dirty = True
@@ -2081,10 +2173,10 @@ class CompletionVerdictStore:
                 campaign_state = FAILED
             elif any(s == BLOCKED for s in states):
                 campaign_state = BLOCKED
+            elif budget_reason or any(s == BUDGET_EXHAUSTED for s in states):
+                campaign_state = BUDGET_EXHAUSTED
             elif ids and all(s == VERIFIED for s in states):
                 campaign_state = VERIFIED
-            elif any(s == BUDGET_EXHAUSTED for s in states):
-                campaign_state = BUDGET_EXHAUSTED
             elif any(s in (VERIFIED, PARTIALLY_VERIFIED) for s in states):
                 campaign_state = PARTIALLY_VERIFIED
             else:
@@ -2100,6 +2192,8 @@ class CompletionVerdictStore:
                     underlying_failures.append({"task_id": tid, **item})
                 for item in v.get("stop_reasons", []):
                     stop_reasons.append({"task_id": tid, **item})
+            if budget_reason and not any(s["code"] == "budget_exhausted" for s in stop_reasons):
+                stop_reasons.append({"code": "budget_exhausted", "detail": budget_reason})
             verified = campaign_state == VERIFIED
             report: dict[str, Any] = {
                 "schema": SCHEMA,
