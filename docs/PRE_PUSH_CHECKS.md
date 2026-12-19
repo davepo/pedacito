@@ -7,7 +7,7 @@ failures locally before a push and rehearses the release merge before it is
 published. It serves two boundaries with one implementation: the Git
 `pre-push` hook (opt-in, per repository) and the release procedure. It never
 modifies your checkout, never installs hooks itself, makes no model calls,
-polls GitHub or pushes automatically.
+never polls GitHub and never pushes automatically.
 
 Related: [CONTRIBUTING.md](CONTRIBUTING.md), [USAGE.md](USAGE.md), and the
 release checklist in [RELEASE.md](../RELEASE.md).
@@ -17,10 +17,18 @@ release checklist in [RELEASE.md](../RELEASE.md).
 * Git 2.25+ and Python 3.11+ (the engine is stdlib-only).
 * `pytest` and `ruff` importable by the interpreter that runs the engine, so
   candidate checks can execute. The engine never installs anything.
-* An enforceable isolation mechanism for candidate execution:
-  * Linux: `unshare` with user+network namespaces, or `bubblewrap`.
-  * macOS: `sandbox-exec` (untested on the v0.9.6 development hardware; a
-    missing runner blocks, it never passes).
+* An enforceable isolation mechanism for candidate execution, proven by an
+  empirical self-test (a mechanism that silently skips isolation is
+  rejected):
+  * Linux: `bubblewrap` (preferred when it passes) or `unshare` with
+    user+mount+net+pid namespaces; the sandbox brings loopback up, hides
+    owner-side directories, mounts the root read-only and caps CPU/write
+    size.
+  * macOS: `sandbox-exec` (untested on the v0.9.6 development hardware; it
+    blocks unless its self-test passes).
+* Snapshot/sandbox work dirs must live outside the sandbox-hidden prefixes
+  (`/tmp`, `/run`, `/dev/shm`, `/media`, `/srv`, `/root`); a `--work-dir`
+  under one of them is redirected to `/var/tmp` with a note.
 * When no mechanism is available the engine **blocks candidate execution**
   (fail-safe). Static inspection still runs, because it treats candidate
   content as data only.
@@ -31,8 +39,10 @@ Verify the boundary any time:
 python scripts/pre_push_check.py selftest
 ```
 
-It proves a harmless canary is readable, network egress is denied, an
-in-sandbox control works, owner credentials are scrubbed and the sandbox home
+It proves the out-of-sandbox canary is unreadable to candidate code and left
+intact, egress to TEST-NET-1 is denied, loopback works inside the sandbox
+(fake-server/GUI tests on 127.0.0.1), a fresh network namespace exists, an
+in-sandbox control runs, owner credentials are scrubbed and the sandbox home
 is in use. Exit code 0 means the boundary is enforced.
 
 ## Checking a push
@@ -164,12 +174,18 @@ that SHA → tag → build → publish (see [RELEASE.md](../RELEASE.md)).
 
 ## Known limitations
 
-* Unix-domain sockets of the same user are not sealed off by the network
-  namespace; credential scrubbing and the sandbox home cover the common paths.
+* Host directories `/tmp`, `/run`, `/dev/shm`, `/media`, `/srv` and `/root`
+  are hidden (tmpfs) inside the sandbox, so host sockets and the canary there
+  are unreachable; abstract unix sockets and sockets under visible paths
+  (e.g. `/var/tmp`) are not sealed off.
+* The read-only root keeps owner home and project files readable (but never
+  writable) to candidate code; credential scrubbing, the sandbox home and the
+  hidden directories cover the common secret paths.
 * `RLIMIT_NPROC` and address-space caps are off by default to avoid breaking
-  legitimate parallel test workers; CPU time and write size are always bounded.
+  legitimate parallel test workers; CPU time and write size are always
+  bounded.
 * The `sandbox-exec` path is implemented but untested on the current
-  development hardware; it blocks (never passes) when unavailable.
+  development hardware; it blocks unless its self-test passes empirically.
 * Trust bootstraps from the checkout the owner explicitly opts into: the
-  engine binds its own version into every cached result, so a modified engine
-  invalidates the cache.
+  engine binds its own version (and the shared preflight engine's) into every
+  cached result, so a modified engine invalidates the cache.

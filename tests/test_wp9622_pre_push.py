@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import shutil
 import statistics
 import subprocess
 import sys
@@ -226,6 +227,40 @@ def test_deletion_and_rename_classification(tmp_path: Path):
     assert "helper.py" in changes.changed  # rename/deletion sources included
 
 
+@needs_isolation
+def test_deletion_and_rename_push_checks_only_existing_files(tmp_path: Path):
+    """Deleted files and rename sources must not reach ruff as targets."""
+    repo = make_repo(tmp_path)
+    bare = make_bare_remote(tmp_path)
+    git(repo, "remote", "add", "origin", str(bare))
+    (repo / "gone.py").write_text("X = 1\n", encoding="utf-8")
+    (repo / "src.py").write_text("Y = 2\n", encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "add gone and src")
+    git(repo, "push", "-q", "-u", "origin", "main")
+    baseline = head_sha(repo)
+    (repo / "gone.py").unlink()
+    git(repo, "mv", "src.py", "moved.py")
+    git(repo, "commit", "-qam", "delete gone, rename src")
+    after = head_sha(repo)
+
+    ref = ppc.RefUpdate("refs/heads/main", after, "refs/heads/main",
+                        baseline, remote_name="origin")
+    report = ppc.check_refs(repo, [ref], engine_options(tmp_path))
+    assert report["verdict"] == "allow", report["refs"][0]["causes"]
+    ref_result = report["refs"][0]
+    diff = ref_result["diff"]
+    assert "gone.py" in diff["deleted"]
+    assert ["src.py", "moved.py"] in diff["renamed"]
+    lint_cmds = [c for c in ref_result.get("planned_commands", [])
+                 if len(c) > 2 and c[1:3] == ["-m", "ruff"]]
+    assert lint_cmds, "expected a lint command for the changed python files"
+    targets = lint_cmds[0][3:]
+    assert "gone.py" not in targets   # deleted file never linted
+    assert "src.py" not in targets    # rename source never linted
+    assert "moved.py" in targets      # rename destination linted
+
+
 def test_ref_deletion_is_allowed_with_explicit_note(tmp_path: Path):
     repo = make_repo(tmp_path)
     bare = make_bare_remote(tmp_path)
@@ -278,6 +313,25 @@ def test_new_branch_non_head_and_multiple_refs_are_all_inspected(tmp_path: Path)
     assert by_ref["refs/heads/feature"]["diff"]["head"] == feature_sha
     assert by_ref["refs/tags/v1"]["is_tag"] is True
     assert by_ref["refs/tags/v1"]["base"]["kind"] == "integration"
+
+
+def test_annotated_tag_push_revalidates_against_tag_object_sha(tmp_path: Path):
+    """Annotated tag refs carry the tag-object SHA; revalidate must match it."""
+    repo = make_repo(tmp_path)
+    bare = make_bare_remote(tmp_path)
+    git(repo, "remote", "add", "origin", str(bare))
+    git(repo, "push", "-q", "-u", "origin", "main")
+    git(repo, "tag", "-a", "v1", "-m", "first tag")
+    tag_sha = git(repo, "rev-parse", "refs/tags/v1").stdout.strip()
+    commit_sha = git(repo, "rev-parse", "refs/tags/v1^{commit}").stdout.strip()
+    assert tag_sha != commit_sha  # this is an annotated tag object
+    ref = ppc.RefUpdate("refs/tags/v1", tag_sha, "refs/tags/v1", ZERO,
+                        remote_name="origin")
+    report = ppc.check_refs(repo, [ref],
+                            engine_options(tmp_path, skip_candidate=True))
+    assert report["verdict"] == "allow", report["refs"][0].get("causes")
+    assert report["refs"][0]["is_tag"] is True
+    assert all(finding["ok"] for finding in report["revalidation"])
 
 
 def test_new_branch_without_integration_base_blocks_with_guidance(tmp_path: Path):
@@ -335,8 +389,14 @@ def test_stale_base_missing_history_and_divergence_block(tmp_path: Path):
     git(repo, "fetch", "-q", "origin")
     report = ppc.check_refs(repo, [local_ref], engine_options(tmp_path))
     assert report["verdict"] == "block"
-    causes = {cause["cause"] for cause in report["refs"][0]["causes"]}
+    causes = {cause["cause"]: cause for cause in report["refs"][0]["causes"]}
     assert "diverged-base" in causes
+    divergent = causes["diverged-base"]
+    # Recovery guidance is merge/rebase, not a blind fetch, and the
+    # merge-base diff is reported for review.
+    assert "git merge" in divergent["repro"]
+    assert "rebase" in divergent["repro"]
+    assert report["refs"][0]["diff"]["scope"] == "merge-base"
 
     # Unrelated histories: ambiguous, blocked.
     git(repo, "checkout", "-q", "--orphan", "fresh")
@@ -411,7 +471,13 @@ def test_hook_template_is_printed_never_installed(tmp_path: Path):
     template = ppc.hook_template(engine_path=str(PPC_SCRIPT), python=PY)
     assert "__ENGINE__" not in template and "__PYTHON__" not in template
     assert "pre-push.local" in template  # chains the previous hook
+    assert "trap 'rm -f \"$input_file\"' EXIT" in template
     assert not (repo / ".git" / "hooks" / "pre-push").exists()
+    # Embedded paths with spaces are shell-quoted.
+    quoted = ppc.hook_template(engine_path="/tmp/my engine/pre_push.py",
+                               python="/tmp/my python")
+    assert "'/tmp/my engine/pre_push.py'" in quoted
+    assert "'/tmp/my python'" in quoted
 
 
 # ---------------------------------------------------------------------------
@@ -481,8 +547,35 @@ def test_cache_key_binds_base_candidate_commands_and_tools(tmp_path: Path):
     assert key != ppc.CacheStore.build_key(
         {**binding, "commands": [[PY, "-m", "pytest"]]})
     assert {"base_sha", "candidate_sha", "candidate_tree", "commands",
-            "interpreter", "tools", "selector_version", "workflow_hashes"} \
-        <= set(binding)
+            "interpreter", "tools", "selector_version", "workflow_hashes",
+            "preflight_version"} <= set(binding)
+
+
+def test_cache_store_accepts_directories_and_binds_real_tree(tmp_path: Path):
+    # A directory cache dir keeps cache.json inside it; a .json path stays
+    # file-backed.
+    cache_dir = tmp_path / "cachedir"
+    store = ppc.CacheStore(cache_dir)
+    assert store.path == cache_dir / "cache.json"
+    store.put("k1", {"a": 1}, {"checks": []})
+    assert (cache_dir / "cache.json").is_file()
+    assert ppc.CacheStore(cache_dir).get("k1") is not None
+    explicit = tmp_path / "explicit.json"
+    assert ppc.CacheStore(explicit).path == explicit
+
+    # candidate_tree is the commit's real tree SHA (never empty).
+    binding_root = tmp_path / "binding-repo"
+    binding_root.mkdir()
+    repo = make_repo(binding_root)
+    ref = ref_update(repo)
+    base = ppc.resolve_base(repo, ref)
+    changes = ppc.ChangeSet(entries=[ppc.DiffEntry("M", "", "calc.py")])
+    binding = ppc.build_binding(repo, ref, base, changes, [])
+    expected_tree = git(repo, "rev-parse",
+                        f"{ref.local_sha}^{{tree}}").stdout.strip()
+    assert binding["candidate_tree"] == expected_tree
+    assert binding["candidate_tree"] != ""
+    assert binding["preflight_version"] != ""
 
 
 # ---------------------------------------------------------------------------
@@ -561,6 +654,85 @@ def test_embedded_inventory_matches_the_current_ci_workflow():
     assert drift["ok"], drift
 
 
+_CI_TWO_JOBS = """name: CI
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install (with dev extras)
+        run: echo install
+  wheel-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate wheel assets
+        run: echo wheel
+"""
+
+_CI_NO_WHEEL_SMOKE = """name: CI
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install (with dev extras)
+        run: echo install
+"""
+
+_TWO_JOB_INVENTORY = {
+    "schema": ppc.INVENTORY_SCHEMA,
+    "workflow": ".github/workflows/ci.yml",
+    "jobs": {
+        "preflight": {"steps": ["Install (with dev extras)"]},
+        "wheel-smoke": {"steps": ["Validate wheel assets"]},
+    },
+}
+
+
+def test_non_head_branch_deleting_ci_job_is_blocked(tmp_path: Path):
+    """Static/drift inspection reads the candidate snapshot, not live HEAD.
+
+    A non-HEAD branch deletes the wheel-smoke job while HEAD stays intact:
+    the push MUST be blocked (the old code inspected the live tree and missed
+    it).
+    """
+    repo = make_repo(tmp_path)
+    workflows = repo / ".github" / "workflows"
+    workflows.mkdir(parents=True)
+    (workflows / "ci.yml").write_text(_CI_TWO_JOBS, encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "ci workflows")
+    assert ppc.detect_workflow_drift(repo, _TWO_JOB_INVENTORY)["ok"]
+
+    git(repo, "checkout", "-q", "-b", "release")
+    (workflows / "ci.yml").write_text(_CI_NO_WHEEL_SMOKE, encoding="utf-8")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "drop wheel-smoke")
+    branch_sha = git(repo, "rev-parse", "HEAD").stdout.strip()
+    git(repo, "checkout", "-q", "main")
+    # HEAD is intact: no drift on the live tree.
+    assert ppc.detect_workflow_drift(repo, _TWO_JOB_INVENTORY)["ok"]
+
+    ref = ppc.RefUpdate("refs/heads/release", branch_sha,
+                        "refs/heads/release", ZERO)
+    report = ppc.check_refs(
+        repo, [ref],
+        engine_options(tmp_path, inventory=_TWO_JOB_INVENTORY,
+                       skip_candidate=True))
+    assert report["verdict"] == "block"
+    causes = {cause["cause"]: cause for cause in report["refs"][0]["causes"]}
+    assert "workflow-drift" in causes
+    assert "wheel-smoke" in causes["workflow-drift"]["message"]
+
+
 # ---------------------------------------------------------------------------
 # Trust boundary: isolation, credentials, canary
 # ---------------------------------------------------------------------------
@@ -570,11 +742,64 @@ def test_selftest_proves_canary_denied_network_and_allowed_control():
     outcome = ppc.selftest()
     assert outcome["ok"], outcome
     checks = outcome["checks"]
-    assert checks["canary"] is True          # harmless canary readable
-    assert checks["network"] == "denied"     # egress blocked
-    assert checks["control"] is True         # in-sandbox control allowed
-    assert checks["credential_leak"] == ""   # no inherited credentials
-    assert checks["home"].startswith("/tmp")  # sandbox home, not the real one
+    # The host canary lives OUTSIDE the sandbox and must be unreadable and
+    # intact afterwards.
+    assert checks["canary_read"] in ("hidden", "denied")
+    assert checks["canary_intact"] is True
+    # A fresh network namespace, denied egress to TEST-NET-1 and a working
+    # in-sandbox loopback (fake-server/GUI tests on 127.0.0.1).
+    assert checks["netns_isolated"] is True
+    assert checks["network"] == "denied"
+    assert checks["loopback"] is True
+    assert checks["control"] is True        # in-sandbox control allowed
+    assert checks["credential_leak"] == ""  # no inherited credentials
+    assert checks["home"].startswith("/var/tmp")  # sandbox home, not real home
+
+
+@needs_isolation
+def test_loopback_server_works_inside_the_sandbox(tmp_path: Path):
+    """Fake-server style tests need 127.0.0.1 inside the boundary."""
+    sandbox, created = ppc.resolve_workdir(tmp_path / "sb", prefix="t-")
+    try:
+        env = ppc.scrubbed_env(sandbox)
+        outcome = ppc.run_isolated(
+            [PY, "-c",
+             "import socket\n"
+             "srv = socket.socket(); srv.bind(('127.0.0.1', 0)); srv.listen(1)\n"
+             "cli = socket.create_connection(('127.0.0.1', srv.getsockname()[1]), 5)\n"
+             "cli.sendall(b'x'); conn, _ = srv.accept()\n"
+             "assert conn.recv(1) == b'x'\nprint('ok')"],
+            sandbox, workdir=sandbox, env=env, timeout_s=30)
+        assert outcome["ok"], outcome
+        assert "ok" in outcome["stdout"]
+    finally:
+        if created:
+            shutil.rmtree(sandbox, ignore_errors=True)
+
+
+@needs_isolation
+def test_probe_rejects_mechanisms_that_skip_isolation():
+    """A mechanism only counts when its self-test empirically passes."""
+    probe = ppc.probe_isolation()
+    assert probe.available
+    assert probe.mechanism in ("bwrap", "unshare")
+    # Forcing a mechanism whose self-test fails must yield a non-ok outcome
+    # (graceful rejection), never a crash or a false pass.
+    forced = ppc.IsolationProbe("nonexistent-mechanism", [])
+    outcome = ppc.selftest(probe=forced)
+    assert outcome["ok"] is False
+
+
+def test_workdir_under_hidden_prefix_is_redirected(tmp_path: Path):
+    notes: list[str] = []
+    path, created = ppc.resolve_workdir(tmp_path / "work", notes)
+    assert created is True
+    assert str(path).startswith("/var/tmp")
+    assert any("hidden prefix" in note for note in notes)
+    # A work dir outside the hidden prefixes is honoured as given.
+    other, created2 = ppc.resolve_workdir("/var/tmp/wp9622-explicit")
+    assert created2 is False
+    assert other == Path("/var/tmp/wp9622-explicit")
 
 
 def test_selftest_blocks_when_isolation_is_unavailable():
@@ -621,7 +846,7 @@ def test_credentials_are_scrubbed_from_the_sandbox_environment(tmp_path: Path,
 
 @needs_isolation
 def test_inherited_credentials_do_not_reach_candidate_commands(tmp_path: Path):
-    sandbox = tmp_path / "sb"
+    sandbox, created = ppc.resolve_workdir(None, prefix="pedacito-cred-")
     os.environ["WP9622_FAKE_CREDENTIAL"] = "leakme"
     try:
         env = ppc.scrubbed_env(sandbox)
@@ -630,13 +855,15 @@ def test_inherited_credentials_do_not_reach_candidate_commands(tmp_path: Path):
              "import os, json; print(json.dumps({"
              "'cred': os.environ.get('WP9622_FAKE_CREDENTIAL', ''),"
              "'home': os.environ.get('HOME', '')}))"],
-            sandbox, env=env, timeout_s=30)
+            sandbox, workdir=sandbox, env=env, timeout_s=30)
         assert outcome["ok"], outcome
         payload = json.loads(outcome["stdout"].strip().splitlines()[-1])
         assert payload["cred"] == ""
         assert payload["home"] == str(sandbox / "home")
     finally:
         os.environ.pop("WP9622_FAKE_CREDENTIAL", None)
+        if created:
+            shutil.rmtree(sandbox, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -661,6 +888,10 @@ def test_rehearsal_plan_blocks_on_missing_prereqs_and_lists_pending(tmp_path: Pa
     repo = make_repo(tmp_path)
     fake_probe = ppc.IsolationProbe("unshare", [])
     options = engine_options(tmp_path, probe=fake_probe)
+    # The distribution build must not need network isolation escapes.
+    build_item = next(item for item in ppc.RELEASE_REHEARSAL_ITEMS
+                      if item["id"] == "clean-dist-build")
+    assert "--no-isolation" in build_item["argv"]
     plan = ppc.build_rehearsal_plan(
         repo, None, probes=lambda module: module in {"pytest", "ruff", "pip"},
         options=options)
@@ -676,6 +907,12 @@ def test_rehearsal_plan_blocks_on_missing_prereqs_and_lists_pending(tmp_path: Pa
     plan2 = ppc.build_rehearsal_plan(repo, "d" * 40, options=options)
     assert plan2["blocked"] is True
     assert any("not present locally" in note for note in plan2["notes"])
+
+    # No merge SHA at all: also blocked, with guidance to create the merge.
+    plan3 = ppc.build_rehearsal_plan(repo, None, probes=lambda module: True,
+                                     options=options)
+    assert plan3["blocked"] is True
+    assert any("merge" in note for note in plan3["notes"])
 
     # Plan mode never executes candidate code.
     assert all("elapsed_s" not in item for item in plan["items"])

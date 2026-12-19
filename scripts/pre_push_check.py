@@ -11,10 +11,14 @@ release-merge rehearsal:
   and missing histories) and runs the selected checks. Candidate tests and
   build scripts run only inside a disposable snapshot under an enforced
   isolation boundary; the user's checkout is never modified.
-* ``selftest`` proves the isolation boundary with a harmless canary, a
-  denied network attempt and an allowed in-sandbox control, and verifies
-  owner credentials are scrubbed. Execution is blocked when the required
-  isolation is unavailable.
+* ``selftest`` proves the isolation boundary empirically: an out-of-sandbox
+  canary must be unreadable and intact, egress to TEST-NET-1 must be denied,
+  loopback must work inside the sandbox (fake-server tests on 127.0.0.1), a
+  fresh network namespace must exist, an in-sandbox control must run, and
+  owner credentials must be scrubbed. A mechanism counts as available only
+  when its self-test passes (bwrap is preferred on Linux; mechanisms that
+  silently skip isolation are rejected). Execution is blocked when the
+  required isolation is unavailable.
 * ``inventory`` compares the workflow files against the independently
   reviewed expected inventory (deleted jobs, renamed/removed steps, newly
   ignored steps) — workflow drift detection.
@@ -54,6 +58,8 @@ import os
 import platform
 import re
 import shutil
+import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -76,6 +82,16 @@ DEFAULT_TIMEOUT_S = 300
 DEFAULT_BUDGET_S = 900
 DEFAULT_FSIZE_BYTES = 1 << 30  # 1 GiB write cap for sandboxed commands
 SANITIZED_LIMIT = 4000
+
+# Host directories hidden (tmpfs) inside the sandbox so owner-side data and
+# host sockets are unreachable; the canary lives in one of these. Work dirs
+# under these prefixes are redirected by resolve_workdir().
+HIDDEN_DIRS = ("/run", "/dev/shm", "/media", "/srv", "/root", "/tmp")
+# TEST-NET-1 (RFC 5737): never routable; used for the denied-egress probe.
+TEST_NET_IP = "192.0.2.1"
+TEST_NET_PORT = 9
+# errnos that prove egress was denied by the boundary (not merely refused).
+DENIED_ERRNOS = frozenset({101, 13, 1, 113, 100, 123})  # ENETUNREACH..ENETDOWN
 
 # Environment variables that must never reach sandboxed candidate code.
 _CREDENTIAL_ENV_RE = re.compile(
@@ -159,6 +175,16 @@ EXPECTED_WORKFLOW_INVENTORY: dict[str, Any] = {
 # Git plumbing helpers (read-only against the user's checkout)
 # ---------------------------------------------------------------------------
 
+_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
+
+
+def _validate_rev(rev: str) -> str:
+    """Reject option injection: revisions must be SHAs or clean ref names."""
+    if not rev or rev.startswith("-") or any(ch in rev for ch in "\n\x00 "):
+        raise ValueError(f"invalid revision argument: {rev!r}")
+    return rev
+
+
 def git(root: str | Path, *args: str,
         timeout: int | None = None) -> subprocess.CompletedProcess:
     return subprocess.run(
@@ -177,24 +203,46 @@ def git(root: str | Path, *args: str,
 def commit_exists(root: str | Path, sha: str) -> bool:
     if not sha or sha in ZERO_SHAS:
         return False
+    if not _SHA_RE.match(sha):
+        return False
     proc = git(root, "cat-file", "-e", f"{sha}^{{commit}}")
     return proc.returncode == 0
 
 
 def rev_parse(root: str | Path, rev: str) -> str | None:
-    proc = git(root, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
+    """Resolve a revision to its exact object SHA (no commit dereference).
+
+    Used for revalidation so annotated tag object SHAs match what Git's
+    pre-push input advertises.
+    """
+    _validate_rev(rev)
+    proc = git(root, "rev-parse", "--verify", "--quiet", rev, "--")
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip() or None
+
+
+def rev_parse_commit(root: str | Path, rev: str) -> str | None:
+    """Resolve a revision to the commit it ultimately points at."""
+    _validate_rev(rev)
+    proc = git(root, "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}",
+               "--")
     if proc.returncode != 0:
         return None
     return proc.stdout.strip() or None
 
 
 def is_ancestor(root: str | Path, ancestor: str, descendant: str) -> bool:
-    proc = git(root, "merge-base", "--is-ancestor", ancestor, descendant)
+    _validate_rev(ancestor)
+    _validate_rev(descendant)
+    proc = git(root, "merge-base", "--is-ancestor", ancestor, descendant, "--")
     return proc.returncode == 0
 
 
 def merge_base(root: str | Path, a: str, b: str) -> str | None:
-    proc = git(root, "merge-base", a, b)
+    _validate_rev(a)
+    _validate_rev(b)
+    proc = git(root, "merge-base", a, b, "--")
     if proc.returncode != 0:
         return None
     return proc.stdout.strip() or None
@@ -214,7 +262,9 @@ class DiffEntry:
 
 
 def diff_name_status(root: str | Path, base: str, head: str) -> list[DiffEntry]:
-    proc = git(root, "diff", "--name-status", "-M", base, head)
+    _validate_rev(base)
+    _validate_rev(head)
+    proc = git(root, "diff", "--name-status", "-M", base, head, "--")
     if proc.returncode != 0:
         raise RuntimeError((proc.stderr or proc.stdout).strip()
                            or f"git diff {base} {head} failed")
@@ -288,6 +338,7 @@ class BaseResolution:
     scope: str = "none"  # direct | merge-base | none
     errors: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    divergent: bool = False  # non-fast-forward: blocked, but diff is known
 
     @property
     def blocking(self) -> bool:
@@ -327,7 +378,7 @@ def resolve_base(repo: str | Path, ref: RefUpdate,
     if ref.is_new:
         base_sha = None
         if integration_base:
-            base_sha = rev_parse(repo, integration_base)
+            base_sha = rev_parse_commit(repo, integration_base)
             if base_sha is None:
                 res.errors.append(
                     f"integration base {integration_base} does not resolve; "
@@ -335,7 +386,7 @@ def resolve_base(repo: str | Path, ref: RefUpdate,
                 return res
         else:
             for candidate in _integration_base_candidates(ref.remote_name):
-                base_sha = rev_parse(repo, candidate)
+                base_sha = rev_parse_commit(repo, candidate)
                 if base_sha is not None:
                     res.notes.append(f"integration base {candidate}@{base_sha[:12]}")
                     break
@@ -380,11 +431,11 @@ def resolve_base(repo: str | Path, ref: RefUpdate,
             "unrelated histories; refusing to guess the diff scope")
         return res
     res.scope = "merge-base"
+    res.divergent = True
     res.notes.append(
         "divergent base: the remote ref has commits this push does not carry; "
         "the push would be rejected as non-fast-forward. Merge or rebase "
         "first (the merge-base diff is checked for review)")
-    res.errors.append("divergent-base: push is non-fast-forward; merge or rebase first")
     return res
 
 
@@ -447,11 +498,17 @@ def select_candidate_commands(
     py = python or sys.executable
     commands: list[dict[str, Any]] = []
     disclosures: list[str] = []
+    snapshot = Path(snapshot_root)
     changed = changes.changed
-    lint_targets = [p for p in changed if p.endswith(".py")]
+    # Deleted files and rename sources do not exist in the snapshot; running
+    # ruff on them would fail for the wrong reason.
+    lint_targets = [p for p in changed
+                    if p.endswith(".py") and (snapshot / p).is_file()]
     if "pyproject.toml" in changed:
-        lint_targets = sorted(set(lint_targets) | {
-            "pedacito/", "tests/", "scripts/"})
+        lint_targets = sorted(
+            set(lint_targets)
+            | {d for d in ("pedacito/", "tests/", "scripts/")
+               if (snapshot / d.rstrip("/")).is_dir()})
 
     try:
         affected = ci_preflight.compute_affected_tests(snapshot_root, changed)
@@ -509,45 +566,88 @@ class IsolationProbe:
         return self.mechanism is not None
 
 
-def _try(command: Sequence[str], timeout: int = 20) -> bool:
+def _netns_inode() -> str:
     try:
-        proc = subprocess.run(list(command), capture_output=True, timeout=timeout,
-                              shell=False, check=False)
-        return proc.returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
-        return False
+        return os.readlink("/proc/self/ns/net")
+    except OSError:
+        return ""
+
+
+def _under_hidden_prefix(path: Path) -> bool:
+    text = str(Path(path).resolve())
+    return any(text == hidden or text.startswith(hidden + "/")
+               for hidden in HIDDEN_DIRS)
+
+
+def resolve_workdir(preferred: str | Path | None = None,
+                    notes: list[str] | None = None,
+                    prefix: str = "pedacito-prepush-") -> tuple[Path, bool]:
+    """Working directory for snapshots/sandboxes, outside hidden prefixes.
+
+    Sandboxes hide ``HIDDEN_DIRS`` (tmpfs), so a work dir under one of them
+    would be unreachable inside the boundary. Returns ``(path, created)``;
+    engine-created directories must be removed by the caller when done.
+    """
+    if preferred is not None:
+        path = Path(preferred)
+        if not _under_hidden_prefix(path):
+            path.mkdir(parents=True, exist_ok=True)
+            return path, False
+        if notes is not None:
+            notes.append(
+                f"work dir {path} is inside a sandbox-hidden prefix "
+                f"({'/'.join(HIDDEN_DIRS)}); using an engine-managed "
+                "directory under /var/tmp instead")
+    base = "/var/tmp" if Path("/var/tmp").is_dir() else None
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=base)), True
+
+
+def _run_boundary_selftest(mechanism: str) -> dict[str, Any]:
+    """Run the full boundary self-test under one fixed mechanism."""
+    return selftest(probe=IsolationProbe(mechanism, []))
 
 
 def probe_isolation() -> IsolationProbe:
-    """Detect an enforceable network-isolated execution mechanism.
+    """Empirically detect an enforceable isolation mechanism.
 
-    Candidate code may only run when one of these is available; otherwise the
-    engine blocks execution (fail-safe). Unix-domain socket access by the same
-    user is a documented residual limitation (see docs/PRE_PUSH_CHECKS.md).
+    A mechanism counts as available only when a probe child proves: a fresh
+    network namespace, loopback up, TEST-NET egress denied, the out-of-sandbox
+    canary unreadable and the working directory writable. Mechanisms that
+    silently skip isolation (e.g. a bwrap build that ignores namespace flags)
+    are rejected. Candidate code runs only when a mechanism passes; otherwise
+    the engine blocks execution (fail-safe).
     """
     probe = IsolationProbe()
     if sys.platform.startswith("linux"):
-        if _try(["unshare", "--user", "--map-root-user", "--net", "--",
-                 sys.executable, "-c", "pass"]):
-            probe.mechanism = "unshare"
-            return probe
-        probe.reasons.append("unshare user+net namespace unavailable")
-        if shutil.which("bwrap") and _try(
-                ["bwrap", "--unshare-net", "--ro-bind", "/", "/",
-                 sys.executable, "-c", "pass"]):
-            probe.mechanism = "bwrap"
-            return probe
-        probe.reasons.append("bubblewrap unavailable")
-    elif sys.platform == "darwin":
-        profile = "(version 1)(allow default)(deny network-outbound)"
-        if shutil.which("sandbox-exec") and _try(
-                ["sandbox-exec", "-p", profile, sys.executable, "-c", "pass"]):
-            probe.mechanism = "sandbox-exec"
-            return probe
-        probe.reasons.append("sandbox-exec unavailable or profile refused")
-    else:
+        for mechanism in ("bwrap", "unshare"):
+            if mechanism == "bwrap" and not shutil.which("bwrap"):
+                probe.reasons.append("bwrap not found")
+                continue
+            outcome = _run_boundary_selftest(mechanism)
+            if outcome.get("ok"):
+                probe.mechanism = mechanism
+                return probe
+            probe.reasons.append(
+                f"{mechanism}: " + "; ".join(outcome.get("reasons", [])
+                                             or ["self-test failed"]))
+        return probe
+    if sys.platform == "darwin":
+        if shutil.which("sandbox-exec"):
+            outcome = _run_boundary_selftest("sandbox-exec")
+            if outcome.get("ok"):
+                probe.mechanism = "sandbox-exec"
+                return probe
+            probe.reasons.append(
+                "sandbox-exec: " + "; ".join(outcome.get("reasons", [])
+                                             or ["self-test failed"]))
+        else:
+            probe.reasons.append("sandbox-exec not found")
         probe.reasons.append(
-            f"no isolation mechanism implemented for {sys.platform}")
+            "no mechanism enforced the required file/network isolation on "
+            "this platform; candidate execution stays blocked")
+        return probe
+    probe.reasons.append(
+        f"no isolation mechanism implemented for {sys.platform}")
     return probe
 
 
@@ -576,48 +676,141 @@ def scrubbed_env(sandbox_root: str | Path,
     return env
 
 
-_LIMIT_WRAPPER_SRC = """
-import os, resource, sys
-sep = sys.argv.index("--")
-cpu, fsize, aspace = (int(v) for v in sys.argv[1:sep])
-argv = sys.argv[sep + 1:]
-if cpu > 0:
-    resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
-if fsize > 0:
-    resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
-if aspace > 0:
-    resource.setrlimit(resource.RLIMIT_AS, (aspace, aspace))
-os.execv(argv[0], argv)
-"""
+_SANDBOX_WRAPPER_SRC = r'''
+import ctypes, fcntl, os, resource, socket, struct, sys
 
 
-def isolated_argv(mechanism: str, argv: Sequence[str],
-                  *, cpu_s: int, fsize_bytes: int, aspace_bytes: int = 0,
+def _fail(message):
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+def lo_up():
+    """Bring loopback up inside the network namespace (stdlib ioctls)."""
+    if sys.platform != "linux":
+        return
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            req = struct.pack("16sH", b"lo", 0)
+            flags = struct.unpack("16sH", fcntl.ioctl(sock, 0x8913, req))[1]
+            addr = struct.pack("HH4s8s", socket.AF_INET, 0,
+                               socket.inet_aton("127.0.0.1"), b"")
+            fcntl.ioctl(sock, 0x8916, struct.pack("16s16s", b"lo", addr))
+            mask = struct.pack("HH4s8s", socket.AF_INET, 0,
+                               socket.inet_aton("255.0.0.0"), b"")
+            fcntl.ioctl(sock, 0x891c, struct.pack("16s16s", b"lo", mask))
+            fcntl.ioctl(sock, 0x8914,
+                        struct.pack("16sH", b"lo", flags | 0x1))
+        finally:
+            sock.close()
+    except OSError as exc:
+        _fail(f"loopback bring-up failed: {exc}")
+
+
+def harden_fs(workdir):
+    """Detach propagation, rw-bind the work dir, hide owner-side dirs, ro root."""
+    if sys.platform != "linux":
+        return
+    MS_RDONLY, MS_BIND, MS_REC = 1, 4096, 16384
+    MS_REMOUNT, MS_PRIVATE = 32, 1 << 18
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    except OSError:
+        _fail("libc unavailable for mount hardening")
+
+    def mount(src, tgt, fstype, flags):
+        rc = libc.mount(src.encode() if src else None, tgt.encode(),
+                        fstype.encode() if fstype else None, flags, None)
+        if rc != 0:
+            _fail(f"mount {tgt} failed errno={ctypes.get_errno()}")
+
+    try:
+        mount(None, "/", None, MS_PRIVATE | MS_REC)
+        mount(workdir, workdir, None, MS_BIND | MS_REC)
+        for hidden in ("/run", "/dev/shm", "/media", "/srv", "/root", "/tmp"):
+            if os.path.isdir(hidden):
+                mount("tmpfs", hidden, "tmpfs", 0)
+        mount(None, "/", None, MS_REMOUNT | MS_BIND | MS_RDONLY)
+    except OSError as exc:
+        _fail(f"mount hardening failed: {exc}")
+
+
+def main():
+    sep = sys.argv.index("--")
+    workdir = sys.argv[1]
+    cpu, fsize, aspace = (int(v) for v in sys.argv[2:sep])
+    argv = sys.argv[sep + 1:]
+    lo_up()
+    harden_fs(workdir)
+    if cpu > 0:
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
+    if fsize > 0:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
+    if aspace > 0:
+        resource.setrlimit(resource.RLIMIT_AS, (aspace, aspace))
+    os.execv(argv[0], argv)
+
+
+main()
+'''
+
+
+def isolated_argv(mechanism: str, argv: Sequence[str], *,
+                  workdir: str | Path, cpu_s: int, fsize_bytes: int,
+                  aspace_bytes: int = 0,
                   cwd: str | None = None) -> list[str]:
-    """Wrap a candidate command in the resource-limit wrapper + mechanism."""
-    limited = [sys.executable, "-c", _LIMIT_WRAPPER_SRC,
-               str(cpu_s), str(fsize_bytes), str(aspace_bytes), "--", *argv]
+    """Wrap a candidate command in the sandbox wrapper + mechanism.
+
+    The wrapper brings loopback up, hardens the filesystem view, applies
+    resource limits and execs the command; any failure exits non-zero so the
+    engine treats the run as blocked (fail-safe).
+    """
+    workdir = str(Path(workdir).resolve())
+    wrapper = [sys.executable, "-c", _SANDBOX_WRAPPER_SRC,
+               workdir, str(cpu_s), str(fsize_bytes), str(aspace_bytes),
+               "--", *argv]
     if mechanism == "unshare":
-        return ["unshare", "--user", "--map-root-user", "--net", "--", *limited]
+        return ["unshare", "--user", "--map-root-user", "--mount", "--net",
+                "--pid", "--fork", "--", *wrapper]
     if mechanism == "bwrap":
-        wrapped = ["bwrap", "--unshare-net", "--dev", "/dev", "--proc", "/proc",
-                   "--ro-bind", "/", "/", "--chdir", cwd or "/", *limited]
-        return wrapped
+        # Ordering: read-only root first, then /dev and /proc, tmpfs masks,
+        # then the writable work-dir bind, then chdir. Only mask directories
+        # that exist (bwrap cannot create mountpoints on a read-only root).
+        cmd = ["bwrap", "--unshare-user", "--unshare-net",
+               "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+        for hidden in ("/tmp", "/run", "/dev/shm", "/media", "/srv", "/root"):
+            if Path(hidden).is_dir():
+                cmd += ["--tmpfs", hidden]
+        cmd += ["--bind", workdir, workdir, "--chdir", cwd or "/", *wrapper]
+        return cmd
     if mechanism == "sandbox-exec":
         profile = "(version 1)(allow default)(deny network-outbound)"
-        return ["sandbox-exec", "-p", profile, *limited]
+        return ["sandbox-exec", "-p", profile, *wrapper]
     raise ValueError(f"unknown isolation mechanism: {mechanism}")
 
 
-def run_isolated(argv: Sequence[str], cwd: str | Path,
-                 *, timeout_s: int = DEFAULT_TIMEOUT_S,
+def _kill_process_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (OSError, ProcessLookupError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def run_isolated(argv: Sequence[str], cwd: str | Path, *,
+                 workdir: str | Path | None = None,
+                 timeout_s: int = DEFAULT_TIMEOUT_S,
                  fsize_bytes: int = DEFAULT_FSIZE_BYTES,
                  env: Mapping[str, str] | None = None,
                  probe: IsolationProbe | None = None) -> dict[str, Any]:
     """Run one candidate command inside the enforced boundary.
 
     Blocks (returns a blocked result) when isolation is unavailable; never
-    executes candidate code outside the boundary.
+    executes candidate code outside the boundary. The whole process group is
+    killed on timeout so no sandboxed process outlives the check.
     """
     started = time.monotonic()
     probe = probe or probe_isolation()
@@ -629,21 +822,35 @@ def run_isolated(argv: Sequence[str], cwd: str | Path,
             "diagnostic": "isolation unavailable: " + "; ".join(probe.reasons),
         }
     full = isolated_argv(probe.mechanism or "", argv,
+                         workdir=workdir or cwd,
                          cpu_s=timeout_s * 2, fsize_bytes=fsize_bytes,
                          cwd=str(cwd))
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             full, cwd=str(cwd), env=dict(env or {}), shell=False,
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout_s, check=False)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            encoding="utf-8", errors="replace", start_new_session=True)
+    except OSError as exc:
+        return {
+            "argv": list(argv), "ok": False, "blocked": False,
+            "returncode": None, "elapsed_s": 0.0, "stdout": "", "stderr": "",
+            "diagnostic": f"sandbox launch failed: {exc}",
+        }
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_s)
         return {
             "argv": list(argv), "ok": proc.returncode == 0, "blocked": False,
             "returncode": proc.returncode,
             "elapsed_s": round(time.monotonic() - started, 3),
-            "stdout": proc.stdout, "stderr": proc.stderr,
+            "stdout": stdout or "", "stderr": stderr or "",
             "diagnostic": "",
         }
     except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        try:
+            proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
         return {
             "argv": list(argv), "ok": False, "blocked": False,
             "returncode": None, "timeout": True,
@@ -655,29 +862,54 @@ def run_isolated(argv: Sequence[str], cwd: str | Path,
 
 
 # ---------------------------------------------------------------------------
-# Isolation self-test: canary, denied network, allowed control, credential leak
+# Isolation self-test: out-of-sandbox canary, denied egress, loopback control,
+# credential scrubbing and namespace isolation
 # ---------------------------------------------------------------------------
 
-_SELFTEST_SRC = """
+_SELFTEST_SRC = r'''
 import json, os, socket, sys
 result = {}
 canary = sys.argv[1]
+workdir = sys.argv[2]
+# The host canary lives OUTSIDE the sandbox: reading it must fail.
 try:
-    result["canary"] = bool(open(canary, encoding="utf-8").read().strip())
+    open(canary, encoding="utf-8").read()
+    result["canary_read"] = "readable"
+except OSError as exc:
+    result["canary_read"] = ("hidden" if exc.errno in (2, 13, 20, 1)
+                             else f"err:{exc.errno}")
+# A fresh network namespace (the engine compares this inode to the host's).
+try:
+    result["netns"] = os.readlink("/proc/self/ns/net")
 except OSError:
-    result["canary"] = False
+    result["netns"] = ""
+# Denied egress to TEST-NET-1 (RFC 5737, never routable).
 sock = socket.socket()
-sock.settimeout(2)
+sock.settimeout(3)
 try:
-    sock.connect(("127.0.0.1", 9))
+    sock.connect(("192.0.2.1", 9))
     result["network"] = "connected"
 except OSError as exc:
     result["network"] = ("denied" if exc.errno in
-                         (101, 13, 1, 113, 100) else f"reached:{exc.errno}")
+                         (101, 13, 1, 113, 100, 123) else f"reached:{exc.errno}")
 finally:
     sock.close()
+# Allowed in-sandbox loopback control (fake-server style, 127.0.0.1).
 try:
-    path = os.path.join(sys.argv[2], "control.txt")
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    cli = socket.create_connection(("127.0.0.1", srv.getsockname()[1]), timeout=5)
+    cli.sendall(b"ping")
+    conn, _ = srv.accept()
+    result["loopback"] = conn.recv(10) == b"ping"
+    conn.close(); cli.close(); srv.close()
+except OSError as exc:
+    result["loopback"] = f"failed:{exc.errno}"
+# Allowed in-sandbox file control.
+try:
+    path = os.path.join(workdir, "tmp", "control.txt")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as handle:
         handle.write("ok")
     result["control"] = open(path, encoding="utf-8").read() == "ok"
@@ -686,13 +918,20 @@ except OSError:
 result["home"] = os.environ.get("HOME", "")
 result["credential_leak"] = os.environ.get("WP9622_FAKE_CREDENTIAL", "")
 print(json.dumps(result))
-"""
+'''
 
 
 def selftest(work_dir: str | Path | None = None,
              *, probe: IsolationProbe | None = None) -> dict[str, Any]:
-    """Verify the boundary: canary readable, network denied, control allowed,
-    owner credentials absent and the sandbox home in use."""
+    """Verify the boundary end to end.
+
+    The host canary is placed OUTSIDE the sandbox (under a directory the
+    boundary hides) and must be neither readable by candidate code nor
+    modified; the engine independently confirms it is intact afterwards.
+    Egress to TEST-NET-1 must be denied, loopback must work inside the
+    sandbox, a fresh network namespace must exist, owner credentials must be
+    scrubbed and the sandbox home must be in use.
+    """
     probe = probe or probe_isolation()
     outcome: dict[str, Any] = {
         "schema": ENGINE_SCHEMA, "ok": False,
@@ -704,53 +943,81 @@ def selftest(work_dir: str | Path | None = None,
             "required isolation unavailable: candidate execution would be "
             "blocked (fail-safe)")
         return outcome
-    sandbox = Path(work_dir or tempfile.mkdtemp(prefix="pedacito-selftest-"))
-    sandbox.mkdir(parents=True, exist_ok=True)
-    canary = sandbox / CANARY_NAME
+    sandbox, created = resolve_workdir(work_dir, prefix="pedacito-selftest-")
+    canary_dir = next((d for d in ("/tmp", "/dev/shm", "/run")
+                       if Path(d).is_dir() and os.access(d, os.W_OK)), None)
+    if canary_dir is None:
+        outcome["reasons"].append(
+            "no writable hidden directory (/tmp, /dev/shm, /run) for the "
+            "out-of-sandbox canary")
+        if created:
+            shutil.rmtree(sandbox, ignore_errors=True)
+        return outcome
     token = hashlib.sha256(os.urandom(16)).hexdigest()
+    canary = Path(canary_dir) / f"wp9622-canary-{token[:12]}"
     canary.write_text(token, encoding="utf-8")
+    host_netns = _netns_inode()
     # Plant a credential-like variable in the parent environment so the
     # scrubber is proven against a real leak path, then restore it.
     os.environ["WP9622_FAKE_CREDENTIAL"] = "leakme"
-    try:
-        env = scrubbed_env(sandbox)
-    finally:
-        os.environ.pop("WP9622_FAKE_CREDENTIAL", None)
-    argv = isolated_argv(probe.mechanism or "",
-                         [sys.executable, "-c", _SELFTEST_SRC,
-                          str(canary), str(sandbox / "tmp")],
-                         cpu_s=30, fsize_bytes=DEFAULT_FSIZE_BYTES,
-                         cwd=str(sandbox))
     started = time.monotonic()
     try:
-        proc = subprocess.run(argv, cwd=str(sandbox), env=env, shell=False,
-                              capture_output=True, text=True, timeout=30,
-                              check=False)
-    except subprocess.TimeoutExpired:
-        outcome["reasons"].append("self-test timed out")
+        env = scrubbed_env(sandbox)
+        try:
+            argv = isolated_argv(probe.mechanism or "",
+                                 [sys.executable, "-c", _SELFTEST_SRC,
+                                  str(canary), str(sandbox)],
+                                 workdir=sandbox, cpu_s=30,
+                                 fsize_bytes=DEFAULT_FSIZE_BYTES,
+                                 cwd=str(sandbox))
+        except ValueError as exc:
+            outcome["reasons"].append(f"unknown mechanism: {exc}")
+            return outcome
+        try:
+            proc = subprocess.run(argv, cwd=str(sandbox), env=env, shell=False,
+                                  capture_output=True, text=True, timeout=30,
+                                  check=False)
+        except subprocess.TimeoutExpired:
+            outcome["reasons"].append("self-test timed out")
+            return outcome
+        outcome["elapsed_s"] = round(time.monotonic() - started, 3)
+        if proc.returncode != 0:
+            outcome["reasons"].append(
+                f"self-test child failed rc={proc.returncode}: "
+                f"{sanitize_text(proc.stderr, 400)}")
+            return outcome
+        try:
+            checks = json.loads(proc.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            outcome["reasons"].append("self-test produced no parsable result")
+            return outcome
+        outcome["checks"] = checks
+        # Trusted-side proofs: the host canary is intact and the sandbox ran
+        # in a different network namespace than the engine.
+        canary_intact = canary.is_file() and canary.read_text(
+            encoding="utf-8") == token
+        netns_isolated = bool(checks.get("netns")) and checks["netns"] != host_netns
+        outcome["checks"]["canary_intact"] = canary_intact
+        outcome["checks"]["netns_isolated"] = netns_isolated
+        ok = (checks.get("canary_read") in ("hidden", "denied")
+              and canary_intact
+              and netns_isolated
+              and checks.get("network") == "denied"
+              and checks.get("loopback") is True
+              and checks.get("control") is True
+              and checks.get("credential_leak") == ""
+              and checks.get("home", "").startswith(str(sandbox)))
+        outcome["ok"] = ok
+        if not ok:
+            outcome["reasons"].append(
+                "isolation self-test failed: " + json.dumps(checks,
+                                                            sort_keys=True))
         return outcome
-    outcome["elapsed_s"] = round(time.monotonic() - started, 3)
-    if proc.returncode != 0:
-        outcome["reasons"].append(
-            f"self-test child failed rc={proc.returncode}: "
-            f"{sanitize_text(proc.stderr, 400)}")
-        return outcome
-    try:
-        checks = json.loads(proc.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        outcome["reasons"].append("self-test produced no parsable result")
-        return outcome
-    outcome["checks"] = checks
-    ok = (checks.get("canary") is True
-          and checks.get("network") == "denied"
-          and checks.get("control") is True
-          and checks.get("credential_leak") == ""
-          and checks.get("home", "").startswith(str(sandbox)))
-    outcome["ok"] = ok
-    if not ok:
-        outcome["reasons"].append(
-            "isolation self-test failed: " + json.dumps(checks, sort_keys=True))
-    return outcome
+    finally:
+        os.environ.pop("WP9622_FAKE_CREDENTIAL", None)
+        canary.unlink(missing_ok=True)
+        if created:
+            shutil.rmtree(sandbox, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -799,7 +1066,12 @@ class CacheStore:
     """
 
     def __init__(self, path: str | Path):
-        self.path = Path(path)
+        p = Path(path)
+        # A directory (or a suffix-less path) means "keep cache.json inside
+        # it"; an explicit .json path is used as the cache file itself.
+        if p.is_dir() or p.suffix.lower() != ".json":
+            p = p / "cache.json"
+        self.path = p
         self._entries: dict[str, dict[str, Any]] = {}
         if self.path.is_file():
             try:
@@ -857,25 +1129,35 @@ def _tool_versions() -> dict[str, str | None]:
 def build_binding(repo: str | Path, ref: RefUpdate, base: BaseResolution,
                   changes: ChangeSet, commands: Sequence[Mapping[str, Any]],
                   snapshot_root: str | Path | None = None) -> dict[str, Any]:
-    """Everything a cached result is bound to (WP-9622 reuse rules)."""
+    """Everything a cached result is bound to (WP-9622 reuse rules).
+
+    Workflow hashes and selector discovery are taken from the candidate
+    snapshot (never the live working tree), so a dirty checkout or a
+    non-HEAD branch cannot poison or fake cache reuse.
+    """
     engine_text = Path(__file__).read_text(encoding="utf-8", errors="replace")
+    preflight_text = Path(ci_preflight.__file__).read_text(
+        encoding="utf-8", errors="replace")
     selector_files: list[str] = []
+    inspection_root = Path(snapshot_root) if snapshot_root else Path(repo)
     if snapshot_root is not None:
         try:
             selector_files = ci_preflight.discover_test_files(snapshot_root)
         except Exception:
             selector_files = []
     workflow_hashes: dict[str, str] = {}
-    workflows_dir = Path(repo) / ".github" / "workflows"
+    workflows_dir = inspection_root / ".github" / "workflows"
     if workflows_dir.is_dir():
         for path in sorted(workflows_dir.glob("*.y*ml")):
             workflow_hashes[ci_preflight.normalize_path(
-                path.relative_to(Path(repo)))] = hashlib.sha256(
+                path.relative_to(inspection_root))] = hashlib.sha256(
                     path.read_bytes()).hexdigest()
     tree_sha = rev_parse(repo, f"{ref.local_sha}^{{tree}}") or ""
     return {
         "schema": ENGINE_SCHEMA,
         "engine_version": hashlib.sha256(engine_text.encode()).hexdigest()[:16],
+        "preflight_version": hashlib.sha256(
+            preflight_text.encode()).hexdigest()[:16],
         "base_sha": base.sha,
         "base_kind": base.kind,
         "candidate_sha": ref.local_sha,
@@ -987,6 +1269,16 @@ def _static_checks(repo: Path, inventory: Mapping[str, Any] | None) -> dict[str,
     return static
 
 
+def _drift_detail(drift: Mapping[str, Any]) -> str:
+    """All drift causes in one diagnostic line."""
+    parts: list[str] = []
+    for key in ("missing_jobs", "extra_jobs", "missing_steps_flat",
+                "ignored_steps", "disabled_steps", "matrix_gaps", "errors"):
+        for item in drift.get(key, []):
+            parts.append(f"{key}: {item}")
+    return "; ".join(parts) or "unspecified drift"
+
+
 def check_one_ref(repo: Path, ref: RefUpdate, options: CheckOptions,
                   *, workdir: Path, cache: CacheStore | None,
                   probe: IsolationProbe) -> dict[str, Any]:
@@ -1017,54 +1309,21 @@ def check_one_ref(repo: Path, ref: RefUpdate, options: CheckOptions,
     # 1. Base resolution (offline; blocks with recovery guidance).
     base = resolve_base(repo, ref, integration_base=options.integration_base)
     result["base"] = {"kind": base.kind, "sha": base.sha, "scope": base.scope,
-                      "notes": base.notes}
+                      "notes": base.notes, "divergent": base.divergent}
     for note in base.notes:
         result["notes"].append(note)
     if base.blocking:
         for message in base.errors:
             key = ("missing-history" if "not present locally" in message
-                   else "diverged-base" if message.startswith("divergent-base")
                    else "unknown-integration-base" if "integration base" in message
                    else "base-ambiguous")
             block(key, message,
                   repro=f"git fetch {ref.remote_name or 'origin'}")
         return result
 
-    # 2. Static inspection of the candidate as data (trusted side).
-    static = _static_checks(repo, options.inventory)
-    result["static"] = static
-    if static.get("workflows") is not None and not static["workflows"]["ok"]:
-        for message in static["workflows"]["errors"]:
-            block("workflow-invalid", message,
-                  repro="python scripts/ci_preflight.py validate-ci")
-    if static.get("drift") is not None and not static["drift"]["ok"]:
-        drift = static["drift"]
-        detail = "; ".join(
-            drift.get("missing_jobs", []) + drift.get("missing_steps_flat", []))
-        block("workflow-drift",
-              f"workflow drifted from the reviewed inventory: {detail}",
-              repro="python scripts/pre_push_check.py inventory")
-    if result["verdict"] == "block":
-        return result
-
-    # 3. Diff classification (read-only): direct push vs PR merge-base.
-    changes = classify_diff(repo, base.sha or ref.local_sha, ref.local_sha)
-    result["diff"] = {
-        "scope": base.scope,
-        "base": base.sha,
-        "head": ref.local_sha,
-        "changed": changes.changed,
-        "added": changes.added,
-        "modified": changes.modified,
-        "deleted": changes.deleted,
-        "renamed": [list(pair) for pair in changes.renamed],
-    }
-
-    if options.skip_candidate:
-        result["notes"].append("--skip-candidate: static checks only")
-        return result
-
-    # 4. Disposable snapshot of the candidate commit.
+    # 2. Disposable snapshot of the candidate commit: every inspection below
+    #    reads the candidate tree, never the live checkout (a dirty tree or an
+    #    intact HEAD cannot mask or fake the candidate state).
     try:
         snapshot = create_snapshot(repo, ref.local_sha, workdir)
     except RuntimeError as exc:
@@ -1073,6 +1332,53 @@ def check_one_ref(repo: Path, ref: RefUpdate, options: CheckOptions,
         return result
     result["snapshot"] = str(snapshot)
     try:
+        # 3. Static inspection of the candidate as data (trusted side).
+        static = _static_checks(snapshot, options.inventory)
+        result["static"] = static
+        if static.get("workflows") is not None and not static["workflows"]["ok"]:
+            for message in static["workflows"]["errors"]:
+                block("workflow-invalid", message,
+                      repro="python scripts/ci_preflight.py validate-ci")
+        if static.get("drift") is not None and not static["drift"]["ok"]:
+            block("workflow-drift",
+                  "workflow drifted from the reviewed inventory: "
+                  + _drift_detail(static["drift"]),
+                  repro="python scripts/pre_push_check.py inventory")
+        if result["verdict"] == "block":
+            return result
+
+        # 4. Diff classification (read-only): direct push vs PR merge-base.
+        changes = classify_diff(repo, base.sha or ref.local_sha, ref.local_sha)
+        result["diff"] = {
+            "scope": base.scope,
+            "base": base.sha,
+            "head": ref.local_sha,
+            "changed": changes.changed,
+            "added": changes.added,
+            "modified": changes.modified,
+            "deleted": changes.deleted,
+            "renamed": [list(pair) for pair in changes.renamed],
+        }
+
+        # 4b. Divergent base: block with the merge-base diff above plus
+        #     merge/rebase recovery guidance (not a blind fetch).
+        if base.divergent:
+            remote = ref.remote_name or "origin"
+            branch = ref.remote_ref.removeprefix("refs/heads/")
+            block("diverged-base",
+                  f"{ref.local_ref}: push is non-fast-forward — the remote ref "
+                  f"carries commits this push does not; the merge-base diff "
+                  f"({(base.sha or '')[:12]}..{ref.local_sha[:12]}, "
+                  f"{len(changes.changed)} file(s)) is reported above. "
+                  "Recovery: merge or rebase the remote branch, then re-check.",
+                  repro=(f"git fetch {remote} && git merge {remote}/{branch}"
+                         f"   # or: git rebase {remote}/{branch}"))
+            return result
+
+        if options.skip_candidate:
+            result["notes"].append("--skip-candidate: static checks only")
+            return result
+
         # 5. Selection (failed discovery blocks; never zero tests).
         commands, disclosures = select_candidate_commands(
             snapshot, changes)
@@ -1118,7 +1424,7 @@ def check_one_ref(repo: Path, ref: RefUpdate, options: CheckOptions,
                     break
                 outcome = run_isolated(
                     command["argv"], snapshot, timeout_s=options.timeout_s,
-                    env=env, probe=probe)
+                    workdir=workdir, env=env, probe=probe)
                 outcome["name"] = command["name"]
                 result["checks"].append(sanitize_result(outcome))
                 spent += outcome.get("elapsed_s", 0.0)
@@ -1183,9 +1489,6 @@ def check_refs(repo: str | Path, refs: Sequence[RefUpdate],
     repo = Path(repo).resolve()
     probe = options.probe or probe_isolation()
     cache = CacheStore(options.cache_dir) if options.cache_dir else None
-    workdir = Path(options.work_dir or
-                   tempfile.mkdtemp(prefix="pedacito-prepush-"))
-    workdir.mkdir(parents=True, exist_ok=True)
     report: dict[str, Any] = {
         "schema": ENGINE_SCHEMA, "root": str(repo),
         "refs": [], "verdict": "allow", "elapsed_s": 0,
@@ -1193,39 +1496,48 @@ def check_refs(repo: str | Path, refs: Sequence[RefUpdate],
                       "reasons": list(probe.reasons)},
         "notes": [],
     }
-    hits = misses = 0
-    for ref in refs:
-        ref_result = check_one_ref(repo, ref, options, workdir=workdir,
-                                   cache=cache, probe=probe)
-        report["refs"].append(ref_result)
-        if ref_result.get("source") == "cache":
-            hits += 1
-        else:
-            misses += 1
-        if ref_result["verdict"] != "allow":
-            report["verdict"] = "block"
-    # Revalidate immediately before the final verdict.
-    findings = revalidate(repo, refs)
-    report["revalidation"] = findings
-    for finding in findings:
-        if not finding["ok"]:
-            report["verdict"] = "block"
-            report["refs"].append({
-                "local_ref": finding["local_ref"], "verdict": "block",
-                "causes": [_cause(
-                    "revalidation-mismatch",
-                    f"{finding['local_ref']} moved or its base vanished during "
-                    f"the check (expected {finding['expected'][:12]}, "
-                    f"actual {(finding['actual'] or 'gone')[:12]}); push "
-                    "re-checked against a stale state",
-                    repro=f"git rev-parse --verify {finding['local_ref']}")],
-                "checks": [], "notes": [], "disclosures": [], "source": "fresh",
-            })
-    report["cache"] = {"hits": hits, "misses": misses,
-                       "entries": len(cache) if cache else None}
-    report["elapsed_s"] = round(time.monotonic() - started, 3)
-    report["summary"] = render_summary(report)
-    return report
+    # Snapshots and sandboxes must live outside the sandbox-hidden prefixes.
+    workdir, workdir_created = resolve_workdir(
+        options.work_dir, report["notes"], prefix="pedacito-prepush-")
+    try:
+        hits = misses = 0
+        for ref in refs:
+            ref_result = check_one_ref(repo, ref, options, workdir=workdir,
+                                       cache=cache, probe=probe)
+            report["refs"].append(ref_result)
+            if ref_result.get("source") == "cache":
+                hits += 1
+            else:
+                misses += 1
+            if ref_result["verdict"] != "allow":
+                report["verdict"] = "block"
+        # Revalidate immediately before the final verdict.
+        findings = revalidate(repo, refs)
+        report["revalidation"] = findings
+        for finding in findings:
+            if not finding["ok"]:
+                report["verdict"] = "block"
+                report["refs"].append({
+                    "local_ref": finding["local_ref"], "verdict": "block",
+                    "causes": [_cause(
+                        "revalidation-mismatch",
+                        f"{finding['local_ref']} moved or its base vanished "
+                        f"during the check (expected "
+                        f"{finding['expected'][:12]}, actual "
+                        f"{(finding['actual'] or 'gone')[:12]}); push "
+                        "re-checked against a stale state",
+                        repro=f"git rev-parse --verify {finding['local_ref']}")],
+                    "checks": [], "notes": [], "disclosures": [],
+                    "source": "fresh",
+                })
+        report["cache"] = {"hits": hits, "misses": misses,
+                           "entries": len(cache) if cache else None}
+        report["elapsed_s"] = round(time.monotonic() - started, 3)
+        report["summary"] = render_summary(report)
+        return report
+    finally:
+        if workdir_created:
+            shutil.rmtree(workdir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1351,7 +1663,7 @@ RELEASE_REHEARSAL_ITEMS: list[dict[str, Any]] = [
      "prereq": "pytest"},
     {"id": "clean-dist-build", "kind": "sandbox", "required": True,
      "prereq": "build",
-     "argv": [sys.executable, "-m", "build"]},
+     "argv": [sys.executable, "-m", "build", "--no-isolation"]},
     {"id": "twine-check", "kind": "sandbox", "required": True,
      "prereq": "twine",
      "argv": [sys.executable, "-m", "twine", "check", "dist/*"]},
@@ -1385,6 +1697,12 @@ def build_rehearsal_plan(root: str | Path, merge_sha: str | None = None,
         "schema": ENGINE_SCHEMA, "root": str(root), "merge_sha": merge_sha,
         "items": [], "blocked": False, "pending_remote": [], "notes": [],
     }
+    if not merge_sha:
+        plan["notes"].append(
+            "no merge SHA given: the rehearsal requires the intended local "
+            "merge commit (git merge --no-ff <release-branch>, then pass its "
+            "SHA with --merge-sha)")
+        plan["blocked"] = True
     if merge_sha:
         if not commit_exists(root, merge_sha):
             plan["notes"].append(
@@ -1446,12 +1764,15 @@ def run_rehearsal(plan: Mapping[str, Any], root: str | Path,
     executed: list[dict[str, Any]] = []
     ok = not plan.get("blocked", False)
     snapshot: Path | None = None
-    workdir = Path(options.work_dir or tempfile.mkdtemp(prefix="pedacito-rehearse-"))
-    workdir.mkdir(parents=True, exist_ok=True)
+    workdir, workdir_created = resolve_workdir(
+        options.work_dir, prefix="pedacito-rehearse-")
     merge_sha = plan.get("merge_sha")
     try:
         if merge_sha and commit_exists(root, merge_sha):
             snapshot = create_snapshot(root, merge_sha, workdir)
+        # Static items inspect the candidate (merge) tree, never the live
+        # checkout, when a snapshot of the merge SHA exists.
+        inspect_root = snapshot if snapshot is not None else root
         for item in plan.get("items", []):
             if item.get("status") != "ready":
                 continue
@@ -1459,14 +1780,15 @@ def run_rehearsal(plan: Mapping[str, Any], root: str | Path,
             entry = {"id": item["id"], "kind": item["kind"]}
             if item["kind"] == "static":
                 if item["id"] == "workflow-validation":
-                    outcome = {"ok": ci_preflight.validate_workflows(root)["ok"],
-                               "detail": ""}
+                    outcome = {"ok": ci_preflight.validate_workflows(
+                        inspect_root)["ok"], "detail": ""}
                 elif item["id"] == "shard-manifest":
-                    manifest = ci_preflight.shard_manifest(root)
+                    manifest = ci_preflight.shard_manifest(inspect_root)
                     outcome = {"ok": manifest["ok"],
                                "detail": "; ".join(manifest["errors"])}
                 elif item["id"] == "workflow-drift":
-                    drift = detect_workflow_drift(root, options.inventory)
+                    drift = detect_workflow_drift(inspect_root,
+                                                  options.inventory)
                     outcome = {"ok": drift["ok"], "detail": json.dumps(
                         {k: v for k, v in drift.items() if v and k != "ok"},
                         default=str)}
@@ -1477,7 +1799,8 @@ def run_rehearsal(plan: Mapping[str, Any], root: str | Path,
                     outcome = {"ok": False,
                                "detail": "no snapshot of the merge SHA"}
                 elif item["id"] == "compatibility-probes":
-                    outcome = _run_compatibility_probes(snapshot, probe, options)
+                    outcome = _run_compatibility_probes(snapshot, probe,
+                                                        options, workdir)
                 elif item["id"] == "wheel-smoke-isolated":
                     outcome = _run_wheel_smoke(snapshot, workdir, probe, options)
                 else:
@@ -1485,6 +1808,7 @@ def run_rehearsal(plan: Mapping[str, Any], root: str | Path,
                     env = scrubbed_env(workdir / "sandbox-env")
                     env["PYTHONPATH"] = str(snapshot)
                     outcome = run_isolated(argv, snapshot,
+                                           workdir=workdir,
                                            timeout_s=options.timeout_s,
                                            env=env, probe=probe)
             entry.update(outcome)
@@ -1499,6 +1823,8 @@ def run_rehearsal(plan: Mapping[str, Any], root: str | Path,
     finally:
         if snapshot is not None and not options.keep_snapshots:
             remove_snapshot(snapshot)
+        if workdir_created:
+            shutil.rmtree(workdir, ignore_errors=True)
 
 
 def _expand_argv(argv: Sequence[str], snapshot: Path) -> list[str]:
@@ -1526,14 +1852,14 @@ def _run_wheel_smoke(snapshot: Path, workdir: Path, probe: IsolationProbe,
     install = run_isolated(
         [sys.executable, "-m", "pip", "install", "--no-deps", "--quiet",
          "--target", str(target), str(wheels[0])],
-        workdir, timeout_s=options.timeout_s,
+        workdir, workdir=workdir, timeout_s=options.timeout_s,
         env=scrubbed_env(workdir / "sandbox-env"), probe=probe)
     if not install["ok"]:
         return install
     smoke = run_isolated(
         [sys.executable, "-c",
          "import pedacito; print(pedacito.__version__)"],
-        workdir, timeout_s=60,
+        workdir, workdir=workdir, timeout_s=60,
         env=scrubbed_env(workdir / "sandbox-env",
                          extra={"PYTHONPATH": str(target)}),
         probe=probe)
@@ -1542,16 +1868,23 @@ def _run_wheel_smoke(snapshot: Path, workdir: Path, probe: IsolationProbe,
 
 
 def _run_compatibility_probes(snapshot: Path, probe: IsolationProbe,
-                              options: CheckOptions) -> dict[str, Any]:
-    """Tiny import probe on each available supported interpreter."""
+                              options: CheckOptions,
+                              workdir: Path) -> dict[str, Any]:
+    """Tiny import probe on each available supported interpreter.
+
+    The scrubbed sandbox environment lives under ``workdir`` (never inside
+    the snapshot) so sandbox home/config/cache/tmp cannot dirty the candidate
+    tree before the distribution build.
+    """
     probe_code = ("import sys; sys.path.insert(0, %r); "
                   "import pedacito; print(pedacito.__version__)")
     results = []
     ok = True
     for interpreter in find_interpreters():
         argv = [interpreter, "-c", probe_code % str(snapshot)]
-        outcome = run_isolated(argv, snapshot, timeout_s=60,
-                               env=scrubbed_env(snapshot), probe=probe)
+        outcome = run_isolated(argv, snapshot, workdir=workdir, timeout_s=60,
+                               env=scrubbed_env(workdir / "sandbox-env"),
+                               probe=probe)
         outcome["interpreter"] = interpreter
         results.append(sanitize_result(outcome))
         ok = ok and outcome["ok"]
@@ -1583,6 +1916,7 @@ case "$gitdir" in
   *) gitdir="$(pwd)/$gitdir" ;;
 esac
 input_file=$(mktemp) || exit 2
+trap 'rm -f "$input_file"' EXIT
 cat > "$input_file"
 rc=0
 prev="$gitdir/hooks/pre-push.local"
@@ -1590,16 +1924,17 @@ if [ -x "$prev" ]; then
   "$prev" "$@" < "$input_file" || rc=1
 fi
 __PYTHON__ __ENGINE__ check --stdin-file "$input_file" --remote-name "${1:-}" --remote-url "${2:-}" || rc=1
-rm -f "$input_file"
 exit $rc
 """
 
 
 def hook_template(engine_path: str | None = None,
                   python: str | None = None) -> str:
+    """Render the chained hook; embedded paths are shell-quoted."""
     return (HOOK_TEMPLATE
-            .replace("__PYTHON__", python or sys.executable)
-            .replace("__ENGINE__", str(engine_path or Path(__file__).resolve())))
+            .replace("__PYTHON__", shlex.quote(python or sys.executable))
+            .replace("__ENGINE__", shlex.quote(
+                str(engine_path or Path(__file__).resolve()))))
 
 
 # ---------------------------------------------------------------------------

@@ -19,10 +19,19 @@ la lista de lanzamiento en [RELEASE.md](../../RELEASE.md).
 * `pytest` y `ruff` importables por el intérprete que ejecuta el motor, para
   que las comprobaciones del candidato puedan ejecutarse. El motor nunca
   instala nada.
-* Un mecanismo de aislamiento aplicable para la ejecución del candidato:
-  * Linux: `unshare` con namespaces de usuario y red, o `bubblewrap`.
+* Un mecanismo de aislamiento aplicable para la ejecución del candidato,
+  probado con un autotest empírico (un mecanismo que omite el aislamiento en
+  silencio es rechazado):
+  * Linux: `bubblewrap` (preferido cuando pasa) o `unshare` con namespaces de
+    usuario+mount+red+pid; el sandbox levanta el loopback, oculta los
+    directorios del propietario, monta la raíz de solo lectura y limita la
+    CPU y la escritura.
   * macOS: `sandbox-exec` (sin probar en el hardware de desarrollo v0.9.6;
-    un runner ausente bloquea, nunca aprueba).
+    bloquea salvo que su autotest pase).
+* Los directorios de trabajo de instantáneas/sandboxes deben estar fuera de
+  los prefijos ocultos del sandbox (`/tmp`, `/run`, `/dev/shm`, `/media`,
+  `/srv`, `/root`); un `--work-dir` bajo alguno de ellos se redirige a
+  `/var/tmp` con una nota.
 * Cuando no hay ningún mecanismo disponible, el motor **bloquea la ejecución
   del candidato** (seguro por diseño). La inspección estática sigue
   ejecutándose, porque solo trata el contenido del candidato como datos.
@@ -33,10 +42,12 @@ Verifica el límite cuando quieras:
 python scripts/pre_push_check.py selftest
 ```
 
-Demuestra que un canario inofensivo es legible, que la egresión de red está
-denegada, que un control dentro del sandbox funciona, que las credenciales del
-propietario se depuran y que se usa el home del sandbox. El código de salida
-0 significa que el límite está aplicado.
+Demuestra que el canario fuera del sandbox es ilegible para el código del
+candidato y queda intacto, que la egresión a TEST-NET-1 está denegada, que el
+loopback funciona dentro del sandbox (pruebas fake-server/GUI en 127.0.0.1),
+que existe un network namespace nuevo, que un control dentro del sandbox se
+ejecuta, que las credenciales del propietario se depuran y que se usa el home
+del sandbox. El código de salida 0 significa que el límite está aplicado.
 
 ## Comprobar un push
 
@@ -139,10 +150,10 @@ procedimiento de lanzamiento abajo exige su evidencia de todos modos.
 ## Ensayo de lanzamiento
 
 Antes de hacer push de una fusión de lanzamiento, ensáyala sobre la fusión
-local intención:
+prevista:
 
 ```bash
-git merge --no-ff <rama-de-lanzamiento>          # la fusión intención, en local
+git merge --no-ff <rama-de-lanzamiento>          # la fusión prevista, en local
 python scripts/pre_push_check.py rehearse --merge-sha <sha-de-fusion> --plan-only
 python scripts/pre_push_check.py rehearse --merge-sha <sha-de-fusion>
 ```
@@ -154,14 +165,15 @@ distribución, `twine check` y un smoke aislado de la wheel fuera del checkout.
 Un prerrequisito local obligatorio ausente **bloquea** el ensayo y lista lo
 que falta; la suite completa `python -m pytest` queda reservada para la puerta
 final de lanzamiento (la evidencia coincidente de la puerta final se reutiliza,
-no se rerun por paquete). Las comprobaciones genuinamente solo remotas — la
+no se vuelve a ejecutar por paquete). Las comprobaciones genuinamente solo
+remotas — la
 matriz de GitHub en el SHA pusheado y `pip-audit` (red, requiere
 autorización) — se listan como pendientes, nunca se convierten en aprobados.
 La frescura de la auditoría de dependencias y los huecos de runners nativos se
 registran por separado.
 
 Orden de lanzamiento: aterriza el trabajo en la rama de lanzamiento → ensaya
-la fusión intención → haz push de `main` solo con evidencia del ensayo →
+la fusión prevista → haz push de `main` solo con evidencia del ensayo →
 espera la matriz completa de CI en ese SHA → etiqueta → construye → publica
 (consulta [RELEASE.md](../../RELEASE.md)).
 
@@ -174,18 +186,24 @@ espera la matriz completa de CI en ese SHA → etiqueta → construye → public
 | `unknown-integration-base` | rama nueva sin base verificable | `git fetch origin` o `--integration-base <sha>` |
 | `isolation-unavailable` | no hay sandbox aplicable en este host | `python scripts/pre_push_check.py selftest`; instala `unshare`/`bubblewrap` |
 | `workflow-drift` | el workflow difiere del inventario revisado | concilia el inventario con el propietario |
-| `revalidation-mismatch` | una ref se movió durante la comprobación | rerun de la comprobación; no se hizo push |
+| `revalidation-mismatch` | una ref se movió durante la comprobación | volver a ejecutar la comprobación; no se hizo push |
 
 ## Limitaciones conocidas
 
-* Los unix-domain sockets del mismo usuario no se sellan con el namespace de
-  red; la depuración de credenciales y el home del sandbox cubren las rutas
-  comunes.
+* Los directorios del host `/tmp`, `/run`, `/dev/shm`, `/media`, `/srv` y
+  `/root` quedan ocultos (tmpfs) dentro del sandbox, de modo que los sockets
+  del host y el canario ahí son inalcanzables; los unix sockets abstractos y
+  los sockets bajo rutas visibles (p. ej. `/var/tmp`) no se sellan.
+* La raíz de solo lectura deja los archivos del home y del proyecto del
+  propietario legibles (nunca escribibles) para el código del candidato; la
+  depuración de credenciales, el home del sandbox y los directorios ocultos
+  cubren las rutas comunes de secretos.
 * `RLIMIT_NPROC` y los límites de espacio de direcciones vienen desactivados
   por defecto para no romper workers de pruebas paralelos legítimos; el tiempo
   de CPU y el tamaño de escritura siempre están limitados.
 * La ruta `sandbox-exec` está implementada pero sin probar en el hardware de
-  desarrollo actual; bloquea (nunca aprueba) cuando no está disponible.
+  desarrollo actual; bloquea salvo que su autotest pase empíricamente.
 * La confianza arranca del checkout en el que el propietario hace opt-in
-  explícitamente: el motor integra su propia versión en cada resultado
-  cacheado, de modo que un motor modificado invalida la caché.
+  explícitamente: el motor integra su propia versión (y la del motor de
+  preflight compartido) en cada resultado cacheado, de modo que un motor
+  modificado invalida la caché.
