@@ -85,6 +85,7 @@ def test_contiguous_read_batch_is_parallel_and_results_merge_by_call_order():
     assert READ_ONLY_INTERLEAVED_TOOLS == frozenset({
         "read", "grep", "find", "outline", "callers", "context", "usages",
         "lsp", "api", "diff", "git",
+        "change_impact", "failure_extraction", "recipe", "completion_evidence",
     })
 
 
