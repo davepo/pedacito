@@ -680,5 +680,15 @@
   border: 1px solid var(--border); overflow: hidden; }
 .campaign-bar > span { display: block; height: 100%; background: var(--accent); }
 .campaign-banner { border-left: 3px solid var(--warning); }
+.campaign-verdict { border-left: 3px solid var(--border); gap: 6px; }
+.campaign-verdict.success { border-left-color: var(--success); }
+.campaign-verdict.warning { border-left-color: var(--warning); }
+.campaign-verdict.error { border-left-color: var(--danger); }
+.campaign-verdict-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.campaign-verdict-details { display: flex; flex-direction: column; gap: 2px; }
+.campaign-verdict-list { margin: 2px 0 0; padding-left: 20px; }
+.campaign-verdict-list li { overflow-wrap: anywhere; }
+.campaign-verdict-wp { border-top: 1px solid var(--border); padding: 5px 0; }
+.campaign-verdict-wp > .campaign-chips { margin-top: 4px; }
 .campaign-plan { border-top: 1px solid var(--border); padding-top: 8px; display: flex;
   flex-direction: column; gap: 6px; }
