@@ -305,16 +305,27 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 _-]*PRIVATE KEY-----.*?"
+    r"(?:-----END [A-Z0-9 _-]*PRIVATE KEY-----|\Z)",
+    re.DOTALL,
+)
 _SECRET_VALUE_RE = re.compile(
     r"(?:sk-[A-Za-z0-9_-]{8,}"
-    r"|gh[pousr]_[A-Za-z0-9]{8,}"
-    r"|AKIA[0-9A-Z]{12,}"
+    r"|gh[pousr]_[A-Za-z0-9_]{8,}"
+    r"|github_pat_[A-Za-z0-9_]{8,}"
+    r"|AIza[0-9A-Za-z_-]{20,}"
+    r"|(?:AKIA|ASIA)[0-9A-Z]{12,}"
     r"|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"
     r"|(?i:bearer)\s+[A-Za-z0-9._~+/-]{8,}={0,2})")
+_GLOB_META_RE = re.compile(r"[*?\[\]]")
+_SAFE_FILE_META_KEYS: tuple[str, ...] = ("id", "path", "name", "kind")
 
 
 def _redact_secret_text(value: Any) -> str:
     text = str(value or "")
+    text = _PEM_PRIVATE_KEY_RE.sub("[REDACTED]", text)
     return _SECRET_VALUE_RE.sub("[REDACTED]", text)
 
 
@@ -414,19 +425,75 @@ def _filter_files_payload(files: Any, segments: Iterable[Any]) -> Any:
             if seg is None:
                 continue
             if isinstance(entry, Mapping):
-                clean = dict(entry)
-                replaced = False
-                for key in ("text", "content"):
-                    if key in clean:
-                        clean[key] = seg.text
-                        replaced = True
-                if not replaced:
+                clean: dict[str, Any] = {}
+                for key in _SAFE_FILE_META_KEYS:
+                    val = entry.get(key)
+                    if isinstance(val, str) and val:
+                        clean[key] = val
+                if "content" in entry and "text" not in entry:
+                    clean["content"] = seg.text
+                else:
                     clean["text"] = seg.text
+                    if "content" in entry:
+                        clean["content"] = seg.text
                 reduced_list.append(clean)
             else:
                 reduced_list.append(str(entry))
         return reduced_list
     return None
+
+
+def _normalize_ws(text: str) -> str:
+    return " ".join(str(text or "").split())
+
+
+def _payload_contains_blocked_text(
+    payload_bytes: bytes,
+    blocked_texts: Iterable[str],
+    kept_segments: Iterable[Any] = (),
+) -> bool:
+    """Inspect serialized bytes AND decoded JSON strings for dropped content."""
+    op = _op()
+    try:
+        raw_text = payload_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return True
+    decoded = op._json_decoded_strings(raw_text)
+    texts = [raw_text, *decoded]
+    normalized_texts = [_normalize_ws(chunk) for chunk in texts]
+    kept_raw = [str(getattr(seg, "text", "") or "")
+                for seg in (kept_segments or ())]
+    kept_norm = [_normalize_ws(t) for t in kept_raw]
+    for blocked in blocked_texts or ():
+        body = str(blocked or "")
+        if not body.strip():
+            continue
+        crlf_norm = body.replace("\r\n", "\n").replace("\r", "\n")
+        candidates: list[str] = []
+        for cand in (body, body.strip(), crlf_norm, crlf_norm.strip()):
+            if cand and cand not in candidates:
+                candidates.append(cand)
+        for cand in candidates:
+            if any(op._contains_token(chunk, cand) for chunk in texts):
+                return True
+        norm_body = _normalize_ws(body)
+        if len(norm_body) >= 4 and not any(norm_body in kt for kt in kept_norm):
+            if any(norm_body in nt for nt in normalized_texts):
+                return True
+        for line in crlf_norm.splitlines():
+            stripped = line.strip()
+            if len(stripped) < 4:
+                continue
+            if any(stripped in kt for kt in kept_raw):
+                continue
+            if any(op._contains_token(chunk, stripped) for chunk in texts):
+                return True
+            norm_line = _normalize_ws(stripped)
+            if (len(norm_line) >= 4
+                    and not any(norm_line in kt for kt in kept_norm)):
+                if any(norm_line in nt for nt in normalized_texts):
+                    return True
+    return False
 
 
 def _sanitize_extra(extra: Any, segments: Iterable[Any]) -> dict:
@@ -640,8 +707,20 @@ def _normalize_file_sources(
         return {}, ()
     if isinstance(files, Mapping):
         hashes: dict[str, str] = {}
+        disk_paths: list[str] = []
         for key, value in files.items():
             name = str(key)
+            if value is None:
+                if root is not None:
+                    rel = _contained_relative(root, name)
+                    disk_snap = snapshot_files((rel,), root=root)
+                    hashes[rel] = disk_snap[rel]
+                    disk_paths.append(rel)
+                else:
+                    disk_snap = snapshot_files((name,), root=None)
+                    hashes[name] = disk_snap[name]
+                    disk_paths.append(name)
+                continue
             if root is not None and name:
                 _contained_path(root, name)
             if isinstance(value, (bytes, bytearray)):
@@ -649,7 +728,7 @@ def _normalize_file_sources(
             else:
                 data = str(value).encode("utf-8")
             hashes[name] = _sha256_bytes(data)
-        return hashes, ()
+        return hashes, tuple(disk_paths)
     paths = tuple(str(p) for p in files)
     if root is not None:
         for p in paths:
@@ -1361,41 +1440,138 @@ class ScopedRescueSession:
             raise RescueConsentError(("rescue_state_write_failed",)) from exc
 
     # -- pre-send billing bound / reservation / settlement -----------------
+    _BILLING_PRICE_KEYS: tuple[str, ...] = (
+        "price_input_per_mtok",
+        "price_output_per_mtok",
+        "price_cached_per_mtok",
+        "price_cache_write_per_mtok",
+        "price_cache_storage_per_mtok_hour",
+        "price_storage_per_mtok_hour",
+        "price_storage_per_mtok",
+        "price_long_context_threshold",
+        "price_long_context_input_multiplier",
+        "price_long_context_output_multiplier",
+    )
+
     def _destination_billing_cfg(self, cfg: Any, dest: Any) -> Any:
-        """Price the actual destination route as hosted/metered, never local $0."""
-        import copy as _copy
-        derived = _copy.copy(cfg)
-        dest_provider = str(dest.provider or "").strip().lower()
-        orig_provider = str(getattr(cfg, "provider", "") or "").strip().lower()
-        # Never let local-first cfg/local_gpu/free tiers price a hosted send at $0.
+        """Price the actual destination route as hosted/metered, never local $0.
+
+        Constructs a fresh mutable namespace (never fails open to ``cfg`` on
+        frozen/immutable configs), keeps ``cfg.model`` intact for scope checks,
+        and clears all ``price_*`` fields and price sources whenever provider,
+        model, endpoint, or localness differs (or ``cfg.provider`` is empty or
+        local).
+        """
+        from types import SimpleNamespace
+        from .config.endpoints import _endpoint_is_local
+        op = _op()
         try:
-            derived.provider = str(dest.provider or "")
-            derived.base_url = str(dest.endpoint or "")
-            derived.model = str(dest.model or getattr(cfg, "model", "") or "")
-            derived.billing_mode = "metered_api"
-            derived.active_tier = "hosted"
-            derived.tier = "hosted"
-            derived._hosted_server = True
-            derived.local_only = False
-            if orig_provider and dest_provider and orig_provider != dest_provider:
-                for key in (
-                        "price_input_per_mtok", "price_output_per_mtok",
-                        "price_cached_per_mtok", "price_cache_write_per_mtok",
-                        "price_cache_storage_per_mtok_hour",
-                        "price_storage_per_mtok_hour",
-                        "price_storage_per_mtok"):
-                    try:
-                        setattr(derived, key, None)
-                    except Exception:
-                        pass
-                sources = getattr(derived, "sources", None)
-                if isinstance(sources, Mapping):
-                    derived.sources = {
-                        k: v for k, v in dict(sources).items()
-                        if not str(k).startswith("price_")}
-        except Exception:
-            return cfg
-        return derived
+            orig_provider = str(
+                getattr(cfg, "provider", "") or "").strip().lower()
+            orig_model = str(getattr(cfg, "model", "") or "").strip()
+            orig_base = str(getattr(cfg, "base_url", "") or "").strip()
+            orig_billing_mode = str(
+                getattr(cfg, "billing_mode", "") or "").strip().lower()
+            orig_tier = str(
+                getattr(cfg, "active_tier", "")
+                or getattr(cfg, "tier", "") or "").strip().lower()
+            orig_local_only = bool(getattr(cfg, "local_only", False))
+            orig_active_profile = str(
+                getattr(cfg, "active_profile", "") or "").strip()
+            orig_sources_raw = getattr(cfg, "sources", None)
+            orig_sources = (
+                dict(orig_sources_raw)
+                if isinstance(orig_sources_raw, Mapping) else {})
+            orig_prices = {
+                key: getattr(cfg, key, None)
+                for key in self._BILLING_PRICE_KEYS}
+            auto_refresh = bool(
+                getattr(cfg, "auto_refresh_model_catalog", False))
+        except Exception as exc:
+            raise RescueDenied(("invalid_billing_config",)) from exc
+
+        dest_provider = str(getattr(dest, "provider", "") or "").strip().lower()
+        dest_model = str(getattr(dest, "model", "") or "").strip()
+        dest_endpoint = str(getattr(dest, "endpoint", "") or "").strip()
+
+        orig_provider_is_local = (
+            not orig_provider
+            or orig_provider in {
+                "local", "localhost", "local_gpu", "ollama",
+                "lmstudio", "vllm", "llamacpp"}
+            or bool(_endpoint_is_local("https://example.invalid", orig_provider))
+        )
+        orig_is_non_metered = (
+            orig_provider_is_local
+            or orig_local_only
+            or orig_tier == "local"
+            or orig_billing_mode in (
+                "local_gpu", "flat_rate_quota", "flat_rate",
+                "subscription", "quota")
+        )
+        norm_orig_base = op.normalize_endpoint(orig_base) if orig_base else ""
+        norm_dest_ep = (
+            op.normalize_endpoint(dest_endpoint) if dest_endpoint else "")
+        endpoint_matches = bool(
+            norm_orig_base
+            and norm_dest_ep
+            and (norm_dest_ep == norm_orig_base
+                 or norm_dest_ep.startswith(norm_orig_base + "/"))
+        )
+        orig_ep_local = (
+            bool(_endpoint_is_local(orig_base, orig_provider))
+            if orig_base else True)
+        dest_ep_local = (
+            bool(_endpoint_is_local(dest_endpoint, dest_provider))
+            if dest_endpoint else False)
+        localness_matches = (
+            (not orig_is_non_metered) and (orig_ep_local == dest_ep_local))
+        provider_matches = bool(
+            orig_provider and dest_provider and orig_provider == dest_provider)
+        model_matches = bool(
+            orig_model and dest_model
+            and orig_model.lower() == dest_model.lower())
+        price_in_scope = (
+            provider_matches
+            and model_matches
+            and endpoint_matches
+            and localness_matches
+        )
+
+        ns_fields: dict[str, Any] = {
+            "provider": str(getattr(dest, "provider", "") or ""),
+            "base_url": dest_endpoint,
+            "model": orig_model if dest_model else "",
+            "billing_mode": "metered_api",
+            "active_tier": "hosted",
+            "tier": "hosted",
+            "_hosted_server": True,
+            "local_only": False,
+            "active_profile": orig_active_profile if price_in_scope else "",
+            "auto_refresh_model_catalog": auto_refresh,
+        }
+        if price_in_scope:
+            clean_sources: dict[str, Any] = {}
+            for k, v in orig_sources.items():
+                if (str(k).startswith("price_")
+                        and str(v or "").strip()
+                        == "local endpoint (no hosted billing)"):
+                    continue
+                clean_sources[k] = v
+            ns_fields["sources"] = clean_sources
+            for key, val in orig_prices.items():
+                if (str(orig_sources.get(key) or "").strip()
+                        == "local endpoint (no hosted billing)"):
+                    ns_fields[key] = None
+                else:
+                    ns_fields[key] = val
+        else:
+            ns_fields["sources"] = {
+                k: v for k, v in orig_sources.items()
+                if not str(k).startswith("price_")}
+            for key in self._BILLING_PRICE_KEYS:
+                ns_fields[key] = None
+        return SimpleNamespace(**ns_fields)
 
     def _billing_estimate(self, payload_obj: Any, dest: Any,
                           max_cost_usd: float) -> tuple[Any, float]:
@@ -1407,13 +1583,27 @@ class ScopedRescueSession:
         if isinstance(payload_obj, Mapping) and isinstance(
                 payload_obj.get("messages"), list):
             messages = list(payload_obj.get("messages"))
+        eff_max_tokens = int(self.max_output_tokens or 0)
+        if isinstance(payload_obj, Mapping):
+            raw_tok = payload_obj.get("max_tokens")
+            if raw_tok is not None and not isinstance(raw_tok, bool):
+                try:
+                    parsed_tok = int(raw_tok)
+                except (TypeError, ValueError) as exc:
+                    raise RescueDenied(("invalid_max_tokens",)) from exc
+                if parsed_tok <= 0:
+                    raise RescueDenied(("invalid_max_tokens",))
+                if parsed_tok > eff_max_tokens:
+                    raise RescueDenied(("max_tokens_exceeds_policy",))
+                eff_max_tokens = parsed_tok
         billing_cfg = self._destination_billing_cfg(cfg, dest)
+        wire_model = str(getattr(dest, "model", "") or "").strip()
         quote = billing.quote_attempt(
             billing_cfg,
             payload=payload_obj if isinstance(payload_obj, dict) else None,
-            messages=messages, max_tokens=int(self.max_output_tokens or 0),
-            wire_model=str(dest.model or getattr(cfg, "model", "") or ""),
-            endpoint=str(dest.endpoint or getattr(cfg, "base_url", "") or ""),
+            messages=messages, max_tokens=eff_max_tokens,
+            wire_model=wire_model,
+            endpoint=str(getattr(dest, "endpoint", "") or ""),
             root_task_id=str(getattr(cfg, "_root_task_id", "") or ""))
         upper = quote.upper_bound_usd
         if upper is None or not quote.upper_bound_proven:
@@ -1671,12 +1861,38 @@ class ScopedRescueSession:
         else:
             payload_obj = op.messages_from_segments(segments, extra=safe_extra)
         # Include the effective output bound on the wire payload that was
-        # priced, so the estimate and bytes-on-wire cannot diverge.
+        # priced, so the estimate and bytes-on-wire cannot diverge; refuse
+        # caller extra max_tokens overrides above policy instead of clamping.
+        effective_max_tokens = int(self.max_output_tokens or 0)
         if isinstance(payload_obj, dict):
             payload_obj = dict(payload_obj)
-            payload_obj["max_tokens"] = int(self.max_output_tokens or 0)
+            for tok_key in ("max_tokens", "max_completion_tokens",
+                            "max_output_tokens"):
+                if tok_key in payload_obj and payload_obj[tok_key] is not None:
+                    raw_tok = payload_obj[tok_key]
+                    if isinstance(raw_tok, bool):
+                        self._record("preview_denied",
+                                     reasons=["invalid_max_tokens"])
+                        raise RescueDenied(("invalid_max_tokens",))
+                    try:
+                        req_tok = int(raw_tok)
+                    except (TypeError, ValueError) as exc:
+                        self._record("preview_denied",
+                                     reasons=["invalid_max_tokens"])
+                        raise RescueDenied(("invalid_max_tokens",)) from exc
+                    if req_tok <= 0:
+                        self._record("preview_denied",
+                                     reasons=["invalid_max_tokens"])
+                        raise RescueDenied(("invalid_max_tokens",))
+                    if req_tok > effective_max_tokens:
+                        self._record("preview_denied",
+                                     reasons=["max_tokens_exceeds_policy"])
+                        raise RescueDenied(("max_tokens_exceeds_policy",))
+                    effective_max_tokens = min(effective_max_tokens, req_tok)
+            payload_obj["max_tokens"] = effective_max_tokens
         try:
-            quote = self.gate.quote(request, payload_obj, now=now)
+            quote = self.gate.quote(
+                request, payload_obj, excluded_texts=blocked_texts, now=now)
         except Exception as exc:
             reasons = tuple(getattr(exc, "reasons", ()) or (
                 type(exc).__name__,))
@@ -1688,14 +1904,12 @@ class ScopedRescueSession:
         if quote.content_hash != payload_hash:
             self._record("preview_denied", reasons=["payload_hash_mismatch"])
             raise RescueDenied(("payload_hash_mismatch",))
-        for blocked in blocked_texts:
-            token = blocked.strip()
-            if token and token.encode("utf-8") in payload_bytes:
-                self._record(
-                    "preview_denied",
-                    reasons=["dropped_segment_content_in_payload"])
-                raise RescueDenied((
-                    "dropped_segment_content_in_payload",))
+        if blocked_texts and _payload_contains_blocked_text(
+                payload_bytes, blocked_texts, kept_segments=segments):
+            self._record(
+                "preview_denied",
+                reasons=["dropped_segment_content_in_payload"])
+            raise RescueDenied(("dropped_segment_content_in_payload",))
         billing_quote = None
         estimated_upper = None
         if self.billing_cfg is not None:
@@ -2050,11 +2264,22 @@ class ScopedRescueSession:
         self, baseline: Mapping[str, str], paths: Iterable[str],
         current_files: Mapping[str, Any] | Iterable[str | Path] | None,
     ) -> bool:
+        paths_tuple = tuple(paths or ())
         if current_files is not None:
             current, _ = _normalize_file_sources(
                 current_files, root=self.workspace_root)
-            return dict(current) == dict(baseline)
-        paths_tuple = tuple(paths or ())
+            if dict(current) != dict(baseline):
+                return False
+            if paths_tuple:
+                try:
+                    disk_current = snapshot_files(
+                        paths_tuple, root=self.workspace_root)
+                except (OSError, RescueDenied):
+                    return False
+                for p in paths_tuple:
+                    if disk_current.get(p) != baseline.get(p):
+                        return False
+            return True
         if paths_tuple:
             try:
                 current = snapshot_files(
@@ -2792,43 +3017,93 @@ def rescue_policy_from_cfg(cfg: Any) -> RescuePolicy:
                         max_cost_usd=max_cost)
 
 
+def _is_valid_explicit_provider(value: str) -> bool:
+    raw = str(value or "").strip()
+    if not raw or _GLOB_META_RE.search(raw):
+        return False
+    return True
+
+
+def _is_valid_explicit_endpoint(value: str) -> bool:
+    import ipaddress
+    from urllib.parse import urlsplit
+    op = _op()
+    raw = str(value or "").strip()
+    if not raw or "://" not in raw:
+        return False
+    if "*" in raw or "?" in raw:
+        return False
+    if op.endpoint_validation_error(raw):
+        return False
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return False
+    host = parts.hostname or ""
+    if not host or host.startswith(".") or host.endswith("."):
+        return False
+    if _GLOB_META_RE.search(host) or _GLOB_META_RE.search(parts.path or ""):
+        return False
+    if "[" in parts.netloc or "]" in parts.netloc:
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        if addr.version != 6:
+            return False
+        expected = f"[{host}]" if not parts.port else f"[{host}]:{parts.port}"
+        if parts.netloc.lower() != expected.lower():
+            return False
+    return True
+
+
 def outbound_policy_from_cfg(cfg: Any):
     """Build the WP-9625 outbound policy from the explicit rescue config.
 
     Hosted rescue is never enabled by a default: ``hybrid_consent`` must be
     true (WP-9618 mirror) and the endpoint allow-list comes from configured
-    profiles + explicit rescue endpoints, never from an open wildcard.
+    profiles + explicit rescue endpoints, never from an open wildcard or glob.
     """
     op = _op()
     local_only = bool(getattr(cfg, "local_only", False)
                       or getattr(cfg, "offline", False)
                       or getattr(cfg, "hybrid_consent_revoked", False)
                       or not bool(getattr(cfg, "hybrid_consent", False)))
-    raw_providers = [
-        str(p).strip() for p in (getattr(
-            cfg, "hybrid_rescue_allowed_providers", ()) or ())
-        if str(p).strip()]
-    raw_endpoints = [
-        str(e).strip() for e in (getattr(
-            cfg, "hybrid_rescue_allowed_endpoints", ()) or ())
-        if str(e).strip()]
-    wildcard_requested = "*" in raw_providers or "*" in raw_endpoints
-    configured_providers = {
-        p.lower() for p in raw_providers if p != "*"}
+    raw_prov_attr = getattr(cfg, "hybrid_rescue_allowed_providers", ()) or ()
+    if isinstance(raw_prov_attr, str):
+        raw_prov_attr = (raw_prov_attr,)
+    raw_providers = [str(p).strip() for p in raw_prov_attr if str(p).strip()]
+    raw_ep_attr = getattr(cfg, "hybrid_rescue_allowed_endpoints", ()) or ()
+    if isinstance(raw_ep_attr, str):
+        raw_ep_attr = (raw_ep_attr,)
+    raw_endpoints = [str(e).strip() for e in raw_ep_attr if str(e).strip()]
     consent_provider = str(
         getattr(cfg, "hybrid_consent_provider", "") or "").strip().lower()
-    provider_constraint_conflict = wildcard_requested
-    if consent_provider:
+
+    invalid_pattern = (
+        any(not _is_valid_explicit_provider(p) for p in raw_providers)
+        or any(not _is_valid_explicit_endpoint(e) for e in raw_endpoints)
+        or (bool(consent_provider)
+            and not _is_valid_explicit_provider(consent_provider))
+    )
+    configured_providers = {
+        p.lower() for p in raw_providers if _is_valid_explicit_provider(p)}
+    provider_constraint_conflict = invalid_pattern
+    if consent_provider and not invalid_pattern:
         # WP-9618 consent provider is a hard constraint, never an addition.
         if configured_providers and consent_provider not in configured_providers:
             provider_constraint_conflict = True
             allowed_providers: set[str] = set()
         else:
             allowed_providers = {consent_provider}
-    else:
+    elif not invalid_pattern:
         allowed_providers = set(configured_providers)
+    else:
+        allowed_providers = set()
     explicit_provider_allowlist = bool(allowed_providers)
-    endpoints = {e for e in raw_endpoints if e != "*"}
+    endpoints = (
+        {e.rstrip("/") for e in raw_endpoints if _is_valid_explicit_endpoint(e)}
+        if not invalid_pattern else set())
     profiles = getattr(cfg, "profiles", None) or {}
     if isinstance(profiles, dict) and not provider_constraint_conflict:
         for body in profiles.values():
@@ -2837,6 +3112,9 @@ def outbound_policy_from_cfg(cfg: Any):
             prov = str(body.get("provider") or "").strip().lower()
             base = str(body.get("base_url") or "").strip()
             if not prov or not base:
+                continue
+            if (not _is_valid_explicit_provider(prov)
+                    or not _is_valid_explicit_endpoint(base)):
                 continue
             if consent_provider:
                 if prov != consent_provider:
@@ -2849,16 +3127,15 @@ def outbound_policy_from_cfg(cfg: Any):
     prov = str(getattr(cfg, "provider", "") or "").strip().lower()
     provider_ok = (
         not provider_constraint_conflict
+        and _is_valid_explicit_provider(prov)
+        and _is_valid_explicit_endpoint(base)
         and (not consent_provider or prov == consent_provider)
         and (not explicit_provider_allowlist or prov in allowed_providers))
     if base and prov and provider_ok:
         endpoints.add(base.rstrip("/"))
         allowed_providers.add(prov)
-    if provider_constraint_conflict:
-        allowed_providers = set()
-        endpoints = set()
-    if not allowed_providers or not endpoints:
-        # Fail closed: never fall back to "*" wildcards.
+    if provider_constraint_conflict or not allowed_providers or not endpoints:
+        # Fail closed: never fall back to "*" or glob wildcards.
         allowed_providers = {"__no_allowed_provider__"}
         endpoints = {"__no_allowed_endpoint__"}
         local_only = True
@@ -3005,12 +3282,14 @@ def cfg_segments_from_params(cfg: Any, *,
             raise RescueDenied(("invalid_files",))
     if segments is None and files:
         segs = []
+        sanitized_files = []
         for item in files:
             if isinstance(item, Mapping):
                 path = str(item.get("path") or item.get("name") or "")
                 if root is not None and path:
                     _contained_path(root, path)
-                text = item.get("text", item.get("content"))
+                text = (item.get("text") if item.get("text") is not None
+                        else item.get("content"))
                 if text is None:
                     if root is not None:
                         resolved = _contained_path(
@@ -3028,6 +3307,18 @@ def cfg_segments_from_params(cfg: Any, *,
                 segs.append(op.make_segment(
                     str(item.get("id") or f"file:{path}"), kind,
                     str(text), path=path, project=project))
+                clean_item: dict[str, Any] = {}
+                for k in _SAFE_FILE_META_KEYS:
+                    v = item.get(k)
+                    if isinstance(v, str) and v:
+                        clean_item[k] = v
+                if "content" in item and "text" not in item:
+                    clean_item["content"] = str(text)
+                else:
+                    clean_item["text"] = str(text)
+                    if "content" in item:
+                        clean_item["content"] = str(text)
+                sanitized_files.append(clean_item)
             else:
                 raw_path = str(item)
                 if root is not None:
@@ -3048,7 +3339,7 @@ def cfg_segments_from_params(cfg: Any, *,
                 segs.append(op.make_segment(
                     f"file:{seg_path}", "file_content", text,
                     path=seg_path, project=project))
-        return tuple(segs), {"files": files} if all(
+        return tuple(segs), {"files": sanitized_files} if all(
             isinstance(f, Mapping) for f in files) else {}
     segs = _coerce_segments(segments, project=project)
     return segs, {}
@@ -3185,17 +3476,31 @@ def rescue_workflow_action(cfg: Any, root: str | Path, action: str,
             # Revision binding tracks disk paths so changed files are detected
             # at dispatch/apply even across process restarts.
             files_arg = _snapshot_paths()
-        elif params.get("files") and all(
-                isinstance(f, Mapping) for f in params.get("files") or ()):
-            files_arg = {}
-            for f in params["files"]:
-                path_key = str(f.get("path") or f.get("name") or "")
-                if path_key:
-                    _contained_path(root_path, path_key)
-                files_arg[path_key] = str(f.get("text", f.get("content", "")))
         elif params.get("files"):
-            files_arg = [_contained_relative(root_path, p)
-                         for p in params["files"]]
+            raw_files = params["files"]
+            if not isinstance(raw_files, (list, tuple)):
+                raise RescueDenied(("invalid_files",))
+            if all(not isinstance(f, Mapping) for f in raw_files):
+                files_arg = [_contained_relative(root_path, p)
+                             for p in raw_files]
+            else:
+                files_arg = {}
+                for f in raw_files:
+                    if isinstance(f, Mapping):
+                        path_key = str(f.get("path") or f.get("name") or "")
+                        inline_text = (
+                            f.get("text") if f.get("text") is not None
+                            else f.get("content"))
+                        if inline_text is None:
+                            rel = _contained_relative(root_path, path_key)
+                            files_arg[rel] = None
+                        else:
+                            if path_key:
+                                _contained_path(root_path, path_key)
+                            files_arg[path_key] = str(inline_text)
+                    else:
+                        rel = _contained_relative(root_path, f)
+                        files_arg[rel] = None
         pv = session.preview(
             blocker, destination=dest, segments=segs,
             extra=extra, files=files_arg,

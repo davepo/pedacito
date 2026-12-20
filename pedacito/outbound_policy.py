@@ -1890,7 +1890,22 @@ def final_inspection_reasons(
         body = str(token or "")
         if len(body.strip()) < 4:
             continue
-        if any(_contains_token(chunk, body) for chunk in texts):
+        candidates = [body]
+        stripped = body.strip()
+        if stripped != body:
+            candidates.append(stripped)
+        crlf_norm = body.replace("\r\n", "\n").replace("\r", "\n")
+        if crlf_norm not in candidates:
+            candidates.append(crlf_norm)
+        crlf_stripped = crlf_norm.strip()
+        if crlf_stripped not in candidates:
+            candidates.append(crlf_stripped)
+        if any(
+            _contains_token(chunk, cand)
+            for cand in candidates
+            if len(cand) >= 4
+            for chunk in texts
+        ):
             reasons.append("excluded_segment_content_present")
             break
 
@@ -1998,6 +2013,7 @@ class SendGate:
         payload: Any,
         *,
         segments: Iterable[ContentSegment] | None = None,
+        excluded_texts: Iterable[str] = (),
         now: float | None = None,
     ) -> OutboundQuote:
         now = self._now(now)
@@ -2039,6 +2055,10 @@ class SendGate:
         data = serialize_payload(payload)
         content_hash = _sha256_bytes(data)
         excluded = self._compute_dropped_texts(request, decision, segs)
+        if excluded_texts:
+            extra_excluded = tuple(str(t) for t in excluded_texts if str(t))
+            if extra_excluded:
+                excluded = tuple(dict.fromkeys((*excluded, *extra_excluded)))
         reasons = final_inspection_reasons(
             data, request=request, decision=decision,
             policy=self.policy, excluded_texts=excluded)
