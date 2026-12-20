@@ -48,6 +48,7 @@ import contextlib
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -598,18 +599,98 @@ def _reject_json_constant(const: str) -> Any:
     raise ValueError("invalid_json_constant")
 
 
+def _canonicalize_json_value(
+    value: Any, *, max_depth: int = 128, max_nodes: int = 1_000_000,
+) -> Any:
+    """Recursively normalize any Python value into a plain JSON value.
+
+    Ancestor-container cycle detection allows valid shared-reference DAGs while
+    rejecting true cycles. All containers become exact built-in ``dict``/``list``
+    so serialization, wire inspection, and billing consume identical structures.
+    """
+    active: set[int] = set()
+    nodes = 0
+
+    def _walk(val: Any, depth: int) -> Any:
+        nonlocal nodes
+        nodes += 1
+        if nodes > max_nodes:
+            raise RescueDenied(("invalid_payload_structure",))
+        if val is None:
+            return None
+        if isinstance(val, bool):
+            return bool(val)
+        if isinstance(val, int):
+            return val if type(val) is int else int.__int__(val)
+        if isinstance(val, float):
+            f = val if type(val) is float else float.__float__(val)
+            if not math.isfinite(f):
+                raise RescueDenied(("invalid_payload_json",))
+            return f
+        if isinstance(val, str):
+            s = val if type(val) is str else str.__str__(val)
+            try:
+                s.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise RescueDenied(("invalid_payload_encoding",)) from exc
+            return s
+        if isinstance(val, Mapping):
+            if depth >= max_depth:
+                raise RescueDenied(("invalid_payload_structure",))
+            oid = id(val)
+            if oid in active:
+                raise RescueDenied(("invalid_payload_structure",))
+            active.add(oid)
+            try:
+                out: dict[str, Any] = {}
+                for k, v in val.items():
+                    if not isinstance(k, str):
+                        raise RescueDenied(("invalid_payload_structure",))
+                    ks = k if type(k) is str else str.__str__(k)
+                    try:
+                        ks.encode("utf-8")
+                    except UnicodeEncodeError as exc:
+                        raise RescueDenied(
+                            ("invalid_payload_encoding",)) from exc
+                    if ks in out:
+                        raise RescueDenied(("duplicate_payload_json_key",))
+                    out[ks] = _walk(v, depth + 1)
+                return out
+            finally:
+                active.remove(oid)
+        if isinstance(val, (list, tuple)):
+            if depth >= max_depth:
+                raise RescueDenied(("invalid_payload_structure",))
+            oid = id(val)
+            if oid in active:
+                raise RescueDenied(("invalid_payload_structure",))
+            active.add(oid)
+            try:
+                return [_walk(item, depth + 1) for item in val]
+            finally:
+                active.remove(oid)
+        raise RescueDenied(("invalid_payload_structure",))
+
+    try:
+        return _walk(value, 0)
+    except RecursionError as exc:
+        raise RescueDenied(("invalid_payload_structure",)) from exc
+
+
 def _coerce_json_object_payload(payload_obj: Any) -> dict[str, Any]:
     """Strictly parse/validate any payload form into a canonical dict."""
     if isinstance(payload_obj, Mapping):
-        if any(not isinstance(key, str) for key in payload_obj.keys()):
-            raise RescueDenied(("invalid_payload_structure",))
-        return dict(payload_obj)
+        return _canonicalize_json_value(payload_obj)
     if isinstance(payload_obj, (bytes, bytearray)):
         try:
             raw_text = bytes(payload_obj).decode("utf-8")
         except UnicodeDecodeError as exc:
             raise RescueDenied(("invalid_payload_encoding",)) from exc
     elif isinstance(payload_obj, str):
+        try:
+            payload_obj.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise RescueDenied(("invalid_payload_encoding",)) from exc
         raw_text = payload_obj
     else:
         raise RescueDenied(("payload_must_be_json_object",))
@@ -625,7 +706,7 @@ def _coerce_json_object_payload(payload_obj: Any) -> dict[str, Any]:
         raise RescueDenied(("invalid_payload_json",)) from exc
     if not isinstance(parsed, dict):
         raise RescueDenied(("payload_must_be_json_object",))
-    return parsed
+    return _canonicalize_json_value(parsed)
 
 
 def _normalize_wire_payload(
@@ -636,7 +717,7 @@ def _normalize_wire_payload(
     payload_obj = _coerce_json_object_payload(payload_obj)
 
     dest_model = str(getattr(dest, "model", "") or "").strip()
-    if "model" in payload_obj and payload_obj["model"] is not None:
+    if "model" in payload_obj:
         raw_model = payload_obj["model"]
         if not isinstance(raw_model, str):
             raise RescueDenied(("invalid_payload_model",))
@@ -651,19 +732,17 @@ def _normalize_wire_payload(
 
     count_values: list[tuple[str, Any]] = []
     for key in ("n", "best_of", "num_completions", "num_generations"):
-        if key in payload_obj and payload_obj[key] is not None:
+        if key in payload_obj:
             count_values.append((key, payload_obj[key]))
-    gen_cfg_raw = payload_obj.get("generationConfig")
-    if gen_cfg_raw is not None:
-        if not isinstance(gen_cfg_raw, Mapping):
+    gen_cfg: dict[str, Any] | None = None
+    if "generationConfig" in payload_obj:
+        gen_cfg_raw = payload_obj["generationConfig"]
+        if not isinstance(gen_cfg_raw, dict):
             raise RescueDenied(("invalid_generation_config",))
-        gen_cfg = dict(gen_cfg_raw)
-        payload_obj["generationConfig"] = gen_cfg
-        if gen_cfg.get("candidateCount") is not None:
+        gen_cfg = gen_cfg_raw
+        if "candidateCount" in gen_cfg:
             count_values.append(("generationConfig.candidateCount",
-                                 gen_cfg.get("candidateCount")))
-    else:
-        gen_cfg = None
+                                 gen_cfg["candidateCount"]))
     for _label, raw_count in count_values:
         if (isinstance(raw_count, bool)
                 or not isinstance(raw_count, int)
@@ -676,7 +755,7 @@ def _normalize_wire_payload(
     present_top_keys: list[str] = []
     for tok_key in ("max_tokens", "max_completion_tokens",
                     "max_output_tokens"):
-        if tok_key in payload_obj and payload_obj[tok_key] is not None:
+        if tok_key in payload_obj:
             present_top_keys.append(tok_key)
             raw_tok = payload_obj[tok_key]
             if isinstance(raw_tok, (bool, float)) or not isinstance(raw_tok, int):
@@ -688,7 +767,7 @@ def _normalize_wire_payload(
                 raise RescueDenied(("max_tokens_exceeds_policy",))
             effective_max_tokens = min(effective_max_tokens, req_tok)
     gen_max_present = False
-    if isinstance(gen_cfg, dict) and gen_cfg.get("maxOutputTokens") is not None:
+    if isinstance(gen_cfg, dict) and "maxOutputTokens" in gen_cfg:
         gen_max_present = True
         raw_tok = gen_cfg.get("maxOutputTokens")
         if isinstance(raw_tok, (bool, float)) or not isinstance(raw_tok, int):
@@ -1669,7 +1748,7 @@ class ScopedRescueSession:
                 payload_bytes.decode("utf-8"),
                 object_pairs_hook=_no_duplicate_keys_hook,
                 parse_constant=_reject_json_constant)
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             payload = payload_bytes
         request = op.OutboundRequest(
             destination=dest,
@@ -2175,6 +2254,11 @@ class ScopedRescueSession:
         except RescueDenied as exc:
             self._record("preview_denied", reasons=list(exc.reasons))
             raise
+        if extra is not None and not isinstance(extra, Mapping):
+            self._record("preview_denied",
+                         reasons=["invalid_payload_structure"],
+                         provider=str(getattr(destination, "provider", "")))
+            raise RescueDenied(("invalid_payload_structure",))
         segs = _coerce_segments(segments, project=project)
         if payload is None and not segs:
             self._record("preview_denied", reasons=["empty_outbound_context"])
@@ -2183,7 +2267,8 @@ class ScopedRescueSession:
             files, root=self.workspace_root)
         preview = self._build_preview(
             blocker=blocker, destination=dest, segments=segs,
-            payload_override=payload, extra=dict(extra or {}),
+            payload_override=payload,
+            extra=extra if extra is not None else {},
             file_hashes=file_hashes, file_paths=file_paths,
             max_cost_usd=max_cost, project=project, purpose=purpose,
             credential_id=credential_id, storage=storage,
@@ -2253,6 +2338,12 @@ class ScopedRescueSession:
                 self._record("preview_denied", reasons=list(decision.reasons))
                 raise RescueDenied(decision.reasons)
         safe_extra = _sanitize_extra(extra, segments)
+        try:
+            safe_extra = _coerce_json_object_payload(safe_extra)
+        except RescueDenied as exc:
+            self._record("preview_denied", reasons=list(exc.reasons),
+                         provider=destination.provider)
+            raise
         if payload_override is not None:
             payload_obj = payload_override
         else:
@@ -2755,9 +2846,28 @@ class ScopedRescueSession:
                 payload_hash = _sha256_bytes(data)
                 raw_payload_input: Any = data
             elif payload is not None:
-                data = op.serialize_payload(payload)
+                if isinstance(payload, (bytes, bytearray)):
+                    data = bytes(payload)
+                    raw_payload_input = data
+                elif isinstance(payload, str):
+                    try:
+                        data = payload.encode("utf-8")
+                    except UnicodeEncodeError as exc:
+                        self._record("dispatch_denied", nonce=cv.nonce,
+                                     reasons=["invalid_payload_encoding"])
+                        raise RescueDenied(
+                            ("invalid_payload_encoding",)) from exc
+                    raw_payload_input = data
+                else:
+                    try:
+                        coerced_payload = _coerce_json_object_payload(payload)
+                    except RescueDenied as exc:
+                        self._record("dispatch_denied", nonce=cv.nonce,
+                                     reasons=list(exc.reasons))
+                        raise
+                    data = op.serialize_payload(coerced_payload)
+                    raw_payload_input = coerced_payload
                 payload_hash = _sha256_bytes(data)
-                raw_payload_input = payload
             else:
                 data = preview.payload_bytes
                 payload_hash = _sha256_bytes(data)

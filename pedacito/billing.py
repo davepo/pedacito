@@ -37,6 +37,7 @@ import binascii
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
@@ -1428,6 +1429,111 @@ def _payload_cache_ttl_hours(payload: dict[str, Any]) -> tuple[bool, float]:
     return has_cache, ttl_hours
 
 
+def _canonicalize_billing_containers(
+    value: Any, *, max_depth: int = 64,
+) -> tuple[Any, bool]:
+    """Normalize containers to plain JSON types and flag non-canonical input.
+
+    Defense-in-depth for direct billing callers: cycles, non-JSON values,
+    non-string/duplicate keys, over-deep nesting, and non-finite floats are
+    flagged so strict quoting fails closed instead of silently undercounting.
+    """
+    active: set[int] = set()
+    invalid = False
+
+    def _walk(val: Any, depth: int) -> Any:
+        nonlocal invalid
+        if val is None:
+            return None
+        if isinstance(val, bool):
+            return bool(val)
+        if isinstance(val, int):
+            try:
+                return val if type(val) is int else int.__int__(val)
+            except Exception:
+                invalid = True
+                return 0
+        if isinstance(val, float):
+            try:
+                f = val if type(val) is float else float.__float__(val)
+            except Exception:
+                invalid = True
+                return 0.0
+            if not math.isfinite(f):
+                invalid = True
+                return 0.0
+            return f
+        if isinstance(val, str):
+            try:
+                s = val if type(val) is str else str.__str__(val)
+            except Exception:
+                invalid = True
+                return ""
+            try:
+                s.encode("utf-8")
+            except UnicodeEncodeError:
+                invalid = True
+            return s
+        if isinstance(val, Mapping):
+            if depth >= max_depth:
+                invalid = True
+                return {}
+            oid = id(val)
+            if oid in active:
+                invalid = True
+                return {}
+            active.add(oid)
+            try:
+                out: dict[str, Any] = {}
+                for k, v in val.items():
+                    if not isinstance(k, str):
+                        invalid = True
+                        continue
+                    try:
+                        ks = k if type(k) is str else str.__str__(k)
+                    except Exception:
+                        invalid = True
+                        continue
+                    try:
+                        ks.encode("utf-8")
+                    except UnicodeEncodeError:
+                        invalid = True
+                    if ks in out:
+                        invalid = True
+                    out[ks] = _walk(v, depth + 1)
+                return out
+            except Exception:
+                invalid = True
+                return {}
+            finally:
+                active.remove(oid)
+        if isinstance(val, (list, tuple)):
+            if depth >= max_depth:
+                invalid = True
+                return []
+            oid = id(val)
+            if oid in active:
+                invalid = True
+                return []
+            active.add(oid)
+            try:
+                return [_walk(item, depth + 1) for item in val]
+            except Exception:
+                invalid = True
+                return []
+            finally:
+                active.remove(oid)
+        invalid = True
+        return None
+
+    try:
+        canonical = _walk(value, 0)
+    except RecursionError:
+        invalid = True
+        canonical = {}
+    return canonical, invalid
+
+
 def estimate_payload_tokens(
     payload: dict[str, Any] | None,
     *,
@@ -1462,6 +1568,18 @@ def estimate_payload_tokens(
     if payload is not None and not isinstance(payload, dict):
         unknown_components.append("payload:non_dict")
     payload = payload if isinstance(payload, dict) else {}
+    if isinstance(payload, dict):
+        payload, payload_non_canonical = _canonicalize_billing_containers(payload)
+        if payload_non_canonical:
+            unknown_components.append("payload:non_canonical")
+    if messages is not None:
+        if isinstance(messages, (list, tuple)):
+            messages, messages_non_canonical = (
+                _canonicalize_billing_containers(messages))
+            if messages_non_canonical:
+                unknown_components.append("messages:non_canonical")
+        else:
+            unknown_components.append("messages:non_canonical")
 
     explicit_bound_val: int | None = None
     explicit_bound_bad = False
@@ -1563,6 +1681,13 @@ def estimate_payload_tokens(
                 a, u = _text_advisory_upper(str(m), est)
                 msg_tokens += a
                 bound_msg += 8 + u
+    elif wire_msgs:
+        b = _count_content_bounds(wire_msgs, est)
+        msg_tokens += int(b["advisory_text"])
+        image_tokens += int(b["advisory_images"])
+        bound_msg += int(b["upper_text"])
+        bound_images += int(b["upper_images"])
+        unknown_components.extend(b["unknown"])
 
     # Tools (OpenAI, Anthropic, Gemini, Responses) + billable provider tools.
     tools = payload.get("tools")
@@ -1595,6 +1720,11 @@ def estimate_payload_tokens(
                     unknown_components.append("tool:unknown")
             elif ttype not in recognized_tool_types:
                 unknown_components.append("tool:unknown")
+    elif tools:
+        unknown_components.append("tool:unknown")
+        a, u = _json_bytes_upper(tools, est)
+        tool_tokens += a
+        bound_tools += u
 
     # Schemas (response_format, text.format, generationConfig.responseSchema).
     for schema_obj in (
@@ -1616,19 +1746,29 @@ def estimate_payload_tokens(
     out_cap = 0
     out_invalid = False
     for key in ("max_completion_tokens", "max_tokens", "max_output_tokens"):
-        if key in payload and payload[key] is not None:
-            n, bad = _parse_token_bound(payload[key])
+        if key in payload:
+            if payload[key] is None:
+                out_invalid = True
+            else:
+                n, bad = _parse_token_bound(payload[key])
+                if bad:
+                    out_invalid = True
+                elif n is not None:
+                    out_cap = max(out_cap, n)
+    gen_cfg = payload.get("generationConfig")
+    if "generationConfig" in payload and not isinstance(
+            payload.get("generationConfig"), dict):
+        out_invalid = True
+        gen_cfg = None
+    if isinstance(gen_cfg, dict) and "maxOutputTokens" in gen_cfg:
+        if gen_cfg["maxOutputTokens"] is None:
+            out_invalid = True
+        else:
+            n, bad = _parse_token_bound(gen_cfg["maxOutputTokens"])
             if bad:
                 out_invalid = True
             elif n is not None:
                 out_cap = max(out_cap, n)
-    gen_cfg = payload.get("generationConfig")
-    if isinstance(gen_cfg, dict) and gen_cfg.get("maxOutputTokens") is not None:
-        n, bad = _parse_token_bound(gen_cfg["maxOutputTokens"])
-        if bad:
-            out_invalid = True
-        elif n is not None:
-            out_cap = max(out_cap, n)
     if isinstance(max_tokens, bool):
         out_invalid = True
     elif max_tokens:
@@ -1642,18 +1782,24 @@ def estimate_payload_tokens(
     # completions; invalid/zero counts make the output bound unknown.
     valid_counts: list[int] = []
     for key in ("n", "best_of", "num_completions", "num_generations"):
-        if key in payload and payload[key] is not None:
-            count, bad = _parse_token_bound(payload[key])
+        if key in payload:
+            if payload[key] is None:
+                out_invalid = True
+            else:
+                count, bad = _parse_token_bound(payload[key])
+                if bad or count is None or count <= 0:
+                    out_invalid = True
+                else:
+                    valid_counts.append(count)
+    if isinstance(gen_cfg, dict) and "candidateCount" in gen_cfg:
+        if gen_cfg["candidateCount"] is None:
+            out_invalid = True
+        else:
+            count, bad = _parse_token_bound(gen_cfg["candidateCount"])
             if bad or count is None or count <= 0:
                 out_invalid = True
             else:
                 valid_counts.append(count)
-    if isinstance(gen_cfg, dict) and gen_cfg.get("candidateCount") is not None:
-        count, bad = _parse_token_bound(gen_cfg.get("candidateCount"))
-        if bad or count is None or count <= 0:
-            out_invalid = True
-        else:
-            valid_counts.append(count)
     completion_multiplier = max([1, *valid_counts])
 
     reasoning_budget, reasoning_requested, reasoning_invalid = _extract_reasoning_config(
@@ -1875,7 +2021,8 @@ def quote_attempt(
     payload_model_text = (
         str(payload_model).strip()
         if isinstance(payload_model, str) else "")
-    if payload_model is not None and not isinstance(payload_model, str):
+    if (isinstance(payload, dict) and "model" in payload
+            and not isinstance(payload["model"], str)):
         unknown_components.append("model:wire_mismatch")
     elif (wire_model_text and payload_model_text
           and payload_model_text.lower() != wire_model_text.lower()):
