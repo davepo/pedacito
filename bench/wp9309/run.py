@@ -40,6 +40,7 @@ import os
 import platform
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -50,9 +51,14 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+# WP9309-D01: the production runner NEVER inserts the repository root into
+# sys.path. Doing so let a repo-source (editable) ``pedacito`` shadow the
+# installed candidate wheel, so "wheel" evidence could silently come from the
+# source tree. The runner must be importable from an immutable copy outside the
+# repo (e.g. ``python -I <copy>/run.py`` from a neutral cwd); ``pedacito`` is
+# resolved exclusively from the interpreter's installed site-packages. Test-only
+# path setup lives in test_runner.py.
+RUNNER_PATH = Path(__file__).resolve()
 
 # --------------------------------------------------------------------------- #
 # Frozen protocol constants (from the approved WP-9309 G6c plan)
@@ -61,6 +67,7 @@ if str(REPO_ROOT) not in sys.path:
 SCHEMA_VERSION = 1
 WORK_PACKAGE = "WP-9309"
 GATE = "G6c"
+FINAL_PHASE = "final-frozen-candidate"
 SEED = 20260903
 DEVELOPMENT_TIERS = ("4B", "9B", "14B", "27B-35B+")
 OPTIONAL_TIER_35B = "35B-optional"
@@ -133,8 +140,54 @@ CREDENTIAL_ENV_VARS = ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"
                        "GITHUB_TOKEN", "GH_TOKEN", "HF_TOKEN",
                        "TOGETHER_API_KEY", "MISTRAL_API_KEY", "XAI_API_KEY",
                        "OPENROUTER_API_KEY")
+# WP9309-D04/D13: comparator personal-configuration environment. These must be
+# detected by isolation checks and stripped from every measured/isolated run;
+# a stray OPENCODE_CONFIG/OPENCHAMBER_* variable can re-attach personal or
+# background-service state to a comparator arm.
+COMPARATOR_ENV_PREFIXES = ("OPENCODE_", "OPENCHAMBER_")
 
-RUNNER_VERSION = "wp9309-g6c-1"
+# WP9309-D10: the schedule harness label is the ACTUAL arm identity, never a
+# blanket "pedacito" (baseline/comparator cells were mislabeled).
+ARM_HARNESSES = {
+    "candidate": "pedacito",
+    "baseline_v092": "pedacito-v0.9.2",
+    "baseline_v095": "pedacito-v0.9.5",
+    "pi": "pi",
+    "opencode": "opencode",
+    "aider": "aider",
+}
+
+# WP9309-D10 matrix audit (plan §6 / readiness diagnosis): the preserved
+# development freeze carries 2,208 cells (768 dev + 720 candidate LH7 + 720
+# baseline_v092 LH7, blocked when unconfigured). The final minimum with one
+# verified external comparator is 2,928 (768 + 1,440 + 720); the optional
+# published v0.9.5 baseline adds 720 more -> 3,648.
+CORE_SCHEDULE_CELLS = 2208
+EXTERNAL_COMPARATOR_LH7_CELLS = 720
+FINAL_MIN_SCHEDULE_CELLS = 2928
+OPTIONAL_SCHEDULE_CELLS = 3648
+
+# WP9309-D09: the retained v0.9.2 baseline wheel identity the baseline arm must
+# match (frozen release evidence).
+BASELINE_V092_WHEEL_SHA256 = (
+    "09d90fe8ff5f8050eaad79114e5cc15042dc48eff6521384eea823fcd4191b2d")
+BASELINE_V095_WHEEL_SHA256 = (
+    "1e799d09838d4056159137e5729d95c77370067885f7a6e924c6abf6c585acb0")
+# Strict [environments.<arm>] dict schema (WP9309-D09). A bare path string or a
+# dict missing any required key is UNVERIFIED and can never execute. Baseline
+# arms carry a wheel identity; comparator arms carry a binary identity.
+ARM_ENV_REQUIRED_KEYS = ("command", "wheel_sha256", "version")
+COMPARATOR_ENV_REQUIRED_KEYS = ("command", "binary_sha256", "version")
+ARM_ENV_OPTIONAL_KEYS = ("adapter", "python", "venv", "home", "config",
+                         "state", "data", "cache", "config_sha256",
+                         "wheel_path", "expected_version", "profile",
+                         "binary_path")
+
+RUNNER_VERSION = "wp9309-g6c-2"
+# WP9309-D01/D02: the runner file identity is recorded in the manifest so final
+# evidence names the exact runner binary that produced it.
+RUNNER_FILE_SHA256 = hashlib.sha256(
+    RUNNER_PATH.read_bytes()).hexdigest() if RUNNER_PATH.is_file() else None
 
 
 # --------------------------------------------------------------------------- #
@@ -219,7 +272,7 @@ def is_loopback_host(host: str) -> bool:
 
 
 def check_env_isolation(env: dict | None = None) -> list[str]:
-    """Violations of the network/credential isolation contract."""
+    """Violations of the network/credential/comparator isolation contract."""
     env = os.environ if env is None else env
     problems: list[str] = []
     for name in PROXY_ENV_VARS:
@@ -228,6 +281,12 @@ def check_env_isolation(env: dict | None = None) -> list[str]:
     for name in CREDENTIAL_ENV_VARS:
         if env.get(name):
             problems.append(f"provider credential present: {name}")
+    # WP9309-D13: personal OpenCode/Chamber configuration variables survive
+    # naive isolation and re-attach personal state to comparator runs.
+    for name in sorted(env):
+        if any(name.startswith(prefix) for prefix in COMPARATOR_ENV_PREFIXES) \
+                and env.get(name):
+            problems.append(f"comparator personal-config variable present: {name}")
     return problems
 
 
@@ -239,10 +298,46 @@ class ForbiddenTrafficError(RuntimeError):
     """Any destination other than the exact trusted loopback endpoint."""
 
 
-class GuardedHTTP:
-    """HTTP client that refuses every destination but the frozen endpoint."""
+# WP9309-D13: the frozen Lemonade control-plane paths. The allowlist is EXACT
+# (normalized path equality), never a URL prefix: ``/api/v1-extra`` and similar
+# prefix-bypass paths are refused.
+DEFAULT_ALLOWED_API_PATHS = ("/api/v1/health", "/api/v1/models",
+                             "/api/v1/load", "/api/v1/unload")
 
-    def __init__(self, endpoint: str):
+
+def _normalize_url_path(url: str) -> str:
+    from urllib.parse import urlparse
+    import posixpath
+    parsed = urlparse(url)
+    path = parsed.path or "/"
+    path = posixpath.normpath(path)
+    if not path.startswith("/"):
+        path = "/" + path
+    return path.rstrip("/") or "/"
+
+
+class _StrictRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuses every redirect whose target is not exactly allowlisted.
+
+    urllib follows redirects by default; a loopback endpoint could bounce to a
+    hosted destination. Every redirect target is validated against the guard's
+    exact allowlist and refused otherwise (WP9309-D13)."""
+
+    def __init__(self, guard: "GuardedHTTP"):
+        self._guard = guard
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not self._guard.allows(newurl):
+            raise ForbiddenTrafficError(
+                f"redirect target refused (not exactly allowlisted): {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class GuardedHTTP:
+    """HTTP client that refuses every destination but the exact frozen
+    loopback endpoint paths (WP9309-D13)."""
+
+    def __init__(self, endpoint: str, *, allowed_paths=None):
         from urllib.parse import urlparse
         if not endpoint.startswith("http://"):
             raise ValueError("endpoint must be plain http")
@@ -250,18 +345,27 @@ class GuardedHTTP:
         if parsed.scheme != "http" or not is_loopback_host(parsed.hostname or ""):
             raise ForbiddenTrafficError(f"endpoint not loopback: {endpoint}")
         self.endpoint = endpoint.rstrip("/")
-        self._prefixes = (self.endpoint,)
+        self._netloc = parsed.netloc
+        self._base_path = _normalize_url_path(self.endpoint)
+        paths = tuple(allowed_paths) if allowed_paths else \
+            DEFAULT_ALLOWED_API_PATHS
+        self._allowed_paths = tuple(_normalize_url_path(p) for p in paths)
 
     def allows(self, url: str) -> bool:
         from urllib.parse import urlparse
         parsed = urlparse(url)
         if parsed.scheme != "http":
             return False
-        host = parsed.hostname or ""
-        if not is_loopback_host(host):
+        if not is_loopback_host(parsed.hostname or ""):
             return False
-        full = f"{parsed.scheme}://{parsed.netloc}{parsed.path or '/'}"
-        return any(full.rstrip("/").startswith(prefix) for prefix in self._prefixes)
+        if parsed.netloc != self._netloc:
+            return False
+        path = _normalize_url_path(url)
+        base = self._base_path.rstrip("/")
+        # exact normalized path equality against the frozen allowlist; no
+        # prefix matching (WP9309-D13 path-prefix bypass closed)
+        return any(path == (base + allowed).rstrip("/")
+                   for allowed in self._allowed_paths)
 
     def request_json(self, url: str, *, data: dict | None = None,
                      timeout: float = 10.0):
@@ -273,8 +377,9 @@ class GuardedHTTP:
             headers={"Content-Type": "application/json",
                      "Accept": "application/json"} if body else
             {"Accept": "application/json"})
+        opener = urllib.request.build_opener(_StrictRedirectHandler(self))
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 text = resp.read().decode("utf-8", errors="replace")
             return json.loads(text) if text.strip() else {}
         except urllib.error.HTTPError as exc:
@@ -580,7 +685,9 @@ def derive_schedule(*, seed: int, corpora: dict[str, list[str]],
                                                    repetition, task_key),
                                 "lane": corpus,
                                 "corpus": corpus,
-                                "harness": "pedacito",
+                                # WP9309-D10: the harness label is the ACTUAL
+                                # arm identity, never a blanket "pedacito".
+                                "harness": ARM_HARNESSES.get(arm, arm),
                                 "arm": arm,
                                 "tier": tier,
                                 "model_id": TIER_MODEL_IDS.get(tier, ""),
@@ -646,30 +753,51 @@ def collect_hardware(drm_root: Path | str = "/sys/class/drm") -> dict:
     return hw
 
 
-def collect_candidate_identity() -> dict:
-    """Identity of the pedacito build this runner would score with."""
-    import pedacito
-    identity = {
-        "version": getattr(pedacito, "__version__", ""),
-        "import_path": str(Path(pedacito.__file__).resolve()),
-        "python": sys.version.split()[0],
-    }
-    in_tree = str(REPO_ROOT) in identity["import_path"]
-    identity["resolves_to_repo_tree"] = in_tree
-    identity["install_mode"] = (
-        "repo-source-editable" if in_tree else "installed")
-    identity["missing_flags"] = []
-    if in_tree:
-        identity["missing_flags"].append(
-            "candidate imports from the repository source tree (editable "
-            "install); scored runs require a wheel-installed isolated "
-            "environment")
+def _implicit_source_roots() -> list[Path]:
+    """Source-repo roots implied by this runner's own location (WP9309-D01).
+
+    When the runner sits at the canonical ``<repo>/bench/wp9309/run.py``
+    layout, that repository is a protected source root. A runner copied
+    outside any repo contributes no implicit root — configured roots
+    (``[candidate] source_repo_root`` / ``[paths] source_repo_roots``) then
+    drive the outside-repo checks instead.
+    """
+    roots: list[Path] = []
+    if len(RUNNER_PATH.parents) >= 3:
+        candidate = RUNNER_PATH.parents[2]
+        if (candidate / "pedacito").is_dir():
+            roots.append(candidate)
+    return roots
+
+
+def _source_roots(config: dict | None) -> list[Path]:
+    """Configured + implicit source-repo roots for identity/outside-repo
+    checks (WP9309-D01: the runner copy may live outside the repo)."""
+    roots = list(_implicit_source_roots())
+    cfg = config or {}
+    declared = []
+    root = (cfg.get("candidate") or {}).get("source_repo_root")
+    if root:
+        declared.append(root)
+    for extra in (cfg.get("paths") or {}).get("source_repo_roots") or []:
+        declared.append(extra)
+    for raw in declared:
+        try:
+            resolved = Path(str(raw)).resolve()
+        except OSError:
+            continue
+        if resolved not in roots:
+            roots.append(resolved)
+    return roots
+
+
+def _git_identity(root: Path) -> tuple[str | None, str | None]:
     commit = branch = None
-    if (REPO_ROOT / ".git").exists():
+    if (root / ".git").exists():
         for attr, cmd in (("commit", ["git", "rev-parse", "HEAD"]),
                           ("branch", ["git", "branch", "--show-current"])):
             try:
-                proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True,
+                proc = subprocess.run(cmd, cwd=str(root), capture_output=True,
                                       text=True, timeout=10)
                 if proc.returncode == 0:
                     if attr == "commit":
@@ -678,9 +806,135 @@ def collect_candidate_identity() -> dict:
                         branch = proc.stdout.strip()
             except (OSError, subprocess.TimeoutExpired):
                 pass
+    return commit, branch
+
+
+def collect_candidate_identity(config: dict | None = None, *,
+                               config_sha256: str | None = None) -> dict:
+    """Identity of the pedacito build this runner would score with.
+
+    WP9309-D01/D02: records the full candidate provenance — wheel path,
+    SHA-256, size, distribution metadata version, ``direct_url``/editable
+    state, actual import origin, ``sys.prefix``, Python, runner file
+    SHA-256/version, config hash and source commit. Every provenance defect
+    lands in ``missing_flags``; the final phase fails closed on them.
+    """
+    import pedacito
+    cfg = config or {}
+    source_roots = _source_roots(cfg)
+    identity = {
+        "version": getattr(pedacito, "__version__", ""),
+        "import_path": str(Path(pedacito.__file__).resolve()),
+        "sys_prefix": str(Path(sys.prefix).resolve()),
+        "python": sys.version.split()[0],
+        "runner_version": RUNNER_VERSION,
+        "runner_file_sha256": RUNNER_FILE_SHA256,
+        "config_sha256": config_sha256,
+        "wheel_path": None,
+        "wheel_sha256": None,
+        "wheel_size_bytes": None,
+        "expected_wheel_sha256": (cfg.get("candidate") or {}).get(
+            "wheel_sha256"),
+        "dist_version": None,
+        "direct_url": None,
+        "editable": None,
+        "install_mode": "installed",
+        "resolves_to_repo_tree": False,
+        "source_roots": [str(r) for r in source_roots],
+        "source_commit": None,
+        "source_branch": None,
+        "missing_flags": [],
+    }
+    missing: list[str] = []
+    import_path = identity["import_path"]
+    in_tree = any(str(root) in import_path for root in source_roots)
+    identity["resolves_to_repo_tree"] = in_tree
+
+    # distribution metadata / editable state (WP9309-D02)
+    try:
+        import importlib.metadata as md
+        dist = md.distribution("pedacito")
+        identity["dist_version"] = dist.version
+        try:
+            direct_url_raw = dist.read_text("direct_url.json")
+            identity["direct_url"] = json.loads(direct_url_raw) \
+                if direct_url_raw else None
+        except Exception:
+            identity["direct_url"] = None
+    except Exception:
+        identity["dist_version"] = None
+    editable = in_tree
+    if isinstance(identity["direct_url"], dict):
+        dir_info = identity["direct_url"].get("dir_info") or {}
+        if dir_info.get("editable"):
+            editable = True
+    identity["editable"] = editable
+    identity["install_mode"] = (
+        "repo-source-editable" if editable or in_tree else "installed")
+
+    # configured candidate wheel identity (WP9309-D02)
+    wheel_cfg = (cfg.get("candidate") or {}).get("wheel_path")
+    if wheel_cfg:
+        wheel_path = Path(str(wheel_cfg))
+        identity["wheel_path"] = str(wheel_path)
+        if wheel_path.is_file():
+            identity["wheel_size_bytes"] = wheel_path.stat().st_size
+            identity["wheel_sha256"] = sha256_file(wheel_path)
+        else:
+            missing.append("candidate-wheel-file-missing")
+    if identity["expected_wheel_sha256"]:
+        if not identity["wheel_sha256"]:
+            missing.append("candidate-wheel-hash-unavailable")
+        elif identity["wheel_sha256"] != identity["expected_wheel_sha256"]:
+            missing.append("candidate-wheel-hash-mismatch")
+    else:
+        missing.append("candidate-wheel-sha256-not-declared")
+    if in_tree or editable:
+        missing.append(
+            "candidate imports from the repository source tree (editable "
+            "install); scored runs require a wheel-installed isolated "
+            "environment")
+
+    commit = branch = None
+    for root in source_roots:
+        commit, branch = _git_identity(root)
+        if commit:
+            break
     identity["source_commit"] = commit
     identity["source_branch"] = branch
+    identity["missing_flags"] = missing
     return identity
+
+
+def candidate_import_isolation_problems(identity: dict, *,
+                                        source_roots=None) -> list[str]:
+    """WP9309-D01 isolated runner/import identity assertions.
+
+    The candidate import must resolve under the runner's site-packages (or
+    sys.prefix) and no configured/implicit source-repo path may be importable
+    as ``pedacito``.
+    """
+    problems: list[str] = []
+    roots = [Path(r) for r in (source_roots
+                               if source_roots is not None
+                               else identity.get("source_roots") or [])]
+    import_path = str(identity.get("import_path") or "")
+    if not identity.get("wheel_sha256"):
+        problems.append("candidate wheel_sha256 missing; wheel install "
+                        "cannot be proven")
+    if identity.get("editable") or identity.get("resolves_to_repo_tree"):
+        problems.append("candidate import resolves to a repo/source tree "
+                        "(editable install)")
+    for root in roots:
+        if str(root) in import_path:
+            problems.append(f"candidate import path resolves under source "
+                            f"root {root}")
+    prefix = str(identity.get("sys_prefix") or "")
+    if prefix and prefix not in import_path and "site-packages" not in \
+            import_path.lower():
+        problems.append("candidate import path is outside the runner "
+                        "sys.prefix/site-packages")
+    return problems
 
 
 def collect_server_inventory(endpoint: str) -> dict:
@@ -741,6 +995,93 @@ def collect_model_weights(model_files: dict[str, str], *, skip: bool) -> dict:
             entry["weight_hash_status"] = "path-missing"
         out[tier] = entry
     return out
+
+
+# --------------------------------------------------------------------------- #
+# Comparator configuration: known paths, profiles, bench-side validation
+# (WP9309-D04/D06)
+# --------------------------------------------------------------------------- #
+
+def _load_opencode_adapter():
+    """Load the bench-local OpenCode adapter from any launch layout.
+
+    Returns the module or None when it is not importable (for example an
+    immutable ``python -I -P`` runner copy without the sibling module). The
+    OpenCode arm then fails closed: an unverifiable wrapper is never READY.
+    """
+    for loader in (lambda: __import__("opencode_adapter"),
+                   lambda: __import__("wp9309.opencode_adapter",
+                                      fromlist=["opencode_adapter"]),
+                   lambda: __import__("bench.wp9309.opencode_adapter",
+                                      fromlist=["opencode_adapter"])):
+        try:
+            return loader()
+        except ImportError:
+            continue
+    return None
+
+
+def collect_comparator_config(config: dict | None) -> tuple[dict, dict]:
+    """([comparators.known_paths], [comparators.profiles]) from config."""
+    cfg = config or {}
+    comparators_cfg = cfg.get("comparators") or {}
+    known_paths = comparators_cfg.get("known_paths") or {}
+    profiles = comparators_cfg.get("profiles") or {}
+    if not isinstance(known_paths, dict):
+        known_paths = {}
+    if not isinstance(profiles, dict):
+        profiles = {}
+    return known_paths, profiles
+
+
+def validate_comparator_profiles(config: dict | None, probes: dict,
+                                endpoint: str) -> dict:
+    """Bench-side INDEPENDENT comparator profile validation (WP9309-D06).
+
+    The product ``_has_local_profile`` only inspects declarations; this
+    verifies the binary path/SHA-256/version, isolated dirs, exact loopback
+    provider/model, disabled external providers, budgets/timeouts and the
+    wrapper contract. Declaration-only or incomplete profiles fail closed and
+    never schedule comparator cells.
+    """
+    known_paths, profiles = collect_comparator_config(config)
+    adapter = _load_opencode_adapter()
+    verified: dict[str, dict] = {}
+    probes = probes if isinstance(probes, dict) else {}
+    for name in COMPARATOR_HARNESSES:
+        profile = profiles.get(name)
+        probe = probes.get(name) or {}
+        entry: dict = {"verified": False, "issues": [], "profile": None,
+                       "probe_status": probe.get("status")}
+        if profile is None:
+            entry["issues"].append("no comparator profile configured")
+            verified[name] = entry
+            continue
+        if adapter is None:
+            entry["issues"].append(
+                "opencode adapter module not importable; wrapper contract "
+                "cannot be verified")
+            verified[name] = entry
+            continue
+        issues = adapter.validate_profile(profile, endpoint=endpoint)
+        # the known path must agree with the profile binary
+        known = known_paths.get(name)
+        if known and str(known) != str(profile.get("binary_path")):
+            issues.append(f"known_paths[{name}] != profile binary_path")
+        entry["issues"] = issues
+        entry["verified"] = not issues
+        isolated_config = str(profile.get("isolated_config") or "")
+        config_doc = (Path(isolated_config) / "opencode.wp9309.json") \
+            if isolated_config else None
+        entry["profile"] = {
+            "binary_path": profile.get("binary_path"),
+            "binary_sha256": profile.get("binary_sha256"),
+            "version": profile.get("version"),
+            "config_sha256": sha256_file(config_doc)
+            if config_doc is not None and config_doc.is_file() else None,
+        }
+        verified[name] = entry
+    return verified
 
 
 # --------------------------------------------------------------------------- #
@@ -850,6 +1191,79 @@ def bwrap_smoke() -> dict:
     return result
 
 
+def final_readiness_gate(*, config: dict | None = None, candidate: dict,
+                         wheels: dict | None = None, models: dict | None,
+                         server: dict | None, arms: dict | None,
+                         comparator_verification: dict | None,
+                         bwrap_ok: bool,
+                         environment_specs: dict | None = None) -> dict:
+    """WP9309-D02/D05/D16: the fail-closed FINAL qualification gate.
+
+    This gate is deliberately separate from the tooling preflight verdict: a
+    passing tooling preflight never certifies qualification. The final phase
+    fails closed on every missing input below. The two product-code gaps and
+    the pending LH7 human review keep the gate BLOCKED until separate product
+    work and independent review evidence exist — an offline repair cannot
+    certify them.
+    """
+    missing: list[str] = []
+    flags = list((candidate or {}).get("missing_flags") or [])
+    missing.extend(f"candidate: {flag}" for flag in flags)
+    for problem in candidate_import_isolation_problems(candidate or {}):
+        if problem not in flags:
+            missing.append(f"candidate-import: {problem}")
+    if models is None:
+        missing.append("weights: not verified at this stage (hashed at freeze)")
+    else:
+        for tier, entry in sorted((models or {}).items()):
+            status = entry.get("weight_hash_status")
+            if status != "hashed":
+                missing.append(f"weights: tier {tier} {status}")
+    server = server or {}
+    for key in ("backend", "args", "template", "sampling", "reasoning",
+                "tools", "effective_context"):
+        if server.get(key) in (None, "", [], {}):
+            missing.append(f"server: {key} not frozen")
+    environment_specs = environment_specs or {}
+    for _corpus, arm_list in sorted((arms or {}).items()):
+        for arm in arm_list:
+            if arm == "candidate":
+                continue
+            if arm.startswith("baseline_"):
+                spec = environment_specs.get(arm) or {}
+                if not spec.get("verified"):
+                    issues = spec.get("issues") or ["unverified"]
+                    missing.append(f"arm {arm}: environment unverified "
+                                   f"({'; '.join(map(str, issues))[:160]})")
+            else:
+                entry = (comparator_verification or {}).get(arm) or {}
+                if not entry.get("verified"):
+                    missing.append(f"comparator {arm}: profile not fully "
+                                   f"verified (declaration-only never schedules)")
+    if not any((comparator_verification or {}).get(name, {}).get("verified")
+               for name in COMPARATOR_HARNESSES):
+        missing.append("final minimum requires one verified external "
+                       f"comparator arm ({EXTERNAL_COMPARATOR_LH7_CELLS} LH7 "
+                       "cells)")
+    if not bwrap_ok:
+        missing.append("bwrap sandbox enforcement not proven; unsandboxed "
+                       "grading is refused, never a fallback")
+    # Product-code gaps: cannot be fixed inside bench/docs scope (WP9309-D05/D08).
+    missing.append("product gap: in-product test/holdout subprocesses are not "
+                   "bwrap-sandboxed (separate product WP required)")
+    missing.append("product gap: harness steps lack per-step timestamps; "
+                   "first-useful-action stays bounded/unobservable "
+                   "(separate product WP required)")
+    missing.append("LH7 human-intent review pending: verified LH7 metrics stay "
+                   "blocked until independent resolution evidence is imported")
+    return {
+        "status": "BLOCKED" if missing else "PASS",
+        "missing": missing,
+        "note": "tooling preflight is not qualification; the final phase fails "
+                "closed on every entry above",
+    }
+
+
 def run_preflight_checks(config: dict, *, run_negative_controls: bool = True,
                          workdir: Path | None = None) -> dict:
     """All preflight checks. Read-only; no inference anywhere."""
@@ -904,14 +1318,41 @@ def run_preflight_checks(config: dict, *, run_negative_controls: bool = True,
         add(f"baseline-wheel-{name}", bool(entry.get("match")),
             f"sha256={entry.get('sha256')} expected={entry.get('expected_sha256')}")
 
+    # WP9309-D09: preflight verifies configured non-candidate arm environments
+    # (frozen baseline wheel SHA + venv -I import origin/version/no source
+    # tree). Comparator arms are validated through the profile validation.
+    environments = config.get("environments") or {}
+    arm_env_results: dict[str, dict] = {}
+    for arm, env_spec in sorted(environments.items()):
+        if arm in COMPARATOR_HARNESSES:
+            continue
+        arm_env_results[arm] = probe_arm_environment(
+            arm, env_spec, source_roots=_source_roots(config))
+    for arm, result in sorted(arm_env_results.items()):
+        add(f"arm-environment-{arm}", bool(result.get("verified")),
+            "; ".join(result.get("issues") or []) or
+            "baseline wheel SHA + venv import origin verified",
+            issues=result.get("issues"), probe=result.get("probe"))
+
+    known_paths, profiles = collect_comparator_config(config)
+    comparator_verification: dict = {}
     try:
         from pedacito import comparison
-        probes = comparison.probe_comparators()
+        # WP9309-D06: wire configured known_paths/profiles into the probe and
+        # validate profiles bench-side (independent of product declarations).
+        probes = comparison.probe_comparators(known_paths=known_paths,
+                                              profiles=profiles)
+        comparator_verification = validate_comparator_profiles(
+            config, probes, endpoint)
         add("comparator-probes", True,
-            "offline probe complete (no model calls)",
+            "offline probe complete (no model calls); bench-side profile "
+            "validation independent of product declarations",
             probes={k: v.get("status") for k, v in (probes or {}).items()},
+            profile_validation={k: {"verified": v.get("verified"),
+                                    "issues": v.get("issues")}
+                                for k, v in comparator_verification.items()},
             note="BLOCKED_INCOMPATIBLE/BLOCKED_UNAVAILABLE reported honestly; "
-                 "no hosted fallback")
+                 "no hosted fallback; declaration-only profiles never READY")
     except Exception as exc:
         probes = {"error": f"{type(exc).__name__}: {exc}"}
         add("comparator-probes", False, str(exc))
@@ -922,10 +1363,17 @@ def run_preflight_checks(config: dict, *, run_negative_controls: bool = True,
         else "bwrap enforcement incomplete; bwrap-dependent graders BLOCKED",
         **{k: v for k, v in sandbox.items() if k != "ok"})
 
-    candidate = collect_candidate_identity()
-    add("candidate-identity", True,
+    # WP9309-D02/D16: candidate identity is conditional — editable/source
+    # imports and missing/mismatched wheel provenance are BLOCKED, never PASS.
+    candidate = collect_candidate_identity(config)
+    identity_problems = candidate_import_isolation_problems(candidate)
+    candidate_ok = not candidate["missing_flags"] and not identity_problems
+    add("candidate-identity", candidate_ok,
         f"pedacito {candidate['version']} via {candidate['install_mode']} "
-        f"@ {candidate['source_commit']}", **candidate)
+        f"@ {candidate['source_commit']}"
+        + (f"; issues: {'; '.join(candidate['missing_flags'] + identity_problems)[:200]}"
+           if not candidate_ok else ""),
+        **candidate)
 
     dev_manifest_path = (config.get("paths") or {}).get("development_manifest")
     lh7_path = (config.get("paths") or {}).get("lh7_corpus")
@@ -961,11 +1409,29 @@ def run_preflight_checks(config: dict, *, run_negative_controls: bool = True,
         except Exception as exc:
             add("offline-negative-controls", False, f"{type(exc).__name__}: {exc}")
 
+    # WP9309-D01: outside-repo checks use the CONFIGURED source-repo roots (the
+    # runner copy may legitimately live outside the repo).
     evidence_root = (config.get("paths") or {}).get("evidence_root")
-    outside_repo = bool(evidence_root) and REPO_ROOT not in Path(evidence_root).parents \
-        and Path(evidence_root) != REPO_ROOT
+    roots = _source_roots(config)
+    resolved_evidence = Path(str(evidence_root)).resolve() if evidence_root \
+        else None
+    inside_repo = bool(resolved_evidence) and any(
+        resolved_evidence == root or root in resolved_evidence.parents
+        for root in roots)
+    outside_repo = bool(evidence_root) and not inside_repo
     add("evidence-outside-repo", outside_repo,
-        f"evidence_root={evidence_root}")
+        f"evidence_root={evidence_root}; source_roots={[str(r) for r in roots]}")
+
+    # WP9309-D16: the final qualification gate is SEPARATE from the tooling
+    # preflight verdict below.
+    preflight_specs = dict(arm_env_results)
+    final_gate = final_readiness_gate(
+        config=config, candidate=candidate, wheels=wheels, models=None,
+        server=config.get("server") or {},
+        arms=resolve_arms(probes, environments, comparator_verification),
+        comparator_verification=comparator_verification,
+        bwrap_ok=bool(sandbox.get("ok")),
+        environment_specs=preflight_specs)
 
     statuses = [c["status"] for c in checks]
     report = {
@@ -973,6 +1439,7 @@ def run_preflight_checks(config: dict, *, run_negative_controls: bool = True,
         "work_package": WORK_PACKAGE,
         "gate": GATE,
         "runner_version": RUNNER_VERSION,
+        "runner_file_sha256": RUNNER_FILE_SHA256,
         "generated_utc": utc_now_iso(),
         "inference_performed": False,
         "hosted_calls": 0,
@@ -985,6 +1452,7 @@ def run_preflight_checks(config: dict, *, run_negative_controls: bool = True,
         "server": server,
         "wheels": wheels,
         "comparator_probes": probes,
+        "comparator_profile_validation": comparator_verification,
         "sandbox": sandbox,
         "candidate": candidate,
         "negative_controls": {
@@ -993,6 +1461,7 @@ def run_preflight_checks(config: dict, *, run_negative_controls: bool = True,
         },
         "verdict": ("PASS" if "BLOCKED" not in statuses and "FAIL" not in statuses
                     else "PASS_WITH_BLOCKED" if "FAIL" not in statuses else "FAIL"),
+        "final_qualification": final_gate,
     }
     return report
 
@@ -1012,7 +1481,11 @@ def build_frozen_manifest(*, run_id: str, measurement_phase: str,
                           tiers: tuple[str, ...] = DEVELOPMENT_TIERS,
                           contexts: tuple[int, ...] = PRIMARY_CONTEXTS,
                           repetitions: int = REPETITIONS,
-                          frozen_at: str | None = None) -> tuple[dict, list[dict], list[str]]:
+                          frozen_at: str | None = None,
+                          environment_specs: dict | None = None,
+                          config_sha256: str | None = None,
+                          comparator_verification: dict | None = None,
+                          ) -> tuple[dict, list[dict], list[str]]:
     """Pure builder: (manifest, schedule, errors). No I/O, no timestamps
     beyond the injected frozen_at, so tests can drive it with synthetic data."""
     errors: list[str] = []
@@ -1140,17 +1613,52 @@ def build_frozen_manifest(*, run_id: str, measurement_phase: str,
             "shell": "bounded to the workspace copy",
         },
         "telemetry": {
-            "vram": "sampled from sysfs when readable; otherwise null with flag",
+            "vram": "periodic sysfs sampling while readable; otherwise null "
+                    "with explicit missing flags (WP9309-D12)",
             "rss": "resource.getrusage per attempt",
             "sampling_interval_s": 0.5,
         },
     }
+
+    # WP9309-D03: per-arm expected artifact identity map frozen in the
+    # manifest; receipt validation compares every receipt against its arm.
+    candidate_entry = candidate if isinstance(candidate, dict) else {}
+    baseline_entries = baseline_wheels if isinstance(baseline_wheels, dict) else {}
+    v092 = baseline_entries.get("v0.9.2") or {}
+    v095 = baseline_entries.get("v0.9.5") or {}
+    artifact_identities = {
+        "candidate": {"wheel_sha256": candidate_entry.get("wheel_sha256"),
+                      "version": candidate_entry.get("version")},
+        "baseline_v092": {
+            "wheel_sha256": v092.get("sha256") or BASELINE_V092_WHEEL_SHA256,
+            "version": "0.9.2",
+            "verified": bool(v092.get("match")),
+        },
+        "baseline_v095": {
+            "wheel_sha256": v095.get("sha256") or BASELINE_V095_WHEEL_SHA256,
+            "version": "0.9.5",
+            "verified": bool(v095.get("match")),
+        },
+    }
+    for name in COMPARATOR_HARNESSES:
+        verification = (comparator_verification or {}).get(name) or {}
+        if verification.get("verified"):
+            profile = verification.get("profile") or {}
+            artifact_identities[name] = {
+                "binary_sha256": profile.get("binary_sha256"),
+                "version": profile.get("version"),
+                "config_sha256": profile.get("config_sha256"),
+                "verified": True,
+            }
 
     manifest = {
         "schema_version": SCHEMA_VERSION,
         "work_package": WORK_PACKAGE,
         "gate": GATE,
         "runner_version": RUNNER_VERSION,
+        # WP9309-D01/D02: exact runner binary identity in the manifest.
+        "runner": {"version": RUNNER_VERSION,
+                   "file_sha256": RUNNER_FILE_SHA256},
         "measurement_phase": measurement_phase,
         "phase_note": ("development calibration at the planning commit; final G6c "
                        "requires the exact G6b/WP-9628 frozen distribution and "
@@ -1167,6 +1675,12 @@ def build_frozen_manifest(*, run_id: str, measurement_phase: str,
         "hardware": hardware,
         "protocol": protocol,
         "comparators": comparators,
+        # WP9309-D06/D09/D10: verified environment/command/profile specs and
+        # the config hash are frozen; execute must match them (no drift).
+        "comparator_verification": comparator_verification or {},
+        "environment_specs": environment_specs or {},
+        "config_sha256": config_sha256,
+        "artifact_identities": artifact_identities,
         "arms": arms,
         "extensions": {
             "context_32768": "unexecuted-by-default",
@@ -1174,6 +1688,12 @@ def build_frozen_manifest(*, run_id: str, measurement_phase: str,
             "comparator_arms": "scheduled only when READY with verified isolated "
                                "local profile",
             "hosted_hybrid_lanes": "unexecuted (forbidden)",
+        },
+        "schedule_counts": {
+            "core_cells": CORE_SCHEDULE_CELLS,
+            "final_minimum_cells": FINAL_MIN_SCHEDULE_CELLS,
+            "optional_cells": OPTIONAL_SCHEDULE_CELLS,
+            "external_comparator_lh7_cells": EXTERNAL_COMPARATOR_LH7_CELLS,
         },
         "schedule_sha256": sha256_json(schedule),
     }
@@ -1227,21 +1747,95 @@ def validate_frozen_manifest(manifest: dict, schedule: list[dict]) -> list[str]:
         errors.append(f"server endpoint invalid: {exc}")
     if manifest.get("schedule_sha256") != sha256_json(schedule):
         errors.append("schedule_sha256 does not match schedule contents")
+    # WP9309-D10: schedule harness labels must be the actual arm identities.
+    for cell in schedule:
+        expected_harness = ARM_HARNESSES.get(cell.get("arm"), cell.get("arm"))
+        if cell.get("harness") != expected_harness:
+            errors.append(f"cell {cell.get('cell_id')}: harness label "
+                          f"{cell.get('harness')!r} != {expected_harness!r}")
+            break
+    # WP9309-D01/D02: runner identity, config hash and artifact map structure.
+    runner = manifest.get("runner")
+    if isinstance(runner, dict):
+        if runner.get("version") != RUNNER_VERSION:
+            errors.append("runner.version does not match this runner build")
+        if runner.get("file_sha256") and RUNNER_FILE_SHA256 and \
+                runner.get("file_sha256") != RUNNER_FILE_SHA256:
+            errors.append("runner.file_sha256 does not match this runner copy")
+    config_sha = manifest.get("config_sha256")
+    if config_sha and not (isinstance(config_sha, str)
+                           and len(config_sha) == 64):
+        errors.append("config_sha256 must be a 64-hex digest or absent")
+    identities = manifest.get("artifact_identities")
+    if isinstance(identities, dict):
+        for arm, entry in identities.items():
+            if not isinstance(entry, dict):
+                errors.append(f"artifact_identities[{arm}] is not a dict")
+    elif identities is not None:
+        errors.append("artifact_identities must be a map")
+    # WP9309-D02: the final phase fails closed on incomplete provenance.
+    if manifest.get("measurement_phase") == FINAL_PHASE:
+        candidate = manifest.get("candidate") or {}
+        wheel_sha = candidate.get("wheel_sha256")
+        if not (isinstance(wheel_sha, str) and len(wheel_sha) == 64):
+            errors.append("final phase requires a 64-hex candidate wheel_sha256")
+        if candidate.get("editable") or candidate.get("resolves_to_repo_tree"):
+            errors.append("final phase refuses an editable/source candidate")
+        if candidate.get("missing_flags"):
+            errors.append(f"final phase candidate blocked: "
+                          f"{candidate['missing_flags']}")
+        for tier, entry in sorted((manifest.get("models") or {}).items()):
+            if entry.get("weight_hash_status") != "hashed":
+                errors.append(f"final phase: weights tier {tier} not hashed")
+        server = manifest.get("server") or {}
+        for key in ("backend", "args", "template", "sampling", "reasoning",
+                    "tools", "effective_context"):
+            if server.get(key) in (None, "", [], {}):
+                errors.append(f"final phase: server.{key} not frozen")
+        if not config_sha:
+            errors.append("final phase requires the frozen config hash")
+        identities = manifest.get("artifact_identities") or {}
+        for arm in {c.get("arm") for c in schedule}:
+            entry = identities.get(arm)
+            if not isinstance(entry, dict) or not entry.get("wheel_sha256") \
+                    and not entry.get("binary_sha256"):
+                errors.append(f"final phase: arm {arm} lacks a frozen artifact "
+                              f"identity")
     return errors
 
 
-def resolve_arms(comparators: dict, environments: dict) -> dict[str, list[str]]:
-    """Arm schedule per corpus. Comparator arms join only when READY with a
-    verified compatible profile and a configured isolated environment; an
+def _verified_env_spec(env, arm: str | None = None) -> bool:
+    """WP9309-D09: only the full strict dict schema counts as a verified arm
+    environment — baseline arms need command + wheel_sha256 + version,
+    comparator arms need command + binary_sha256 + version. A bare path
+    string — or any dict missing a required key — is unverified and never
+    schedules/executes."""
+    if not isinstance(env, dict):
+        return False
+    keys = COMPARATOR_ENV_REQUIRED_KEYS if arm in COMPARATOR_HARNESSES \
+        else ARM_ENV_REQUIRED_KEYS
+    return all(env.get(k) for k in keys)
+
+
+def resolve_arms(comparators: dict, environments: dict,
+                 comparator_verification: dict | None = None) -> dict[str, list[str]]:
+    """Arm schedule per corpus. Comparator arms join ONLY when fully READY:
+    product probe READY+compatible AND bench-side independent profile
+    verification AND a verified strict-dict environment spec (WP9309-D06/D09/
+    D10). A bare path string or a declaration-only profile never schedules. An
     unavailable comparator is recorded, never replaced by hosted inference."""
     arms = {"development": ["candidate"], "lh7": ["candidate", "baseline_v092"]}
     comparators = comparators if isinstance(comparators, dict) else {}
+    verification = comparator_verification \
+        if isinstance(comparator_verification, dict) else {}
     for name in COMPARATOR_HARNESSES:
         probe = comparators.get(name) or {}
+        entry = verification.get(name) or {}
+        env = environments.get(name)
         if probe.get("status") == "READY" and probe.get("compatible") \
-                and environments.get(name):
+                and entry.get("verified") and _verified_env_spec(env, name):
             arms["lh7"].append(name)
-    if environments.get("baseline_v095"):
+    if _verified_env_spec(environments.get("baseline_v095"), "baseline_v095"):
         arms["lh7"].append("baseline_v095")
     return arms
 
@@ -1251,10 +1845,16 @@ def resolve_arm_spec(arm: str, config: dict) -> dict:
     non-candidate arm from ever running candidate code (plan §4B: never modify
     candidate behavior to make an older baseline appear compatible).
 
+    WP9309-D09: a non-candidate arm executes ONLY with the strict
+    ``[environments.<arm>]`` dict schema (command + wheel_sha256 + version;
+    optional adapter/python/venv/isolated dirs/config hash). A bare path or an
+    incomplete dict is ``…-arm-unverified`` and can never execute.
+
     Returns {"kind": "candidate"} for the candidate arm; {"kind": "isolated",
     "env", "artifact"} for a non-candidate arm with a verified isolated
     environment/command; or {"kind": "blocked", "reason", "detail"} when the
-    environment is absent (…-arm-unconfigured) or unverified (…-arm-unverified).
+    environment is absent (…-arm-unconfigured) or unverified
+    (…-arm-unverified).
     """
     if arm == "candidate":
         return {"kind": "candidate"}
@@ -1267,21 +1867,131 @@ def resolve_arm_spec(arm: str, config: dict) -> dict:
                           "candidate harness must never stand in for this arm"}
     if isinstance(env, dict):
         command = env.get("command")
+        if arm in COMPARATOR_HARNESSES:
+            # comparator arms carry a BINARY identity, never a wheel
+            binary_sha = env.get("binary_sha256")
+            version = env.get("version")
+            if command and binary_sha and version:
+                install_path = command[0] if isinstance(command, list) \
+                    else command
+                return {"kind": "isolated", "env": env,
+                        "artifact": {"binary_sha256": binary_sha,
+                                     "version": version,
+                                     "install_path": install_path,
+                                     "arm": arm,
+                                     "adapter": env.get("adapter") or ""}}
+            return {"kind": "blocked", "reason": f"{arm}-arm-unverified",
+                    "artifact": None,
+                    "detail": "comparator environment lacks the verified "
+                              "dispatch contract (command + binary_sha256 + "
+                              "version); candidate harness must never stand in"}
         wheel_sha = env.get("wheel_sha256")
-        python = env.get("python") or env.get("path")
-        if command:
+        version = env.get("version")
+        python = env.get("python") or env.get("venv") or env.get("path")
+        if command and wheel_sha and version:
             return {"kind": "isolated", "env": env,
                     "artifact": {"wheel_sha256": wheel_sha,
-                                 "version": env.get("version"),
-                                 "install_path": python, "arm": arm}}
+                                 "version": version,
+                                 "install_path": python, "arm": arm,
+                                 "adapter": env.get("adapter") or ""}}
         return {"kind": "blocked", "reason": f"{arm}-arm-unverified",
                 "artifact": None,
-                "detail": "isolated environment has no verified dispatch "
-                          "command; candidate harness must never stand in"}
+                "detail": "isolated environment lacks the verified dispatch "
+                          "contract (command + wheel_sha256 + version); "
+                          "candidate harness must never stand in"}
     return {"kind": "blocked", "reason": f"{arm}-arm-unverified",
             "artifact": None,
             "detail": "environment given as a bare path without a verified "
                       "dispatch command"}
+
+
+def probe_arm_environment(arm: str, env_spec, *, source_roots=None) -> dict:
+    """Offline verification of a non-candidate arm environment (WP9309-D09).
+
+    Checks the strict dict schema, the declared wheel SHA against the frozen
+    baseline identity (v0.9.2 ``09d90fe8…b1d2``), the optional wheel file hash,
+    and probes the venv interpreter with ``-I`` so the baseline code's ACTUAL
+    import origin/version is recorded — never the candidate source tree.
+    """
+    result: dict = {"arm": arm, "verified": False, "issues": [], "probe": None,
+                    "spec": env_spec if isinstance(env_spec, dict) else None}
+    issues = result["issues"]
+    if not isinstance(env_spec, dict):
+        issues.append("env spec is not a dict (bare paths are unverified)")
+        return result
+    missing = [k for k in ARM_ENV_REQUIRED_KEYS if not env_spec.get(k)]
+    if missing:
+        issues.append(f"env spec missing required keys: {missing}")
+    wheel_sha = env_spec.get("wheel_sha256")
+    expected = {"baseline_v092": BASELINE_V092_WHEEL_SHA256,
+                "baseline_v095": BASELINE_V095_WHEEL_SHA256}.get(arm)
+    if expected and wheel_sha != expected:
+        issues.append(f"wheel_sha256 {str(wheel_sha)[:12]}… != frozen baseline "
+                      f"{expected[:12]}…")
+    wheel_path = env_spec.get("wheel_path")
+    if wheel_path:
+        p = Path(str(wheel_path))
+        if not p.is_file():
+            issues.append(f"wheel file missing: {wheel_path}")
+        elif wheel_sha and sha256_file(p) != wheel_sha:
+            issues.append("wheel file sha256 does not match the declared "
+                          "wheel_sha256")
+    python = env_spec.get("python")
+    if not python and env_spec.get("venv"):
+        python = str(Path(str(env_spec["venv"])) / "bin" / "python")
+    if python:
+        probe_env = {k: v for k, v in os.environ.items()
+                     if k not in CREDENTIAL_ENV_VARS and k not in PROXY_ENV_VARS
+                     and not any(k.startswith(p)
+                                 for p in COMPARATOR_ENV_PREFIXES)}
+        for key, var in (("home", "HOME"), ("config", "XDG_CONFIG_HOME"),
+                         ("state", "XDG_STATE_HOME"),
+                         ("data", "XDG_DATA_HOME"),
+                         ("cache", "XDG_CACHE_HOME")):
+            if env_spec.get(key):
+                probe_env[var] = str(env_spec[key])
+        probe_cmd = [str(python), "-I", "-c",
+                     "import pedacito; print(pedacito.__file__); "
+                     "print(getattr(pedacito, '__version__', ''))"]
+        try:
+            proc = subprocess.run(
+                probe_cmd, capture_output=True, text=True, timeout=60,
+                env=probe_env, cwd=str(env_spec.get("home") or Path(".")),
+                stdin=subprocess.DEVNULL)
+            lines = (proc.stdout or "").strip().splitlines()
+            if proc.returncode != 0 or len(lines) < 2:
+                issues.append(f"venv import probe failed: "
+                              f"{(proc.stderr or '').strip()[:160]}")
+            else:
+                import_path = lines[0].strip()
+                version = lines[1].strip()
+                result["probe"] = {"import_path": import_path,
+                                   "version": version,
+                                   "python": str(python)}
+                if "site-packages" not in import_path:
+                    issues.append(f"baseline import not under venv "
+                                  f"site-packages: {import_path}")
+                if env_spec.get("venv") and \
+                        str(Path(str(env_spec["venv"]))) not in import_path:
+                    issues.append(f"baseline import not under the declared "
+                                  f"venv: {import_path}")
+                roots = [str(r) for r in (source_roots
+                                          if source_roots is not None
+                                          else _source_roots(None))]
+                for root in roots:
+                    if root in import_path:
+                        issues.append(f"baseline import resolves under source "
+                                      f"root {root}: {import_path}")
+                expected_version = env_spec.get("expected_version")
+                if expected_version and version != expected_version:
+                    issues.append(f"baseline version {version} != expected "
+                                  f"{expected_version}")
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            issues.append(f"venv import probe error: {type(exc).__name__}")
+    else:
+        issues.append("no python/venv configured for the import-origin probe")
+    result["verified"] = not issues
+    return result
 
 
 def _tier_band(model_id: str) -> str:
@@ -1302,7 +2012,14 @@ def _tier_band(model_id: str) -> str:
 def cmd_freeze(args) -> int:
     config = load_config(args.config)
     out = Path(args.out)
-    _require_outside_repo(out)
+    _require_outside_repo(out, roots=_source_roots(config))
+    phase = args.phase or "development-calibration"
+    # WP9309-D02: --force and weight-hash skipping are refused in the final
+    # phase — a final freeze can never be forced past missing provenance.
+    if phase == FINAL_PHASE and (args.force or args.skip_weight_hashes):
+        print("freeze error: --force/--skip-weight-hashes are refused in the "
+              f"{FINAL_PHASE} phase", file=sys.stderr)
+        return 2
     dev_manifest_path = (config.get("paths") or {}).get("development_manifest")
     lh7_path = (config.get("paths") or {}).get("lh7_corpus")
     dev_manifest, dev_errors = verify_development_manifest_file(dev_manifest_path) \
@@ -1328,13 +2045,27 @@ def cmd_freeze(args) -> int:
             print(f"corpus error: {err}", file=sys.stderr)
         return 2
 
-    candidate = collect_candidate_identity()
+    try:
+        config_sha = sha256_file(args.config)
+    except OSError:
+        config_sha = None
+    candidate = collect_candidate_identity(config, config_sha256=config_sha)
     wheels = collect_wheel_identities({
         "v0.9.2": (config.get("wheels") or {}).get("baseline_v092"),
         "v0.9.5": (config.get("wheels") or {}).get("baseline_v095_published"),
     })
-    server = {"endpoint": (config.get("server") or {}).get("endpoint", ""),
-              "version": None, "backend": None, "args": None,
+    server_cfg = config.get("server") or {}
+    # WP9309-D02: server backend/args/template/sampling/reasoning/tools/
+    # effective-context are frozen from config (final phase requires them).
+    server = {"endpoint": server_cfg.get("endpoint", ""),
+              "version": None,
+              "backend": server_cfg.get("backend"),
+              "args": server_cfg.get("args"),
+              "template": server_cfg.get("template"),
+              "sampling": server_cfg.get("sampling"),
+              "reasoning": server_cfg.get("reasoning"),
+              "tools": server_cfg.get("tools"),
+              "effective_context": server_cfg.get("effective_context"),
               "note": "server details refreshed at execute time; unavailable "
                       "fields recorded explicitly"}
     try:
@@ -1349,17 +2080,47 @@ def cmd_freeze(args) -> int:
     hardware = collect_hardware()
     models = collect_model_weights(config.get("model_files") or {},
                                    skip=bool(args.skip_weight_hashes))
+    known_paths, profiles = collect_comparator_config(config)
     try:
         from pedacito import comparison
-        comparators = comparison.probe_comparators()
+        comparators = comparison.probe_comparators(known_paths=known_paths,
+                                                   profiles=profiles)
     except Exception as exc:
         comparators = {"error": f"{type(exc).__name__}: {exc}"}
+    # WP9309-D06: bench-side independent profile validation; declaration-only
+    # profiles never reach READY.
+    comparator_verification = validate_comparator_profiles(
+        config, comparators, server["endpoint"])
 
     environments = config.get("environments") or {}
-    arms = resolve_arms(comparators, environments)
+    arms = resolve_arms(comparators, environments, comparator_verification)
+    # WP9309-D09/D10: verify and freeze the environment specs; the final phase
+    # fails if a required baseline environment is unverified.
+    source_roots = _source_roots(config)
+    environment_specs: dict[str, dict] = {}
+    for arm, env_spec in sorted(environments.items()):
+        if arm in COMPARATOR_HARNESSES:
+            entry = comparator_verification.get(arm) or {}
+            environment_specs[arm] = {
+                "spec": env_spec if isinstance(env_spec, dict) else None,
+                "verified": bool(entry.get("verified")),
+                "issues": list(entry.get("issues") or []),
+                "probe": {"profile": entry.get("profile")},
+            }
+        else:
+            environment_specs[arm] = probe_arm_environment(
+                arm, env_spec, source_roots=source_roots)
+    if phase == FINAL_PHASE:
+        for arm in arms.get("lh7", []):
+            if arm == "candidate":
+                continue
+            spec = environment_specs.get(arm) or {}
+            if not spec.get("verified"):
+                print(f"freeze error: final phase arm {arm} environment "
+                      f"unverified: {spec.get('issues')}", file=sys.stderr)
+                return 2
 
     run_id = args.run_id or f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-freeze"
-    phase = args.phase or "development-calibration"
     manifest, schedule, errors = build_frozen_manifest(
         run_id=run_id, measurement_phase=phase,
         dev_manifest=dev_manifest, dev_registry=dev_registry,
@@ -1367,8 +2128,25 @@ def cmd_freeze(args) -> int:
         server=server, hardware=hardware, models=models,
         comparators=comparators, arms=arms,
         dev_source_path=str(dev_manifest_path) if dev_manifest_path else None,
-        lh7_source_path=str(lh7_path) if lh7_path else None)
+        lh7_source_path=str(lh7_path) if lh7_path else None,
+        environment_specs=environment_specs, config_sha256=config_sha,
+        comparator_verification=comparator_verification)
     errors += validate_frozen_manifest(manifest, schedule)
+    # WP9309-D02/D05/D16: final-phase fail-closed gate on top of the manifest
+    # validation (candidate wheel/weights/server metadata/baseline/comparator/
+    # bwrap enforcement).
+    if phase == FINAL_PHASE:
+        gate = final_readiness_gate(
+            config=config, candidate=candidate, wheels=wheels, models=models,
+            server=server, arms=arms,
+            comparator_verification=comparator_verification,
+            bwrap_ok=bool(bwrap_smoke().get("ok")),
+            environment_specs=environment_specs)
+        if gate["status"] != "PASS":
+            for entry in gate["missing"]:
+                print(f"freeze error: final gate BLOCKED — {entry}",
+                      file=sys.stderr)
+            return 2
     if errors:
         for err in errors:
             print(f"freeze error: {err}", file=sys.stderr)
@@ -1381,6 +2159,8 @@ def cmd_freeze(args) -> int:
         "generated_utc": utc_now_iso(), "hardware": hardware,
         "candidate": candidate, "wheels": wheels, "server": server,
         "models": models, "comparators": comparators,
+        "comparator_verification": comparator_verification,
+        "environment_specs": environment_specs,
         "inference_performed": False,
     })
     atomic_write_json(out / "comparator-probes.json", comparators)
@@ -1405,10 +2185,19 @@ def load_config(path: Path | str) -> dict:
         return tomllib.load(handle)
 
 
-def _require_outside_repo(path: Path) -> None:
-    resolved = path.resolve()
-    if resolved == REPO_ROOT or REPO_ROOT in resolved.parents:
-        raise SystemExit(f"evidence path must live outside the repository: {path}")
+def _require_outside_repo(path: Path, roots: list[Path] | None = None) -> None:
+    """Refuse evidence/output paths inside a protected source repository.
+
+    WP9309-D01: the checks use the configured source-repo roots (plus the
+    implicit root when this runner copy sits in a repo layout), so an
+    immutable runner copy outside the repo still enforces the boundary.
+    """
+    resolved = Path(path).resolve()
+    check_roots = roots if roots is not None else _implicit_source_roots()
+    for root in check_roots:
+        if resolved == root or root in resolved.parents:
+            raise SystemExit(f"evidence path must live outside the repository: "
+                             f"{path}")
 
 
 # --------------------------------------------------------------------------- #
@@ -1438,9 +2227,45 @@ def environment_fingerprint(manifest: dict) -> dict:
     }
 
 
+def build_schedule_cell_map(schedule: list[dict]) -> dict[str, dict]:
+    """cell_id -> schedule cell (WP9309-D03/D11 receipt binding)."""
+    return {cell["cell_id"]: cell for cell in schedule if cell.get("cell_id")}
+
+
+def build_artifact_identities(manifest: dict) -> dict[str, dict]:
+    """Per-arm expected artifact identity map (WP9309-D03).
+
+    Prefers the frozen manifest map; falls back to the candidate wheel and the
+    frozen baseline wheel identities so older manifests keep validating.
+    """
+    frozen = manifest.get("artifact_identities")
+    if isinstance(frozen, dict) and frozen:
+        return frozen
+    candidate = manifest.get("candidate") or {}
+    return {
+        "candidate": {"wheel_sha256": candidate.get("wheel_sha256"),
+                      "version": candidate.get("version")},
+        "baseline_v092": {"wheel_sha256": BASELINE_V092_WHEEL_SHA256,
+                          "version": "0.9.2"},
+        "baseline_v095": {"wheel_sha256": BASELINE_V095_WHEEL_SHA256,
+                          "version": "0.9.5"},
+    }
+
+
 def validate_receipt(rec: dict, *, manifest: dict, task_digests: dict,
-                     expected_artifact_sha: str | None) -> list[str]:
-    """Resume-time receipt validation; any problem quarantines the receipt."""
+                     expected_artifact_sha: str | None,
+                     cell_map: dict | None = None,
+                     artifact_map: dict | None = None,
+                     strict: bool = False) -> list[str]:
+    """Resume/report-time receipt validation; any problem quarantines.
+
+    WP9309-D03/D11: with a schedule cell map the receipt is validated against
+    its ACTUAL schedule cell (arm/corpus/harness/tier/model/context/rep/
+    cold-warm/root/cell/task key) and its arm's expected artifact identity —
+    the candidate wheel check is never applied to baseline/comparator
+    receipts. ``strict`` (final phase) additionally rejects null artifacts
+    and null fixture/grader digests on finished receipts.
+    """
     problems: list[str] = []
     if rec.get("receipt_version") != SCHEMA_VERSION:
         problems.append("bad receipt_version")
@@ -1452,29 +2277,91 @@ def validate_receipt(rec: dict, *, manifest: dict, task_digests: dict,
     fingerprint = rec.get("environment_fingerprint") or {}
     if fingerprint.get("manifest_sha256") != manifest.get("manifest_sha256"):
         problems.append("environment/manifest mismatch")
-    if expected_artifact_sha:
-        artifact = rec.get("artifact") or {}
+    # --- schedule-cell-bound identity (WP9309-D03) --------------------------
+    if cell_map is not None:
+        cell = cell_map.get(rec.get("cell_id"))
+        if cell is None:
+            problems.append("receipt cell not in frozen schedule")
+        else:
+            for field in ("corpus", "harness", "arm", "context",
+                          "repetition", "cold_warm", "task_key"):
+                if rec.get(field) != cell.get(field):
+                    problems.append(f"schedule cell mismatch: {field}")
+            model = rec.get("model") or {}
+            if model.get("tier") != cell.get("tier"):
+                problems.append("schedule cell mismatch: tier")
+            if model.get("model_id") != cell.get("model_id"):
+                problems.append("schedule cell mismatch: model_id")
+            if rec.get("root_id") != cell.get("cell_id"):
+                problems.append("schedule cell mismatch: root_id")
+    # --- per-arm artifact identity (WP9309-D03) -----------------------------
+    arm = rec.get("arm")
+    artifact = rec.get("artifact") or {}
+    finished = bool(rec.get("finished")) and \
+        rec.get("receipt_kind") == "attempt-final"
+    if artifact_map is not None and arm in artifact_map:
+        expected = artifact_map.get(arm) or {}
+        # baseline arms carry wheel identity; comparator arms binary identity
+        expected_sha = expected.get("wheel_sha256") or \
+            expected.get("binary_sha256")
+        actual_sha = artifact.get("wheel_sha256") or \
+            artifact.get("binary_sha256")
+        if finished:
+            # measured/final receipts carry their arm's exact artifact
+            if actual_sha != expected_sha:
+                problems.append(f"{arm} artifact mismatch")
+        elif actual_sha is not None and actual_sha != expected_sha:
+            # blocked/interrupted receipts may carry null, but never another
+            # arm's artifact (a blocked baseline must not claim the candidate)
+            problems.append(f"{arm} artifact mismatch")
+    elif expected_artifact_sha and arm == "candidate":
+        # legacy path: the candidate check applies ONLY to candidate receipts
         if artifact.get("wheel_sha256") not in (None, expected_artifact_sha):
             problems.append("candidate artifact mismatch")
+    # --- task digests --------------------------------------------------------
     digests = task_digests.get(rec.get("task_key"))
     if digests:
         if rec.get("fixture_sha256") not in (None, digests.get("fixture_sha256")):
             problems.append("fixture digest mismatch")
         if rec.get("grader_sha256") not in (None, digests.get("grader_sha256")):
             problems.append("grader digest mismatch")
+    # --- strict (final-phase) completeness (WP9309-D03/D11) ------------------
+    if strict and finished:
+        if not (artifact.get("wheel_sha256") or artifact.get("binary_sha256")):
+            problems.append("final receipt missing artifact identity")
+        if not rec.get("fixture_sha256"):
+            problems.append("final receipt missing fixture_sha256")
+        if not rec.get("grader_sha256"):
+            problems.append("final receipt missing grader_sha256")
     return problems
 
 
 def plan_resume(*, manifest: dict, schedule: list[dict],
                 attempts: list[dict], task_digests: dict,
-                expected_artifact_sha: str | None) -> dict:
-    """Decide per cell: complete / rerun (interrupted or missing) / quarantine."""
+                expected_artifact_sha: str | None,
+                cell_map: dict | None = None,
+                artifact_map: dict | None = None,
+                strict: bool = False) -> dict:
+    """Decide per cell: complete / rerun (interrupted or missing) / quarantine.
+
+    WP9309-D03: receipts are validated against their schedule cell and their
+    arm's expected artifact identity, so mixed candidate/baseline/comparator
+    resume quarantines safely instead of applying the candidate check to every
+    arm (or none).
+    """
+    if cell_map is None:
+        cell_map = build_schedule_cell_map(schedule)
+    if artifact_map is None:
+        artifact_map = build_artifact_identities(manifest)
     valid: list[dict] = []
     quarantined: list[dict] = []
     for rec in attempts:
         problems = validate_receipt(rec, manifest=manifest,
                                     task_digests=task_digests,
-                                    expected_artifact_sha=expected_artifact_sha)
+                                    expected_artifact_sha=expected_artifact_sha,
+                                    cell_map=cell_map,
+                                    artifact_map=artifact_map,
+                                    strict=strict)
         if problems:
             rec = dict(rec)
             rec["quarantine_reasons"] = problems
@@ -1524,6 +2411,34 @@ class WallClockTimeout(RuntimeError):
     pass
 
 
+class UnkillableAttemptError(RuntimeError):
+    """WP9309-D07: an attempt's child process could not be killed. The lane
+    must stop and BLOCK the remainder rather than retry over a live process."""
+    pass
+
+
+class AttemptChildCrash(RuntimeError):
+    """WP9309-D07: the harness ran in a killable child process and crashed;
+    the original exception type name/message is carried here so receipts stay
+    honest about what actually happened."""
+
+    def __init__(self, exc_type_name: str, message: str):
+        super().__init__(f"{exc_type_name}: {message}")
+        self.exc_type_name = exc_type_name
+        self.exc_message = message
+
+
+# Stop-rule exceptions that must propagate out of a forked attempt child
+# unchanged (WP9309-D07): the child reports the type name, the parent
+# reconstructs the real class so the lane stop rules still fire.
+_STOP_RULE_EXCEPTIONS = {
+    "WrongModelError": WrongModelError,
+    "ForbiddenTrafficError": ForbiddenTrafficError,
+    "SandboxEscapeError": SandboxEscapeError,
+    "WallClockTimeout": WallClockTimeout,
+}
+
+
 @dataclass
 class ExecuteDeps:
     """Injectable execution dependencies (tests supply fakes)."""
@@ -1541,12 +2456,16 @@ class ExecuteDeps:
     # making deps.clock() raise TypeError on the live execute path.
     clock: object = time.monotonic
     env: dict = field(default_factory=dict)
-    sampler: object = None           # optional telemetry sampler
+    # Optional telemetry sampler. A plain callable () -> dict is supported;
+    # the live path uses a PeriodicVramSampler with start()/stop() (WP9309-D12).
+    sampler: object = None
     # Wall-clock cap (seconds) per harness attempt; 0/None disables. Injectable
-    # so tests can exercise the timeout fast.
+    # so tests can exercise the timeout fast. The live path additionally caps
+    # it by the remaining execution window (WP9309-D12).
     wall_timeout_s: object = WALL_CLOCK_TIMEOUT_S
-    # (fn, timeout_s) -> result; default runs fn directly, the live path wraps
-    # fn in a best-effort watchdog so a hung harness cannot exceed the cap.
+    # (fn, timeout_s) -> result; the live path runs fn in a KILLABLE child
+    # process (process group, SIGTERM/SIGKILL, reaped before retry —
+    # WP9309-D07), not an unkillable thread.
     run_with_timeout: object = None
 
 
@@ -1620,24 +2539,82 @@ class LemonadeServer:
                 "loaded": loaded, "load_mode": "explicit-load-endpoint"}
 
 
-def make_vram_sampler(interval_s: float = 0.5):
-    """Best-effort discrete VRAM sampling from sysfs; null when unreadable."""
-    vendor = Path("/sys/class/drm/card1/device")
+class PeriodicVramSampler:
+    """Real periodic VRAM sampling from sysfs (WP9309-D12).
 
-    def read_bytes():
+    A daemon thread reads ``mem_info_vram_used`` every ``interval_s`` while an
+    attempt runs; ``stop()`` returns the observed peak, the sample count and
+    the honest interval. When sysfs is unreadable, ``sampling_interval_s`` is
+    null with an explicit missing flag — never a fabricated 0.5s claim.
+    """
+
+    def __init__(self, interval_s: float = 0.5,
+                 device_dir: str = "/sys/class/drm/card1/device"):
+        self.interval_s = interval_s
+        self._used_path = Path(device_dir) / "mem_info_vram_used"
+        self._stop_event = None
+        self._thread = None
+        self._peak_bytes = None
+        self._samples = 0
+        self._readable = None
+
+    def _read_bytes(self):
         try:
-            return int((vendor / "mem_info_vram_used").read_text().strip())
+            return int(self._used_path.read_text().strip())
         except (OSError, ValueError):
             return None
 
-    def sample() -> dict:
-        value = read_bytes()
+    def _loop(self):
+        while not self._stop_event.is_set():
+            value = self._read_bytes()
+            if value is not None:
+                self._readable = True
+                self._samples += 1
+                if self._peak_bytes is None or value > self._peak_bytes:
+                    self._peak_bytes = value
+            else:
+                self._readable = False
+            self._stop_event.wait(self.interval_s)
+
+    def start(self) -> None:
+        import threading
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True,
+                                        name="wp9309-vram-sampler")
+        self._thread.start()
+
+    def stop(self) -> dict:
+        if self._stop_event is not None:
+            self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=self.interval_s + 1.0)
+        readable = bool(self._readable) and self._peak_bytes is not None
+        return {
+            "peak_vram_gb": round(self._peak_bytes / (1024 ** 3), 4)
+            if self._peak_bytes is not None else None,
+            "sampling_interval_s": self.interval_s if readable else None,
+            "samples": self._samples if readable else 0,
+            "missing_flags": [] if readable else ["vram-unreadable"],
+        }
+
+    def __call__(self) -> dict:
+        """Single-read compatibility contract (keeps the legacy callable
+        sampler shape). WP9309-D12: a single end-of-attempt read never claims
+        a periodic interval — ``sampling_interval_s`` stays null unless the
+        periodic start()/stop() path actually sampled."""
+        value = self._read_bytes()
         return {"peak_vram_gb": round(value / (1024 ** 3), 4)
                 if value is not None else None,
-                "sampling_interval_s": interval_s,
+                "sampling_interval_s": None,
+                "samples": 1 if value is not None else 0,
                 "missing_flags": [] if value is not None
                 else ["vram-unreadable"]}
-    return sample
+
+
+def make_vram_sampler(interval_s: float = 0.5,
+                      device_dir: str = "/sys/class/drm/card1/device"):
+    """Periodic VRAM sampler factory (WP9309-D12); null/flags when unreadable."""
+    return PeriodicVramSampler(interval_s=interval_s, device_dir=device_dir)
 
 
 def rss_mb() -> float | None:
@@ -1707,6 +2684,33 @@ class FirstUsefulActionTracker:
                 return "task-relevant-read-or-edit"
         return None
 
+    def _observation_bound(self) -> tuple[float | None, float | None]:
+        """WP9309-D08: implement the manifest's predeclared bound exactly.
+
+        The first call only carries the task prompt; the action's observation
+        can ride a LATER call's messages. upper = request time of the first
+        call (index >= 1) whose messages first carried new content; when no
+        later call exists or none carried new messages, the bound falls back
+        to the final call return per the manifest. lower = the previous call's
+        return epoch; null when no previous call return exists — never
+        fabricated.
+        """
+        if not self.call_times:
+            return None, None
+        count = len(self.call_times)
+        if count == 1:
+            # single exchange: no previous call return and no later call —
+            # the manifest's "no later call exists" branch
+            return None, self.call_times[-1].get("return_epoch")
+        for index in range(1, count):
+            if self.call_times[index].get("new_messages"):
+                lower = self.call_times[index - 1].get("return_epoch")
+                upper = self.call_times[index].get("epoch")
+                return lower, upper
+        # no later call carried new messages: bound to the final call return
+        return (self.call_times[-2].get("return_epoch"),
+                self.call_times[-1].get("return_epoch"))
+
     def finalize(self, steps: list, reply: str, changed: list | None) -> dict:
         relevant = self.relevant_files
         kind = None
@@ -1732,15 +2736,33 @@ class FirstUsefulActionTracker:
         if kind is None:
             result["missing_flags"].append("first-useful-action-unobservable")
         elif self.call_times:
-            result["epoch_lower"] = self.call_times[0].get("return_epoch")
-            result["epoch_upper"] = self.call_times[-1].get("return_epoch")
-            result["note"] = "bounded epoch per the predeclared measurement method"
+            lower, upper = self._observation_bound()
+            result["epoch_lower"] = lower
+            result["epoch_upper"] = upper
+            result["note"] = ("bounded epoch per the predeclared measurement "
+                              "method: lower = previous call return, upper = "
+                              "request time of the call whose messages first "
+                              "carried the observation")
+            if lower is None:
+                result["missing_flags"].append(
+                    "first-useful-bound-lower-unavailable")
+            # The product harness records steps WITHOUT per-step timestamps,
+            # so the bound stays approximate until the product WP lands
+            # (WP9309-D08); record that honestly.
+            result["missing_flags"].append("first-useful-bound-approximate")
         return result
 
     def first_response_epoch(self) -> float | None:
         for entry in self.call_times:
             if entry.get("return_epoch"):
                 return entry["return_epoch"]
+        return None
+
+    def first_request_epoch(self) -> float | None:
+        """Epoch of the first inference request (WP9309-D12 phase events)."""
+        for entry in self.call_times:
+            if entry.get("phase") == "request" and entry.get("epoch"):
+                return entry["epoch"]
         return None
 
 
@@ -1849,12 +2871,19 @@ def run_lh7_task(task: dict, client, cfg, workdir: Path, meta: dict) -> dict:
 
 def grade_lh7_attempt(task: dict, workspace: Path, harness_result: dict,
                       pre_hashes: dict, *, bwrap: list[str] | None,
-                      timeout_s: int = GRADER_TIMEOUT_S) -> dict:
+                      timeout_s: int = GRADER_TIMEOUT_S,
+                      sandbox_required: bool = False) -> dict:
     """Independent grading with protected external checks.
 
     holdout_script, answer assertions, preservation constraints and forbidden
     paths are read here — from the hash-verified corpus — never exposed to the
     harness. Human intent rubrics stay pending and never auto-pass.
+
+    WP9309-D05: never fall back to unsandboxed grading. With
+    ``sandbox_required`` (the final phase) a missing/disabled bwrap refuses
+    the holdout check instead of executing it on the host. Without the
+    requirement (development-calibration windows) the check runs but records
+    ``sandbox_enforced: false`` honestly.
     """
     checks: list[dict] = []
     checks_ = checks
@@ -1876,24 +2905,31 @@ def grade_lh7_attempt(task: dict, workspace: Path, harness_result: dict,
     script = str(ec.get("holdout_script") or "")
     holdout: dict = {"ran": False, "ok": False, "detail": ""}
     if script:
-        cmd = [sys.executable, "-c", script]
-        if bwrap:
-            cmd = bwrap + ["--", ] + cmd
-        env = {k: v for k, v in os.environ.items()
-               if k not in CREDENTIAL_ENV_VARS and k not in PROXY_ENV_VARS}
-        env["HOME"] = str(workspace)
-        try:
-            proc = subprocess.run(cmd, cwd=str(workspace), env=env,
-                                  capture_output=True, text=True,
-                                  timeout=timeout_s)
-            holdout = {"ran": True, "ok": proc.returncode == 0,
-                       "detail": (proc.stdout or proc.stderr or "")[-400:]}
-        except subprocess.TimeoutExpired:
-            holdout = {"ran": True, "ok": False, "timeout": True,
-                       "detail": f"grader exceeded {timeout_s}s"}
-        except OSError as exc:
-            holdout = {"ran": False, "ok": False,
-                       "detail": f"{type(exc).__name__}: {exc}"}
+        if not bwrap and sandbox_required:
+            holdout = {"ran": False, "ok": False, "refused": True,
+                       "detail": "bwrap sandbox enforcement required; grading "
+                                 "unsandboxed is refused, never a fallback"}
+        else:
+            cmd = [sys.executable, "-c", script]
+            if bwrap:
+                cmd = bwrap + ["--", ] + cmd
+            env = {k: v for k, v in os.environ.items()
+                   if k not in CREDENTIAL_ENV_VARS and k not in PROXY_ENV_VARS
+                   and not any(k.startswith(prefix)
+                               for prefix in COMPARATOR_ENV_PREFIXES)}
+            env["HOME"] = str(workspace)
+            try:
+                proc = subprocess.run(cmd, cwd=str(workspace), env=env,
+                                      capture_output=True, text=True,
+                                      timeout=timeout_s)
+                holdout = {"ran": True, "ok": proc.returncode == 0,
+                           "detail": (proc.stdout or proc.stderr or "")[-400:]}
+            except subprocess.TimeoutExpired:
+                holdout = {"ran": True, "ok": False, "timeout": True,
+                           "detail": f"grader exceeded {timeout_s}s"}
+            except OSError as exc:
+                holdout = {"ran": False, "ok": False,
+                           "detail": f"{type(exc).__name__}: {exc}"}
     checks_.append({"check": "holdout-script", **holdout})
 
     reply_text = str(harness_result.get("replies") or "")
@@ -1915,6 +2951,10 @@ def grade_lh7_attempt(task: dict, workspace: Path, harness_result: dict,
     return {
         "checks": checks_,
         "automated_passed": bool(automated_passed),
+        "sandbox_enforced": bool(bwrap),
+        "sandbox_note": ("bwrap disposable sandbox enforced" if bwrap else
+                         "grading ran WITHOUT bwrap enforcement (development-"
+                         "calibration only; the final phase refuses this)"),
         "human_intent_status": "pending",
         "human_intent_note": "human intent rubrics stay pending until resolved; "
                              "they never count as automated passes",
@@ -2003,7 +3043,22 @@ def _safe_metrics(harness_result):
 def _emergency_receipt(cell: dict, manifest: dict, attempt_index: int,
                        exc: BaseException) -> dict:
     """Last-resort failed receipt so an attempted cell is never silently lost
-    even if run_single_attempt raises before composing its receipt."""
+    even if run_single_attempt raises before composing its receipt.
+
+    WP9309-D11: the emergency receipt carries the full required schema —
+    arm-specific artifact identity, fixture/grader digests, counters and
+    physical model state — so it validates like any other finished receipt.
+    """
+    task_digests: dict = {}
+    for corpus_name in ("development", "lh7"):
+        for item in manifest.get("corpora", {}).get(corpus_name, {}) \
+                .get("tasks", []):
+            if item.get("task_key") == cell.get("task_key"):
+                task_digests = item
+                break
+    artifact_map = build_artifact_identities(manifest)
+    arm = cell.get("arm")
+    artifact_entry = artifact_map.get(arm) or {}
     return {
         "receipt_version": SCHEMA_VERSION,
         "run_id": manifest.get("run_id"),
@@ -2011,16 +3066,22 @@ def _emergency_receipt(cell: dict, manifest: dict, attempt_index: int,
         "lane": cell["lane"],
         "corpus": cell["corpus"],
         "harness": cell["harness"],
-        "arm": cell["arm"],
+        "arm": arm,
+        "artifact": {"wheel_sha256": artifact_entry.get("wheel_sha256"),
+                     "version": artifact_entry.get("version"),
+                     "install_path": None, "arm": arm},
         "task_key": cell["task_key"],
         "model": {"tier": cell["tier"], "model_id": cell.get("model_id")},
         "context": cell["context"],
         "repetition": cell["repetition"],
         "seed": SEED,
         "cold_warm": cell["cold_warm"],
+        "physical_model_state": None,
         "root_id": cell["cell_id"],
         "attempt_id": f"{cell['cell_id']}#att{attempt_index}",
         "environment_fingerprint": environment_fingerprint(manifest),
+        "fixture_sha256": task_digests.get("fixture_sha256"),
+        "grader_sha256": task_digests.get("grader_sha256"),
         "receipt_kind": "attempt-final",
         "finished": True,
         "status": "failed",
@@ -2032,6 +3093,11 @@ def _emergency_receipt(cell: dict, manifest: dict, attempt_index: int,
                     "failure_reason": (f"attempt-crash: {type(exc).__name__}: "
                                        f"{str(exc)[:160]}"),
                     "composition_crash": True},
+        "counters": {"human_approvals": 0, "human_corrections": None,
+                     "model_repairs": None, "redundant_calls": None,
+                     "retry_index": attempt_index},
+        "tokens": {"prompt": None, "output": None, "cached": None,
+                   "missing": ["prompt", "output", "cached"]},
         "missing_flags": ["attempt-crash-fallback"],
     }
 
@@ -2041,11 +3107,18 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                        instance: Path, bwrap_enabled: bool,
                        attempt_index: int,
                        telemetry_log: AttemptLog | None = None,
-                       graders_dir: Path | None = None) -> tuple[dict, dict]:
+                       graders_dir: Path | None = None,
+                       deadline: float | None = None) -> tuple[dict, dict]:
     """One attempt (primary or retry) of a cell. Returns (receipt, result).
 
     Never raises stop-rule errors except WrongModelError /
-    ForbiddenTrafficError / SandboxEscapeError, which propagate to the lane.
+    ForbiddenTrafficError / SandboxEscapeError / UnkillableAttemptError, which
+    propagate to the lane.
+
+    WP9309-D12: the attempt wall-clock cap is additionally capped by the
+    remaining execution window; load/unload/first-inference/preparation phase
+    events are recorded; per-attempt HOME/XDG/profile directories are created
+    and used; VRAM sampling is periodic while readable.
     """
     corpus = cell["corpus"]
     task_key = cell["task_key"]
@@ -2056,10 +3129,16 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
     model_id = TIER_MODEL_IDS.get(tier, "")
     context = cell["context"]
     cold_warm = cell["cold_warm"]
+    phase_events: list[dict] = []
+
+    def _phase_event(name: str, **extra):
+        phase_events.append({"event": name, "epoch": time.time(),
+                             "mono": deps.clock(), **extra})
 
     task_digests: dict = {}
     for corpus_name in ("development", "lh7"):
-        for item in manifest.get("corpora", {}).get(corpus_name, {}).get("tasks", []):
+        for item in manifest.get("corpora", {}).get(corpus_name, {}) \
+                .get("tasks", []):
             if item.get("task_key") == task_key:
                 task_digests = item
                 break
@@ -2071,6 +3150,18 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
     # executed as the candidate.
     arm = cell["arm"]
     arm_spec = resolve_arm_spec(arm, config)
+    # WP9309-D03/D10: the arm's actual artifact identity — blocked receipts
+    # never default to the candidate artifact.
+    if arm_spec["kind"] == "isolated":
+        attempt_artifact = dict(arm_spec.get("artifact") or {})
+    else:
+        candidate_entry = manifest.get("candidate") or {}
+        attempt_artifact = {
+            "wheel_sha256": candidate_entry.get("wheel_sha256"),
+            "version": candidate_entry.get("version"),
+            "install_path": candidate_entry.get("import_path"),
+            "arm": "candidate",
+        }
     if arm_spec["kind"] == "blocked":
         blocked_artifact = arm_spec.get("artifact") or {
             "wheel_sha256": None, "version": None, "install_path": None,
@@ -2087,15 +3178,21 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                          "eligible_retry": False}
 
     # --- exclusive-use / wrong-model stop rule -----------------------------
+    # WP9309-D10: track whether a load ACTUALLY occurred so
+    # physical_model_state is truthful (fresh-load / loaded / reloaded).
+    load_performed = False
     if deps.server is not None:
         health = deps.server.health() or {}
         loaded = health.get("all_models_loaded") or []
         loaded_blob = json.dumps(health.get("model_loaded") or loaded or [])
         if cold_warm == "cold":
             if loaded:
+                t_unload = deps.clock()
                 unload = deps.server.unload()
                 events.append({"event": "unload", "cell_id": cell["cell_id"],
                                "ok": unload.get("ok"), "utc": utc_now_iso()})
+                _phase_event("unload", ok=unload.get("ok"),
+                             duration_s=round(deps.clock() - t_unload, 3))
                 if not unload.get("ok"):
                     receipt = _blocked_receipt(cell, manifest, task_key, tier,
                                                model_id, context, cold_warm,
@@ -2103,14 +3200,18 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                                                start_mono, start_epoch,
                                                "unload-failed",
                                                elapsed_s=deps.clock()
-                                               - start_mono)
+                                               - start_mono,
+                                               artifact=attempt_artifact)
                     return receipt, {"status": "blocked",
                                      "reason": "unload-failed",
                                      "eligible_retry": True}
+            t_load = deps.clock()
             load = deps.server.load(model_id, context=context)
             events.append({"event": "load", "cell_id": cell["cell_id"],
                            "ok": load.get("ok"), "loaded": load.get("loaded"),
                            "utc": utc_now_iso()})
+            _phase_event("load", ok=load.get("ok"),
+                         duration_s=round(deps.clock() - t_load, 3))
             if not load.get("ok"):
                 receipt = _blocked_receipt(cell, manifest, task_key, tier,
                                            model_id, context, cold_warm,
@@ -2118,28 +3219,35 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                                            start_mono, start_epoch,
                                            "model-load-failed",
                                            elapsed_s=deps.clock()
-                                           - start_mono)
+                                           - start_mono,
+                                           artifact=attempt_artifact)
                 return receipt, {"status": "blocked",
                                  "reason": "model-load-failed",
                                  "eligible_retry": True}
+            load_performed = True
         else:
             if model_id and model_id not in loaded_blob:
                 if not loaded_blob.strip("[]") or "null" in loaded_blob:
                     # nothing loaded (e.g. after a window resume): reload
                     # rather than treating absence as the wrong model
+                    t_load = deps.clock()
                     load = deps.server.load(model_id, context=context)
                     events.append({"event": "warm-reload",
                                    "cell_id": cell["cell_id"],
                                    "ok": load.get("ok"), "utc": utc_now_iso()})
+                    _phase_event("warm-reload", ok=load.get("ok"),
+                                 duration_s=round(deps.clock() - t_load, 3))
                     if not load.get("ok"):
                         receipt = _blocked_receipt(
                             cell, manifest, task_key, tier, model_id, context,
                             cold_warm, attempt_index, attempt_id, start_mono,
                             start_epoch, "warm-model-load-failed",
-                            elapsed_s=deps.clock() - start_mono)
+                            elapsed_s=deps.clock() - start_mono,
+                            artifact=attempt_artifact)
                         return receipt, {"status": "blocked",
                                          "reason": "warm-model-load-failed",
                                          "eligible_retry": True}
+                    load_performed = True
                 else:
                     raise WrongModelError(
                         f"warm cell {cell['cell_id']}: expected {model_id} "
@@ -2151,6 +3259,16 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
     if workspace.exists():
         shutil.rmtree(workspace)
     workspace.mkdir(parents=True, exist_ok=True)
+    # WP9309-D12: fresh per-attempt HOME/XDG/profile directories (no false
+    # fresh-profile claims across cells).
+    attempt_dirs: dict[str, Path] = {}
+    t_prep = deps.clock()
+    for name in ("home", "config", "state", "data", "cache"):
+        directory = workspace / "profile" / name
+        directory.mkdir(parents=True, exist_ok=True)
+        attempt_dirs[name] = directory
+    _phase_event("workspace-prep",
+                 duration_s=round(deps.clock() - t_prep, 3))
 
     base_receipt = {
         "receipt_version": SCHEMA_VERSION,
@@ -2160,22 +3278,13 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
         "corpus": corpus,
         "harness": cell["harness"],
         "arm": arm,
-        "artifact": (arm_spec.get("artifact")
-                     if arm_spec["kind"] == "isolated" else {
-                         "wheel_sha256": (manifest.get("candidate") or {}).get(
-                             "wheel_sha256"),
-                         "version": (manifest.get("candidate") or {}).get(
-                             "version"),
-                         "install_path": (manifest.get("candidate") or {}).get(
-                             "import_path"),
-                     }),
+        "artifact": attempt_artifact,
         "task_key": task_key,
         "model": {"tier": tier, "model_id": model_id},
         "context": context,
         "repetition": cell["repetition"],
         "seed": SEED,
         "cold_warm": cold_warm,
-        "physical_model_state": ("loaded" if cold_warm == "warm" else "fresh-load"),
         "root_id": cell["cell_id"],
         "attempt_id": attempt_id,
         "environment_fingerprint": environment_fingerprint(manifest),
@@ -2188,7 +3297,8 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
             "task_key": task_key, "cold_warm": cold_warm, "tier": tier,
             "model_id": model_id, "context": context,
             "endpoint": (manifest.get("server") or {}).get("endpoint", ""),
-            "build_log": []}
+            "build_log": [], "attempt_dirs": attempt_dirs,
+            "deadline": deadline}
     client = deps.make_client(model_id, context) if deps.make_client else None
     cfg = deps.make_cfg(model_id, context) if deps.make_cfg else None
 
@@ -2206,6 +3316,32 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
     t_setup = deps.clock()
     wall_cap = deps.wall_timeout_s if deps.wall_timeout_s is not None \
         else WALL_CLOCK_TIMEOUT_S
+    # WP9309-D12: hard window cap — the attempt timeout is capped by the
+    # remaining window so one attempt can never overrun it by the full cap.
+    window_remaining = None
+    if deadline is not None:
+        window_remaining = deadline - deps.clock()
+        if window_remaining is not None and window_remaining > 0:
+            wall_cap = min(wall_cap, window_remaining)
+    meta["attempt_timeout_s"] = wall_cap
+
+    # WP9309-D05: the final phase never falls back to unsandboxed grading.
+    sandbox_required = manifest.get("measurement_phase") == FINAL_PHASE
+    bwrap_cmd = _bwrap_grader_sandbox(config, workspace, None) \
+        if bwrap_enabled else None
+    if corpus == "lh7" and sandbox_required and not bwrap_cmd:
+        receipt = _blocked_receipt(
+            cell, manifest, task_key, tier, model_id, context, cold_warm,
+            attempt_index, attempt_id, start_mono, start_epoch,
+            "bwrap-sandbox-unavailable", elapsed_s=deps.clock() - start_mono,
+            artifact=attempt_artifact)
+        events.append({"event": "sandbox-refused",
+                       "cell_id": cell["cell_id"],
+                       "reason": "bwrap-sandbox-unavailable",
+                       "utc": utc_now_iso()})
+        return receipt, {"status": "blocked",
+                         "reason": "bwrap-sandbox-unavailable",
+                         "eligible_retry": False}
 
     def _cand(fn, *args):
         """Candidate harness call under the wall-clock cap when a watchdog
@@ -2213,6 +3349,14 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
         if deps.run_with_timeout:
             return deps.run_with_timeout(lambda: fn(*args), wall_cap)
         return fn(*args)
+
+    # WP9309-D12: periodic VRAM sampling wraps the attempt when the sampler
+    # supports start/stop; plain callables keep the single-read contract.
+    sampler = deps.sampler
+    periodic_sampler = sampler is not None and hasattr(sampler, "start") \
+        and hasattr(sampler, "stop")
+    if periodic_sampler:
+        sampler.start()
 
     try:
         if corpus == "development":
@@ -2295,9 +3439,12 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
             tracker = FirstUsefulActionTracker(relevant_files)
             if status == "measured":
                 if arm_spec["kind"] == "isolated":
+                    # WP9309-D04: the isolated comparator receives ONLY the
+                    # sanitized harness view — protected external_checks /
+                    # holdout / rubric fields never enter its workspace.
                     harness_result = (
-                        deps.run_isolated_arm(arm_spec, adapter, task, "lh7",
-                                              None, None, workspace, meta)
+                        deps.run_isolated_arm(arm_spec, adapter, harness_view,
+                                              "lh7", None, None, workspace, meta)
                         if deps.run_isolated_arm else
                         {"replies": "", "steps": [], "changed": [], "turns": 0,
                          "failure": "isolated-arm-runner-unavailable"})
@@ -2308,8 +3455,7 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                                            cfg, workspace, meta)
                 grading = grade_lh7_attempt(
                     task, workspace, harness_result, pre_hashes,
-                    bwrap=_bwrap_grader_sandbox(config, workspace, None)
-                    if bwrap_enabled else None)
+                    bwrap=bwrap_cmd, sandbox_required=sandbox_required)
                 graded_passed = bool(grading.get("automated_passed"))
                 generation_outcome = ("ok" if harness_result.get("replies")
                                       else "empty")
@@ -2325,13 +3471,15 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                          "utc": utc_now_iso(),
                          "checks": grading.get("checks", []),
                          "automated_passed": grading.get("automated_passed"),
+                         "sandbox_enforced": grading.get("sandbox_enforced"),
                          "human_intent_status":
                          grading.get("human_intent_status")})
             else:
                 grading = {}
                 tracker = FirstUsefulActionTracker(relevant_files)
             base_receipt["harness_view_sha256"] = sha256_json(harness_view)
-    except (WrongModelError, ForbiddenTrafficError, SandboxEscapeError):
+    except (WrongModelError, ForbiddenTrafficError, SandboxEscapeError,
+            UnkillableAttemptError):
         raise
     except WallClockTimeout as exc:
         status = "failed"
@@ -2351,10 +3499,20 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
     elapsed = deps.clock() - start_mono
     setup_seconds = deps.clock() - t_setup
 
-    sampler = deps.sampler
-    telemetry = sampler() if sampler else {"peak_vram_gb": None,
-                                           "sampling_interval_s": None,
-                                           "missing_flags": ["vram-unreadable"]}
+    # WP9309-D12: stop the periodic sampler around the attempt (started above,
+    # before the harness call) and collect the honest peak/interval.
+    if periodic_sampler:
+        telemetry = sampler.stop()
+    elif callable(sampler):
+        telemetry = sampler()
+    else:
+        telemetry = {"peak_vram_gb": None, "sampling_interval_s": None,
+                     "missing_flags": ["vram-unreadable"]}
+    first_inference_epoch = tracker.first_request_epoch() if tracker else None
+    _phase_event("first-inference",
+                 epoch=first_inference_epoch,
+                 duration_s=round((first_inference_epoch - start_epoch)
+                                  if first_inference_epoch else 0.0, 3))
     if telemetry_log is not None:
         telemetry_log.append({
             "receipt_version": SCHEMA_VERSION,
@@ -2366,6 +3524,7 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
             "peak_vram_gb": telemetry.get("peak_vram_gb"),
             "peak_rss_mb": rss_mb(),
             "sampling_interval_s": telemetry.get("sampling_interval_s"),
+            "samples": telemetry.get("samples"),
             "missing_flags": telemetry.get("missing_flags", []),
         })
     steps = _safe_iterable(harness_result.get("steps"))
@@ -2391,10 +3550,19 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
             model_repairs = harness_result.get("repair_calls")
     else:
         model_repairs = None
+    # WP9309-D10: truthful physical model state — a warm cell only claims
+    # "loaded" when the model was already loaded; a warm-reload records
+    # "reloaded"; a cold cell records "fresh-load" only when a load occurred.
+    if load_performed:
+        physical_state = "reloaded" if cold_warm == "warm" else "fresh-load"
+    else:
+        physical_state = "loaded" if cold_warm == "warm" else "fresh-load"
+    _phase_event("finish", duration_s=round(elapsed, 3))
     receipt = dict(base_receipt)
     receipt.update({
         "receipt_kind": "attempt-final",
         "adapter": adapter,
+        "physical_model_state": physical_state,
         "timestamps": {
             "start_epoch": start_epoch,
             "start_mono": start_mono,
@@ -2403,6 +3571,7 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
             "elapsed_s": round(elapsed, 3),
             "setup_seconds": round(setup_seconds, 3),
         },
+        "phase_events": phase_events,
         "first_response_epoch": tracker.first_response_epoch() if tracker else None,
         "first_useful_action": first_useful,
         "generation": {"outcome": generation_outcome,
@@ -2439,6 +3608,12 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
     receipt["missing_flags"].append("redundant-calls-unobservable")
     if telemetry.get("missing_flags"):
         receipt["missing_flags"].extend(telemetry["missing_flags"])
+    # WP9309-D12: record window overruns explicitly instead of hiding them.
+    if wall_cap and elapsed > wall_cap:
+        receipt["missing_flags"].append("window-overrun")
+        receipt["window_overrun_s"] = round(elapsed - wall_cap, 3)
+    if corpus == "lh7" and grading and not grading.get("sandbox_enforced", True):
+        receipt["missing_flags"].append("lh7-grading-unsandboxed-dev-phase")
     if corpus == "lh7" and graded_passed:
         receipt["grading"]["verified"] = False
         receipt["grading"]["pending_human_review"] = True
@@ -2464,10 +3639,13 @@ def _blocked_receipt(cell: dict, manifest: dict, task_key: str, tier: str,
                 task_digests = item
                 break
     if artifact is None:
+        # WP9309-D03/D10: never default a blocked receipt to the CANDIDATE
+        # artifact — stamp the cell's own arm with null identity instead.
         artifact = {
-            "wheel_sha256": (manifest.get("candidate") or {}).get("wheel_sha256"),
-            "version": (manifest.get("candidate") or {}).get("version"),
-            "install_path": (manifest.get("candidate") or {}).get("import_path"),
+            "wheel_sha256": None,
+            "version": None,
+            "install_path": None,
+            "arm": cell.get("arm"),
         }
     return {
         "receipt_version": SCHEMA_VERSION,
@@ -2519,8 +3697,10 @@ def execute_cell(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                 cell, manifest=manifest, deps=deps, events=events,
                 lh7_corpus=lh7_corpus, config=config, instance=instance,
                 bwrap_enabled=bwrap_enabled, attempt_index=attempt_index,
-                telemetry_log=telemetry_log, graders_dir=graders_dir)
-        except (WrongModelError, ForbiddenTrafficError, SandboxEscapeError):
+                telemetry_log=telemetry_log, graders_dir=graders_dir,
+                deadline=deadline)
+        except (WrongModelError, ForbiddenTrafficError, SandboxEscapeError,
+                UnkillableAttemptError):
             raise  # stop rules propagate to execute_lane, not into a receipt
         except Exception as exc:
             # Last resort: never silently lose an attempted cell. Even if
@@ -2606,13 +3786,20 @@ def execute_lane(*, manifest: dict, schedule: list[dict], lane: str,
         for item in manifest.get("corpora", {}).get(corpus_name, {}).get("tasks", []):
             task_digests[item["task_key"]] = item
     expected_artifact = (manifest.get("candidate") or {}).get("wheel_sha256")
+    # WP9309-D03/D11: resume validates every receipt against its schedule cell
+    # and its arm's expected artifact identity (mixed-arm quarantine).
+    cell_map = build_schedule_cell_map(schedule)
+    artifact_map = build_artifact_identities(manifest)
+    strict = manifest.get("measurement_phase") == FINAL_PHASE
     plan = {"complete": [], "rerun": [c["cell_id"] for c in schedule],
             "interrupted_cells": [], "valid_receipts": attempts,
             "quarantined": []}
     if resume:
         plan = plan_resume(manifest=manifest, schedule=schedule,
                            attempts=attempts, task_digests=task_digests,
-                           expected_artifact_sha=expected_artifact)
+                           expected_artifact_sha=expected_artifact,
+                           cell_map=cell_map, artifact_map=artifact_map,
+                           strict=strict)
         if plan["quarantined"]:
             quarantine_path = out / "quarantine.jsonl"
             for rec in plan["quarantined"]:
@@ -2661,7 +3848,10 @@ def execute_lane(*, manifest: dict, schedule: list[dict], lane: str,
                                   deadline=deadline,
                                   telemetry_log=telemetry_log,
                                   graders_dir=out / "graders")
-        except (WrongModelError, ForbiddenTrafficError, SandboxEscapeError) as exc:
+        except (WrongModelError, ForbiddenTrafficError, SandboxEscapeError,
+                UnkillableAttemptError) as exc:
+            # WP9309-D07: an unkillable attempt stops the lane and BLOCKS the
+            # remainder rather than retrying over a live process.
             summary["stop_reason"] = f"stop-rule:{type(exc).__name__}"
             events.append({"event": "stop-rule", "cell_id": cell["cell_id"],
                            "error": str(exc)[:300], "utc": utc_now_iso()})
@@ -2730,15 +3920,28 @@ def verify_run(manifest: dict, schedule: list[dict], out: Path) -> dict:
         for item in manifest.get("corpora", {}).get(corpus_name, {}).get("tasks", []):
             task_digests[item["task_key"]] = item
     expected_artifact = (manifest.get("candidate") or {}).get("wheel_sha256")
+    # WP9309-D11: verify binds every receipt to its schedule cell and arm
+    # artifact, exactly like resume.
+    cell_map = build_schedule_cell_map(schedule)
+    artifact_map = build_artifact_identities(manifest)
+    strict = manifest.get("measurement_phase") == FINAL_PHASE
     plan = plan_resume(manifest=manifest, schedule=schedule, attempts=attempts,
                        task_digests=task_digests,
-                       expected_artifact_sha=expected_artifact)
+                       expected_artifact_sha=expected_artifact,
+                       cell_map=cell_map, artifact_map=artifact_map,
+                       strict=strict)
     add("receipt-hashes", not plan["quarantined"],
         f"{len(plan['quarantined'])} quarantined receipts"
         if plan["quarantined"] else "all receipt hashes and identities valid")
-    add("resume-compatibility", True,
+    # WP9309-D11: resume compatibility is COMPUTED, not hard-coded True.
+    valid_cell_ids = {r.get("cell_id") for r in plan["valid_receipts"]}
+    unknown_receipt_cells = valid_cell_ids - {c["cell_id"] for c in schedule}
+    add("resume-compatibility",
+        not plan["quarantined"] and not unknown_receipt_cells,
         f"{len(plan['complete'])} complete, {len(plan['rerun'])} to run, "
-        f"{len(plan['interrupted_cells'])} interrupted-with-elapsed preserved")
+        f"{len(plan['interrupted_cells'])} interrupted-with-elapsed preserved"
+        + (f"; {len(unknown_receipt_cells)} unknown receipt cells"
+           if unknown_receipt_cells else ""))
 
     measured = [r for r in plan["valid_receipts"]
                 if r.get("receipt_kind") == "attempt-final" and r.get("finished")]
@@ -2759,10 +3962,59 @@ def verify_run(manifest: dict, schedule: list[dict], out: Path) -> dict:
     else:
         add("cross-run-isolation", True, "all receipts belong to this run")
 
+    # WP9309-D11: cleanup content (unload success + empty health), not just
+    # file presence.
     cleanup_path = out / "cleanup.json"
     add("cleanup-recorded", cleanup_path.is_file(),
         "cleanup.json present" if cleanup_path.is_file()
         else "no cleanup record yet (run incomplete or stopped)")
+    if cleanup_path.is_file():
+        try:
+            cleanup = json.loads(cleanup_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            cleanup = {}
+            add("cleanup-unload-and-health", False,
+                f"cleanup.json unreadable: {exc}")
+        else:
+            unload = cleanup.get("unload") or {}
+            health_after = cleanup.get("health_after") or {}
+            loaded_after = health_after.get("all_models_loaded")
+            add("cleanup-unload-and-health",
+                bool(unload.get("ok")) and not loaded_after,
+                f"unload ok={unload.get('ok')} "
+                f"loaded_after={loaded_after}")
+
+    # WP9309-D11: sha256 inventory verification.
+    inventory_path = out / "sha256sums.json"
+    if inventory_path.is_file():
+        try:
+            inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            add("sha256-inventory", False, f"sha256sums.json unreadable: {exc}")
+        else:
+            files = inventory.get("files") or {}
+            mismatched = []
+            for rel, expected_sha in files.items():
+                p = out / rel
+                if not p.is_file() or sha256_file(p) != expected_sha:
+                    mismatched.append(rel)
+            add("sha256-inventory", not mismatched,
+                f"{len(files)} files checked, {len(mismatched)} mismatched/missing"
+                + (f": {mismatched[:5]}" if mismatched else ""))
+    else:
+        add("sha256-inventory", False,
+            "no sha256sums.json recorded (report not run or run incomplete)")
+
+    # WP9309-D11: auxiliary grader evidence for measured LH7 cells.
+    lh7_measured_cells = {r.get("cell_id") for r in measured
+                          if r.get("corpus") == "lh7"}
+    if lh7_measured_cells:
+        graders_dir = out / "graders"
+        n_graders = len(list(graders_dir.glob("*.grader.json"))) \
+            if graders_dir.is_dir() else 0
+        add("lh7-grader-evidence", n_graders >= len(lh7_measured_cells),
+            f"{n_graders} grader evidence files for "
+            f"{len(lh7_measured_cells)} measured LH7 cells")
 
     lh7_pending = sum(1 for r in measured
                       if r.get("corpus") == "lh7"
@@ -2777,6 +4029,7 @@ def verify_run(manifest: dict, schedule: list[dict], out: Path) -> dict:
         "manifest_sha256": manifest.get("manifest_sha256"),
         "status": status,
         "checks": checks,
+        "malformed_lines_skipped": skipped,
         "coverage": {
             "scheduled_cells": len(scheduled),
             "measured_cells": len(covered),
@@ -2877,20 +4130,33 @@ def _new_cell_bucket(cell: dict) -> dict:
 
 
 def validate_attempts_for_scoring(attempts: list[dict],
-                                  manifest: dict) -> tuple[list, list]:
+                                  manifest: dict,
+                                  schedule: list[dict] | None = None,
+                                  strict: bool = False) -> tuple[list, list]:
     """Validate every receipt against the manifest identity, run id, task
     fixture/grader digests and receipt hash BEFORE scoring. Invalid receipts
-    are quarantined (never scored). Returns (valid, quarantined)."""
+    are quarantined (never scored). Returns (valid, quarantined).
+
+    WP9309-D03/D11: with the schedule, receipts are additionally bound to
+    their schedule cell and their arm's expected artifact identity; ``strict``
+    (final phase) rejects null artifacts/digests on finished receipts.
+    """
     task_digests: dict = {}
     for corpus_name in ("development", "lh7"):
         for item in manifest.get("corpora", {}).get(corpus_name, {}).get("tasks", []):
             task_digests[item["task_key"]] = item
+    cell_map = build_schedule_cell_map(schedule) if schedule is not None \
+        else None
+    artifact_map = build_artifact_identities(manifest)
     valid: list[dict] = []
     quarantined: list[dict] = []
     for rec in attempts:
         problems = validate_receipt(rec, manifest=manifest,
                                     task_digests=task_digests,
-                                    expected_artifact_sha=None)
+                                    expected_artifact_sha=None,
+                                    cell_map=cell_map,
+                                    artifact_map=artifact_map,
+                                    strict=strict)
         if problems:
             bad = dict(rec)
             bad["quarantine_reasons"] = problems
@@ -2901,7 +4167,8 @@ def validate_attempts_for_scoring(attempts: list[dict],
 
 
 def build_scorecard(attempts: list[dict], schedule: list[dict],
-                    manifest: dict, historical_v095: dict | None = None) -> dict:
+                    manifest: dict, historical_v095: dict | None = None,
+                    human_review_map: dict | None = None) -> dict:
     """Per corpus x harness x model x context x cold/warm x repetition.
 
     One root per scheduled cell. ALL receipts for a cell (primary, retries,
@@ -2909,6 +4176,11 @@ def build_scorecard(attempts: list[dict], schedule: list[dict],
     repairs and memory aggregate across every finished attempt. A root is
     verified only when its final outcome passed AND no passing attempt carries
     pending human-intent review (a retry that passes pending stays pending).
+
+    WP9309-D16: ``human_review_map`` (cell_id -> "pass") carries ONLY
+    independently validated human-intent review resolutions; a pending LH7
+    root becomes verified only with such independent evidence — never by
+    automation alone. Without it, pending roots stay pending.
     Unknown counters stay null; zero solves are explicit; blocked/missing roots
     are never counted as passes. ``attempts`` must be pre-validated by the
     caller (cmd_report quarantines invalid receipts before scoring).
@@ -2949,7 +4221,12 @@ def build_scorecard(attempts: list[dict], schedule: list[dict],
             pending = any(bool((r.get("grading") or {}).get("passed"))
                           and (r.get("grading") or {}).get("pending_human_review")
                           for r in finished)
-            verified = passed_final and not pending
+            # WP9309-D16: pending becomes verified ONLY with an independently
+            # validated human-review resolution for this cell — never by
+            # automation alone.
+            verified = passed_final and (
+                not pending
+                or (human_review_map or {}).get(cell_id) == "pass")
             if passed_first:
                 bucket["first_pass"] += 1
             if passed_final:
@@ -3186,7 +4463,7 @@ def write_sha256_inventory(out: Path) -> dict:
 def cmd_preflight(args) -> int:
     config = load_config(args.config)
     out = Path(args.out)
-    _require_outside_repo(out)
+    _require_outside_repo(out, roots=_source_roots(config))
     out.mkdir(parents=True, exist_ok=True)
     report = run_preflight_checks(config, workdir=out / "preflight-work")
     atomic_write_json(out / "preflight.json", report)
@@ -3198,13 +4475,82 @@ def cmd_preflight(args) -> int:
         "inference_performed": False,
     })
     atomic_write_json(out / "comparator-probes.json", report["comparator_probes"])
-    print(f"preflight: verdict={report['verdict']} "
+    # WP9309-D16: the TOOLING verdict is printed separately from the FINAL
+    # qualification gate — a passing tooling preflight never certifies G6c.
+    final_gate = report.get("final_qualification") or {}
+    print(f"preflight: tooling_verdict={report['verdict']} "
           f"pass={report['summary']['pass']} blocked={report['summary']['blocked']} "
           f"inference_performed=False")
+    print(f"preflight: final_qualification="
+          f"{final_gate.get('status', 'BLOCKED')} "
+          f"({len(final_gate.get('missing', []))} required inputs missing) — "
+          f"tooling preflight is not qualification")
     for check in report["checks"]:
         if check["status"] != "PASS":
-            print(f"  {check['status']}: {check['name']} — {check['detail'][:160]}")
+            print(f"  {check['status']}: {check['name']} — "
+                  f"{check['detail'][:160]}")
     return 0 if report["verdict"] in ("PASS", "PASS_WITH_BLOCKED") else 1
+
+
+def execute_identity_gate(manifest: dict, config: dict,
+                          config_path: str | None = None,
+                          candidate: dict | None = None) -> list[str]:
+    """WP9309-D02/D10: fail-closed execute-time identity and manifest binding.
+
+    The final phase re-checks the LIVE candidate identity against the frozen
+    manifest (wheel hash/version/import isolation), the frozen config hash,
+    the frozen environment specs (no drift) and the frozen weight/server
+    metadata. Any mismatch refuses to execute.
+    """
+    errors: list[str] = []
+    # WP9309-D10: frozen environment specs must match the live config in EVERY
+    # phase — drift could change arm behavior between freeze and execute.
+    frozen_specs = manifest.get("environment_specs") or {}
+    live_envs = (config or {}).get("environments") or {}
+    for arm, spec in sorted(frozen_specs.items()):
+        frozen = (spec or {}).get("spec")
+        if frozen is not None and live_envs.get(arm) != frozen:
+            errors.append(f"environment spec drift for arm {arm}")
+    if manifest.get("measurement_phase") != FINAL_PHASE:
+        return errors
+    live = candidate if candidate is not None else collect_candidate_identity(
+        config)
+    recorded = manifest.get("candidate") or {}
+    if live.get("wheel_sha256") != recorded.get("wheel_sha256"):
+        errors.append("execute candidate wheel_sha256 differs from the "
+                      "frozen manifest")
+    if live.get("version") != recorded.get("version"):
+        errors.append("execute candidate version differs from the frozen "
+                      "manifest")
+    for problem in candidate_import_isolation_problems(
+            live, source_roots=recorded.get("source_roots")):
+        errors.append(f"candidate import: {problem}")
+    if live.get("missing_flags"):
+        errors.append(f"live candidate identity blocked: "
+                      f"{live['missing_flags']}")
+    if config_path:
+        try:
+            cfg_sha = sha256_file(config_path)
+        except OSError as exc:
+            errors.append(f"config unreadable: {exc}")
+            cfg_sha = None
+        if cfg_sha and manifest.get("config_sha256") and \
+                cfg_sha != manifest["config_sha256"]:
+            errors.append("execute config differs from the frozen config hash")
+    else:
+        errors.append("final phase requires --config to match the frozen "
+                      "config hash")
+    if not manifest.get("config_sha256"):
+        errors.append("final-phase manifest lacks the frozen config hash")
+    for tier, entry in sorted((manifest.get("models") or {}).items()):
+        if entry.get("weight_hash_status") != "hashed":
+            errors.append(f"weights tier {tier} not hashed in the manifest")
+    server = manifest.get("server") or {}
+    for key in ("backend", "args", "template", "sampling", "reasoning",
+                "tools", "effective_context"):
+        if server.get(key) in (None, "", [], {}):
+            errors.append(f"manifest server.{key} not frozen")
+    return errors
 
 
 def cmd_execute(args) -> int:
@@ -3215,12 +4561,7 @@ def cmd_execute(args) -> int:
     schedule = schedule_doc.get("cells", [])
     config = load_config(args.config) if args.config else {}
     out = Path(args.out) if args.out else manifest_path.parent
-    _require_outside_repo(out)
-    # Isolate HOME/XDG onto a disposable instance BEFORE any pedacito import:
-    # pedacito.config freezes the user-config path from XDG_CONFIG_HOME at
-    # import time, so personal configuration must never be reachable here.
-    live_instance = out / "instance-live"
-    isolate_environment(live_instance)
+    _require_outside_repo(out, roots=_source_roots(config))
     errors = validate_frozen_manifest(manifest, schedule)
     if errors:
         print("manifest invalid: " + "; ".join(errors), file=sys.stderr)
@@ -3228,6 +4569,19 @@ def cmd_execute(args) -> int:
     if args.lane not in ("development", "lh7"):
         print("lane must be development or lh7", file=sys.stderr)
         return 2
+    # WP9309-D02/D10: the final phase fails closed on identity/config/env/
+    # weight/server drift BEFORE any inference.
+    identity_errors = execute_identity_gate(manifest, config,
+                                            config_path=args.config or None)
+    if identity_errors:
+        for err in identity_errors:
+            print(f"execute error: final-phase gate: {err}", file=sys.stderr)
+        return 2
+    # Isolate HOME/XDG onto a disposable instance BEFORE any pedacito import:
+    # pedacito.config freezes the user-config path from XDG_CONFIG_HOME at
+    # import time, so personal configuration must never be reachable here.
+    live_instance = out / "instance-live"
+    isolate_environment(live_instance)
     lh7_path = (config.get("paths") or {}).get("lh7_corpus") or \
         ((manifest.get("corpora") or {}).get("lh7") or {}).get("source_path")
     lh7_corpus, lh7_errors = import_lh7_corpus(lh7_path) if lh7_path \
@@ -3250,11 +4604,12 @@ def cmd_execute(args) -> int:
 
 
 def isolate_environment(instance: Path) -> dict:
-    """Point HOME/XDG at a disposable instance and strip provider credentials
-    and proxy variables so no personal configuration is reused and no egress
-    path survives (plan §3.8). Must run before the first ``pedacito.config``
-    import: the user config path resolves from XDG_CONFIG_HOME (or ~/.config)
-    at import time. Returns the instance dirs plus the removed env names."""
+    """Point HOME/XDG at a disposable instance and strip provider credentials,
+    proxy variables and personal comparator configuration so no personal
+    configuration is reused and no egress path survives (plan §3.8,
+    WP9309-D13). Must run before the first ``pedacito.config`` import: the
+    user config path resolves from XDG_CONFIG_HOME (or ~/.config) at import
+    time. Returns the instance dirs plus the removed env names."""
     dirs: dict[str, Path] = {}
     for name in ("home", "config", "state", "data", "cache"):
         directory = Path(instance) / name
@@ -3265,53 +4620,251 @@ def isolate_environment(instance: Path) -> dict:
     os.environ["XDG_STATE_HOME"] = str(dirs["state"])
     os.environ["XDG_DATA_HOME"] = str(dirs["data"])
     os.environ["XDG_CACHE_HOME"] = str(dirs["cache"])
+    removed: list[str] = []
     for name in list(PROXY_ENV_VARS) + list(CREDENTIAL_ENV_VARS):
         if name in os.environ:
             del os.environ[name]
+            removed.append(name)
+    # WP9309-D13: personal OpenCode/Chamber configuration must not survive
+    # live isolation (OPENCODE_CONFIG, OPENCODE_PASSWORD, OPENCHAMBER_* …).
+    for name in list(os.environ):
+        if any(name.startswith(prefix) for prefix in COMPARATOR_ENV_PREFIXES):
+            del os.environ[name]
+            removed.append(name)
     return dirs
 
 
 def _default_run_with_timeout(fn, timeout_s):
-    """Best-effort wall-clock watchdog: run fn in a worker thread and raise
-    WallClockTimeout if it exceeds timeout_s. CPython cannot force-kill the
-    abandoned thread; this bounds the CALLER's wait so a hung harness cannot
-    exceed the attempt cap (documented limitation)."""
+    """WP9309-D07: killable child-process wall-clock watchdog.
+
+    The harness runs in a forked CHILD PROCESS (its own process group via
+    ``setsid``). The parent waits with a deadline; on timeout the whole group
+    gets SIGTERM, then SIGKILL, and the child is REAPED before returning — so
+    a hung harness cannot continue inference, client calls, workspace writes
+    or GPU/server use while the lane retries or advances (the abandoned
+    ThreadPoolExecutor thread of the previous implementation could not be
+    killed). The child's result/exception travels back through a temp file;
+    stop-rule exceptions are reconstructed as their real classes so the lane
+    stop rules still fire. An attempt that cannot be killed raises
+    ``UnkillableAttemptError`` and stops the lane instead of retrying.
+    """
     if not timeout_s or timeout_s <= 0:
         return fn()
-    from concurrent.futures import (ThreadPoolExecutor,
-                                    TimeoutError as FutTimeout)
-    ex = ThreadPoolExecutor(max_workers=1)
-    fut = ex.submit(fn)
+    import pickle
+    fd, result_path = tempfile.mkstemp(prefix="wp9309-attempt-", suffix=".bin")
+    os.close(fd)
     try:
-        return fut.result(timeout=timeout_s)
-    except FutTimeout:
-        raise WallClockTimeout(f"harness exceeded {timeout_s}s wall clock")
+        pid = os.fork()
+    except OSError:
+        # fork unavailable: direct call (never threads — they cannot be
+        # killed); the caller's elapsed time records the degradation.
+        Path(result_path).unlink(missing_ok=True)
+        return fn()
+    if pid == 0:
+        # --- child ------------------------------------------------------------
+        code = 0
+        try:
+            try:
+                os.setsid()
+            except OSError:
+                pass
+            try:
+                result = fn()
+            except BaseException as exc:  # noqa: BLE001 — carried to parent
+                try:
+                    payload = {"status": "exc",
+                               "type": type(exc).__name__,
+                               "message": str(exc)[:500],
+                               "stop_rule": type(exc).__name__
+                               in _STOP_RULE_EXCEPTIONS}
+                except Exception:
+                    payload = {"status": "exc", "type": "BaseException",
+                               "message": "unprintable child exception",
+                               "stop_rule": False}
+                with open(result_path, "wb") as handle:
+                    handle.write(pickle.dumps(payload))
+                os._exit(70)
+            try:
+                with open(result_path, "wb") as handle:
+                    handle.write(pickle.dumps({"status": "ok",
+                                               "encoding": "pickle",
+                                               "result": result}))
+            except Exception:
+                # unpicklable result: keep an honest JSON-safe subset
+                def _json_safe(value):
+                    if isinstance(value, dict):
+                        return {k: _json_safe(v) for k, v in value.items()
+                                if isinstance(k, str)}
+                    if isinstance(value, (list, tuple)):
+                        return [_json_safe(v) for v in value]
+                    if isinstance(value, (str, int, float, bool)) or value is None:
+                        return value
+                    return None
+                try:
+                    with open(result_path, "wb") as handle:
+                        handle.write(pickle.dumps(
+                            {"status": "ok", "encoding": "json",
+                             "result": _json_safe(result)}))
+                except Exception:
+                    code = 71
+        except BaseException:
+            code = 72
+        os._exit(code)
+    # --- parent ---------------------------------------------------------------
+    deadline = time.monotonic() + timeout_s
+    payload = None
+    status = 0
+    while True:
+        try:
+            done, status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            done, status = pid, 0
+        if done == pid:
+            break
+        if time.monotonic() >= deadline:
+            killed = _kill_child_group(pid)
+            if not killed:
+                Path(result_path).unlink(missing_ok=True)
+                raise UnkillableAttemptError(
+                    f"attempt child {pid} could not be killed; lane must stop")
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass
+            Path(result_path).unlink(missing_ok=True)
+            raise WallClockTimeout(
+                f"harness exceeded {timeout_s}s wall clock (child killed)")
+        time.sleep(0.02)
+    try:
+        if Path(result_path).is_file():
+            raw = Path(result_path).read_bytes()
+            if raw:
+                payload = pickle.loads(raw)
+    except Exception:
+        payload = None
     finally:
-        ex.shutdown(wait=False, cancel_futures=True)
+        Path(result_path).unlink(missing_ok=True)
+    if payload is None:
+        raise AttemptChildCrash("ChildProcessError",
+                                f"attempt child exited without a result "
+                                f"(status={status})")
+    if payload.get("status") == "exc":
+        exc_type = payload.get("type") or "Exception"
+        message = payload.get("message") or ""
+        if payload.get("stop_rule") and exc_type in _STOP_RULE_EXCEPTIONS:
+            raise _STOP_RULE_EXCEPTIONS[exc_type](message)
+        raise AttemptChildCrash(exc_type, message)
+    if payload.get("status") == "ok":
+        result = payload.get("result")
+        if payload.get("encoding") == "json" and not isinstance(result, dict):
+            raise AttemptChildCrash("TypeError",
+                                    "child result lost in JSON-safe transport")
+        return result
+    raise AttemptChildCrash("ChildProcessError",
+                            f"unexpected child payload: {payload.get('status')}")
+
+
+def _kill_child_group(pid: int, *, grace_s: float = 2.0) -> bool:
+    """SIGTERM then SIGKILL the attempt child's process group; True when the
+    child is reaped (WP9309-D07)."""
+    try:
+        pgid = os.getpgid(pid)
+    except OSError:
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+        return True
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(pgid, sig)
+        except OSError:
+            pass
+        deadline = time.monotonic() + (grace_s if sig == signal.SIGTERM else 5.0)
+        while time.monotonic() < deadline:
+            try:
+                done, _ = os.waitpid(pid, os.WNOHANG)
+                if done == pid:
+                    return True
+            except ChildProcessError:
+                return True
+            time.sleep(0.05)
+    return False
+
+
+# WP9309-D04: protected LH7 fields that must NEVER enter a comparator/
+# baseline workspace payload, even defensively (the caller already passes the
+# sanitized harness view for LH7 cells).
+PROTECTED_PAYLOAD_KEYS = ("external_checks", "human_intent_rubric",
+                          "holdout_script", "expected_answer_assertions",
+                          "forbid_edit_paths", "preserve_paths",
+                          "repo_fixture")
+
+
+def _sanitize_isolated_payload(payload):
+    """Defensive second layer: strip protected task fields from any payload
+    written into an isolated-arm workspace (WP9309-D04)."""
+    if isinstance(payload, dict):
+        return {k: v for k, v in payload.items()
+                if k not in PROTECTED_PAYLOAD_KEYS}
+    return payload
+
+
+def _strict_isolated_env(overrides: dict, attempt_dirs: dict | None) -> dict:
+    """Strict allowlist attempt environment (WP9309-D04/D13).
+
+    Only a safe subset of the parent environment survives; personal
+    OPENCODE_*/OPENCHAMBER_* variables, proxies and credentials can never
+    enter; HOME/XDG are forced onto per-attempt disposable directories.
+    """
+    allowlist = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TZ",
+                 "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "COMSPEC",
+                 "PYTHONIOENCODING", "NO_COLOR")
+    env = {k: v for k, v in os.environ.items() if k in allowlist and v}
+    env.update(overrides)
+    if attempt_dirs:
+        env.update({
+            "HOME": str(attempt_dirs["home"]),
+            "XDG_CONFIG_HOME": str(attempt_dirs["config"]),
+            "XDG_STATE_HOME": str(attempt_dirs["state"]),
+            "XDG_DATA_HOME": str(attempt_dirs["data"]),
+            "XDG_CACHE_HOME": str(attempt_dirs["cache"]),
+        })
+    return env
 
 
 def _production_run_isolated_arm(arm_spec, adapter, payload, kind, client, cfg,
                                  workdir, meta):
     """Dispatch a non-candidate arm to its verified isolated environment
-    command — never the candidate harness. The command receives the task
-    payload and loopback context via env vars and must print a single JSON
-    metrics row on stdout. Failures/timeouts are recorded honestly."""
+    command — never the candidate harness.
+
+    WP9309-D04/D07/D12: the payload is sanitized (protected external_checks/
+    holdout/rubric fields never enter the workspace); the environment is a
+    strict allowlist with per-attempt HOME/XDG; the command runs in its own
+    process group with a killable timeout capped by the remaining window;
+    a timeout kills and reaps the group before raising WallClockTimeout (no
+    late workspace/server effects). An ``adapter: opencode`` spec dispatches
+    through the bench-local OpenCode adapter contract.
+    """
     env_spec = arm_spec.get("env") or {}
     command = env_spec.get("command")
     if not command:
         return {"passed": False, "failure": "isolated-arm-no-command"}
     workdir = Path(workdir)
+    meta = meta or {}
+    attempt_dirs = meta.get("attempt_dirs") or {}
     payload_path = workdir / ".wp9309_payload.json"
+    safe_payload = _sanitize_isolated_payload(payload)
     try:
-        payload_path.write_text(json.dumps(payload, sort_keys=True,
+        payload_path.write_text(json.dumps(safe_payload, sort_keys=True,
                                            ensure_ascii=False),
                                 encoding="utf-8")
     except OSError as exc:
         return {"passed": False,
                 "failure": f"isolated-arm-payload-write: {exc}"}
-    run_env = {k: v for k, v in os.environ.items()
-               if k not in CREDENTIAL_ENV_VARS and k not in PROXY_ENV_VARS}
-    run_env.update({
+    # WP9309-D12: cap the subprocess timeout by the remaining window.
+    timeout = meta.get("attempt_timeout_s") or WALL_CLOCK_TIMEOUT_S
+    base_overrides = {
         "WP9309_TASK_KEY": str(meta.get("task_key", "")),
         "WP9309_ADAPTER": str(adapter or ""),
         "WP9309_KIND": str(kind or ""),
@@ -3321,25 +4874,75 @@ def _production_run_isolated_arm(arm_spec, adapter, payload, kind, client, cfg,
         "WP9309_CONTEXT": str(meta.get("context", "")),
         "WP9309_WORKSPACE": str(workdir),
         "WP9309_ARM": str((arm_spec.get("artifact") or {}).get("arm", "")),
-    })
+    }
+    cmd = command if isinstance(command, list) else [command]
+    # WP9309-D04: the OpenCode arm runs through the bench adapter contract.
+    adapter_name = str(env_spec.get("adapter") or "")
+    if adapter_name == "opencode":
+        module = _load_opencode_adapter()
+        if module is None:
+            return {"passed": False, "failure": "opencode-adapter-missing"}
+        profile = dict(env_spec.get("profile") or {})
+        attempt_env = _strict_isolated_env(dict(base_overrides), attempt_dirs)
+        isolated_config_dir = Path(str(profile.get("isolated_config") or
+                                       (workdir / "opencode-config")))
+        config_path = module.write_isolated_config(
+            isolated_config_dir,
+            base_url=str(profile.get("base_url") or
+                         f"{meta.get('endpoint', '')}/v1"),
+            model=str(meta.get("model_id") or profile.get("model") or ""),
+            timeout_s=float(timeout),
+            max_retries=int(profile.get("max_retries") or 0))
+        row = module.run_attempt(
+            command=cmd, env=attempt_env, workdir=workdir,
+            timeout_s=float(timeout),
+            max_retries=int(profile.get("max_retries") or 0),
+            payload_path=payload_path)
+        try:
+            row["_config_sha256"] = sha256_file(config_path)
+        except OSError:
+            row["_config_sha256"] = None
+        failure = row.get("failure")
+        if failure:
+            failure = str(failure)
+            if failure.startswith("timeout"):
+                raise WallClockTimeout(f"isolated arm {failure}")
+            return {"passed": False, "failure": failure[:200],
+                    "adapter_accounting": {"attempts_used":
+                                           row.get("attempts_used")}}
+        return row
+    run_env = _strict_isolated_env(dict(base_overrides), attempt_dirs)
     home_map = {"home": "HOME", "config": "XDG_CONFIG_HOME",
                 "state": "XDG_STATE_HOME", "data": "XDG_DATA_HOME",
                 "cache": "XDG_CACHE_HOME"}
     for key, var in home_map.items():
         if env_spec.get(key):
             run_env[var] = str(env_spec[key])
-    cmd = command if isinstance(command, list) else [command]
-    timeout = WALL_CLOCK_TIMEOUT_S
+    # WP9309-D07: own process group; SIGTERM/SIGKILL the group on timeout and
+    # reap before returning (no late workspace/server effects).
     try:
-        proc = subprocess.run(cmd, cwd=str(workdir), env=run_env,
-                              capture_output=True, text=True,
-                              timeout=timeout + 30)
-    except subprocess.TimeoutExpired:
-        raise WallClockTimeout(f"isolated arm exceeded {timeout}s wall clock")
+        proc = subprocess.Popen(cmd, cwd=str(workdir), env=run_env,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True,
+                                start_new_session=True,
+                                stdin=subprocess.DEVNULL)
     except OSError as exc:
         return {"passed": False, "failure": f"isolated-arm-exec: {exc}"}
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        killed = _kill_child_group(proc.pid)
+        try:
+            proc.communicate(timeout=5)
+        except Exception:
+            pass
+        if not killed:
+            raise UnkillableAttemptError(
+                f"isolated arm process {proc.pid} could not be killed")
+        raise WallClockTimeout(
+            f"isolated arm exceeded {timeout}s wall clock (killed)")
     row = None
-    for line in reversed((proc.stdout or "").splitlines()):
+    for line in reversed((stdout or "").splitlines()):
         line = line.strip()
         if line.startswith("{"):
             try:
@@ -3350,7 +4953,7 @@ def _production_run_isolated_arm(arm_spec, adapter, payload, kind, client, cfg,
     if proc.returncode != 0 or row is None:
         return {"passed": False,
                 "failure": (f"isolated-arm-error rc={proc.returncode}: "
-                            f"{(proc.stderr or proc.stdout or '')[:160]}")}
+                            f"{(stderr or stdout or '')[:160]}")}
     return row
 
 
@@ -3413,8 +5016,12 @@ def build_live_deps(manifest: dict, config: dict,
         run_with_timeout=_default_run_with_timeout,
         wall_timeout_s=WALL_CLOCK_TIMEOUT_S,
         sampler=make_vram_sampler(),
+        # WP9309-D13: the live env field carries only the isolation-stripped
+        # view (credentials, proxies and personal comparator config removed).
         env={k: v for k, v in os.environ.items()
-             if k not in CREDENTIAL_ENV_VARS and k not in PROXY_ENV_VARS},
+             if k not in CREDENTIAL_ENV_VARS and k not in PROXY_ENV_VARS
+             and not any(k.startswith(prefix)
+                         for prefix in COMPARATOR_ENV_PREFIXES)},
     )
 
 
@@ -3431,34 +5038,139 @@ def cmd_verify(args) -> int:
     return 0 if verification["ok"] else 1
 
 
+def validate_human_review_document(doc, *, scheduled_cell_ids=None
+                                   ) -> tuple[dict, list[str]]:
+    """WP9309-D16: validate an independent human-intent review evidence
+    document. Returns (review_map, issues).
+
+    ``review_map`` maps cell_id -> "pass"|"fail" and is only non-empty when
+    the whole document validates. A "pass" resolution REQUIREs independent
+    evidence (a 64-hex evidence file digest) — review evidence is never
+    auto-passed, and an anonymous/self-certifying reviewer is rejected.
+    """
+    issues: list[str] = []
+    review_map: dict = {}
+    if not isinstance(doc, dict):
+        return review_map, ["review document is not a JSON object"]
+    if doc.get("schema_version") != 1:
+        issues.append("review document schema_version must be 1")
+    if doc.get("review_kind") != "lh7-human-intent":
+        issues.append("review_kind must be lh7-human-intent")
+    reviewer = doc.get("reviewer")
+    if not isinstance(reviewer, dict) or not str(reviewer.get("id") or "").strip():
+        issues.append("reviewer id is required")
+    elif reviewer.get("independent") is not True:
+        issues.append("reviewer must be declared independent (no self-certification)")
+    entries = doc.get("entries")
+    if not isinstance(entries, list) or not entries:
+        issues.append("review entries must be a non-empty list")
+        return review_map, issues
+    seen: dict[str, str] = {}
+    scheduled = set(scheduled_cell_ids or ())
+    for entry in entries:
+        if not isinstance(entry, dict):
+            issues.append("review entry is not an object")
+            continue
+        cell_id = str(entry.get("cell_id") or "")
+        resolution = entry.get("resolution")
+        if not cell_id:
+            issues.append("review entry missing cell_id")
+            continue
+        if scheduled and cell_id not in scheduled:
+            issues.append(f"review entry cell not in frozen schedule: {cell_id}")
+        if resolution not in ("pass", "fail"):
+            issues.append(f"review entry {cell_id}: resolution must be pass/fail")
+            continue
+        evidence = entry.get("evidence")
+        if resolution == "pass":
+            if not isinstance(evidence, dict) or not _is_sha256(
+                    str(evidence.get("file_sha256") or "")):
+                issues.append(f"review entry {cell_id}: pass requires "
+                              "independent evidence with a 64-hex file digest")
+                continue
+        if not str(entry.get("reviewed_utc") or "").strip():
+            issues.append(f"review entry {cell_id}: reviewed_utc required")
+        if cell_id in seen and seen[cell_id] != resolution:
+            issues.append(f"conflicting review resolutions for {cell_id}")
+            continue
+        seen[cell_id] = resolution
+    if issues:
+        return review_map, issues
+    review_map = dict(seen)
+    return review_map, issues
+
+
+def _is_sha256(value: str) -> bool:
+    return isinstance(value, str) and len(value) == 64 and \
+        all(c in "0123456789abcdef" for c in value.lower())
+
+
 def cmd_report(args) -> int:
     manifest_path = Path(args.manifest)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     schedule_doc = json.loads(
         (manifest_path.parent / "schedule.json").read_text(encoding="utf-8"))
+    schedule = schedule_doc.get("cells", [])
     out = Path(args.out) if args.out else manifest_path.parent
-    attempts, _ = read_jsonl(out / "attempts.jsonl")
+    # WP9309-D11: the report validates the manifest/schedule itself — a
+    # tampered manifest can never drive scoring.
+    manifest_errors = validate_frozen_manifest(manifest, schedule)
+    if manifest_errors:
+        for err in manifest_errors:
+            print(f"report error: manifest invalid: {err}", file=sys.stderr)
+        return 2
+    attempts, skipped_lines = read_jsonl(out / "attempts.jsonl")
     # Validate EVERY receipt against the manifest identity, run id, task
-    # digests and receipt hash before scoring; quarantine invalid ones so a
-    # corrupt/cross-run receipt is never scored (plan §5/§6).
-    valid, quarantined = validate_attempts_for_scoring(attempts, manifest)
+    # digests, schedule cell and arm artifact before scoring; quarantine
+    # invalid ones so a corrupt/cross-run/mixed-arm receipt is never scored
+    # (plan §5/§6, WP9309-D03/D11).
+    strict = manifest.get("measurement_phase") == FINAL_PHASE
+    valid, quarantined = validate_attempts_for_scoring(
+        attempts, manifest, schedule=schedule, strict=strict)
     if quarantined:
-        with open(out / "quarantine.jsonl", "a", encoding="utf-8") as handle:
-            for rec in quarantined:
-                handle.write(json.dumps(rec, sort_keys=True,
-                                        ensure_ascii=False) + "\n")
+        for rec in quarantined:
+            atomic_append_jsonl(out / "quarantine.jsonl", rec)
+    # WP9309-D16: optional independent human-intent review evidence import.
+    human_review_map: dict = {}
+    human_review_info = {"imported": False, "applied": 0,
+                         "note": "pending-only: no independent resolution "
+                                 "imported; verified LH7 metrics stay blocked"}
+    review_path = getattr(args, "human_review", "") or ""
+    if review_path:
+        try:
+            doc = json.loads(Path(review_path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"report error: human review document unreadable: {exc}",
+                  file=sys.stderr)
+            return 2
+        review_map, review_issues = validate_human_review_document(
+            doc, scheduled_cell_ids={c["cell_id"] for c in schedule})
+        if review_issues:
+            for issue in review_issues:
+                print(f"report error: human review invalid: {issue}",
+                      file=sys.stderr)
+            return 2
+        human_review_map = review_map
+        human_review_info = {
+            "imported": True, "path": str(review_path),
+            "applied": sum(1 for v in review_map.values() if v == "pass"),
+            "reviewer": (doc.get("reviewer") or {}).get("id"),
+        }
     historical = None
     if args.v095 and Path(args.v095).is_file():
         historical = json.loads(Path(args.v095).read_text(encoding="utf-8"))
-    scorecard = build_scorecard(valid, schedule_doc.get("cells", []),
-                                manifest, historical_v095=historical)
+    scorecard = build_scorecard(valid, schedule, manifest,
+                                historical_v095=historical,
+                                human_review_map=human_review_map)
     scorecard["excluded_receipts"] = {
         "total_read": len(attempts),
         "scored": len(valid),
         "quarantined_invalid": len(quarantined),
+        "malformed_lines_skipped": skipped_lines,
         "quarantine_reasons": sorted({r for rec in quarantined
                                       for r in rec.get("quarantine_reasons", [])}),
     }
+    scorecard["human_review"] = human_review_info
     atomic_write_json(out / "scorecard.json", scorecard)
     (out / "scorecard.md").write_text(render_scorecard_md(scorecard),
                                       encoding="utf-8")
@@ -3509,6 +5221,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", default="")
     p.add_argument("--v095", default="",
                    help="historical lh7_eval_095.json for intersection deltas")
+    p.add_argument("--human-review", default="",
+                   help="independent human-intent review evidence JSON "
+                        "(WP9309-D16); validated, never auto-passed")
     p.set_defaults(func=cmd_report)
     return parser
 

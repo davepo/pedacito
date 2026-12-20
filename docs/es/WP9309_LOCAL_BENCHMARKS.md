@@ -3,21 +3,25 @@
 # WP-9309 G6c — Protocolo de benchmark local
 
 Estado: **implementación + ventanas acotadas de calibración de desarrollo
-ejecutadas; la matriz completa NO se ha ejecutado y G6c completo NO está
-certificado.** Este documento describe el ejecutor de benchmark local, su
-protocolo congelado y cómo leer su evidencia. **No se reclama aquí ninguna
-medición de benchmark completa.** El ejecutor está implementado y validado sin
-conexión (preflight, freeze, verify, report y **77** pruebas unitarias offline
-del ejecutor; **211** en la suite dirigida de nueve archivos de la §6 del plan
-= 134 del repo + 77 del ejecutor). Se ejecutaron ventanas acotadas de
-calibración de desarrollo en los commits de calibración de desarrollo (§9
-Historial de ejecuciones); la matriz completa de 2,208 celdas **no** se ha
-ejecutado. Cada número que produzca una ejecución acotada o futura debe
-provenir de recibos en crudo, nunca de este documento.
+ejecutadas + WP-9309 REPAIR 2 (hallazgos de diagnóstico D01–D16) aplicado; la
+matriz completa NO se ha ejecutado y G6c completo sigue explícitamente
+BLOCKED — una reparación offline no puede certificar la cualificación.** Este
+documento describe el ejecutor de benchmark local, su protocolo congelado y cómo
+leer su evidencia. **No se reclama aquí ninguna medición de benchmark
+completa.** El ejecutor está implementado y validado sin conexión (preflight,
+freeze, verify, report y **129** pruebas unitarias offline del ejecutor;
+**263** en la suite dirigida de nueve archivos de la §6 del plan = 134 del repo
++ 129 del ejecutor). Se ejecutaron ventanas acotadas de calibración de
+desarrollo en los commits de calibración de desarrollo (§9 Historial de
+ejecuciones); la matriz completa (núcleo 2,208 celdas; mínimo final 2,928 con
+un comparador externo verificado; opcional 3,648 con la base publicada v0.9.5)
+**no** se ha ejecutado. Cada número que produzca una ejecución acotada o futura
+debe provenir de recibos en crudo, nunca de este documento.
 
-Paquete de trabajo: WP-9309 · Puerta: G6c · Ejecutor: `bench/wp9309/run.py` ·
-Rama: `wp-9309-int` en el commit de planificación
-`74febb6311053b4dbd59a362585cf98a6f7fda5f`.
+Paquete de trabajo: WP-9309 · Puerta: G6c · Ejecutor: `bench/wp9309/run.py`
+(versión `wp9309-g6c-2`) · Rama: `wp-9309-r2` en el commit base `02686081`
+(v0.9.6-dev), con las correcciones WP-9309 REPAIR 1 (F01–F10) y REPAIR 2
+(D01–D16). La cabeza aceptada pre-reparación fue `4c6973ec`.
 
 Esto es herramienta solo de bench. No modifica código de producto, no hace
 llamadas alojadas ni de pago y no descarga nada.
@@ -80,16 +84,47 @@ siguientes:
 - digestes de corpus/tarea/calificador/fixture (por `suite:id` y por
   `lh7:id`);
 - identidades de wheels del constructor (candidate, v0.9.2, v0.9.5) y modo de
-  instalación;
+  instalación — la sección candidate registra la **ruta de la wheel, SHA-256,
+  tamaño, versión de los metadatos de distribución, estado
+  `direct_url`/editable, origen de importación real, `sys.prefix`, Python,
+  SHA-256/versión del archivo del ejecutor, hash de la configuración y commit
+  de fuente** (WP9309-D01/D02);
 - modelo/GGUF/compañero/plantilla/servidor/backend/args/muestreo/razonamiento/
   herramientas/contexto/endpoint/hardware/driver/SO;
 - semillas, programación ordenada, permisos, límites y telemetría;
-- identidades de wheels de base.
+- identidades de wheels de base;
+- un **mapa de identidad de artefacto esperado por brazo**
+  (`artifact_identities`: SHA de la wheel candidate; SHAs de las wheels
+  v0.9.2/v0.9.5; digestes de binario/perfil/versión/configuración del
+  comparador) usado para validar cada recibo contra su propio brazo
+  (WP9309-D03);
+- las **especificaciones verificadas de entorno/comando/perfil** y el **hash de
+  configuración congelado** — execute rechaza la deriva frente a ellos
+  (WP9309-D09/D10);
+- la identidad exacta del **binario del ejecutor** (versión + SHA-256 del
+  archivo).
 
 Los hashes de pesos se calculan solo cuando se configura una ruta GGUF local;
 de lo contrario cada nivel se registra con
 `weight_hash_status: "unavailable"` (o `"skipped-at-request"`), nunca
-fabricado.
+fabricado. La **fase final (`final-frozen-candidate`) falla cerrada** ante
+hashes de wheel faltantes/no coincidentes, imports candidate editables/de fuente
+o no verificados, hashes de pesos omitidos, metadatos de
+servidor/modelo/plantilla/muestreo/razonamiento/herramientas/contexto-efectivo
+faltantes, y se rechazan `--force`/`--skip-weight-hashes` en esa fase
+(WP9309-D02).
+
+El ejecutor de producción **nunca inserta la raíz del repositorio en
+`sys.path`** (WP9309-D01): `pedacito` se resuelve solo desde el
+site-packages instalado del intérprete, de modo que un árbol editable de fuente
+del repo nunca puede opacar la wheel candidate instalada. La evidencia final se
+ejecuta desde una copia inmutable del ejecutor fuera del repo/árbol candidate
+(p. ej. `python -I <copia>/run.py` desde un cwd neutro); las raíces de repo de
+fuente configuradas (`[candidate] source_repo_root`,
+`[paths] source_repo_roots`) impulsan las comprobaciones de evidencia fuera del
+repo y el registro del commit de fuente. Las aserciones de identidad aislada
+del ejecutor/import verifican que el import del candidate resuelve bajo
+site-packages y que ninguna ruta de fuente es importable como `pedacito`.
 
 ---
 
@@ -125,23 +160,33 @@ python bench/wp9309/run.py verify --manifest "$OUT/manifest.json"
 # Agrega scorecards (por corpus × arnés × modelo × contexto × frío/caliente ×
 # rep).
 python bench/wp9309/run.py report --manifest "$OUT/manifest.json" \
-    [--v095 /path/to/lh7_eval_095.json]
+    [--v095 /path/to/lh7_eval_095.json] \
+    [--human-review /path/to/revision_independiente.json]
 ```
 
 `execute` solo se ha ejecutado en **ventanas acotadas de calibración de
-desarrollo** (§9 Historial de ejecuciones), nunca como la matriz completa de
-2,208 celdas, y siempre contra el servidor Lemonade local en loopback con cero
-llamadas alojadas/de pago. Las pruebas unitarias offline lo ejercitan con
-servidores falsos y clientes guionizados. La matriz completa y la cualificación
-completa de G6c siguen sin ejecutarse/sin verificarse.
+desarrollo** (§9 Historial de ejecuciones), nunca como la matriz completa, y
+siempre contra el servidor Lemonade local en loopback con cero llamadas
+alojadas/de pago. Las pruebas unitarias offline lo ejercitan con servidores
+falsos y clientes guionizados. La matriz completa y la cualificación completa
+de G6c siguen sin ejecutarse/sin verificarse.
 
 ### Configuración y rutas de evidencia
 
-- Ejemplo de configuración: `bench/wp9309/config.example.toml`.
-- Raíz de evidencia por defecto (config `paths.evidence_root`):
-  `$REF/v096-runs/run-001/bench/wp9309/<artifact-sha256>/<run-id>/`, escrita a
-  través del manejo de evidencia autorizado por el coordinador. Los cuerpos
-  privados de fixtures/graduadores quedan fuera del repositorio.
+- Ejemplo de configuración: `bench/wp9309/config.example.toml` — analizado con
+  `tomllib` y con su esquema/forma afirmado por las pruebas offline. Lleva la
+  sección de wheel candidate/repo de fuente, la sección de modelo/pesos, los
+  metadatos de servidor backend/args/plantilla/muestreo/razonamiento/
+  herramientas/contexto-efectivo, ejemplos de `[environments.<arm>]` en forma
+  de dict completo para brazos de base/comparador, y
+  `[comparators.known_paths]` + `[comparators.profiles.<nombre>]`.
+- **Comportamiento de rutas de evidencia (alcance honesto):**
+  `paths.evidence_root` es la raíz de evidencia permanente configurada; el
+  ejecutor exige que la ruta de salida quede **fuera del árbol de trabajo del
+  repositorio y fuera de cada raíz de repo de fuente configurada**
+  (`_require_outside_repo`). La convención histórica de subruta
+  `<artifact-sha256>/<run-id>` es una convención de manejo del coordinador,
+  **no** algo que el ejecutor imponga o cree.
 - Evidencia por ejecución: `manifest.json`, `inventory.json`, `schedule.json`,
   `comparator-probes.json`, `attempts.jsonl`, `events.jsonl`,
   `telemetry.jsonl` (vía sampler), `graders/`, `verification.json`,
@@ -159,42 +204,73 @@ Semilla congelada **20260903**. Una barajada de tareas con semilla por corpus,
 idéntica entre brazos/niveles/contextos para que las celdas permanezcan
 emparejadas. Los bloques iteran brazo → nivel → contexto → repetición, de modo
 que la repetición 0 (fría) mantiene el modelo cargado entre las repeticiones
-1..n (caliente).
+1..n (caliente). La etiqueta `harness` de cada celda es su **identidad real de
+brazo** (`pedacito` candidate; `pedacito-v0.9.2`/`pedacito-v0.9.5` bases;
+`pi`/`opencode`/`aider` comparadores) — nunca un "pedacito" general
+(WP9309-D10).
 
 - **Desarrollo:** 32 tareas × 4 niveles primarios (Qwen3.5-4B, Qwopus-3.5-9B,
   Qwen3-14B, Qwen3.8-27B) × contextos 8192/16384 × 3 repeticiones con semilla =
   **768 observaciones raíz**, incluyendo **192 construcciones**.
 - **LH7:** 30 tareas × niveles × contextos × repeticiones para el brazo
-  candidate y los brazos de base v0.9.2 = **1,440 observaciones**; un arnés
-  externo verificado añadiría 720 y la base publicada v0.9.5 otros 720 —
-  **solo cuando** estén READY con un perfil local aislado verificado.
-  **Guardia de despacho de brazo:** cada celda se despacha en su `arm`. Un
+  candidate y los brazos de base v0.9.2 = **1,440 observaciones**. El brazo
+  `baseline_v092` se programa **siempre** (720 celdas); cuando su entorno
+  aislado no está configurado/verificado, sus celdas se registran BLOCKED, nunca
+  fingidas. Un arnés externo verificado añadiría 720 y la base publicada v0.9.5
+  otros 720 — los brazos comparador/baseline_v095 se programan **solo cuando**
+  están totalmente READY: sonda de producto READY + verificación independiente
+  de perfil del bench + una especificación de entorno dict estricta verificada
+  (WP9309-D06/D09/D10).
+- **Conteos de matriz:** el freeze de desarrollo preservado lleva **2,208**
+  celdas (768 dev + 720 LH7 candidate + 720 LH7 `baseline_v092`). El **mínimo
+  final con un comparador externo verificado es 2,928** (768 + 1,440 + 720); la
+  base publicada v0.9.5 opcional añade 720 → **3,648**.
+- **Guardia de despacho de brazo:** cada celda se despacha en su `arm`. Un
   brazo no-candidate sin entorno/comando aislado configurado/verificado emite
   un recibo `attempt-blocked` (`<arm>-arm-unconfigured` / `-unverified`) y el
   **arnés candidate nunca se invoca en su lugar**; un brazo configurado se
-  despacha a ese entorno/comando aislado y estampa en el recibo la identidad de
-  artefacto/wheel SHA **real** de ese brazo (plan §4B).
+  despacha a ese entorno/comando aislado (entorno estricto con allowlist,
+  payload sanitizado, HOME/XDG por intento, subprocess matable) y estampa en el
+  recibo la identidad de artefacto/wheel SHA **real** de ese brazo (plan §4B,
+  WP9309-D03/D04).
 - El nivel opcional separado de **35B** y las observaciones de contexto
   **32768** son extensiones presupuestadas por separado, **no ejecutadas por
   defecto**, sin extrapolación desde otros contextos.
 
 ### Frío/caliente y límites
 
-- Una tarea activa y un LLM cargado; uso exclusivo de GPU/servidor.
+- Una tarea activa y un LLM cargado; uso exclusivo de GPU/servidor; ejecución
+  serializada (máximo concurrente 1).
 - La repetición 0 se ejecuta **en frío**: confirmar descarga y salud vacía,
   cargar el modelo prescrito, verificar salud y contexto real. Las repeticiones
   1 y 2 se ejecutan **en caliente** contra el mismo modelo cargado con espacio
-  de trabajo, sesión y estado de perfil nuevos; se registra la reutilización
-  observada de prefijo/caché. Sin calentamiento de corpus no registrado.
+  de trabajo, sesión y estado de perfil por intento nuevos; se registra la
+  reutilización observada de prefijo/caché. Sin calentamiento de corpus no
+  registrado. El `physical_model_state` del recibo es veraz: `fresh-load` (frío,
+  hubo carga), `loaded` (caliente, modelo ya cargado), `reloaded` (celda caliente
+  tras reanudación de ventana que forzó una recarga) (WP9309-D10).
 - Límites heredados: **180 s** de reloj de pared por intento, **180 s** de tope
   del calificador, como máximo **2** rondas de reparación y **2** reintentos,
-  **cero** gasto alojado. El tope de reloj de pared se **aplica** alrededor de
-  cada intento del arnés (un watchdog genera un `timeout` registrado, un fallo
-  de infraestructura elegible); el plazo de la ventana también se vuelve a
-  comprobar **entre reintentos** para que una ventana tocada por el tope nunca
-  inicie otro intento. Si el tope impide que una construcción termine, eso se
-  registra.
-- Descarga final y comprobación de salud después de cada ventana.
+  **cero** gasto alojado.
+- **Tope de ventana duro (WP9309-D12):** el presupuesto de ventana restante se
+  calcula antes de cada intento/reintento y el timeout del watchdog del intento
+  se **acota por el tiempo restante**, de modo que un intento nunca puede
+  exceder la ventana por el tope completo; cualquier exceso se registra
+  explícitamente (marca `window-overrun` + `window_overrun_s`). Los eventos de
+  fase de carga/descarga/recarga-en-caliente/preparación-de-espacio/primera-
+  inferencia con épocas y duraciones se registran en cada recibo.
+- **Watchdog matable (WP9309-D07):** cada intento del arnés se ejecuta en un
+  **proceso hijo** forkeado (grupo de procesos propio); en timeout el grupo
+  recibe SIGTERM y luego SIGKILL y es **recolección (reaped) antes** de cualquier
+  reintento o siguiente celda — un arnés colgado no puede continuar inferencia,
+  llamadas de cliente, escrituras de espacio de trabajo ni uso de
+  GPU/servidor (el hilo `ThreadPoolExecutor` abandonado de la implementación
+  anterior no podía matarse; esa limitación está corregida). Un intento que no
+  puede matarse detiene el carril y BLOQUEA el resto en lugar de reintentar. Los
+  subprocessos de brazos aislados usan la misma matanza de grupo de procesos.
+- Descarga final y comprobación de salud después de cada ventana; `verify`
+  comprueba el éxito de descarga del cleanup y la salud vacía, el inventario
+  `sha256sums.json` y la evidencia auxiliar del calificador (WP9309-D11).
 
 ### Separación de reintentos / reparación
 
@@ -223,27 +299,58 @@ proyecto generado y los resultados independientes.
 ### Reanudación, cuarentena y reglas de parada
 
 Los recibos de intento se añaden atómicamente con un hash de contenido. La
-reanudación solo después de comprobar los hashes del candidate, del manifiesto,
-del fixture, del calificador, del entorno y de los recibos completados. Las
-ejecuciones con discrepancia se ponen **en cuarentena** (`quarantine.jsonl`),
-nunca se puntúan. Las observaciones interrumpidas retienen su tiempo
-transcurrido real. El ejecutor se detiene de inmediato ante tráfico prohibido,
-modelo equivocado, exposición del calificador, corrupción de archivos
-protegidos, pérdida inexplicable de evidencia o escape del sandbox, conservando
+reanudación valida cada recibo contra su **celda de programación**
+(brazo/corpus/arnés/nivel/modelo/contexto/repetición/frío-caliente/raíz/celda/
+clave de tarea), la **identidad de artefacto esperada de su brazo** (la
+comprobación de la wheel candidate nunca se aplica a recibos de
+base/comparador), la identidad del manifiesto, el run id y los digestes de
+fixture/calificador de la tarea — con validación estricta (fase final) que
+rechaza artefactos/digestes nulos en recibos terminados (WP9309-D03/D11). Los
+recibos discordantes, de brazo incorrecto, mixtos o corruptos se ponen
+**en cuarentena** (`quarantine.jsonl` con razones), nunca se puntúan; los
+recibos bloqueados llevan el artefacto de su propio brazo (nunca el del
+candidate). Las observaciones interrumpidas retienen su tiempo transcurrido real.
+El ejecutor se detiene de inmediato ante tráfico prohibido, modelo equivocado,
+exposición del calificador, corrupción de archivos protegidos, pérdida
+inexplicable de evidencia, escape del sandbox o un intento inmatable, conservando
 la cobertura parcial y marcando las obligaciones restantes como **BLOCKED**. Un
 tope de ventana duro dispara una parada limpia, una descarga y `cleanup.json`.
 
+`verify` y `report` validan el manifiesto/la programación ellos mismos (un
+manifiesto manipulado nunca impulsa la verificación ni la puntuación), comprueban
+el contenido de descarga/salud del cleanup, el inventario sha256 y la evidencia
+auxiliar del calificador, reportan líneas malformadas omitidas y recibos
+desconocidos/en cuarentena, y calculan la compatibilidad de reanudación en lugar
+de asumirla (WP9309-D11).
+
 ### Red y aislamiento
 
-Se eliminan las credenciales de proveedor, las variables de proxy y la
-configuración personal. Se niegan la salida externa, las redirecciones, las
-descargas, los retrocesos automáticos y la telemetría; solo se permite el
-destino exacto de loopback Lemonade del controlador confiable (impuesto por
-`GuardedHTTP`, que rechaza cualquier otra URL). Las pruebas y graduadores
-generados se ejecutan sin acceso de red en sandbox `bwrap` desechables con el
-espacio de trabajo como único montaje escribible y sin acceso al home del host
-ni al árbol de fuentes. La imposición de `bwrap` se prueba con preflight antes
-de depender de ella.
+Las credenciales de proveedor, las variables de proxy y la **configuración
+personal de comparadores (`OPENCODE_*`/`OPENCHAMBER_*`, WP9309-D13)** son
+detectadas por la comprobación de aislamiento y eliminadas de la ejecución en
+vivo. `GuardedHTTP` impone una **allowlist exacta de endpoint/ruta normalizada**
+(se cierra el bypass de prefijo tipo `/api/v1-extra`) y **rechaza toda
+redirección** cuyo destino no esté exactamente en la allowlist. **Alcance honesto
+(WP9309-D05/D13):** `GuardedHTTP` es una guarda in-process para las llamadas de
+plano de control del propio ejecutor; el producto/cliente/pruebas y los brazos
+comparador aislados **no** tienen la salida OS impuesta por él — se requiere
+control de sandbox/salida externo para eso, y la fase final falla cerrada a menos
+que la imposición de bwrap esté independientemente probada. Los subprocessos
+holdout/calificador externos de LH7 que el ejecutor controla se ejecutan sin
+acceso de red en sandbox `bwrap` desechables con el espacio de trabajo como único
+montaje escribible; **la fase final nunca retrocede a calificación sin sandbox**
+(un bwrap faltante/inactivo BLOQUEA la celda), y las ejecuciones de
+calibración de desarrollo sin bwrap registran la marca honesta
+`sandbox_enforced: false`. Los subprocessos de prueba **propios del producto** no
+están en sandbox bwrap (ver huecos de producto §7). Los brazos comparador/base
+aislados reciben un **entorno estricto con allowlist** (sin variables personales
+`OPENCODE_*`/`OPENCHAMBER_*`/proxy/credencial, HOME/XDG desechables forzados por
+intento) y solo el **payload de vista del arnés sanitizado** — los campos LH7
+protegidos `external_checks`/holdout/rúbrica nunca entran a su espacio de trabajo
+(WP9309-D04). Se crean directorios HOME/XDG/perfil por intento bajo el espacio
+de trabajo de cada intento; la ruta de configuración in-process de `pedacito` se
+congela en el momento de la importación y queda ligada al directorio de la
+instancia de ejecución (limitación documentada — WP9309-D12).
 
 ---
 
@@ -258,11 +365,22 @@ espacio de trabajo de la tarea. **La simple llegada de una respuesta nunca es
 una acción útil** — el defecto del ejecutor anterior de tratar la primera
 respuesta como acción útil no se hereda.
 
-Dado que el arnés de producto actual registra pasos sin marcas de tiempo por
-paso, la época observada se informa como **cota** (inferior = retorno de la
-llamada anterior, superior = el tiempo de la solicitud de la llamada cuyos
-mensajes transportaron primero la observación de la acción). Los valores no
-observables quedan `null` con una marca de ausencia.
+Dado que el arnés de producto actual registra pasos **sin marcas de tiempo por
+paso**, la época observada se informa como **cota** que implementa exactamente
+el método predeclarado del manifiesto (WP9309-D08): inferior = el **retorno de la
+llamada anterior**, superior = el **tiempo de la solicitud de la primera llamada
+posterior cuyos mensajes transportaron primero la observación** (o el retorno de
+la llamada final cuando no existe llamada posterior). La primera llamada solo
+lleva el prompt de la tarea, de modo que las llamadas portadoras de observación
+empiezan en la segunda llamada; un intento de un solo intercambio no tiene
+retorno de llamada anterior (inferior queda null con una marca). La cota se
+marca además `first-useful-bound-approximate` hasta que aterrice el WP de
+producto de marcas de tiempo por paso. Los valores no observables quedan `null`
+con una marca de ausencia — nunca fabricados; las filas de desarrollo con un
+conteo `steps` entero siguen honestamente no observables. El contrato del
+adaptador comparador OpenCode exige marcas de tiempo en sus filas JSON para que
+la temporización de primera acción útil del comparador sea observable cuando ese
+brazo se ejecute.
 
 ---
 
@@ -313,10 +431,19 @@ Reglas impuestas por el ejecutor y afirmadas por pruebas:
   terminar ni una wheel solo de desarrollo gana una pasada de cualificación**;
   las raíces bloqueadas nunca son pass;
 - las raíces LH7 con passes automáticos pero **revisión de intención humana
-  pendiente** se registran como pendientes, no verificadas;
-- los recibos se **validan (hash, run id, identidad del manifiesto, digestes de
-  tarea) antes de puntuar**; los recibos corruptos/de otra ejecución se ponen
-  en cuarentena y se excluyen, y el conteo de exclusiones se muestra en
+  pendiente** se registran como pendientes, no verificadas.
+  `report --human-review <archivo>` importa **evidencia de revisión de intención
+  humana independientemente validada** (firmada/anotada por tarea/raíz con un
+  digest de evidencia de 64-hex, revisor independiente declarado, celdas
+  desconocidas rechazadas, resoluciones conflicting rechazadas, **nunca
+  auto-aprobada**); una raíz pendiente se verifica **solo** con tal evidencia.
+  Sin ella, pendiente sigue pendiente y las métricas LH7 verificadas siguen
+  bloqueadas (WP9309-D16);
+- los recibos se **validan (hash, run id, identidad del manifiesto, celda de
+  programación, artefacto del brazo, digestes de tarea) antes de puntuar**; los
+  recibos corruptos/de otra ejecución/de brazo incorrecto/mixtos se ponen en
+  cuarentena y se excluyen, y el conteo de exclusiones, las razones, las líneas
+  malformadas omitidas y los recibos desconocidos se muestran en
   `scorecard.excluded_receipts`;
 - la fase de medición se etiqueta (**development-calibration** vs
   **final-frozen-candidate**); los carriles hosted/hybrid están **sin
@@ -339,18 +466,22 @@ protocolo.
 ## 7. Limitaciones y elementos no disponibles
 
 Se ejecutaron ventanas acotadas de calibración de desarrollo (§9), pero la
-**matriz completa de 2,208 celdas no se ha ejecutado y G6c completo NO está
-certificado**. Lo siguiente sigue sin resolver o sin ejecutar y se registra
-como tal, nunca fingido:
+**matriz completa no se ha ejecutado y G6c completo NO está certificado**. Lo
+siguiente sigue sin resolver o sin ejecutar y se registra como tal, nunca
+fingido:
 
-- **G6c completo NO certificado.** Evidencia faltante/insuficiente: el
-  candidate es una **instalación editable de código fuente de calibración de
-  desarrollo** (no la distribución exacta de wheel congelada G6b/WP-9628); se
-  ejecutaron **0 observaciones holdout de LH7**; el **candidate final
-  congelado**, la **cohort humana R13**, **hardware mayor (Apple Silicon /
-  multi-GPU genuino)**, **un comparador externo compatible** y el **corpus
-  protegido ampliado** están todos ausentes. No se reclama ninguna pasada de
-  cualificación.
+- **G6c completo NO certificado — BLOCKED.** El veredicto de preflight de
+  herramienta está deliberadamente **separado de la puerta de cualificación
+  final** (WP9309-D16): un preflight aprobado nunca certifica la cualificación.
+  La fase final emite BLOCKED/FAIL ante una wheel candidate/pesos faltantes, una
+  base/comparador no verificados, fallo de imposición de bwrap o evidencia
+  obligatoria faltante. Evidencia faltante/insuficiente: el candidate es una
+  **instalación editable de código fuente de calibración de desarrollo** (no la
+  distribución exacta de wheel congelada G6b/WP-9628); se ejecutaron **0
+  observaciones holdout de LH7**; el **candidate final congelado**, la **cohort
+  humana R13**, **hardware mayor (Apple Silicon / multi-GPU genuino)**, **un
+  comparador externo compatible** y el **corpus protegido ampliado** están todos
+  ausentes. No se reclama ninguna pasada de cualificación.
 - **Cohort humana R13:** ≥10 nuevos usuarios independientes, objetivo ≥9/10
   completando en 300 s en caliente (frío y LAN por separado). Los benchmarks
   automatizados no pueden aportar evidencia de participantes. Se rastrea por
@@ -358,18 +489,35 @@ como tal, nunca fingido:
 - **Apple Silicon y multi-GPU genuino:** sin resolver. El host probado es Linux
   x86_64 con una RX 7900 XTX discreta de 24 GB más una GPU integrada; los
   gráficos integrados no establecen la cualificación multi-GPU-discreta.
-- **Comparador externo sin probar:** los ejecutables de Pi, Aider, OpenCode,
-  Claude y DeepSeek están ausentes del PATH; el CLI de OpenCode incluido en el
-  escritorio no tiene un perfil local aislado verificado. `probe_comparators`
-  informa `BLOCKED_UNAVAILABLE`/`BLOCKED_INCOMPATIBLE` con honestidad. No se
-  usa ningún retroceso alojado. Una comparación externa compatible está
-  **sin probar**.
-- **Development vs wheel final:** las mediciones en el commit `74febb63` se
-  etiquetan **calibración de desarrollo**. El candidate en el venv actual es
-  una **instalación editable desde el árbol de fuentes del repositorio**
-  (marcado en `inventory.json`); G6c final requiere la distribución congelada
-  exacta G6b/WP-9628 en un entorno aislado con la wheel instalada, con
+- **Comparador externo sin probar:** los ejecutables de Pi, Aider, Claude y
+  DeepSeek están ausentes del PATH. El CLI de OpenCode v2.5.1 incluido en el
+  escritorio existe en
+  `/home/dave/.var/app/ai.opencode.opencode/config/ai.opencode.desktop/cli/2.5.1-x64/opencode-cli`
+  (no en el PATH); sin el cableado `[comparators.known_paths]`,
+  `probe_comparators` informa `BLOCKED_UNAVAILABLE`, y con el camino conocido
+  pero sin perfil verificado informa `BLOCKED_INCOMPATIBLE`. El bench ahora
+  cablea `[comparators.known_paths]`/`[comparators.profiles.<nombre>]` y valida
+  perfiles **de forma independiente** de la comprobación de solo declaración del
+  producto: ruta del binario/SHA-256/versión, directorios aislados,
+  proveedor/modelo loopback exacto, proveedores externos deshabilitados,
+  presupuestos/timeouts y el contrato del wrapper
+  (`bench/wp9309/opencode_adapter.py`) deben verificar todo antes de programar el
+  brazo (WP9309-D04/D06). **Aún no se ha suministrado ningún perfil autorizado
+  por el propietario**, de modo que el comparador sigue sin probar; un perfil de
+  solo declaración se rechaza, nunca READY. No se usa ningún retroceso alojado.
+- **Development vs wheel final:** las mediciones en los commits de calibración
+  de desarrollo se etiquetan **calibración de desarrollo**. El candidate en el
+  venv actual es una **instalación editable desde el árbol de fuentes del
+  repositorio** (marcado en `inventory.json` y BLOQUEADO por la comprobación
+  condicional de identidad del candidate); G6c final requiere la distribución
+  congelada exacta G6b/WP-9628 en un entorno aislado con la wheel instalada, con
   cualificación fresca. Las wheels de smoke no relacionadas se excluyen.
+- **Evidencia preservada vs validación de Repair 2:** los recibos de las
+  ventanas pre-Repair-2 (`devcal-483c81a3` etc., ejecutor `wp9309-g6c-1`) llevan
+  etiquetas `harness="pedacito"` generalizadas e identidades candidate
+  `wheel_sha256: null`; bajo el enlace celda-de-programación/artefacto-de-brazo
+  de Repair 2 serían **puestos en cuarentena** en reanudación/verificación/report.
+  No son evidencia de cualificación y no se vuelven a puntuar.
 - **Brecha de cobertura del corpus ampliado v0.9.3:** el conjunto LH7 heredado
   de 30 tareas no abarca el espacio completo de requisitos v0.9.3
   repositorio-real / lenguajes-diversos / migración / greenfield / ambigüedad /
@@ -378,38 +526,55 @@ como tal, nunca fingido:
   autorizado.
 - **Nivel 35B y contexto 32768:** extensiones presupuestadas por separado, no
   ejecutadas por defecto.
+- **Objetivo de primera acción útil:** el objetivo «−25% tiempo hasta la primera
+  acción útil» no puede medirse exactamente para desarrollo/construcciones (hueco
+  de producto 1 abajo) y se requieren marcas de tiempo del adaptador comparador
+  para el brazo comparador; las cotas LH7 implementan el método declarado pero
+  siguen marcadas como aproximadas. La cualificación final sigue BLOCKED mientras
+  la métrica obligatoria no esté disponible.
 
 ### Huecos de código de producto (reportados por separado; no editados aquí)
 
 Por alcance, el código de producto **no** se modificó. Se observaron dos huecos
-y se reportan para un acotamiento por separado:
+y se reportan para WPs de producto separados (WP9309-D05/D08):
 
-1. **Sin marcas de tiempo por paso en el log de pasos del arnés.** El tiempo de
-   primera acción útil solo puede acotarse, no medirse exactamente (ver §5).
-   Este es un hueco de instrumentación clase WP-9319.
+1. **Sin marcas de tiempo por paso en el log de pasos del arnés.**
+   `evalrun.run_task` devuelve `steps` como un conteo entero y sin listas de
+   replies/changed; `run_rubric_task`/`run_build_task` no devuelven lista de
+   pasos. El tiempo de primera acción útil solo puede acotarse, no medirse
+   exactamente (ver §5). Se requiere un WP de producto separado para texto/
+   marcas de tiempo por paso y clasificación de acciones (o instrumentación
+   externa confiable).
 2. **Los subprocessos de prueba/calificación dentro del producto no están en
-   sandbox bwrap.** `evalrun`/`benchmarks` ejecutan sus subprocessos
-   pytest/holdout en proceso bajo el entorno del arnés (sin entorno de red, HOME
-   aislado) pero no dentro de un sandbox desechable. El ejecutor pone en
-   sandbox las comprobaciones externas holdout de LH7 que controla; sandboxar
-   los subprocessos de prueba del propio producto requeriría soporte del
-   producto.
+   sandbox bwrap.** `evalrun._run_tests_status` usa `proc.run` y
+   `benchmarks.run_model_tests`/`run_holdout` usan `subprocess.run` con entorno
+   heredado — sin bwrap. El ejecutor pone en sandbox las comprobaciones externas
+   holdout de LH7 que controla y **falla cerrado en la fase final** cuando la
+   imposición de bwrap no está probada (nunca calificación sin sandbox), pero
+   sandboxar los subprocessos de prueba propios del producto requiere un WP de
+   producto separado o aislamiento externo confiable.
+
+Ambos huecos mantienen G6c completo explícitamente **BLOCKED**; una reparación
+de bench offline no puede certificarlos Away.
 
 ---
 
 ## 8. Declaración de honestidad
 
 Ningún resultado de este documento es una medición de benchmark completa. Las
-ventanas acotadas de calibración de desarrollo (§9) son parciales y se
-etiquetan como tal; la matriz completa no se ha ejecutado. El ejecutor falla
-cerrado: las filas faltantes son BLOCKED, los contadores desconocidos son null,
-las cero resoluciones son explícitas, la revisión humana pendiente no es
-verificada, los brazos de base bloqueados/no configurados nunca se puntúan como
-resultados del candidate, y ningún agregado esconde una regresión de modelo
-pequeño ni un fallo de integridad. La cualificación completa de G6c sigue
-BLOCKED donde falta la evidencia requerida, y esta herramienta recibe solo un
-veredicto de implementación — **no** autocertificación de cualificación de
-benchmark.
+ventanas acotadas de calibración de desarrollo (§9) son parciales y se etiquetan
+como tal; la matriz completa no se ha ejecutado. El ejecutor falla cerrado: las
+filas faltantes son BLOCKED, los contadores desconocidos son null, las cero
+resoluciones son explícitas, la revisión humana pendiente no es verificada (sin
+evidencia de revisión independientemente validada), los brazos de base
+bloqueados/no configurados nunca se puntúan como resultados del candidate, los
+payloads de comparador/base aislados nunca contienen material protegido, la
+calificación sin sandbox se rechaza en la fase final, y ningún agregado esconde
+una regresión de modelo pequeño ni un fallo de integridad. La cualificación
+completa de G6c sigue BLOCKED donde falta la evidencia requerida, y esta
+herramienta recibe solo un veredicto de implementación — **no** autocertificación
+de cualificación de benchmark. El estado de preflight de herramienta se informa
+siempre separado de la puerta de cualificación final.
 
 ---
 
@@ -417,8 +582,8 @@ benchmark.
 
 Estas fueron ventanas locales acotadas solo contra el servidor Lemonade en
 loopback (cero llamadas alojadas/de pago, sin descargas). Son **parciales** y
-**no** son evidencia de cualificación. La matriz completa de 2,208 celdas no se
-ha ejecutado.
+**no** son evidencia de cualificación. La matriz completa (mínimo final 2,928
+celdas con un comparador externo verificado) no se ha ejecutado.
 
 | Ventana (commit) | Resultado | Notas |
 |---|---|---|
@@ -432,12 +597,24 @@ ha ejecutado.
 > medición.
 
 Después de `483c81a3` una aceptación independiente devolvió FAIL (5 defectos
-bloqueantes + 5 recomendados). Esos se corrigieron en la pasada de reparación
-actual (despacho de brazo, base git de LH7, validación de recibos pre-puntuación,
-agregación del scorecard, eliminación del proxy de llamadas redundantes,
-stripping de entorno en vivo, identidad PCI de hardware, tope de reloj de pared,
-mapeo de bandas de nivel y verificación cruzada de freeze), cada una con
-pruebas de regresión offline. **No se ha ejecutado ninguna matriz en vivo desde
-esas correcciones**; la siguiente ventana acotada debe ser re-autorizada por el
-coordinador. Ninguna de estas ventanas constituye una pasada de cualificación
-de G6c.
+bloqueantes + 5 recomendados). Esos se corrigieron en REPAIR 1 (despacho de
+brazo, base git de LH7, validación de recibos pre-puntuación, agregación del
+scorecard, eliminación del proxy de llamadas redundantes, stripping de entorno
+en vivo, identidad PCI de hardware, tope de reloj de pared, mapeo de bandas de
+nivel y verificación cruzada de freeze), cada una con pruebas de regresión
+offline. Un diagnóstico de preparación posterior de solo lectura
+(WP-9309-readiness-diag) devolvió `NEEDS_REPAIR` con los hallazgos D01–D16;
+**REPAIR 2** implementó todos ellos (eliminación de shadowing de ruta de fuente
++ procedencia de wheel, validación de recibos ligada a celda-de-programación/
+artefacto-por-brazo, cableado de adaptador/perfil OpenCode, sanitización de
+payload/entorno aislado, calificación fail-closed con bwrap, watchdog de proceso
+hijo matable, esquema estricto de entorno de brazo, etiquetas de arnés/estado
+físico/conteos de programación, tope de ventana restante + eventos de fase +
+Muestreo periódica de VRAM + directorios de perfil por intento, allowlist exacta
+de endpoint + rechazo de redirecciones + denylist de entorno de comparador,
+docs/config corregidos, separación de puerta herramienta/final + importación de
+revisión humana) con pruebas offline. **No se ha ejecutado ninguna matriz en vivo
+desde esas correcciones**; la siguiente ventana acotada debe ser re-autorizada
+por el coordinador. Ninguna de estas ventanas constituye una pasada de
+cualificación de G6c, y Repair 2 mismo no certifica nada — sigue la revisión
+independiente.

@@ -2,19 +2,24 @@
 
 # WP-9309 G6c — Local Benchmark Protocol
 
-Status: **implementation + bounded development-calibration windows run; the full
-matrix has NOT run and full G6c is NOT certified.** This document describes the
-local benchmark runner, its frozen protocol, and how to read its evidence.
-**No complete benchmark measurement is claimed here.** The runner is implemented
-and validated offline (preflight, freeze, verify, report and **77** offline
-runner unit tests; **211** across the plan §6 nine-file targeted suite = 134
-repo + 77 runner). Bounded development-calibration windows were run at
-development-calibration commits (§9 Run History); the full 2,208-cell matrix has
-**not** been run. Every number a bounded or future run produces must come from
-raw receipts, never from this document.
+Status: **implementation + bounded development-calibration windows run +
+WP-9309 REPAIR 2 (readiness findings D01–D16) applied; the full matrix has
+NOT run and full G6c remains explicitly BLOCKED — an offline repair cannot
+certify qualification.** This document describes the local benchmark runner,
+its frozen protocol, and how to read its evidence. **No complete benchmark
+measurement is claimed here.** The runner is implemented and validated offline
+(preflight, freeze, verify, report and **129** offline runner unit tests;
+**263** across the plan §6 nine-file targeted suite = 134 repo + 129 runner).
+Bounded development-calibration windows were run at development-calibration
+commits (§9 Run History); the full matrix (core 2,208 cells; final minimum
+2,928 with one verified external comparator; optional 3,648 with the published
+v0.9.5 baseline) has **not** been run. Every number a bounded or future run
+produces must come from raw receipts, never from this document.
 
-Work package: WP-9309 · Gate: G6c · Runner: `bench/wp9309/run.py` ·
-Branch: `wp-9309-int` @ planning commit `74febb6311053b4dbd59a362585cf98a6f7fda5f`.
+Work package: WP-9309 · Gate: G6c · Runner: `bench/wp9309/run.py` (version
+`wp9309-g6c-2`) · Branch: `wp-9309-r2` @ base commit
+`02686081` (v0.9.6-dev), carrying the WP-9309 REPAIR 1 (F01–F10) and REPAIR 2
+(D01–D16) fixes. The accepted pre-repair head was `4c6973ec`.
 
 This is bench-only tooling. It does not modify product code, does not make
 hosted or paid calls, and does not download anything.
@@ -69,15 +74,41 @@ manifest; the outer manifest is a new schema (`WP-9309`/`G6c`).
 The manifest freezes, and marks unavailable fields explicitly:
 
 - corpus/task/grader/fixture digests (per `suite:id` and per `lh7:id`);
-- builder wheel identities (candidate, v0.9.2, v0.9.5) and install mode;
+- builder wheel identities (candidate, v0.9.2, v0.9.5) and install mode — the
+  candidate section records the **wheel path, SHA-256, size, distribution
+  metadata version, `direct_url`/editable state, actual import origin,
+  `sys.prefix`, Python, runner file SHA-256/version, config hash and source
+  commit** (WP9309-D01/D02);
 - model/GGUF/companion/template/server/backend/args/sampling/reasoning/tools/
   context/endpoint/hardware/driver/OS;
 - seeds, ordered schedule, permissions, limits and telemetry;
-- baseline wheel identities.
+- baseline wheel identities;
+- a **per-arm expected artifact identity map** (`artifact_identities`:
+  candidate wheel SHA; v0.9.2/v0.9.5 wheel SHAs; comparator
+  binary/profile/version/config digests) used to validate every receipt
+  against its own arm (WP9309-D03);
+- the **verified environment/command/profile specs** and the **frozen config
+  hash** — execute refuses drift against them (WP9309-D09/D10);
+- the exact **runner binary identity** (version + file SHA-256).
 
 Weight hashes are computed only when a local GGUF path is configured; otherwise
 each tier is recorded with `weight_hash_status: "unavailable"` (or
-`"skipped-at-request"`), never fabricated.
+`"skipped-at-request"`), never fabricated. The **final phase
+(`final-frozen-candidate`) fails closed** on missing/mismatched wheel hashes,
+editable/source candidate imports, skipped weight hashes, missing
+server/model/template/sampling/reasoning/tools/effective-context metadata, and
+`--force`/`--skip-weight-hashes` are refused in that phase (WP9309-D02).
+
+The production runner **never inserts the repository root into `sys.path`**
+(WP9309-D01): `pedacito` resolves only from the interpreter's installed
+site-packages, so a repo-source (editable) tree can never shadow the installed
+candidate wheel. Final evidence runs from an immutable runner copy outside the
+repo/candidate tree (e.g. `python -I <copy>/run.py` from a neutral cwd); the
+configured source-repo roots (`[candidate] source_repo_root`,
+`[paths] source_repo_roots`) drive the outside-repo evidence checks and the
+source-commit recording. Isolated runner/import identity assertions verify that
+the candidate import resolves under site-packages and that no source path is
+importable as `pedacito`.
 
 ---
 
@@ -109,22 +140,30 @@ python bench/wp9309/run.py verify --manifest "$OUT/manifest.json"
 
 # Aggregate scorecards (per corpus x harness x model x context x cold/warm x rep).
 python bench/wp9309/run.py report --manifest "$OUT/manifest.json" \
-    [--v095 /path/to/lh7_eval_095.json]
+    [--v095 /path/to/lh7_eval_095.json] \
+    [--human-review /path/to/independent_review.json]
 ```
 
 `execute` has only been run in **bounded development-calibration windows**
-(§9 Run History), never as the full 2,208-cell matrix, and only ever against
-the local loopback Lemonade server with zero hosted/paid calls. Offline unit
-tests exercise it with fake servers and scripted clients. The full matrix and
-full G6c qualification remain unexecuted/unverified.
+(§9 Run History), never as the full matrix, and only ever against the local
+loopback Lemonade server with zero hosted/paid calls. Offline unit tests
+exercise it with fake servers and scripted clients. The full matrix and full
+G6c qualification remain unexecuted/unverified.
 
 ### Configuration and evidence paths
 
-- Config example: `bench/wp9309/config.example.toml`.
-- Default evidence root (config `paths.evidence_root`):
-  `$REF/v096-runs/run-001/bench/wp9309/<artifact-sha256>/<run-id>/`, written
-  through coordinator-authorized evidence handling. Private fixture/grader
-  bodies stay outside the repository.
+- Config example: `bench/wp9309/config.example.toml` — parsed with `tomllib`
+  and schema-asserted by the offline tests. It carries the candidate
+  wheel/source-repo section, the model/weights section, the server
+  backend/args/template/sampling/reasoning/tools/effective-context metadata,
+  full dict-shaped `[environments.<arm>]` examples for baseline/comparator
+  arms, and `[comparators.known_paths]` + `[comparators.profiles.<name>]`.
+- **Evidence path behavior (honest scope):** `paths.evidence_root` is the
+  configured permanent evidence root; the runner enforces that the output path
+  lives **outside the repository working tree and outside every configured
+  source-repo root** (`_require_outside_repo`). The historical
+  `<artifact-sha256>/<run-id>` subpath convention is a coordinator handling
+  convention, **not** something the runner enforces or creates.
 - Per-run evidence: `manifest.json`, `inventory.json`, `schedule.json`,
   `comparator-probes.json`, `attempts.jsonl`, `events.jsonl`,
   `telemetry.jsonl` (via sampler), `graders/`, `verification.json`,
@@ -140,40 +179,70 @@ full G6c qualification remain unexecuted/unverified.
 Frozen seed **20260903**. One seeded task shuffle per corpus, identical across
 arms/tiers/contexts so cells stay paired. Blocks iterate
 arm → tier → context → repetition so repetition 0 (cold) keeps the model loaded
-across repetitions 1..n (warm).
+across repetitions 1..n (warm). Each cell's `harness` label is its **actual arm
+identity** (`pedacito` candidate; `pedacito-v0.9.2`/`pedacito-v0.9.5` baselines;
+`pi`/`opencode`/`aider` comparators) — never a blanket "pedacito"
+(WP9309-D10).
 
 - **Development:** 32 tasks × 4 primary tiers (Qwen3.5-4B, Qwopus-3.5-9B,
   Qwen3-14B, Qwen3.8-27B) × contexts 8192/16384 × 3 seeded repetitions =
   **768 root observations**, including **192 builds**.
 - **LH7:** 30 tasks × tiers × contexts × repetitions for the candidate and the
-  v0.9.2 baseline arms = **1,440 observations**; one verified external harness
-  would add 720, and the published v0.9.5 baseline a further 720 — **only when
-  READY** with a verified isolated local profile. **Arm dispatch guard:** every
-  cell dispatches on its `arm`. A non-candidate arm with no configured/verified
-  isolated environment or command emits an `attempt-blocked` receipt
-  (`<arm>-arm-unconfigured` / `-unverified`) and the **candidate harness is never
-  invoked in its place**; a configured arm dispatches to that isolated
-  environment/command and stamps the receipt with that arm's **actual** artifact
-  identity/wheel SHA (plan §4B).
+  v0.9.2 baseline arms = **1,440 observations**. The `baseline_v092` arm is
+  **always scheduled** (720 cells); when its isolated environment is
+  unconfigured/unverified its cells are recorded BLOCKED, never faked. One
+  verified external harness would add 720, and the published v0.9.5 baseline a
+  further 720 — comparator/baseline_v095 arms are scheduled **only when fully
+  READY**: product probe READY + bench-side independent profile verification +
+  a verified strict-dict environment spec (WP9309-D06/D09/D10).
+- **Matrix counts:** the preserved development freeze carries **2,208** cells
+  (768 dev + 720 candidate LH7 + 720 `baseline_v092` LH7). The **final minimum
+  with one verified external comparator is 2,928** (768 + 1,440 + 720); the
+  optional published v0.9.5 baseline adds 720 → **3,648**.
+- **Arm dispatch guard:** every cell dispatches on its `arm`. A non-candidate
+  arm with no configured/verified isolated environment or command emits an
+  `attempt-blocked` receipt (`<arm>-arm-unconfigured` / `-unverified`) and the
+  **candidate harness is never invoked in its place**; a configured arm
+  dispatches to that isolated environment/command (strict allowlist env,
+  sanitized payload, per-attempt HOME/XDG, killable subprocess) and stamps the
+  receipt with that arm's **actual** artifact identity/wheel SHA (plan §4B,
+  WP9309-D03/D04).
 - The optional separate **35B** tier and the **32768**-context observations are
   separately budgeted extensions, **unexecuted by default**, with no
   extrapolation from other contexts.
 
 ### Cold/warm and limits
 
-- One active task and one loaded LLM; exclusive GPU/server use.
+- One active task and one loaded LLM; exclusive GPU/server use; serialized
+  execution (max concurrent 1).
 - Repetition 0 runs **cold**: confirm unload and empty health, load the
   prescribed model, verify health and actual context. Repetitions 1 and 2 run
   **warm** against the same loaded model with fresh workspace, session and
-  profile state; observed prefix/cache reuse is recorded. No unrecorded
-  corpus warm-up.
+  per-attempt profile state; observed prefix/cache reuse is recorded. No
+  unrecorded corpus warm-up. The receipt's `physical_model_state` is truthful:
+  `fresh-load` (cold, load occurred), `loaded` (warm, model already loaded),
+  `reloaded` (warm cell after a window resume forced a reload)
+  (WP9309-D10).
 - Inherited limits: **180 s** wall-clock per attempt, **180 s** grader ceiling,
-  at most **2** repair rounds and **2** retries, **zero** hosted spend. The
-  wall-clock cap is **enforced** around each harness attempt (a watchdog raises
-  a recorded `timeout`, an eligible infrastructure failure); the window deadline
-  is also re-checked **between retries** so a capped window never starts another
-  attempt. If the cap prevents a build from completing, that is recorded.
-- Final unload and health check after each window.
+  at most **2** repair rounds and **2** retries, **zero** hosted spend.
+- **Hard window cap (WP9309-D12):** the remaining window budget is computed
+  before every attempt/retry and the attempt watchdog timeout is **capped by
+  the remaining time**, so one attempt can never overrun the window by the full
+  cap; any overrun is recorded explicitly (`window-overrun` flag +
+  `window_overrun_s`). Load/unload/warm-reload/workspace-preparation/
+  first-inference phase events with epochs and durations are recorded on each
+  receipt.
+- **Killable watchdog (WP9309-D07):** each harness attempt runs in a forked
+  **child process** (own process group); on timeout the group gets SIGTERM then
+  SIGKILL and is **reaped before** any retry or the next cell — a hung harness
+  cannot continue inference, client calls, workspace writes or GPU/server use
+  (the previous implementation's abandoned `ThreadPoolExecutor` thread could
+  not be killed; that limitation is fixed). An attempt that cannot be killed
+  stops the lane and BLOCKS the remainder rather than retrying. Isolated-arm
+  subprocesses use the same process-group kill.
+- Final unload and health check after each window; `verify` checks the cleanup
+  unload success and empty health, the `sha256sums.json` inventory and
+  auxiliary grader evidence (WP9309-D11).
 
 ### Retry / repair separation
 
@@ -198,24 +267,53 @@ and independent results are retained.
 
 ### Resume, quarantine and stop rules
 
-Attempt receipts are appended atomically with a content hash. Resume only after
-checking candidate, manifest, fixture, grader, environment and completed receipt
-hashes. Mismatched runs are **quarantined** (`quarantine.jsonl`), never scored.
-Interrupted observations retain their actual elapsed time. The runner stops
-immediately on forbidden traffic, wrong model, grader exposure, protected-file
-corruption, unexplained evidence loss or sandbox escape, preserving partial
-coverage and marking the remaining obligations **BLOCKED**. A hard window cap
-triggers a clean stop, unload and `cleanup.json`.
+Attempt receipts are appended atomically with a content hash. Resume validates
+every receipt against its **schedule cell** (arm/corpus/harness/tier/model/
+context/repetition/cold-warm/root/cell/task key), its **arm's expected artifact
+identity** (the candidate wheel check is never applied to baseline/comparator
+receipts), the manifest identity, run id and task fixture/grader digests — with
+strict (final-phase) validation rejecting null artifacts/digests on finished
+receipts (WP9309-D03/D11). Mismatched, wrong-arm, mixed-arm or corrupt receipts
+are **quarantined** (`quarantine.jsonl` with reasons), never scored; blocked
+receipts carry their own arm's artifact (never the candidate's). Interrupted
+observations retain their actual elapsed time. The runner stops immediately on
+forbidden traffic, wrong model, grader exposure, protected-file corruption,
+unexplained evidence loss, sandbox escape or an unkillable attempt, preserving
+partial coverage and marking the remaining obligations **BLOCKED**. A hard
+window cap triggers a clean stop, unload and `cleanup.json`.
+
+`verify` and `report` validate the manifest/schedule themselves (a tampered
+manifest can never drive verification or scoring), check cleanup unload/health
+content, the sha256 inventory and auxiliary grader evidence, report skipped
+malformed lines and unknown/quarantined receipts, and compute resume
+compatibility instead of assuming it (WP9309-D11).
 
 ### Network and isolation
 
-Provider credentials, proxy variables and personal configuration are removed.
-External egress, redirects, downloads, automatic fallbacks and telemetry are
-denied; only the trusted controller's exact Lemonade loopback destination is
-permitted (enforced by `GuardedHTTP`, which refuses any other URL). Generated
-tests and graders run without network access in disposable `bwrap` sandboxes
-with the workspace as the only writable mount and no host home or source-tree
-access. `bwrap` enforcement is proven by preflight before it is relied on.
+Provider credentials, proxy variables and **personal comparator configuration
+(`OPENCODE_*`/`OPENCHAMBER_*`, WP9309-D13)** are detected by the isolation
+check and removed from live execution. `GuardedHTTP` enforces an **exact
+normalized endpoint/path allowlist** (the `/api/v1-extra`-style prefix bypass is
+closed) and **refuses every redirect** whose target is not exactly allowlisted.
+**Honest scope (WP9309-D05/D13):** `GuardedHTTP` is an in-process guard for the
+runner's own control-plane calls; the product/client/tests and isolated
+comparator arms are **not** OS-egress-enforced by it — outer sandbox/egress
+control is required for that, and the final phase fails closed unless bwrap
+enforcement is independently proven. Generated LH7 holdout/grader subprocesses
+the runner controls run without network access in disposable `bwrap` sandboxes
+with the workspace as the only writable mount; **the final phase never falls
+back to unsandboxed grading** (a missing/disabled bwrap BLOCKS the cell), and
+development-calibration runs without bwrap record the honest
+`sandbox_enforced: false` flag. The **product's own** test/holdout/build-
+generation subprocesses are not bwrap-sandboxed (see §7 product gaps).
+Isolated comparator/baseline arms receive a **strict environment allowlist**
+(no personal `OPENCODE_*`/`OPENCHAMBER_*`/proxy/credential variables, forced
+per-attempt disposable HOME/XDG) and only the **sanitized harness-view
+payload** — protected LH7 `external_checks`/holdout/rubric fields never enter
+their workspace (WP9309-D04). Per-attempt HOME/XDG/profile directories are
+created under each attempt workspace; the in-process `pedacito` config path is
+frozen at import time and bound to the run instance directory (documented
+limitation — WP9309-D12).
 
 ---
 
@@ -228,10 +326,19 @@ targets a file of the task fixture/workspace, (b) an applied valid edit, or
 workspace file. **Response arrival alone is never a useful action** — the prior
 runner's defect of treating first response as useful action is not inherited.
 
-Because the current product harness records steps without per-step timestamps,
-the observed epoch is reported as a **bound** (lower = previous call return,
-upper = the request time of the call whose messages first carried the action's
-observation). Unobservable values stay `null` with a missing flag.
+Because the current product harness records steps **without per-step
+timestamps**, the observed epoch is reported as a **bound** implementing the
+manifest's predeclared method exactly (WP9309-D08): lower = the **previous call
+return**, upper = the **request time of the first later call whose messages
+first carried the observation** (or the final call return when no later call
+exists). The first call only carries the task prompt, so observation-carrying
+calls start at the second call; a single-exchange attempt has no previous call
+return (lower stays null with a flag). The bound is additionally flagged
+`first-useful-bound-approximate` until the product per-step timestamp WP lands.
+Unobservable values stay `null` with a missing flag — never fabricated; the
+development rows with an integer `steps` count remain honestly unobservable.
+The OpenCode comparator adapter contract requires timestamps in its JSON rows
+so comparator first-useful timing is observable when that arm runs.
 
 ---
 
@@ -279,10 +386,18 @@ Rules enforced by the runner and asserted by tests:
   development-only wheel earns a qualification pass**; blocked roots are never
   passes;
 - LH7 roots with automated passes but **pending human-intent review** are
-  recorded as pending, not verified;
-- receipts are **validated (hash, run id, manifest identity, task digests)
-  before scoring**; corrupt/cross-run receipts are quarantined and excluded, and
-  the exclusion count is surfaced in `scorecard.excluded_receipts`;
+  recorded as pending, not verified. `report --human-review <file>` imports
+  **independently validated** human-intent review evidence (signed/annotated
+  per task/root with a 64-hex evidence digest, independent reviewer declared,
+  unknown cells rejected, conflicting resolutions rejected, **never
+  auto-passed**); a pending root becomes verified **only** with such evidence.
+  Without it, pending stays pending and the verified LH7 metrics stay blocked
+  (WP9309-D16);
+- receipts are **validated (hash, run id, manifest identity, schedule cell,
+  arm artifact, task digests) before scoring**; corrupt/cross-run/wrong-arm/
+  mixed-arm receipts are quarantined and excluded, and the exclusion count,
+  reasons, malformed-line skips and unknown receipts are surfaced in
+  `scorecard.excluded_receipts`;
 - the measurement phase is labeled (**development-calibration** vs
   **final-frozen-candidate**); hosted/hybrid lanes are **unexecuted**.
 
@@ -300,11 +415,16 @@ current observation of the same intersection exists under this protocol.
 
 ## 7. Limitations and unavailable items
 
-Bounded development-calibration windows were run (§9), but the **full 2,208-cell
-matrix has not run and full G6c is NOT certified**. The following remain
-unresolved or unexecuted and are recorded as such, never faked:
+Bounded development-calibration windows were run (§9), but the **full matrix
+has not run and full G6c is NOT certified**. The following remain unresolved or
+unexecuted and are recorded as such, never faked:
 
-- **Full G6c NOT certified.** Missing/insufficient evidence: the candidate is a
+- **Full G6c NOT certified — BLOCKED.** The tooling preflight verdict is
+  deliberately **separate from the final qualification gate**
+  (WP9309-D16): a passing preflight never certifies qualification. The final
+  phase emits BLOCKED/FAIL for a missing candidate wheel/weights, an
+  unverified baseline/comparator, bwrap enforcement failure or missing
+  mandatory evidence. Missing/insufficient evidence: the candidate is a
   **development-calibration editable repo-source install** (not the exact
   G6b/WP-9628 frozen wheel distribution); **0 LH7 held-out observations** were
   executed; the **final frozen candidate**, **R13 human cohort**, **larger
@@ -317,38 +437,66 @@ unresolved or unexecuted and are recorded as such, never faked:
 - **Apple Silicon and genuine multi-GPU:** unresolved. The tested host is Linux
   x86_64 with one discrete RX 7900 XTX 24 GB plus an integrated GPU; integrated
   graphics do not establish multi-discrete-GPU qualification.
-- **External comparator unproven:** Pi, Aider, OpenCode, Claude and DeepSeek
-  executables are absent from PATH; the desktop-bundled OpenCode CLI has no
-  verified isolated local profile. `probe_comparators` reports
-  `BLOCKED_UNAVAILABLE`/`BLOCKED_INCOMPATIBLE` honestly. No hosted fallback is
-  used. A compatible external comparison is **unproven**.
-- **Development vs final wheel:** measurements at commit `74febb63` are labeled
-  **development calibration**. The candidate in the current venv is an
-  **editable install from the repository source tree** (flagged in
-  `inventory.json`); final G6c requires the exact G6b/WP-9628 frozen
-  distribution in a wheel-installed isolated environment, with fresh
-  qualification. Unrelated smoke wheels are excluded.
+- **External comparator unproven:** Pi, Aider, Claude and DeepSeek executables
+  are absent from PATH. The desktop-bundled OpenCode CLI v2.5.1 exists at
+  `/home/dave/.var/app/ai.opencode.opencode/config/ai.opencode.desktop/cli/2.5.1-x64/opencode-cli`
+  (not on PATH); without `[comparators.known_paths]` wiring `probe_comparators`
+  reports `BLOCKED_UNAVAILABLE`, and with the known path but no verified
+  profile it reports `BLOCKED_INCOMPATIBLE`. The bench now wires
+  `[comparators.known_paths]`/`[comparators.profiles.<name>]` and validates
+  profiles **independently** of the product's declaration-only check: binary
+  path/SHA-256/version, isolated dirs, exact loopback provider/model, disabled
+  external providers, budgets/timeouts and the wrapper contract
+  (`bench/wp9309/opencode_adapter.py`) must all verify before the arm is
+  scheduled (WP9309-D04/D06). **No owner-authorized profile has been supplied
+  yet**, so the comparator remains unproven; a declaration-only profile is
+  rejected, never READY. No hosted fallback is used.
+- **Development vs final wheel:** measurements at the development-calibration
+  commits are labeled **development calibration**. The candidate in the current
+  venv is an **editable install from the repository source tree** (flagged in
+  `inventory.json` and BLOCKED by the conditional candidate-identity check);
+  final G6c requires the exact G6b/WP-9628 frozen distribution in a
+  wheel-installed isolated environment, with fresh qualification. Unrelated
+  smoke wheels are excluded.
+- **Preserved evidence vs Repair 2 validation:** receipts from the
+  pre-Repair-2 windows (`devcal-483c81a3` etc., runner `wp9309-g6c-1`) carry
+  blanket `harness="pedacito"` labels and `wheel_sha256: null` candidate
+  identities; under the Repair 2 schedule-cell/arm-artifact binding they would
+  be **quarantined** on resume/verify/report. They are not qualification
+  evidence and are not re-scored.
 - **Expanded v0.9.3 corpus coverage gap:** the inherited LH7 30-task set does
   not span the full v0.9.3 real-repository/language-diverse/migration/greenfield/
   ambiguity/UI/scale/long-running requirement space; the gap is recorded.
 - **Hosted/hybrid lanes:** unexecuted (forbidden). Zero authorized hosted spend.
 - **35B tier and 32768 context:** separately budgeted extensions, unexecuted by
   default.
+- **First-useful-action target:** the "−25% time to first useful action" target
+  cannot be measured exactly for development/builds (product gap 1 below) and
+  comparator adapter timestamps are required for the comparator arm; LH7 bounds
+  implement the declared method but stay flagged approximate. The final
+  qualification stays BLOCKED while the mandatory metric is unavailable.
 
 ### Product-code gaps (reported separately; not edited here)
 
 Per scope, product code was **not** modified. Two gaps were observed and are
-reported for separate scoping:
+reported for separate product WPs (WP9309-D05/D08):
 
-1. **No per-step timestamps in the harness steps log.** First-useful-action
-   time can only be bounded, not measured exactly (see §5). This is a
-   WP-9319-class instrumentation gap.
+1. **No per-step timestamps in the harness steps log.** `evalrun.run_task`
+   returns `steps` as an integer count and no replies/changed lists;
+   `run_rubric_task`/`run_build_task` return no step list. First-useful-action
+   time can only be bounded, not measured exactly (see §5). A separate product
+   WP is needed for per-step text/timestamps and action classification (or
+   trusted outer instrumentation).
 2. **In-product test/grading subprocesses are not bwrap-sandboxed.**
-   `evalrun`/`benchmarks` run their pytest/holdout subprocesses in-process under
-   the harness environment (no network env, isolated HOME) but not inside a
-   disposable sandbox. The runner sandboxes the LH7 external holdout checks it
-   controls; sandboxing the product's own test subprocesses would require
-   product support.
+   `evalrun._run_tests_status` uses `proc.run` and `benchmarks.run_model_tests`/
+   `run_holdout` use `subprocess.run` with inherited env — no bwrap. The runner
+   sandboxes the LH7 external holdout checks it controls and **fails closed in
+   the final phase** when bwrap enforcement is not proven (never unsandboxed
+   grading), but sandboxing the product's own test subprocesses requires a
+   separate product WP or trusted outer isolation.
+
+Both gaps keep full G6c explicitly **BLOCKED**; an offline bench repair cannot
+certify them away.
 
 ---
 
@@ -358,11 +506,14 @@ No result in this document is a complete benchmark measurement. The bounded
 development-calibration windows (§9) are partial and are labeled as such; the
 full matrix has not run. The runner fails closed: missing rows are BLOCKED,
 unknown counters are null, zero solves are explicit, pending human review is not
-verified, blocked/unconfigured baseline arms are never scored as candidate
-results, and no aggregate hides a small-model regression or an integrity
+verified (without independently validated review evidence), blocked/unconfigured
+baseline arms are never scored as candidate results, isolated comparator/baseline
+payloads never contain protected material, unsandboxed grading is refused in the
+final phase, and no aggregate hides a small-model regression or an integrity
 failure. Full G6c qualification remains BLOCKED wherever required evidence is
 missing, and this tooling receives an implementation verdict only — **not**
-self-certification of benchmark qualification.
+self-certification of benchmark qualification. The tooling preflight status is
+always reported separately from the final qualification gate.
 
 ---
 
@@ -370,7 +521,8 @@ self-certification of benchmark qualification.
 
 These were bounded local windows against the loopback Lemonade server only
 (zero hosted/paid calls, no downloads). They are **partial** and **not**
-qualification evidence. The full 2,208-cell matrix has not run.
+qualification evidence. The full matrix (final minimum 2,928 cells with one
+verified external comparator) has not run.
 
 | Window (commit) | Outcome | Notes |
 |---|---|---|
@@ -383,10 +535,20 @@ qualification evidence. The full 2,208-cell matrix has not run.
 > executed a cell and contributes no measurement.
 
 After `483c81a3` an independent acceptance returned FAIL (5 blocking + 5
-recommended defects). Those were fixed in the current repair pass (arm dispatch,
-LH7 git baseline, pre-scoring receipt validation, scorecard aggregation,
-redundant-call proxy removal, live env stripping, hardware PCI identity,
-wall-clock cap, tier-band mapping and freeze cross-check), each with offline
-regression tests. **No live matrix has been run since those fixes**; the next
-bounded window must be re-authorized by the coordinator. None of these windows
-constitute a G6c qualification pass.
+recommended defects). Those were fixed in REPAIR 1 (arm dispatch, LH7 git
+baseline, pre-scoring receipt validation, scorecard aggregation, redundant-call
+proxy removal, live env stripping, hardware PCI identity, wall-clock cap,
+tier-band mapping and freeze cross-check), each with offline regression tests.
+A subsequent read-only readiness diagnosis (WP-9309-readiness-diag) returned
+`NEEDS_REPAIR` with findings D01–D16; **REPAIR 2** implemented all of them
+(source-path shadowing removal + wheel provenance, per-arm artifact-bound
+receipt validation, OpenCode adapter/profile wiring, isolated payload/env
+sanitization, bwrap fail-closed grading, killable child-process watchdog, strict
+arm env schema, harness labels/physical state/schedule counts, remaining-window
+caps + phase events + periodic VRAM sampling + per-attempt profile dirs, exact
+endpoint allowlist + redirect refusal + comparator env denylist, corrected
+docs/config, tooling/final gate separation + human-review import) with offline
+tests. **No live matrix has been run since those fixes**; the next bounded
+window must be re-authorized by the coordinator. None of these windows
+constitute a G6c qualification pass, and Repair 2 itself certifies nothing —
+independent review follows.

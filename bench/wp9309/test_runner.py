@@ -19,7 +19,10 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import tomllib
+import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -132,7 +135,9 @@ def _final_receipt(cell: dict, manifest: dict, *, passed: bool = True,
         "cell_id": cell["cell_id"],
         "lane": cell["lane"],
         "corpus": cell["corpus"],
-        "harness": "pedacito",
+        # WP9309-D10: the receipt harness label is the cell's actual arm
+        # identity (candidate=pedacito, baseline/comparator their own).
+        "harness": cell.get("harness", "pedacito"),
         "arm": cell["arm"],
         "artifact": {"wheel_sha256": artifact_sha if artifact_sha is not None
                      else (manifest.get("candidate") or {}).get("wheel_sha256"),
@@ -1577,15 +1582,36 @@ def test_resolve_arms_comparator_ready_only_with_verified_profile():
     ready = {"opencode": {"status": "READY", "compatible": True}}
     arms = runner.resolve_arms(ready, {})
     assert arms["lh7"] == ["candidate", "baseline_v092"]  # no env -> not scheduled
+    # WP9309-D09/D10 (Repair 2 behavior change): a bare path STRING is an
+    # unverified environment and never schedules the arm — only the full
+    # strict dict schema does (comparator arms: command + binary_sha256 +
+    # version). The prior assertion ("bare string schedules") contradicted
+    # the diagnosis.
+    verified_env = {"opencode": {"command": ["opencode-cli"],
+                                 "binary_sha256": "a" * 64,
+                                 "version": "2.5.1",
+                                 "adapter": "opencode"}}
     arms = runner.resolve_arms(ready, {"opencode": "/venvs/opencode"})
+    assert "opencode" not in arms["lh7"]  # bare path: unverified, not scheduled
+    verification = {"opencode": {"verified": True}}
+    arms = runner.resolve_arms(ready, verified_env, verification)
     assert "opencode" in arms["lh7"]
     # READY without compatibility never schedules
     arms = runner.resolve_arms({"opencode": {"status": "READY",
                                              "compatible": False}},
-                               {"opencode": "/venvs/opencode"})
+                               verified_env, verification)
     assert "opencode" not in arms["lh7"]
-    # optional published v0.9.5 arm only when its env is configured
+    # READY+compatible without bench-side verification never schedules
+    arms = runner.resolve_arms(ready, verified_env, {})
+    assert "opencode" not in arms["lh7"]
+    # optional published v0.9.5 arm only with a verified dict env
+    v095_env = {"baseline_v095": {"command": ["true"],
+                                  "wheel_sha256":
+                                  runner.BASELINE_V095_WHEEL_SHA256,
+                                  "version": "0.9.5"}}
     arms = runner.resolve_arms({}, {"baseline_v095": "/venvs/v095"})
+    assert "baseline_v095" not in arms["lh7"]  # bare path: not scheduled
+    arms = runner.resolve_arms({}, v095_env)
     assert "baseline_v095" in arms["lh7"]
 
 
@@ -2064,3 +2090,1459 @@ def test_cmd_freeze_fails_on_registry_mismatch(tmp_path, monkeypatch):
                            run_id="t", phase="development-calibration",
                            skip_weight_hashes=True)
     assert runner.cmd_freeze(args) == 2
+
+# --------------------------------------------------------------------------- #
+# WP-9309 REPAIR 2 regressions (readiness diagnosis findings D01-D16)
+#
+# All offline: fake CLIs/venvs/wheels, temp files, mocked processes/clocks.
+# No inference, no network, no hosted calls.
+# --------------------------------------------------------------------------- #
+
+from wp9309 import opencode_adapter  # noqa: E402
+
+
+def _strip_comparator_env(monkeypatch):
+    """Remove personal OPENCODE_*/OPENCHAMBER_* vars for hermetic tests."""
+    for name in list(os.environ):
+        if any(name.startswith(prefix)
+               for prefix in runner.COMPARATOR_ENV_PREFIXES):
+            monkeypatch.delenv(name, raising=False)
+
+
+def _write_fake_cli(path: Path, body: str) -> Path:
+    path.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+# ----- D01: no REPO_ROOT sys.path shadowing; wheel-vs-source identity ----- #
+
+def test_runner_source_has_no_repo_root_sys_path_insertion():
+    """WP9309-D01: the production runner must never insert the repository
+    root into sys.path (that let an editable source tree shadow the installed
+    candidate wheel). Test-only path setup lives in this file."""
+    source = (HERE / "run.py").read_text(encoding="utf-8")
+    assert "sys.path.insert" not in source
+    assert "REPO_ROOT" not in source
+    assert hasattr(runner, "RUNNER_PATH")
+    assert runner.RUNNER_FILE_SHA256 and len(runner.RUNNER_FILE_SHA256) == 64
+
+
+def _fake_wheel_venv(tmp_path: Path) -> tuple[Path, str, str]:
+    """Create a --without-pip venv and unpack a fake candidate wheel into its
+    site-packages. Returns (venv_python, site_packages, wheel_sha256)."""
+    venv_dir = tmp_path / "candidate-venv"
+    proc = subprocess.run(
+        [sys.executable, "-m", "venv", "--without-pip", str(venv_dir)],
+        capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr[-400:]
+    venv_python = venv_dir / "bin" / "python"
+    site_packages = subprocess.run(
+        [str(venv_python), "-c",
+         "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+        capture_output=True, text=True, timeout=60).stdout.strip()
+    # build a fake wheel (zip) and unpack it into site-packages
+    import zipfile
+    wheel_path = tmp_path / "pedacito-9.9.9-py3-none-any.whl"
+    init_src = '"""fake candidate wheel"""\n__version__ = "9.9.9-fake-wheel"\n'
+    with zipfile.ZipFile(wheel_path, "w") as zf:
+        zf.writestr("pedacito/__init__.py", init_src)
+        zf.writestr("pedacito-9.9.9.dist-info/METADATA",
+                    "Metadata-Version: 2.1\nName: pedacito\nVersion: 9.9.9\n")
+        zf.writestr("pedacito-9.9.9.dist-info/WHEEL",
+                    "Wheel-Version: 1.0\nGenerator: wp9309-test\n")
+    with zipfile.ZipFile(wheel_path) as zf:
+        zf.extractall(site_packages)
+    return venv_python, site_packages, runner.sha256_file(wheel_path)
+
+
+_PROBE_SCRIPT = (
+    "import importlib.util, json, sys\n"
+    "spec = importlib.util.spec_from_file_location('wp9309_probe', sys.argv[1])\n"
+    "mod = importlib.util.module_from_spec(spec)\n"
+    "sys.modules['wp9309_probe'] = mod\n"
+    "spec.loader.exec_module(mod)\n"
+    "ident = mod.collect_candidate_identity(json.loads(sys.argv[2]))\n"
+    "print(json.dumps({'version': ident['version'],\n"
+    "                  'import_path': ident['import_path'],\n"
+    "                  'wheel_sha256': ident['wheel_sha256'],\n"
+    "                  'missing_flags': ident['missing_flags'],\n"
+    "                  'resolves_to_repo_tree': ident['resolves_to_repo_tree'],\n"
+    "                  'install_mode': ident['install_mode']}))\n"
+)
+
+
+def test_repo_runner_imports_wheel_not_source(tmp_path):
+    """WP9309-D01: the repo runner, loaded from a neutral cwd under a venv
+    with the fake candidate wheel, imports the WHEEL — never the repo source
+    tree (the old REPO_ROOT sys.path insertion shadowed the wheel)."""
+    venv_python, site_packages, wheel_sha = _fake_wheel_venv(tmp_path)
+    neutral = tmp_path / "neutral-cwd"
+    neutral.mkdir()
+    probe = tmp_path / "probe.py"
+    probe.write_text(_PROBE_SCRIPT, encoding="utf-8")
+    config = json.dumps({"candidate": {"wheel_path": str(tmp_path /
+                          "pedacito-9.9.9-py3-none-any.whl"),
+                          "wheel_sha256": wheel_sha}})
+    proc = subprocess.run(
+        [str(venv_python), str(probe), str(HERE / "run.py"), config],
+        capture_output=True, text=True, timeout=120, cwd=str(neutral))
+    assert proc.returncode == 0, proc.stderr[-600:]
+    ident = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert ident["version"] == "9.9.9-fake-wheel"
+    assert ident["import_path"].startswith(site_packages)
+    assert str(REPO_ROOT) not in ident["import_path"]
+    assert ident["wheel_sha256"] == wheel_sha
+    assert ident["resolves_to_repo_tree"] is False
+    assert ident["install_mode"] == "installed"
+    assert ident["missing_flags"] == []
+
+
+def test_runner_copy_outside_repo_keeps_identity_and_boundary(tmp_path):
+    """WP9309-D01: an immutable runner copy outside the repo keeps working and
+    the configured source-repo roots drive the outside-repo evidence checks."""
+    venv_python, site_packages, wheel_sha = _fake_wheel_venv(tmp_path)
+    copy_dir = tmp_path / "runner-copy"
+    copy_dir.mkdir()
+    shutil.copy(HERE / "run.py", copy_dir / "run.py")
+    shutil.copy(HERE / "opencode_adapter.py",
+                copy_dir / "opencode_adapter.py")
+    neutral = tmp_path / "neutral-cwd"
+    neutral.mkdir()
+    probe = tmp_path / "probe.py"
+    probe.write_text(_PROBE_SCRIPT, encoding="utf-8")
+    config = json.dumps({"candidate": {
+        "wheel_path": str(tmp_path / "pedacito-9.9.9-py3-none-any.whl"),
+        "wheel_sha256": wheel_sha,
+        "source_repo_root": str(REPO_ROOT)}})
+    proc = subprocess.run(
+        [str(venv_python), str(probe), str(copy_dir / "run.py"), config],
+        capture_output=True, text=True, timeout=120, cwd=str(neutral))
+    assert proc.returncode == 0, proc.stderr[-600:]
+    ident = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert ident["version"] == "9.9.9-fake-wheel"
+    assert ident["resolves_to_repo_tree"] is False
+    # configured root drives the evidence boundary even from the copy
+    with pytest.raises(SystemExit):
+        runner._require_outside_repo(REPO_ROOT / "evidence",
+                                     roots=[REPO_ROOT])
+    runner._require_outside_repo(tmp_path / "evidence-outside",
+                                 roots=[REPO_ROOT])
+
+
+# ----- D02: candidate wheel provenance + final fail-closed gates ----- #
+
+def test_candidate_identity_records_wheel_provenance(tmp_path):
+    """WP9309-D02: identity records wheel path/SHA/size, dist version, runner
+    hash, config hash and missing flags — not just version/import path."""
+    wheel = tmp_path / "candidate.whl"
+    wheel.write_bytes(b"fake-wheel-bytes")
+    wheel_sha = runner.sha256_file(wheel)
+    config = {"candidate": {"wheel_path": str(wheel),
+                            "wheel_sha256": wheel_sha}}
+    identity = runner.collect_candidate_identity(config,
+                                                 config_sha256="c" * 64)
+    assert identity["wheel_path"] == str(wheel)
+    assert identity["wheel_sha256"] == wheel_sha
+    assert identity["wheel_size_bytes"] == wheel.stat().st_size
+    assert identity["runner_file_sha256"] == runner.RUNNER_FILE_SHA256
+    assert identity["runner_version"] == runner.RUNNER_VERSION
+    assert identity["config_sha256"] == "c" * 64
+    assert identity["dist_version"] is not None
+    # the test venv's pedacito is an editable source install -> flagged
+    assert any("source tree" in flag for flag in identity["missing_flags"])
+    # mismatched declared hash is flagged
+    bad = runner.collect_candidate_identity(
+        {"candidate": {"wheel_path": str(wheel), "wheel_sha256": "d" * 64}})
+    assert "candidate-wheel-hash-mismatch" in bad["missing_flags"]
+    # missing wheel file is flagged
+    gone = runner.collect_candidate_identity(
+        {"candidate": {"wheel_path": str(tmp_path / "nope.whl"),
+                       "wheel_sha256": "e" * 64}})
+    assert "candidate-wheel-file-missing" in gone["missing_flags"]
+
+
+def test_candidate_import_isolation_problems():
+    """WP9309-D01: isolated import identity assertions."""
+    ok = {"wheel_sha256": "a" * 64, "editable": False,
+          "resolves_to_repo_tree": False, "import_path": "/v/venv/lib/site-packages/pedacito/__init__.py",
+          "sys_prefix": "/v/venv", "source_roots": []}
+    assert runner.candidate_import_isolation_problems(ok) == []
+    bad = dict(ok, editable=True, import_path=str(REPO_ROOT) + "/pedacito/__init__.py",
+               source_roots=[str(REPO_ROOT)])
+    problems = runner.candidate_import_isolation_problems(bad)
+    assert any("editable" in p for p in problems)
+    assert any("source root" in p for p in problems)
+    no_wheel = dict(ok, wheel_sha256=None)
+    assert any("wheel_sha256 missing" in p
+               for p in runner.candidate_import_isolation_problems(no_wheel))
+
+
+def test_final_phase_freeze_refuses_force_and_skip_weight_hashes(tmp_path,
+                                                                   monkeypatch):
+    """WP9309-D02: --force/--skip-weight-hashes are refused in the final
+    phase before anything else runs."""
+    monkeypatch.setattr(runner, "load_config", lambda path: {})
+    for kwargs in ({"force": True, "skip_weight_hashes": False},
+                   {"force": False, "skip_weight_hashes": True}):
+        args = SimpleNamespace(config="/fake/config.toml",
+                               out=str(tmp_path / "freeze-out"),
+                               run_id="t",
+                               phase=runner.FINAL_PHASE, **kwargs)
+        assert runner.cmd_freeze(args) == 2
+
+
+def test_final_phase_manifest_requires_full_provenance():
+    """WP9309-D02: a final-frozen-candidate manifest fails validation without
+    a 64-hex wheel SHA, hashed weights, server metadata and config hash."""
+    manifest, schedule, _ = _synthetic_manifest()
+    final = copy.deepcopy(manifest)
+    final["measurement_phase"] = runner.FINAL_PHASE
+    final["manifest_sha256"] = runner.sha256_json(
+        {k: v for k, v in final.items() if k != "manifest_sha256"})
+    errors = runner.validate_frozen_manifest(final, schedule)
+    joined = " ".join(errors)
+    assert "wheel_sha256" in joined          # cafe0001 is not 64-hex
+    assert "weights tier" in joined          # unavailable weight hashes
+    assert "server.backend" in joined        # server metadata not frozen
+    assert "config hash" in joined           # frozen config hash missing
+
+
+def test_execute_identity_gate_final_phase(tmp_path):
+    """WP9309-D02/D10: execute-time identity/config/env drift fails closed in
+    the final phase; the development phase is unaffected."""
+    manifest, _, _ = _synthetic_manifest()
+    config = {"environments": {"baseline_v092": {"command": ["true"]}}}
+    # development phase: no gate
+    assert runner.execute_identity_gate(manifest, config,
+                                        candidate={}) == []
+    final = copy.deepcopy(manifest)
+    final["measurement_phase"] = runner.FINAL_PHASE
+    final["config_sha256"] = "f" * 64
+    final["candidate"] = {"wheel_sha256": "a" * 64, "version": "1.2.3",
+                          "import_path": "/v/site-packages/pedacito/__init__.py",
+                          "sys_prefix": "/v", "source_roots": [],
+                          "missing_flags": [], "editable": False,
+                          "resolves_to_repo_tree": False}
+    # complete final provenance: hashed weights + full server metadata
+    final["models"] = {"4B": {"model_id": "m4b", "gguf_sha256": "g" * 64,
+                              "weight_hash_status": "hashed"}}
+    final["server"] = {"endpoint": ENDPOINT, "version": "test",
+                       "backend": "b", "args": ["--x"], "template": "t",
+                       "sampling": {"temperature": 0.2}, "reasoning": "r",
+                       "tools": "none", "effective_context": 8192}
+    frozen_spec = {"command": ["true"], "wheel_sha256": "w" * 64,
+                   "version": "0.9.2"}
+    final["environment_specs"] = {"baseline_v092": {"spec": frozen_spec}}
+    # matching live identity + config hash + env spec -> no errors
+    live = dict(final["candidate"])
+    config_path = tmp_path / "cfg.toml"
+    config_path.write_text("[server]\n", encoding="utf-8")
+    cfg_sha = runner.sha256_file(config_path)
+    final["config_sha256"] = cfg_sha
+    matching_config = {"environments": {"baseline_v092": dict(frozen_spec)}}
+    errors = runner.execute_identity_gate(
+        final, matching_config, config_path=str(config_path), candidate=live)
+    assert errors == []
+    # wheel hash mismatch -> error
+    errors = runner.execute_identity_gate(
+        final, matching_config, config_path=str(config_path),
+        candidate=dict(live, wheel_sha256="b" * 64))
+    assert any("wheel_sha256" in e for e in errors)
+    # env spec drift -> error
+    errors = runner.execute_identity_gate(
+        final, {"environments": {"baseline_v092": {"command": ["other"]}}},
+        config_path=str(config_path), candidate=live)
+    assert any("drift" in e for e in errors)
+    # config hash drift -> error
+    final["config_sha256"] = "9" * 64
+    errors = runner.execute_identity_gate(
+        final, matching_config, config_path=str(config_path), candidate=live)
+    assert any("config" in e for e in errors)
+
+
+def test_preflight_candidate_identity_conditional_and_final_gate(monkeypatch):
+    """WP9309-D02/D16: preflight candidate-identity is no longer an
+    unconditional PASS, and the final qualification gate is reported
+    separately from the tooling verdict."""
+    _strip_comparator_env(monkeypatch)
+    monkeypatch.setattr(runner, "bwrap_smoke",
+                        lambda: {"ok": True, "available": True, "checks": []})
+    config = {"server": {"endpoint": ""}}  # empty -> hermetic BLOCKED probes
+    report = runner.run_preflight_checks(config, run_negative_controls=False)
+    names = {c["name"]: c for c in report["checks"]}
+    # the test environment's pedacito is an editable source install
+    assert names["candidate-identity"]["status"] == "BLOCKED"
+    assert report["final_qualification"]["status"] == "BLOCKED"
+    missing = " ".join(report["final_qualification"]["missing"])
+    assert "product gap" in missing
+    assert report["verdict"] != "PASS"
+
+
+# ----- D03/D11: schedule-cell-bound receipt validation ----- #
+
+def _validate_with_binding(rec, manifest, schedule, *, strict=False):
+    task_digests = {t["task_key"]: t
+                    for c in ("development", "lh7")
+                    for t in manifest["corpora"][c]["tasks"]}
+    return runner.validate_receipt(
+        rec, manifest=manifest, task_digests=task_digests,
+        expected_artifact_sha=None,
+        cell_map=runner.build_schedule_cell_map(schedule),
+        artifact_map=runner.build_artifact_identities(manifest),
+        strict=strict)
+
+
+def test_receipt_wrong_arm_with_candidate_cell_quarantined():
+    """WP9309-D03: the diagnosis case — a receipt with arm='baseline_v092'
+    sitting on a candidate cell is quarantined (arm/cell binding AND the
+    baseline artifact check), never accepted."""
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = next(c for c in schedule if c["lane"] == "development"
+                and c["arm"] == "candidate")
+    rec = _final_receipt(cell, manifest)
+    rec["arm"] = "baseline_v092"  # wrong arm for this candidate cell
+    rec["artifact"] = {"wheel_sha256": "cafe0001", "version": "0.0.0-test",
+                       "install_path": "/fake"}
+    rec["receipt_sha256"] = runner.sha256_json(
+        {k: v for k, v in rec.items() if k != "receipt_sha256"})
+    problems = _validate_with_binding(rec, manifest, schedule)
+    assert any("schedule cell mismatch: arm" in p for p in problems)
+    assert any("baseline_v092 artifact mismatch" in p for p in problems)
+
+
+def test_baseline_receipt_not_checked_against_candidate_wheel():
+    """WP9309-D03: the candidate wheel check is never applied to a baseline
+    receipt — its own frozen v0.9.2 identity validates cleanly."""
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = next(c for c in schedule if c["arm"] == "baseline_v092")
+    rec = _final_receipt(cell, manifest)
+    rec["artifact"] = {"wheel_sha256": runner.BASELINE_V092_WHEEL_SHA256,
+                       "version": "0.9.2", "install_path": "/v092"}
+    rec["receipt_sha256"] = runner.sha256_json(
+        {k: v for k, v in rec.items() if k != "receipt_sha256"})
+    assert _validate_with_binding(rec, manifest, schedule) == []
+    # a baseline receipt claiming the CANDIDATE wheel is quarantined
+    bad = _final_receipt(cell, manifest)
+    bad["artifact"] = {"wheel_sha256": "cafe0001", "version": "0.0.0-test",
+                       "install_path": "/fake"}
+    bad["receipt_sha256"] = runner.sha256_json(
+        {k: v for k, v in bad.items() if k != "receipt_sha256"})
+    problems = _validate_with_binding(bad, manifest, schedule)
+    assert any("baseline_v092 artifact mismatch" in p for p in problems)
+
+
+def test_strict_final_receipts_reject_null_digests_and_artifacts():
+    """WP9309-D03/D11: strict (final-phase) validation rejects null
+    fixture/grader digests and null artifact identity on finished receipts."""
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = schedule[0]
+    no_fixture = _final_receipt(cell, manifest)
+    no_fixture["fixture_sha256"] = None  # null digest on a finished receipt
+    no_fixture["receipt_sha256"] = runner.sha256_json(
+        {k: v for k, v in no_fixture.items() if k != "receipt_sha256"})
+    problems = _validate_with_binding(no_fixture, manifest, schedule,
+                                      strict=True)
+    assert "final receipt missing fixture_sha256" in problems
+    no_artifact = _final_receipt(cell, manifest)
+    no_artifact["artifact"] = {"wheel_sha256": None, "version": None,
+                               "install_path": None}
+    no_artifact["receipt_sha256"] = runner.sha256_json(
+        {k: v for k, v in no_artifact.items() if k != "receipt_sha256"})
+    problems = _validate_with_binding(no_artifact, manifest, schedule,
+                                      strict=True)
+    assert "final receipt missing artifact identity" in problems
+    # the same receipts pass the lenient development-phase validation
+    assert "final receipt missing fixture_sha256" not in \
+        _validate_with_binding(no_fixture, manifest, schedule)
+
+
+def test_blocked_baseline_receipt_cannot_claim_candidate_artifact():
+    """WP9309-D03: blocked receipts default to the cell's own arm (null
+    identity), never the candidate artifact."""
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = next(c for c in schedule if c["arm"] == "baseline_v092")
+    rec = runner._blocked_receipt(
+        cell, manifest, cell["task_key"], cell["tier"], "model", cell["context"],
+        cell["cold_warm"], 0, f"{cell['cell_id']}#att0", 1.0, 2.0,
+        "model-load-failed")
+    assert rec["artifact"]["arm"] == "baseline_v092"
+    assert rec["artifact"]["wheel_sha256"] is None
+    # a blocked receipt carrying the candidate SHA on a baseline arm is a
+    # mismatch even though it is unfinished
+    bad = runner._blocked_receipt(
+        cell, manifest, cell["task_key"], cell["tier"], "model",
+        cell["context"], cell["cold_warm"], 0,
+        f"{cell['cell_id']}#att0", 1.0, 2.0, "model-load-failed",
+        artifact={"wheel_sha256": "cafe0001", "version": "x",
+                  "install_path": "/fake", "arm": "baseline_v092"})
+    problems = _validate_with_binding(bad, manifest, schedule)
+    assert any("artifact mismatch" in p for p in problems)
+
+
+def test_mixed_arm_resume_quarantines_wrong_arm_receipts():
+    """WP9309-D03: resume with mixed candidate/baseline receipts quarantines
+    the wrong-arm receipt and keeps the valid ones."""
+    manifest, schedule, _ = _synthetic_manifest()
+    cand_cell = next(c for c in schedule if c["arm"] == "candidate")
+    base_cell = next(c for c in schedule if c["arm"] == "baseline_v092")
+    good_cand = _final_receipt(cand_cell, manifest)
+    wrong_arm = _final_receipt(base_cell, manifest)
+    wrong_arm["arm"] = "candidate"
+    wrong_arm["receipt_sha256"] = runner.sha256_json(
+        {k: v for k, v in wrong_arm.items() if k != "receipt_sha256"})
+    good_base = _final_receipt(base_cell, manifest)
+    good_base["artifact"] = {
+        "wheel_sha256": runner.BASELINE_V092_WHEEL_SHA256,
+        "version": "0.9.2", "install_path": "/v092"}
+    good_base["receipt_sha256"] = runner.sha256_json(
+        {k: v for k, v in good_base.items() if k != "receipt_sha256"})
+    task_digests = {t["task_key"]: t
+                    for c in ("development", "lh7")
+                    for t in manifest["corpora"][c]["tasks"]}
+    plan = runner.plan_resume(
+        manifest=manifest, schedule=schedule,
+        attempts=[good_cand, wrong_arm, good_base],
+        task_digests=task_digests, expected_artifact_sha=None)
+    assert len(plan["quarantined"]) == 1
+    assert plan["quarantined"][0]["attempt_id"] == wrong_arm["attempt_id"]
+    assert any("schedule cell mismatch" in p
+               for p in plan["quarantined"][0]["quarantine_reasons"])
+    assert {r["cell_id"] for r in plan["valid_receipts"]} == \
+        {cand_cell["cell_id"], base_cell["cell_id"]}
+
+
+def test_emergency_receipt_carries_full_schema():
+    """WP9309-D11: the emergency receipt carries artifact identity, digests,
+    counters and physical state — it validates like any finished receipt."""
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = schedule[0]
+    rec = runner._emergency_receipt(cell, manifest, 0, RuntimeError("boom"))
+    assert rec["artifact"]["wheel_sha256"] == "cafe0001"
+    assert rec["artifact"]["arm"] == "candidate"
+    assert rec["fixture_sha256"] and rec["grader_sha256"]
+    assert rec["counters"]["retry_index"] == 0
+    assert "physical_model_state" in rec
+    # the append path stamps the receipt hash (atomic_append_jsonl)
+    out = Path(tempfile.mkdtemp())
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    log.append(rec)
+    stamped, _ = log.scan()
+    assert _validate_with_binding(stamped[0], manifest, schedule) == []
+
+
+def test_report_rejects_tampered_manifest(tmp_path):
+    """WP9309-D11: report validates the manifest/schedule before scoring."""
+    manifest, schedule, _ = _synthetic_manifest()
+    out = tmp_path / "out"
+    out.mkdir(parents=True)
+    tampered = copy.deepcopy(manifest)
+    tampered["protocol"]["seed"] = 999  # edit without re-stamping the hash
+    runner.atomic_write_json(out / "manifest.json", tampered)
+    runner.atomic_write_json(out / "schedule.json",
+                             {"seed": runner.SEED, "cells": schedule})
+    args = SimpleNamespace(manifest=str(out / "manifest.json"), out=str(out),
+                           v095="", human_review="")
+    assert runner.cmd_report(args) == 2
+    assert not (out / "scorecard.json").exists()
+
+
+def test_verify_checks_cleanup_content_and_sha_inventory(tmp_path):
+    """WP9309-D11: verify checks cleanup unload/health content and the
+    sha256 inventory, not just file presence."""
+    manifest, schedule, _ = _synthetic_manifest()
+    out = tmp_path / "out"
+    out.mkdir(parents=True)
+    runner.atomic_write_json(out / "manifest.json", manifest)
+    runner.atomic_write_json(out / "schedule.json",
+                             {"seed": runner.SEED, "cells": schedule})
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    log.append(_final_receipt(schedule[0], manifest))
+    runner.atomic_write_json(out / "cleanup.json", {
+        "utc": "2026-01-01T00:00:00Z",
+        "unload": {"ok": True},
+        "health_after": {"all_models_loaded": []},
+    })
+    verification = runner.verify_run(manifest, schedule, out)
+    names = {c["name"]: c for c in verification["checks"]}
+    assert names["cleanup-unload-and-health"]["ok"] is True
+    # sha256 inventory: record a true hash -> ok; tamper -> not ok
+    runner.write_sha256_inventory(out)
+    verification = runner.verify_run(manifest, schedule, out)
+    names = {c["name"]: c for c in verification["checks"]}
+    assert names["sha256-inventory"]["ok"] is True
+    with open(out / "attempts.jsonl", "a", encoding="utf-8") as handle:
+        handle.write("\n")  # mutate a listed file after the inventory
+    verification = runner.verify_run(manifest, schedule, out)
+    names = {c["name"]: c for c in verification["checks"]}
+    assert names["sha256-inventory"]["ok"] is False
+
+
+# ----- D04/D06: isolated-arm payload/env sanitization + adapter contract ----- #
+
+def test_isolated_arm_payload_and_env_sanitized(tmp_path, monkeypatch):
+    """WP9309-D04/D13: the isolated comparator receives ONLY the sanitized
+    payload (no protected LH7 fields) and a strict env (no personal
+    OPENCODE_*/OPENCHAMBER_*/proxy/credential vars, per-attempt HOME/XDG)."""
+    for name in ("OPENCODE_CONFIG", "OPENCODE_PASSWORD",
+                 "OPENCODE_SERVER_PASSWORD", "OPENCODE_SESSION_ID",
+                 "OPENCHAMBER_RUNTIME", "OPENCHAMBER_HOST"):
+        monkeypatch.setenv(name, f"/personal/{name}")
+    monkeypatch.setenv("HTTP_PROXY", "http://evil:8080")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    attempt_dirs = {}
+    for name in ("home", "config", "state", "data", "cache"):
+        attempt_dirs[name] = workdir / "profile" / name
+        attempt_dirs[name].mkdir(parents=True)
+    env_dump = workdir / "env.txt"
+    cli = _write_fake_cli(
+        tmp_path / "fake-arm.sh",
+        f'env > {env_dump}\n'
+        'echo \'{"replies": "done", "steps": [], "changed": [], '
+        '"turns": 1, "passed": true}\'')
+    full_task = {
+        "id": "LH7-01", "category": "code_navigation",
+        "turns": ["where is billing?"],
+        "repo_fixture": {"files": {"SECRET-FILE.py": "x"},
+                         "dirty_git_ops": []},
+        "external_checks": {
+            "holdout_script": "SECRET-HOLDOUT",
+            "preserve_paths": ["SECRET-PRESERVE"],
+            "forbid_edit_paths": ["SECRET-FORBID"],
+            "expected_answer_assertions": {"must_mention_any": ["SECRET-ANSWER"]}},
+        "human_intent_rubric": ["SECRET-RUBRIC"],
+    }
+    arm_spec = {"kind": "isolated",
+                "env": {"command": [str(cli)], "wheel_sha256": "w" * 64,
+                        "version": "0.9.2"},
+                "artifact": {"arm": "baseline_v092", "wheel_sha256": "w" * 64}}
+    meta = {"task_key": "lh7:LH7-01", "endpoint": ENDPOINT,
+            "model_id": "m", "context": 8192,
+            "attempt_dirs": attempt_dirs, "attempt_timeout_s": 30}
+    result = runner._production_run_isolated_arm(
+        arm_spec, "lh7-importer+loop.run_task", full_task, "lh7",
+        None, None, workdir, meta)
+    assert result.get("passed") is True
+    payload_text = (workdir / ".wp9309_payload.json").read_text()
+    for secret in ("SECRET-HOLDOUT", "SECRET-ANSWER", "SECRET-RUBRIC",
+                   "SECRET-FORBID", "SECRET-PRESERVE", "SECRET-FILE",
+                   "external_checks", "human_intent_rubric", "repo_fixture"):
+        assert secret not in payload_text
+    env_text = env_dump.read_text()
+    for forbidden in ("OPENCODE_CONFIG", "OPENCODE_PASSWORD",
+                      "OPENCODE_SERVER_PASSWORD", "OPENCODE_SESSION_ID",
+                      "OPENCHAMBER_RUNTIME", "OPENCHAMBER_HOST",
+                      "HTTP_PROXY", "OPENAI_API_KEY"):
+        assert forbidden not in env_text
+    assert f"HOME={attempt_dirs['home']}" in env_text
+    assert f"XDG_CONFIG_HOME={attempt_dirs['config']}" in env_text
+
+
+def test_isolated_arm_timeout_kills_process_group(tmp_path):
+    """WP9309-D07: an isolated arm that hangs is killed (process group) and
+    reaped — WallClockTimeout, no late process."""
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    pid_file = tmp_path / "pid.txt"
+    cli = _write_fake_cli(
+        tmp_path / "hang.sh",
+        f'echo $$ > {pid_file}\nexec sleep 30')
+    arm_spec = {"kind": "isolated",
+                "env": {"command": [str(cli)], "wheel_sha256": "w" * 64,
+                        "version": "0.9.2"},
+                "artifact": {"arm": "baseline_v092", "wheel_sha256": "w" * 64}}
+    meta = {"task_key": "lh7:LH7-01", "endpoint": ENDPOINT, "model_id": "m",
+            "context": 8192, "attempt_timeout_s": 0.4}
+    start = time.monotonic()
+    with pytest.raises(runner.WallClockTimeout):
+        runner._production_run_isolated_arm(
+            arm_spec, "adapter", {"turns": ["t"]}, "lh7",
+            None, None, workdir, meta)
+    assert time.monotonic() - start < 10.0
+    pid = int(pid_file.read_text().strip())
+    time.sleep(0.2)
+    with pytest.raises(OSError):
+        os.kill(pid, 0)  # the hung process is gone
+
+
+def test_opencode_adapter_env_allowlist(monkeypatch):
+    """WP9309-D04: the adapter attempt env is a strict allowlist with forced
+    per-attempt HOME/XDG; personal comparator/proxy/credential vars cannot
+    enter. OPENCODE_CONFIG is only ever the ISOLATED generated config."""
+    for name in ("OPENCODE_CONFIG", "OPENCODE_PASSWORD", "OPENCHAMBER_HOST",
+                 "HTTP_PROXY", "HTTPS_PROXY", "OPENAI_API_KEY",
+                 "ANTHROPIC_API_KEY", "GITHUB_TOKEN"):
+        monkeypatch.setenv(name, "personal-value")
+    attempt_dirs = {name: Path(f"/tmp/attempt/{name}")
+                    for name in ("home", "config", "state", "data", "cache")}
+    isolated_config = Path("/tmp/config/opencode.wp9309.json")
+    env = opencode_adapter.build_attempt_env(
+        {"binary_path": "/bin/true"},
+        workspace=Path("/tmp/ws"), attempt_dirs=attempt_dirs,
+        endpoint=ENDPOINT, model_id="m", context=8192,
+        task_key="lh7:LH7-01", payload_path=Path("/tmp/ws/payload.json"),
+        isolated_config_path=isolated_config)
+    # personal values never survive; OPENCODE_CONFIG points at the isolated
+    # generated config, not the personal one
+    assert env.get("OPENCODE_CONFIG") == str(isolated_config)
+    for name in ("OPENCODE_PASSWORD", "OPENCHAMBER_HOST", "HTTP_PROXY",
+                 "HTTPS_PROXY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+                 "GITHUB_TOKEN"):
+        assert name not in env
+    assert not any(name.startswith(runner.COMPARATOR_ENV_PREFIXES)
+                   and env[name] == "personal-value" for name in env)
+    assert env["HOME"] == "/tmp/attempt/home"
+    assert env["XDG_CONFIG_HOME"] == "/tmp/attempt/config"
+    assert env["WP9309_ARM"] == "opencode"
+
+
+def test_opencode_adapter_profile_validation(monkeypatch, tmp_path):
+    """WP9309-D06: bench-side independent profile validation — declaration-only
+    rejected; verified binary hash/version/loopback/dirs/budgets accepted."""
+    _strip_comparator_env(monkeypatch)
+    binary = _write_fake_cli(tmp_path / "opencode-cli",
+                             'echo "opencode v2.5.1"')
+    home = tmp_path / "home"
+    config_dir = tmp_path / "config"
+    home.mkdir()
+    config_dir.mkdir()
+    profile = {
+        "binary_path": str(binary),
+        "binary_sha256": runner.sha256_file(binary),
+        "version": "opencode v2.5.1",
+        "isolated_home": str(home),
+        "isolated_config": str(config_dir),
+        "base_url": f"{ENDPOINT}/v1",
+        "model": "Qwen3.5-4B-3D-Coder-Q8_0",
+        "endpoint": ENDPOINT,
+        "timeout_s": 180, "max_retries": 2, "budget_usd": 0.0,
+        "disable_external_providers": True,
+        "personal_config": False,
+        "local_only": True,
+    }
+    assert opencode_adapter.validate_profile(profile, endpoint=ENDPOINT) == []
+    # declaration-only profile rejected
+    declaration = {"local_only": True, "endpoint": ENDPOINT,
+                   "isolated_home": str(home)}
+    issues = opencode_adapter.validate_profile(declaration, endpoint=ENDPOINT)
+    assert any("declaration-only" in i for i in issues)
+    # wrong binary hash rejected
+    bad_sha = dict(profile, binary_sha256="a" * 64)
+    issues = opencode_adapter.validate_profile(bad_sha, endpoint=ENDPOINT)
+    assert any("sha256 mismatch" in i for i in issues)
+    # non-loopback base_url rejected
+    hosted = dict(profile, base_url="https://api.example.com/v1")
+    issues = opencode_adapter.validate_profile(hosted, endpoint=ENDPOINT)
+    assert any("loopback" in i for i in issues)
+    # personal home inside the isolated dir rejected
+    personal = dict(profile, isolated_home=str(Path.home()))
+    issues = opencode_adapter.validate_profile(personal, endpoint=ENDPOINT)
+    assert any("personal home" in i for i in issues)
+    # external providers not disabled rejected
+    enabled = dict(profile, disable_external_providers=False)
+    issues = opencode_adapter.validate_profile(enabled, endpoint=ENDPOINT)
+    assert any("external providers" in i for i in issues)
+
+
+def test_opencode_adapter_row_validation_and_accounting():
+    """WP9309-D04: the JSON row contract accepts valid rows and rejects
+    incomplete/mistyped ones; run_attempt accounts attempts/elapsed."""
+    good = {"replies": "done", "steps": ["s1"], "changed": ["f"],
+            "turns": 1, "timestamps": {"start_epoch": 1.0,
+                                        "finish_epoch": 2.0},
+            "tokens": {"prompt": 10, "output": 5},
+            "metrics": {"calls": 1}, "failure": None}
+    assert opencode_adapter.validate_row(good) == []
+    missing = {k: v for k, v in good.items() if k != "turns"}
+    assert any("turns" in p for p in opencode_adapter.validate_row(missing))
+    bad_types = dict(good, steps=3, turns="1")
+    problems = opencode_adapter.validate_row(bad_types)
+    assert any("steps" in p for p in problems)
+    assert any("turns" in p for p in problems)
+    not_obj = opencode_adapter.validate_row(["not", "a", "row"])
+    assert not_obj == ["row is not a JSON object"]
+
+
+def test_opencode_adapter_run_attempt_success_timeout_crash(tmp_path):
+    """WP9309-D04/D07: run_attempt returns validated rows, kills timeout
+    attempts and reports crashes honestly."""
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    env = {"PATH": os.environ.get("PATH", "")}
+    ok_cli = _write_fake_cli(
+        tmp_path / "ok.sh",
+        'echo \'{"replies": "done", "steps": [], "changed": [], '
+        '"turns": 1, "timestamps": {"start_epoch": 1.0, "finish_epoch": 2.0},'
+        '"tokens": {}, "metrics": {}, "failure": null}\'')
+    row = opencode_adapter.run_attempt(
+        command=[str(ok_cli)], env=env, workdir=workdir, timeout_s=10,
+        max_retries=0)
+    assert row.get("replies") == "done"
+    assert row["_adapter"]["attempts_used"] == 1
+    # timeout: killed, reported, bounded
+    hang = _write_fake_cli(tmp_path / "hang.sh", "exec sleep 30")
+    start = time.monotonic()
+    row = opencode_adapter.run_attempt(
+        command=[str(hang)], env=env, workdir=workdir, timeout_s=0.3,
+        max_retries=0)
+    assert str(row.get("failure", "")).startswith("timeout")
+    assert time.monotonic() - start < 10.0
+    # crash: honest failure
+    crash = _write_fake_cli(tmp_path / "crash.sh", "echo boom 1>&2; exit 3")
+    row = opencode_adapter.run_attempt(
+        command=[str(crash)], env=env, workdir=workdir, timeout_s=10,
+        max_retries=0)
+    assert "crash" in str(row.get("failure", ""))
+    # invalid row: validation failure, never a fabricated pass
+    badrow = _write_fake_cli(tmp_path / "badrow.sh",
+                             'echo \'{"replies": 5}\'')
+    row = opencode_adapter.run_attempt(
+        command=[str(badrow)], env=env, workdir=workdir, timeout_s=10,
+        max_retries=0)
+    assert "row-validation" in str(row.get("failure", ""))
+
+
+def test_comparator_arm_scheduled_only_when_fully_verified(tmp_path,
+                                                            monkeypatch):
+    """WP9309-D06: known_paths/profiles wiring + bench-side verification gate
+    the 720-cell comparator arm."""
+    _strip_comparator_env(monkeypatch)
+    binary = _write_fake_cli(tmp_path / "opencode-cli",
+                             'echo "opencode v2.5.1"')
+    home = tmp_path / "home"
+    config_dir = tmp_path / "config"
+    home.mkdir()
+    config_dir.mkdir()
+    profile = {
+        "binary_path": str(binary),
+        "binary_sha256": runner.sha256_file(binary),
+        "version": "opencode v2.5.1",
+        "isolated_home": str(home), "isolated_config": str(config_dir),
+        "base_url": f"{ENDPOINT}/v1", "model": "m", "endpoint": ENDPOINT,
+        "timeout_s": 180, "max_retries": 2, "budget_usd": 0.0,
+        "disable_external_providers": True, "personal_config": False,
+        "local_only": True,
+    }
+    config = {"comparators": {"known_paths": {"opencode": str(binary)},
+                              "profiles": {"opencode": profile}}}
+    known, profiles = runner.collect_comparator_config(config)
+    assert known == {"opencode": str(binary)}
+    assert profiles["opencode"]["binary_path"] == str(binary)
+    probes = {"opencode": {"status": "READY", "compatible": True}}
+    verification = runner.validate_comparator_profiles(config, probes, ENDPOINT)
+    assert verification["opencode"]["verified"] is True, \
+        verification["opencode"]["issues"]
+    env_spec = {"command": [str(binary)],
+                "binary_sha256": runner.sha256_file(binary),
+                "version": "2.5.1", "adapter": "opencode"}
+    arms = runner.resolve_arms(probes, {"opencode": env_spec}, verification)
+    assert "opencode" in arms["lh7"]
+    # declaration-only profile -> not verified -> never scheduled
+    decl_config = {"comparators": {"profiles": {"opencode": {
+        "local_only": True, "endpoint": ENDPOINT,
+        "isolated_home": str(home)}}}}
+    verification = runner.validate_comparator_profiles(
+        decl_config, probes, ENDPOINT)
+    assert verification["opencode"]["verified"] is False
+    arms = runner.resolve_arms(probes, {"opencode": env_spec}, verification)
+    assert "opencode" not in arms["lh7"]
+
+
+# ----- D05: bwrap fail-closed grading ----- #
+
+def test_final_phase_refuses_unsandboxed_grading(tmp_path, monkeypatch):
+    """WP9309-D05: the final phase never falls back to unsandboxed grading —
+    a missing/disabled bwrap BLOCKS the cell instead of running the holdout."""
+    manifest, schedule, _ = _synthetic_manifest()
+    final = copy.deepcopy(manifest)
+    final["measurement_phase"] = runner.FINAL_PHASE
+    cell = next(c for c in schedule if c["lane"] == "lh7"
+                and c["arm"] == "candidate")
+    monkeypatch.setattr(runner, "_bwrap_grader_sandbox",
+                        lambda config, workspace, venv=None: None)
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    deps, calls = _deps(lh7_result={"replies": "done", "steps": [],
+                                    "changed": [], "turns": 1})
+    events = []
+    result = runner.execute_cell(
+        cell, manifest=final, deps=deps, log=log, events=events,
+        lh7_corpus={"tasks": _synthetic_lh7_tasks()},
+        config={"sandbox": {"bwrap_enabled": True}},
+        instance=tmp_path / "inst", bwrap_enabled=True, deadline=1e9)
+    assert result["status"] == "blocked"
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    assert receipts[0]["blocked_reason"] == "bwrap-sandbox-unavailable"
+    assert calls["lh7"] == 0  # the harness never ran unsandboxed
+
+
+def test_dev_phase_unsandboxed_grading_is_flagged_honestly(tmp_path,
+                                                            monkeypatch):
+    """WP9309-D05: development-calibration grading without bwrap runs but
+    records the honest sandbox_enforced=false flag (never a silent claim)."""
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = next(c for c in schedule if c["lane"] == "lh7"
+                and c["arm"] == "candidate")
+    monkeypatch.setattr(runner, "_bwrap_grader_sandbox",
+                        lambda config, workspace, venv=None: None)
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    deps, calls = _deps(lh7_result={"replies": "done", "steps": [],
+                                    "changed": [], "turns": 1})
+    runner.execute_cell(
+        cell, manifest=manifest, deps=deps, log=log, events=[],
+        lh7_corpus={"tasks": _synthetic_lh7_tasks()},
+        config={"sandbox": {"bwrap_enabled": False}},
+        instance=tmp_path / "inst", bwrap_enabled=False, deadline=1e9)
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    rec = receipts[0]
+    assert rec["status"] == "measured"
+    assert rec["grading"]["lh7"]["sandbox_enforced"] is False
+    assert "lh7-grading-unsandboxed-dev-phase" in rec["missing_flags"]
+
+
+# ----- D07: killable child-process watchdog ----- #
+
+def test_watchdog_returns_child_result():
+    result = runner._default_run_with_timeout(
+        lambda: {"passed": True, "steps": [1, 2]}, 10)
+    assert result == {"passed": True, "steps": [1, 2]}
+
+
+def test_watchdog_kills_hung_child_and_leaves_no_late_effects(tmp_path):
+    """WP9309-D07: a hung harness is killed (SIGTERM/SIGKILL) and reaped; the
+    parent continues cleanly and no late side effects appear."""
+    marker = tmp_path / "marker.txt"
+    marker.write_text("start", encoding="utf-8")
+
+    def hung():
+        with open(marker, "a", encoding="utf-8") as handle:
+            handle.write("\nhung")
+        time.sleep(30)
+
+    start = time.monotonic()
+    with pytest.raises(runner.WallClockTimeout):
+        runner._default_run_with_timeout(hung, 0.3)
+    elapsed = time.monotonic() - start
+    assert elapsed < 10.0
+    time.sleep(0.2)
+    assert marker.read_text(encoding="utf-8") == "start\nhung"  # no late writes
+    # the parent is still healthy: a subsequent attempt works
+    assert runner._default_run_with_timeout(lambda: "ok", 10) == "ok"
+
+
+def test_watchdog_propagates_child_exceptions():
+    """WP9309-D07: child crashes carry the original type name; stop-rule
+    exceptions propagate as their real classes."""
+    with pytest.raises(runner.AttemptChildCrash) as exc_info:
+        runner._default_run_with_timeout(
+            lambda: (_ for _ in ()).throw(ValueError("boom")), 10)
+    assert exc_info.value.exc_type_name == "ValueError"
+    assert "boom" in str(exc_info.value)
+    with pytest.raises(runner.WrongModelError):
+        runner._default_run_with_timeout(
+            lambda: (_ for _ in ()).throw(
+                runner.WrongModelError("wrong model")), 10)
+
+
+def test_watchdog_zero_timeout_runs_directly():
+    assert runner._default_run_with_timeout(lambda: 42, 0) == 42
+    assert runner._default_run_with_timeout(lambda: 42, None) == 42
+
+
+# ----- D09: strict arm env schema + baseline probe ----- #
+
+def test_resolve_arm_spec_strict_schema():
+    """WP9309-D09: bare paths and incomplete dicts are unverified; only the
+    full schema executes. Comparator arms carry a binary identity."""
+    blocked = runner.resolve_arm_spec("baseline_v092",
+                                      {"environments": {"baseline_v092":
+                                                       "/venvs/v092"}})
+    assert blocked["kind"] == "blocked"
+    assert blocked["reason"] == "baseline_v092-arm-unverified"
+    incomplete = runner.resolve_arm_spec(
+        "baseline_v092", {"environments": {"baseline_v092": {"command": ["true"]}}})
+    assert incomplete["kind"] == "blocked"
+    complete = runner.resolve_arm_spec(
+        "baseline_v092", {"environments": {"baseline_v092": {
+            "command": ["true"], "wheel_sha256": "w" * 64,
+            "version": "0.9.2"}}})
+    assert complete["kind"] == "isolated"
+    assert complete["artifact"]["wheel_sha256"] == "w" * 64
+    comparator = runner.resolve_arm_spec(
+        "opencode", {"environments": {"opencode": {
+            "command": ["cli"], "binary_sha256": "b" * 64,
+            "version": "2.5.1", "adapter": "opencode"}}})
+    assert comparator["kind"] == "isolated"
+    assert comparator["artifact"]["binary_sha256"] == "b" * 64
+    comparator_bad = runner.resolve_arm_spec(
+        "opencode", {"environments": {"opencode": {
+            "command": ["cli"], "wheel_sha256": "w" * 64,
+            "version": "2.5.1"}}})
+    assert comparator_bad["kind"] == "blocked"
+
+
+def test_probe_arm_environment_verified_and_rejected(tmp_path):
+    """WP9309-D09: the venv -I import-origin probe accepts a verified v0.9.2
+    env and rejects wrong wheel SHAs / source-tree imports."""
+    venv = tmp_path / "venv"
+    site_packages = venv / "lib" / "python3.12" / "site-packages"
+    site_packages.mkdir(parents=True)
+    fake_python = _write_fake_cli(
+        tmp_path / "venvpython",
+        f'echo "{site_packages}/pedacito/__init__.py"\necho "0.9.2"')
+    spec = {"command": [str(fake_python), "-I", "-m", "baseline"],
+            "wheel_sha256": runner.BASELINE_V092_WHEEL_SHA256,
+            "version": "0.9.2", "python": str(fake_python),
+            "venv": str(venv)}
+    result = runner.probe_arm_environment("baseline_v092", spec,
+                                          source_roots=[])
+    assert result["verified"] is True, result["issues"]
+    assert result["probe"]["version"] == "0.9.2"
+    # wrong wheel SHA rejected
+    bad_sha = dict(spec, wheel_sha256="a" * 64)
+    result = runner.probe_arm_environment("baseline_v092", bad_sha,
+                                          source_roots=[])
+    assert result["verified"] is False
+    assert any("frozen baseline" in i for i in result["issues"])
+    # source-tree import rejected
+    result = runner.probe_arm_environment(
+        "baseline_v092", spec, source_roots=[str(site_packages)])
+    assert result["verified"] is False
+    assert any("source root" in i for i in result["issues"])
+    # bare path rejected
+    result = runner.probe_arm_environment("baseline_v092", "/venvs/v092",
+                                          source_roots=[])
+    assert result["verified"] is False
+
+
+def test_final_phase_freeze_refuses_unverified_baseline(tmp_path,
+                                                        monkeypatch):
+    """WP9309-D09: the final phase fails when a required baseline environment
+    is unverified (bare path)."""
+    monkeypatch.setattr(runner, "load_config",
+                        lambda path: {"paths": {}, "environments": {
+                            "baseline_v092": "/bare/path"}})
+    monkeypatch.setattr(runner, "verify_development_manifest_file",
+                        lambda p: ({}, []))
+    monkeypatch.setattr(runner, "load_development_registry",
+                        lambda: ({"items": [], "count": 0}, []))
+    monkeypatch.setattr(runner, "import_lh7_corpus",
+                        lambda p, **kw: ({"tasks": []}, []))
+    monkeypatch.setattr(runner, "collect_candidate_identity",
+                        lambda config=None, **kw: {"version": "x",
+                                                   "wheel_sha256": "a" * 64,
+                                                   "missing_flags": [],
+                                                   "editable": False,
+                                                   "resolves_to_repo_tree":
+                                                       False,
+                                                   "source_roots": [],
+                                                   "import_path":
+                                                       "/v/site-packages/"
+                                                       "pedacito/__init__.py",
+                                                   "sys_prefix": "/v"})
+    monkeypatch.setattr(runner, "collect_server_inventory",
+                        lambda endpoint: (_ for _ in ()).throw(
+                            OSError("no server")))
+    monkeypatch.setattr(runner, "collect_model_weights",
+                        lambda files, skip: {})
+    monkeypatch.setattr(runner, "bwrap_smoke",
+                        lambda: {"ok": True, "available": True, "checks": []})
+    from pedacito import comparison
+    monkeypatch.setattr(comparison, "probe_comparators",
+                        lambda **kw: {})
+    args = SimpleNamespace(config="/fake/config.toml",
+                           out=str(tmp_path / "freeze-out"), force=False,
+                           run_id="t", phase=runner.FINAL_PHASE,
+                           skip_weight_hashes=False)
+    assert runner.cmd_freeze(args) == 2
+    assert not (tmp_path / "freeze-out" / "manifest.json").exists()
+
+
+# ----- D10: harness labels, physical state, schedule counts, drift ----- #
+
+def test_schedule_harness_labels_are_arm_specific():
+    """WP9309-D10: the harness label is the actual arm identity."""
+    corpora = {"lh7": ["lh7:LH7-01"]}
+    arms = {"lh7": ["candidate", "baseline_v092", "baseline_v095",
+                    "opencode"]}
+    cells = runner.derive_schedule(seed=runner.SEED, corpora=corpora,
+                                   arms=arms, tiers=("4B",),
+                                   contexts=(8192,), repetitions=1)
+    labels = {c["arm"]: c["harness"] for c in cells}
+    assert labels == {"candidate": "pedacito",
+                      "baseline_v092": "pedacito-v0.9.2",
+                      "baseline_v095": "pedacito-v0.9.5",
+                      "opencode": "opencode"}
+
+
+def test_schedule_counts_core_final_optional():
+    """WP9309-D10: 2,208 core / 2,928 final minimum / 3,648 optional."""
+    dev_registry = {"items": _synthetic_dev_items(), "count": 32}
+    lh7_corpus = {"tasks": _synthetic_lh7_tasks(), "task_count": 30}
+    candidate = {"version": "0.0.0-test", "wheel_sha256": "cafe0001"}
+    base = dict(run_id="r", measurement_phase="development-calibration",
+                dev_manifest={}, dev_registry=dev_registry,
+                lh7_corpus=lh7_corpus, candidate=candidate,
+                baseline_wheels={}, frozen_at="2026-01-01T00:00:00Z",
+                server={"endpoint": ENDPOINT}, hardware={}, models={},
+                comparators={},
+                tiers=runner.DEVELOPMENT_TIERS,
+                contexts=runner.PRIMARY_CONTEXTS,
+                repetitions=runner.REPETITIONS)
+    _, core, _ = runner.build_frozen_manifest(
+        arms={"development": ["candidate"],
+              "lh7": ["candidate", "baseline_v092"]}, **base)
+    assert len(core) == runner.CORE_SCHEDULE_CELLS == 2208
+    _, final_min, _ = runner.build_frozen_manifest(
+        arms={"development": ["candidate"],
+              "lh7": ["candidate", "baseline_v092", "opencode"]}, **base)
+    assert len(final_min) == runner.FINAL_MIN_SCHEDULE_CELLS == 2928
+    _, optional, _ = runner.build_frozen_manifest(
+        arms={"development": ["candidate"],
+              "lh7": ["candidate", "baseline_v092", "opencode",
+                      "baseline_v095"]}, **base)
+    assert len(optional) == runner.OPTIONAL_SCHEDULE_CELLS == 3648
+
+
+def test_physical_model_state_truthful(tmp_path):
+    """WP9309-D10: cold=fresh-load, warm-already-loaded=loaded, warm after a
+    window resume (reload)=reloaded."""
+    manifest, schedule, _ = _synthetic_manifest(repetitions=2)
+    cold_cell = schedule[0]
+    warm_cell = next(c for c in schedule if c["lane"] == "development"
+                     and c["cold_warm"] == "warm"
+                     and c["tier"] == cold_cell["tier"]
+                     and c["context"] == cold_cell["context"])
+    model_id = runner.TIER_MODEL_IDS[cold_cell["tier"]]
+
+    calls = {"n": 0}
+
+    def run(cell, server):
+        calls["n"] += 1
+        out = tmp_path / f"out-{calls['n']}-{cell['cell_id']}"
+        log = runner.AttemptLog(out / "attempts.jsonl")
+        deps, _ = _deps(server=server, dev_result={"passed": True})
+        runner.execute_cell(cell, manifest=manifest, deps=deps, log=log,
+                            events=[], lh7_corpus={"tasks": []}, config={},
+                            instance=tmp_path / "inst", bwrap_enabled=False,
+                            deadline=1e9)
+        receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+        return receipts[0]["physical_model_state"]
+
+    assert run(cold_cell, FakeServer()) == "fresh-load"
+    assert run(warm_cell, FakeServer(loaded=[model_id])) == "loaded"
+    # warm cell after a window resume: nothing loaded -> warm-reload
+    assert run(warm_cell, FakeServer(loaded=[])) == "reloaded"
+
+
+def test_execute_lane_rejects_config_drift_via_identity_gate(tmp_path):
+    """WP9309-D10: frozen environment specs must match the live config at
+    execute (tested through the identity gate; the lane itself is unchanged
+    for the development phase)."""
+    manifest, schedule, _ = _synthetic_manifest()
+    final = copy.deepcopy(manifest)
+    final["measurement_phase"] = runner.FINAL_PHASE
+    final["config_sha256"] = "f" * 64
+    final["environment_specs"] = {"baseline_v092": {
+        "spec": {"command": ["true"], "wheel_sha256": "w" * 64,
+                 "version": "0.9.2"}}}
+    errors = runner.execute_identity_gate(
+        final, {"environments": {"baseline_v092": {"command": ["drifted"]}}},
+        candidate={"wheel_sha256": final["candidate"]["wheel_sha256"],
+                   "version": final["candidate"]["version"],
+                   "missing_flags": [], "import_path": "/v/site-packages/"
+                   "pedacito/__init__.py", "sys_prefix": "/v",
+                   "editable": False, "resolves_to_repo_tree": False,
+                   "source_roots": []})
+    assert any("drift" in e for e in errors)
+
+
+# ----- D12: window cap, phase events, sampler, per-attempt isolation ----- #
+
+def test_attempt_timeout_capped_by_remaining_window(tmp_path):
+    """WP9309-D12: the attempt watchdog timeout is capped by the remaining
+    window — one attempt can never overrun it by the full 180s cap."""
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = next(c for c in schedule if c["lane"] == "development")
+    clock = FakeClock()
+    captured = []
+    deps, _ = _deps(server=FakeServer(), dev_result={"passed": True},
+                    clock=clock)
+
+    def fake_watchdog(fn, t):
+        captured.append(t)
+        return fn()
+
+    deps.run_with_timeout = fake_watchdog
+    deadline = clock.now + 0.5
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    runner.execute_cell(cell, manifest=manifest, deps=deps, log=log,
+                        events=[], lh7_corpus={"tasks": []}, config={},
+                        instance=tmp_path / "inst", bwrap_enabled=False,
+                        deadline=deadline)
+    assert captured and captured[0] == pytest.approx(0.5)
+
+
+def test_receipt_phase_events_recorded(tmp_path):
+    """WP9309-D12: load/unload/workspace-prep/first-inference/finish phase
+    events with epochs/durations are recorded on the receipt."""
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = next(c for c in schedule if c["lane"] == "development")
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    deps, _ = _deps(server=FakeServer(), dev_result={"passed": True})
+    runner.execute_cell(cell, manifest=manifest, deps=deps, log=log,
+                        events=[], lh7_corpus={"tasks": []}, config={},
+                        instance=tmp_path / "inst", bwrap_enabled=False,
+                        deadline=1e9)
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    names = {e["event"] for e in receipts[0]["phase_events"]}
+    assert {"load", "workspace-prep", "first-inference", "finish"} <= names
+    for event in receipts[0]["phase_events"]:
+        assert "epoch" in event
+
+
+def test_periodic_vram_sampler_reads_and_reports(tmp_path):
+    """WP9309-D12: real periodic sampling with an honest interval; null/flags
+    when sysfs is unreadable."""
+    device = tmp_path / "card1" / "device"
+    device.mkdir(parents=True)
+    (device / "mem_info_vram_used").write_text("8589934592\n")
+    sampler = runner.PeriodicVramSampler(interval_s=0.05,
+                                         device_dir=str(device))
+    sampler.start()
+    time.sleep(0.22)
+    result = sampler.stop()
+    assert result["peak_vram_gb"] == pytest.approx(8.0)
+    assert result["sampling_interval_s"] == 0.05
+    assert result["samples"] >= 1
+    assert result["missing_flags"] == []
+    # unreadable sysfs -> null interval + explicit flag
+    dead = runner.PeriodicVramSampler(
+        interval_s=0.05, device_dir=str(tmp_path / "nowhere"))
+    dead.start()
+    time.sleep(0.1)
+    result = dead.stop()
+    assert result["peak_vram_gb"] is None
+    assert result["sampling_interval_s"] is None
+    assert "vram-unreadable" in result["missing_flags"]
+    # single-read compatibility contract never claims a periodic interval
+    single = runner.PeriodicVramSampler(interval_s=0.5,
+                                        device_dir=str(device))()
+    assert single["sampling_interval_s"] is None
+    assert single["peak_vram_gb"] == pytest.approx(8.0)
+
+
+def test_per_attempt_profile_dirs_created(tmp_path):
+    """WP9309-D12: fresh per-attempt HOME/XDG/profile directories exist for
+    every attempt (no shared-profile false claims)."""
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = next(c for c in schedule if c["lane"] == "development")
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    deps, _ = _deps(server=FakeServer(), dev_result={"passed": True})
+    instance = tmp_path / "inst"
+    runner.execute_cell(cell, manifest=manifest, deps=deps, log=log,
+                        events=[], lh7_corpus={"tasks": []}, config={},
+                        instance=instance, bwrap_enabled=False, deadline=1e9)
+    safe = cell["cell_id"].replace("|", "_").replace(":", "_")
+    workspace = instance / "work" / f"{safe}#att0"
+    for name in ("home", "config", "state", "data", "cache"):
+        assert (workspace / "profile" / name).is_dir()
+
+
+def test_window_overrun_recorded_explicitly():
+    """WP9309-D12: an attempt that exceeds its (uncapped) wall cap records the
+    overrun explicitly instead of hiding it."""
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = next(c for c in schedule if c["lane"] == "development")
+    import tempfile as _tf
+    tmp = Path(_tf.mkdtemp())
+    log = runner.AttemptLog(tmp / "attempts.jsonl")
+
+    def slow(fn, t):
+        time.sleep(t + 0.12)
+        return fn()
+
+    deps = runner.ExecuteDeps(
+        server=FakeServer(),
+        make_client=lambda model_id, context: ScriptedClient(),
+        make_cfg=lambda model_id, context: SimpleNamespace(),
+        run_dev_task=lambda item, suite, client, cfg, workdir, meta:
+            {"passed": True},
+        clock=time.monotonic,
+        wall_timeout_s=0.05,
+        run_with_timeout=slow)
+    runner.execute_cell(cell, manifest=manifest, deps=deps, log=log,
+                        events=[], lh7_corpus={"tasks": []}, config={},
+                        instance=tmp / "inst", bwrap_enabled=False,
+                        deadline=1e9)
+    receipts, _ = runner.read_jsonl(tmp / "attempts.jsonl")
+    assert "window-overrun" in receipts[0]["missing_flags"]
+    assert receipts[0]["window_overrun_s"] > 0
+
+
+# ----- D13: exact endpoint allowlist, redirects, env denylist ----- #
+
+def test_guarded_http_exact_path_allowlist():
+    """WP9309-D13: exact normalized path allowlist — the /api/v1-extra-style
+    prefix bypass is closed."""
+    guarded = runner.GuardedHTTP(ENDPOINT)
+    assert guarded.allows("http://127.0.0.1:11434/api/v1/health")
+    assert not guarded.allows("http://127.0.0.1:11434/api/v1-extra")
+    assert not guarded.allows("http://127.0.0.1:11434/api/v1/healthX")
+    assert not guarded.allows("http://127.0.0.1:11434/v1/chat/completions")
+    assert not guarded.allows("http://127.0.0.1:11434/")
+    assert not guarded.allows("http://localhost:11434/api/v1/health")
+    assert not guarded.allows("http://127.0.0.1:11435/api/v1/health")
+
+
+def test_guarded_http_redirect_handler_refuses_external_targets():
+    """WP9309-D13: redirects are validated; a non-allowlisted target is
+    refused instead of followed."""
+    guarded = runner.GuardedHTTP(ENDPOINT)
+    handler = runner._StrictRedirectHandler(guarded)
+    req = urllib.request.Request("http://127.0.0.1:11434/api/v1/health")
+    with pytest.raises(runner.ForbiddenTrafficError):
+        handler.redirect_request(req, None, 302, "Found", {},
+                                 "http://evil.example/redirected")
+    with pytest.raises(runner.ForbiddenTrafficError):
+        handler.redirect_request(req, None, 302, "Found", {},
+                                 "http://127.0.0.1:11434/api/v1-extra")
+    # an allowlisted redirect target passes through to the default handler
+    new_req = handler.redirect_request(
+        req, None, 302, "Found", {},
+        "http://127.0.0.1:11434/api/v1/models")
+    assert new_req is not None
+    assert new_req.full_url == "http://127.0.0.1:11434/api/v1/models"
+
+
+def test_env_isolation_detects_and_strips_comparator_vars(tmp_path):
+    """WP9309-D13: personal OPENCODE_*/OPENCHAMBER_* variables are detected
+    by the isolation check and stripped by live isolation."""
+    saved = _save_isolation_env()
+    try:
+        os.environ["OPENCODE_CONFIG"] = "/home/dave/.config/opencode.json"
+        os.environ["OPENCODE_PASSWORD"] = "secret"
+        os.environ["OPENCHAMBER_RUNTIME"] = "desktop"
+        problems = runner.check_env_isolation(dict(os.environ))
+        assert any("OPENCODE_CONFIG" in p for p in problems)
+        assert any("OPENCHAMBER_RUNTIME" in p for p in problems)
+        runner.isolate_environment(tmp_path / "iso2")
+        assert "OPENCODE_CONFIG" not in os.environ
+        assert "OPENCODE_PASSWORD" not in os.environ
+        assert "OPENCHAMBER_RUNTIME" not in os.environ
+    finally:
+        _restore_isolation_env(saved)
+
+
+# ----- D14: config example + docs parity ----- #
+
+def test_config_example_parses_and_matches_schema():
+    """WP9309-D14: the config example is valid TOML with the full schema the
+    runner expects."""
+    with open(HERE / "config.example.toml", "rb") as handle:
+        cfg = tomllib.load(handle)
+    assert cfg["server"]["endpoint"].startswith("http://127.0.0.1:")
+    for key in ("backend", "args", "template", "sampling", "reasoning",
+                "tools", "effective_context"):
+        assert key in cfg["server"]
+    for key in ("wheel_path", "wheel_sha256", "source_repo_root"):
+        assert key in cfg["candidate"]
+    assert "source_repo_roots" in cfg["paths"]
+    assert cfg["comparators"]["known_paths"]["opencode"].endswith(
+        "opencode-cli")
+    profile = cfg["comparators"]["profiles"]["opencode"]
+    for key in opencode_adapter.PROFILE_REQUIRED_KEYS:
+        assert key in profile, key
+    assert profile["disable_external_providers"] is True
+    assert profile["personal_config"] is False
+    assert profile["local_only"] is True
+    assert cfg["sandbox"]["bwrap_enabled"] is True
+    # environments section present (all examples commented out by default)
+    assert "environments" in cfg
+
+
+def test_docs_report_repair2_counts_and_status():
+    """WP9309-D14: EN/ES docs carry the corrected counts/status/commit."""
+    en = (REPO_ROOT / "docs" / "WP9309_LOCAL_BENCHMARKS.md").read_text(
+        encoding="utf-8")
+    es = (REPO_ROOT / "docs" / "es" / "WP9309_LOCAL_BENCHMARKS.md").read_text(
+        encoding="utf-8")
+    for doc in (en, es):
+        assert "2,928" in doc          # final minimum
+        assert "3,648" in doc          # optional v0.9.5
+        assert "2,208" in doc          # core
+        assert "BLOCKED" in doc        # G6c stays blocked
+        assert "wp-9309-r2" in doc     # current branch
+        assert "02686081" in doc       # base commit
+        assert "74febb6311053b4dbd59a362585cf98a6f7fda5f" not in doc
+    # the stale "full matrix = 2,208" claim is gone
+    assert "the full 2,208-cell matrix" not in en
+
+
+# ----- D16: preflight/final separation + human review import ----- #
+
+def test_final_readiness_gate_lists_required_missing():
+    """WP9309-D16: the final gate is BLOCKED with explicit missing inputs."""
+    gate = runner.final_readiness_gate(
+        candidate={"wheel_sha256": None, "missing_flags":
+                   ["candidate imports from the repository source tree"],
+                   "editable": True, "resolves_to_repo_tree": True,
+                   "import_path": str(REPO_ROOT) + "/pedacito/__init__.py",
+                   "sys_prefix": "/v", "source_roots": [str(REPO_ROOT)]},
+        models={"4B": {"weight_hash_status": "unavailable"}},
+        server={"endpoint": ENDPOINT},
+        arms={"lh7": ["candidate", "baseline_v092", "opencode"]},
+        comparator_verification={},
+        bwrap_ok=False,
+        environment_specs={"baseline_v092": {"verified": False,
+                                             "issues": ["bare path"]}})
+    assert gate["status"] == "BLOCKED"
+    joined = " ".join(gate["missing"])
+    assert "candidate" in joined
+    assert "weights" in joined
+    assert "baseline_v092" in joined
+    assert "comparator opencode" in joined
+    assert "bwrap" in joined
+    assert "product gap" in joined
+
+
+def test_human_review_document_validation():
+    """WP9309-D16: independent review evidence validates; self-certification,
+    missing evidence and unknown cells are rejected."""
+    good = {
+        "schema_version": 1, "review_kind": "lh7-human-intent",
+        "reviewer": {"id": "independent-reviewer", "independent": True},
+        "entries": [{
+            "cell_id": "cell-1", "task_key": "lh7:LH7-01",
+            "resolution": "pass",
+            "evidence": {"file": "/evidence/x.json",
+                         "file_sha256": "a" * 64, "notes": "checked"},
+            "reviewed_utc": "2026-01-01T00:00:00Z"}],
+    }
+    review_map, issues = runner.validate_human_review_document(good)
+    assert issues == []
+    assert review_map == {"cell-1": "pass"}
+    # self-certifying reviewer rejected
+    self_cert = copy.deepcopy(good)
+    self_cert["reviewer"]["independent"] = False
+    _, issues = runner.validate_human_review_document(self_cert)
+    assert any("independent" in i for i in issues)
+    # pass without evidence rejected (never auto-pass)
+    no_evidence = copy.deepcopy(good)
+    no_evidence["entries"][0]["evidence"] = {"notes": "trust me"}
+    _, issues = runner.validate_human_review_document(no_evidence)
+    assert any("evidence" in i for i in issues)
+    # unknown cell rejected
+    unknown = copy.deepcopy(good)
+    unknown["entries"][0]["cell_id"] = "not-scheduled"
+    _, issues = runner.validate_human_review_document(
+        unknown, scheduled_cell_ids={"cell-1"})
+    assert any("not in frozen schedule" in i for i in issues)
+
+
+def test_report_applies_human_review_only_with_independent_evidence(
+        tmp_path):
+    """WP9309-D16: a pending LH7 root becomes verified ONLY with validated
+    independent review evidence; without it, pending stays pending."""
+    manifest, schedule, _ = _synthetic_manifest()
+    lh7_cell = next(c for c in schedule if c["lane"] == "lh7"
+                    and c["arm"] == "candidate")
+    out = tmp_path / "out"
+    out.mkdir(parents=True)
+    runner.atomic_write_json(out / "manifest.json", manifest)
+    runner.atomic_write_json(out / "schedule.json",
+                             {"seed": runner.SEED, "cells": schedule})
+    receipt = _final_receipt(
+        lh7_cell, manifest, passed=True,
+        grading={"passed": True, "pending_human_review": True,
+                 "verified": False})
+    with open(out / "attempts.jsonl", "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(receipt, sort_keys=True) + "\n")
+
+    def scorecard_for(args_extra):
+        args = SimpleNamespace(manifest=str(out / "manifest.json"),
+                               out=str(out), v095="", **args_extra)
+        assert runner.cmd_report(args) == 0
+        return json.loads((out / "scorecard.json").read_text())
+
+    sc = scorecard_for({"human_review": ""})
+    cell = next(c for c in sc["cells"] if c["corpus"] == "lh7"
+                and c["arm"] == "candidate"
+                and c["repetition"] == lh7_cell["repetition"])
+    assert cell["roots_verified"] == 0
+    assert cell["pending_human_review"] == 1
+    assert sc["human_review"]["imported"] is False
+
+    review = {
+        "schema_version": 1, "review_kind": "lh7-human-intent",
+        "reviewer": {"id": "independent-reviewer", "independent": True},
+        "entries": [{
+            "cell_id": lh7_cell["cell_id"],
+            "task_key": lh7_cell["task_key"], "resolution": "pass",
+            "evidence": {"file": "/evidence/x.json",
+                         "file_sha256": "a" * 64, "notes": "checked"},
+            "reviewed_utc": "2026-01-01T00:00:00Z"}],
+    }
+    review_path = tmp_path / "review.json"
+    review_path.write_text(json.dumps(review), encoding="utf-8")
+    sc = scorecard_for({"human_review": str(review_path)})
+    cell = next(c for c in sc["cells"] if c["corpus"] == "lh7"
+                and c["arm"] == "candidate"
+                and c["repetition"] == lh7_cell["repetition"])
+    assert cell["roots_verified"] == 1
+    assert sc["human_review"]["imported"] is True
+
+    # an invalid review document fails the report (never silently ignored)
+    bad_review = copy.deepcopy(review)
+    bad_review["reviewer"]["independent"] = False
+    bad_path = tmp_path / "bad-review.json"
+    bad_path.write_text(json.dumps(bad_review), encoding="utf-8")
+    args = SimpleNamespace(manifest=str(out / "manifest.json"),
+                           out=str(out), v095="",
+                           human_review=str(bad_path))
+    assert runner.cmd_report(args) == 2
+
+
+def test_first_useful_bound_declared_method():
+    """WP9309-D08: the bound implements the manifest method — lower = previous
+    call return, upper = request time of the first later call carrying the
+    observation; single-exchange falls back to the final call return."""
+    tracker = runner.FirstUsefulActionTracker({"shop/pricing.py"})
+    client = ScriptedClient(reply="edited shop/pricing.py")
+    tracker.wrap(client)
+    # call 1: initial prompt only
+    client.chat([{"role": "user", "content": "fix tax"}], 100)
+    first_request = tracker.call_times[0]["epoch"]
+    first_return = tracker.call_times[0]["return_epoch"]
+    # call 2: messages grew (the observation rides here)
+    client.chat([{"role": "user", "content": "fix tax"},
+                 {"role": "assistant", "content": "reading"},
+                 {"role": "user", "content": "tool output"}], 100)
+    second_request = tracker.call_times[1]["epoch"]
+    result = tracker.finalize(
+        steps=["1. read shop/pricing.py"], reply="", changed=[])
+    assert result["observed"] is True
+    assert result["epoch_upper"] == second_request
+    assert result["epoch_lower"] == first_return
+    assert "first-useful-bound-approximate" in result["missing_flags"]
+    assert first_request is not None
+
+
+def test_first_useful_bound_single_exchange_fallback():
+    """WP9309-D08: a single exchange has no previous call return — upper is
+    the final call return, lower stays null with a flag."""
+    tracker = runner.FirstUsefulActionTracker({"a.py"})
+    client = ScriptedClient(reply="changed a.py")
+    tracker.wrap(client)
+    client.chat([{"role": "user", "content": "do it"}], 100)
+    result = tracker.finalize(steps=[], reply="I changed a.py", changed=[])
+    assert result["observed"] is True
+    assert result["epoch_upper"] == tracker.call_times[-1]["return_epoch"]
+    assert result["epoch_lower"] is None
+    assert "first-useful-bound-lower-unavailable" in result["missing_flags"]
