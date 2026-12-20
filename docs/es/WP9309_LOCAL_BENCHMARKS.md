@@ -48,9 +48,9 @@ restricciones de preservación y rúbricas de intención humana. Las 30 se
 ejecutan **sin cambios**. El ejecutor registra la brecha frente a los
 requisitos más amplios de v0.9.3 de repositorio-real / lenguajes-diversos /
 migración / greenfield / ambigüedad / UI / escala / ejecución-larga; los
-fixtures supplementarios deben solicitarse por separado a través de un custodio
+fixtures complementarios deben solicitarse por separado a través de un custodio
 confiable. El corpus nunca se redefine en silencio y los **holdouts
-competitivos v0.9.8 nunca se acceden**.
+competitivos v0.9.8 nunca se accede**.
 
 ### Separación protegida (LH7)
 
@@ -216,7 +216,7 @@ Las 8 tareas `benchmark_build` usan la **ruta real de generación de scaffold**
 (`benchmarks.run_benchmark` con `generator=None`, es decir
 `pedacito.scaffold.run_new` con `apply=True`). **Nunca** se sustituye un
 generador sintético por una fila puntuada. Una raíz de construcción se verifica
-solo cuando la generación tuvo éxito **y** pasan los suites congelados de
+solo cuando la generación tuvo éxito **y** pasan las suites congeladas de
 pruebas del modelo y la rúbrica oculta (holdout). Se retienen el digest del
 proyecto generado y los resultados independientes.
 
@@ -310,7 +310,7 @@ Reglas impuestas por el ejecutor y afirmadas por pruebas:
 - **cero resoluciones es explícito** (`zero_solves: true`); las ratios por
   resolución indefinidas son `null`;
 - **ni una fila faltante, un comparador no disponible, una revisión humana sin
-  terminar ni una wheel solo de desarrollo gana una passada de cualificación**;
+  terminar ni una wheel solo de desarrollo gana una pasada de cualificación**;
   las raíces bloqueadas nunca son pass;
 - las raíces LH7 con passes automáticos pero **revisión de intención humana
   pendiente** se registran como pendientes, no verificadas;
@@ -349,7 +349,7 @@ como tal, nunca fingido:
   ejecutaron **0 observaciones holdout de LH7**; el **candidate final
   congelado**, la **cohort humana R13**, **hardware mayor (Apple Silicon /
   multi-GPU genuino)**, **un comparador externo compatible** y el **corpus
-  protegido ampliado** están todos ausentes. No se reclama ninguna passada de
+  protegido ampliado** están todos ausentes. No se reclama ninguna pasada de
   cualificación.
 - **Cohort humana R13:** ≥10 nuevos usuarios independientes, objetivo ≥9/10
   completando en 300 s en caliente (frío y LAN por separado). Los benchmarks
@@ -408,7 +408,7 @@ verificada, los brazos de base bloqueados/no configurados nunca se puntúan como
 resultados del candidate, y ningún agregado esconde una regresión de modelo
 pequeño ni un fallo de integridad. La cualificación completa de G6c sigue
 BLOCKED donde falta la evidencia requerida, y esta herramienta recibe solo un
-veredicto de implementación — **no** aut-certificación de cualificación de
+veredicto de implementación — **no** autocertificación de cualificación de
 benchmark.
 
 ---
@@ -423,8 +423,13 @@ ha ejecutado.
 | Ventana (commit) | Resultado | Notas |
 |---|---|---|
 | `devcal-05b10cb2` | **bloqueada** | El execute en vivo se bloqueó en la carga del modelo (pre-fix). |
-| `devcal-8d9b195a` | **parcial** — 5 medidas, 4 crashes pre-fix | Las celdas eval_fixture crashearon en una fila `steps` entera (sin recibo); se corrigió después. |
+| `devcal-8d9b195a` | **parcial** — 5 medidas, 4 crashes pre-fix | Las celdas eval_fixture fallaron en una fila `steps` entera (sin recibo); se corrigió después. |
 | `devcal-483c81a3` | **parcial** — 30 medidas (19 pass / 11 fail), 738 sin ejecutar | Solo el carril de desarrollo; LH7 no se ejecutó; la ventana se detuvo antes de completarse. |
+
+> Un cuarto directorio, `devcal-604591eb`, contiene solo artefactos de
+> freeze/preflight (sin `attempts.jsonl`, sin scorecard;
+> `inference_performed: false`): nunca ejecutó una celda y no aporta ninguna
+> medición.
 
 Después de `483c81a3` una aceptación independiente devolvió FAIL (5 defectos
 bloqueantes + 5 recomendados). Esos se corrigieron en la pasada de reparación
@@ -434,5 +439,5 @@ stripping de entorno en vivo, identidad PCI de hardware, tope de reloj de pared,
 mapeo de bandas de nivel y verificación cruzada de freeze), cada una con
 pruebas de regresión offline. **No se ha ejecutado ninguna matriz en vivo desde
 esas correcciones**; la siguiente ventana acotada debe ser re-autorizada por el
-coordinador. Ninguna de estas ventanas constituye una passada de cualificación
+coordinador. Ninguna de estas ventanas constituye una pasada de cualificación
 de G6c.

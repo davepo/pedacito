@@ -1869,12 +1869,12 @@ local application and independent local verification.
 | Key | Type | Default | Allowed values | What it does |
 |---|---|---|---|---|
 | `hybrid_rescue_policy` | string | `"local_preferred"` | `"local_only"`, `"local_preferred"`, `"balanced"`, `"quality_first"`, `"custom"` | Rescue routing policy. `local_only` never permits hosted consultation; `custom` requires an explicit non-empty `hybrid_rescue_allowed_providers` list. |
-| `hybrid_rescue_max_cost_usd` | number | `2.0` | a number ≥ 0 | Maximum USD cost one scoped rescue may reserve. |
+| `hybrid_rescue_max_cost_usd` | number | `2.0` | a number strictly greater than 0 | Maximum USD cost one scoped rescue may reserve. `RescuePolicy` rejects a bound of 0 or less with `max_cost_bound_must_be_positive`; a configured 0 is coerced to 0.0 and then refused. |
 | `hybrid_rescue_allowed_providers` | list of strings | `[]` | explicit provider names | Provider allow-list for rescue egress. Globs and wildcards are refused; when nothing is configured the outbound policy fails closed instead of falling back to `*`. |
 | `hybrid_rescue_allowed_categories` | list of strings | `["file_content", "history", "logs", "tool_output", "summary", "public"]` | data categories | Categories of data a rescue preview may carry out. |
-| `hybrid_rescue_max_sensitivity` | string | `"internal"` | `"public"` < `"internal"` < `"private"` < `"confidential"` < `"secret"` | Ceiling on the sensitivity of data a rescue may carry; anything above the ceiling is withheld. |
+| `hybrid_rescue_max_sensitivity` | string | `"internal"` | `"public"` < `"internal"` < `"private"` < `"confidential"` < `"secret"`, or `"unknown"` | Ceiling on the sensitivity of data a rescue may carry: a label is carried only when its rank does not exceed the ceiling (`public`=0 … `secret`=4). `unknown` is accepted and ranked 100, above every named level: as a ceiling it never withholds on sensitivity grounds, and a label whose sensitivity cannot be determined normalizes to `unknown` and is withheld under any lower ceiling. |
 | `hybrid_rescue_allowed_endpoints` | list of strings | `[]` | explicit endpoint URLs | Endpoint allow-list for rescue egress; configured profile endpoints join it. Wildcards and globs are refused and the policy fails closed — an open wildcard is never a fallback. |
-| `hybrid_rescue_state_path` | string | `""` | a path | Declared state location for the durable scoped-rescue store. State paths are validated for containment: a path outside the workspace or a symlinked state directory/file is refused. |
+| `hybrid_rescue_state_path` | string | `""` | a path | Reserved declaration of the scoped-rescue state location; the runtime does not currently read this key to relocate the store. `rescue_state_dir()` always derives the fixed `<workspace>/.pedacito/rescue/` location and the session state file is `state.json` there, so an out-of-workspace value here is silently ignored. The containment and symlink refusals apply to the explicit programmatic `state_path` argument of `rescue_session_from_cfg()`, not to this config key. |
 
 ## Economy routing and the offline economy benchmark (WP-9306)
 

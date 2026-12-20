@@ -1838,7 +1838,7 @@ es un flujo de trabajo separado y sujeto a consentimiento: la ausencia o
 
 | Clave | Tipo | Por defecto | Valores permitidos | Qué hace |
 |---|---|---|---|---|
-| `model_policy_mode` | string | `""` | `""`, `"economy"`, `"balanced"`, `"performance"`, `"fixed_model"`, `"hybrid"`, `"custom"` | Selecciona la política de rutas WP-9618. `""` conserva la clasificación de precios WP-9618 legada; cualquier otro modo se enruta a través del resolvedor. `economy` es la puerta de entrada opt-in del enrutado económico: un anclaje explícito siempre gana sobre la comparación económica y un conflicto falla cerrado. Cada modo sigue obedeciendo `local_only`, concesiones, privacidad, plazos y techos de gasto. |
+| `model_policy_mode` | string | `""` | `""`, `"economy"`, `"balanced"`, `"performance"`, `"fixed_model"`, `"hybrid"`, `"custom"` | Selecciona la política de rutas WP-9618. `""` conserva la clasificación de precios WP-9618 legada; cualquier otro modo se enruta a través del resolvedor. `economy` es la puerta de entrada opt-in del [enrutado económico](#enrutado-económico-y-el-benchmark-económico-sin-conexión-wp-9306): un anclaje explícito siempre gana sobre la comparación económica y un conflicto falla cerrado. Cada modo sigue obedeciendo `local_only`, concesiones, privacidad, plazos y techos de gasto. |
 | `model_policy_pin` | string | `""` | un anclaje de modelo o referencia de perfil | Anclaje de modelo fijo o referencia de perfil; `fixed_model` lo requiere. Ancla modelo Y endpoint a través de reintentos, delegación y compactación, y gana sobre la clasificación de modos. |
 | `model_policy_override` | string | `""` | una referencia de perfil/modelo | Referencia de anulación manual: gana sobre la clasificación de modos, nunca sobre las invariantes duras. |
 | `model_policy_rules` | lista de tablas | `[]` | reglas ordenadas | Reglas ordenadas de modo personalizado (el gancho WP-9621): `[{"when": {...}, "profile": "name", "name": "label"}]`; la última regla satisfecha gana. Cada regla necesita un mapeo `when`. |
@@ -1861,9 +1861,137 @@ a la aplicación local y la verificación local independiente.
 | Clave | Tipo | Por defecto | Valores permitidos | Qué hace |
 |---|---|---|---|---|
 | `hybrid_rescue_policy` | string | `"local_preferred"` | `"local_only"`, `"local_preferred"`, `"balanced"`, `"quality_first"`, `"custom"` | Política de enrutado de rescate. `local_only` nunca permite consulta alojada; `custom` requiere una lista explícita no vacía de `hybrid_rescue_allowed_providers`. |
-| `hybrid_rescue_max_cost_usd` | number | `2.0` | un número ≥ 0 | Costo máximo en USD que un rescate acotado puede reservar. |
+| `hybrid_rescue_max_cost_usd` | number | `2.0` | un número estrictamente mayor que 0 | Costo máximo en USD que un rescate acotado puede reservar. `RescuePolicy` rechaza un techo de 0 o menor con `max_cost_bound_must_be_positive`; un 0 configurado se convierte a 0.0 y luego se rechaza. |
 | `hybrid_rescue_allowed_providers` | lista de strings | `[]` | nombres explícitos de proveedor | Lista permitida de proveedores para la salida de rescate. Los globs y comodines se rechazan; cuando no hay nada configurado, la política saliente falla cerrado en vez de retroceder a `*`. |
 | `hybrid_rescue_allowed_categories` | lista de strings | `["file_content", "history", "logs", "tool_output", "summary", "public"]` | categorías de datos | Categorías de datos que una previsualización de rescate puede llevar hacia fuera. |
-| `hybrid_rescue_max_sensitivity` | string | `"internal"` | `"public"` < `"internal"` < `"private"` < `"confidential"` < `"secret"` | Techo de sensibilidad de los datos que un rescate puede llevar; todo lo que supere el techo se retiene. |
+| `hybrid_rescue_max_sensitivity` | string | `"internal"` | `"public"` < `"internal"` < `"private"` < `"confidential"` < `"secret"`, o `"unknown"` | Techo de sensibilidad de los datos que un rescate puede llevar: una etiqueta se lleva solo cuando su rango no supera el techo (`public`=0 … `secret`=4). `unknown` se acepta y se clasifica en 100, por encima de todo nivel nombrado: como techo nunca retiene por sensibilidad, y una etiqueta cuya sensibilidad no se puede determinar se normaliza a `unknown` y se retiene bajo cualquier techo menor. |
 | `hybrid_rescue_allowed_endpoints` | lista de strings | `[]` | URLs explícitas de endpoint | Lista permitida de endpoints para la salida de rescate; los endpoints de perfiles configurados se unen a ella. Los comodines y globs se rechazan y la política falla cerrado — un comodín abierto nunca es retroceso. |
-| `hybrid_rescue_state_path` | string | `""` | una ruta | Ubicación de estado declarada para el almacén durable de rescate acotado. Las rutas de estado se validan por contención: una ruta fuera del espacio de trabajo o un directorio/archivo de estado mediante enlace simbólico se rechaza. |
+| `hybrid_rescue_state_path` | string | `""` | una ruta | Declaración reservada de la ubicación del estado de rescate acotado; el ejecutor no lee actualmente esta clave para reubicar el almacén. `rescue_state_dir()` siempre deriva la ubicación fija `<workspace>/.pedacito/rescue/` y el archivo de estado de la sesión es `state.json` allí, por lo que un valor fuera del espacio de trabajo aquí se ignora en silencio. Los rechazos por contención y por enlace simbólico se aplican al argumento programático explícito `state_path` de `rescue_session_from_cfg()`, no a esta clave de configuración. |
+
+## Enrutado económico y el benchmark económico sin conexión (WP-9306)
+
+Pedacito puede acotar lo que una ejecución optimizada por economía puede gastar
+en trabajo, e incluye un comparador de preparación para benchmark sin conexión
+para evaluarlo. Ambos son estrictamente **opt-in**: con la configuración
+predeterminada no cambia nada.
+
+### Activarlo
+
+El enrutado alojado económico se activa solo cuando el modo de política de
+modelos se define explícitamente como `economy` (`model_policy_mode = "economy"`
+en el perfil, o el ajuste programático equivalente). Cualquier otro modo conserva
+la clasificación de precios WP-9618 legada sin cambios. Un anclaje explícito de
+modelo siempre gana sobre la comparación económica, y un conflicto falla cerrado.
+
+Los ajustes de economía validados (una tabla opcional `[profiles.NAME.economy]`,
+o `cfg.economy_settings` programático) controlan los límites:
+
+| Ajuste | Significado |
+|---|---|
+| `enabled` | Debe ser true para que se ejecute la clasificación económica. |
+| `max_attempts` | Horizonte de intentos por proveedor para el árbol de decisión acotado. |
+| `max_escalations` | Escaladas permitidas por tarea raíz. |
+| `min_completion_rate` | Piso de calidad; nunca lo baja el enrutado económico. |
+| `max_liability_usd` | Responsabilidad máxima que la comparación puede reservar. |
+| `restriction_ids` | Identificadores de restricción que aplican a la ruta. |
+
+`cost_optimization = "off"` desactiva explícitamente el comportamiento de
+optimización WP-9306 incluso en modo economy. El enrutado económico nunca mueve,
+omite, rebobina ni desactiva una etapa de traspaso WP-9621, nunca introduce un
+salto alojado desde una ruta solo-local o con restricciones de privacidad, y
+nunca reclama ahorros financieros a partir de sus contadores: los contadores
+expuestos (solicitudes por proveedor, bytes de lectura duplicados, bytes de
+salida de herramientas, llamadas del planificador, reintentos, uso de
+razonamiento, fan-out) son solo observaciones objetivas.
+
+### Reducciones de ejecución (lo que aplican los límites)
+
+Con la economía activada, se impone un estado de ejecución con alcance de raíz
+antes de generar trabajo o enviar solicitudes:
+
+- intentos por proveedor (incluidos reintentos, planificación y verificación),
+  llamadas de herramientas, llamadas idénticas repetidas, límites de
+  razonamiento/salida, escaladas permitidas, cantidad de hijos y fan-out
+  concurrente;
+- los descendientes, los reintentos programados y las fases de campaña heredan
+  las mismas asignaciones de la raíz -- nunca pueden adquirir un presupuesto
+  nuevo por accidente, y la identidad de la raíz sobrevive a
+  reconexión/reinicio;
+- determinista primero: las tareas simples resolubles usan las herramientas
+  existentes `find`/`outline`/`diagnose`/búsqueda de símbolos/prueba
+  dirigida/guarda de edición, sin planificador pago ni fan-out extra;
+- deduplicación de lectura acotada y compartida entre las dos rutas de lectura
+  (las repeticiones sin cambios devuelven una referencia compacta mientras la
+  fuente está en contexto; el texto real se restaura tras la compactación o la
+  invalidación; la autorización se vuelve a comprobar antes de reutilizar);
+- límites de salida que mantienen las aserciones fallidas, los identificadores
+  de prueba, los estados y los rangos de fuente en el stub compacto (los
+  registros sobredimensionados quedan en el almacén autorizado
+  `.pedacito/scratch/`); un fallo truncado nunca se convierte en éxito;
+- escalada solo ante una comprobación fallida concreta, evidencia insuficiente
+  o falta de progreso repetida acotada, llevando un registro redactado de los
+  cambios intentados, las comprobaciones fallidas, los rangos de fuente, los
+  hechos sin resolver y los límites restantes.
+
+Las aprobaciones, el sandboxing, la verificación, el veredicto de finalización
+y las salvaguardas de efecto se conservan sin cambios.
+
+### Preparación para benchmark sin conexión: `pdc bench economy`
+
+`pedacito bench economy` ejecuta el comparador de benchmark económico WP-9306
+sin conexión. Sale por una ruta sin modelo antes de cualquier ejecución normal
+de bench: sin servidor de modelos, sin ejecución alojada en vivo, sin sonda
+paga. Congela el manifiesto reproducible de fixtures representativos (>=30
+tareas representativas distintas entre los tipos de trabajo
+investigación/parche/migración/pruebas/archivos-múltiples/greenfield/
+ambiguo/repo-grande/interrupción/UI, longitudes cortas/largas y modos
+interactivo/en segundo plano), una programación emparejada con semilla (>=3
+repeticiones, regímenes frío y caliente medidos por separado), y ejercita cada
+brazo de condición con recibos simulados deterministas:
+
+1. valores predeterminados archivados v0.9.2 (explícitamente etiquetados como
+   **ejecución histórica no disponible** cuando falta la identidad exacta de la
+   base archivada),
+2. base de modelo fijo (la base de adopción preregistrada),
+3. modelo fijo + optimización universal,
+4. modelo fijo + optimización específica por proveedor,
+5. candidate con economía desactivada,
+6. candidate con economía activada,
+7. asistido por local/híbrido (etiquetado por separado, nunca en comparadores
+   solo-alojados).
+
+Los fixtures competitivos no vistos quedan reservados para v0.9.8 y nunca se
+ejecutan.
+
+El informe (`wp9306.report.v1`, legible más JSON de precisión completa) cubre la
+métrica principal -- el gasto medido total a través de todos los intentos
+facturables (planificación, coordinadores, hijos, reparaciones, intentos
+fallidos, cancelaciones, almacenamiento de caché, reconstrucción y verificación)
+dividido entre las pruebas de raíz exitosas verificadas independientemente --
+además de las tasas de verificación al primer intento y finales, los rescues
+manuales, las regresiones de seguridad, el tiempo transcurrido p50/p95, las
+solicitudes, los tokens por componente, las lecturas/escrituras de caché, los
+cambios de ruta, los reintentos, el gasto real frente al proyectado, la
+cobertura de recibos y la incertidumbre. Cero resoluciones verificadas es
+inviable; el gasto desconocido, las pruebas no emparejadas, los graduadores
+faltantes, la calibración obsoleta o la evidencia insuficiente hacen que la
+clasificación sea inconclusa.
+
+### Adopción y limitaciones
+
+La adopción solo se establece mediante resultados **medidos, emparejados y
+solo-alojados**: al menos 20% menos costo medido por raíz verificada frente a
+la base preregistrada, sin menor éxito final ni al primer intento, sin rescues
+adicionales, sin regresión de seguridad y como máximo 10% de lentitud p95. Cada
+comparador y estrato se informa por separado.
+
+Limitaciones, dicha claramente:
+
+- los resultados simulados **siempre** producen `adoption_eligible = false`,
+  incluso cuando los valores sintéticos satisfacen todos los umbrales, y las
+  etiquetas de brazo simuladas nunca pueden establecer resultados históricos;
+- los contadores y los ahorros proyectados son observaciones, no liquidación
+  financiera;
+- no hay interruptor de ejecución en vivo en este paquete: las comparaciones
+  alojadas en vivo siguen sin ejecutarse pendientes de una autorización
+  explícita para proveedores, datos, duración y un tope duro.

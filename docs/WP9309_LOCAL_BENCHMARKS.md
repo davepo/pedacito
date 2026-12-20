@@ -378,6 +378,10 @@ qualification evidence. The full 2,208-cell matrix has not run.
 | `devcal-8d9b195a` | **partial** — 5 measured, 4 pre-fix crashes | eval_fixture cells crashed on an int `steps` row (no receipt); fixed afterward. |
 | `devcal-483c81a3` | **partial** — 30 measured (19 pass / 11 fail), 738 unexecuted | Development lane only; LH7 not executed; window stopped before completion. |
 
+> A fourth directory, `devcal-604591eb`, holds freeze/preflight artifacts only
+> (no `attempts.jsonl`, no scorecard; `inference_performed: false`): it never
+> executed a cell and contributes no measurement.
+
 After `483c81a3` an independent acceptance returned FAIL (5 blocking + 5
 recommended defects). Those were fixed in the current repair pass (arm dispatch,
 LH7 git baseline, pre-scoring receipt validation, scorecard aggregation,
