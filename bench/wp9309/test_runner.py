@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -1115,6 +1117,8 @@ def test_run_build_task_uses_real_scaffold_path(monkeypatch, tmp_path):
                                    tmp_path, {"attempt_id": "att-1"})
     assert seen["generator"] is None  # never a synthetic generator for scored rows
     assert seen["benchmark_id"] == "rpn_expression_calc"
+    # generation is pinned inside the per-attempt workspace
+    assert seen["base_dir"] == str(tmp_path / "benchmarks")
     assert seen["model_timeout"] == runner.WALL_CLOCK_TIMEOUT_S
     assert seen["holdout_timeout"] == runner.GRADER_TIMEOUT_S
     assert result["passed"] is True
@@ -1182,6 +1186,160 @@ def test_build_real_path_integration_with_synthetic_client(tmp_path):
         and result.rubric.ok,
     }
     assert mapped["passed"] is False
+
+
+# --------------------------------------------------------------------------- #
+# Live execute-path contracts (regressions for the clock/isolation bugs)
+# --------------------------------------------------------------------------- #
+
+ISOLATION_ENV_KEYS = ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
+                      "XDG_DATA_HOME", "XDG_CACHE_HOME")
+
+
+def _save_isolation_env() -> dict:
+    return {k: os.environ.get(k) for k in ISOLATION_ENV_KEYS}
+
+
+def _restore_isolation_env(saved: dict) -> None:
+    for k, v in saved.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
+def test_execute_deps_default_clock_is_callable():
+    """Regression: field(default_factory=time.monotonic) stored a float and
+    deps.clock() raised TypeError on the live execute path (window cap)."""
+    deps = runner.ExecuteDeps()
+    assert callable(deps.clock)
+    first = deps.clock()
+    second = deps.clock()
+    assert isinstance(first, float)
+    assert second >= first
+
+
+def test_execute_lane_with_default_clock_completes(tmp_path):
+    """The live-like contract: execute_lane with the DEFAULT clock (no fake
+    injection) must compute the window deadline and complete the lane."""
+    manifest, schedule, errors = _synthetic_manifest()
+    assert errors == []
+    out = tmp_path / "out"
+    calls = {"dev": 0, "build": 0}
+
+    def run_dev(item, suite, client, cfg, workdir, meta):
+        calls["dev"] += 1
+        return {"passed": True}
+
+    def run_build(item, client, cfg, workdir, meta):
+        calls["build"] += 1
+        return {"passed": True, "generation_ok": True, "model_tests_ok": True,
+                "rubric_ok": True, "repair_rounds": 0, "duration": 1.0,
+                "generation_error": "", "deliverables": []}
+
+    deps = runner.ExecuteDeps(
+        server=FakeServer(),
+        make_client=lambda model_id, context: ScriptedClient(),
+        make_cfg=lambda model_id, context: SimpleNamespace(),
+        run_dev_task=run_dev,
+        run_lh7_task=lambda task, client, cfg, workdir, meta: {
+            "replies": "x", "steps": [], "changed": [], "turns": 1},
+        run_build_task=run_build,
+        # clock intentionally omitted: the default time.monotonic is used
+    )
+    summary = runner.execute_lane(manifest=manifest, schedule=schedule,
+                                  lane="development", window_seconds=100000.0,
+                                  resume=False, out=out,
+                                  lh7_corpus={"tasks": []}, config={},
+                                  deps=deps, instance=tmp_path / "inst")
+    expected = sum(1 for c in schedule if c["lane"] == "development")
+    builds = sum(1 for c in schedule
+                 if c["lane"] == "development"
+                 and c["task_key"].startswith("benchmark_build:"))
+    assert summary["measured"] == expected
+    # fixture tasks go through run_dev_task, builds through run_build_task
+    assert calls["dev"] == expected - builds
+    assert calls["build"] == builds
+    assert summary["stop_reason"] is None
+
+
+def test_build_live_deps_smoke_no_inference():
+    """Live-deps smoke without inference: the full deps contract is callable
+    and no environment is mutated when no instance is given."""
+    manifest, _, errors = _synthetic_manifest()
+    assert errors == []
+    env_before = dict(os.environ)
+    deps = runner.build_live_deps(manifest, {},
+                                  runner.LemonadeServer(ENDPOINT))
+    assert os.environ == env_before  # no instance -> no env mutation
+    for attr in ("make_client", "make_cfg", "run_dev_task", "run_build_task",
+                 "run_lh7_task", "sampler", "clock"):
+        assert callable(getattr(deps, attr)), attr
+    assert isinstance(deps.clock(), float)
+    assert deps.server is not None
+
+
+def test_build_live_deps_isolates_env_when_instance_given(tmp_path):
+    saved = _save_isolation_env()
+    try:
+        manifest, _, _ = _synthetic_manifest()
+        instance = tmp_path / "live-instance"
+        deps = runner.build_live_deps(manifest, {},
+                                      runner.LemonadeServer(ENDPOINT),
+                                      instance=instance)
+        assert os.environ["HOME"] == str(instance / "home")
+        assert os.environ["XDG_CONFIG_HOME"] == str(instance / "config")
+        assert os.environ["XDG_STATE_HOME"] == str(instance / "state")
+        assert os.environ["XDG_DATA_HOME"] == str(instance / "data")
+        assert os.environ["XDG_CACHE_HOME"] == str(instance / "cache")
+        for name in ("home", "config", "state", "data", "cache"):
+            assert (instance / name).is_dir()
+        assert callable(deps.clock)
+        assert isinstance(deps.clock(), float)
+    finally:
+        _restore_isolation_env(saved)
+
+
+def test_isolate_environment_sets_home_and_xdg(tmp_path):
+    saved = _save_isolation_env()
+    try:
+        instance = tmp_path / "iso"
+        dirs = runner.isolate_environment(instance)
+        assert set(dirs) == {"home", "config", "state", "data", "cache"}
+        assert os.environ["XDG_CONFIG_HOME"] == str(instance / "config")
+        assert os.environ["HOME"] == str(instance / "home")
+        assert (instance / "home").is_dir()
+    finally:
+        _restore_isolation_env(saved)
+
+
+def test_build_live_deps_make_cfg_discovers_profile_subprocess():
+    """Regression for the live config-path bug: pedacito.config freezes
+    USER_CONFIG from XDG_CONFIG_HOME at import time, so isolation must precede
+    the import or the written [profiles.local] is never discovered (and
+    personal config would be reused). Verified in a fresh subprocess — the
+    production-like ordering — offline (config.load performs no inference)."""
+    bench_dir = str(HERE.parent)
+    snippet = (
+        "import sys, tempfile\n"
+        "sys.path.insert(0, %r)\n"
+        "from pathlib import Path\n"
+        "from wp9309 import run as runner\n"
+        "manifest = {'server': {'endpoint': 'http://127.0.0.1:11434'}}\n"
+        "inst = Path(tempfile.mkdtemp(prefix='wp9309-livecfg-'))\n"
+        "deps = runner.build_live_deps(manifest, {}, "
+        "runner.LemonadeServer('http://127.0.0.1:11434'), instance=inst)\n"
+        "import os\n"
+        "assert os.environ['XDG_CONFIG_HOME'] == str(inst / 'config')\n"
+        "cfg = deps.make_cfg('test-model', 8192)\n"
+        "assert getattr(cfg, 'model', None) == 'test-model', cfg\n"
+        "assert getattr(cfg, 'context_tokens', None) == 8192\n"
+        "print('PROFILE_OK')\n" % bench_dir
+    )
+    proc = subprocess.run([sys.executable, "-c", snippet],
+                          capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr[-800:]
+    assert "PROFILE_OK" in proc.stdout
 
 
 # --------------------------------------------------------------------------- #

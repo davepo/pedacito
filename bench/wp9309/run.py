@@ -1432,7 +1432,10 @@ class ExecuteDeps:
     run_dev_task: object = None      # (item, suite, client, cfg, workdir, meta) -> row
     run_build_task: object = None    # (item, client, cfg, workdir, meta) -> row
     run_lh7_task: object = None      # (task, client, cfg, workdir, meta) -> row
-    clock: object = field(default_factory=time.monotonic)
+    # A CALLABLE clock (default time.monotonic). Do not use
+    # field(default_factory=time.monotonic): that stores the float result,
+    # making deps.clock() raise TypeError on the live execute path.
+    clock: object = time.monotonic
     env: dict = field(default_factory=dict)
     sampler: object = None           # optional telemetry sampler
 
@@ -1651,6 +1654,7 @@ def run_build_task(item: dict, client, cfg, workdir: Path, meta: dict) -> dict:
     from pedacito import benchmarks
     result = benchmarks.run_benchmark(
         benchmark_id=item["id"], cfg=cfg, client=client,
+        base_dir=str(Path(workdir) / "benchmarks"),
         config_root=str(workdir), current_root=str(workdir),
         generator=None,
         model_timeout=WALL_CLOCK_TIMEOUT_S,
@@ -1873,7 +1877,9 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                                                model_id, context, cold_warm,
                                                attempt_index, attempt_id,
                                                start_mono, start_epoch,
-                                               "unload-failed")
+                                               "unload-failed",
+                                               elapsed_s=deps.clock()
+                                               - start_mono)
                     return receipt, {"status": "blocked",
                                      "reason": "unload-failed",
                                      "eligible_retry": True}
@@ -1886,7 +1892,9 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                                            model_id, context, cold_warm,
                                            attempt_index, attempt_id,
                                            start_mono, start_epoch,
-                                           "model-load-failed")
+                                           "model-load-failed",
+                                           elapsed_s=deps.clock()
+                                           - start_mono)
                 return receipt, {"status": "blocked",
                                  "reason": "model-load-failed",
                                  "eligible_retry": True}
@@ -1903,7 +1911,8 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                         receipt = _blocked_receipt(
                             cell, manifest, task_key, tier, model_id, context,
                             cold_warm, attempt_index, attempt_id, start_mono,
-                            start_epoch, "warm-model-load-failed")
+                            start_epoch, "warm-model-load-failed",
+                            elapsed_s=deps.clock() - start_mono)
                         return receipt, {"status": "blocked",
                                          "reason": "warm-model-load-failed",
                                          "eligible_retry": True}
@@ -2156,7 +2165,8 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
 def _blocked_receipt(cell: dict, manifest: dict, task_key: str, tier: str,
                      model_id: str, context: int, cold_warm: str,
                      attempt_index: int, attempt_id: str, start_mono: float,
-                     start_epoch: float, reason: str) -> dict:
+                     start_epoch: float, reason: str,
+                     elapsed_s: float = 0.0) -> dict:
     task_digests: dict = {}
     for corpus_name in ("development", "lh7"):
         for item in manifest.get("corpora", {}).get(corpus_name, {}).get("tasks", []):
@@ -2191,13 +2201,9 @@ def _blocked_receipt(cell: dict, manifest: dict, task_key: str, tier: str,
         "finished": False,
         "blocked_reason": reason,
         "timestamps": {"start_epoch": start_epoch, "start_mono": start_mono,
-                       "elapsed_s": round(deps_clock_elapsed(start_mono), 3)},
+                       "elapsed_s": round(elapsed_s, 3)},
         "missing_flags": [reason],
     }
-
-
-def deps_clock_elapsed(start_mono: float) -> float:
-    return time.monotonic() - start_mono
 
 
 def execute_cell(cell: dict, *, manifest: dict, deps: ExecuteDeps,
@@ -2829,6 +2835,13 @@ def cmd_execute(args) -> int:
         (manifest_path.parent / "schedule.json").read_text(encoding="utf-8"))
     schedule = schedule_doc.get("cells", [])
     config = load_config(args.config) if args.config else {}
+    out = Path(args.out) if args.out else manifest_path.parent
+    _require_outside_repo(out)
+    # Isolate HOME/XDG onto a disposable instance BEFORE any pedacito import:
+    # pedacito.config freezes the user-config path from XDG_CONFIG_HOME at
+    # import time, so personal configuration must never be reachable here.
+    live_instance = out / "instance-live"
+    isolate_environment(live_instance)
     errors = validate_frozen_manifest(manifest, schedule)
     if errors:
         print("manifest invalid: " + "; ".join(errors), file=sys.stderr)
@@ -2836,8 +2849,6 @@ def cmd_execute(args) -> int:
     if args.lane not in ("development", "lh7"):
         print("lane must be development or lh7", file=sys.stderr)
         return 2
-    out = Path(args.out) if args.out else manifest_path.parent
-    _require_outside_repo(out)
     lh7_path = (config.get("paths") or {}).get("lh7_corpus") or \
         ((manifest.get("corpora") or {}).get("lh7") or {}).get("source_path")
     lh7_corpus, lh7_errors = import_lh7_corpus(lh7_path) if lh7_path \
@@ -2849,7 +2860,7 @@ def cmd_execute(args) -> int:
     endpoint = (manifest.get("server") or {}).get("endpoint", "")
     server_cfg = (config.get("server") or {})
     server = LemonadeServer(endpoint, server_cfg)
-    deps = build_live_deps(manifest, config, server)
+    deps = build_live_deps(manifest, config, server, instance=live_instance)
     summary = execute_lane(manifest=manifest, schedule=schedule, lane=args.lane,
                            window_seconds=args.window_seconds,
                            resume=bool(args.resume), out=out,
@@ -2859,13 +2870,47 @@ def cmd_execute(args) -> int:
     return 0 if summary.get("stop_reason") is None else 3
 
 
+def isolate_environment(instance: Path) -> dict:
+    """Point HOME/XDG at a disposable instance so no personal configuration
+    is reused (the proven isolated-instance pattern of the historical LH7
+    runner). Must run before the first ``pedacito.config`` import: the user
+    config path resolves from XDG_CONFIG_HOME (or ~/.config) at import time.
+    """
+    dirs: dict[str, Path] = {}
+    for name in ("home", "config", "state", "data", "cache"):
+        directory = Path(instance) / name
+        directory.mkdir(parents=True, exist_ok=True)
+        dirs[name] = directory
+    os.environ["HOME"] = str(dirs["home"])
+    os.environ["XDG_CONFIG_HOME"] = str(dirs["config"])
+    os.environ["XDG_STATE_HOME"] = str(dirs["state"])
+    os.environ["XDG_DATA_HOME"] = str(dirs["data"])
+    os.environ["XDG_CACHE_HOME"] = str(dirs["cache"])
+    return dirs
+
+
 def build_live_deps(manifest: dict, config: dict,
-                    server: LemonadeServer) -> ExecuteDeps:
-    """Live dependencies (loopback only). Used by execute; tests inject fakes."""
+                    server: LemonadeServer,
+                    instance: Path | None = None) -> ExecuteDeps:
+    """Live dependencies (loopback only). Used by execute; tests inject fakes.
+
+    When ``instance`` is given (the production path), HOME/XDG are isolated
+    onto it before any pedacito config is read, so the written local profile
+    is the one discovered and personal configuration is never reused.
+    Without an instance (smoke/tests) no environment is mutated and no
+    inference is performed.
+    """
+    endpoint = (manifest.get("server") or {}).get("endpoint", "")
+    instance_given = instance is not None
+    instance = Path(instance) if instance_given else Path(
+        tempfile.mkdtemp(prefix="wp9309-instance-"))
+    if instance_given:
+        # Isolate BEFORE importing pedacito.config: it freezes USER_CONFIG
+        # from XDG_CONFIG_HOME at import time, so the written [profiles.local]
+        # is only discovered when isolation precedes the import.
+        isolate_environment(instance)
     from pedacito import config as pdc_config
     from pedacito.llm import LLMClient
-    endpoint = (manifest.get("server") or {}).get("endpoint", "")
-    instance = Path(tempfile.mkdtemp(prefix="wp9309-instance-"))
 
     def make_cfg(model_id: str, context: int):
         cfgdir = instance / "config" / "pedacito"
