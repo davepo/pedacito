@@ -111,22 +111,41 @@ class _OpenAICompatMixin:
                 messages, prompt_est)
             if cliff_result is not None and cliff_result.compacted:
                 prompt_est = estimate_messages(messages, self.estimate_tokens)
-            cost_decision = cost_route(
-                self.cfg, role=self._cost_role(),
-                background=bool(getattr(self.cfg, "_background_task", False)),
-                prompt_tokens=prompt_est,
-                is_reasoning_turn=not bool(
+            # WP-9618 Repair 2: enforce + rebind policy WITH real prompt_est
+            # and cumulative spent_usd BEFORE cost_route and BEFORE transport
+            # / payload construction, so cross-endpoint request-time switches
+            # rebind URL/headers/wire model/provider/context/local flags and
+            # never send a target model to the old endpoint with the old key.
+            policy_res = self._enforce_model_policy(
+                expected_input_tokens=prompt_est or None)
+            cost_kw = {
+                "role": self._cost_role(),
+                "background": bool(getattr(self.cfg, "_background_task", False)),
+                "prompt_tokens": prompt_est,
+                "is_reasoning_turn": not bool(
                     getattr(self.cfg, "disable_thinking", False)),
-                cache_status=self.cache_ttl_status(),
-                spent_usd=float(getattr(self, "stats", {}).get("cost", 0.0)
-                                or 0.0))
+                "cache_status": self.cache_ttl_status(),
+                "spent_usd": float(getattr(self, "stats", {}).get("cost", 0.0)
+                                   or 0.0),
+            }
+            if policy_res is not None:
+                cost_kw["policy_res"] = policy_res
+            cost_decision = cost_route(self.cfg, **cost_kw)
             self.last_cost_route = cost_decision
             if cost_decision.disable_thinking is not None \
                     and disable_thinking is None:
                 disable_thinking = cost_decision.disable_thinking
+            if cost_decision is not None and cost_decision.policy_route \
+                    and "|" in cost_decision.policy_route:
+                routed_ep = cost_decision.policy_route.partition("|")[0].rstrip("/")
+                bound_ep = str(getattr(self.cfg, "base_url", "") or "").rstrip("/")
+                if routed_ep and bound_ep and routed_ep != bound_ep:
+                    raise _mp.ModelPolicyError(
+                        f"model policy route endpoint {routed_ep!r} does not "
+                        f"match bound client endpoint {bound_ep!r}")
         except _mp.ModelPolicyError:
-            # WP-9618 Repair 1: a policy denial is a dispatch decision, not a
-            # routing hiccup -- it must reach the caller and stop the request
+            # WP-9618 Repair 1 & 2: a policy denial is a dispatch decision, not
+            # a routing hiccup -- it must reach the caller and stop the request
             # BEFORE any HTTP dispatch, never fall back to an unrouted call.
             raise
         except Exception:

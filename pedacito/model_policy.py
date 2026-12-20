@@ -602,12 +602,21 @@ class CapabilityStore:
 # --------------------------------------------------------------------------
 
 
-def _endpoint_is_local(endpoint: str) -> bool:
+def _endpoint_is_local(endpoint: str, provider: str = "") -> bool:
     try:
         from .config import _endpoint_is_local as _is_local
-        return bool(_is_local(endpoint))
+        return bool(_is_local(endpoint, provider))
     except Exception:
         return False
+
+
+def _normalize_route_ref(ref: str) -> str:
+    """Normalize an ``endpoint|model`` reference by stripping trailing slashes."""
+    text = str(ref or "").strip()
+    if "|" in text:
+        ep, _, model = text.partition("|")
+        return f"{ep.strip().rstrip('/')}|{model.strip()}"
+    return text
 
 
 @dataclass(frozen=True)
@@ -1114,13 +1123,31 @@ def _capability_score(card: CapabilityCard | None) -> float | None:
     return score if known else None
 
 
+def _card_stale_reasons(route: Route,
+                        card: CapabilityCard | None) -> tuple[str, ...]:
+    """Return staleness reasons when ``card`` is invalidated or mismatched
+    against ``route``'s price_version/model_version (or route is flagged stale)."""
+    reasons: list[str] = list(route.capability_stale or ())
+    if card is not None:
+        if card.invalidated:
+            reasons.append(f"capability card invalidated: {card.invalidated}")
+        if route.price_version and card.price_version \
+                and route.price_version != card.price_version:
+            reasons.append("capability card price_version_changed")
+        if route.model_version and card.model_version \
+                and route.model_version != card.model_version:
+            reasons.append("capability card model_version_changed")
+    return tuple(dict.fromkeys(reasons))
+
+
 def _fixed_optimization_hints(pinned: FixedModelPin,
                               store: CapabilityStore | None,
                               task_type: str) -> tuple[str, ...]:
     hints = list(pinned.optimizations)
     if store is not None and _norm(task_type) == "campaign":
         card = store.card_for(pinned.route.endpoint, pinned.route.model)
-        if card is not None and card.value("latency_p50_s") is not None:
+        if card is not None and not _card_stale_reasons(pinned.route, card) \
+                and card.value("latency_p50_s") is not None:
             hints.append("batch_for_latency_tolerant_campaign")
     return tuple(dict.fromkeys(hints))
 
@@ -1342,10 +1369,10 @@ def resolve_route(
                          float | None]] = []
     for idx, r in enumerate(eligible):
         card = store.card_for(r.endpoint, r.model) if store is not None else None
-        # WP-9618 Repair 1: invalidated cards and routes flagged stale never
-        # feed pricing/ranking -- stale/missing fields stay unknown instead of
-        # falling back to superseded card values.
-        if card is not None and (card.invalidated or r.capability_stale):
+        # WP-9618 Repair 2: check invalidated, route.capability_stale AND
+        # price_version/model_version mismatch directly inside resolve_route so
+        # direct public callers never price or rank using stale cards.
+        if card is not None and _card_stale_reasons(r, card):
             card = None
         cost = r.ranking_cost(expected_input_tokens, expected_output_tokens)
         if cost is None and card is not None:
@@ -1758,6 +1785,64 @@ def cfg_policy_mode(cfg: Any) -> str:
     return mode
 
 
+def _canonical_policy_json(value: Any) -> str:
+    """Deterministic serialization for nested policy structures (rules/profiles)."""
+    if not value:
+        return ""
+    try:
+        return json.dumps(value, sort_keys=True, default=repr, separators=(",", ":"))
+    except Exception:
+        return repr(value)
+
+
+def policy_signature(cfg: Any) -> tuple:
+    """Fingerprint of ALL policy-affecting fields of ``cfg``.
+
+    WP-9618 Repair 2: includes mode/pin/override/profile/endpoint/model,
+    consent flags (including aliases & revocation/provider), hard constraints
+    (local_only, offline, max_cost, auto_route_allow_hosted), prices/versions,
+    credentials, nested custom rules, and configured profiles so any in-place
+    mutation invalidates cached/derived clients before dispatch.
+    """
+    if cfg is None:
+        return ()
+
+    def _opt_bool(name: str):
+        val = getattr(cfg, name, None)
+        return None if val is None else bool(val)
+
+    return (
+        str(getattr(cfg, "model_policy_mode", "") or ""),
+        str(getattr(cfg, "model_policy_pin", "") or ""),
+        str(getattr(cfg, "model_policy_override", "") or ""),
+        str(getattr(cfg, "active_profile", "") or ""),
+        str(getattr(cfg, "active_tier", "") or ""),
+        str(getattr(cfg, "base_url", "") or "").rstrip("/"),
+        str(getattr(cfg, "model", "") or ""),
+        str(getattr(cfg, "provider", "") or ""),
+        _opt_bool("hybrid_consent"),
+        _opt_bool("hybrid_assist_consent"),
+        _opt_bool("hybrid_assistance_consent"),
+        bool(getattr(cfg, "hybrid_consent_revoked", False)),
+        str(getattr(cfg, "hybrid_consent_provider", "") or ""),
+        bool(getattr(cfg, "local_only", False)),
+        bool(getattr(cfg, "offline", False)),
+        _finite_or_none(getattr(cfg, "max_cost", 0.0)),
+        bool(getattr(cfg, "auto_route_allow_hosted", False)),
+        _finite_or_none(getattr(cfg, "price_input_per_mtok", None)),
+        _finite_or_none(getattr(cfg, "price_output_per_mtok", None)),
+        str(getattr(cfg, "price_version", "") or ""),
+        str(getattr(cfg, "model_version", "") or ""),
+        int(getattr(cfg, "max_tokens_answer", 0) or 0),
+        str(getattr(cfg, "api_key", "") or ""),
+        str(getattr(cfg, "api_key_env", "") or ""),
+        str(getattr(cfg, "api_key_keyring", "") or ""),
+        str(getattr(cfg, "credential_id", "") or ""),
+        _canonical_policy_json(getattr(cfg, "model_policy_rules", None)),
+        _canonical_policy_json(getattr(cfg, "profiles", None)),
+    )
+
+
 def _cfg_store(cfg: Any, store: CapabilityStore | None) -> CapabilityStore | None:
     if store is not None:
         return store
@@ -1806,21 +1891,27 @@ def route_for_profile(cfg: Any, name: str, body: Mapping[str, Any] | None,
     same_ep = (str(base_url).rstrip("/")
                == str(getattr(cfg, "base_url", "") or "").rstrip("/"))
     pin, pout = _profile_prices(body, cfg, same_ep)
-    # ARCH-09 / WP-9618 Repair 1: physical endpoint evidence is classified
-    # BEFORE any inherited ``cfg.active_tier`` -- a hosted session tier must
-    # never leak onto a loopback/local profile (that would deny local_only /
-    # hybrid / economy routing to the local server).
+    # ARCH-09 / WP-9618 Repair 1 & 2: physical endpoint evidence AND explicit
+    # local provider labels (e.g. a LAN DNS hostname with provider="ollama")
+    # are classified BEFORE any inherited ``cfg.active_tier`` -- a hosted
+    # session tier must never leak onto a local/LAN profile.
+    body_provider = str(body.get("provider") or "")
+    body_tier = _norm(body.get("tier", ""))
     local = None
-    if _endpoint_is_local(base_url):
+    if _endpoint_is_local(base_url, body_provider):
+        local = True
+    elif body_tier == "hosted":
+        local = False
+    elif body_tier in ("local", "self-hosted", "self_hosted", "lan"):
+        local = True
+    elif same_ep and _endpoint_is_local(base_url, provider):
         local = True
     else:
-        tier = _norm(body.get("tier") or getattr(cfg, "active_tier", ""))
+        tier = _norm(getattr(cfg, "active_tier", "")) if same_ep else ""
         if tier == "hosted":
             local = False
-        elif _norm(body.get("provider") or getattr(cfg, "provider", "")) in (
-                "strata", "avalon", "local-moe", "local_moe", "localmoe",
-                "lmstudio", "lm-studio", "ollama", "llamacpp", "lemonade"):
-            local = True
+        else:
+            local = False
     route = Route(
         provider=provider, endpoint=base_url, model=model, local=local,
         price_input_per_mtok=pin, price_output_per_mtok=pout,
@@ -1830,17 +1921,8 @@ def route_for_profile(cfg: Any, name: str, body: Mapping[str, Any] | None,
                           or getattr(cfg, "model_version", "") or ""),
         credential_id=str(body.get("credential_id") or ""),
     )
-    stale: list[str] = []
     card = store.card_for(base_url, model) if store is not None else None
-    if card is not None:
-        if card.invalidated:
-            stale.append(f"capability card invalidated: {card.invalidated}")
-        if route.price_version and card.price_version \
-                and route.price_version != card.price_version:
-            stale.append("capability card price_version_changed")
-        if route.model_version and card.model_version \
-                and route.model_version != card.model_version:
-            stale.append("capability card model_version_changed")
+    stale = list(_card_stale_reasons(route, card))
     if card is not None and not stale:
         known_fields = tuple(n for n in CARD_FIELD_NAMES if card.known(n))
         # Card prices fill only UNKNOWN route prices; documented config wins.
@@ -1877,8 +1959,9 @@ def routes_from_cfg(cfg: Any, *, store: CapabilityStore | None = None,
     stale: list[str] = []
     profiles = getattr(cfg, "profiles", None) or {}
     active = str(getattr(cfg, "active_profile", "") or "")
-    pin_ref = str(getattr(cfg, "model_policy_pin", "") or "").strip()
-    override_ref = str(getattr(cfg, "model_policy_override", "") or "").strip()
+    pin_ref = _normalize_route_ref(getattr(cfg, "model_policy_pin", "") or "")
+    override_ref = _normalize_route_ref(
+        getattr(cfg, "model_policy_override", "") or "")
     explicit_refs = {r for r in (pin_ref, override_ref) if r}
     active_body = (profiles.get(active) if isinstance(profiles, Mapping)
                    else None)
@@ -1936,13 +2019,14 @@ def _find_route(ref: str, cfg: Any, routes: Sequence[Route],
     ref = str(ref or "").strip()
     if not ref:
         return None, ""
+    norm_ref = _normalize_route_ref(ref)
     profiles = getattr(cfg, "profiles", None) or {}
     if isinstance(profiles, Mapping) and ref in profiles:
         for r in routes:
             if profile_for_key.get(r.key) == ref:
                 return r, ref
     for r in routes:
-        if r.key == ref:
+        if r.key == norm_ref:
             return r, profile_for_key.get(r.key, "")
     matches = [r for r in routes if r.model == ref]
     if len(matches) == 1:
@@ -2220,6 +2304,7 @@ __all__ = [
     "ModelPolicy",
     "ConfigPolicyResolution",
     "cfg_policy_mode",
+    "policy_signature",
     "route_for_profile",
     "routes_from_cfg",
     "resolve_cfg_route",

@@ -1411,6 +1411,7 @@ def _settings_policy_post(q, body):
     """Persist the user's model policy selection (mode/pin/override/rules/
     hybrid consent). Validation only; no model calls or probes."""
     body = dict(body or {})
+    exp_rev = _expected_rev(body)
     allowed = {"model_policy_mode", "model_policy_pin", "model_policy_override",
                "model_policy_rules", "hybrid_consent",
                "hybrid_consent_revoked", "hybrid_consent_provider"}
@@ -1445,17 +1446,23 @@ def _settings_policy_post(q, body):
             with STATE.lock:
                 cfg = STATE.cfg or STATE.global_config()
             return 200, {"ok": True, **_model_policy_payload(cfg)}
-        settings_api.apply_changes("user", None, changes, removes)
+        if exp_rev is not None:
+            settings_api.apply_changes(
+                "user", None, changes, removes, expected_revision=exp_rev)
+        else:
+            settings_api.apply_changes("user", None, changes, removes)
+    except settings_api.RawConfigConflictError as e:
+        return _conflict_reply(e)
     except ConfigError as e:
         return 400, {"ok": False, "detail": str(e)}
     except Exception as e:
         return 400, {"ok": False, "detail": str(e)}
     # apply_changes persists to the user config; mirror the policy fields onto
     # the open session's config so the very next dispatch sees the new choice.
-    # WP-9618 Repair 1: bump the policy revision, invalidate cached role/
-    # scout/specialist client snapshots and refresh the session client, so a
-    # fixed_model pin change re-points endpoint/model instead of dispatching
-    # on a stale hosted endpoint/model.
+    # WP-9618 Repair 1 & 2: bump the policy revision, invalidate ALL cached
+    # client snapshots (_role_clients, _scout_clients, _specialist_clients,
+    # _architect_clients) and refresh the session client, so policy/consent/pin
+    # changes never reuse stale cached clients.
     with STATE.lock:
         if STATE.cfg is not None:
             defaults = {"model_policy_mode": "", "model_policy_pin": "",
@@ -1469,12 +1476,15 @@ def _settings_policy_post(q, body):
                 setattr(STATE.cfg, key, defaults.get(key))
             STATE.cfg._policy_revision = (
                 int(getattr(STATE.cfg, "_policy_revision", 0) or 0) + 1)
-            try:
-                stale_cache = STATE.cfg.__dict__.get("_role_clients")
-                if isinstance(stale_cache, dict):
-                    stale_cache.clear()
-            except Exception:
-                pass
+            for cache_name in ("_role_clients", "_scout_clients",
+                               "_specialist_clients", "_architect_clients"):
+                try:
+                    stale_cache = STATE.cfg.__dict__.get(cache_name)
+                    if isinstance(stale_cache, dict):
+                        stale_cache.clear()
+                    STATE.cfg.__dict__.pop(f"{cache_name}_policy_token", None)
+                except Exception:
+                    pass
         cfg = STATE.cfg
         session_client = getattr(STATE, "client", None)
     if session_client is not None:

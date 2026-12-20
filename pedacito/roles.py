@@ -188,10 +188,34 @@ def _refresh_hosted_flags(new) -> None:
         new.active_tier = "hosted"
 
 
-def derive_config(cfg, profile: str):
+def _policy_override_active(cfg, policy_mode: str | None = None) -> bool:
+    """True only when a policy mode is active AND an override is set."""
+    from . import model_policy as mp
+    mode = mp.cfg_policy_mode(cfg) if policy_mode is None else policy_mode
+    return bool(mode and str(getattr(cfg, "model_policy_override", "") or "").strip())
+
+
+def _validated_client_cache(cfg, cache_attr: str) -> dict:
+    """Return a per-config cached-client dict, clearing it whenever the config's
+    policy revision or policy-affecting signature changed."""
+    from . import model_policy as mp
+    token_attr = f"{cache_attr}_policy_token"
+    cur_token = (
+        int(getattr(cfg, "_policy_revision", 0) or 0),
+        mp.policy_signature(cfg),
+    )
+    cache = cfg.__dict__.setdefault(cache_attr, {})
+    if cfg.__dict__.get(token_attr) != cur_token:
+        cache.clear()
+        cfg.__dict__[token_attr] = cur_token
+    return cache
+
+
+def derive_config(cfg, profile: str, *, _policy_res=None):
     """A copy of `cfg` with profile `profile`'s settings (and tier preset)
     applied on top; None when the profile does not exist."""
     from . import config as config_mod
+    requested_profile = str(profile or "").strip()
     body = (cfg.profiles or {}).get(profile)
     inline_thinking = ""
     if body is None:
@@ -208,7 +232,8 @@ def derive_config(cfg, profile: str):
     # BEFORE any client/dispatch is constructed; fixed-model pins and manual
     # overrides select the one resolved profile/route.
     from . import model_policy as mp
-    policy_res = mp.resolve_cfg_route(cfg, profile_ref=profile)
+    policy_res = (_policy_res if _policy_res is not None
+                  else mp.resolve_cfg_route(cfg, profile_ref=profile))
     policy_route = None
     if policy_res.configured:
         decision = policy_res.decision
@@ -246,6 +271,12 @@ def derive_config(cfg, profile: str):
     # before the local-MoE floors and auto-tune run, so the worker's hosted
     # flag/tier never leaks onto a local scout (ARCH-09).
     _refresh_hosted_flags(new)
+    # WP-9618 Repair 2: remember the root source config + requested profile so
+    # an already-constructed derived client still detects in-place policy /
+    # consent mutations on the parent session config before its next dispatch.
+    root_cfg = getattr(cfg, "_policy_parent_cfg", None) or cfg
+    new._policy_parent_cfg = root_cfg
+    new._policy_profile_ref = requested_profile or profile
     # H5-16: a LOCAL derived profile must not inherit the hosted parent's
     # provider-table prices -- local calls bill $0.0000 unless the profile
     # explicitly configures prices. Without this, a local worker inside a
@@ -282,8 +313,7 @@ def client_for(cfg, role: str, default):
     # Fixed-model pin / manual override / hybrid consent resolution owns route
     # selection: role profiles and second-opinion routing cannot reroute.
     policy_mode = mp.cfg_policy_mode(cfg)
-    policy_override = str(
-        getattr(cfg, "model_policy_override", "") or "").strip()
+    policy_override = _policy_override_active(cfg, policy_mode)
     name = (getattr(cfg, "roles", None) or {}).get(role)
     if (role in SECOND_OPINION_ROLES and name and not policy_mode
             and not policy_override):
@@ -297,7 +327,7 @@ def client_for(cfg, role: str, default):
             name = preferred
     if not name or default is None:
         return default
-    cache = cfg.__dict__.setdefault("_role_clients", {})
+    cache = _validated_client_cache(cfg, "_role_clients")
     if role in cache:
         cached = cache[role]
         if cached is not None:
@@ -317,8 +347,7 @@ def client_for(cfg, role: str, default):
         client.check(warn=False)
         client.warmup()
     except LLMError as e:
-        if policy_mode == "fixed_model" or str(
-                getattr(cfg, "model_policy_override", "") or "").strip():
+        if policy_mode == "fixed_model" or policy_override:
             # A fixed-model pin (or manual override) is never rerouted to a
             # cheaper/unapproved fallback because a role client is down.
             raise mp.ModelPolicyError(
@@ -345,13 +374,16 @@ def scout_client(cfg, default):
     active profile, the profile does not exist, or its server is unreachable
     (one warning, verdict cached on the config so it is asked once)."""
     from . import model_policy as mp
-    if mp.cfg_policy_mode(cfg) in ("fixed_model",) or str(
-            getattr(cfg, "model_policy_override", "") or "").strip():
+    policy_mode = mp.cfg_policy_mode(cfg)
+    if policy_mode in ("fixed_model",) or _policy_override_active(
+            cfg, policy_mode):
+        if default is not None and hasattr(default, "refresh_policy"):
+            default.refresh_policy()
         return default
     name = str(getattr(cfg, "scout_profile", "") or "").strip()
     if not name or default is None or name == getattr(cfg, "active_profile", ""):
         return default
-    cache = cfg.__dict__.setdefault("_scout_clients", {})
+    cache = _validated_client_cache(cfg, "_scout_clients")
     if name in cache:
         cached = cache[name]
         if cached is not None:
@@ -702,8 +734,9 @@ def select_specialist_profile(task: str, idx, cfg, explicit_tag: str = "",
     if not getattr(cfg, "auto_route_specialties", False):
         return "", ""
     from . import model_policy as mp
-    if mp.cfg_policy_mode(cfg) == "fixed_model" or str(
-            getattr(cfg, "model_policy_override", "") or "").strip():
+    policy_mode = mp.cfg_policy_mode(cfg)
+    if policy_mode == "fixed_model" or _policy_override_active(
+            cfg, policy_mode):
         return "", ""
     profiles = getattr(cfg, "profiles", None) or {}
     if len(profiles) < 2:
@@ -825,8 +858,9 @@ def select_coding_fallback(cfg, exclude=()) -> str:
     if not getattr(cfg, "auto_route_specialties", False):
         return ""
     from . import model_policy as mp
-    if mp.cfg_policy_mode(cfg) == "fixed_model" or str(
-            getattr(cfg, "model_policy_override", "") or "").strip():
+    policy_mode = mp.cfg_policy_mode(cfg)
+    if policy_mode == "fixed_model" or _policy_override_active(
+            cfg, policy_mode):
         return ""
     profiles = getattr(cfg, "profiles", None) or {}
     exclude = {str(n) for n in (exclude or ()) if n}
@@ -1103,6 +1137,10 @@ def swap_client(cfg, parent, child_cfg, *,
             out["client"] = child_loader()
             out["loaded"] = _client_model(out["client"], child_model)
         except Exception as exc:                # failed child load
+            from . import model_policy as _mp
+            if isinstance(exc, _mp.ModelPolicyError):
+                _resume_parent_before_reload()
+                raise
             out["ok"] = False
             out["error"] = str(exc).splitlines()[0][:200]
             _resume_parent_before_reload()
@@ -1141,7 +1179,7 @@ def switch_specialist_client(cfg, default, name: str):
     if not name or default is None:
         return default
     from . import llm as llm_mod
-    cache = cfg.__dict__.setdefault("_specialist_clients", {})
+    cache = _validated_client_cache(cfg, "_specialist_clients")
     if cache.get(name) is None and name in cache:
         return default                     # unreachable verdict, cached
     new_cfg = derive_config(cfg, name)
@@ -1152,6 +1190,17 @@ def switch_specialist_client(cfg, default, name: str):
         return default
     holder = cfg.__dict__.get("_specialist_on_worker_server", "")
     client = cache.get(name)
+    # WP-9618 Repair 2: never reuse a cached specialist client whose bound
+    # endpoint/model disagrees with the freshly derived policy-resolved config.
+    if client is not None:
+        cached_cfg = getattr(client, "cfg", None)
+        cached_ep = str(getattr(cached_cfg, "base_url", "") or "").rstrip("/")
+        cached_model = str(getattr(cached_cfg, "model", "") or "")
+        new_ep = str(getattr(new_cfg, "base_url", "") or "").rstrip("/")
+        new_model = str(getattr(new_cfg, "model", "") or "")
+        if cached_ep != new_ep or cached_model != new_model:
+            cache.pop(name, None)
+            client = None
     was_cached = client is not None
     t0 = time.time()
 

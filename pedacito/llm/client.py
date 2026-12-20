@@ -240,84 +240,35 @@ class LLMClient(
         # and derive/policy failures surface instead of silently routing on
         # the unpoliced config.
         self._policy_source_cfg = cfg
+        parent_cfg = getattr(cfg, "_policy_parent_cfg", None)
+        self._policy_parent_cfg = (
+            parent_cfg if (parent_cfg is not None and parent_cfg is not cfg)
+            else None)
+        self._policy_profile_ref = str(
+            getattr(cfg, "_policy_profile_ref", "")
+            or getattr(cfg, "active_profile", "") or "")
         from .. import model_policy as _mp
         policy_res = _mp.resolve_cfg_route(
             cfg, profile_ref=str(getattr(cfg, "active_profile", "") or ""))
         if policy_res.configured:
-            decision = policy_res.decision
-            if decision is None or not decision.allowed:
-                reasons = ", ".join(decision.reasons) if decision else "denied"
-                raise _mp.ModelPolicyError(
-                    "model policy denied dispatch: " + reasons)
-            if policy_res.selected_profile \
-                    and policy_res.selected_profile != str(
-                        getattr(cfg, "active_profile", "") or "") \
-                    and policy_res.selected_profile in (
-                        getattr(cfg, "profiles", None) or {}):
-                from .. import roles as _roles
-                derived = _roles.derive_config(
-                    cfg, policy_res.selected_profile)
-                if derived is not None:
-                    cfg = derived
-            elif policy_res.route is not None and (
-                    policy_res.route.model != str(getattr(cfg, "model", "") or "")
-                    or str(policy_res.route.endpoint).rstrip("/")
-                    != str(getattr(cfg, "base_url", "") or "").rstrip("/")):
-                cfg = _mp.apply_route_to_cfg(
-                    cfg, policy_res.route,
-                    selected_profile=policy_res.selected_profile)
-        # WP-9618 Repair 1: remember the source config + its policy revision/
-        # signature so dispatch can detect in-place policy updates (GUI
-        # settings) and refuse to keep sending on a stale endpoint/model.
-        self._policy_rev = int(getattr(cfg, "_policy_revision", 0) or 0)
+            cfg = self._cfg_for_policy_resolution(cfg, policy_res)
+        # WP-9618 Repair 1 & 2: remember the source (and optional parent) config
+        # + policy revision/signature so dispatch detects ALL in-place policy /
+        # consent / constraint / rule updates and never sends on a stale route.
+        self._policy_rev = int(
+            getattr(self._policy_source_cfg, "_policy_revision", 0) or 0)
         self._policy_sig = self._policy_signature(self._policy_source_cfg)
-        self.cfg = cfg
-        self.cli_effort = str(getattr(cfg, "_cli_effort", "") or "")
-        clean_model, inline_effort = parse_model_effort(
-            str(getattr(cfg, "model", "") or ""))
-        if not inline_effort:
-            from .. import thinking as _thinking_mod
-            clean_model, inline_thinking = _thinking_mod.parse_inline_thinking(
-                str(getattr(cfg, "model", "") or ""))
-            inline_effort = inline_thinking
-        self._wire_model = clean_model
-        self.inline_effort = inline_effort
-        from .. import context_manager as context_manager_mod
-        self.context_manager = context_manager_mod.ContextManager(
-            cfg, provider_kind=str(getattr(cfg, "provider", "") or ""))
+        self._policy_parent_rev = (
+            int(getattr(self._policy_parent_cfg, "_policy_revision", 0) or 0)
+            if self._policy_parent_cfg is not None else 0)
+        self._policy_parent_sig = (
+            self._policy_signature(self._policy_parent_cfg)
+            if self._policy_parent_cfg is not None else None)
         self.cache_metrics: dict[str, float] = {
             "cache_hit_ratio": 0.0, "cache_hit_tokens": 0.0,
             "cache_input_tokens": 0.0, "cache_write_tokens": 0.0,
         }
-        # Tiered local-MoE execution (Strata/Avalon): floor the output budget
-        # so a reasoning block is not cut mid-thought, pin a single stream,
-        # and keep the long timeout that covers weight loading and a 30k
-        # prefill. apply_local_moe_defaults is idempotent per model/server.
-        try:
-            from .. import config as config_mod
-            self.local_moe = bool(config_mod.apply_local_moe_defaults(cfg))
-        except Exception:
-            self.local_moe = False
-        if self.local_moe:
-            try:
-                cfg.max_concurrency = 1
-            except Exception:
-                pass
-        self.max_concurrency = int(getattr(cfg, "max_concurrency", 0) or 0)
-        self.url = cfg.base_url.rstrip("/") + "/chat/completions"
-        key = _api_key(cfg)
-        self.headers = {"Content-Type": "application/json"}
-        # Local servers need no credential. Sending `Bearer ` with an empty
-        # key is rejected by some proxies, so omit the header entirely.
-        if key:
-            self.headers["Authorization"] = f"Bearer {key}"
-        # Anthropic authenticates its OpenAI-compatible surface (and its
-        # native /v1/messages API) with `x-api-key` + a version stamp. Send
-        # both spellings when the server is Anthropic's so either accepted
-        # auth path works; every other provider ignores these headers.
-        if key and "anthropic.com" in (urlparse(cfg.base_url).hostname or ""):
-            self.headers["x-api-key"] = key
-            self.headers["anthropic-version"] = "2023-06-01"
+        self._rebind_cfg(cfg)
         self.stats = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
                       "total_tokens": 0, "reasoning_tokens": 0,
                       "cached_tokens": 0, "cache_write_tokens": 0,
@@ -577,59 +528,71 @@ class LLMClient(
 
     @staticmethod
     def _policy_signature(cfg) -> tuple:
-        """Fingerprint of the policy-relevant fields of the source config."""
-        return (str(getattr(cfg, "model_policy_mode", "") or ""),
-                str(getattr(cfg, "model_policy_pin", "") or ""),
-                str(getattr(cfg, "model_policy_override", "") or ""),
-                str(getattr(cfg, "active_profile", "") or ""),
-                str(getattr(cfg, "base_url", "") or ""),
-                str(getattr(cfg, "model", "") or ""))
-
-    def refresh_policy(self) -> bool:
-        """Re-apply the model policy after the SOURCE config changed in place.
-
-        WP-9618 Repair 1: the GUI persists policy updates onto the open
-        session's config object; a client built before the update must not
-        keep dispatching to the old endpoint/model. When the source config's
-        policy revision or signature changed, re-resolve the policy and
-        re-point endpoint/model/credentials (a denial raises and blocks the
-        next dispatch instead of falling back to the stale route).
-        """
-        src = getattr(self, "_policy_source_cfg", None)
-        if src is None:
-            return False
-        rev = int(getattr(src, "_policy_revision", 0) or 0)
-        sig = self._policy_signature(src)
-        if rev == int(getattr(self, "_policy_rev", 0) or 0) \
-                and sig == getattr(self, "_policy_sig", None):
-            return False
+        """Fingerprint of ALL policy-affecting fields of the config."""
         from .. import model_policy as _mp
-        cfg = src
-        policy_res = _mp.resolve_cfg_route(
-            cfg, profile_ref=str(getattr(cfg, "active_profile", "") or ""))
-        if policy_res.configured:
-            decision = policy_res.decision
-            if decision is None or not decision.allowed:
-                reasons = ", ".join(decision.reasons) if decision else "denied"
-                raise _mp.ModelPolicyError(
-                    "model policy denied dispatch: " + reasons)
-            if policy_res.selected_profile \
-                    and policy_res.selected_profile != str(
-                        getattr(cfg, "active_profile", "") or "") \
-                    and policy_res.selected_profile in (
-                        getattr(cfg, "profiles", None) or {}):
+        return _mp.policy_signature(cfg)
+
+    @staticmethod
+    def _cfg_binding_key(cfg) -> tuple:
+        """Key identifying the client's bound endpoint, model, credentials and
+        local/hosted posture so cross-endpoint switches always trigger rebind."""
+        return (
+            str(getattr(cfg, "base_url", "") or "").rstrip("/"),
+            str(getattr(cfg, "model", "") or ""),
+            str(getattr(cfg, "active_profile", "") or ""),
+            str(getattr(cfg, "provider", "") or ""),
+            str(_api_key(cfg) or ""),
+            bool(getattr(cfg, "_hosted_server", False)),
+            str(getattr(cfg, "active_tier", "") or ""),
+        )
+
+    @staticmethod
+    def _cfg_for_policy_resolution(base_cfg, policy_res):
+        """Build the target config for an allowed ConfigPolicyResolution."""
+        if policy_res is None or not policy_res.configured:
+            return base_cfg
+        from .. import model_policy as _mp
+        decision = policy_res.decision
+        if decision is None or not decision.allowed:
+            reasons = ", ".join(decision.reasons) if decision else "denied"
+            raise _mp.ModelPolicyError(
+                "model policy denied dispatch: " + reasons)
+        cfg = base_cfg
+        sel_prof = str(policy_res.selected_profile or "")
+        cur_prof = str(getattr(cfg, "active_profile", "") or "")
+        profiles = getattr(cfg, "profiles", None) or {}
+        route = policy_res.route
+        route_differs = bool(
+            route is not None and (
+                route.model != str(getattr(cfg, "model", "") or "")
+                or str(route.endpoint).rstrip("/")
+                != str(getattr(cfg, "base_url", "") or "").rstrip("/")
+            ))
+        if sel_prof and sel_prof in profiles and (
+                sel_prof != cur_prof or route_differs):
+            from .. import roles as _roles
+            derived = _roles.derive_config(cfg, sel_prof, _policy_res=policy_res)
+            if derived is not None:
+                cfg = derived
+        if route is not None and (
+                route.model != str(getattr(cfg, "model", "") or "")
+                or str(route.endpoint).rstrip("/")
+                != str(getattr(cfg, "base_url", "") or "").rstrip("/")):
+            cfg = _mp.apply_route_to_cfg(
+                cfg, route, selected_profile=sel_prof)
+            try:
                 from .. import roles as _roles
-                derived = _roles.derive_config(cfg, policy_res.selected_profile)
-                if derived is not None:
-                    cfg = derived
-            elif policy_res.route is not None and (
-                    policy_res.route.model != str(getattr(cfg, "model", "") or "")
-                    or str(policy_res.route.endpoint).rstrip("/")
-                    != str(getattr(cfg, "base_url", "") or "").rstrip("/")):
-                cfg = _mp.apply_route_to_cfg(
-                    cfg, policy_res.route,
-                    selected_profile=policy_res.selected_profile)
+                _roles._refresh_hosted_flags(cfg)
+            except Exception:
+                pass
+        return cfg
+
+    def _rebind_cfg(self, cfg) -> None:
+        """Bind endpoint URL, headers (including Anthropic auth), wire model,
+        provider/context manager, and local_moe/concurrency state to ``cfg``."""
         self.cfg = cfg
+        self._bound_cfg = cfg
+        self.cli_effort = str(getattr(cfg, "_cli_effort", "") or "")
         clean_model, inline_effort = parse_model_effort(
             str(getattr(cfg, "model", "") or ""))
         if not inline_effort:
@@ -639,30 +602,167 @@ class LLMClient(
             inline_effort = inline_thinking
         self._wire_model = clean_model
         self.inline_effort = inline_effort
-        self.url = cfg.base_url.rstrip("/") + "/chat/completions"
+        from .. import context_manager as context_manager_mod
+        self.context_manager = context_manager_mod.ContextManager(
+            cfg, provider_kind=str(getattr(cfg, "provider", "") or ""))
+        # Tiered local-MoE execution (Strata/Avalon): floor the output budget
+        # so a reasoning block is not cut mid-thought, pin a single stream,
+        # and keep the long timeout that covers weight loading and a 30k
+        # prefill. apply_local_moe_defaults is idempotent per model/server.
+        try:
+            from .. import config as config_mod
+            self.local_moe = bool(config_mod.apply_local_moe_defaults(cfg))
+        except Exception:
+            self.local_moe = False
+        if self.local_moe:
+            try:
+                cfg.max_concurrency = 1
+            except Exception:
+                pass
+        self.max_concurrency = int(getattr(cfg, "max_concurrency", 0) or 0)
+        base_url = str(getattr(cfg, "base_url", "") or "")
+        self.url = base_url.rstrip("/") + "/chat/completions"
         key = _api_key(cfg)
         self.headers = {"Content-Type": "application/json"}
+        # Local servers need no credential. Sending `Bearer ` with an empty
+        # key is rejected by some proxies, so omit the header entirely.
         if key:
             self.headers["Authorization"] = f"Bearer {key}"
+        # Anthropic authenticates its OpenAI-compatible surface (and its
+        # native /v1/messages API) with `x-api-key` + a version stamp. Send
+        # both spellings when the server is Anthropic's so either accepted
+        # auth path works; every other provider ignores these headers.
+        if key and "anthropic.com" in (urlparse(base_url).hostname or ""):
+            self.headers["x-api-key"] = key
+            self.headers["anthropic-version"] = "2023-06-01"
+        role_info = getattr(self, "active_model_role", None)
+        if isinstance(role_info, dict):
+            role_info["profile"] = str(getattr(cfg, "active_profile", "") or "")
+            role_info["model"] = str(getattr(cfg, "model", "") or "")
+
+    def _sync_external_cfg_replacement(self) -> None:
+        """If external code replaced ``self.cfg = new_cfg``, adopt it as the
+        policy source so we never silently override an explicit test/caller cfg."""
+        if self.cfg is not getattr(self, "_bound_cfg", None):
+            self._policy_source_cfg = self.cfg
+            parent_cfg = getattr(self.cfg, "_policy_parent_cfg", None)
+            self._policy_parent_cfg = (
+                parent_cfg
+                if (parent_cfg is not None and parent_cfg is not self.cfg)
+                else None)
+            self._policy_profile_ref = str(
+                getattr(self.cfg, "_policy_profile_ref", "")
+                or getattr(self.cfg, "active_profile", "") or "")
+            self._policy_rev = int(
+                getattr(self._policy_source_cfg, "_policy_revision", 0) or 0)
+            self._policy_sig = self._policy_signature(self._policy_source_cfg)
+            self._policy_parent_rev = (
+                int(getattr(self._policy_parent_cfg, "_policy_revision", 0) or 0)
+                if self._policy_parent_cfg is not None else 0)
+            self._policy_parent_sig = (
+                self._policy_signature(self._policy_parent_cfg)
+                if self._policy_parent_cfg is not None else None)
+            self._bound_cfg = self.cfg
+
+    def _policy_base_cfg(self):
+        """Return ``(base_cfg, profile_ref)`` for request-time policy resolution."""
+        parent = getattr(self, "_policy_parent_cfg", None)
+        if parent is not None:
+            return parent, str(getattr(self, "_policy_profile_ref", "") or "")
+        src = getattr(self, "_policy_source_cfg", None)
+        if src is not None:
+            return src, str(getattr(src, "active_profile", "") or "")
+        return self.cfg, str(getattr(self.cfg, "active_profile", "") or "")
+
+    def refresh_policy(self) -> bool:
+        """Re-apply the model policy after the SOURCE (or parent) config changed
+        in place.
+
+        WP-9618 Repair 1 & 2: the GUI (or callers) may mutate policy, consent,
+        constraints, or custom rules on the open session config; a client built
+        before the update must not keep dispatching to the old endpoint/model
+        or credentials. When revision or signature changed, re-resolve and
+        rebind endpoint/headers/wire model/provider/context/local_moe state
+        (a denial raises and leaves the client stale so later attempts block).
+        """
+        self._sync_external_cfg_replacement()
+        src = getattr(self, "_policy_source_cfg", None)
+        parent = getattr(self, "_policy_parent_cfg", None)
+        if src is None and parent is None:
+            return False
+        parent_changed = False
+        parent_rev = 0
+        parent_sig = None
+        if parent is not None:
+            parent_rev = int(getattr(parent, "_policy_revision", 0) or 0)
+            parent_sig = self._policy_signature(parent)
+            if (parent_rev != int(getattr(self, "_policy_parent_rev", 0) or 0)
+                    or parent_sig != getattr(self, "_policy_parent_sig", None)):
+                parent_changed = True
+        src_changed = False
+        rev = 0
+        sig = None
+        if src is not None:
+            rev = int(getattr(src, "_policy_revision", 0) or 0)
+            sig = self._policy_signature(src)
+            if (rev != int(getattr(self, "_policy_rev", 0) or 0)
+                    or sig != getattr(self, "_policy_sig", None)):
+                src_changed = True
+        if not parent_changed and not src_changed:
+            return False
+        from .. import model_policy as _mp
+        if parent_changed:
+            base = parent
+            prof_ref = str(getattr(self, "_policy_profile_ref", "") or "")
+        else:
+            base = src
+            prof_ref = str(getattr(src, "active_profile", "") or "")
+        policy_res = _mp.resolve_cfg_route(base, profile_ref=prof_ref)
+        if policy_res.configured:
+            cfg = self._cfg_for_policy_resolution(base, policy_res)
+        elif parent_changed and prof_ref and prof_ref in (
+                getattr(base, "profiles", None) or {}):
+            from .. import roles as _roles
+            cfg = _roles.derive_config(base, prof_ref) or base
+        else:
+            cfg = base
+        self._rebind_cfg(cfg)
         # Mark the refresh applied ONLY after success; a denial raised above
         # leaves the client stale so every later attempt retries (and blocks).
-        self._policy_rev = rev
-        self._policy_sig = sig
+        if src is not None:
+            self._policy_rev = rev
+            self._policy_sig = sig
+        if parent is not None:
+            self._policy_parent_rev = parent_rev
+            self._policy_parent_sig = parent_sig
         return True
 
-    def _enforce_model_policy(self):
-        """Resolve the configured policy before EVERY attempt (including
-        retries). Returns the resolution or None when no policy is configured;
-        raises ModelPolicyError when consent/constraints deny the hop."""
+    def _enforce_model_policy(
+        self,
+        *,
+        expected_input_tokens: int | None = None,
+        expected_output_tokens: int | None = None,
+    ):
+        """Resolve and bind the configured policy before EVERY attempt
+        (including retries and request-time custom rule switches).
+
+        Returns the resolution or None when no policy is configured; raises
+        ModelPolicyError when consent/constraints deny the hop. When the
+        resolved route targets a different endpoint/profile/model, rebinds
+        URL, headers/credentials, wire model, provider/context and local/hosted
+        flags BEFORE dispatch so a target model is never sent to the old
+        endpoint with the old API key.
+        """
         try:
             from .. import model_policy as mp
         except Exception:
             return None
-        # WP-9618 Repair 1: pick up in-place policy updates (GUI settings)
-        # BEFORE the attempt so a stale client never dispatches an old
-        # endpoint/model; a denial raises and blocks the dispatch.
+        # WP-9618 Repair 1 & 2: pick up in-place policy updates (GUI settings
+        # or source/parent mutations) BEFORE the attempt so a stale client
+        # never dispatches an old endpoint/model; a denial raises and blocks.
         self.refresh_policy()
-        if not mp.cfg_policy_mode(self.cfg):
+        base_cfg, prof_ref = self._policy_base_cfg()
+        if not mp.cfg_policy_mode(base_cfg):
             return None
         spent = 0.0
         try:
@@ -670,13 +770,18 @@ class LLMClient(
         except Exception:
             spent = 0.0
         res = mp.resolve_cfg_route(
-            self.cfg, role=self._cost_role(),
-            expected_input_tokens=None, expected_output_tokens=None,
+            base_cfg, role=self._cost_role(),
+            profile_ref=prof_ref,
+            expected_input_tokens=expected_input_tokens,
+            expected_output_tokens=expected_output_tokens,
             spent_usd=spent)
         if res.decision is None or not res.decision.allowed:
             reasons = ", ".join(res.decision.reasons) if res.decision else "denied"
             raise mp.ModelPolicyError(
                 f"model policy denied dispatch: {reasons}")
+        target_cfg = self._cfg_for_policy_resolution(base_cfg, res)
+        if self._cfg_binding_key(target_cfg) != self._cfg_binding_key(self.cfg):
+            self._rebind_cfg(target_cfg)
         self.last_policy_resolution = res
         return res
 

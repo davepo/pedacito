@@ -841,24 +841,46 @@ def _spec_target(parent_ctx: session_ctx.SessionContext,
     cfg = getattr(parent_ctx, "cfg", None)
     profile = str(getattr(spec, "profile", "") or "").strip()
     child_cfg = cfg
-    if profile and cfg is not None:
-        # WP-9618 Repair 1: run the SAME policy resolver as dispatch before
-        # building the child target. Denials (e.g. hybrid consent false on a
-        # hosted-only config) block the child here, and derive failures
-        # propagate -- they are never swallowed back to the parent cfg.
+    if cfg is not None:
+        # WP-9618 Repair 1 & 2: run the SAME policy resolver as dispatch for
+        # BOTH explicit profiles AND empty-profile defaults (spec.profile == "").
+        # Denials (e.g. hybrid consent false on a hosted-only config) block
+        # before spawn, and policy-selected routes (e.g. hybrid local-first or
+        # fixed_model pin) become the resolved child target instead of keeping
+        # an unpoliced hosted parent config.
         from . import model_policy as mp
+        policy_res = None
         if mp.cfg_policy_mode(cfg):
             policy_res = mp.resolve_cfg_route(cfg, profile_ref=profile)
             if policy_res.configured and (policy_res.decision is None
                                           or not policy_res.decision.allowed):
                 reasons = (", ".join(policy_res.decision.reasons)
                            if policy_res.decision else "denied")
+                target_label = (
+                    profile or str(getattr(cfg, "active_profile", "") or "default"))
                 raise mp.ModelPolicyError(
-                    f"model policy denied subagent target {profile!r}: "
+                    f"model policy denied subagent target {target_label!r}: "
                     f"{reasons}")
-        derived = roles.derive_config(cfg, profile)
-        if derived is not None:
-            child_cfg = derived
+        if profile:
+            derived = roles.derive_config(cfg, profile, _policy_res=policy_res)
+            if derived is not None:
+                child_cfg = derived
+                if policy_res is not None and policy_res.selected_profile:
+                    profile = policy_res.selected_profile
+        elif policy_res is not None and policy_res.configured:
+            sel_prof = str(policy_res.selected_profile or "")
+            profiles_map = getattr(cfg, "profiles", None) or {}
+            if sel_prof and sel_prof in profiles_map:
+                derived = roles.derive_config(
+                    cfg, sel_prof, _policy_res=policy_res)
+                if derived is not None:
+                    child_cfg = derived
+                    profile = sel_prof
+            elif policy_res.route is not None:
+                child_cfg = mp.apply_route_to_cfg(
+                    cfg, policy_res.route, selected_profile=sel_prof)
+                if sel_prof:
+                    profile = sel_prof
     base_url = str(getattr(child_cfg, "base_url", "") or "").strip() \
         if child_cfg is not None else ""
     model = str(getattr(child_cfg, "model", "") or "").strip() \

@@ -2628,11 +2628,28 @@ def _prepare_child_plan_item(
                 f"ERROR: hosted delegation to '{prof_res.profile_name}' ({prof_res.model_id}) "
                 "is refused because auto_route_allow_hosted is false or local_only is active."
             )
+        cfg_ep = str(getattr(cfg, "base_url", "") or "").rstrip("/")
+        cfg_model = str(getattr(cfg, "model", "") or "")
+        client_cfg = getattr(client, "cfg", None) if client is not None else None
+        cli_ep = str(getattr(client_cfg, "base_url", "") or "").rstrip("/") if client_cfg is not None else cfg_ep
+        cli_model = str(getattr(client_cfg, "model", "") or "") if client_cfg is not None else cfg_model
+        prof_ep = str(prof_res.base_url or "").rstrip("/")
+        prof_model = str(prof_res.model_id or "")
+        client_matches_prof = (
+            client is not None
+            and (not prof_ep or prof_ep == cli_ep)
+            and (not prof_model or prof_model == cli_model)
+        )
+        cfg_matches_prof = (
+            (not prof_ep or prof_ep == cfg_ep)
+            and (not prof_model or prof_model == cfg_model)
+        )
         same_as_parent = (
             parent_prof.profile_name
             and prof_res.profile_name == parent_prof.profile_name
             and not prof_res.thinking_effort
-            and client is not None
+            and client_matches_prof
+            and cfg_matches_prof
         )
         if same_as_parent:
             item_client = client
@@ -2660,26 +2677,91 @@ def _prepare_child_plan_item(
             item_base_cfg = derived
             needs_client = True
     else:
-        if client is None:
-            return None, "ERROR: task needs a model client."
-        if parent_prof.is_hosted and local_only:
-            return None, (
-                f"ERROR: hosted delegation to '{parent_prof.profile_name}' "
-                "is refused because local_only is active."
-            )
-        cli_err = _verify_profile_client(
-            client,
-            getattr(cfg, "model", "") or parent_prof.model_id,
-            parent_prof.profile_name,
-            is_hosted=parent_prof.is_hosted,
-            probe_new=False,
+        cfg_ep = str(getattr(cfg, "base_url", "") or "").rstrip("/")
+        cfg_model = str(getattr(cfg, "model", "") or "")
+        client_cfg = getattr(client, "cfg", None) if client is not None else None
+        cli_ep = str(getattr(client_cfg, "base_url", "") or "").rstrip("/") if client_cfg is not None else cfg_ep
+        cli_model = str(getattr(client_cfg, "model", "") or "") if client_cfg is not None else cfg_model
+        prof_ep = str(parent_prof.base_url or "").rstrip("/")
+        prof_model = str(parent_prof.model_id or "")
+        cfg_differs = bool(
+            (prof_ep and prof_ep != cfg_ep)
+            or (prof_model and prof_model != cfg_model)
         )
-        if cli_err:
-            return None, cli_err
-        prof_res = parent_prof
-        item_client = client
-        item_base_cfg = cfg
-        needs_client = False
+        client_matches_prof = bool(
+            client is not None
+            and client_cfg is not None
+            and (not prof_ep or prof_ep == cli_ep)
+            and (not prof_model or prof_model == cli_model)
+        )
+        if cfg_differs or (client is not None and client_cfg is not None and not client_matches_prof):
+            # WP-9618 Repair 2: policy redirected the empty-profile target to a
+            # different route than the parent cfg/client (e.g. hosted-active +
+            # local profile under hybrid local-first or fixed_model pin). Never
+            # assign the hosted parent client/base_cfg -- derive the resolved
+            # target config and only reuse client when it already targets that
+            # exact resolved endpoint/model.
+            if parent_prof.is_hosted and local_only:
+                return None, (
+                    f"ERROR: hosted delegation to '{parent_prof.profile_name}' "
+                    "is refused because local_only is active."
+                )
+            derived = None
+            if parent_prof.profile_name and parent_prof.profile_name in (
+                getattr(cfg, "profiles", None) or {}
+            ):
+                derived = roles.derive_config(cfg, parent_prof.profile_name)
+            if derived is None:
+                from .. import model_policy as _mp
+                pol_res = _mp.resolve_cfg_route(cfg, profile_ref="")
+                if pol_res.configured and pol_res.route is not None:
+                    derived = _mp.apply_route_to_cfg(
+                        cfg, pol_res.route,
+                        selected_profile=pol_res.selected_profile)
+            if derived is None:
+                return None, (
+                    f"ERROR: could not derive config for policy-resolved "
+                    f"profile '{parent_prof.profile_name}'."
+                )
+            prof_res = parent_prof
+            eff_profile = parent_prof.profile_name or eff_profile
+            item_base_cfg = derived
+            if client_matches_prof:
+                cli_err = _verify_profile_client(
+                    client,
+                    parent_prof.model_id,
+                    parent_prof.profile_name,
+                    is_hosted=parent_prof.is_hosted,
+                    probe_new=False,
+                )
+                if cli_err:
+                    return None, cli_err
+                item_client = client
+                needs_client = False
+            else:
+                item_client = None
+                needs_client = True
+        else:
+            if client is None:
+                return None, "ERROR: task needs a model client."
+            if parent_prof.is_hosted and local_only:
+                return None, (
+                    f"ERROR: hosted delegation to '{parent_prof.profile_name}' "
+                    "is refused because local_only is active."
+                )
+            cli_err = _verify_profile_client(
+                client,
+                parent_prof.model_id or getattr(cfg, "model", ""),
+                parent_prof.profile_name,
+                is_hosted=parent_prof.is_hosted,
+                probe_new=False,
+            )
+            if cli_err:
+                return None, cli_err
+            prof_res = parent_prof
+            item_client = client
+            item_base_cfg = cfg
+            needs_client = False
 
     independent = (
         delegation_plan.is_independent_verification(parent_prof, prof_res)

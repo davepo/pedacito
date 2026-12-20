@@ -286,6 +286,7 @@ def select_cost_route(
     semantic_telemetry: dict | None = None,
     spent_usd: float = 0.0,
     deadline_s: float | None = None,
+    policy_res=None,
 ) -> CostRoutingDecision:
     """Choose the cheapest safe model/effort/tier for one hosted request.
 
@@ -308,28 +309,52 @@ def select_cost_route(
     telemetry = dict(semantic_telemetry or {})
     # WP-9618: the one explicit policy resolver runs before any dispatch. No
     # policy configured (empty model_policy_mode) -> legacy behavior untouched.
-    policy_res = None
     policy_mode = str(getattr(cfg, "model_policy_mode", "") or "").strip().lower()
     try:
         from . import model_policy as mp
-        policy_mode = mp.cfg_policy_mode(cfg)
-        if policy_mode:
-            policy_res = mp.resolve_cfg_route(
-                cfg, role=role,
-                expected_input_tokens=prompt_tokens or None,
-                expected_output_tokens=None,
-                endpoint_scope=str(getattr(cfg, "base_url", "") or ""),
-                spent_usd=float(spent_usd or 0.0),
-                deadline_s=deadline_s)
-            decision = policy_res.decision
-            if decision is None or not decision.allowed:
-                reasons = ", ".join(decision.reasons) if decision else "denied"
-                raise mp.ModelPolicyError(
-                    f"model policy denied dispatch: {reasons}")
+        if policy_res is not None:
+            if getattr(policy_res, "configured", False):
+                decision = policy_res.decision
+                if decision is None or not decision.allowed:
+                    reasons = ", ".join(decision.reasons) if decision else "denied"
+                    raise mp.ModelPolicyError(
+                        f"model policy denied dispatch: {reasons}")
+                policy_mode = str(decision.mode or policy_mode)
+            else:
+                policy_res = None
+        else:
+            policy_mode = mp.cfg_policy_mode(cfg)
+            if policy_mode:
+                policy_res = mp.resolve_cfg_route(
+                    cfg, role=role,
+                    expected_input_tokens=prompt_tokens or None,
+                    expected_output_tokens=None,
+                    endpoint_scope=str(getattr(cfg, "base_url", "") or ""),
+                    spent_usd=float(spent_usd or 0.0),
+                    deadline_s=deadline_s)
+                decision = policy_res.decision
+                if decision is None or not decision.allowed:
+                    reasons = ", ".join(decision.reasons) if decision else "denied"
+                    raise mp.ModelPolicyError(
+                        f"model policy denied dispatch: {reasons}")
     except Exception:
-        if policy_mode:
+        if policy_mode or policy_res is not None:
             raise
         policy_res = None
+
+    effective_cfg = cfg
+    if policy_res is not None and policy_res.route is not None:
+        pr = policy_res.route
+        ep_diff = (str(pr.endpoint or "").rstrip("/")
+                   != str(getattr(cfg, "base_url", "") or "").rstrip("/"))
+        prof_diff = bool(
+            policy_res.selected_profile
+            and policy_res.selected_profile != str(
+                getattr(cfg, "active_profile", "") or ""))
+        if ep_diff or prof_diff or (bool(pr.local) and _is_hosted(cfg)):
+            from . import model_policy as mp
+            effective_cfg = mp.apply_route_to_cfg(
+                cfg, pr, selected_profile=policy_res.selected_profile)
 
     def _f(value, default: float) -> float:
         try:
@@ -348,21 +373,21 @@ def select_cost_route(
     router_fallback_reason = str(telemetry.get("router_fallback_reason", "")
                                  or "")
 
-    provider = _provider_for(cfg)
+    provider = _provider_for(effective_cfg)
     econ = provider.economics
     provider_id = str(provider.id or "")
-    optimization = str(getattr(cfg, "cost_optimization", "auto")
+    optimization = str(getattr(effective_cfg, "cost_optimization", "auto")
                        or "auto").strip().lower()
-    plan = str(getattr(cfg, "provider_plan", "") or "").strip().lower()
+    plan = str(getattr(effective_cfg, "provider_plan", "") or "").strip().lower()
     flat_rate = plan in ("glm-coding-plan", "flat-rate")
-    current_model = str(getattr(cfg, "model", "") or "")
+    current_model = str(getattr(effective_cfg, "model", "") or "")
     selected_model = current_model
     policy_route = (policy_res.route if policy_res is not None
                     and policy_res.route is not None else None)
     policy_locked = policy_route is not None
     if policy_locked:
         selected_model = policy_route.model
-    selected_effort = _current_effort(cfg)
+    selected_effort = _current_effort(effective_cfg)
     service_tier = "standard"
     disable_thinking: bool | None = None
     reasons: list[str] = []
@@ -386,7 +411,8 @@ def select_cost_route(
                                  if policy_route is not None else ()),
         }
 
-    if not _is_hosted(cfg):
+    is_local_route = (policy_route is not None and bool(policy_route.local))
+    if is_local_route or not _is_hosted(effective_cfg):
         return CostRoutingDecision(
             selected_model=selected_model, selected_effort=selected_effort,
             service_tier="standard", disable_thinking=None,
