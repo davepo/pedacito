@@ -1,7 +1,7 @@
 # Releasing Pedacito
 
 This is the checklist for cutting a Pedacito (`pdc`) release. It covers the
-two-file version contract, the pre-flight gates, and the merge → tag →
+three-place version contract, the pre-flight gates, and the merge → tag →
 single build/freeze → manual approval-gated exact-byte promotion sequence.
 
 ## Current release: v0.9.6 (prerelease)
@@ -10,7 +10,7 @@ single build/freeze → manual approval-gated exact-byte promotion sequence.
 |---|---|
 | Release branch | `v0.9.6-dev` (Prerelease: WP-9610–WP-9628 native/compatibility execution, strict billing, hosted economics, usage evidence, session cutover, supervision & scoped rescue, edit/budget/outbound hardening, completion verdicts, portability & pre-push CI, artifact integrity; WP-9306 economy routing; WP-9309 partial G6c runner; WP-9319 release prep & Option 1A exact-byte promotion) |
 | License | `AGPL-3.0-only` starting with v0.9.3. Preserve previous MIT releases and tags. |
-| Version in the tree | `0.9.6` in `pyproject.toml` and `pedacito/__init__.py` (bump both together in this release; see step 2) |
+| Version in the tree | `0.9.6` in `pyproject.toml` and `pedacito/__init__.py`, plus `PED_VERSION` in `pedacito/gui/static/sw.js` (bump all three together in this release; see step 2) |
 | CHANGELOG | `## v0.9.6 — 2026-12-20 (Prerelease)` covers all v0.9.6 work packages and the deferred/blocked qualification items |
 | Merged to `main`, tagged, built for upload, or published | No. Each of these happens only after the release is approved (steps 1, 5, 6 and 9 below) |
 | Previous published release | `v0.9.5` prerelease (merged to `main`, tagged, and published to GitHub Releases & PyPI); its history lives in `CHANGELOG.md` |
@@ -18,19 +18,25 @@ single build/freeze → manual approval-gated exact-byte promotion sequence.
 Check PyPI and `git tag --list` before quoting what is published. This file
 does not track the live state of either.
 
-## The version lives in exactly two places
+## The version lives in three places
 
-The version is duplicated today, and the two copies **must be bumped together
+The version is duplicated today, and the copies **must be bumped together
 in the same commit**:
 
 1. `pyproject.toml` — `[project] version`
 2. `pedacito/__init__.py` — `__version__`
+3. `pedacito/gui/static/sw.js` — `PED_VERSION` (the offline-shell service
+   worker cache name; a stale value would serve users the old PWA shell)
 
-`tests/test_release_hygiene.py` is the drift guard: it parses both values,
-fails if they differ, and fails if `CHANGELOG.md` has no `## v<version>`
-heading for that version. `tests/test_v080_release_hygiene.py` and
-`tests/test_wp9023_release_gate.py` pin the historical release contracts, so
-they must stay green as well. Run them before every release commit.
+`tests/test_release_hygiene.py` is the drift guard for the first two: it
+parses both values, fails if they differ, and fails if `CHANGELOG.md` has no
+`## v<version>` heading for that version.
+`tests/test_wp9319_release_version.py` pins the `sw.js` `PED_VERSION` to
+`__version__` (the same constant is also pinned by
+`tests/test_gui_views_v082.py` and `tests/test_wp9022a_gui_modularization.py`).
+`tests/test_v080_release_hygiene.py` and `tests/test_wp9023_release_gate.py`
+pin the historical release contracts, so they must stay green as well. Run
+them before every release commit.
 
 ## Release checklist
 
@@ -39,17 +45,20 @@ they must stay green as well. Run them before every release commit.
 Do not merge, tag, build for upload or publish until the release is explicitly
 approved. Until then, keep landing work on the release branch.
 
-### 2. Bump the version in both files
+### 2. Bump the version in all three places
 
 ```bash
-# Edit both, in one commit:
-#   pyproject.toml            -> [project] version = "X.Y.Z"
-#   pedacito/__init__.py      -> __version__ = "X.Y.Z"
-git diff -- pyproject.toml pedacito/__init__.py
+# Edit all three, in one commit:
+#   pyproject.toml              -> [project] version = "X.Y.Z"
+#   pedacito/__init__.py        -> __version__ = "X.Y.Z"
+#   pedacito/gui/static/sw.js   -> const PED_VERSION = 'X.Y.Z';
+git diff -- pyproject.toml pedacito/__init__.py pedacito/gui/static/sw.js
 ```
 
 Do not hand-edit a built artifact. The build reads `pyproject.toml`; the
-runtime `pdc --version` and the update checker read `__version__`.
+runtime `pdc --version` and the update checker read `__version__`; the
+offline PWA shell cache name reads `PED_VERSION` from
+`pedacito/gui/static/sw.js`.
 
 ### 3. Run the gates
 
@@ -142,9 +151,10 @@ git push origin main
 
 Wait for the CI matrix (Linux 3.11–3.14, Windows and macOS on 3.12) to pass,
 then record the exact merge commit `C` that CI validated. The release tag,
-CHANGELOG heading, `pyproject.toml` version and `pedacito/__init__.py`
-`__version__` must all agree on the canonical PEP 440 version (for example
-`v0.9.6` ↔ `0.9.6` or `v0.9.6rc1` ↔ `0.9.6rc1`; never `v0.9.6-rc1`).
+CHANGELOG heading, `pyproject.toml` version, `pedacito/__init__.py`
+`__version__` and `pedacito/gui/static/sw.js` `PED_VERSION` must all agree on
+the canonical PEP 440 version (for example `v0.9.6` ↔ `0.9.6` or
+`v0.9.6rc1` ↔ `0.9.6rc1`; never `v0.9.6-rc1`).
 
 ### 6. Tag the release
 
