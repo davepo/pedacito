@@ -40,6 +40,57 @@ export class RpcError extends PedacitoError {
   }
 }
 
+/**
+ * A structured WP-9621 `wp9621.error.v1` failure from the owner-only
+ * session cutover surface. Carries the typed core error (`code`, `message`,
+ * `reasons`, `details`) plus an optional resumable `pause` record, so
+ * callers can branch on stale revisions, authorization refusals, pauses and
+ * validation failures without parsing strings.
+ */
+export class CutoverError extends PedacitoError {
+  constructor(message, { code = "", reasons = [], details = {}, pause = null, frame = {} } = {}) {
+    super(message);
+    this.name = "CutoverError";
+    this.code = String(code || "");
+    this.reasons = Array.isArray(reasons) ? reasons.map(String) : [];
+    this.details = details && typeof details === "object" ? details : {};
+    this.pause = pause && typeof pause === "object" ? pause : null;
+    this.frame = frame && typeof frame === "object" ? frame : {};
+  }
+
+  get paused() {
+    return Boolean(this.pause) && this.pause.resumable !== false;
+  }
+
+  get stale() {
+    return this.code === "stale_decision";
+  }
+
+  toDict() {
+    const out = {
+      schema: "wp9621.error.v1",
+      code: this.code,
+      message: String(this.message || ""),
+      reasons: [...this.reasons],
+      details: { ...this.details },
+    };
+    if (this.pause) out.pause = { ...this.pause };
+    return out;
+  }
+
+  static fromFrame(frame) {
+    const payload = frame && frame.cutover_error;
+    if (!payload || typeof payload !== "object") return null;
+    return new CutoverError(String(payload.message || frame.error || ""), {
+      code: payload.code || "",
+      reasons: payload.reasons || [],
+      details: payload.details || {},
+      pause: payload.pause || null,
+      frame,
+    });
+  }
+}
+
 export class ProtocolMismatchError extends PedacitoError {
   constructor(message) {
     super(message);
@@ -363,6 +414,91 @@ export class PedacitoClient extends EventEmitter {
 
   switchProfile(profile, kind = "main") {
     return this._result("switch_profile", { profile: String(profile), kind });
+  }
+
+  // -- WP-9621 workstream B: owner-only session cutover controls ---------
+  // Zero inference: no model, no provider call. Failures raise CutoverError
+  // with the structured wp9621.error.v1 payload when the server attached one.
+
+  _cutoverAuthParams(options = {}) {
+    const params = {};
+    if (options.actor) params.actor = String(options.actor);
+    if (options.delegated) params.delegated = true;
+    if (options.readOnly ?? options.read_only) params.read_only = true;
+    if (options.projectControlled ?? options.project_controlled) {
+      params.project_controlled = true;
+    }
+    const authority = options.authority;
+    if (authority && typeof authority === "object") {
+      params.authority = { ...authority };
+    }
+    return params;
+  }
+
+  async _cutoverResult(method, params = {}) {
+    const frame = await this._request(method, params);
+    if (!frame.ok) {
+      const cutover = CutoverError.fromFrame(frame);
+      if (cutover) throw cutover;
+      throw new RpcError(String(frame.error || `${method} failed`), frame);
+    }
+    return frame.result || {};
+  }
+
+  /** Read the canonical cutover state (stage, counters, next trigger,
+   * pending pause, independent caps). Zero inference. */
+  cutoverStatus(options = {}) {
+    return this._cutoverResult("cutover_status", this._cutoverAuthParams(options));
+  }
+
+  /** Owner-only dry-run preview: destinations, credential readiness, prices,
+   * context and consequences. Zero inference. */
+  cutoverPreview(policy, options = {}) {
+    const params = this._cutoverAuthParams(options);
+    params.policy = policy && typeof policy === "object" ? policy : {};
+    return this._cutoverResult("cutover_preview", params);
+  }
+
+  /** Owner-only authorize/save with expected-revision compare-and-swap. */
+  cutoverSave(policy, { expectedRevision, explicitStage, ...options } = {}) {
+    const params = this._cutoverAuthParams(options);
+    params.policy = policy && typeof policy === "object" ? policy : {};
+    params.expected_revision = Number(expectedRevision);
+    if (explicitStage !== undefined && explicitStage !== null) {
+      params.explicit_stage = Number(explicitStage);
+    }
+    return this._cutoverResult("cutover_save", params);
+  }
+
+  /** Explicit owner stage edit; the consequence is returned. */
+  cutoverEdit(policy, { expectedRevision, resultingStage, ...options } = {}) {
+    const params = this._cutoverAuthParams(options);
+    params.policy = policy && typeof policy === "object" ? policy : {};
+    params.expected_revision = Number(expectedRevision);
+    params.resulting_stage = Number(resultingStage);
+    return this._cutoverResult("cutover_edit", params);
+  }
+
+  /** Owner-only disable preserving history, liability and hard caps. */
+  cutoverDisable({ expectedRevision, ...options } = {}) {
+    const params = this._cutoverAuthParams(options);
+    params.expected_revision = Number(expectedRevision);
+    return this._cutoverResult("cutover_disable", params);
+  }
+
+  /** Owner-only monotonic resume from a resumable pause. */
+  cutoverResume({ expectedRevision, expectedStageRevision, resumeStage, ...options } = {}) {
+    const params = this._cutoverAuthParams(options);
+    if (expectedRevision !== undefined && expectedRevision !== null) {
+      params.expected_revision = Number(expectedRevision);
+    }
+    if (expectedStageRevision !== undefined && expectedStageRevision !== null) {
+      params.expected_stage_revision = Number(expectedStageRevision);
+    }
+    if (resumeStage !== undefined && resumeStage !== null) {
+      params.resume_stage = Number(resumeStage);
+    }
+    return this._cutoverResult("cutover_resume", params);
   }
 
   stderrText() {

@@ -2504,6 +2504,12 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
                 run_cfg, led,
                 **{k: v for k, v in ident.items()
                    if k in _sctx._USAGE_LINEAGE_FIELDS})
+            # WP-9621 B: campaign workers inherit the canonical routed ledger
+            # scope and durable lineage, but never cutover policy-write rights.
+            try:
+                run_cfg._cutover_delegated = True
+            except Exception:
+                pass
         except Exception:
             pass
         client = LLMClient(run_cfg)
@@ -4027,6 +4033,13 @@ class CampaignRunner:
                 self.cfg._session_id = str(self._campaign_session_id or "")
                 self.cfg._campaign_id = str(self.plan.campaign_id)
                 self.cfg._attempt_id = attempt
+            except Exception:
+                pass
+            # WP-9621 B: campaign work-package workers carry durable lineage
+            # and the canonical ledger scope but never cutover policy-write
+            # rights; machine surfaces present a delegated authority (refused).
+            try:
+                self.cfg._cutover_delegated = True
             except Exception:
                 pass
         except Exception:

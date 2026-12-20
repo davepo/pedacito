@@ -1900,6 +1900,464 @@ def _cmd_usage(args) -> int:
         print(text, end="" if text.endswith("\n") else "\n")
     return 0
 
-__all__ = ['_cmd_prune', '_reset_worktrees', '_reset_reindex', '_cmd_reset', '_cmd_checkpoints', '_cmd_export', '_context_task_paths', '_context_nested_instructions', '_cmd_context', '_cmd_history', '_cmd_checkout', '_cmd_undo', '_recover_root', '_recover_status_text', '_recover_candidate_reason', '_recover_code_reason', '_recover_journal_display', '_cmd_recover_list', '_cmd_recover', '_cmd_index_scope', '_cmd_usage']
+# ---------------------------------------------------------------------------
+# WP-9621 workstream B: `pedacito cutover` — owner-only session cutover chain
+# controls wired to the frozen pedacito.session_cutover contract.
+#
+# Zero inference: status/preview/refresh never construct a model client, call
+# a provider or touch the network.  Every mutation is owner-only and uses the
+# core's expected-revision compare-and-swap.  With no chain enabled the legacy
+# dispatch path is preserved untouched.
+# ---------------------------------------------------------------------------
+
+#: Exit code for "consequences shown, waiting for explicit owner confirm".
+_CUTOVER_NEEDS_CONFIRMATION = 4
+
+
+def _cutover_text(key: str, fallback: str, **kw) -> str:
+    """Localized cutover text with an English fallback (keys not yet in
+    catalogs resolve to the fallback until owner C adds them)."""
+    return _usage_text(key, fallback, **kw)
+
+
+def _cutover_root(args) -> Path:
+    return _root(args)
+
+
+def _cutover_config(args, root: Path):
+    """Light config for cutover controls: never a model, index or server."""
+    from ..config import ConfigError
+    try:
+        return _light_config(args)
+    except ConfigError:
+        raise
+    except Exception as exc:  # pragma: no cover - defensive
+        raise ConfigError(str(exc)) from exc
+
+
+def _cutover_load_policy(args) -> dict:
+    """Read a wp9621.policy.v1 document from --policy (inline JSON or a file
+    path).  Malformed input raises ValueError with a clear message."""
+    src = str(getattr(args, "policy", None) or "").strip()
+    if not src:
+        raise ValueError("missing --policy (JSON file path or inline JSON "
+                         "document)")
+    data = None
+    try:
+        data = json.loads(src)
+    except ValueError:
+        data = None
+    if data is None:
+        cand = Path(src).expanduser()
+        if not cand.is_absolute():
+            cand = Path.cwd() / cand
+        try:
+            raw = cand.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(
+                "policy is neither valid inline JSON nor a readable file: "
+                f"{exc}") from exc
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise ValueError(f"policy file is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("policy must be a JSON object (wp9621.policy.v1)")
+    return data
+
+
+def _cutover_authority(args, cfg=None) -> dict:
+    """Owner authority with an authenticated actor id.  Caller-declared
+    delegated/read-only/project-controlled postures are passed through so the
+    frozen core rejects them (fail closed, never downgraded)."""
+    from ..rpc import cutover_authority as _build
+    ident_name = ""
+    try:
+        from .. import instance_paths
+        ident_name = str(instance_paths.current_identity().name or "")
+    except Exception:
+        ident_name = ""
+    params = {
+        "actor": str(getattr(args, "actor", None) or "").strip(),
+        "delegated": bool(getattr(args, "delegated", False)),
+        "read_only": bool(getattr(args, "read_only", False)),
+        "project_controlled": bool(getattr(args, "project_controlled", False)),
+    }
+    return _build(params, cfg, ident_name)
+
+
+def _cutover_ledger(root: Path, *, mutate: bool, create: bool = False):
+    from ..rpc import _cutover_open_ledger
+    return _cutover_open_ledger(root, mutate=mutate, create=create)
+
+
+def _cutover_money(micro) -> str:
+    if micro is None:
+        return "?"
+    try:
+        return f"${int(micro) / 1_000_000:.6f}".rstrip("0").rstrip(".")
+    except Exception:
+        return str(micro)
+
+
+def _cutover_status_lines(payload: dict, ledger=None) -> str:
+    """Human rendering of a wp9621.status.v1 payload: current stage, exact
+    counters with confidence, next trigger, reason, independent caps and
+    resumable pause."""
+    lines: list[str] = []
+    if payload.get("no_chain_enabled"):
+        lines.append(_cutover_text(
+            "cli.cutover.status.no_chain",
+            "No session cutover chain is enabled; the legacy dispatch path "
+            "is in charge (zero inference)."))
+        return "\n".join(lines)
+    policy = payload.get("policy") or {}
+    state = "enabled" if payload.get("policy_enabled") else "disabled"
+    lines.append(_cutover_text(
+        "cli.cutover.status.header",
+        "Session cutover chain: {state} (policy revision {rev}, stage "
+        "{stage}/{stage_rev})").format(
+            state=state,
+            rev=payload.get("policy_revision"),
+            stage=payload.get("stage"),
+            stage_rev=payload.get("stage_revision")))
+    lines.append(_cutover_text(
+        "cli.cutover.status.route",
+        "Active route: {route} ({fingerprint})").format(
+            route=payload.get("active_route") or "-",
+            fingerprint=str(payload.get("active_route_fingerprint") or "-")[:24]))
+    if policy.get("initial_route"):
+        lines.append(_cutover_text(
+            "cli.cutover.status.initial",
+            "Initial route: {route}").format(route=policy.get("initial_route")))
+    counters = payload.get("counters") or {}
+    if counters:
+        lines.append(_cutover_text("cli.cutover.status.counters", "Counters:"))
+        for name, item in counters.items():
+            value = item.get("value")
+            evidence = str(item.get("evidence") or "")
+            conf = ("exact" if evidence == "exact"
+                    else "upper bound" if evidence == "defensible_upper_bound"
+                    else evidence or "unknown")
+            if item.get("unit") == "micro_usd":
+                shown = _cutover_money(value)
+            else:
+                shown = "?" if value is None else str(value)
+            reasons = item.get("blocking_reasons") or []
+            suffix = f" [{', '.join(reasons)}]" if reasons else ""
+            lines.append(f"  {name}: {shown} ({conf}){suffix}")
+    trigger = payload.get("next_trigger")
+    if trigger:
+        lines.append(_cutover_text(
+            "cli.cutover.status.next_trigger",
+            "Next trigger: rule {rule} on {metric} {op} {threshold} -> "
+            "{dest} (current {current}, evidence {evidence})").format(
+                rule=trigger.get("rule_id"), metric=trigger.get("metric"),
+                op=trigger.get("operator"), threshold=trigger.get("threshold"),
+                dest=trigger.get("destination"),
+                current=trigger.get("current_value"),
+                evidence=trigger.get("evidence")))
+    else:
+        lines.append(_cutover_text(
+            "cli.cutover.status.no_trigger",
+            "Next trigger: none eligible yet."))
+    pause = payload.get("pending_pause")
+    if isinstance(pause, dict) and pause:
+        lines.append(_cutover_text(
+            "cli.cutover.status.pause",
+            "Paused: {reason} — {message} (resumable: {resumable})").format(
+                reason=pause.get("reason_code"),
+                message=pause.get("message"),
+                resumable=bool(pause.get("resumable"))))
+        blocking = pause.get("blocking_reasons") or []
+        if blocking:
+            lines.append("  blocking: " + ", ".join(str(b) for b in blocking))
+    decision = payload.get("last_decision")
+    if isinstance(decision, dict) and decision:
+        lines.append(_cutover_text(
+            "cli.cutover.status.last_decision",
+            "Last decision: {code} ({src} -> {dst}, max liability {liab})").format(
+                code=decision.get("reason_code"),
+                src=decision.get("source_route"),
+                dst=decision.get("destination_route"),
+                liab=_cutover_money(
+                    decision.get("maximum_liability_micro_usd"))))
+    if ledger is not None:
+        caps = []
+        try:
+            caps.append(("max_cost_usd", ledger.max_cost_usd))
+            caps.append(("daily_limit_usd", ledger.daily_limit_usd))
+        except Exception:
+            pass
+        if caps:
+            lines.append(_cutover_text(
+                "cli.cutover.status.caps",
+                "Independent caps (always enforced, even after cutover):"))
+            for name, value in caps:
+                lines.append(f"  {name}: {_cutover_money(int(float(value or 0) * 1_000_000))}")
+    lines.append(_cutover_text(
+        "cli.cutover.status.inference",
+        "Inference calls: {n} (viewing/refresh is zero inference)").format(
+            n=payload.get("inference_calls", 0)))
+    return "\n".join(lines)
+
+
+def _cutover_preview_lines(payload: dict) -> str:
+    lines: list[str] = []
+    if payload.get("ok"):
+        lines.append(_cutover_text(
+            "cli.cutover.preview.ok",
+            "Policy preview: valid. Consequences:"))
+    else:
+        lines.append(_cutover_text(
+            "cli.cutover.preview.invalid",
+            "Policy preview: INVALID — no state was changed."))
+    for err in payload.get("errors") or []:
+        lines.append(f"  error [{err.get('code')}]: {err.get('message')}")
+        for reason in err.get("reasons") or []:
+            lines.append(f"    reason: {reason}")
+    cons = payload.get("consequences") or {}
+    if cons:
+        lines.append(_cutover_text(
+            "cli.cutover.preview.stages",
+            "Initial stage {stage} on route {route}; rules advance stages "
+            "monotonically:").format(
+                stage=cons.get("initial_stage"),
+                route=cons.get("initial_route")))
+        for rule in cons.get("rules") or []:
+            lines.append(
+                f"  stage {rule.get('stage')}: {rule.get('metric')} "
+                f"{rule.get('operator')} {rule.get('threshold')}"
+                f"{(' (' + rule.get('mode') + ')') if rule.get('mode') else ''}"
+                f" -> {rule.get('destination')}")
+    for dest in payload.get("destinations") or []:
+        prices = dest.get("prices") or {}
+        lines.append(_cutover_text(
+            "cli.cutover.preview.destination",
+            "Destination {route}: {provider}/{model} @ {endpoint} "
+            "(local: {local}, credential ready: {ready}, in ${pin}/Mtok, "
+            "out ${pout}/Mtok, context {ctx}, max output {maxout})").format(
+                route=dest.get("route"), provider=dest.get("provider"),
+                model=dest.get("model"), endpoint=dest.get("endpoint"),
+                local=dest.get("local"), ready=dest.get("credential_ready"),
+                pin=prices.get("input_per_mtok"),
+                pout=prices.get("output_per_mtok"),
+                ctx=dest.get("context_tokens"),
+                maxout=dest.get("max_output_tokens")))
+    if cons.get("previously_incurred_spend_preserved"):
+        lines.append(_cutover_text(
+            "cli.cutover.preview.spend_preserved",
+            "Previously incurred spend and liability are preserved."))
+    if cons.get("hard_caps_preserved"):
+        lines.append(_cutover_text(
+            "cli.cutover.preview.caps_preserved",
+            "Independent hard caps remain enforced on every destination."))
+    lines.append(_cutover_text(
+        "cli.cutover.preview.inference",
+        "Inference calls: {n} (preview is zero inference)").format(
+            n=payload.get("inference_calls", 0)))
+    return "\n".join(lines)
+
+
+def _cutover_emit(payload: dict, as_json: bool, human: str) -> None:
+    if as_json:
+        print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+    else:
+        print(human)
+
+
+def _cutover_confirm(args, payload: dict) -> bool:
+    """Explicit owner confirmation of shown consequences."""
+    if bool(getattr(args, "yes", False)):
+        return True
+    if not sys.stdin.isatty():
+        return False
+    try:
+        answer = input(_cutover_text(
+            "cli.cutover.confirm.prompt",
+            "Apply this cutover policy to the canonical ledger? [y/N] ")
+        ).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer in ("y", "yes")
+
+
+def _cmd_cutover(args) -> int:
+    """`pedacito cutover`: owner-only session cutover chain controls."""
+    from .. import session_cutover as sc
+    from ..config import ConfigError
+    action = str(getattr(args, "action", "status") or "status").strip().lower()
+    as_json = bool(getattr(args, "json", False))
+    root = _cutover_root(args)
+    if not root.is_dir():
+        print(_cutover_text("cli.cutover.error.root",
+                            "cutover: project root not found: {root}",
+                            root=str(root)), file=sys.stderr)
+        return 2
+    try:
+        cfg = _cutover_config(args, root)
+    except ConfigError as e:
+        print(i18n.t("cli.config_error", message=str(e)), file=sys.stderr)
+        return 2
+    authority = _cutover_authority(args, cfg)
+    try:
+        if action == "status":
+            ledger = _cutover_ledger(root, mutate=False)
+            if ledger is None:
+                payload = {
+                    "schema": sc.STATUS_SCHEMA, "policy": None,
+                    "policy_revision": 0, "stage": 0, "stage_revision": 0,
+                    "policy_enabled": False, "no_chain_enabled": True,
+                    "active_route": "", "active_route_fingerprint": "",
+                    "source_revision": 0, "ledger_revision": 0,
+                    "last_decision": None, "pending_pause": None,
+                    "next_trigger": None, "remaining_rules": [],
+                    "history_count": 0, "read_only": False,
+                    "inference_calls": 0,
+                }
+            else:
+                payload = sc.get_status(ledger, cfg, authority=authority)
+            _cutover_emit(payload, as_json,
+                          _cutover_status_lines(payload, ledger))
+            return 0
+        if action == "preview":
+            policy = _cutover_load_policy(args)
+            payload = sc.preview_policy(cfg, policy, authority=authority)
+            _cutover_emit(payload, as_json, _cutover_preview_lines(payload))
+            return 0 if payload.get("ok") else 1
+        if action in ("save", "confirm"):
+            policy = _cutover_load_policy(args)
+            preview = sc.preview_policy(cfg, policy, authority=authority)
+            if not preview.get("ok"):
+                _cutover_emit(preview, as_json, _cutover_preview_lines(preview))
+                return 1
+            if not _cutover_confirm(args, preview):
+                pending = {
+                    "schema": sc.PREVIEW_SCHEMA, "ok": True,
+                    "needs_confirmation": True, "state_changed": False,
+                    "preview": preview, "inference_calls": 0,
+                }
+                _cutover_emit(
+                    pending, as_json,
+                    _cutover_preview_lines(preview) + "\n" + _cutover_text(
+                        "cli.cutover.confirm.required",
+                        "Consequences shown; nothing was saved. Re-run with "
+                        "--yes (or `cutover confirm --yes`) to apply."))
+                return _CUTOVER_NEEDS_CONFIRMATION
+            expected = getattr(args, "expected_revision", None)
+            if expected is None:
+                expected = 0
+            ledger = _cutover_ledger(root, mutate=True, create=True)
+            payload = sc.save_policy(
+                ledger, cfg, policy, expected_revision=int(expected),
+                explicit_stage=getattr(args, "resulting_stage", None),
+                authority=authority)
+            human = _cutover_text(
+                "cli.cutover.save.ok",
+                "Cutover policy saved: revision {rev}, stage {stage} on "
+                "route {route}.").format(
+                    rev=payload.get("policy_revision"),
+                    stage=payload.get("stage"),
+                    route=payload.get("active_route"))
+            _cutover_emit(payload, as_json, human)
+            return 0
+        if action == "cancel":
+            payload = {
+                "ok": True, "cancelled": True, "state_changed": False,
+                "note": "draft discarded; no ledger state was touched",
+                "inference_calls": 0,
+            }
+            _cutover_emit(payload, as_json, _cutover_text(
+                "cli.cutover.cancel.ok",
+                "Cutover draft cancelled; no state changed and no inference "
+                "was called."))
+            return 0
+        if action == "edit":
+            policy = _cutover_load_policy(args)
+            stage = getattr(args, "resulting_stage", None)
+            if stage is None:
+                raise sc.CutoverValidationError(
+                    "edit requires an explicit --stage (the resulting stage)",
+                    reasons=["resulting_stage_required"])
+            expected = getattr(args, "expected_revision", None)
+            if expected is None:
+                raise sc.CutoverValidationError(
+                    "edit requires --expected-revision (compare-and-swap)",
+                    reasons=["expected_revision_required"])
+            ledger = _cutover_ledger(root, mutate=True, create=True)
+            payload = sc.edit_policy(
+                ledger, cfg, policy, expected_revision=int(expected),
+                resulting_stage=int(stage), authority=authority)
+            human = _cutover_text(
+                "cli.cutover.edit.ok",
+                "Cutover policy edited: revision {rev}, resulting stage "
+                "{stage} on route {route}.").format(
+                    rev=payload.get("policy_revision"),
+                    stage=payload.get("stage"),
+                    route=payload.get("active_route"))
+            _cutover_emit(payload, as_json, human)
+            return 0
+        if action == "disable":
+            expected = getattr(args, "expected_revision", None)
+            if expected is None:
+                raise sc.CutoverValidationError(
+                    "disable requires --expected-revision (compare-and-swap)",
+                    reasons=["expected_revision_required"])
+            ledger = _cutover_ledger(root, mutate=True, create=True)
+            payload = sc.disable_policy(
+                ledger, cfg, expected_revision=int(expected),
+                authority=authority)
+            human = _cutover_text(
+                "cli.cutover.disable.ok",
+                "Cutover chain disabled at revision {rev}; history, "
+                "liability and hard caps are preserved.").format(
+                    rev=payload.get("policy_revision"))
+            _cutover_emit(payload, as_json, human)
+            return 0
+        if action == "resume":
+            ledger = _cutover_ledger(root, mutate=True, create=True)
+            payload = sc.resume_cutover(
+                ledger, cfg,
+                expected_revision=getattr(args, "expected_revision", None),
+                expected_stage_revision=getattr(
+                    args, "expected_stage_revision", None),
+                resume_stage=getattr(args, "resume_stage", None),
+                authority=authority)
+            if payload.get("ok") and payload.get("resumed"):
+                human = _cutover_text(
+                    "cli.cutover.resume.ok",
+                    "Cutover resumed: stage {stage} on route {route}.").format(
+                        stage=payload.get("stage"),
+                        route=payload.get("active_route"))
+            else:
+                human = _cutover_text(
+                    "cli.cutover.resume.paused",
+                    "Resume did not complete; still paused: {message}").format(
+                        message=(payload.get("pending_pause") or {}).get(
+                            "message") or "blocked")
+            _cutover_emit(payload, as_json, human)
+            return 0 if payload.get("ok") else 1
+        raise sc.CutoverValidationError(
+            f"unknown cutover action {action!r}", reasons=["unknown_action"])
+    except sc.CutoverError as exc:
+        payload = exc.to_dict()
+        pause = getattr(exc, "pause", None)
+        if isinstance(pause, dict) and pause:
+            payload["pause"] = dict(pause)
+        if as_json:
+            print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+        else:
+            print(f"cutover: {exc.message}", file=sys.stderr)
+            for reason in exc.reasons:
+                print(f"  reason: {reason}", file=sys.stderr)
+            if isinstance(pause, dict) and pause.get("message"):
+                print(f"  pause: {pause['message']}", file=sys.stderr)
+        return 1
+    except (ValueError, OSError) as exc:
+        print(f"cutover: {exc}", file=sys.stderr)
+        return 2
+
+
+__all__ = ['_cmd_prune', '_reset_worktrees', '_reset_reindex', '_cmd_reset', '_cmd_checkpoints', '_cmd_export', '_context_task_paths', '_context_nested_instructions', '_cmd_context', '_cmd_history', '_cmd_checkout', '_cmd_undo', '_recover_root', '_recover_status_text', '_recover_candidate_reason', '_recover_code_reason', '_recover_journal_display', '_cmd_recover_list', '_cmd_recover', '_cmd_index_scope', '_cmd_usage', '_cmd_cutover']
 
 _common.forward_handlers(globals(), __all__)

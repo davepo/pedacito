@@ -354,6 +354,11 @@ def _resolve_handler(cmd):
     if cmd == "usage" and cmd not in _registry.COMMAND_HANDLERS:
         from .cmd_state import _cmd_usage
         return _cmd_usage if globals().get("_cmd_usage") is None else globals()["_cmd_usage"]
+    if cmd == "cutover" and cmd not in _registry.COMMAND_HANDLERS:
+        # WP-9621 B: owner-only cutover chain controls live in cmd_state so
+        # they resolve through the same synced runtime namespace as usage.
+        from .cmd_state import _cmd_cutover
+        return _cmd_cutover if globals().get("_cmd_cutover") is None else globals()["_cmd_cutover"]
     _module, name = _registry.COMMAND_HANDLERS[cmd]
     return globals()[name]
 
@@ -1226,6 +1231,10 @@ def _dispatch_main(argv=None) -> int:
         except Exception as exc:
             print(f"usage: {exc}", file=sys.stderr)
             return 2
+    # WP-9621 B: cutover status/preview/refresh never load a model or index;
+    # the handler loads a light config itself and keeps zero inference.
+    if getattr(args, "cmd", "") == "cutover":
+        return _resolve_handler("cutover")(args)
     # `pdc doctor` is the documented alias of `pdc config --doctor`: map it
     # onto the config surface before path/config resolution so both share one
     # implementation (and one set of probes).

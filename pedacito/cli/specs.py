@@ -2337,4 +2337,68 @@ COMMAND_SPECS = [
              ]},
         ], dest="evidence_action", required=True),
      ]},
+    # WP-9621 workstream B: owner-only session cutover chain controls.
+    # Appended last so the existing --help subcommand order is preserved.
+    {"name": "cutover", "help": ot_(
+        "cli.cmd.cutover",
+        "owner-only session cutover chain: preview, save, confirm, cancel, "
+        "edit, disable, status and resume"),
+     "description": "Manage the opt-in WP-9621 session cutover policy on the "
+                    "canonical routed-session billing ledger. Every action "
+                    "except status is owner-only and uses an expected-revision "
+                    "compare-and-swap; viewing and refreshing never call a "
+                    "model (zero inference). When no chain is enabled the "
+                    "legacy dispatch path is preserved.", "args": [
+        arg(("action",), nargs="?", default="status",
+            choices=("status", "preview", "save", "confirm", "cancel",
+                     "edit", "disable", "resume"),
+            help=ot_("cli.cutover.opt.action",
+                     "status (default), preview, save, confirm, cancel, "
+                     "edit, disable or resume")),
+        arg(("--policy",), default=None, metavar="SOURCE",
+            help=ot_("cli.cutover.opt.policy",
+                     "policy JSON document: a file path or inline JSON")),
+        arg(("--expected-revision",), dest="expected_revision", type=int,
+            default=None, metavar="N",
+            help=ot_("cli.cutover.opt.expected_revision",
+                     "expected current policy revision (compare-and-swap)")),
+        arg(("--stage",), dest="resulting_stage", type=int, default=None,
+            metavar="N",
+            help=ot_("cli.cutover.opt.stage",
+                     "explicit resulting stage for save/edit (0..len(rules))")),
+        arg(("--resume-stage",), dest="resume_stage", type=int, default=None,
+            metavar="N",
+            help=ot_("cli.cutover.opt.resume_stage",
+                     "monotonic resume stage for resume (may only advance)")),
+        arg(("--expected-stage-revision",), dest="expected_stage_revision",
+            type=int, default=None, metavar="N",
+            help=ot_("cli.cutover.opt.expected_stage_revision",
+                     "expected stage revision for resume")),
+        arg(("--session",), default=None, metavar="ID",
+            help=ot_("cli.cutover.opt.session",
+                     "session whose canonical cutover ledger to operate on")),
+        arg(("--yes", "-y"), dest="yes", action="store_true",
+            help=ot_("cli.cutover.opt.yes",
+                     "confirm the shown consequences without prompting")),
+        arg(("--json",), dest="json", action="store_true",
+            help=ot_("cli.cutover.opt.json",
+                     "print the versioned JSON payload (zero inference)")),
+        arg(("--root",), default=None, help="project root"),
+        arg(("--config",), metavar="FILE"),
+        arg(("--profile",), metavar="NAME"),
+        arg(("--actor",), default=None,
+            help=ot_("cli.cutover.opt.actor",
+                     "authenticated actor id recorded on owner mutations")),
+        arg(("--delegated",), dest="delegated", action="store_true",
+            help=ot_("cli.cutover.opt.delegated",
+                     "present a delegated worker identity (rejected: owner-only)")),
+        arg(("--read-only",), dest="read_only", action="store_true",
+            help=ot_("cli.cutover.opt.read_only",
+                     "present a read-only handle identity (rejected)")),
+        arg(("--project-controlled",), dest="project_controlled",
+            action="store_true",
+            help=ot_("cli.cutover.opt.project_controlled",
+                     "present a project-controlled identity (rejected)")),
+        arg(("--lang",), choices=LANGS, default=SUPPRESS, help=t_("cli.opt.lang")),
+     ]},
 ]  # COMMAND_SPECS_END

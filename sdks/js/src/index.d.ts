@@ -107,6 +107,49 @@ export declare class RpcError extends PedacitoError {
 }
 export declare class ProtocolMismatchError extends PedacitoError {}
 
+/** Caller-declared posture for WP-9621 cutover calls. Omitted flags mean
+ * "act as the local owner surface"; descendant/read-only/project-controlled
+ * clients pass them and the server refuses policy writes. */
+export interface CutoverOptions {
+  actor?: string;
+  delegated?: boolean;
+  readOnly?: boolean;
+  read_only?: boolean;
+  projectControlled?: boolean;
+  project_controlled?: boolean;
+  authority?: Record<string, unknown>;
+}
+
+/** A structured WP-9621 `wp9621.error.v1` failure. */
+export declare class CutoverError extends PedacitoError {
+  readonly code: string;
+  readonly reasons: readonly string[];
+  readonly details: Record<string, unknown>;
+  readonly pause: Record<string, unknown> | null;
+  readonly frame: Record<string, unknown>;
+  readonly paused: boolean;
+  readonly stale: boolean;
+  toDict(): Record<string, unknown>;
+  static fromFrame(frame: Record<string, unknown>): CutoverError | null;
+}
+
+export interface CutoverSaveOptions extends CutoverOptions {
+  expectedRevision: number;
+  explicitStage?: number;
+}
+export interface CutoverEditOptions extends CutoverOptions {
+  expectedRevision: number;
+  resultingStage: number;
+}
+export interface CutoverDisableOptions extends CutoverOptions {
+  expectedRevision: number;
+}
+export interface CutoverResumeOptions extends CutoverOptions {
+  expectedRevision?: number;
+  expectedStageRevision?: number;
+  resumeStage?: number;
+}
+
 export declare class PedacitoClient extends EventEmitter {
   constructor(project?: string, options?: ClientOptions);
   readonly project: string;
@@ -129,6 +172,21 @@ export declare class PedacitoClient extends EventEmitter {
     profile: string,
     kind?: "main" | "scout",
   ): Promise<Record<string, unknown>>;
+  cutoverStatus(options?: CutoverOptions): Promise<Record<string, unknown>>;
+  cutoverPreview(
+    policy: Record<string, unknown>,
+    options?: CutoverOptions,
+  ): Promise<Record<string, unknown>>;
+  cutoverSave(
+    policy: Record<string, unknown>,
+    options: CutoverSaveOptions,
+  ): Promise<Record<string, unknown>>;
+  cutoverEdit(
+    policy: Record<string, unknown>,
+    options: CutoverEditOptions,
+  ): Promise<Record<string, unknown>>;
+  cutoverDisable(options: CutoverDisableOptions): Promise<Record<string, unknown>>;
+  cutoverResume(options?: CutoverResumeOptions): Promise<Record<string, unknown>>;
   stderrText(): string;
   on(event: "event", listener: (frame: RpcEvent) => void): this;
   on(event: "stderr", listener: (line: string) => void): this;

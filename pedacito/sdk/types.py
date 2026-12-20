@@ -15,6 +15,7 @@ from typing import Any
 
 __all__ = [
     "AskResult",
+    "CutoverError",
     "PedacitoError",
     "PermissionRequest",
     "ProtocolMismatchError",
@@ -36,6 +37,64 @@ class RpcError(PedacitoError):
     def __init__(self, message: str, frame: dict[str, Any] | None = None):
         super().__init__(message)
         self.frame = frame or {}
+
+
+class CutoverError(PedacitoError):
+    """A structured WP-9621 ``wp9621.error.v1`` failure.
+
+    Carries the typed core error (``code``, ``message``, ``reasons``,
+    ``details``) plus an optional resumable ``pause`` record, so machine
+    callers can branch on stale revisions, authorization refusals, pauses and
+    validation failures without parsing strings.
+    """
+
+    def __init__(self, message: str, *, code: str = "",
+                 reasons: tuple[str, ...] | list[str] = (),
+                 details: dict[str, Any] | None = None,
+                 pause: dict[str, Any] | None = None,
+                 frame: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.code = str(code or "")
+        self.message = str(message or "")
+        self.reasons = tuple(str(r) for r in (reasons or ()))
+        self.details = dict(details or {})
+        self.pause = dict(pause or {}) if isinstance(pause, dict) else None
+        self.frame = dict(frame or {})
+
+    @property
+    def paused(self) -> bool:
+        return bool(self.pause) and bool(self.pause.get("resumable", True))
+
+    @property
+    def stale(self) -> bool:
+        return self.code == "stale_decision"
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "schema": "wp9621.error.v1",
+            "code": self.code,
+            "message": self.message,
+            "reasons": list(self.reasons),
+            "details": dict(self.details),
+        }
+        if self.pause:
+            out["pause"] = dict(self.pause)
+        return out
+
+    @classmethod
+    def from_frame(cls, frame: dict[str, Any]) -> "CutoverError | None":
+        """Build from an RPC response frame carrying ``cutover_error``."""
+        payload = frame.get("cutover_error")
+        if not isinstance(payload, dict):
+            return None
+        return cls(
+            str(payload.get("message") or frame.get("error") or ""),
+            code=str(payload.get("code") or ""),
+            reasons=payload.get("reasons") or (),
+            details=payload.get("details") or {},
+            pause=payload.get("pause"),
+            frame=frame,
+        )
 
 
 class RpcTimeoutError(PedacitoError):

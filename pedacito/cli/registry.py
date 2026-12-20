@@ -84,6 +84,8 @@ COMMAND_HANDLERS = {
     "export": ("cmd_state", "_cmd_export"),
     "context": ("cmd_state", "_cmd_context"),
     "history": ("cmd_state", "_cmd_history"),
+    # WP-9621 workstream B: owner-only session cutover chain controls.
+    "cutover": ("cmd_state", "_cmd_cutover"),
     "parsers": ("cmd_tools", "_cmd_parsers"),
     "serve": ("cmd_ops", "_cmd_serve"),
     "procs": ("cmd_ops", "_cmd_procs"),

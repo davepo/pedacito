@@ -89,6 +89,11 @@ CAPABILITIES = {
     # method and frame below. Older 0.4.0 clients keep working unchanged
     # because only this capability key was added; no envelope or method changed.
     "sdk_conformance": True,
+    # WP-9621 workstream B adds owner-only session cutover methods
+    # (`cutover_status`/`cutover_preview`/`cutover_save`/`cutover_edit`/
+    # `cutover_disable`/`cutover_resume`), advertised through `describe()`'s
+    # method docs. No new capability key: the pinned v0.5.2 conformance
+    # fixture must enumerate every advertised capability and stays untouched.
 }
 
 # How long a worker waits for a permission decision before the request is
@@ -440,7 +445,11 @@ def _external_write_covered(allowed, key: str) -> bool:
 
 _METHODS = _TASK_METHODS + ("steer", "permission_reply", "cancel",
                             "consolidate", "switch_profile", "status",
-                            "usage", "hello")
+                            "usage", "hello",
+                            # WP-9621 workstream B machine surface
+                            "cutover_status", "cutover_preview",
+                            "cutover_save", "cutover_edit",
+                            "cutover_disable", "cutover_resume")
 
 #: Per-method documentation for `pedacito rpc --describe`. Kept next to the
 #: dispatcher so a machine client can discover the wire without scraping help.
@@ -495,6 +504,50 @@ _METHOD_DOCS: dict[str, dict] = {
                   "(schema_version, contract, identity, coverage, summary, "
                   "detail, rule_counters, headroom, statement_comparison, "
                   "warnings); never mutates the ledger or calls a model",
+    },
+    "cutover_status": {
+        "params": {"actor": "string (authenticated actor id, optional)",
+                   "authority": "object (optional caller-declared posture; "
+                                "delegated/read_only/project_controlled flags "
+                                "are honored and never downgraded)"},
+        "result": "versioned wp9621.status.v1 read-only projection (stage, "
+                  "policy_revision, stage_revision, active route, exact "
+                  "counters with evidence, next trigger, pending pause, "
+                  "independent caps); zero inference, zero mutation",
+    },
+    "cutover_preview": {
+        "params": {"policy": "object (required; wp9621.policy.v1 document)",
+                   "actor": "string", "authority": "object"},
+        "result": "versioned wp9621.preview.v1 (ok, errors, destinations with "
+                  "credential readiness/prices/context, consequences); "
+                  "owner-only dry run; zero inference",
+    },
+    "cutover_save": {
+        "params": {"policy": "object (required)",
+                   "expected_revision": "int (required; compare-and-swap)",
+                   "explicit_stage": "int|null (optional explicit stage)",
+                   "actor": "string", "authority": "object"},
+        "result": "wp9621.status.v1-shaped save receipt; owner-only; invalid "
+                  "edits leave the previous policy untouched",
+    },
+    "cutover_edit": {
+        "params": {"policy": "object (required)",
+                   "expected_revision": "int (required)",
+                   "resulting_stage": "int (required; explicit owner stage)",
+                   "actor": "string", "authority": "object"},
+        "result": "wp9621.status.v1-shaped edit receipt with consequences",
+    },
+    "cutover_disable": {
+        "params": {"expected_revision": "int (required)",
+                   "actor": "string", "authority": "object"},
+        "result": "disable receipt preserving history, liability and hard caps",
+    },
+    "cutover_resume": {
+        "params": {"expected_revision": "int|null",
+                   "expected_stage_revision": "int|null",
+                   "resume_stage": "int|null (monotonic; may only advance)",
+                   "actor": "string", "authority": "object"},
+        "result": "resume receipt or a structured resumable pause; owner-only",
     },
     "hello": {"params": {}, "result": "protocol_version, capabilities, "
                                       "instance"},
@@ -886,6 +939,175 @@ def _rpc_find_usage_ledger(root: Path, field: str, ident: str):
         "no authorized ledger found for the requested scope")
 
 
+# --------------------------------------------------------------------------
+# WP-9621 workstream B: owner-only session cutover machine surface.
+#
+# Authority is fail closed.  Caller-declared delegated/read_only/
+# project_controlled postures are always honored and never downgraded, and a
+# lineage identity marking a descendant or worker context (subagent child,
+# scheduled task, campaign worker, retry, parented session) is presented as
+# delegated so the frozen core refuses every policy write and inspection from
+# it.  Trusted session/root lineage identity still propagates through the
+# existing WP-9619 bindings; it never grants policy-write rights.
+# --------------------------------------------------------------------------
+
+_CUTOVER_DESCENDANT_ENV_KEYS = (
+    "PEDACITO_USAGE_CHILD_ID",
+    "PEDACITO_USAGE_ROLE",
+    "PEDACITO_USAGE_SITE",
+    "PEDACITO_USAGE_SCHEDULED_TASK_ID",
+    "PEDACITO_USAGE_ACTOR",
+    "PEDACITO_USAGE_PARENT_TASK_ID",
+)
+_CUTOVER_DESCENDANT_ROLES = frozenset({
+    "subagent", "scheduled", "scheduler", "campaign_worker", "campaign",
+    "worker", "child",
+})
+_CUTOVER_DESCENDANT_SITES = frozenset({
+    "subagent", "scheduler", "campaign", "child",
+})
+
+#: The WP-9621 machine-surface methods (owner-only policy management plus
+#: zero-inference reads).
+_CUTOVER_METHODS = frozenset({
+    "cutover_status", "cutover_preview", "cutover_save", "cutover_edit",
+    "cutover_disable", "cutover_resume",
+})
+
+
+def cutover_lineage_posture(cfg=None, env=None):
+    """Return ``(delegated, reasons, lineage_identity)`` for this context.
+
+    ``reasons`` names every descendant marker found (environment lineage,
+    cfg lineage identity fields or an explicit ``_cutover_delegated``
+    posture).  Any reason makes the context delegated: the frozen core then
+    refuses cutover policy writes (and inspection) with a structured
+    ``wp9621.error.v1`` authorization error.
+    """
+    import os
+    env = os.environ if env is None else env
+    reasons: list[str] = []
+    for key in _CUTOVER_DESCENDANT_ENV_KEYS:
+        if str(env.get(key, "") or "").strip():
+            reasons.append(f"lineage_env:{key}")
+    ident: dict = {}
+    try:
+        from . import session_ctx as _sctx
+        if cfg is not None:
+            ident = dict(_sctx.usage_lineage_identity(cfg) or {})
+    except Exception:
+        ident = {}
+    if bool(getattr(cfg, "_cutover_delegated", False)):
+        reasons.append("cutover_delegated_posture")
+    if str(ident.get("child_id") or "").strip():
+        reasons.append("lineage_child")
+    if str(ident.get("parent_task_id") or "").strip():
+        reasons.append("lineage_parent")
+    role = str(ident.get("role") or "").strip().lower()
+    site = str(ident.get("site") or "").strip().lower()
+    if role in _CUTOVER_DESCENDANT_ROLES:
+        reasons.append(f"lineage_role:{role}")
+    if site in _CUTOVER_DESCENDANT_SITES:
+        reasons.append(f"lineage_site:{site}")
+    if str(ident.get("scheduled_task_id") or "").strip():
+        reasons.append("lineage_scheduled")
+    if str(ident.get("retry_of") or "").strip():
+        reasons.append("lineage_retry")
+    return bool(reasons), reasons, ident
+
+
+def cutover_authority(params: dict | None = None, cfg=None,
+                      ident_name: str = "") -> dict:
+    """Build the WP-9621 authority payload for one machine-surface call.
+
+    Local owner surfaces (CLI, warm RPC process) act with owner authority
+    under an authenticated actor id (explicit ``actor`` param, the instance
+    identity name or ``"owner"``).  Declared non-owner postures and descendant
+    lineage always win, so delegated/read-only/project-controlled callers are
+    rejected by :mod:`pedacito.session_cutover` instead of being trusted.
+    """
+    params = params if isinstance(params, dict) else {}
+    declared = params.get("authority")
+    if not isinstance(declared, dict):
+        declared = {}
+    delegated_ctx, reasons, _ident = cutover_lineage_posture(cfg)
+    delegated = (delegated_ctx
+                 or bool(declared.get("delegated"))
+                 or bool(params.get("delegated")))
+    read_only = bool(declared.get("read_only")) or bool(params.get("read_only"))
+    project_controlled = (bool(declared.get("project_controlled"))
+                          or bool(params.get("project_controlled")))
+    actor = str(params.get("actor") or declared.get("actor") or "").strip()
+    if not actor:
+        actor = str(ident_name or "").strip() or "owner"
+    return {
+        "owner": not (delegated or read_only or project_controlled),
+        "actor": actor,
+        "delegated": delegated,
+        "project_controlled": project_controlled,
+        "read_only": read_only,
+        "lineage_reasons": reasons,
+    }
+
+
+def _cutover_error_payload(exc) -> dict:
+    """Structured ``wp9621.error.v1`` payload, including a pause record."""
+    payload = exc.to_dict()
+    pause = getattr(exc, "pause", None)
+    if isinstance(pause, dict) and pause:
+        payload["pause"] = dict(pause)
+    return payload
+
+
+def _cutover_billing_dir(root: Path) -> Path:
+    return _rpc_billing_dir(root)
+
+
+def _cutover_ledger_path(root: Path) -> Path | None:
+    """The canonical routed-session ledger: newest durable ledger in the
+    project's authorized billing directory.  ``None`` when no ledger exists
+    (the billing directory may be absent on a fresh project)."""
+    try:
+        bdir = _rpc_billing_dir(root)
+    except Exception:
+        return None
+    if not bdir.is_dir():
+        return None
+    rows = []
+    for path in bdir.glob("*.json"):
+        try:
+            real = path.resolve()
+            if real.is_relative_to(bdir) and real.is_file():
+                rows.append((real.stat().st_mtime, real))
+        except OSError:
+            continue
+    if not rows:
+        return None
+    rows.sort()
+    return rows[-1][1]
+
+
+def _cutover_open_ledger(root: Path, *, mutate: bool,
+                         create: bool = False):
+    """Open the canonical ledger writer/read-only (or create it on first
+    owner authorization).  Returns ``None`` when nothing exists and creation
+    is not allowed."""
+    from . import billing, instance_paths
+    path = _cutover_ledger_path(root)
+    if path is None:
+        if not create:
+            return None
+        bdir = instance_paths.project_state_dir(root) / "billing"
+        ledger = billing.create_task_ledger(
+            "cutover_session", budget_dir=bdir)
+        return ledger
+    if mutate:
+        # Reopen through the durable path: persisted root/project identities
+        # and caps survive; nothing is reset.
+        return billing.BillingLedger(path)
+    return _sctx_read_only_ledger(path)
+
+
 class RpcOut:
     """Thread-safe JSONL writer for stdout - the one stream every frame obeys.
 
@@ -1217,6 +1439,9 @@ class RpcServer:
                 return self._frame(req_id, method, error=str(exc))
             return self._frame(req_id, method, result=payload)
 
+        if method in _CUTOVER_METHODS:
+            return self._cutover_dispatch(req_id, method, params)
+
         if method == "status":
             try:
                 payload = dict(self._status())
@@ -1327,6 +1552,130 @@ class RpcServer:
         return self._frame(req_id, method,
                            error=f"unknown method {method!r}; expected one of "
                                  f"{list(_METHODS)}")
+
+    # ------------------------------------------------------------------ #
+    # WP-9621 workstream B: owner-only session cutover machine surface
+    # ------------------------------------------------------------------ #
+    def _cutover_dispatch(self, req_id: Any, method: str,
+                          params: dict) -> dict:
+        """Serve one cutover request with structured ``wp9621.error.v1``
+        payloads.  Every branch is zero inference: no model, no provider call,
+        no network.  Failures carry the typed core error next to the standard
+        ``error`` string so SDKs can branch on ``code``/``reasons``/``pause``.
+        """
+        from . import session_cutover as sc
+        ctx = _RPC_RUN_CONTEXT.get() or {}
+        cfg = ctx.get("cfg")
+        root = ctx.get("root")
+        if root is None and cfg is not None:
+            root = getattr(cfg, "_root", None) or getattr(cfg, "root", None)
+        if root is None:
+            return self._frame(req_id, method,
+                               error="cutover requires a bound project root")
+        try:
+            root = Path(str(root)).expanduser().resolve()
+        except OSError as exc:
+            return self._frame(req_id, method, error=str(exc))
+        ident_name = ""
+        try:
+            from . import instance_paths as _ip
+            ident_name = str(_ip.current_identity().name or "")
+        except Exception:
+            ident_name = ""
+        authority = cutover_authority(params, cfg, ident_name)
+        try:
+            if method == "cutover_status":
+                ledger = _cutover_open_ledger(root, mutate=False)
+                if ledger is None:
+                    # No chain has ever been authorized here: the legacy
+                    # dispatch path stays in charge.  Read-only, zero calls.
+                    result = {
+                        "schema": sc.STATUS_SCHEMA, "policy": None,
+                        "policy_revision": 0, "stage": 0, "stage_revision": 0,
+                        "policy_enabled": False, "no_chain_enabled": True,
+                        "active_route": "", "active_route_fingerprint": "",
+                        "source_revision": 0, "ledger_revision": 0,
+                        "last_decision": None, "pending_pause": None,
+                        "next_trigger": None, "remaining_rules": [],
+                        "history_count": 0, "read_only": False,
+                        "inference_calls": 0,
+                    }
+                else:
+                    result = sc.get_status(ledger, cfg, authority=authority)
+            elif method == "cutover_preview":
+                policy = params.get("policy")
+                if not isinstance(policy, dict):
+                    return self._frame(
+                        req_id, method,
+                        error="missing params.policy (wp9621.policy.v1 object)")
+                if cfg is None:
+                    return self._frame(
+                        req_id, method,
+                        error="cutover preview requires a bound config")
+                result = sc.preview_policy(cfg, policy, authority=authority)
+            elif method in ("cutover_save", "cutover_edit",
+                            "cutover_disable", "cutover_resume"):
+                if cfg is None:
+                    return self._frame(
+                        req_id, method,
+                        error="cutover mutation requires a bound config")
+                ledger = _cutover_open_ledger(
+                    root, mutate=True, create=(method == "cutover_save"))
+                if ledger is None:
+                    raise sc.CutoverStaleError(
+                        "no canonical cutover ledger exists yet; save a "
+                        "policy first", details={"no_ledger": True})
+                if method == "cutover_save":
+                    policy = params.get("policy")
+                    if not isinstance(policy, dict):
+                        return self._frame(
+                            req_id, method,
+                            error="missing params.policy (wp9621.policy.v1 "
+                                  "object)")
+                    result = sc.save_policy(
+                        ledger, cfg, policy,
+                        expected_revision=params.get("expected_revision"),
+                        explicit_stage=params.get("explicit_stage"),
+                        authority=authority)
+                elif method == "cutover_edit":
+                    policy = params.get("policy")
+                    if not isinstance(policy, dict):
+                        return self._frame(
+                            req_id, method,
+                            error="missing params.policy (wp9621.policy.v1 "
+                                  "object)")
+                    result = sc.edit_policy(
+                        ledger, cfg, policy,
+                        expected_revision=params.get("expected_revision"),
+                        resulting_stage=params.get("resulting_stage"),
+                        authority=authority)
+                elif method == "cutover_disable":
+                    result = sc.disable_policy(
+                        ledger, cfg,
+                        expected_revision=params.get("expected_revision"),
+                        authority=authority)
+                else:  # cutover_resume
+                    result = sc.resume_cutover(
+                        ledger, cfg,
+                        expected_revision=params.get("expected_revision"),
+                        expected_stage_revision=params.get(
+                            "expected_stage_revision"),
+                        resume_stage=params.get("resume_stage"),
+                        authority=authority)
+            else:  # pragma: no cover - guarded by _CUTOVER_METHODS
+                return self._frame(req_id, method, error=f"unknown {method}")
+        except sc.CutoverError as exc:
+            frame = self._frame(req_id, method, error=str(exc))
+            frame["cutover_error"] = _cutover_error_payload(exc)
+            return frame
+        except (TypeError, ValueError, OSError) as exc:
+            frame = self._frame(req_id, method, error=str(exc))
+            frame["cutover_error"] = {
+                "schema": sc.ERROR_SCHEMA, "code": "request_invalid",
+                "message": str(exc), "reasons": [], "details": {},
+            }
+            return frame
+        return self._frame(req_id, method, result=result)
 
     # ------------------------------------------------------------------ #
     # task worker

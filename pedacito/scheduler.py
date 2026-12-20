@@ -651,6 +651,14 @@ def run_task_guarded(cfg, root, task: str, *, max_cost_usd: float = 0.50,
         "PEDACITO_USAGE_ROLE": "scheduled",
         "PEDACITO_USAGE_CAMPAIGN_ID": str(getattr(cfg, "_campaign_id", "") or ""),
     }
+    # WP-9621 B: scheduled workers inherit the durable lineage identity but
+    # never cutover policy-write rights.  The machine surfaces read this
+    # fail-closed posture (and the lineage env above) and present a delegated
+    # authority, which the frozen core refuses.
+    try:
+        cfg._cutover_delegated = True
+    except Exception:
+        pass
     try:
         sandbox.enforce_unattended_gate(cfg, background=True)
         is_git = _is_git_repo(root)

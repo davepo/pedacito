@@ -728,6 +728,14 @@ def _child_context(
             cfg._session_id = str(child.session_id)
         except Exception:
             pass
+        # WP-9621 B: trusted lineage identity propagates to the child, but a
+        # subagent never inherits cutover policy-write rights.  The machine
+        # surfaces read this fail-closed posture and present a delegated
+        # authority, which the frozen core refuses.
+        try:
+            cfg._cutover_delegated = True
+        except Exception:
+            pass
     except Exception:
         pass
     sink = _event_sink(run_root, cfg)
