@@ -320,6 +320,27 @@ def getattr_or_key(obj: Any, key: str) -> Any:
     return getattr(obj, key, None)
 
 
+def _norm_url_model(model: str) -> str:
+    raw = str(model or "").strip()
+    if raw.startswith("models/"):
+        raw = raw[len("models/"):].strip()
+    return raw
+
+
+def extract_url_addressed_model(url: str) -> str:
+    """Return decoded model name from Gemini ``.../models/{model}:generateContent``
+    or ``:streamGenerateContent`` URLs; ``""`` for body-addressed endpoints."""
+    raw = str(url or "").split("?", 1)[0].strip()
+    if not raw or "/models/" not in raw:
+        return ""
+    after_models = raw.rsplit("/models/", 1)[1]
+    model_part, sep, action = after_models.rpartition(":")
+    if not sep or action not in ("generateContent", "streamGenerateContent"):
+        return ""
+    from urllib.parse import unquote
+    return _norm_url_model(unquote(model_part))
+
+
 def _resolve_routes(cfg: Any) -> tuple[list[Any], dict[str, str], dict[str, Any]]:
     """Return (routes, profile_for_key, route_by_profile)."""
     from . import model_policy as mp
@@ -2062,6 +2083,14 @@ def validate_dispatch(
                                     or norm_url.startswith(route_ep + "/")
                                     or norm_url.startswith(route_ep + ":")):
                                 reasons.append("destination_mismatch")
+                            url_model = extract_url_addressed_model(url)
+                            route_model = str(getattr(route, "model", "") or "")
+                            if (
+                                url_model
+                                and route_model
+                                and url_model != _norm_url_model(route_model)
+                            ):
+                                reasons.append("destination_model_mismatch")
                 except CutoverError as exc:
                     reasons.extend(exc.reasons or [exc.code])
             if int(routing.get("stage") or 0) != int(stored.get("stage") or 0):

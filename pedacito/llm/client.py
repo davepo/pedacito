@@ -3106,11 +3106,39 @@ class LLMClient(
         selected_profile = str(detail.get("profile") or prepared.get("selected_route") or "")
         current_url = str(getattr(self.cfg, "base_url", "") or "").rstrip("/")
         quote_model = str(getattr(quote, "model", "") or "")
-        # Compare against the actually rendered payload route, not merely cfg.
+        # Verify the actually rendered wire route (body-addressed vs URL-addressed).
+        if "model" in payload:
+            # Body-addressed transports (OpenAI-compat, Anthropic, Responses):
+            # presence of the "model" key binds the wire model; empty/mismatched
+            # values still trigger rebind / fail closed.
+            wire_model_mismatch = bool(
+                selected_model
+                and str(payload.get("model") or "").strip() != selected_model
+            )
+        else:
+            # URL-addressed transports (native Gemini): verify rendered URL model
+            # when present, alongside quote_model below.
+            url_model = sc.extract_url_addressed_model(endpoint)
+            wire_model_mismatch = bool(
+                selected_model
+                and url_model
+                and url_model != sc._norm_url_model(selected_model)
+            )
+        norm_ep = str(endpoint or "").split("?", 1)[0].rstrip("/")
+        endpoint_mismatch = bool(
+            selected_ep
+            and norm_ep
+            and not (
+                norm_ep == selected_ep
+                or norm_ep.startswith(selected_ep + "/")
+                or norm_ep.startswith(selected_ep + ":")
+            )
+        )
         needs_rebind = bool(
             quote_model != selected_model
-            or (selected_model and str(payload.get("model") or "") != selected_model)
+            or wire_model_mismatch
             or (selected_ep and current_url and current_url != selected_ep)
+            or endpoint_mismatch
         )
         if needs_rebind:
             tried = getattr(self._request_local, "cutover_tried", None)
