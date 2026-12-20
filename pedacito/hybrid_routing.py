@@ -407,7 +407,7 @@ def _validate_state_dir(
         raise RescueDenied(("invalid_state_dir",)) from exc
     if resolved == base or base not in resolved.parents:
         raise RescueDenied(("state_path_outside_workspace",))
-    return state_dir_p
+    return resolved
 
 
 def _validate_state_file(
@@ -426,18 +426,26 @@ def _validate_state_file(
     if not rel.parts or any(part == ".." for part in rel.parts):
         raise RescueDenied(("state_path_outside_workspace",))
     cur = state_dir_p
-    for part in rel.parts:
+    for part in rel.parts[:-1]:
         cur = cur / part
         if cur.is_symlink():
             raise RescueDenied(("state_path_symlink_not_allowed",
                                 "state_path_outside_workspace"))
+        if cur.exists() and not cur.is_dir():
+            raise RescueDenied(("invalid_state_path",))
+    leaf = state_dir_p / Path(*rel.parts)
+    if leaf.is_symlink():
+        raise RescueDenied(("state_path_symlink_not_allowed",
+                            "state_path_outside_workspace"))
+    if leaf.exists() and leaf.is_dir():
+        raise RescueDenied(("invalid_state_path",))
     try:
-        resolved = target_p.resolve(strict=False)
+        resolved = leaf.resolve(strict=False)
     except OSError as exc:
         raise RescueDenied(("invalid_state_path",)) from exc
     if state_dir_p not in resolved.parents or base not in resolved.parents:
         raise RescueDenied(("state_path_outside_workspace",))
-    return target_p
+    return resolved
 
 
 def _filter_files_payload(files: Any, segments: Iterable[Any]) -> Any:
@@ -520,7 +528,9 @@ def _payload_contains_blocked_text(
         raw_text = payload_bytes.decode("utf-8")
     except UnicodeDecodeError:
         return True
-    decoded = op._json_decoded_strings(raw_text)
+    decoded, truncated = op._extract_decoded_strings(raw_text)
+    if truncated:
+        return True
     texts = [raw_text, *decoded]
     normalized_texts = [_normalize_ws(chunk) for chunk in texts]
     kept_raw = [str(getattr(seg, "text", "") or "")
@@ -575,14 +585,55 @@ def _sanitize_extra(extra: Any, segments: Iterable[Any]) -> dict:
     return clean
 
 
+def _no_duplicate_keys_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError("duplicate_json_key")
+        out[key] = value
+    return out
+
+
+def _reject_json_constant(const: str) -> Any:
+    raise ValueError("invalid_json_constant")
+
+
+def _coerce_json_object_payload(payload_obj: Any) -> dict[str, Any]:
+    """Strictly parse/validate any payload form into a canonical dict."""
+    if isinstance(payload_obj, Mapping):
+        if any(not isinstance(key, str) for key in payload_obj.keys()):
+            raise RescueDenied(("invalid_payload_structure",))
+        return dict(payload_obj)
+    if isinstance(payload_obj, (bytes, bytearray)):
+        try:
+            raw_text = bytes(payload_obj).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise RescueDenied(("invalid_payload_encoding",)) from exc
+    elif isinstance(payload_obj, str):
+        raw_text = payload_obj
+    else:
+        raise RescueDenied(("payload_must_be_json_object",))
+    try:
+        parsed = json.loads(
+            raw_text, object_pairs_hook=_no_duplicate_keys_hook,
+            parse_constant=_reject_json_constant)
+    except RecursionError as exc:
+        raise RescueDenied(("invalid_payload_json",)) from exc
+    except (TypeError, ValueError) as exc:
+        if "duplicate_json_key" in str(exc):
+            raise RescueDenied(("duplicate_payload_json_key",)) from exc
+        raise RescueDenied(("invalid_payload_json",)) from exc
+    if not isinstance(parsed, dict):
+        raise RescueDenied(("payload_must_be_json_object",))
+    return parsed
+
+
 def _normalize_wire_payload(
     payload_obj: Any, dest: Any, *, max_output_tokens: int,
-) -> tuple[Any, int]:
+) -> tuple[dict[str, Any], int]:
     """Bind payload model/token/multiplicity fields to the priced destination."""
     effective_max_tokens = int(max_output_tokens or 0)
-    if not isinstance(payload_obj, dict):
-        return payload_obj, effective_max_tokens
-    payload_obj = dict(payload_obj)
+    payload_obj = _coerce_json_object_payload(payload_obj)
 
     dest_model = str(getattr(dest, "model", "") or "").strip()
     if "model" in payload_obj and payload_obj["model"] is not None:
@@ -603,7 +654,9 @@ def _normalize_wire_payload(
         if key in payload_obj and payload_obj[key] is not None:
             count_values.append((key, payload_obj[key]))
     gen_cfg_raw = payload_obj.get("generationConfig")
-    if isinstance(gen_cfg_raw, dict):
+    if gen_cfg_raw is not None:
+        if not isinstance(gen_cfg_raw, Mapping):
+            raise RescueDenied(("invalid_generation_config",))
         gen_cfg = dict(gen_cfg_raw)
         payload_obj["generationConfig"] = gen_cfg
         if gen_cfg.get("candidateCount") is not None:
@@ -626,12 +679,9 @@ def _normalize_wire_payload(
         if tok_key in payload_obj and payload_obj[tok_key] is not None:
             present_top_keys.append(tok_key)
             raw_tok = payload_obj[tok_key]
-            if isinstance(raw_tok, bool):
+            if isinstance(raw_tok, (bool, float)) or not isinstance(raw_tok, int):
                 raise RescueDenied(("invalid_max_tokens",))
-            try:
-                req_tok = int(raw_tok)
-            except (TypeError, ValueError) as exc:
-                raise RescueDenied(("invalid_max_tokens",)) from exc
+            req_tok = raw_tok
             if req_tok <= 0:
                 raise RescueDenied(("invalid_max_tokens",))
             if req_tok > policy_max_tokens:
@@ -641,12 +691,9 @@ def _normalize_wire_payload(
     if isinstance(gen_cfg, dict) and gen_cfg.get("maxOutputTokens") is not None:
         gen_max_present = True
         raw_tok = gen_cfg.get("maxOutputTokens")
-        if isinstance(raw_tok, bool):
+        if isinstance(raw_tok, (bool, float)) or not isinstance(raw_tok, int):
             raise RescueDenied(("invalid_max_tokens",))
-        try:
-            req_tok = int(raw_tok)
-        except (TypeError, ValueError) as exc:
-            raise RescueDenied(("invalid_max_tokens",)) from exc
+        req_tok = raw_tok
         if req_tok <= 0:
             raise RescueDenied(("invalid_max_tokens",))
         if req_tok > policy_max_tokens:
@@ -1371,10 +1418,15 @@ class ScopedRescueSession:
         self.transport = transport
         self.offline = bool(offline)
         self.workspace_root = (
-            Path(workspace_root).resolve() if workspace_root is not None
+            _workspace_root(workspace_root) if workspace_root is not None
             else None)
         self._consent_cfg = consent_cfg
-        self.state_path = Path(state_path) if state_path else None
+        if state_path is None or state_path == "":
+            self.state_path = None
+        else:
+            self.state_path = None
+            self.state_path, _ = self._validate_session_state_paths(
+                state_path)
         self.billing_cfg = billing_cfg
         self.billing_ledger = billing_ledger
         if self.billing_ledger is None and billing_cfg is not None:
@@ -1400,44 +1452,87 @@ class ScopedRescueSession:
         self.egress_bytes = 0
         self.egress_cost_usd = 0.0
         if self.state_path is not None:
-            self._validate_session_state_paths()
+            self.state_path, _ = self._validate_session_state_paths()
             self._load_state()
 
-    def _validate_session_state_paths(self) -> None:
-        if self.state_path is None:
-            return
-        target = Path(self.state_path)
-        lock = target.with_name(target.name + ".lock")
-        root = self.workspace_root
-        if root is None:
-            for path in (target, lock):
-                if path.is_symlink():
-                    raise RescueDenied((
-                        "state_path_symlink_not_allowed",))
-            return
-        base = _workspace_root(root)
-        for path in (target, lock):
-            path_p = path if path.is_absolute() else (base / path)
+    def _validate_session_state_paths(
+        self, candidate: str | Path | None = None,
+    ) -> tuple[Path, Path]:
+        raw = self.state_path if candidate is None else candidate
+        if raw is None:
+            raise RescueDenied(("invalid_state_path",))
+        raw_s = str(raw)
+        if not raw_s.strip() or "\x00" in raw_s:
+            raise RescueDenied(("invalid_state_path",))
+        raw_p = Path(raw_s)
+        if self.workspace_root is not None:
+            base = _workspace_root(self.workspace_root)
+            if any(part == ".." for part in raw_p.parts):
+                raise RescueDenied(("state_path_outside_workspace",))
+            target = raw_p if raw_p.is_absolute() else (base / raw_p)
             try:
-                rel = path_p.relative_to(base)
+                rel = target.relative_to(base)
             except ValueError as exc:
                 raise RescueDenied((
                     "state_path_outside_workspace",)) from exc
             if not rel.parts or any(part == ".." for part in rel.parts):
                 raise RescueDenied(("state_path_outside_workspace",))
             cur = base
-            for part in rel.parts:
+            for part in rel.parts[:-1]:
                 cur = cur / part
                 if cur.is_symlink():
                     raise RescueDenied((
                         "state_path_symlink_not_allowed",
                         "state_path_outside_workspace"))
+                if cur.exists() and not cur.is_dir():
+                    raise RescueDenied(("invalid_state_path",))
+            lock_target = target.with_name(target.name + ".lock")
+            for leaf in (target, lock_target):
+                if leaf.is_symlink():
+                    raise RescueDenied((
+                        "state_path_symlink_not_allowed",
+                        "state_path_outside_workspace"))
+                if leaf.exists() and leaf.is_dir():
+                    raise RescueDenied(("invalid_state_path",))
             try:
-                resolved = path_p.resolve(strict=False)
+                resolved_state = target.resolve(strict=False)
+                resolved_lock = lock_target.resolve(strict=False)
             except OSError as exc:
                 raise RescueDenied(("invalid_state_path",)) from exc
-            if resolved == base or base not in resolved.parents:
+            if (resolved_state == base
+                    or base not in resolved_state.parents):
                 raise RescueDenied(("state_path_outside_workspace",))
+            if (resolved_lock == base
+                    or base not in resolved_lock.parents):
+                raise RescueDenied(("state_path_outside_workspace",))
+            if resolved_lock != resolved_state.with_name(
+                    resolved_state.name + ".lock"):
+                raise RescueDenied(("state_path_outside_workspace",))
+            self.state_path = resolved_state
+            return resolved_state, resolved_lock
+        anchored = (
+            raw_p if raw_p.is_absolute()
+            else (Path.cwd().resolve() / raw_p))
+        lock_anchored = anchored.with_name(anchored.name + ".lock")
+        for leaf in (anchored, lock_anchored):
+            if leaf.is_symlink():
+                raise RescueDenied(("state_path_symlink_not_allowed",))
+            if leaf.exists() and leaf.is_dir():
+                raise RescueDenied(("invalid_state_path",))
+        try:
+            resolved_state = (
+                anchored.parent.resolve(strict=False) / anchored.name)
+        except OSError as exc:
+            raise RescueDenied(("invalid_state_path",)) from exc
+        resolved_lock = resolved_state.with_name(
+            resolved_state.name + ".lock")
+        for leaf in (resolved_state, resolved_lock):
+            if leaf.is_symlink():
+                raise RescueDenied(("state_path_symlink_not_allowed",))
+            if leaf.exists() and leaf.is_dir():
+                raise RescueDenied(("invalid_state_path",))
+        self.state_path = resolved_state
+        return resolved_state, resolved_lock
 
     # -- durable state across restarts -------------------------------------
     @contextlib.contextmanager
@@ -1445,10 +1540,9 @@ class ScopedRescueSession:
         lock_path = None
         fd = None
         if self.state_path is not None:
-            self._validate_session_state_paths()
-            lock_path = self.state_path.with_name(self.state_path.name + ".lock")
+            _state_path, lock_path = self._validate_session_state_paths()
             lock_path.parent.mkdir(parents=True, exist_ok=True)
-            self._validate_session_state_paths()
+            _state_path, lock_path = self._validate_session_state_paths()
             try:
                 fd = os.open(
                     str(lock_path),
@@ -1571,7 +1665,10 @@ class ScopedRescueSession:
         except Exception as exc:
             raise RescueConsentError(("rescue_state_corrupt",)) from exc
         try:
-            payload = json.loads(payload_bytes.decode("utf-8"))
+            payload = json.loads(
+                payload_bytes.decode("utf-8"),
+                object_pairs_hook=_no_duplicate_keys_hook,
+                parse_constant=_reject_json_constant)
         except (ValueError, UnicodeDecodeError):
             payload = payload_bytes
         request = op.OutboundRequest(
@@ -1620,12 +1717,12 @@ class ScopedRescueSession:
     def _reload_state(self) -> None:
         if self.state_path is None:
             return
-        self._validate_session_state_paths()
-        if not self.state_path.exists():
+        state_path, _lock_path = self._validate_session_state_paths()
+        if not state_path.exists():
             return
         try:
             fd = os.open(
-                str(self.state_path),
+                str(state_path),
                 os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         except OSError as exc:
             if exc.errno == errno.ELOOP:
@@ -1707,7 +1804,7 @@ class ScopedRescueSession:
     def _save_state(self) -> None:
         if self.state_path is None:
             return
-        self._validate_session_state_paths()
+        state_path, _lock_path = self._validate_session_state_paths()
         payload = {
             "version": 1,
             "previews": [self._preview_state(p) for p in self._previews.values()],
@@ -1719,13 +1816,13 @@ class ScopedRescueSession:
             ],
         }
         data = json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n"
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        self._validate_session_state_paths()
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path, _lock_path = self._validate_session_state_paths()
         tmp = ""
         try:
             fd, tmp = tempfile.mkstemp(
-                prefix=f".{self.state_path.name}.", suffix=".tmp",
-                dir=str(self.state_path.parent))
+                prefix=f".{state_path.name}.", suffix=".tmp",
+                dir=str(state_path.parent))
             try:
                 os.chmod(tmp, 0o600)
             except OSError:
@@ -1734,10 +1831,10 @@ class ScopedRescueSession:
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
-            os.replace(tmp, self.state_path)
+            os.replace(tmp, state_path)
             tmp = ""
             try:
-                os.chmod(self.state_path, 0o600)
+                os.chmod(state_path, 0o600)
             except OSError:
                 pass
         except OSError as exc:
@@ -1891,15 +1988,16 @@ class ScopedRescueSession:
         payload_obj, eff_max_tokens = _normalize_wire_payload(
             payload_obj, dest,
             max_output_tokens=int(self.max_output_tokens or 0))
+        if not isinstance(payload_obj, dict):
+            raise RescueDenied(("payload_must_be_json_object",))
         messages = None
-        if isinstance(payload_obj, Mapping) and isinstance(
-                payload_obj.get("messages"), list):
+        if isinstance(payload_obj.get("messages"), list):
             messages = list(payload_obj.get("messages"))
         billing_cfg = self._destination_billing_cfg(cfg, dest)
         wire_model = str(getattr(dest, "model", "") or "").strip()
         quote = billing.quote_attempt(
             billing_cfg,
-            payload=payload_obj if isinstance(payload_obj, dict) else None,
+            payload=payload_obj,
             messages=messages, max_tokens=eff_max_tokens,
             wire_model=wire_model,
             endpoint=str(getattr(dest, "endpoint", "") or ""),
@@ -2655,15 +2753,15 @@ class ScopedRescueSession:
                     raise RescueError(("invalid_payload_bytes",))
                 data = bytes(payload_bytes)
                 payload_hash = _sha256_bytes(data)
-                payload_obj = preview.payload
+                raw_payload_input: Any = data
             elif payload is not None:
                 data = op.serialize_payload(payload)
                 payload_hash = _sha256_bytes(data)
-                payload_obj = payload
+                raw_payload_input = payload
             else:
                 data = preview.payload_bytes
-                payload_hash = preview.payload_hash
-                payload_obj = preview.payload
+                payload_hash = _sha256_bytes(data)
+                raw_payload_input = data
             if payload_hash != cv.payload_hash:
                 self._record("dispatch_denied", nonce=cv.nonce,
                              reasons=["payload_hash_mismatch",
@@ -2701,12 +2799,18 @@ class ScopedRescueSession:
                 )
             try:
                 payload_obj, _eff_max_tokens = _normalize_wire_payload(
-                    payload_obj, dest,
+                    raw_payload_input, dest,
                     max_output_tokens=int(self.max_output_tokens or 0))
             except RescueDenied as exc:
                 self._record("dispatch_denied", nonce=cv.nonce,
                              reasons=list(exc.reasons))
                 raise
+            canonical_data = op.serialize_payload(payload_obj)
+            if (canonical_data != data
+                    or _sha256_bytes(canonical_data) != cv.payload_hash):
+                self._record("dispatch_denied", nonce=cv.nonce,
+                             reasons=["payload_hash_mismatch"])
+                raise RescueConsentError(("payload_hash_mismatch",))
             try:
                 quote = self.gate.quote(route_request, payload_obj, now=now)
             except Exception as exc:
@@ -2749,7 +2853,7 @@ class ScopedRescueSession:
                     destination=dest,
                     request=route_request,
                     payload=payload_obj,
-                    payload_bytes=data,
+                    payload_bytes=canonical_data,
                     payload_hash=cv.payload_hash,
                     route_hash=cv.route_hash,
                     quote=quote,
@@ -3580,12 +3684,16 @@ def rescue_session_from_cfg(cfg: Any, root: str | Path | None = None, *,
     check_cfg_rescue_consent(cfg)
     op = _op()
     policy = outbound_policy_from_cfg(cfg)
-    workspace_root = Path(root).resolve() if root is not None else Path.cwd().resolve()
+    workspace_root = _workspace_root(
+        root if root is not None else Path.cwd())
     state_dir = rescue_state_dir(cfg, workspace_root)
     if state_path is None:
         pinned_state = state_dir / "state.json"
     else:
-        sp = Path(str(state_path))
+        raw_state = str(state_path)
+        if not raw_state.strip() or "\x00" in raw_state:
+            raise RescueDenied(("invalid_state_path",))
+        sp = Path(raw_state)
         if sp.is_absolute():
             raise RescueDenied(("state_path_outside_workspace",
                                 "absolute_path_not_allowed"))

@@ -1447,7 +1447,6 @@ def estimate_payload_tokens(
     any component is unknown. Strict limits must only use the proven bound.
     """
     est = estimate_fn or _default_estimate_tokens
-    payload = payload if isinstance(payload, dict) else {}
 
     msg_tokens = 0
     image_tokens = 0
@@ -1460,6 +1459,9 @@ def estimate_payload_tokens(
     bound_tools = 0
     bound_schemas = 0
     unknown_components: list[str] = []
+    if payload is not None and not isinstance(payload, dict):
+        unknown_components.append("payload:non_dict")
+    payload = payload if isinstance(payload, dict) else {}
 
     explicit_bound_val: int | None = None
     explicit_bound_bad = False

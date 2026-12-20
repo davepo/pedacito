@@ -38,6 +38,7 @@ import secrets
 import tempfile
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1858,64 +1859,128 @@ def _unescape_json_unicode_escapes(text: str) -> str:
     return _JSON_UNICODE_ESCAPE_RE.sub(_decode_json_escape_match, text)
 
 
-def _json_decoded_strings(
-    text: str, *, max_depth: int = 8, max_items: int = 4096,
-) -> list[str]:
-    """Recursively collect decoded JSON keys/values and escaped variants."""
+def _extract_decoded_strings(
+    text: str, *, max_depth: int = 16, max_items: int = 65536,
+    max_nodes: int | None = None, max_derived_chars: int | None = None,
+) -> tuple[list[str], bool]:
+    """Iteratively collect decoded JSON keys/values and escaped variants.
+
+    Returns ``(strings, truncated)``.  ``truncated`` is ``True`` whenever a
+    traversal budget or depth limit prevented complete inspection; callers
+    must fail closed in that case (never silently truncate).
+    """
     seen: set[str] = set()
     out: list[str] = []
+    nodes_visited = 0
+    derived_chars = 0
+    node_limit = (
+        max_nodes if max_nodes is not None else max(262144, max_items * 4))
+    char_limit = (
+        max_derived_chars if max_derived_chars is not None
+        else max(4 * 1024 * 1024, 4 * len(text)))
+    truncated = False
+    queue: deque[tuple[Any, int]] = deque()
+    try:
+        parsed = json.loads(text)
+    except RecursionError:
+        truncated = True
+        queue.append((text, 0))
+    except (TypeError, ValueError):
+        queue.append((text, 0))
+    else:
+        queue.append((parsed, 0))
 
-    def record(value: str) -> bool:
-        if value in seen:
-            return False
-        seen.add(value)
-        out.append(value)
-        return len(out) < max_items
-
-    def walk(value: Any, depth: int) -> None:
-        if len(out) >= max_items:
-            return
+    while queue:
+        if nodes_visited >= node_limit:
+            truncated = True
+            break
+        nodes_visited += 1
+        value, depth = queue.popleft()
         if isinstance(value, str):
-            if not record(value):
-                return
-            if depth >= max_depth or len(out) >= max_items:
-                return
+            if value in seen:
+                continue
+            if len(out) >= max_items:
+                truncated = True
+                break
+            if depth > 0 and derived_chars + len(value) > char_limit:
+                truncated = True
+                break
+            seen.add(value)
+            out.append(value)
+            if depth > 0:
+                derived_chars += len(value)
             stripped = value.strip()
             if stripped.startswith(("\"", "{", "[")):
                 try:
                     nested = json.loads(stripped)
+                except RecursionError:
+                    truncated = True
                 except (TypeError, ValueError):
                     nested = None
                 else:
-                    walk(nested, depth + 1)
-                    if len(out) >= max_items:
-                        return
+                    if depth >= max_depth:
+                        truncated = True
+                    else:
+                        queue.append((nested, depth + 1))
             if "\\" in value:
                 for variant in (
                     _unescape_json_escapes(value),
                     _unescape_json_unicode_escapes(value),
                 ):
                     if variant != value and variant not in seen:
-                        walk(variant, depth + 1)
+                        if depth >= max_depth:
+                            truncated = True
+                        else:
+                            queue.append((variant, depth + 1))
         elif isinstance(value, dict):
             for key, item in value.items():
-                walk(key, depth)
-                if len(out) >= max_items:
-                    return
-                walk(item, depth)
+                queue.append((key, depth))
+                queue.append((item, depth))
         elif isinstance(value, (list, tuple)):
             for item in value:
-                walk(item, depth)
-                if len(out) >= max_items:
-                    return
+                queue.append((item, depth))
+    return out, truncated
 
-    try:
-        parsed = json.loads(text)
-    except (TypeError, ValueError):
-        walk(text, 0)
-    else:
-        walk(parsed, 0)
-    return out
+
+def _json_decoded_strings(
+    text: str, *, max_depth: int = 16, max_items: int = 65536,
+) -> list[str]:
+    """Backward-compatible wrapper returning decoded strings only."""
+    return _extract_decoded_strings(
+        text, max_depth=max_depth, max_items=max_items)[0]
+
+
+def _scan_secret_kinds_batched(chunks: Iterable[str]) -> set[str]:
+    """Scan many strings in bounded batches, preserving scanner failures."""
+    kinds: set[str] = set()
+    separator = "\n\x00\n"
+    limit = 64 * 1024
+    batch: list[str] = []
+    size = 0
+
+    def _flush() -> None:
+        nonlocal size
+        if not batch:
+            return
+        kinds.update(_secret_kinds(separator.join(batch)))
+        batch.clear()
+        size = 0
+
+    for chunk in chunks:
+        if not chunk:
+            continue
+        if len(chunk) >= limit:
+            _flush()
+            kinds.update(_secret_kinds(chunk))
+            continue
+        added = len(chunk) + (len(separator) if batch else 0)
+        if batch and size + added > limit:
+            _flush()
+            added = len(chunk)
+        batch.append(chunk)
+        size += added
+    _flush()
+    return kinds
 
 
 def final_inspection_reasons(
@@ -1935,14 +2000,14 @@ def final_inspection_reasons(
 
     # Inspect both raw serialized bytes and recursively decoded JSON strings
     # (keys + values) so \uXXXX escapes cannot hide canaries/secrets.
-    decoded_json = _json_decoded_strings(text)
-    texts = [text] + decoded_json
+    decoded_json, truncated = _extract_decoded_strings(text)
+    texts = [text, *(c for c in decoded_json if c != text)]
     try:
-        secret_kinds: set[str] = set()
-        for chunk in texts:
-            secret_kinds.update(_secret_kinds(chunk))
+        secret_kinds = _scan_secret_kinds_batched(texts)
     except _ScannerUnavailable:
         return ["secret_scanner_unavailable"]
+    if truncated:
+        reasons.append("payload_inspection_incomplete")
     if secret_kinds:
         reasons.append("secret_in_payload:" + ",".join(
             sorted(secret_kinds)[:8]))
@@ -2262,7 +2327,10 @@ class SendGate:
         excluded = [str(x) for x in (excluded_texts or ()) if str(x)]
         for header_name, value in out.items():
             low = header_name.lower()
-            variants = [value, *_json_decoded_strings(value)]
+            decoded_val, val_truncated = _extract_decoded_strings(value)
+            variants = [value, *(c for c in decoded_val if c != value)]
+            if val_truncated:
+                reasons.append("header_inspection_incomplete")
             own_credential_header = any(
                 low == cred.header_name.lower()
                 and value == cred.header_value()
@@ -2353,8 +2421,10 @@ class SendGate:
                     value = str(sess_headers.get(key) or "")
                 except Exception:
                     value = ""
-                variants = [value, *_json_decoded_strings(value)]
-                drop = low in _AUTH_HEADER_NAMES or low == "cookie"
+                decoded_val, val_truncated = _extract_decoded_strings(value)
+                variants = [value, *(c for c in decoded_val if c != value)]
+                drop = (low in _AUTH_HEADER_NAMES or low == "cookie"
+                        or val_truncated)
                 if not drop and any(
                         cred.secret and any(
                             _contains_token(chunk, cred.secret)
