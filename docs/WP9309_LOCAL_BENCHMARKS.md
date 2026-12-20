@@ -1,3 +1,5 @@
+🌐 **English** | [Español](es/WP9309_LOCAL_BENCHMARKS.md)
+
 # WP-9309 G6c — Local Benchmark Protocol
 
 Status: **implementation + bounded development-calibration windows run; the full

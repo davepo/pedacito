@@ -1831,6 +1831,51 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 
 </details>
 
+## Model policy and hybrid rescue (WP-9618 / WP-9613)
+
+One explicit route resolver (`pedacito/model_policy.py`) backs the model policy
+keys: an empty `model_policy_mode` preserves the legacy routing untouched, and
+every other mode still obeys the hard invariants — local-only constraints,
+grants, privacy, deadlines and spend ceilings. The settings API reads and
+persists the policy and consent keys at `GET`/`POST /api/settings/policy`
+(validation only; it never runs inference, calibration or network probes).
+Hybrid hosted rescue is a separate, consent-gated workflow: absence or `false`
+is NOT consent, and hosted rescue is never silent.
+
+### Model policy keys (`model_policy_*`)
+
+| Key | Type | Default | Allowed values | What it does |
+|---|---|---|---|---|
+| `model_policy_mode` | string | `""` | `""`, `"economy"`, `"balanced"`, `"performance"`, `"fixed_model"`, `"hybrid"`, `"custom"` | Selects the WP-9618 route policy. `""` preserves the legacy WP-9618 price ranking; any other mode routes through the resolver. `economy` is the opt-in entry point for [economy routing](#economy-routing-and-the-offline-economy-benchmark-wp-9306): an explicit pin always wins over the economy comparison and a conflict fails closed. Every mode still obeys `local_only`, grants, privacy, deadlines and spend ceilings. |
+| `model_policy_pin` | string | `""` | a model pin or profile reference | Fixed-model pin or profile reference; `fixed_model` requires it. Pins model AND endpoint through retries, delegation and compaction, and wins over mode ranking. |
+| `model_policy_override` | string | `""` | a profile/model reference | Manual override reference: wins over mode ranking, never over the hard invariants. |
+| `model_policy_rules` | list of tables | `[]` | ordered rules | Ordered custom-mode rules (the WP-9621 hook): `[{"when": {...}, "profile": "name", "name": "label"}]`; the last satisfied rule wins. Each rule needs a `when` mapping. |
+
+### Hybrid assistance consent (`hybrid_consent*`)
+
+| Key | Type | Default | Allowed values | What it does |
+|---|---|---|---|---|
+| `hybrid_consent` | bool | `false` | `true`, `false` | Explicit consent flag consumed by the policy resolver. Hosted rescue egress requires it: without it every dispatch stays local. The settings API accepts only real booleans, `0`/`1` and their string spellings — `"false"` never coerces to `true`. |
+| `hybrid_consent_revoked` | bool | `false` | `true`, `false` | Revocation switch: once `true`, hosted rescue is refused and runs stay local-only even if `hybrid_consent` is still `true`. |
+| `hybrid_consent_provider` | string | `""` | a provider label | Provider bound to the consent: when set, the dispatched rescue provider must match it, or egress fails closed. |
+
+### Scoped rescue workflow (`hybrid_rescue_*`)
+
+A rescue consults a hosted provider about one demonstrated local blocker: it
+is previewed with the exact canonical bytes + hash, bound to a single-use
+nonce plus destination, max cost and source revision, and always returns to
+local application and independent local verification.
+
+| Key | Type | Default | Allowed values | What it does |
+|---|---|---|---|---|
+| `hybrid_rescue_policy` | string | `"local_preferred"` | `"local_only"`, `"local_preferred"`, `"balanced"`, `"quality_first"`, `"custom"` | Rescue routing policy. `local_only` never permits hosted consultation; `custom` requires an explicit non-empty `hybrid_rescue_allowed_providers` list. |
+| `hybrid_rescue_max_cost_usd` | number | `2.0` | a number ≥ 0 | Maximum USD cost one scoped rescue may reserve. |
+| `hybrid_rescue_allowed_providers` | list of strings | `[]` | explicit provider names | Provider allow-list for rescue egress. Globs and wildcards are refused; when nothing is configured the outbound policy fails closed instead of falling back to `*`. |
+| `hybrid_rescue_allowed_categories` | list of strings | `["file_content", "history", "logs", "tool_output", "summary", "public"]` | data categories | Categories of data a rescue preview may carry out. |
+| `hybrid_rescue_max_sensitivity` | string | `"internal"` | `"public"` < `"internal"` < `"private"` < `"confidential"` < `"secret"` | Ceiling on the sensitivity of data a rescue may carry; anything above the ceiling is withheld. |
+| `hybrid_rescue_allowed_endpoints` | list of strings | `[]` | explicit endpoint URLs | Endpoint allow-list for rescue egress; configured profile endpoints join it. Wildcards and globs are refused and the policy fails closed — an open wildcard is never a fallback. |
+| `hybrid_rescue_state_path` | string | `""` | a path | Declared state location for the durable scoped-rescue store. State paths are validated for containment: a path outside the workspace or a symlinked state directory/file is refused. |
+
 ## Economy routing and the offline economy benchmark (WP-9306)
 
 Pedacito can bound what an economy-optimized run is allowed to spend on

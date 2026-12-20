@@ -1821,3 +1821,49 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `max_prefill_seconds` | `0.0` | Latencia máxima objetivo de prefill de prompt (en segundos) para modelos locales; limita `flat_map_token_budget` y `max_gathered_chars` usando los tok/s de prefill medidos en la tarjeta (`0.0` desactiva). |
 
 </details>
+
+## Política de modelos y rescate híbrido (WP-9618 / WP-9613)
+
+Un resolvedor de rutas explícito único (`pedacito/model_policy.py`) respalda las
+claves de política de modelos: un `model_policy_mode` vacío conserva el
+enrutado legado sin cambios, y cualquier otro modo sigue obedeciendo las
+invariantes duras — restricciones solo-local, concesiones, privacidad, plazos
+y techos de gasto. La API de ajustes lee y persiste las claves de política y
+consentimiento en `GET`/`POST /api/settings/policy` (solo validación; nunca
+ejecuta inferencia, calibración ni sondas de red). El rescate híbrido alojado
+es un flujo de trabajo separado y sujeto a consentimiento: la ausencia o
+`false` NO es consentimiento, y el rescate alojado nunca es silencioso.
+
+### Claves de política de modelos (`model_policy_*`)
+
+| Clave | Tipo | Por defecto | Valores permitidos | Qué hace |
+|---|---|---|---|---|
+| `model_policy_mode` | string | `""` | `""`, `"economy"`, `"balanced"`, `"performance"`, `"fixed_model"`, `"hybrid"`, `"custom"` | Selecciona la política de rutas WP-9618. `""` conserva la clasificación de precios WP-9618 legada; cualquier otro modo se enruta a través del resolvedor. `economy` es la puerta de entrada opt-in del enrutado económico: un anclaje explícito siempre gana sobre la comparación económica y un conflicto falla cerrado. Cada modo sigue obedeciendo `local_only`, concesiones, privacidad, plazos y techos de gasto. |
+| `model_policy_pin` | string | `""` | un anclaje de modelo o referencia de perfil | Anclaje de modelo fijo o referencia de perfil; `fixed_model` lo requiere. Ancla modelo Y endpoint a través de reintentos, delegación y compactación, y gana sobre la clasificación de modos. |
+| `model_policy_override` | string | `""` | una referencia de perfil/modelo | Referencia de anulación manual: gana sobre la clasificación de modos, nunca sobre las invariantes duras. |
+| `model_policy_rules` | lista de tablas | `[]` | reglas ordenadas | Reglas ordenadas de modo personalizado (el gancho WP-9621): `[{"when": {...}, "profile": "name", "name": "label"}]`; la última regla satisfecha gana. Cada regla necesita un mapeo `when`. |
+
+### Consentimiento de asistencia híbrida (`hybrid_consent*`)
+
+| Clave | Tipo | Por defecto | Valores permitidos | Qué hace |
+|---|---|---|---|---|
+| `hybrid_consent` | bool | `false` | `true`, `false` | Bandera de consentimiento explícito consumida por el resolvedor de políticas. La salida de rescate alojado la requiere: sin ella cada despacho queda local. La API de ajustes acepta solo booleanos reales, `0`/`1` y sus grafías de texto — `"false"` nunca se convierte en `true`. |
+| `hybrid_consent_revoked` | bool | `false` | `true`, `false` | Interruptor de revocación: una vez `true`, el rescate alojado se rechaza y las ejecuciones quedan solo-local incluso si `hybrid_consent` sigue en `true`. |
+| `hybrid_consent_provider` | string | `""` | una etiqueta de proveedor | Proveedor ligado al consentimiento: cuando se define, el proveedor de rescate despachado debe coincidir con él, o la salida falla cerrado. |
+
+### Flujo de rescate acotado (`hybrid_rescue_*`)
+
+Un rescate consulta a un proveedor alojado sobre un bloqueo local demostrado:
+se previsualiza con los bytes canónicos exactos + hash, ligado a un nonce de
+un solo uso más destino, costo máximo y revisión de origen, y siempre vuelve
+a la aplicación local y la verificación local independiente.
+
+| Clave | Tipo | Por defecto | Valores permitidos | Qué hace |
+|---|---|---|---|---|
+| `hybrid_rescue_policy` | string | `"local_preferred"` | `"local_only"`, `"local_preferred"`, `"balanced"`, `"quality_first"`, `"custom"` | Política de enrutado de rescate. `local_only` nunca permite consulta alojada; `custom` requiere una lista explícita no vacía de `hybrid_rescue_allowed_providers`. |
+| `hybrid_rescue_max_cost_usd` | number | `2.0` | un número ≥ 0 | Costo máximo en USD que un rescate acotado puede reservar. |
+| `hybrid_rescue_allowed_providers` | lista de strings | `[]` | nombres explícitos de proveedor | Lista permitida de proveedores para la salida de rescate. Los globs y comodines se rechazan; cuando no hay nada configurado, la política saliente falla cerrado en vez de retroceder a `*`. |
+| `hybrid_rescue_allowed_categories` | lista de strings | `["file_content", "history", "logs", "tool_output", "summary", "public"]` | categorías de datos | Categorías de datos que una previsualización de rescate puede llevar hacia fuera. |
+| `hybrid_rescue_max_sensitivity` | string | `"internal"` | `"public"` < `"internal"` < `"private"` < `"confidential"` < `"secret"` | Techo de sensibilidad de los datos que un rescate puede llevar; todo lo que supere el techo se retiene. |
+| `hybrid_rescue_allowed_endpoints` | lista de strings | `[]` | URLs explícitas de endpoint | Lista permitida de endpoints para la salida de rescate; los endpoints de perfiles configurados se unen a ella. Los comodines y globs se rechazan y la política falla cerrado — un comodín abierto nunca es retroceso. |
+| `hybrid_rescue_state_path` | string | `""` | una ruta | Ubicación de estado declarada para el almacén durable de rescate acotado. Las rutas de estado se validan por contención: una ruta fuera del espacio de trabajo o un directorio/archivo de estado mediante enlace simbólico se rechaza. |

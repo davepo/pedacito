@@ -63,6 +63,8 @@ Manage OS-isolated runtime instances with `pedacito instance` and the
 Machine clients can drive one warm session over stdio: `pedacito rpc` speaks
 newline-delimited JSONL-RPC, and `pedacito acp` speaks JSON-RPC 2.0 Agent
 Client Protocol for editors and agent hosts.
+Read-only usage and cost evidence lives in `pedacito usage`, and the
+owner-only WP-9621 session cutover chain is managed with `pedacito cutover`.
 
 ## What's new in 0.9.5
 
