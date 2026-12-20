@@ -4,6 +4,7 @@ from __future__ import annotations
 from bisect import bisect_right
 import json
 import re
+import textwrap
 import threading
 import time
 from pathlib import Path
@@ -333,6 +334,197 @@ class RenderMixin:
                 except (KeyError, ValueError):
                     return fallback
         return value
+
+    # --- WP-9621 accessible cutover rendering -----------------------------
+    def _cutover_wrap_text(self, text: str, width: int | None = None) -> str:
+        """Wrap plain cutover evidence without ANSI or box-drawing characters."""
+        if width is None:
+            try:
+                width = int(self._size()[0])
+            except (AttributeError, TypeError, ValueError):
+                width = 120
+        width = max(20, int(width or 120))
+        lines: list[str] = []
+        for raw in str(text or "").splitlines() or [""]:
+            wrapped = textwrap.wrap(
+                raw, width=width, subsequent_indent="  ",
+                break_long_words=True, break_on_hyphens=False,
+                replace_whitespace=False, drop_whitespace=True)
+            lines.extend(wrapped or [""])
+        return "\n".join(lines)
+
+    def _cutover_status_text(self, payload: dict, *, width: int | None = None) -> str:
+        """Render stage, exact counters/confidence, trigger, reasons and caps."""
+        lines = [self._tt("tui.cutover.title", "Session cutover")]
+        if payload.get("no_chain_enabled"):
+            lines.append(self._tt(
+                "cli.cutover.status.no_chain",
+                "No session cutover chain is enabled; the legacy dispatch path "
+                "is in charge (zero inference)."))
+            lines.append(self._tt(
+                "cli.cutover.status.inference",
+                "Inference calls: {n} (viewing/refresh is zero inference)",
+                n=payload.get("inference_calls", 0)))
+            return self._cutover_wrap_text("\n".join(lines), width)
+        policy = payload.get("policy") or {}
+        state = ("enabled" if payload.get("policy_enabled") else "disabled")
+        lines.append(self._tt(
+            "cli.cutover.status.header",
+            "Session cutover chain: {state} (policy revision {rev}, stage "
+            "{stage}/{stage_rev})", state=state,
+            rev=payload.get("policy_revision"), stage=payload.get("stage"),
+            stage_rev=payload.get("stage_revision")))
+        lines.append(self._tt(
+            "tui.cutover.current_stage",
+            "Current stage: {stage} (stage revision {stage_rev}); active route: {route}",
+            stage=payload.get("stage"), stage_rev=payload.get("stage_revision"),
+            route=payload.get("active_route") or "-"))
+        if policy.get("initial_route"):
+            lines.append(self._tt(
+                "cli.cutover.status.initial", "Initial route: {route}",
+                route=policy.get("initial_route")))
+        counters = payload.get("counters") or {}
+        if counters:
+            lines.append(self._tt("cli.cutover.status.counters", "Counters:"))
+            for name, item in counters.items():
+                if not isinstance(item, dict):
+                    continue
+                value = item.get("value")
+                shown = (self._usage_money(value)
+                         if item.get("unit") == "micro_usd" and value is not None
+                         else self._usage_number(value))
+                evidence = str(item.get("evidence") or "unknown")
+                reasons = item.get("blocking_reasons") or []
+                suffix = f"; reasons={','.join(map(str, reasons))}" if reasons else ""
+                lines.append(
+                    f"  {name}: {shown} [evidence={evidence}; "
+                    f"confidence={evidence}{suffix}]")
+        trigger = payload.get("next_trigger")
+        remaining = payload.get("remaining_rules") or []
+        upcoming = trigger or (remaining[0] if remaining else None)
+        if isinstance(upcoming, dict):
+            lines.append(self._tt(
+                "cli.cutover.status.next_trigger",
+                "Next trigger: rule {rule} on {metric} {op} {threshold} -> "
+                "{dest} (current {current}, evidence {evidence})",
+                rule=upcoming.get("rule_id"), metric=upcoming.get("metric"),
+                op=upcoming.get("operator"), threshold=upcoming.get("threshold"),
+                dest=upcoming.get("destination"),
+                current=upcoming.get("current_value"),
+                evidence=upcoming.get("evidence")))
+            lines.append(self._tt(
+                "tui.cutover.trigger_eligible", "Trigger eligible now: {eligible}",
+                eligible=bool(upcoming.get("eligible"))))
+        else:
+            lines.append(self._tt(
+                "cli.cutover.status.no_trigger", "Next trigger: none eligible yet."))
+        pause = payload.get("pending_pause")
+        decision = payload.get("last_decision")
+        if isinstance(pause, dict) and pause:
+            lines.append(self._tt(
+                "cli.cutover.status.pause",
+                "Paused: {reason} — {message} (resumable: {resumable})",
+                reason=pause.get("reason_code"), message=pause.get("message"),
+                resumable=bool(pause.get("resumable"))))
+            blocking = pause.get("blocking_reasons") or []
+            if blocking:
+                lines.append(self._tt(
+                    "tui.cutover.reason", "Reason: {reason}",
+                    reason=", ".join(map(str, blocking))))
+        elif isinstance(decision, dict) and decision:
+            lines.append(self._tt(
+                "cli.cutover.status.last_decision",
+                "Last decision: {code} ({src} -> {dst}, max liability {liab})",
+                code=decision.get("reason_code"),
+                src=decision.get("source_route"),
+                dst=decision.get("destination_route"),
+                liab=self._usage_money(decision.get("maximum_liability_micro_usd"))))
+        caps = payload.get("independent_caps") or {}
+        lines.append(self._tt(
+            "cli.cutover.status.caps",
+            "Independent caps (always enforced, even after cutover):"))
+        if caps:
+            for name, value in sorted(caps.items()):
+                if name.endswith("_usd"):
+                    try:
+                        shown = self._usage_money(int(float(value or 0) * 1_000_000))
+                    except (TypeError, ValueError, OverflowError):
+                        shown = self._usage_label("unknown")
+                else:
+                    shown = str(value)
+                lines.append(f"  {name}: {shown}")
+        else:
+            lines.append("  " + self._usage_label("unknown"))
+        lines.append(self._tt(
+            "cli.cutover.status.inference",
+            "Inference calls: {n} (viewing/refresh is zero inference)",
+            n=payload.get("inference_calls", 0)))
+        return self._cutover_wrap_text("\n".join(lines), width)
+
+    def _cutover_preview_text(self, payload: dict, *, width: int | None = None) -> str:
+        """Render permitted data, readiness, context/prices and handoff cost."""
+        lines = [self._tt("tui.cutover.title", "Session cutover")]
+        lines.append(self._tt(
+            "cli.cutover.preview.ok" if payload.get("ok")
+            else "cli.cutover.preview.invalid",
+            "Policy preview: valid. Consequences:" if payload.get("ok")
+            else "Policy preview: INVALID — no state was changed."))
+        for error in payload.get("errors") or []:
+            lines.append(f"  [{error.get('code')}]: {error.get('message')}")
+            for reason in error.get("reasons") or []:
+                lines.append(f"    reason: {reason}")
+        lines.append(self._tt(
+            "tui.cutover.permitted_data",
+            "Permitted data: only the approved wp9621.handoff.v1 allowlisted projection; "
+            "credentials, private reasoning and provider response/cache/continuation IDs "
+            "are excluded; authority_granted=false."))
+        consequences = payload.get("consequences") or {}
+        if consequences:
+            lines.append(self._tt(
+                "cli.cutover.preview.stages",
+                "Initial stage {stage} on route {route}; rules advance stages monotonically:",
+                stage=consequences.get("initial_stage"),
+                route=consequences.get("initial_route")))
+            for rule in consequences.get("rules") or []:
+                lines.append(
+                    f"  stage {rule.get('stage')}: {rule.get('metric')} "
+                    f"{rule.get('operator')} {rule.get('threshold')}"
+                    f"{(' (' + str(rule.get('mode')) + ')') if rule.get('mode') else ''}"
+                    f" -> {rule.get('destination')}")
+        for dest in payload.get("destinations") or []:
+            prices = dest.get("prices") or {}
+            lines.append(self._tt(
+                "cli.cutover.preview.destination",
+                "Destination {route}: {provider}/{model} @ {endpoint} "
+                "(local: {local}, credential ready: {ready}, in ${pin}/Mtok, "
+                "out ${pout}/Mtok, context {ctx}, max output {maxout})",
+                route=dest.get("route"), provider=dest.get("provider"),
+                model=dest.get("model"), endpoint=dest.get("endpoint"),
+                local=dest.get("local"), ready=dest.get("credential_ready"),
+                pin=prices.get("input_per_mtok"),
+                pout=prices.get("output_per_mtok"),
+                ctx=dest.get("context_tokens"),
+                maxout=dest.get("max_output_tokens")))
+            lines.append(self._tt(
+                "tui.cutover.handoff_cost",
+                "Handoff cost for {route}: unknown until the approved projection is "
+                "assembled at dispatch; input price ${price}/Mtok, context {context} "
+                "tokens; preview sends no payload and calls no model.",
+                route=dest.get("route"), price=prices.get("input_per_mtok"),
+                context=dest.get("context_tokens")))
+        if consequences.get("previously_incurred_spend_preserved"):
+            lines.append(self._tt(
+                "cli.cutover.preview.spend_preserved",
+                "Previously incurred spend and liability are preserved."))
+        if consequences.get("hard_caps_preserved"):
+            lines.append(self._tt(
+                "cli.cutover.preview.caps_preserved",
+                "Independent hard caps remain enforced on every destination."))
+        lines.append(self._tt(
+            "cli.cutover.preview.inference",
+            "Inference calls: {n} (preview is zero inference)",
+            n=payload.get("inference_calls", 0)))
+        return self._cutover_wrap_text("\n".join(lines), width)
 
     def _usage_label(self, value: str) -> str:
         """Translate a canonical evidence key, never its localized display text."""

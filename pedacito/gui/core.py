@@ -1802,6 +1802,10 @@ class State:
         self._usage_report_session_id = ""
         self._usage_report_root = ""
         self._usage_report_root_task_id = ""
+        # WP-9621: short-TTL owner-scoped cutover status and unconfirmed drafts.
+        # Routine /api/state polls never read these or open a cutover ledger.
+        self._cutover_cache: dict[tuple, tuple[float, dict]] = {}
+        self._cutover_drafts: dict[tuple, dict] = {}
         # Active rate-limit countdown metadata (WP-9105 5C): the single source
         # of truth the page hydrates RateLimitCard from on reload/tab switch.
         # None while no hosted call is parked; set by `gui.jobs` when a call

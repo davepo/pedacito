@@ -1059,6 +1059,33 @@ def _sessions_usage(sid: str, query, *, export: bool = False):
                  "filename": f"usage-{sid}.{fmt}", "content": content}
 
 
+def _sessions_cutover(sid: str, query, body, method: str):
+    """Active-owner cutover status and draft/confirm journeys (WP-9621)."""
+    from .. import session_cutover as sc
+    params = dict(body or {})
+    for key in ("actor", "delegated", "read_only", "project_controlled"):
+        values = (query or {}).get(key) or []
+        if values:
+            raw = str(values[0]).strip().lower()
+            params[key] = (raw in ("1", "true", "yes", "on")
+                           if key != "actor" else str(values[0]))
+    try:
+        if method == "GET":
+            refresh = str((query or {}).get("refresh", ["0"])[0]).lower() in (
+                "1", "true", "yes", "on")
+            status = jobs.cutover_status(
+                STATE, sid, params, refresh=refresh)
+            return 200, {"ok": True, "action": "status", "status": status,
+                         "inference_calls": 0}
+        result = jobs.cutover_action(STATE, sid, params)
+        return 200, result
+    except sc.CutoverError as exc:
+        return jobs.cutover_error_response(exc)
+    except (ValueError, OSError) as exc:
+        error = sc.CutoverValidationError(str(exc))
+        return jobs.cutover_error_response(error)
+
+
 def _sessions_route(method: str, path: str, query, body):
     """Dispatch `/api/sessions` (tree) and `/api/sessions/<id>/{...}`."""
     parts = [p for p in path.split("/") if p]
@@ -1067,6 +1094,8 @@ def _sessions_route(method: str, path: str, query, body):
             return _sessions_tree(query, body)
         if len(parts) == 3 and parts[2] == "search":
             return _sessions_search(query, body)
+        if len(parts) == 4 and parts[3] == "cutover":
+            return _sessions_cutover(parts[2], query, None, "GET")
         if len(parts) == 4 and parts[3] == "usage":
             return _sessions_usage(parts[2], query)
         if (len(parts) == 5 and parts[3] == "usage"
@@ -1085,6 +1114,8 @@ def _sessions_route(method: str, path: str, query, body):
             sid, sub = parts[2], parts[3]
             if sub == "handoff":
                 return _sessions_handoff(sid, body or {})
+            if sub == "cutover":
+                return _sessions_cutover(sid, query, body or {}, "POST")
             if sub == "rename":
                 return _sessions_rename(sid, body or {})
             if sub == "pin":
