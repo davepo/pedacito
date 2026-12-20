@@ -3448,6 +3448,10 @@ class LLMClient(
             total_raw = int(usage.get("total_tokens") or 0)
         except (TypeError, ValueError):
             total_raw = 0
+        # WP-9619 F05: malformed/negative totals can now propagate from the
+        # transport normalizers; legacy stats never book a negative total.
+        if total_raw < 0:
+            total_raw = 0
         total = total_raw or (pt + ct)
         reasoning = attempt_cost.reasoning_tokens
         cached = attempt_cost.cached_tokens
@@ -3573,6 +3577,11 @@ class LLMClient(
             _hosted_call = bool(_cfg_is_hosted(self.cfg))
         except Exception:
             _hosted_call = False
+        # WP-9619 F13: stream observation tracking (provisional vs
+        # duplicate final vs delta) for streamed replies; consumed once so
+        # buffered calls never inherit a stale stream view.
+        stream_tracking = getattr(self, "last_stream_usage_tracking", None)
+        self.last_stream_usage_tracking = None
         record = {"site": site, "prompt_tokens": pt, "completion_tokens": ct,
                   "total_tokens": total, "reasoning_tokens": reasoning,
                   "cached_tokens": cached, "cache_write_tokens": written,
@@ -3602,6 +3611,7 @@ class LLMClient(
                   "usage_evidence_status": (
                       (getattr(attempt_cost, "usage_evidence", None) or {})
                       .get("status", "")),
+                  "stream_usage_tracking": stream_tracking,
                   "root_task_id": quote.root_task_id,
                   "child_id": quote.child_id,
                   "attempt_id": quote.attempt_id,
@@ -3647,6 +3657,11 @@ class LLMClient(
                     seconds=seconds,
                     site=site,
                     finish_reason=self.last_finish_reason,
+                    # WP-9619 F07: persist the quote actually in force at
+                    # settlement (post-requote tier when the reported prompt
+                    # crossed a long-context threshold) instead of the stale
+                    # pre-send reservation quote.
+                    effective_quote=quote.to_dict(),
                 )
             except billing.StrictBudgetRefusal as e:
                 ledger_err = self._budget_refusal(str(e), e.reason_code)

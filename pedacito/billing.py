@@ -2576,10 +2576,12 @@ def normalize_usage_evidence(
     # from a total).
     checks: dict[str, Any] = {
         "impossible_overlap": False,
+        "overlap_cause": "",
         "total_consistent": None,
         "conflicting_aliases": [],
         "rejected_components": [],
         "cache_write_unreported": False,
+        "malformed_components": [],
     }
     prompt_val = prompt_rec["value"] if prompt_rec["valid"] else None
     if family == "anthropic":
@@ -2597,6 +2599,7 @@ def normalize_usage_evidence(
                 sub = cached_val + write_use
                 if sub > prompt_val:
                     checks["impossible_overlap"] = True
+                    checks["overlap_cause"] = "cached_subset_exceeds_prompt"
                     fresh_val = None
                 else:
                     fresh_val = prompt_val - sub
@@ -2626,6 +2629,8 @@ def normalize_usage_evidence(
     if (family != "gemini" and out_val is not None
             and reason_val is not None and reason_val > out_val):
         checks["impossible_overlap"] = True
+        if not checks["overlap_cause"]:
+            checks["overlap_cause"] = "reasoning_exceeds_output"
         components["reasoning"]["valid"] = False
         components["reasoning"]["value"] = None
         checks["rejected_components"].append("reasoning")
@@ -2640,6 +2645,14 @@ def normalize_usage_evidence(
             checks["total_consistent"] = total_val == sum(parts)  # type: ignore[arg-type]
     elif total_val is not None and prompt_val is not None and out_val is not None:
         checks["total_consistent"] = total_val == prompt_val + out_val
+        if not checks["total_consistent"]:
+            # A provider total may exclude reasoning tokens that the
+            # normalized completion folded in (e.g. Gemini thoughts):
+            # exact agreement under either interpretation is consistent.
+            reason_folded = reasoning_rec["value"] if reasoning_rec["valid"] else None
+            if (reason_folded is not None
+                    and total_val == prompt_val + out_val - reason_folded):
+                checks["total_consistent"] = True
     if total_val is not None and (prompt_val is None or out_val is None):
         # Total-only usage establishes the total, never its components.
         checks["total_only"] = True
@@ -2651,6 +2664,22 @@ def normalize_usage_evidence(
             checks["conflicting_aliases"].append(name)
         if rec["present"] and not rec["valid"] and name not in checks["rejected_components"]:
             checks["rejected_components"].append(name)
+
+    # Present-but-invalid provider payload fields (negative, fractional,
+    # nonfinite, malformed, conflicting): callers must refuse to treat these
+    # as complete/exact evidence. Derived ``fresh_input`` gaps are not
+    # payload malformations and are deliberately excluded here.
+    _underlying_records = {
+        "prompt": prompt_rec,
+        "completion": completion_rec,
+        "cached": cached_rec,
+        "cache_write": write_rec,
+        "reasoning": reasoning_rec,
+        "total": total_rec,
+    }
+    for _name, _rec in _underlying_records.items():
+        if _rec["present"] and not _rec["valid"]:
+            checks["malformed_components"].append(_name)
 
     reported = [
         name for name, rec in components.items()
@@ -2812,7 +2841,8 @@ def _decimal_str(value: Any, places: int = 9) -> str | None:
 
 
 def _money_evidence(
-    q: dict[str, Any], cost: AttemptCost, entry: dict[str, Any]
+    q: dict[str, Any], cost: AttemptCost, entry: dict[str, Any],
+    *, effective: bool = False,
 ) -> dict[str, Any]:
     """Persist dated effective rates, quantities, prices and arithmetic (WP-9619).
 
@@ -2820,6 +2850,10 @@ def _money_evidence(
     reported usage at dated rates, usage-estimated, pending, or (only via
     statement comparison) invoice-matched. Missing prices remain unknown;
     nothing here derives rule counters from floats or formatted labels.
+
+    ``effective`` marks rates/tier persisted from the quote actually in force
+    at settlement (WP-9619 F07: post-requote tier crossing), never from a
+    stale pre-send reservation quote.
     """
     def _price(key: str) -> str | None:
         return _decimal_str(q.get(key), places=6)
@@ -2869,6 +2903,8 @@ def _money_evidence(
         "currency": str(q.get("currency") or "USD"),
         "rate_version": str(q.get("rate_version") or RATE_VERSION),
         "context_tier": str(q.get("context_tier") or "standard"),
+        "context_tier_basis": (
+            "settlement_quote" if effective else "reservation_quote"),
         "rates_effective_at": q.get("quoted_at"),
         "prices": prices,
         "quantities": quantities,
@@ -2938,10 +2974,33 @@ def compute_actual_cost(
         missing_components.append("prompt_tokens")
     if completion_missing:
         missing_components.append("completion_tokens")
-    usage_complete = not missing_components
-    # Complete provider-reported prompt+completion (including explicit zeros)
-    # is exact. A single present component or malformed usage is partial, and
+
+    # WP-9619 normalized field-level evidence with presence/provenance/
+    # validity/inclusion. Impossible overlaps, conflicting aliases,
+    # present-but-invalid optional components and inconsistent provider
+    # totals prevent complete/exact classification even when prompt and
+    # completion look individually valid. Explicit zeros stay exact;
+    # malformed/negative/fractional/nonfinite values are rejected and
     # absent/unknown components must never silently become confirmed zeros.
+    evidence = normalize_usage_evidence(
+        usage, provider=quote.provider, endpoint=quote.endpoint)
+    comps = evidence["components"]
+    _checks = evidence.get("checks") or {}
+    _overlap = bool(_checks.get("impossible_overlap"))
+    _cached_subset_rejected = bool(
+        _overlap
+        and _checks.get("overlap_cause") == "cached_subset_exceeds_prompt")
+    _conflicts = list(_checks.get("conflicting_aliases") or [])
+    _malformed = list(_checks.get("malformed_components") or [])
+    _total_conflict = _checks.get("total_consistent") is False
+    evidence_invalid = bool(
+        _overlap or _conflicts or _malformed or _total_conflict)
+
+    usage_complete = not missing_components and not evidence_invalid
+    # Complete provider-reported prompt+completion (including explicit zeros)
+    # is exact only when the normalized evidence is consistent. A single
+    # present component, malformed usage or impossible/conflicting evidence
+    # is partial; strict settlement retains upper-bound liability instead.
     if usage_complete:
         usage_status = "complete"
     elif pt_present or ct_present:
@@ -2963,15 +3022,6 @@ def compute_actual_cost(
     pt_estimated = pt_reported is None
     ct_estimated = ct_reported is None
 
-    # WP-9619: normalized field-level evidence with presence/provenance/
-    # validity/inclusion. Explicit zeros stay exact; malformed/negative/
-    # fractional/nonfinite values and conflicting aliases are rejected (the
-    # numeric fallback below preserves legacy zero-collapse behavior only
-    # for arithmetic, while the evidence records the truth).
-    evidence = normalize_usage_evidence(
-        usage, provider=quote.provider, endpoint=quote.endpoint)
-    comps = evidence["components"]
-
     def _ev_val(name: str) -> int | None:
         rec = comps.get(name) or {}
         return rec.get("value") if rec.get("valid") else None
@@ -2979,7 +3029,24 @@ def compute_actual_cost(
     reasoning = _ev_val("reasoning") or 0
     cached = _ev_val("cached_input")
     written = _ev_val("cache_write")
-    if cached is None and isinstance(timings, dict):
+    if _cached_subset_rejected:
+        # Cached/write subsets are impossible against the reported prompt:
+        # reject them entirely so cached tokens above the prompt can never
+        # be charged. The full prompt then bills as fresh input, a
+        # defensible upper bound because cached/write price at most fresh
+        # input.
+        comps["cached_input"] = {
+            **comps["cached_input"], "valid": False, "value": None,
+            "provenance": PROVENANCE_UNKNOWN,
+        }
+        comps["cache_write"] = {
+            **comps["cache_write"], "valid": False, "value": None,
+            "provenance": PROVENANCE_UNKNOWN,
+        }
+        cached = None
+        written = None
+    if cached is None and not _cached_subset_rejected \
+            and isinstance(timings, dict):
         try:
             n = max(0, int(timings.get("cache_n") or 0))
         except (TypeError, ValueError):
@@ -3494,6 +3561,10 @@ class BillingLedger:
         self._thread_lock = threading.RLock()
         self._clock = clock
         self._read_only = bool(read_only)
+        # WP-9619 F03: visible durability state. "ok" for a fresh/valid
+        # ledger, "corrupt" when an existing durable file cannot be read
+        # (never silently masked as fresh $0 spend, never overwritten).
+        self._state_integrity = "ok"
 
         requested_cap = max(0.0, float(max_cost_usd or 0.0))
         requested_task_id = str(root_task_id or "").strip() or f"task_{uuid.uuid4().hex[:16]}"
@@ -3623,6 +3694,9 @@ class BillingLedger:
                     f"{self.ledger_path}")
             # Corrupt/unreadable durable state: keep an empty in-memory
             # view so reports surface visible uncertainty; never rewrite.
+            # WP-9619 F03: the corruption stays visible (state_integrity
+            # == "corrupt") instead of masquerading as fresh $0 spend.
+            self._state_integrity = "corrupt"
             state = self._empty_state(
                 root_task_id,
                 max_cost_usd,
@@ -3651,6 +3725,16 @@ class BillingLedger:
     def read_only(self) -> bool:
         """True for handles opened without writer/mutation rights."""
         return bool(getattr(self, "_read_only", False))
+
+    @property
+    def state_integrity(self) -> str:
+        """WP-9619 F03: "ok" | "corrupt" durable-state visibility.
+
+        ``"corrupt"`` means an existing ledger file could not be read: the
+        in-memory view is empty by necessity, reports must surface visible
+        uncertainty and the corrupt file is never overwritten.
+        """
+        return str(getattr(self, "_state_integrity", "ok"))
 
     def _now(self, now: float | None) -> float:
         if now is not None:
@@ -3759,6 +3843,7 @@ class BillingLedger:
         init_daily_limit_usd: float = 0.0,
         init_max_reservation_usd: float | None = None,
         init_project_limits_usd: dict[str, float] | None = None,
+        skip_persist: list[bool] | None = None,
     ):
         if getattr(self, "_read_only", False) and mutate:
             # WP-9619 P0: a read-only handle must never mutate accounting
@@ -3769,7 +3854,14 @@ class BillingLedger:
             with _exclusive_file_lock(self._lock_path):
                 state = self._read_state_unlocked()
                 created = False
+                corrupt = False
                 if state is None:
+                    if self.ledger_path.exists():
+                        # WP-9619 F03: an existing but unreadable/corrupt
+                        # ledger file is never overwritten with a fresh
+                        # empty state: keep a visible-uncertainty in-memory
+                        # view and skip persistence.
+                        corrupt = True
                     state = self._empty_state(
                         init_root_task_id or getattr(self, "_root_task_id", f"task_{uuid.uuid4().hex[:16]}"),
                         init_max_cost_usd if init_root_task_id else getattr(self, "_max_cost_usd", 0.0),
@@ -3835,13 +3927,17 @@ class BillingLedger:
                 state.setdefault("project_limits_usd", {})
                 state.setdefault("adjustments", [])
                 state.setdefault("revision", 0)
+                # WP-9619 F03: durability visibility for every handle shape
+                # (including bare consumer views without __init__ state).
+                self._state_integrity = "corrupt" if corrupt else "ok"
                 yield state
-                if mutate or created:
-                    if getattr(self, "_read_only", False):
+                if (mutate or created) and not (skip_persist and skip_persist[0]):
+                    if getattr(self, "_read_only", False) or corrupt:
                         # Read-only handles never persist: missing or
                         # corrupt durable state stays an in-memory view
                         # (visible uncertainty), never a rewritten file
-                        # and never a revision bump.
+                        # and never a revision bump. Corrupt writer views
+                        # likewise never overwrite the unreadable file.
                         return
                     state["revision"] = int(state.get("revision") or 0) + 1
                     state["updated_at"] = self._now(None)
@@ -4601,35 +4697,15 @@ class BillingLedger:
         ts = self._now(now)
         rid = str(correction.get("reservation_id") or "")
         eid = str(correction.get("entry_id") or "")
-        with self._locked_state(mutate=True) as state:
+        # WP-9619 F06: no-op outcomes (duplicate/stale/conflict/
+        # unknown_target) must leave bytes and revision truly unchanged,
+        # so persistence is explicitly suppressed for them.
+        no_write = [False]
+        with self._locked_state(mutate=True, skip_persist=no_write) as state:
             adjustments = state.setdefault("adjustments", [])
-            max_version = 0
-            for adj in adjustments:
-                if not isinstance(adj, dict) or adj.get("source_id") != source_id:
-                    continue
-                adj_seq = int(adj.get("sequence") or 0)
-                max_version = max(max_version, int(adj.get("version") or 0))
-                if adj_seq == sequence:
-                    if adj.get("fingerprint") != fingerprint:
-                        return {
-                            "status": "conflict",
-                            "applied": False,
-                            "reason": "same source/sequence with a different "
-                                      "content fingerprint",
-                        }
-                    return {
-                        "status": "duplicate",
-                        "applied": False,
-                        "adjustment_id": str(adj.get("adjustment_id") or ""),
-                    }
-            if max_version and version < max_version:
-                return {
-                    "status": "stale",
-                    "applied": False,
-                    "reason": f"version {version} older than applied version "
-                              f"{max_version} for source {source_id}",
-                    "latest_version": max_version,
-                }
+            # Resolve the target first: version/sequence monotonicity is
+            # scoped per (source_id, target_entry_id), never globally per
+            # source across all target entries.
             target: dict[str, Any] | None = None
             for ent in state.get("entries") or []:
                 if not isinstance(ent, dict):
@@ -4645,14 +4721,54 @@ class BillingLedger:
                     target = ent
                     break
             if target is None:
+                no_write[0] = True
                 return {"status": "unknown_target", "applied": False}
             target_eid = str(target.get("entry_id") or "")
+            # Duplicate/stale/conflict bookkeeping scoped to this target.
+            max_version = 0
+            max_sequence = 0
+            for adj in adjustments:
+                if not isinstance(adj, dict) or adj.get("source_id") != source_id:
+                    continue
+                if str(adj.get("target_entry_id") or "") != target_eid:
+                    continue
+                adj_seq = int(adj.get("sequence") or 0)
+                adj_version = int(adj.get("version") or 0)
+                if adj_seq == sequence:
+                    if adj.get("fingerprint") != fingerprint:
+                        no_write[0] = True
+                        return {
+                            "status": "conflict",
+                            "applied": False,
+                            "reason": "same source/sequence with a different "
+                                      "content fingerprint",
+                        }
+                    no_write[0] = True
+                    return {
+                        "status": "duplicate",
+                        "applied": False,
+                        "adjustment_id": str(adj.get("adjustment_id") or ""),
+                    }
+                max_version = max(max_version, adj_version)
+                max_sequence = max(max_sequence, adj_seq)
+            if (version, sequence) < (max_version, max_sequence):
+                no_write[0] = True
+                return {
+                    "status": "stale",
+                    "applied": False,
+                    "reason": f"version {version} sequence {sequence} older than "
+                              f"applied version {max_version} sequence "
+                              f"{max_sequence} for source {source_id} on "
+                              f"target {target_eid}",
+                    "latest_version": max_version,
+                }
             for adj in adjustments:
                 if (
                     isinstance(adj, dict)
                     and adj.get("target_entry_id") == target_eid
                     and adj.get("source_id") != source_id
                 ):
+                    no_write[0] = True
                     return {
                         "status": "conflict",
                         "applied": False,
@@ -4661,6 +4777,8 @@ class BillingLedger:
                         "conflicting_source": str(adj.get("source_id") or ""),
                     }
             # Compute the new effective amount (exact micro-USD when given).
+            # WP-9619 F06: negative/nonfinite amounts are rejected with
+            # BillingError instead of being silently clamped to $0.00.
             new_d: Decimal | None = None
             if correction.get("actual_micro_usd") is not None:
                 try:
@@ -4671,8 +4789,19 @@ class BillingLedger:
                     raise BillingError("actual_micro_usd must not be negative")
                 new_d = _round_nano_usd(Decimal(micro) * MICRO_USD)
             elif correction.get("actual_usd") is not None:
-                new_d = _round_nano_usd(
-                    max(Decimal("0"), _dec(correction.get("actual_usd"))))
+                raw_usd = correction.get("actual_usd")
+                try:
+                    amt_d = (
+                        raw_usd if isinstance(raw_usd, Decimal)
+                        else Decimal(str(raw_usd))
+                    )
+                except (InvalidOperation, TypeError, ValueError):
+                    raise BillingError(
+                        "actual_usd must be a finite decimal amount")
+                if not amt_d.is_finite() or amt_d < 0:
+                    raise BillingError(
+                        "actual_usd must be a nonnegative finite amount")
+                new_d = _round_nano_usd(amt_d)
             else:
                 raise BillingError(
                     "correction requires actual_usd or actual_micro_usd")
@@ -4684,6 +4813,7 @@ class BillingLedger:
                 "retained_liability_micro_usd":
                     target.get("retained_liability_micro_usd"),
                 "usage_reported": target.get("usage_reported"),
+                "usage_status": target.get("usage_status"),
             }
             # Replace the effective view atomically. Never sum the hold with
             # the covered charge: reserved_usd stays a historical record and
@@ -4697,12 +4827,53 @@ class BillingLedger:
             target["usage_reported"] = True
             target["is_estimated"] = False
             target["usage_count_confidence"] = COUNT_EXACT
+            # WP-9619 F06: the corrected receipt is the provider's final
+            # authoritative report for this attempt; stale "missing"/
+            # "usage_estimated" labels must not survive a valid correction.
+            target["usage_status"] = "complete"
+            target["usage_complete"] = True
+            target["missing_usage_components"] = []
             target["corrected_at"] = ts
             sources = list(target.get("correction_sources") or [])
             sources.append(source_id)
             target["correction_sources"] = sources
             if correction.get("note"):
                 target["reason"] = str(correction.get("note"))
+            # WP-9619 F06: keep money evidence consistent with the
+            # corrected effective amount (distinct amount source; the
+            # original token quantities/prices are never silently repriced).
+            money = target.get("money_evidence")
+            if isinstance(money, dict):
+                money = dict(money)
+                arithmetic = dict(money.get("arithmetic") or {})
+                arithmetic["total_usd"] = _decimal_str(new_d)
+                arithmetic["total_micro_usd"] = int(target["actual_micro_usd"])
+                arithmetic["corrected_at"] = ts
+                arithmetic["correction_source"] = source_id
+                money["arithmetic"] = arithmetic
+                money["amount_source"] = "provider_corrected"
+                target["money_evidence"] = money
+            else:
+                target["money_evidence"] = {
+                    "schema": MONEY_EVIDENCE_SCHEMA,
+                    "currency": str(target.get("currency") or "USD"),
+                    "rate_version": str(
+                        target.get("rate_version") or RATE_VERSION),
+                    "context_tier": str(
+                        target.get("context_tier") or "standard"),
+                    "prices": {},
+                    "quantities": {},
+                    "arithmetic": {
+                        "total_usd": _decimal_str(new_d),
+                        "total_micro_usd": int(target["actual_micro_usd"]),
+                        "corrected_at": ts,
+                        "correction_source": source_id,
+                    },
+                    "amount_source": "provider_corrected",
+                    "usage_evidence": None,
+                    "note": "amount established by receipt correction; "
+                            "original usage evidence not persisted",
+                }
             adjustment = {
                 "adjustment_id": f"adj_{uuid.uuid4().hex[:16]}",
                 "schema": RECEIPT_CORRECTION_SCHEMA,
@@ -4722,6 +4893,7 @@ class BillingLedger:
                     "retained_liability_usd": 0.0,
                     "retained_liability_micro_usd": 0,
                     "usage_reported": True,
+                    "usage_status": target["usage_status"],
                 },
                 "payload": payload,
             }
@@ -4746,8 +4918,16 @@ class BillingLedger:
         finish_reason: str = "",
         accepted: bool = True,
         now: float | None = None,
+        effective_quote: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Settle a completed attempt, enforcing strict fail-closed on missing usage."""
+        """Settle a completed attempt, enforcing strict fail-closed on missing usage.
+
+        ``effective_quote`` (WP-9619 F07) optionally carries the quote that
+        was actually in force at settlement — e.g. after a long-context
+        tier crossing requoted the pre-send reservation quote. When given,
+        its effective ``context_tier``/rates are persisted in the entry and
+        money evidence instead of the stale pre-requote reservation quote.
+        """
         ts = self._now(now)
         pending_refusal: tuple[str, str] | None = None
         with self._locked_state(mutate=True) as state:
@@ -4774,7 +4954,24 @@ class BillingLedger:
                     return {}
             else:
                 q = res.get("quote") or {}
-                ctx = self._entry_context(state, res, q)
+                # WP-9619 F07: the effective (post-requote) rates/tier
+                # override the reservation quote, while the reservation
+                # quote keeps its enriched durable identity fields (lineage
+                # is attached at reserve time by consumer wrappers).
+                if isinstance(effective_quote, Mapping) and effective_quote:
+                    q_eff = dict(q)
+                    for _k in (
+                        "context_tier", "input_per_mtok", "output_per_mtok",
+                        "cached_per_mtok", "cache_write_per_mtok",
+                        "rate_source", "price_status", "quoted_at",
+                    ):
+                        if _k in effective_quote:
+                            q_eff[_k] = effective_quote.get(_k)
+                    _effective = True
+                else:
+                    q_eff = q
+                    _effective = False
+                ctx = self._entry_context(state, res, q_eff)
                 bound_d = max(Decimal("0"), _ceil_micro_usd(_dec(res.get("upper_bound_usd"))))
                 usage_count_conf = (
                     COUNT_EXACT if cost.usage_reported
@@ -4837,6 +5034,9 @@ class BillingLedger:
                         "cached_tokens": cost.cached_tokens,
                         "cache_write_tokens": cost.cache_write_tokens,
                         "reasoning_tokens": cost.reasoning_tokens,
+                        # WP-9619 F07: persist the provider-reported total so
+                        # detail rows never collapse it to an absent/derived 0.
+                        "provider_total_tokens": cost.provider_total_tokens,
                         "input_cost_usd": cost.input_cost_usd,
                         "output_cost_usd": cost.output_cost_usd,
                         "cached_cost_usd": cost.cached_cost_usd,
@@ -4853,7 +5053,8 @@ class BillingLedger:
                     entry["price_status"] = cost.price_status
                     entry["effective_at"] = ts
                     entry["received_at"] = ts
-                    entry["money_evidence"] = _money_evidence(q, cost, entry)
+                    entry["money_evidence"] = _money_evidence(
+                        q_eff, cost, entry, effective=_effective)
                     state["entries"].append(entry)
                     state["poisoned"] = True
                     if partial_usage:
@@ -4932,6 +5133,9 @@ class BillingLedger:
                         "cached_tokens": cost.cached_tokens,
                         "cache_write_tokens": cost.cache_write_tokens,
                         "reasoning_tokens": cost.reasoning_tokens,
+                        # WP-9619 F07: persist the provider-reported total so
+                        # detail rows never collapse it to an absent/derived 0.
+                        "provider_total_tokens": cost.provider_total_tokens,
                         "provider_tool_usd": cost.provider_tool_usd,
                         "input_cost_usd": cost.input_cost_usd,
                         "output_cost_usd": cost.output_cost_usd,
@@ -4955,7 +5159,8 @@ class BillingLedger:
                     # WP-9619: effective/received times + exact money evidence.
                     entry["effective_at"] = ts
                     entry["received_at"] = ts
-                    entry["money_evidence"] = _money_evidence(q, cost, entry)
+                    entry["money_evidence"] = _money_evidence(
+                        q_eff, cost, entry, effective=_effective)
                     state["entries"].append(entry)
                     return entry
         # Raise only AFTER the locked state has been atomically persisted.

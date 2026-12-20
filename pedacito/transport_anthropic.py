@@ -19,6 +19,7 @@ here -- the caller passes an already-opened response).
 from __future__ import annotations
 
 import json
+from typing import Any
 from urllib.parse import urlparse
 
 # Reasoning-effort -> Anthropic thinking budget tokens. The budgets are the
@@ -520,11 +521,19 @@ def parse_json_response(data: dict) -> dict:
         usage, "cache_read_input_tokens")
     cache_create_present, cache_creation = _usage_field(
         usage, "cache_creation_input_tokens")
-    norm_usage: dict = {
-        "cached_tokens": cache_read if cache_read is not None else 0,
-        "cache_write_tokens": (
-            cache_creation if cache_creation is not None else 0),
-    }
+    # WP-9619 F05: optional cache fields are emitted only when present in
+    # the provider payload; explicit zeros are preserved; malformed/negative
+    # values propagate raw so downstream evidence rejects them instead of
+    # treating them as reported zeros.
+    norm_usage: dict = {}
+    if cache_read_present:
+        norm_usage["cached_tokens"] = (
+            cache_read if cache_read is not None
+            else usage.get("cache_read_input_tokens"))
+    if cache_create_present:
+        norm_usage["cache_write_tokens"] = (
+            cache_creation if cache_creation is not None
+            else usage.get("cache_creation_input_tokens"))
     prompt_known = (
         in_present and input_tokens is not None
         and (not cache_read_present or cache_read is not None)
@@ -533,8 +542,10 @@ def parse_json_response(data: dict) -> dict:
     if prompt_known:
         norm_usage["prompt_tokens"] = (
             input_tokens + (cache_read or 0) + (cache_creation or 0))
-    if out_present and output_tokens is not None:
-        norm_usage["completion_tokens"] = output_tokens
+    if out_present:
+        norm_usage["completion_tokens"] = (
+            output_tokens if output_tokens is not None
+            else usage.get("output_tokens"))
     return {
         "text": "".join(text_parts),
         "reasoning": "".join(reasoning_parts),
@@ -571,7 +582,20 @@ def parse_sse_stream(resp, *, on_text=None, on_reasoning=None,
     output_invalid = False
     cache_read_invalid = False
     cache_creation_invalid = False
+    # WP-9619 F05: presence tracking so absent cache/output fields stay
+    # absent (never collapsed to 0) and malformed values can propagate.
+    cache_read_seen = False
+    cache_creation_seen = False
+    cache_read_raw: Any = None
+    cache_creation_raw: Any = None
+    output_raw: Any = None
     stop_reason = ""
+    # WP-9619 F13: stream observation tracking (cumulative snapshots per
+    # usage event; a final observation only on a cleanly stopped stream).
+    from . import billing as _billing
+    usage_tracker = _billing.UsageStreamTracker(
+        provider="anthropic", endpoint="messages")
+    saw_message_stop = False
 
     for raw in resp.iter_lines(decode_unicode=True):
         if cancel_check is not None and cancel_check():
@@ -606,16 +630,25 @@ def parse_sse_stream(resp, *, on_text=None, on_reasoning=None,
                     input_tokens = max(input_tokens, val)
             present, val = _usage_field(usage, "cache_read_input_tokens")
             if present:
+                cache_read_seen = True
                 if val is None:
                     cache_read_invalid = True
+                    cache_read_raw = usage.get("cache_read_input_tokens")
                 else:
                     cache_read = max(cache_read, val)
             present, val = _usage_field(usage, "cache_creation_input_tokens")
             if present:
+                cache_creation_seen = True
                 if val is None:
                     cache_creation_invalid = True
+                    cache_creation_raw = usage.get(
+                        "cache_creation_input_tokens")
                 else:
                     cache_creation = max(cache_creation, val)
+            # WP-9619 F13: message_start usage is a cumulative snapshot
+            # observation of the stream.
+            if usage:
+                usage_tracker.observe(dict(usage))
         elif etype == "content_block_start":
             index = obj.get("index", 0)
             block = obj.get("content_block") or {}
@@ -676,21 +709,32 @@ def parse_sse_stream(resp, *, on_text=None, on_reasoning=None,
                 output_seen = True
                 if val is None:
                     output_invalid = True
+                    output_raw = usage.get("output_tokens")
                 else:
                     output_tokens = max(output_tokens, val)
             present, val = _usage_field(usage, "cache_read_input_tokens")
             if present:
+                cache_read_seen = True
                 if val is None:
                     cache_read_invalid = True
+                    cache_read_raw = usage.get("cache_read_input_tokens")
                 else:
                     cache_read = max(cache_read, val)
             present, val = _usage_field(usage, "cache_creation_input_tokens")
             if present:
+                cache_creation_seen = True
                 if val is None:
                     cache_creation_invalid = True
+                    cache_creation_raw = usage.get(
+                        "cache_creation_input_tokens")
                 else:
                     cache_creation = max(cache_creation, val)
+            # WP-9619 F13: message_delta usage is a cumulative snapshot
+            # observation of the stream.
+            if usage:
+                usage_tracker.observe(dict(usage))
         elif etype == "message_stop":
+            saw_message_stop = True
             break
         elif etype == "error":
             err = obj.get("error") or {}
@@ -708,23 +752,35 @@ def parse_sse_stream(resp, *, on_text=None, on_reasoning=None,
             })
 
     prompt_tokens = input_tokens + cache_read + cache_creation
-    norm_usage: dict = {
-        "cached_tokens": cache_read,
-        "cache_write_tokens": cache_creation,
-    }
+    # WP-9619 F05: optional cache/output fields are emitted only when
+    # present; explicit zeros are preserved; malformed values propagate raw
+    # so downstream evidence rejects them instead of seeing a reported 0.
+    norm_usage: dict = {}
+    if cache_read_seen:
+        norm_usage["cached_tokens"] = (
+            cache_read if not cache_read_invalid else cache_read_raw)
+    if cache_creation_seen:
+        norm_usage["cache_write_tokens"] = (
+            cache_creation if not cache_creation_invalid
+            else cache_creation_raw)
     if (
         input_seen and not input_invalid
         and not cache_read_invalid and not cache_creation_invalid
     ):
         norm_usage["prompt_tokens"] = prompt_tokens
-    if output_seen and not output_invalid:
-        norm_usage["completion_tokens"] = output_tokens
+    if output_seen:
+        norm_usage["completion_tokens"] = (
+            output_tokens if not output_invalid else output_raw)
     reasoning_items = [
         block for _index, block in sorted(thinking_blocks.items())
         if block.get("type") == "redacted_thinking"
         or (block.get("thinking") or block.get("signature"))
     ]
-    return {
+    # WP-9619 F13: only a cleanly stopped stream produces a final usage
+    # observation; interrupted streams keep provisional/snapshot state.
+    if saw_message_stop and norm_usage:
+        usage_tracker.observe(dict(norm_usage), final=True)
+    result = {
         "text": "".join(text_parts),
         "reasoning": "".join(reasoning_parts),
         "reasoning_items": reasoning_items,
@@ -732,3 +788,6 @@ def parse_sse_stream(resp, *, on_text=None, on_reasoning=None,
         "finish_reason": _map_stop_reason(stop_reason),
         "usage": norm_usage,
     }
+    if usage_tracker.observations:
+        result["usage_tracking"] = usage_tracker.settled_view()
+    return result

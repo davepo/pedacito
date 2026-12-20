@@ -506,31 +506,54 @@ def _map_finish_reason(reason: str | None, *, has_tool_calls: bool = False) -> s
 
 
 def _normalise_usage(um: dict | None) -> dict:
+    """WP-9619 F05: presence-preserving Gemini usage normalization.
+
+    Optional fields are emitted only when present in the provider payload;
+    explicit zeros (thoughts/total) are preserved; malformed/negative
+    values propagate raw so downstream ``normalize_usage_evidence`` rejects
+    them instead of treating them as reported ``0``.
+    """
     um = um if isinstance(um, dict) else {}
     prompt_present, prompt_tokens = _usage_field(um, "promptTokenCount")
     cand_present, candidates_tokens = _usage_field(um, "candidatesTokenCount")
     thoughts_present, thoughts_tokens = _usage_field(um, "thoughtsTokenCount")
-    _cached_present, cached_tokens = _usage_field(
+    cached_present, cached_tokens = _usage_field(
         um, "cachedContentTokenCount")
-    usage: dict = {
-        "cached_tokens": cached_tokens if cached_tokens is not None else 0,
-    }
-    if prompt_present and prompt_tokens is not None:
-        usage["prompt_tokens"] = prompt_tokens
+    usage: dict = {}
+    if cached_present:
+        usage["cached_tokens"] = (
+            cached_tokens if cached_tokens is not None
+            else um.get("cachedContentTokenCount"))
+    if prompt_present:
+        usage["prompt_tokens"] = (
+            prompt_tokens if prompt_tokens is not None
+            else um.get("promptTokenCount"))
     completion_known = (
         cand_present and candidates_tokens is not None
         and (not thoughts_present or thoughts_tokens is not None)
     )
     if completion_known:
+        # Candidate/thought components normalize once; explicit zero
+        # thoughts are preserved (no >0 guard).
         effective_thoughts = thoughts_tokens or 0
         usage["completion_tokens"] = candidates_tokens + effective_thoughts
-        if effective_thoughts > 0:
+        if thoughts_present:
             usage["completion_tokens_details"] = {
                 "reasoning_tokens": effective_thoughts,
             }
+    elif thoughts_present:
+        # Malformed thoughts: propagate the raw invalid marker so downstream
+        # evidence rejects it; completion stays unknown (never folded with
+        # an unreported thoughts component).
+        usage["completion_tokens_details"] = {
+            "reasoning_tokens": um.get("thoughtsTokenCount"),
+        }
     total_present, total_tokens = _usage_field(um, "totalTokenCount")
-    if total_present and total_tokens is not None and total_tokens > 0:
-        usage["total_tokens"] = total_tokens
+    if total_present:
+        # Explicit zero totals are preserved; malformed totals propagate.
+        usage["total_tokens"] = (
+            total_tokens if total_tokens is not None
+            else um.get("totalTokenCount"))
     return usage
 
 
@@ -597,6 +620,12 @@ def parse_sse_stream(resp, *, on_text=None, on_reasoning=None,
     tool_calls: list[dict] = []
     last_usage: dict = {}
     raw_finish = ""
+    # WP-9619 F13: stream observation tracking. Gemini streams report
+    # cumulative ``usageMetadata`` snapshots per chunk; the last snapshot
+    # of a normally-ended stream is the final observation.
+    from . import billing as _billing
+    usage_tracker = _billing.UsageStreamTracker(
+        provider="gemini", endpoint="streamGenerateContent")
 
     for raw in resp.iter_lines(decode_unicode=True):
         if cancel_check is not None and cancel_check():
@@ -626,6 +655,8 @@ def parse_sse_stream(resp, *, on_text=None, on_reasoning=None,
             )
         if isinstance(obj.get("usageMetadata"), dict):
             last_usage = obj["usageMetadata"]
+            # WP-9619 F13: cumulative snapshot observation per chunk.
+            usage_tracker.observe(dict(last_usage))
 
         candidates = obj.get("candidates") or []
         cand = candidates[0] if candidates and isinstance(candidates[0], dict) else None
@@ -666,7 +697,11 @@ def parse_sse_stream(resp, *, on_text=None, on_reasoning=None,
                     if on_text is not None:
                         on_text(delta)
 
-    return {
+    # WP-9619 F13: a normally-ended stream confirms the last cumulative
+    # snapshot as the final usage observation.
+    if last_usage:
+        usage_tracker.observe(_normalise_usage(last_usage), final=True)
+    result = {
         "text": "".join(text_parts),
         "reasoning": "".join(reasoning_parts),
         "reasoning_items": reasoning_items,
@@ -675,3 +710,6 @@ def parse_sse_stream(resp, *, on_text=None, on_reasoning=None,
             raw_finish, has_tool_calls=bool(tool_calls)),
         "usage": _normalise_usage(last_usage),
     }
+    if usage_tracker.observations:
+        result["usage_tracking"] = usage_tracker.settled_view()
+    return result

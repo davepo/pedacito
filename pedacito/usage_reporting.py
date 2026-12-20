@@ -244,6 +244,39 @@ def _attempt_row(ent: Mapping[str, Any]) -> dict[str, Any]:
         if actual_usd is not None and ent.get("usage_reported")
         else ("pending" if retained_micro else "usage_estimated")
     )
+    # WP-9619 F07: preserve None for missing/unreported token components
+    # instead of collapsing absent values to 0. Field-level evidence
+    # (money_evidence.usage_evidence) decides presence per component.
+    missing_usage_components = {
+        str(c) for c in (ent.get("missing_usage_components") or [])}
+    ev_components: Mapping[str, Any] = {}
+    if money:
+        _usage_ev = money.get("usage_evidence")
+        if isinstance(_usage_ev, Mapping):
+            _comps = _usage_ev.get("components")
+            if isinstance(_comps, Mapping):
+                ev_components = _comps
+
+    def _token_value(
+        entry_key: str, *, missing_key: str = "", ev_name: str = "",
+    ) -> int | None:
+        if missing_key and missing_key in missing_usage_components:
+            return None
+        val = ent.get(entry_key)
+        if val is None:
+            return None
+        try:
+            n = int(val)
+        except (TypeError, ValueError):
+            return None
+        if ev_name:
+            rec = ev_components.get(ev_name)
+            if isinstance(rec, Mapping):
+                # Field-level evidence present: honour its validity.
+                if not (rec.get("valid") and rec.get("value") is not None):
+                    return None
+        return n
+
     return {
         "entry_id": str(ent.get("entry_id") or ""),
         "reservation_id": str(ent.get("reservation_id") or ""),
@@ -273,12 +306,18 @@ def _attempt_row(ent: Mapping[str, Any]) -> dict[str, Any]:
         "effective_at": _effective_ts(ent),
         "received_at": ent.get("received_at"),
         "tokens": {
-            "prompt": int(ent.get("prompt_tokens") or 0),
-            "completion": int(ent.get("completion_tokens") or 0),
-            "fresh_input": int(ent.get("fresh_input_tokens") or 0),
-            "cached": int(ent.get("cached_tokens") or 0),
-            "cache_write": int(ent.get("cache_write_tokens") or 0),
-            "reasoning": int(ent.get("reasoning_tokens") or 0),
+            "prompt": _token_value(
+                "prompt_tokens", missing_key="prompt_tokens"),
+            "completion": _token_value(
+                "completion_tokens", missing_key="completion_tokens"),
+            # Derived fresh-input figure stays as booked (it is a billing
+            # upper bound, not a provider-reported component).
+            "fresh_input": _token_value("fresh_input_tokens"),
+            "cached": _token_value("cached_tokens", ev_name="cached_input"),
+            "cache_write": _token_value(
+                "cache_write_tokens", ev_name="cache_write"),
+            "reasoning": _token_value(
+                "reasoning_tokens", ev_name="reasoning"),
             "provider_total": ent.get("provider_total_tokens"),
         },
         "token_evidence": _token_evidence(ent),
@@ -362,20 +401,32 @@ def _rollup(rows: Sequence[Mapping[str, Any]], key_fn) -> dict[str, dict[str, An
 
 
 def _lineage(rows: Sequence[Mapping[str, Any]], root_id: str) -> dict[str, Any]:
-    """Discover grandchildren from durable lineage; detect cycles/orphans."""
-    by_child = {str(r.get("child_id") or ""): r for r in rows if r.get("child_id")}
+    """Discover grandchildren from durable lineage; detect cycles/orphans.
+
+    WP-9619 F09: traversal is transitive from the root and keeps every
+    attempt per ``child_id`` (retries are never overwritten). Rows linked
+    via ``parent_task_id``/``retry_of`` to any discovered node expand the
+    frontier, so transitive grandchildren are found even when the root
+    coordinator itself carries ``child_id == ""``.
+    """
+    by_child: dict[str, list[Mapping[str, Any]]] = {}
+    for r in rows:
+        cid = str(r.get("child_id") or "")
+        if cid:
+            by_child.setdefault(cid, []).append(r)
     descendants: set[str] = set()
-    frontier = [str(r.get("child_id") or "") for r in rows
-                if str(r.get("child_id") or "") == root_id]
+    visited: set[str] = set()
     cycles: list[list[str]] = []
-    orphans: list[str] = []
+    frontier: list[str] = [root_id] if root_id else []
     guard = 0
     while frontier and guard < 10_000:
         guard += 1
         node = frontier.pop()
-        if not node or node in descendants:
+        if not node or node in visited:
             continue
-        descendants.add(node)
+        visited.add(node)
+        if node != root_id:
+            descendants.add(node)
         children = [
             str(r.get("child_id") or "") for r in rows
             if str(r.get("parent_task_id") or "") == node
@@ -391,15 +442,17 @@ def _lineage(rows: Sequence[Mapping[str, Any]], root_id: str) -> dict[str, Any]:
             if child == node:
                 cycles.append([node, node])
                 continue
-            if child not in descendants:
+            if child not in visited:
                 frontier.append(child)
     # Orphan/unavailable evidence: rows referencing parents outside scope.
     known_nodes = descendants | {root_id} | set(by_child.keys())
+    orphans: list[str] = []
     for row in rows:
         parent = str(row.get("parent_task_id") or "")
         if parent and parent not in known_nodes and parent != root_id:
             orphans.append(str(row.get("entry_id") or row.get("attempt_id") or ""))
-    # Simple cycle detection over parent pointers.
+    # Simple cycle detection over parent pointers (retry attempts kept as
+    # lists; the first recorded attempt anchors the pointer walk).
     for row in rows:
         seen: list[str] = []
         cursor = str(row.get("parent_task_id") or "")
@@ -409,7 +462,8 @@ def _lineage(rows: Sequence[Mapping[str, Any]], root_id: str) -> dict[str, Any]:
                 cycles.append(seen + [cursor])
                 break
             seen.append(cursor)
-            nxt = by_child.get(cursor)
+            attempts = by_child.get(cursor)
+            nxt = attempts[0] if attempts else None
             cursor = str((nxt or {}).get("parent_task_id") or "") if nxt else ""
             hops += 1
     return {
@@ -420,6 +474,10 @@ def _lineage(rows: Sequence[Mapping[str, Any]], root_id: str) -> dict[str, Any]:
             if str(r.get("parent_task_id") or "") in descendants
             and str(r.get("child_id") or "")
         ),
+        "attempts_by_child": {
+            cid: [str(r.get("entry_id") or "") for r in attempts]
+            for cid, attempts in sorted(by_child.items())
+        },
         "cycles": cycles,
         "orphans": sorted(set(orphans)),
         "unavailable_evidence": sorted(
@@ -432,18 +490,65 @@ def _lineage(rows: Sequence[Mapping[str, Any]], root_id: str) -> dict[str, Any]:
 # ----------------------------------------------------------------- headroom
 
 
+def _controller_snapshot(controller: Any | None) -> dict[str, Any] | None:
+    """Read controller category remainders once, outside any ledger lock.
+
+    WP-9619 F04: ``BudgetCompletionController`` reconciles against ledger
+    state under its own lock, so reading it while the ledger snapshot lock
+    is held would deadlock on the ledger file lock. Callers inside a locked
+    snapshot pass the precomputed result via ``controller_snapshot``.
+    """
+    if controller is None:
+        return None
+    try:
+        from . import budget_completion as bc
+        cats = tuple(getattr(bc, "CATEGORIES", ()))
+        prot = tuple(getattr(bc, "PROTECTED_CATEGORIES", ()))
+        impl = str(getattr(bc, "CATEGORY_IMPLEMENTATION", "implementation"))
+        remaining = {
+            str(cat): int(controller.remaining_micro_usd(cat)) for cat in cats
+        }
+        micro = Decimal(1_000_000)
+        return {
+            "remaining_usd": {
+                cat: float(Decimal(remaining[cat]) / micro) for cat in cats
+            },
+            "protected_micro_usd": sum(
+                int(remaining.get(str(cat), 0)) for cat in prot),
+            "implementation_micro_usd": (
+                int(remaining[impl]) if impl in remaining else None),
+            "categories": {
+                str(cat): {
+                    "remaining_usd": float(Decimal(remaining[cat]) / micro),
+                    "protected": str(cat) in prot,
+                }
+                for cat in cats
+            },
+        }
+    except Exception:  # noqa: BLE001 - controller optional/best-effort
+        return None
+
+
 def compute_headroom(
     ledger: BillingLedger,
     *,
     controller: Any | None = None,
+    state: Mapping[str, Any] | None = None,
+    project_id: str = "",
+    controller_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Remaining permitted spend across applicable constraints.
 
     Each unresolved exposure (active reservations, retained ambiguous and
     unknown liability) is subtracted exactly once via the ledger's committed
     totals. Protected category funds are reported separately and never
-    advertised as generally spendable. Spendable funds are never advertised
-    when safety cannot be established (poisoned/unavailable/unbounded).
+    advertised as generally spendable: bounded headroom subtracts protected
+    verification/recovery reserves and never exceeds the controller's
+    implementation remainder (WP-9619 F04). Amounts are computed in exact
+    Decimal/micro-USD. ``state`` optionally carries an already-locked ledger
+    snapshot so callers compute headroom from the same revision as the rest
+    of the report; ``project_id`` restricts project cap constraints to the
+    queried project instead of applying every ledger project limit.
     """
     warnings: list[str] = []
     if not Path(ledger.ledger_path).exists():
@@ -456,80 +561,129 @@ def compute_headroom(
             "reason": "ledger state not found",
             "warnings": warnings,
         }
-    try:
-        snap = ledger.snapshot()
-    except Exception as exc:  # noqa: BLE001 - surface as unavailable
+    # WP-9619 F03: a corrupt/unreadable ledger never advertises spendable
+    # headroom; spendable funds are unknown until the state is repaired.
+    if str(getattr(ledger, "state_integrity", "ok")) == "corrupt":
         return {
             "status": HEADROOM_UNAVAILABLE,
             "amount_usd": None,
             "amount_micro_usd": None,
             "enforcement": "none",
             "guarantee": False,
-            "reason": f"ledger unreadable: {exc}",
+            "reason": "corrupt ledger state: spendable headroom unknown",
             "warnings": warnings,
         }
-    if snap.get("poisoned"):
+    if state is None:
+        # Standalone read: take one raw locked snapshot and derive from it
+        # (the summary projection does not expose project limits, so the
+        # raw durable state is the correct source for cap constraints).
+        try:
+            with ledger._locked_state(mutate=False) as raw_state:
+                raw = dict(raw_state)
+        except Exception as exc:  # noqa: BLE001 - surface as unavailable
+            return {
+                "status": HEADROOM_UNAVAILABLE,
+                "amount_usd": None,
+                "amount_micro_usd": None,
+                "enforcement": "none",
+                "guarantee": False,
+                "reason": f"ledger unreadable: {exc}",
+                "warnings": warnings,
+            }
+    else:
+        raw = dict(state)
+    if raw.get("poisoned"):
         return {
             "status": HEADROOM_POISONED,
             "amount_usd": None,
             "amount_micro_usd": None,
             "enforcement": "strict",
             "guarantee": False,
-            "reason": str(snap.get("poison_reason") or "poisoned ledger"),
+            "reason": str(raw.get("poison_reason") or "poisoned ledger"),
             "warnings": warnings,
         }
-    strict = bool(snap.get("strict"))
-    cap = float(snap.get("max_cost_usd") or 0.0)
-    daily_limit = float(snap.get("daily_limit_usd") or 0.0)
-    project_limits = dict(snap.get("project_limits_usd") or {})
-    committed_d = _dec(snap.get("committed_usd"))
-    daily_committed_d = _dec(snap.get("daily_committed_usd"))
+    strict = bool(billing._state_is_strict(raw))
+    cap = float(raw.get("max_cost_usd") or 0.0)
+    daily_limit = float(raw.get("daily_limit_usd") or 0.0)
+    project_limits = dict(raw.get("project_limits_usd") or {})
+    committed_d = _dec(
+        BillingLedger._compute_totals(raw).get("total_committed_usd"))
+    daily_committed_d = _dec(
+        BillingLedger._compute_totals(
+            raw, day=billing._day_key(time.time())
+        ).get("total_committed_usd"))
+    missing_receipts_flag = int(
+        BillingLedger._compute_totals(raw).get("missing_receipts") or 0) > 0
+
+    def _project_committed(pid: str) -> Decimal:
+        return _dec(
+            BillingLedger._compute_totals(
+                raw, project_id=str(pid)
+            ).get("total_committed_usd"))
+
     constraints: list[dict[str, Any]] = []
+    remaining_ds: list[Decimal] = []
     if cap > 0:
+        cap_d = _dec(cap)
+        task_remaining = max(Decimal("0"), cap_d - committed_d)
         constraints.append({
             "name": "task_cap",
-            "limit_usd": cap,
+            "limit_usd": float(cap_d),
             "committed_usd": float(committed_d),
-            "remaining_usd": float(max(Decimal("0"), _dec(cap) - committed_d)),
+            "remaining_usd": float(task_remaining),
         })
+        remaining_ds.append(task_remaining)
     if daily_limit > 0:
+        daily_limit_d = _dec(daily_limit)
+        daily_remaining = max(Decimal("0"), daily_limit_d - daily_committed_d)
         constraints.append({
             "name": "daily_cap",
-            "limit_usd": daily_limit,
+            "limit_usd": float(daily_limit_d),
             "committed_usd": float(daily_committed_d),
-            "remaining_usd": float(max(
-                Decimal("0"), _dec(daily_limit) - daily_committed_d)),
+            "remaining_usd": float(daily_remaining),
         })
-    for pid, lim in sorted(project_limits.items()):
+        remaining_ds.append(daily_remaining)
+    # WP-9619 F04: honor the queried project instead of unconditionally
+    # applying every configured project limit.
+    limit_items = sorted((str(pid), lim) for pid, lim in project_limits.items())
+    if project_id:
+        limit_items = [
+            (pid, lim) for pid, lim in limit_items if pid == str(project_id)]
+    for pid, lim in limit_items:
         lim_d = _dec(lim)
         if lim_d <= 0:
             continue
-        pt = ledger.snapshot(project_id=str(pid))
+        proj_committed = _project_committed(pid)
+        proj_remaining = max(Decimal("0"), lim_d - proj_committed)
         constraints.append({
             "name": f"project_cap:{pid}",
             "limit_usd": float(lim_d),
-            "committed_usd": float(_dec(pt.get("committed_usd"))),
-            "remaining_usd": float(max(Decimal("0"), lim_d - _dec(pt.get("committed_usd")))),
+            "committed_usd": float(proj_committed),
+            "remaining_usd": float(proj_remaining),
         })
+        remaining_ds.append(proj_remaining)
+
+    if controller_snapshot is None and controller is not None:
+        # Standalone reads are safe outside a held ledger snapshot lock.
+        controller_snapshot = _controller_snapshot(controller)
     protected: dict[str, Any] = {}
-    if controller is not None:
-        try:
-            from . import budget_completion as bc
-            protected = {
-                "categories": {
-                    cat: {
-                        "remaining_usd": float(controller.remaining_usd(cat)),
-                        "protected": cat in getattr(bc, "PROTECTED_CATEGORIES", ()),
-                    }
-                    for cat in getattr(bc, "CATEGORIES", ())
-                },
-                "note": "protected funds are reserved for verification/"
-                        "recovery/implementation categories and are not "
-                        "generally spendable headroom",
-            }
-        except Exception:  # noqa: BLE001 - controller optional/best-effort
-            protected = {}
-    if not constraints and not protected:
+    protected_micro = 0
+    impl_micro: int | None = None
+    if controller_snapshot:
+        protected = {
+            "categories": controller_snapshot.get("categories") or {},
+            "note": "protected funds are reserved for verification/"
+                    "recovery categories and are never advertised as "
+                    "generally spendable headroom",
+        }
+        protected_micro = int(
+            controller_snapshot.get("protected_micro_usd") or 0)
+        impl_micro = controller_snapshot.get("implementation_micro_usd")
+
+    # WP-9619 F04: without any cap constraint there is no bounded headroom
+    # to advertise — even when a controller is supplied. Protected funds
+    # stay a separate reported allocation.
+    if not constraints:
         if strict:
             status = HEADROOM_UNBOUNDED
             reason = "strict ledger without a configured cap: safety cannot " \
@@ -550,19 +704,30 @@ def compute_headroom(
             "protected_allocations": protected,
             "warnings": warnings,
         }
-    remaining_d = min(
-        (_dec(c["remaining_usd"]) for c in constraints), default=Decimal("0"))
-    amount_micro = billing.usd_to_micro(
-        billing._round_nano_usd(remaining_d), rounding="floor") or 0
+    # Exact Decimal remaining; protected reserves are subtracted from the
+    # generally spendable amount and never advertised as spendable.
+    ledger_remaining_d = min(remaining_ds)
+    spendable_micro = int(
+        billing.usd_to_micro(
+            billing._round_nano_usd(ledger_remaining_d), rounding="floor") or 0)
+    if controller_snapshot is not None:
+        spendable_micro = max(
+            Decimal("0"),
+            Decimal(spendable_micro - protected_micro),
+        )
+        if impl_micro is not None:
+            spendable_micro = min(spendable_micro, int(impl_micro))
+    amount_d = Decimal(int(spendable_micro)) / Decimal(1_000_000)
+    amount_usd = float(billing._round_nano_usd(amount_d))
     status = HEADROOM_BOUNDED
-    if snap.get("missing_receipts"):
+    if missing_receipts_flag:
         warnings.append(
             "missing receipts: headroom is net of retained maximum liability "
             "but final amounts may still rise")
     return {
         "status": status,
-        "amount_usd": float(billing._round_nano_usd(remaining_d)),
-        "amount_micro_usd": int(amount_micro),
+        "amount_usd": amount_usd,
+        "amount_micro_usd": int(spendable_micro),
         "enforcement": "strict" if strict else "advisory",
         "guarantee": strict,
         "reason": "",
@@ -575,10 +740,93 @@ def compute_headroom(
 # ------------------------------------------------------------- projections
 
 
+def _entry_in_scope(
+    ent: Mapping[str, Any],
+    query: UsageQuery,
+    root: str,
+) -> bool:
+    """Scope/project/day match for one ledger entry (no dedup/refusal skip)."""
+    pid = str(ent.get("project_id") or "")
+    rid = str(ent.get("root_task_id") or "")
+    cid = str(ent.get("child_id") or "")
+    sid = str(ent.get("session_id") or "")
+    camp = str(ent.get("campaign_id") or "")
+    if query.project_id and pid and pid != query.project_id:
+        return False
+    scope = query.scope
+    if scope == "session" and query.session_id:
+        if sid != query.session_id and cid != query.session_id \
+                and rid != query.session_id:
+            return False
+    elif scope == "tree" and root:
+        # Direct links only; transitive expansion happens in
+        # _tree_entry_ids before this predicate is consulted.
+        if rid != root and cid != root \
+                and str(ent.get("parent_task_id") or "") != root:
+            return False
+    elif scope == "campaign" and query.campaign_id:
+        if camp != query.campaign_id:
+            return False
+    return True
+
+
+def _tree_entry_ids(
+    entries: Sequence[Any],
+    query: UsageQuery,
+    root: str,
+) -> set[int]:
+    """WP-9619 F09: transitive durable-lineage scope for ``tree`` queries.
+
+    Discovers every entry reachable from the root through durable
+    ``parent_task_id``/``retry_of``/``root_task_id``/``child_id`` links —
+    including transitive grandchildren and retry attempts sharing a
+    ``child_id`` — instead of the old one-hop filter. Multiple attempts per
+    ``child_id`` are all preserved.
+    """
+    candidates = [
+        ent for ent in entries
+        if isinstance(ent, dict) and str(ent.get("status") or "") != "refused"
+        and not (query.project_id
+                 and str(ent.get("project_id") or "")
+                 and str(ent.get("project_id") or "") != query.project_id)
+    ]
+    allowed: set[int] = set()
+    nodes: set[str] = {root}
+    # Direct links: the root's own rows, its children and its retries.
+    for ent in candidates:
+        rid = str(ent.get("root_task_id") or "")
+        cid = str(ent.get("child_id") or "")
+        parent = str(ent.get("parent_task_id") or "")
+        retry = str(ent.get("retry_of") or "")
+        if rid == root or cid == root or parent == root or retry == root:
+            allowed.add(id(ent))
+            if cid:
+                nodes.add(cid)
+    # Transitive expansion over the durable parent/retry graph.
+    for _ in range(10_000):
+        added = False
+        for ent in candidates:
+            if id(ent) in allowed:
+                continue
+            parent = str(ent.get("parent_task_id") or "")
+            retry = str(ent.get("retry_of") or "")
+            if parent in nodes or retry in nodes:
+                allowed.add(id(ent))
+                added = True
+                cid = str(ent.get("child_id") or "")
+                if cid and cid not in nodes:
+                    nodes.add(cid)
+                    added = True
+        if not added:
+            break
+    return allowed
+
+
 def _scope_rows(
     entries: Sequence[Any],
     query: UsageQuery,
     state: Mapping[str, Any],
+    allowed_ids: set[int] | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -595,23 +843,12 @@ def _scope_rows(
             continue
         if eid:
             seen.add(eid)
-        pid = str(ent.get("project_id") or "")
-        rid = str(ent.get("root_task_id") or "")
-        cid = str(ent.get("child_id") or "")
-        sid = str(ent.get("session_id") or "")
-        camp = str(ent.get("campaign_id") or "")
-        scope = query.scope
-        if query.project_id and pid and pid != query.project_id:
+        if allowed_ids is not None:
+            # WP-9619 F09: transitive durable-lineage tree scope.
+            if id(ent) not in allowed_ids:
+                continue
+        elif not _entry_in_scope(ent, query, root):
             continue
-        if scope == "session" and query.session_id:
-            if sid != query.session_id and cid != query.session_id and rid != query.session_id:
-                continue
-        elif scope == "tree" and root:
-            if rid != root and cid != root and str(ent.get("parent_task_id") or "") != root:
-                continue
-        elif scope == "campaign" and query.campaign_id:
-            if camp != query.campaign_id:
-                continue
         if query.day:
             day = _day_in_tz(_effective_ts(ent), query.timezone)
             if day != query.day:
@@ -620,6 +857,36 @@ def _scope_rows(
         row["_coverage"] = _coverage_class(row)
         rows.append(row)
     return rows
+
+
+def _reservation_in_scope(res: Mapping[str, Any], query: UsageQuery) -> bool:
+    """WP-9619 F02: matching active reservations for a scoped query.
+
+    A reservation matches when its recorded identity lines up with the
+    query scope; queries without scope identifiers keep the full
+    ledger-wide outstanding set.
+    """
+    sid = str(query.session_id or "")
+    root = str(query.root_task_id or "")
+    camp = str(query.campaign_id or "")
+    pid = str(query.project_id or "")
+    if not (sid or root or camp or pid):
+        return True
+    qd = res.get("quote") if isinstance(res.get("quote"), Mapping) else {}
+    r_root = str(res.get("root_task_id") or (qd or {}).get("root_task_id") or "")
+    r_child = str(res.get("child_id") or (qd or {}).get("child_id") or "")
+    r_pid = str(res.get("project_id") or (qd or {}).get("project_id") or "")
+    r_sid = str((qd or {}).get("session_id") or "")
+    r_camp = str((qd or {}).get("campaign_id") or "")
+    if sid and sid not in (r_sid, r_child, r_root):
+        return False
+    if root and root not in (r_root, r_child):
+        return False
+    if camp and r_camp != camp:
+        return False
+    if pid and r_pid != pid:
+        return False
+    return True
 
 
 def project_usage(
@@ -632,10 +899,21 @@ def project_usage(
 
     Refreshes never mutate accounting state and never issue inference
     requests; the report is computed purely from persisted ledger state.
+
+    WP-9619 F02: summary, coverage, detail, rule counters and headroom are
+    computed from ONE locked state snapshot at one publication revision.
+    Summary and rule counters use the scoped/as-of filtered entries and
+    matching active reservations; ledger-wide cap constraints stay distinct
+    in headroom. WP-9619 F03: corrupt/unreadable durable state surfaces
+    explicit visible uncertainty instead of fresh/exact $0 totals.
     """
     query = query or UsageQuery()
     _tz(query.timezone)  # validate IANA zone early
     now = time.time()
+    # Controller reads happen OUTSIDE the ledger snapshot lock: the
+    # completion controller reconciles against ledger state under its own
+    # lock, and nesting would deadlock on the ledger file lock.
+    controller_snapshot = _controller_snapshot(controller)
     with ledger._locked_state(mutate=False) as state:  # read-only snapshot
         revision = int(state.get("revision") or 0)
         entries = [dict(e) for e in (state.get("entries") or []) if isinstance(e, dict)]
@@ -643,32 +921,78 @@ def project_usage(
         last_quote = state.get("last_quote_summary") if isinstance(
             state.get("last_quote_summary"), dict) else None
         snapshot_state = dict(state)
-    if query.as_of is not None:
-        as_of = float(query.as_of)
-        entries = [e for e in entries
-                   if (_effective_ts(e) or 0.0) <= as_of]
-    else:
-        as_of = now
+        integrity = str(getattr(ledger, "state_integrity", "ok"))
+        # Scoped/as-of view: the same entries drive detail rows, summary,
+        # rule counters and coverage (single publication revision).
+        if query.as_of is not None:
+            as_of = float(query.as_of)
+            scoped_entries = [e for e in entries
+                              if (_effective_ts(e) or 0.0) <= as_of]
+        else:
+            as_of = now
+            scoped_entries = entries
+        root = query.root_task_id or str(snapshot_state.get("root_task_id") or "")
+        allowed_ids = (
+            _tree_entry_ids(scoped_entries, query, root)
+            if query.scope == "tree" and root else None)
+        scoped = _scoped_entries(scoped_entries, query, root, allowed_ids)
+        reservations = state.get("active_reservations") or {}
+        scoped_reservations = {
+            str(rid): dict(res) for rid, res in reservations.items()
+            if isinstance(res, dict) and _reservation_in_scope(res, query)
+        }
+        rows = _scope_rows(scoped_entries, query, snapshot_state, allowed_ids)
+        coverage = {
+            "dispatched_attempts": sum(1 for r in rows if r["dispatched"]),
+            "complete": sum(1 for r in rows if r["_coverage"] == "complete"),
+            "partial": sum(1 for r in rows if r["_coverage"] == "partial"),
+            "missing": sum(1 for r in rows if r["_coverage"] == "missing"),
+            "pre_dispatch_refusals_excluded": sum(
+                1 for e in scoped
+                if str(e.get("status") or "") == "refused"),
+        }
+        # Summary/rule counters from the scoped snapshot totals (never
+        # whole-ledger totals for a scoped query); ledger-wide cap
+        # constraints stay distinct inside headroom.
+        filtered_state = dict(snapshot_state)
+        filtered_state["entries"] = scoped
+        filtered_state["active_reservations"] = scoped_reservations
+        totals = BillingLedger._compute_totals(filtered_state)
+        summary = _summary_block(
+            ledger, snapshot_state, rows, totals, query, now,
+            ((controller_snapshot or {}).get("remaining_usd") or {}))
+        detail = _detail_block(rows, adjustments, query, snapshot_state)
+        counters = _rule_counters_block(
+            revision, last_quote, rows, totals, snapshot_state,
+            integrity=integrity)
+        headroom = compute_headroom(
+            ledger,
+            controller=controller,
+            state=snapshot_state,
+            project_id=query.project_id,
+            controller_snapshot=controller_snapshot,
+        )
     freshness = "fresh"
-    if query.as_of is not None and float(query.as_of) < float(state.get("updated_at") or 0):
+    if integrity == "corrupt":
+        freshness = "corrupt"
+    elif query.as_of is not None and float(query.as_of) < float(
+            snapshot_state.get("updated_at") or 0):
         freshness = "stale_as_of"
-    rows = _scope_rows(entries, query, snapshot_state)
-    coverage = {
-        "dispatched_attempts": sum(1 for r in rows if r["dispatched"]),
-        "complete": sum(1 for r in rows if r["_coverage"] == "complete"),
-        "partial": sum(1 for r in rows if r["_coverage"] == "partial"),
-        "missing": sum(1 for r in rows if r["_coverage"] == "missing"),
-        "pre_dispatch_refusals_excluded": sum(
-            1 for e in entries if str(e.get("status") or "") == "refused"),
-    }
-    # Summary from the ledger's own totals (single source of truth).
-    totals = BillingLedger._compute_totals(snapshot_state)
-    summary_state = dict(snapshot_state)
-    summary = _summary_block(
-        ledger, summary_state, rows, totals, query, now, controller)
-    detail = _detail_block(rows, adjustments, query, snapshot_state)
-    counters = _rule_counters_block(revision, last_quote, rows, totals, summary_state)
-    headroom = compute_headroom(ledger, controller=controller)
+    warnings = list(headroom.get("warnings") or [])
+    if integrity == "corrupt":
+        warnings.append(
+            "ledger state is corrupt/unreadable: reported totals are unknown "
+            "and the durable file was never rewritten")
+    if freshness == "stale_as_of":
+        warnings.append(
+            "as_of precedes the last ledger update: report reflects the "
+            "as-of view, not the current revision")
+    # WP-9619 F03: corrupt state must never masquerade as exact $0 spend.
+    if integrity == "corrupt":
+        summary["known_cost"]["amount_usd"] = None
+        summary["known_cost"]["amount_micro_usd"] = None
+        summary["known_cost"]["source"] = "unknown"
+        summary["known_cost"]["evidence"] = EV_UNKNOWN
     report = {
         "schema_version": SCHEMA_VERSION,
         "contract": CONTRACT,
@@ -689,9 +1013,33 @@ def project_usage(
         "rule_counters": counters,
         "headroom": headroom,
         "statement_comparison": None,
-        "warnings": list(headroom.get("warnings") or []),
+        "warnings": warnings,
     }
     return report
+
+
+def _scoped_entries(
+    entries: Sequence[Mapping[str, Any]],
+    query: UsageQuery,
+    root: str,
+    allowed_ids: set[int] | None = None,
+) -> list[Mapping[str, Any]]:
+    """Scope/day/as-of filtered entries (identical predicate to rows)."""
+    out: list[Mapping[str, Any]] = []
+    for ent in entries:
+        if not isinstance(ent, Mapping):
+            continue
+        if allowed_ids is not None:
+            if id(ent) not in allowed_ids:
+                continue
+        elif not _entry_in_scope(ent, query, root):
+            continue
+        if query.day:
+            day = _day_in_tz(_effective_ts(ent), query.timezone)
+            if day != query.day:
+                continue
+        out.append(ent)
+    return out
 
 
 def _summary_block(
@@ -701,7 +1049,7 @@ def _summary_block(
     totals: Mapping[str, Any],
     query: UsageQuery,
     now: float,
-    controller: Any | None,
+    protected: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     metered_micro = int(totals.get("metered_api_micro_usd") or 0)
     unknown_micro = int(totals.get("unknown_micro_usd") or 0)
@@ -723,16 +1071,7 @@ def _summary_block(
     if any(r.get("token_evidence") != EV_EXACT for r in rows):
         token_evidence = EV_UNKNOWN if any(
             r.get("token_evidence") == EV_UNKNOWN for r in rows) else EV_ESTIMATED
-    protected: dict[str, Any] = {}
-    if controller is not None:
-        try:
-            from . import budget_completion as bc
-            protected = {
-                cat: float(controller.remaining_usd(cat))
-                for cat in getattr(bc, "CATEGORIES", ())
-            }
-        except Exception:  # noqa: BLE001 - best effort
-            protected = {}
+    protected_allocations: dict[str, Any] = dict(protected or {})
     return {
         "context": {
             "occupancy_tokens": occupancy,
@@ -767,7 +1106,7 @@ def _summary_block(
                     "charges",
         },
         "missing_receipts": int(totals.get("missing_receipts") or 0),
-        "protected_allocations": protected,
+        "protected_allocations": protected_allocations,
         "flat_rate_quota": {
             "calls": int(totals.get("flat_rate_quota_calls") or 0),
             "tokens": int(totals.get("flat_rate_quota_tokens") or 0),
@@ -854,15 +1193,24 @@ def _rule_counters_block(
     rows: Sequence[Mapping[str, Any]],
     totals: Mapping[str, Any],
     state: Mapping[str, Any],
+    integrity: str = "ok",
 ) -> dict[str, Any]:
     blocking: list[str] = []
+    # WP-9619 F03: a corrupt/unreadable ledger blocks every counter with an
+    # explicit reason instead of reporting safe-looking exact zeros.
+    if integrity == "corrupt":
+        blocking.append("corrupt_ledger")
     if state.get("poisoned"):
         blocking.append("ledger_poisoned")
     if int(totals.get("missing_receipts") or 0) > 0:
         blocking.append("missing_receipts")
-    if any(r.get("token_evidence") == EV_UNKNOWN for r in rows):
+    unknown_token_evidence = any(
+        r.get("token_evidence") == EV_UNKNOWN for r in rows)
+    estimated_token_evidence = any(
+        r.get("token_evidence") == EV_ESTIMATED for r in rows)
+    if unknown_token_evidence:
         blocking.append("unknown_token_evidence")
-    if any(r.get("token_evidence") == EV_ESTIMATED for r in rows):
+    if estimated_token_evidence:
         blocking.append("estimated_token_evidence")
     # Assembled next-request input (separate from cumulative session tokens).
     assembled_value = None
@@ -885,6 +1233,20 @@ def _rule_counters_block(
     if any(r.get("token_evidence") != EV_EXACT for r in rows):
         cumulative_evidence = EV_UNKNOWN if any(
             r.get("token_evidence") == EV_UNKNOWN for r in rows) else EV_ESTIMATED
+    # WP-9619 F02: settled-spend evidence is "unknown" (never "estimated")
+    # when the ledger is poisoned/corrupt or unknown exposure is present;
+    # only pure estimation gaps degrade to "estimated".
+    _unknown_exposure = bool(
+        integrity == "corrupt"
+        or state.get("poisoned")
+        or int(totals.get("missing_receipts") or 0) > 0
+        or unknown_token_evidence)
+    if _unknown_exposure:
+        spend_evidence = EV_UNKNOWN
+    elif blocking:
+        spend_evidence = EV_ESTIMATED
+    else:
+        spend_evidence = EV_EXACT
     return {
         "schema": "wp9619.rule-counters.v1",
         "revision": revision,
@@ -909,7 +1271,7 @@ def _rule_counters_block(
                 "value_micro_usd": int(totals.get("metered_api_micro_usd") or 0),
                 "value_usd": totals.get("metered_api_usd"),
                 "unit": "micro_usd",
-                "evidence": EV_EXACT if not blocking else EV_ESTIMATED,
+                "evidence": spend_evidence,
                 "applicability": "spend-boundary rule evaluation",
                 "blocking_reasons": list(blocking),
             },
@@ -917,6 +1279,169 @@ def _rule_counters_block(
         "display_note": "rule eligibility must use these exact integer/micro "
                         "values, never rounded or formatted display values",
     }
+
+
+def _merge_summary(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """WP-9619 F08: aggregate summary blocks across all ledgers.
+
+    Numeric accumulations stay exact (micro-USD integers); never copies a
+    single ledger's summary as the whole-project total.
+    """
+    if not reports:
+        return None
+    first = dict(reports[0].get("summary") or {})
+    out = dict(first)
+
+    def _sum(path_keys: tuple[str, str]) -> int:
+        block, key = path_keys
+        total = 0
+        for rep in reports:
+            block_data = (rep.get("summary") or {}).get(block) or {}
+            total += int(block_data.get(key) or 0)
+        return total
+
+    cum = dict(first.get("cumulative") or {})
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens",
+                "reasoning_tokens", "cached_tokens", "cache_write_tokens"):
+        cum[key] = _sum(("cumulative", key))
+    out["cumulative"] = cum
+    if any((rep.get("summary") or {}).get("cumulative", {}).get("evidence")
+           == EV_UNKNOWN for rep in reports):
+        cum["evidence"] = EV_UNKNOWN
+    elif any((rep.get("summary") or {}).get("cumulative", {}).get("evidence")
+             == EV_ESTIMATED for rep in reports):
+        cum["evidence"] = EV_ESTIMATED
+
+    known = dict(first.get("known_cost") or {})
+    micros = []
+    for rep in reports:
+        amount = (rep.get("summary") or {}).get("known_cost", {}).get(
+            "amount_micro_usd")
+        micros.append(int(amount) if amount is not None else None)
+    if any(m is None for m in micros):
+        known["amount_micro_usd"] = None
+        known["amount_usd"] = None
+        known["source"] = "unknown"
+    else:
+        total_micro = sum(micros)  # type: ignore[arg-type]
+        known["amount_micro_usd"] = total_micro
+        known["amount_usd"] = float(
+            Decimal(total_micro) / Decimal(1_000_000))
+    known["settled_attempts"] = _sum(("known_cost", "settled_attempts"))
+    out["known_cost"] = known
+
+    pending = dict(first.get("pending_maximum_liability") or {})
+    pend_micros = []
+    for rep in reports:
+        amount = (rep.get("summary") or {}).get(
+            "pending_maximum_liability", {}).get("amount_micro_usd")
+        pend_micros.append(int(amount) if amount is not None else None)
+    if any(m is None for m in pend_micros):
+        pending["amount_micro_usd"] = None
+        pending["amount_usd"] = None
+    else:
+        total_micro = sum(pend_micros)  # type: ignore[arg-type]
+        pending["amount_micro_usd"] = total_micro
+        pending["amount_usd"] = float(
+            Decimal(total_micro) / Decimal(1_000_000))
+    pending["reserved_outstanding_micro_usd"] = _sum(
+        ("pending_maximum_liability", "reserved_outstanding_micro_usd"))
+    pending["reserved_outstanding_usd"] = float(
+        Decimal(int(pending["reserved_outstanding_micro_usd"]))
+        / Decimal(1_000_000))
+    out["pending_maximum_liability"] = pending
+
+    out["missing_receipts"] = sum(
+        int((rep.get("summary") or {}).get("missing_receipts") or 0)
+        for rep in reports)
+    flat = dict(first.get("flat_rate_quota") or {})
+    flat["calls"] = _sum(("flat_rate_quota", "calls"))
+    flat["tokens"] = _sum(("flat_rate_quota", "tokens"))
+    out["flat_rate_quota"] = flat
+    local = dict(first.get("local_usage") or {})
+    local["calls"] = _sum(("local_usage", "calls"))
+    local["seconds"] = sum(
+        float((rep.get("summary") or {}).get("local_usage", {}).get("seconds") or 0)
+        for rep in reports)
+    out["local_usage"] = local
+    elec = dict(first.get("electricity_estimate") or {})
+    elec["kwh"] = sum(
+        float((rep.get("summary") or {}).get("electricity_estimate", {}).get("kwh") or 0)
+        for rep in reports)
+    elec["usd"] = sum(
+        float((rep.get("summary") or {}).get("electricity_estimate", {}).get("usd") or 0)
+        for rep in reports)
+    out["electricity_estimate"] = elec
+    prov = dict(first.get("provisional") or {})
+    prov["partial_usage_attempts"] = _sum(("provisional", "partial_usage_attempts"))
+    out["provisional"] = prov
+    out["last_update"] = max(
+        float((rep.get("summary") or {}).get("last_update") or 0)
+        for rep in reports)
+    return out
+
+
+def _merge_rule_counters(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """WP-9619 F08: aggregate rule counters across all ledgers."""
+    if not reports:
+        return None
+    first = dict(reports[0].get("rule_counters") or {})
+    counters = {k: dict(v) for k, v in (first.get("counters") or {}).items()}
+    out = dict(first)
+    spend_values = []
+    for rep in reports:
+        counters_data = (rep.get("rule_counters") or {}).get("counters") or {}
+        spend = counters_data.get("cumulative_settled_spend") or {}
+        spend_values.append(int(spend.get("value_micro_usd") or 0))
+    spend_total = sum(spend_values)
+    evidences = [
+        str(((rep.get("rule_counters") or {}).get("counters") or {})
+            .get("cumulative_settled_spend", {}).get("evidence") or "")
+        for rep in reports]
+    blocking: list[str] = []
+    for rep in reports:
+        reasons = (((rep.get("rule_counters") or {}).get("counters") or {})
+                   .get("cumulative_settled_spend", {}).get("blocking_reasons")
+                   or [])
+        for reason in reasons:
+            if reason not in blocking:
+                blocking.append(reason)
+    if EV_UNKNOWN in evidences or any(
+            "corrupt_ledger" in r or "ledger_poisoned" in r for r in blocking):
+        spend_evidence = EV_UNKNOWN
+    elif EV_ESTIMATED in evidences or blocking:
+        spend_evidence = EV_ESTIMATED
+    else:
+        spend_evidence = EV_EXACT
+    if "cumulative_settled_spend" in counters:
+        counters["cumulative_settled_spend"]["value_micro_usd"] = spend_total
+        counters["cumulative_settled_spend"]["value_usd"] = float(
+            Decimal(spend_total) / Decimal(1_000_000))
+        counters["cumulative_settled_spend"]["evidence"] = spend_evidence
+        counters["cumulative_settled_spend"]["blocking_reasons"] = blocking
+    token_values = []
+    for rep in reports:
+        counters_data = (rep.get("rule_counters") or {}).get("counters") or {}
+        token_values.append(int(
+            (counters_data.get("cumulative_session_tokens") or {}).get("value")
+            or 0))
+    token_evidences = [
+        str(((rep.get("rule_counters") or {}).get("counters") or {})
+            .get("cumulative_session_tokens", {}).get("evidence") or "")
+        for rep in reports]
+    if "cumulative_session_tokens" in counters:
+        counters["cumulative_session_tokens"]["value"] = sum(token_values)
+        if EV_UNKNOWN in token_evidences:
+            counters["cumulative_session_tokens"]["evidence"] = EV_UNKNOWN
+        elif EV_ESTIMATED in token_evidences:
+            counters["cumulative_session_tokens"]["evidence"] = EV_ESTIMATED
+    # Assembled next-request input is a per-ledger "next request" figure and
+    # is not additive across ledgers: the primary ledger's value is reported.
+    out["counters"] = counters
+    out["aggregation_note"] = (
+        "cumulative counters sum every ledger exactly once; "
+        "assembled_next_request_input_tokens stays per-primary-ledger")
+    return out
 
 
 def aggregate_usage(
@@ -930,6 +1455,10 @@ def aggregate_usage(
     Reads each ledger's revision twice around the snapshot; inconsistent
     reads are retried once, then reported as stale/incomplete with no
     single publication revision. Refreshes never mutate accounting.
+
+    WP-9619 F08: the revision vector uses redacted safe basenames (never
+    raw private paths), and summary/rollups/rule counters aggregate across
+    every ledger instead of copying the first ledger's blocks.
     """
     query = query or UsageQuery()
     reports: list[dict[str, Any]] = []
@@ -947,7 +1476,15 @@ def aggregate_usage(
             if rid != rid2 or rep["identity"]["ledger_revision"] != rid:
                 stable = False
                 break
-            vector[str(led.ledger_path)] = rid
+            # Redacted safe basename key: raw absolute ledger paths never
+            # leak into the publication identity.
+            base = _scrub_text(Path(led.ledger_path).name) or "ledger"
+            key = base
+            suffix = 2
+            while key in vector:
+                key = f"{base}#{suffix}"
+                suffix += 1
+            vector[key] = rid
             reports.append(rep)
         consistent = stable
         if stable:
@@ -975,6 +1512,41 @@ def aggregate_usage(
             if key:
                 seen_adj.add(key)
             merged_adjustments.append(adj)
+    # WP-9619 F08: cross-ledger rollups from the unique merged attempt rows
+    # (never an empty rollups block that silently drops later ledgers).
+    rollups = {
+        "by_session": _rollup(
+            merged_rows,
+            lambda r: r.get("session_id") or r.get("child_id") or "unattributed"),
+        "by_root": _rollup(
+            merged_rows, lambda r: r.get("root_task_id") or "unattributed"),
+        "by_project": _rollup(
+            merged_rows, lambda r: r.get("project_id") or "unattributed"),
+        "by_campaign": _rollup(
+            merged_rows, lambda r: r.get("campaign_id") or "unattributed"),
+        "by_day": _rollup(
+            merged_rows,
+            lambda r: _day_in_tz(r.get("effective_at"), query.timezone)),
+        "by_model": _rollup(merged_rows, lambda r: r.get("model") or "unknown"),
+        "by_provider": _rollup(
+            merged_rows, lambda r: r.get("provider") or "unknown"),
+        "by_upstream": _rollup(
+            merged_rows, lambda r: r.get("upstream") or "unknown"),
+        "by_role": _rollup(merged_rows, lambda r: r.get("role") or "worker"),
+        "by_attempt": _rollup(
+            merged_rows, lambda r: str(r.get("attempt_index") or 1)),
+    }
+    warnings: list[str] = []
+    if not consistent:
+        warnings.append(
+            "multi-ledger revision vector unstable; report is stale/incomplete")
+    if len(reports) > 1:
+        # Cross-ledger headroom is not a single constraint picture: each
+        # ledger keeps its own caps. Never advertise one ledger's headroom
+        # as the aggregate's.
+        warnings.append(
+            "cross-ledger headroom not aggregated; consult per-ledger reports")
+    headroom = (primary or {}).get("headroom") if len(reports) == 1 else None
     report = {
         "schema_version": SCHEMA_VERSION,
         "contract": CONTRACT,
@@ -997,19 +1569,18 @@ def aggregate_usage(
             "partial": sum((rep.get("coverage") or {}).get("partial", 0) for rep in reports),
             "missing": sum((rep.get("coverage") or {}).get("missing", 0) for rep in reports),
         },
-        "summary": (primary or {}).get("summary"),
+        "summary": _merge_summary(reports),
         "detail": {
             "attempts": merged_rows,
             "adjustments": merged_adjustments,
-            "rollups": {},
-            "note": "rollups computed per ledger; cross-ledger totals sum "
-                    "unique attempt rows only",
+            "rollups": rollups,
+            "note": "rollups computed across all ledgers from unique attempt "
+                    "rows; parent rollups are never added to child rollups",
         },
-        "rule_counters": (primary or {}).get("rule_counters"),
-        "headroom": (primary or {}).get("headroom"),
+        "rule_counters": _merge_rule_counters(reports),
+        "headroom": headroom,
         "statement_comparison": None,
-        "warnings": [] if consistent else [
-            "multi-ledger revision vector unstable; report is stale/incomplete"],
+        "warnings": warnings,
     }
     if consistent:
         report["identity"]["ledger_revision"] = min(vector.values()) if vector else None
@@ -1032,17 +1603,23 @@ def export_usage_json(report: Mapping[str, Any], *, indent: int | None = 2) -> s
 
 
 def _csv_cell(value: Any) -> Any:
-    """Formula-injection protection that preserves exact numeric strings."""
+    """Formula-injection protection that preserves exact numeric strings.
+
+    WP-9619 F08: every string cell is scrubbed of secret-looking and
+    private-path content, and the injection guard covers leading
+    ``[\\r\\n\\t ]`` whitespace/newlines so ``\\n=CMD(...)`` cannot slip
+    through unquoted/unprefixed.
+    """
     if value is None:
         return ""
     if isinstance(value, bool):
         return str(value)
     if isinstance(value, (int, float, Decimal)):
         return value
-    text = str(value)
+    text = _scrub_text(str(value))
     if not text:
         return ""
-    stripped = text.lstrip(" \t")
+    stripped = text.lstrip(" \t\r\n")
     if stripped and stripped[0] in "=+-@":
         try:
             Decimal(stripped)
@@ -1182,8 +1759,11 @@ def compare_statement(
             if reservation_id and lc["reservation_id"] == reservation_id:
                 target = lc
                 break
-        if target is None:
-            # Exact-amount fallback: unique exact match only.
+        if target is None and not attempt_id and not reservation_id:
+            # Exact-amount fallback: unique exact match only, and only when
+            # the statement charge carries no explicit attempt/reservation
+            # identity. WP-9619 F11: explicit non-matching IDs must stay
+            # account_only — a matching amount never forces a match.
             candidates = [lc for lc in ledger_charges
                           if not lc["matched"] and lc["micro_usd"] == micro]
             if len(candidates) == 1:
@@ -1239,8 +1819,16 @@ def compare_statement(
 
 
 def _safe_id(value: str) -> str:
-    clean = _SAFE_ID_RE.sub("_", str(value or "")).strip("_")
-    if not clean or clean in (".", ".."):
+    # WP-9619 F08: traversal/path characters are rejected outright instead
+    # of being silently mangled into a different (still unsafe) identifier.
+    raw = str(value or "")
+    if not raw.strip():
+        raise UsageAuthorizationError("unsafe identifier: empty")
+    if "/" in raw or "\\" in raw or "\x00" in raw:
+        raise UsageAuthorizationError(
+            f"unsafe identifier: path/traversal characters in {value!r}")
+    clean = _SAFE_ID_RE.sub("_", raw).strip("_")
+    if not clean or clean in (".", "..") or clean.startswith(".."):
         raise UsageAuthorizationError(f"unsafe identifier: {value!r}")
     return clean
 
@@ -1263,6 +1851,10 @@ def resolve_project_ledger(
     rewrites ledger bytes, bumps the revision or mutates accounting state,
     while strict/authorization semantics are preserved. Missing ledger
     authorization remains fail-closed.
+
+    WP-9619 F08: the ``billing`` directory itself is verified to resolve
+    inside the project state directory, so a symlinked ``billing`` dir
+    cannot redirect ledger resolution to an external location.
     """
     from . import instance_paths
     root_path = Path(root)
@@ -1276,6 +1868,11 @@ def resolve_project_ledger(
         raise UsageAuthorizationError(
             f"cannot access project state dir: {exc}") from exc
     real_billing = billing_dir.resolve()
+    real_state_dir = state_dir.resolve()
+    if not real_billing.is_relative_to(real_state_dir):
+        raise UsageAuthorizationError(
+            "billing directory resolves outside the project state "
+            "directory (symlink escape refused)")
     if project_id:
         safe = _safe_id(project_id)
         candidate = real_billing / f"project_{safe}.json"

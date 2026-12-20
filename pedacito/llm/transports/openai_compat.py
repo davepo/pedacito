@@ -595,6 +595,16 @@ class _OpenAICompatMixin:
         guard = _StreamLoopGuard()
         reasoning_chars = 0
         usage: dict = {}
+        # WP-9619 F13: stream observation tracking (provisional frames vs
+        # duplicate finals vs deltas). Usage frames seen while the stream
+        # is running are provisional observations; the collected final
+        # usage becomes a final observation only when the stream completes
+        # normally — interrupted streams never book provisional usage as
+        # confirmed.
+        from ... import billing as _billing_stream
+        usage_tracker = _billing_stream.UsageStreamTracker(
+            provider=str(getattr(self.cfg, "provider", "") or ""),
+            endpoint=str(getattr(self.cfg, "base_url", "") or ""))
         timings: dict | None = None
         # Per-attempt diagnostics for chat()'s empty-completion retry.
         self.last_finish_reason = ""
@@ -790,6 +800,10 @@ class _OpenAICompatMixin:
                     if isinstance(usage, dict) and \
                             _positive_int(usage.get("completion_tokens")):
                         reported_tokens = int(usage["completion_tokens"])
+                    # WP-9619 F13: usage frames observed mid-stream are
+                    # provisional until the stream completes.
+                    if isinstance(usage, dict):
+                        usage_tracker.observe(dict(usage), provisional=True)
                 if isinstance(obj, dict) and obj.get("timings"):
                     timings = obj["timings"]
                 try:
@@ -1002,6 +1016,11 @@ class _OpenAICompatMixin:
         if dropped is not None and not usage:
             # Retain upper-bound liability on mid-stream disconnect without usage.
             self._retain_ambiguous_attempt(reason=f"stream_drop:{type(dropped).__name__}")
+        # WP-9619 F13: only a normally-completed stream confirms its usage
+        # as a final observation.
+        if usage:
+            usage_tracker.observe(dict(usage), final=True)
+        self.last_stream_usage_tracking = usage_tracker.settled_view()
         self._account(usage, timings, time.time() - t0, prompt_est, text)
         reported_tokens = max(reported_tokens,
                               int(self.last_completion_tokens or 0))
@@ -1112,6 +1131,12 @@ class _OpenAICompatMixin:
         reported_tokens = 0
         chunks = 0
         events = 0
+        # WP-9619 F13: stream observation tracking for the fallback SSE
+        # reader (same provisional/final semantics as the primary path).
+        from ... import billing as _billing_stream_fb
+        usage_tracker = _billing_stream_fb.UsageStreamTracker(
+            provider=str(getattr(self.cfg, "provider", "") or ""),
+            endpoint=str(getattr(self.cfg, "base_url", "") or ""))
         started = time.monotonic()
         first_token_at: float | None = None
         last_emit = started
@@ -1187,6 +1212,10 @@ class _OpenAICompatMixin:
                     if isinstance(usage, dict) and \
                             _positive_int(usage.get("completion_tokens")):
                         reported_tokens = int(usage["completion_tokens"])
+                    # WP-9619 F13: usage frames observed mid-stream are
+                    # provisional until the stream completes.
+                    if isinstance(usage, dict):
+                        usage_tracker.observe(dict(usage), provisional=True)
                 if isinstance(obj, dict) and obj.get("timings"):
                     timings = obj["timings"]
                 try:
@@ -1330,6 +1359,11 @@ class _OpenAICompatMixin:
         usage = dict(usage or {})
         # Preserve provider field presence; missing components stay partial
         # and are estimated only in advisory billing, never labelled exact.
+        # WP-9619 F13: the fallback reader confirms its collected usage as a
+        # final observation only when the stream ran to completion.
+        if usage:
+            usage_tracker.observe(dict(usage), final=True)
+        self.last_stream_usage_tracking = usage_tracker.settled_view()
         self._account(usage, timings, time.time() - t0, prompt_est, text)
         reported_tokens = max(reported_tokens,
                               int(self.last_completion_tokens or 0))

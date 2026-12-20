@@ -535,7 +535,17 @@ def test_restart_preserves_state_and_corrections(tmp_path):
     assert rep["detail"]["attempts"][0]["cost"]["actual_micro_usd"] == 2000
     assert len(rep["detail"]["adjustments"]) == 1
     # corrupt state: no crash, visible uncertainty (no fabricated amounts)
+    # WP-9619 Repair 1 (F03): corrupt state never reports exact $0 and
+    # never overwrites the corrupt durable file.
     path.write_text("{corrupt json")
     rep_bad = ur.project_usage(reopened, ur.UsageQuery())
     assert rep_bad["coverage"]["dispatched_attempts"] == 0
-    assert rep_bad["summary"]["known_cost"]["amount_micro_usd"] == 0
+    assert rep_bad["identity"]["freshness"] == "corrupt"
+    assert rep_bad["summary"]["known_cost"]["amount_micro_usd"] is None
+    assert rep_bad["warnings"]
+    assert rep_bad["headroom"]["status"] == "unavailable"
+    bad_spend = ur.rule_counters(
+        rep_bad)["counters"]["cumulative_settled_spend"]
+    assert bad_spend["evidence"] == "unknown"
+    assert "corrupt_ledger" in bad_spend["blocking_reasons"]
+    assert path.read_text() == "{corrupt json"

@@ -285,11 +285,21 @@ def test_readonly_open_missing_and_corrupt_states(tmp_path):
         ur.resolve_project_ledger(root, root_task_id="missing_task")
 
     # Corrupt durable state: visible uncertainty, never a rewrite.
+    # WP-9619 Repair 1 (F03): corrupt state must NOT masquerade as fresh
+    # exact $0 spend — reported amounts stay unknown and the corrupt file
+    # is never overwritten.
     path.write_text("{corrupt json", encoding="utf-8")
     ro = ur.resolve_project_ledger(root, root_task_id="task_ro")
     rep = ur.project_usage(ro, ur.UsageQuery())
     assert rep["coverage"]["dispatched_attempts"] == 0
-    assert rep["summary"]["known_cost"]["amount_micro_usd"] == 0
+    assert rep["identity"]["freshness"] == "corrupt"
+    assert rep["summary"]["known_cost"]["amount_micro_usd"] is None
+    assert rep["summary"]["known_cost"]["source"] == "unknown"
+    assert rep["warnings"]
+    assert rep["headroom"]["status"] == "unavailable"
+    spend = ur.rule_counters(rep)["counters"]["cumulative_settled_spend"]
+    assert spend["evidence"] == "unknown"
+    assert "corrupt_ledger" in spend["blocking_reasons"]
     assert path.read_text(encoding="utf-8") == "{corrupt json"
 
 
