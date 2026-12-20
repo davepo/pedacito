@@ -760,7 +760,10 @@ def resolve_workdir(preferred: str | Path | None = None,
                 f"({'/'.join(HIDDEN_DIRS)}); using an engine-managed "
                 "directory under /var/tmp instead")
     base = "/var/tmp" if Path("/var/tmp").is_dir() else None
-    return Path(tempfile.mkdtemp(prefix=prefix, dir=base)), True
+    try:
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=base)), True
+    except OSError as exc:
+        raise ValueError(f"cannot create work dir: {exc}") from exc
 
 
 def _run_boundary_selftest(mechanism: str) -> dict[str, Any]:
@@ -1387,8 +1390,8 @@ def selftest(work_dir: str | Path | None = None,
         return outcome
     try:
         sandbox, created = resolve_workdir(work_dir, prefix="pedacito-selftest-")
-    except ValueError as exc:
-        outcome["reasons"].append(f"unsafe work dir: {exc}")
+    except (ValueError, OSError) as exc:
+        outcome["reasons"].append(f"work dir unavailable: {exc}")
         return outcome
     sandbox_resolved = sandbox.resolve()
     token = hashlib.sha256(os.urandom(16)).hexdigest()

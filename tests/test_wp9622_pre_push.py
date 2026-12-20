@@ -1189,6 +1189,22 @@ def test_selftest_blocks_when_isolation_is_unavailable():
     assert any("isolation unavailable" in reason for reason in outcome["reasons"])
 
 
+def test_selftest_degrades_gracefully_when_workdir_cannot_be_created(
+        monkeypatch):
+    """Read-only /var/tmp (e.g. nested inside the rehearsal sandbox) must not
+    crash probe_isolation/selftest; it reports unavailability fail-closed."""
+    def fail_mkdtemp(*args, **kwargs):
+        raise OSError(30, "Read-only file system")
+
+    monkeypatch.setattr(ppc.tempfile, "mkdtemp", fail_mkdtemp)
+    with pytest.raises(ValueError, match="cannot create work dir"):
+        ppc.resolve_workdir(None, prefix="pedacito-test-")
+    outcome = ppc.selftest(probe=ppc.IsolationProbe("bwrap", []))
+    assert outcome["ok"] is False
+    assert any("work dir unavailable" in reason
+               for reason in outcome["reasons"])
+
+
 def test_missing_isolation_blocks_candidate_execution(tmp_path: Path):
     repo = make_repo(tmp_path)
     bare = make_bare_remote(tmp_path)
