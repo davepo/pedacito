@@ -64,6 +64,21 @@ La evidencia de uso y coste de solo lectura vive en `pedacito usage`, y la
 cadena de traspaso de sesión WP-9621 solo del propietario se gestiona con
 `pedacito cutover`.
 
+## Novedades en 0.9.6
+
+- **Economía alojada y facturación estricta:** Calibración de capacidades y economía de modelos alojados integrada en el despacho, la delegación y las puertas, política de caché con fecha y cualificación de Nivel 1, optimización universal de tokens y contexto alojados, y contabilidad estricta de facturación con libro decimal y repetición de v0.9.4 — con reautorización del proveedor por envío y aislamiento de rutas.
+- **Evidencia de uso y veredictos de finalización:** Evidencia de uso y coste de solo lectura con consumidores CLI/RPC/daemon/SDK y linaje de campaña, además de veredictos de finalización independientes con un almacén de veredictos fail-closed renderizado en las superficies de campaña.
+- **Traspaso de sesión solo del propietario:** La cadena opt-in `pedacito cutover` llega con traspaso portable, autoridad fail-closed y libros aislados por sesión en las superficies machine, CLI, SDK, RPC, TUI y GUI.
+- **Ediciones, contexto, salidas y presupuestos:** Anclas ligadas a revisiones con commits escalonados y Undo selectivo, contexto local adaptativo con razonamiento de herramientas, clasificación centralizada de salidas con puerta de envío serializada, y asignaciones de finalización protegidas con traspaso local clasificado por confianza.
+- **Supervisión, rescate y endurecimiento red-team:** Supervisión desatendida determinista con recuperación de jornada de trabajo, un contrato de rescate con alcance de un solo uso y explícito para ejecuciones híbridas, y regresiones indirectas de inyección de prompt de extremo a extremo en todos los límites.
+- **Integridad de publicación y CI:** Manifiesto de integridad de artefactos con validador de reconciliación de evidencia, comprobaciones pre-push compartidas y ensayo de publicación, comprobaciones de portabilidad, y promoción de bytes exactos Opción 1A con digestos aprobados por el propietario.
+- **Estado de prerelease:** Este candidato incluye únicamente un corredor de benchmarks G6c parcial; los benchmarks P1 alojados, R13/hardware y la cualificación final siguen pendientes. Consulta el registro de cambios para ver los elementos aplazados.
+
+Consulta el [registro de cambios](CHANGELOG.md) para ver la lista completa de paquetes de trabajo y notas de compatibilidad.
+
+<details>
+<summary>Versiones anteriores (v0.3.0 – v0.9.5)</summary>
+
 ## Novedades en 0.9.5
 
 - **Aislamiento de instancias y protección de configuración a nivel de SO:** Ejecuta instancias aisladas de prueba o construcción en paralelo con `pdc instance` (`create`, `list`, `inspect`, `restart`, `cleanup`) y las banderas `--isolated` / `--protect-config`, con indicadores visibles de identidad en CLI, TUI, GUI y escritorio.
@@ -74,9 +89,6 @@ cadena de traspaso de sesión WP-9621 solo del propietario se gestiona con
 - **Compatibilidad:** Sin cambios incompatibles de configuración; los almacenes SQLite, registros y trazas de v0.9.4 se cargan sin problemas y los cinco interruptores de optimización de v0.9.3 siguen en `false` por defecto.
 
 Consulta el [registro de cambios](CHANGELOG.md) para ver la lista completa de paquetes de trabajo y notas de compatibilidad.
-
-<details>
-<summary>Versiones anteriores (v0.3.0 – v0.9.4)</summary>
 
 ## Novedades en 0.9.4
 

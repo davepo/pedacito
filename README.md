@@ -66,6 +66,21 @@ Client Protocol for editors and agent hosts.
 Read-only usage and cost evidence lives in `pedacito usage`, and the
 owner-only WP-9621 session cutover chain is managed with `pedacito cutover`.
 
+## What's new in 0.9.6
+
+- **Hosted economics & strict billing:** Hosted model capability and economic calibration wired into dispatch, delegation and gates, dated cache policy with Tier 1 qualification, universal hosted token and context optimization, and strict billing counting with decimal ledger and v0.9.4 replay — with per-send provider reauthorization and route isolation.
+- **Usage evidence & completion verdicts:** Read-only usage and cost evidence with CLI/RPC/daemon/SDK consumers and campaign lineage, plus independent completion verdicts with a fail-closed verdict store rendered in campaign surfaces.
+- **Owner-only session cutover:** The opt-in `pedacito cutover` chain lands with portable handoff, fail-closed authority and session-isolated ledgers across the machine, CLI, SDK, RPC, TUI and GUI surfaces.
+- **Edits, context, outbound & budgets:** Revision-bound anchors with staged commits and selective Undo, adaptive local context with tool reasoning, centralized outbound classification with a serialized send gate, and protected completion allowances with trust-classified local handoff.
+- **Supervision, rescue & red-team hardening:** Deterministic unattended supervision with workday recovery, an explicit one-use scoped rescue contract for hybrid runs, and end-to-end indirect prompt-injection regressions across every boundary.
+- **Release integrity & CI:** Artifact integrity manifest with an evidence reconciliation validator, shared pre-push checks and release rehearsal, portability checks, and Option 1A exact-byte promotion with owner-approved digests.
+- **Prerelease status:** This candidate ships a partial G6c benchmark runner only; hosted P1 benchmarks, R13/hardware and final qualification remain pending. See the changelog for the deferred items.
+
+See the [changelog](CHANGELOG.md) for the full list of work packages and compatibility notes.
+
+<details>
+<summary>Previous releases (v0.3.0 – v0.9.5)</summary>
+
 ## What's new in 0.9.5
 
 - **OS-enforced instance isolation & config protection:** Run isolated test or builder instances side by side with `pdc instance` (`create`, `list`, `inspect`, `restart`, `cleanup`) and the `--isolated` / `--protect-config` flags, with visible runtime identity badges across the CLI, TUI, GUI, and Desktop app.
@@ -76,9 +91,6 @@ owner-only WP-9621 session cutover chain is managed with `pedacito cutover`.
 - **Compatibility:** No breaking configuration changes; existing v0.9.4 SQLite stores, logs, and traces load cleanly, and the five v0.9.3 optimization switches remain `false` by default.
 
 See the [changelog](CHANGELOG.md) for the full list of work packages and compatibility notes.
-
-<details>
-<summary>Previous releases (v0.3.0 – v0.9.4)</summary>
 
 ## What's new in 0.9.4
 

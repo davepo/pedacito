@@ -2,6 +2,33 @@
 
 All notable changes to Pedacito (`pdc`) are documented here.
 
+## v0.9.6 — 2026-12-20 (Prerelease)
+
+**v0.9.6** is a **prerelease candidate** landing hosted-economics calibration and strict billing, read-only usage evidence and ledgers, owner-only session cutover, scoped hybrid rescue, adaptive local context, edit-integrity anchors, outbound send gating, protected completion budgets, independent completion verdicts, unattended supervision, artifact-integrity manifests and Option 1A exact-byte release promotion — still 100% pure Python 3.11+ with zero Node.js, under AGPL-3.0-only.
+
+### Highlights
+- **WP-9610 & WP-9618 (Native vs Compatibility Execution, Hosted Model Policy):** native vs compatibility execution modes with recovery and duplicate-write guards, capability honesty and ledger fail-closed behavior, plus hosted model capability and economic calibration wired into dispatch, delegation and gates, with per-send reauthorization and route isolation.
+- **WP-9611, WP-9616 & WP-9617 (Strict Billing, Hosted Optimization & Cache Economics):** strict billing counting with decimal ledger context and v0.9.4 replay, universal hosted token and context optimization, dated cache policy with Tier 1 qualification, cache economics and aggregator route tracking with billing identity and dedup context tiers.
+- **WP-9619 & WP-9627 (Usage Evidence & Completion Verdicts):** read-only usage ledger backend with CLI/RPC/daemon/SDK consumers and campaign lineage/evidence, tuple (version, sequence) correction bookkeeping, and an independent completion verdict contract with a fail-closed verdict store rendered in campaign surfaces.
+- **WP-9621 (Owner-Only Session Cutover):** opt-in session cutover service with portable handoff and dispatch boundary, machine/CLI/SDK/RPC surfaces, owner-only TUI/GUI locales, fail-closed authority and session-isolated cutover ledgers.
+- **WP-9612 & WP-9613 (Supervision & Scoped Rescue):** deterministic unattended supervision with obligation reopening, write-ahead wake checkpoints and workday recovery, plus an explicit one-use scoped rescue contract with canonical payload handling and fail-closed inspection.
+- **WP-9623–WP-9626 (Edit Integrity, Context, Outbound & Budgets):** revision-bound anchors with staged commits and selective Undo, adaptive local context with tool reasoning and profile keying, centralized outbound classification with a serialized send gate, and protected completion allowances with trust-classified local handoff.
+- **WP-9306 (Economy Routing):** frozen economy routing contract, execution reductions and an offline economy benchmark comparator.
+- **WP-9309 (G6c Partial Benchmark Runner):** local benchmark runner, offline controls, protocol docs, telemetry/graders evidence artifacts and crash-safe receipts with harness-result normalization hardening. Full G6c qualification remains deferred (see below).
+- **WP-9614, WP-9620 & WP-9622 (Red-Team, Portability & Pre-Push CI):** end-to-end indirect prompt-injection regressions, portability AST checks and stress regressions, and the shared local pre-push check and release-rehearsal engine with isolation-boundary selftest and workflow-drift inventory.
+- **WP-9615 (Baseline Profiling):** reproducible baseline profiler and v0.9.5 offline profile as the unmodified baseline for v0.9.6 behavior changes.
+- **WP-9628 & WP-9319 (Release Integrity & Prep):** artifact integrity manifest with evidence reconciliation validator, Option 1A exact-byte promotion with owner-supplied expected commit/digests and approval-gated publication, release-prep docs/help parity, prep test reconciliation, usage registry registration (F02) and the campaign `_exec_attempt` leak fix (F06a).
+
+### Deferred & Blocked Qualification
+- **WP-9309 full G6c:** deferred. Only the partial local benchmark runner, offline controls and evidence artifacts ship here; the full benchmark matrix has not run and no G6c qualification pass is claimed for this candidate.
+- **WP-9619 P1 hosted benchmarks:** deferred. Only the P0 read-only usage ledger and evidence surfaces ship here.
+- **R13 human cohort & hardware qualification:** pending. The R13 human-cohort benchmark requires independent participants that automated benchmarks cannot supply, and Apple Silicon / genuine multi-GPU hardware qualification is unresolved.
+- **Final qualification:** pending. This entry records a prerelease candidate before the G6b freeze; no final-release, publication or qualification claims are made until the release gates, the frozen-bundle qualification and independent review complete.
+
+### Known Limits & Compatibility
+- v0.9.6 adds no breaking configuration changes on top of v0.9.5; the new WP-9618 model-policy and WP-9613 hybrid-rescue fields are additive with conservative defaults (`model_policy_mode = ""` preserves legacy routing; hosted rescue is never silent and consent defaults to `false`), and the five v0.9.3 optimization kill-switches remain `false` (opt-in) by default.
+- Existing v0.9.5 SQLite stores, event logs and traces load cleanly; WP-9611 billing replay preserves v0.9.4 ledger history.
+
 ## v0.9.5 — 2026-12-19 (Prerelease)
 
 **v0.9.5** is a **prerelease** landing onboarding and calibration hardening, bounded skills, recipes and execution controls, Spanish command aliases, and OS-enforced instance isolation across CLI, TUI, GUI and Desktop — still 100% pure Python 3.11+ with zero Node.js, under AGPL-3.0-only.
