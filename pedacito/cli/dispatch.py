@@ -351,6 +351,9 @@ def _resolve_handler(cmd):
     synced runtime namespace at call time, so monkeypatch overrides applied
     to ``pedacito.cli`` behave exactly as they did with the old inline
     dispatch tables."""
+    if cmd == "usage" and cmd not in _registry.COMMAND_HANDLERS:
+        from .cmd_state import _cmd_usage
+        return _cmd_usage if globals().get("_cmd_usage") is None else globals()["_cmd_usage"]
     _module, name = _registry.COMMAND_HANDLERS[cmd]
     return globals()[name]
 
@@ -1216,6 +1219,13 @@ def _dispatch_main(argv=None) -> int:
 
     if getattr(args, "lang", None):
         i18n.set_current_lang(args.lang)
+    # WP-9619 read-only usage reports never load config, a model or an index.
+    if getattr(args, "cmd", "") == "usage":
+        try:
+            return _resolve_handler("usage")(args)
+        except Exception as exc:
+            print(f"usage: {exc}", file=sys.stderr)
+            return 2
     # `pdc doctor` is the documented alias of `pdc config --doctor`: map it
     # onto the config surface before path/config resolution so both share one
     # implementation (and one set of probes).
@@ -2502,6 +2512,8 @@ def _dispatch_main(argv=None) -> int:
             # tree, export and rewind.
             mirror = _SessionMirror(root, "ask", str(ask_task or "")).start()
             locals_ref["mirror"] = mirror
+            if mirror.session_id:
+                cfg._session_id = mirror.session_id
 
             try:
                 outcome = run(ask_task)
@@ -2672,6 +2684,8 @@ def _dispatch_main(argv=None) -> int:
                 root, "auto",
                 str(getattr(args, "task", "") or "auto plan run")).start()
             locals_ref["mirror"] = mirror
+            if mirror.session_id:
+                cfg._session_id = mirror.session_id
             try:
                 auto_handler = _resolve_handler("auto")
                 try:
@@ -2702,6 +2716,8 @@ def _dispatch_main(argv=None) -> int:
                 root, "goal",
                 str(getattr(args, "condition", "") or "goal")).start()
             locals_ref["mirror"] = mirror
+            if mirror.session_id:
+                cfg._session_id = mirror.session_id
             try:
                 code = _resolve_handler("goal")(args, cfg, client, idx, root,
                                                 mirror=mirror)
@@ -2735,6 +2751,8 @@ def _dispatch_main(argv=None) -> int:
         # assistant output into this same session via `locals_ref["mirror"]`.
         mirror = _SessionMirror(root, "chat", "").start()
         locals_ref["mirror"] = mirror
+        if mirror.session_id:
+            cfg._session_id = mirror.session_id
 
         while True:
             if sys.stdin is None or getattr(sys.stdin, "closed", False):

@@ -38,6 +38,7 @@ from .types import (
     RpcError,
     RpcEvent,
     RpcTimeoutError,
+    UsageReport,
 )
 
 __all__ = [
@@ -179,6 +180,44 @@ def _add_budget_ask_params(params: dict[str, Any], *,
     if receipt:
         params["receipt"] = str(Path(receipt).expanduser())
 
+
+
+def _usage_params(*, scope: str = "session", timezone: str = "UTC",
+                  session_id: str | None = None,
+                  root_task_id: str | None = None,
+                  tree: str | None = None,
+                  project_id: str | None = None,
+                  campaign_id: str | None = None,
+                  day: str | None = None,
+                  breakdowns: list[str] | tuple[str, ...] | str | None = None,
+                  include_comparison: bool = False,
+                  **extra: Any) -> dict[str, Any]:
+    params: dict[str, Any] = {"scope": str(scope or "session"),
+                              "timezone": str(timezone or "UTC")}
+    if session_id:
+        params["session_id"] = str(session_id)
+    rid = root_task_id or tree
+    if rid:
+        params["root_task_id"] = str(rid)
+    if project_id:
+        params["project_id"] = str(project_id)
+    if campaign_id:
+        params["campaign_id"] = str(campaign_id)
+    if day:
+        params["day"] = str(day)
+    if breakdowns:
+        if isinstance(breakdowns, str):
+            params["breakdowns"] = [part.strip() for part in breakdowns.split(",")
+                                    if part.strip()]
+        else:
+            params["breakdowns"] = [str(x) for x in breakdowns]
+    if include_comparison:
+        params["include_comparison"] = True
+    for key, value in extra.items():
+        if value is not None and key in (
+                "statement_charges", "as_of", "breakdown"):
+            params[key] = value
+    return params
 
 def _enrich_ask_result(result: AskResult, payload: dict[str, Any]) -> AskResult:
     """Surface receipt/budget metadata on AskResult.cost and direct attrs."""
@@ -621,6 +660,23 @@ class PedacitoClient:
 
     def status(self) -> dict[str, Any]:
         return self._result("status")
+
+    def usage(self, *, scope: str = "session", timezone: str = "UTC",
+              session_id: str | None = None,
+              root_task_id: str | None = None,
+              tree: str | None = None,
+              project_id: str | None = None,
+              campaign_id: str | None = None,
+              day: str | None = None,
+              breakdowns: list[str] | tuple[str, ...] | str | None = None,
+              include_comparison: bool = False,
+              **extra: Any) -> UsageReport:
+        params = _usage_params(
+            scope=scope, timezone=timezone, session_id=session_id,
+            root_task_id=root_task_id, tree=tree, project_id=project_id,
+            campaign_id=campaign_id, day=day, breakdowns=breakdowns,
+            include_comparison=include_comparison, **extra)
+        return UsageReport.from_payload(self._result("usage", params))
 
     def ask(self, task: str, *, apply: bool = False, refine: bool = False,
             plan: bool | None = None, events: bool = True,
@@ -1078,6 +1134,23 @@ class AsyncPedacitoClient:
 
     async def status(self) -> dict[str, Any]:
         return await self._result("status")
+
+    async def usage(self, *, scope: str = "session", timezone: str = "UTC",
+                    session_id: str | None = None,
+                    root_task_id: str | None = None,
+                    tree: str | None = None,
+                    project_id: str | None = None,
+                    campaign_id: str | None = None,
+                    day: str | None = None,
+                    breakdowns: list[str] | tuple[str, ...] | str | None = None,
+                    include_comparison: bool = False,
+                    **extra: Any) -> UsageReport:
+        params = _usage_params(
+            scope=scope, timezone=timezone, session_id=session_id,
+            root_task_id=root_task_id, tree=tree, project_id=project_id,
+            campaign_id=campaign_id, day=day, breakdowns=breakdowns,
+            include_comparison=include_comparison, **extra)
+        return UsageReport.from_payload(await self._result("usage", params))
 
     async def ask(self, task: str, *, apply: bool = False, refine: bool = False,
                   plan: bool | None = None, events: bool = True,

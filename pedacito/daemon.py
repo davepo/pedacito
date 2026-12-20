@@ -444,11 +444,9 @@ class _DaemonBudgetScope:
         self.ws.budget_mode = self.mode
         self.ws.receipt_path = ""
         self.ws.budget_root_task_id = ""
-        if not self.active:
-            return self
         try:
             self.ledger = billing.create_task_ledger(
-                None,
+                None if self.active else self.ws.session_id,
                 strict=self.strict,
                 max_cost_usd=self.max_cost,
                 workspace_root=self.root,
@@ -462,7 +460,7 @@ class _DaemonBudgetScope:
             self._ctx.__enter__()
             self.root_task_id = str(
                 getattr(self.ledger, "root_task_id", "") or "")
-            if self.root is not None and self.root_task_id:
+            if self.active and self.root is not None and self.root_task_id:
                 from . import instance_paths
                 self.receipt_path = (
                     instance_paths.project_state_dir(self.root) / "receipts"
@@ -470,7 +468,32 @@ class _DaemonBudgetScope:
             self.ws.receipt_path = (
                 str(self.receipt_path) if self.receipt_path else "")
             self.ws.budget_root_task_id = self.root_task_id
-            self.preflight_error = self._preflight_strict_unknown_pricing()
+            self.ws.usage_ledger_path = str(self.ledger.ledger_path)
+            self.ws.usage_root_task_id = self.root_task_id
+            try:
+                from .session_ctx import bind_usage_ledger
+                bind_usage_ledger(
+                    self.cfg, self.ledger,
+                    root_task_id=self.root_task_id,
+                    session_id=str(self.ws.session_id),
+                    parent_task_id=str(
+                        getattr(self.cfg, "_parent_task_id", "") or ""),
+                    campaign_id=str(
+                        getattr(self.cfg, "_campaign_id", "") or ""),
+                    actor="daemon",
+                    role="coordinator",
+                    scheduled_task_id=str(
+                        getattr(self.cfg, "_scheduled_task_id", "") or ""),
+                    retry_of=str(getattr(self.cfg, "_retry_of", "") or ""),
+                    attempt_index=int(
+                        getattr(self.cfg, "_attempt_id", 1) or 1),
+                    model_version=str(
+                        getattr(self.cfg, "model_version", "") or ""),
+                )
+            except Exception:
+                pass
+            if self.active:
+                self.preflight_error = self._preflight_strict_unknown_pricing()
         return self
 
     def _preflight_strict_unknown_pricing(self) -> str:
@@ -688,6 +711,8 @@ class WorkspaceSession:
     budget_mode: str = ""
     receipt_path: str = ""
     budget_root_task_id: str = ""
+    usage_ledger_path: str = ""
+    usage_root_task_id: str = ""
     # WP-9316: per-session control plane, created lazily by ensure_control().
     # Serialises idempotent control commands (steer/queue_next/pause/resume/
     # cancel) against the session's root/attempt/revision and answers each with
@@ -759,6 +784,8 @@ class WorkspaceSession:
             "budget_mode": str(
                 self.budget_mode or _daemon_budget_mode(cfg)),
             "receipt_path": str(self.receipt_path or ""),
+            "usage_ledger_path": str(self.usage_ledger_path or ""),
+            "usage_root_task_id": str(self.usage_root_task_id or ""),
         }
         try:
             from . import control_ui
@@ -2083,6 +2110,10 @@ class DaemonServer:
                 return self._control_snapshot(ws)
             if len(parts) == 4 and method == "GET" and parts[3] == "snapshot":
                 return 200, self._session_view(ws)
+            if len(parts) == 4 and method == "GET" and parts[3] == "usage":
+                return self._session_usage(ws, query)
+            if len(parts) == 4 and method == "POST" and parts[3] == "usage":
+                return self._session_usage(ws, query, body=body)
         return 404, {"error": f"not found: {method} {path}"}
 
     # ------------------------------------------------------------------ #
@@ -2418,6 +2449,113 @@ class DaemonServer:
             "mode": "daemon",
         }
         return 200, self._session_view(ws, extra=extra)
+
+    def _session_usage(self, ws: WorkspaceSession,
+                       query: dict[str, list[str]] | None = None,
+                       *, body: dict[str, Any] | None = None) -> tuple[int, Any]:
+        """Authorized read-only usage report for one daemon session.
+
+        The route is already behind the daemon bearer token and resolves the
+        session by id; no caller-supplied filesystem path is accepted and all
+        rows are filtered to the authorized project/session scope.
+        """
+        from . import usage_reporting as ur
+        q = query or {}
+        src: dict[str, Any] = {}
+        for key in ("scope", "timezone", "day", "campaign_id", "root_task_id",
+                    "tree", "project_id", "session_id", "breakdowns",
+                    "breakdown"):
+            vals = q.get(key) or []
+            if vals:
+                src[key] = vals[0]
+        if isinstance(body, dict):
+            src.update({k: v for k, v in body.items() if v is not None})
+        for key in ("ledger_path", "path", "receipt_path"):
+            if str(src.get(key) or "").strip():
+                return 403, {"ok": False,
+                             "error": f"arbitrary {key} is not authorized"}
+        req_sid = str(src.get("session_id") or "").strip()
+        if req_sid and req_sid != ws.session_id:
+            return 403, {"ok": False,
+                         "error": "requested session is not authorized",
+                         "session_id": ws.session_id}
+        scope = str(src.get("scope") or "session").strip().lower()
+        if scope not in ("session", "tree", "project", "campaign", "day"):
+            return 400, {"ok": False, "error": f"invalid usage scope: {scope!r}"}
+        timezone = str(src.get("timezone") or "UTC").strip()
+        try:
+            ur._tz(timezone)
+        except Exception as exc:
+            return 400, {"ok": False, "error": str(exc)}
+        root = Path(ws.ctx.root or ws.project_root or "").expanduser().resolve()
+        if not root.is_dir():
+            return 400, {"ok": False, "error": "authorized project root not found"}
+        auth_billing = (self._usage_billing_dir(root))
+        ledger = None
+        if ws.usage_ledger_path:
+            try:
+                cand = Path(ws.usage_ledger_path).resolve()
+                if cand.is_relative_to(auth_billing) and cand.is_file():
+                    from .session_ctx import read_only_ledger
+                    ledger = read_only_ledger(cand)
+            except OSError:
+                ledger = None
+        if ledger is None:
+            try:
+                from .session_ctx import resolve_read_only_ledger
+                if ws.usage_root_task_id:
+                    ledger = resolve_read_only_ledger(
+                        root, root_task_id=ws.usage_root_task_id)
+                else:
+                    ledger = resolve_read_only_ledger(
+                        root, root_task_id=ws.session_id)
+            except ur.UsageAuthorizationError:
+                ledger = None
+        if ledger is None:
+            return 404, {"ok": False,
+                         "error": "no authorized usage ledger for this session"}
+        # Reject foreign project/campaign selection not belonging to this
+        # session's ledger; session scope is pinned to this authorized session.
+        project_id = str(src.get("project_id") or "").strip()
+        if project_id:
+            try:
+                from .session_ctx import resolve_read_only_ledger
+                ledger = resolve_read_only_ledger(root, project_id=project_id)
+            except ur.UsageAuthorizationError as exc:
+                return 403, {"ok": False, "error": str(exc)}
+        campaign_id = str(src.get("campaign_id") or "").strip()
+        root_task_id = str(src.get("root_task_id")
+                           or src.get("tree") or "").strip()
+        day = str(src.get("day") or "").strip() or None
+        raw_bd = src.get("breakdowns") or src.get("breakdown") or []
+        if isinstance(raw_bd, str):
+            raw_bd = [part.strip() for part in raw_bd.split(",")]
+        if not isinstance(raw_bd, (list, tuple)):
+            raw_bd = []
+        breakdowns = tuple(str(x).strip() for x in raw_bd if str(x).strip())
+        query_obj = ur.UsageQuery(
+            project_id=project_id,
+            root_task_id=root_task_id,
+            session_id=(ws.session_id if scope == "session" else
+                        str(src.get("session_id") or "")),
+            campaign_id=campaign_id,
+            scope=scope,
+            timezone=timezone,
+            day=day,
+            breakdowns=breakdowns,
+        )
+        try:
+            report = ur.project_usage(ledger, query_obj)
+        except ur.UsageReportError as exc:
+            return 400, {"ok": False, "error": str(exc)}
+        out = dict(report)
+        out["ok"] = True
+        return 200, out
+
+    @staticmethod
+    def _usage_billing_dir(root: Path) -> Path:
+        from . import instance_paths
+        return (instance_paths.project_state_dir(root) / "billing").resolve()
 
     def _steer(self, ws: WorkspaceSession,
                body: dict[str, Any]) -> tuple[int, Any]:

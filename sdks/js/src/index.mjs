@@ -289,6 +289,31 @@ export class PedacitoClient extends EventEmitter {
     return this._result("status");
   }
 
+  async usage(options = {}) {
+    const params = {
+      scope: String(options.scope || "session"),
+      timezone: String(options.timezone || "UTC"),
+    };
+    const sessionId = options.sessionId ?? options.session_id;
+    if (sessionId) params.session_id = String(sessionId);
+    const rootTaskId = options.rootTaskId ?? options.root_task_id ?? options.tree;
+    if (rootTaskId) params.root_task_id = String(rootTaskId);
+    const projectId = options.projectId ?? options.project_id;
+    if (projectId) params.project_id = String(projectId);
+    const campaignId = options.campaignId ?? options.campaign_id;
+    if (campaignId) params.campaign_id = String(campaignId);
+    if (options.day) params.day = String(options.day);
+    if (options.breakdowns !== undefined) {
+      if (typeof options.breakdowns === "string") {
+        params.breakdowns = options.breakdowns
+          .split(",").map((part) => part.trim()).filter(Boolean);
+      } else if (Array.isArray(options.breakdowns)) {
+        params.breakdowns = options.breakdowns.map((part) => String(part));
+      }
+    }
+    return this._result("usage", params);
+  }
+
   async ask(task, options = {}) {
     const params = {
       task: String(task),

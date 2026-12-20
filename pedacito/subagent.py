@@ -703,6 +703,33 @@ def _child_context(
         parent_session_id=str(parent_ctx.session_id),
         mode="subagent",
     )
+    try:
+        parent_cfg = getattr(parent_ctx, "cfg", None)
+        parent_ident = session_ctx.usage_lineage_identity(parent_cfg)
+        parent_task = str(parent_ident.get("child_id")
+                          or parent_ident.get("root_task_id")
+                          or parent_ctx.session_id or "")
+        session_ctx.apply_usage_lineage(
+            cfg,
+            root_task_id=str(parent_ident.get("root_task_id")
+                             or getattr(cfg, "_root_task_id", "") or ""),
+            parent_task_id=parent_task,
+            child_id=str(spec.child_id or ""),
+            session_id=str(child.session_id),
+            campaign_id=str(parent_ident.get("campaign_id")
+                            or getattr(cfg, "_campaign_id", "") or ""),
+            actor=str(spec.role or "subagent"),
+            role=str(spec.role or "subagent"),
+            site="subagent",
+        )
+        try:
+            cfg._child_task_id = str(spec.child_id or "")
+            cfg._parent_task_id = parent_task
+            cfg._session_id = str(child.session_id)
+        except Exception:
+            pass
+    except Exception:
+        pass
     sink = _event_sink(run_root, cfg)
     bus = events_mod.SessionEventBus(child.session_id, sink=sink)
     child.event_bus = bus
@@ -1663,9 +1690,21 @@ class SubagentScheduler:
             finally:
                 done.set()
 
-        with session_ctx.use_session(child):
-            session_ctx.spawn_thread_with_context(
-                _target, name=f"pedacito-subagent-{cid}")
+        try:
+            ident = session_ctx.usage_lineage_identity(getattr(child, "cfg", None))
+            root = getattr(child, "root", None) or getattr(self.parent_ctx, "root", None)
+            with session_ctx.use_session(child):
+                with session_ctx.usage_ledger_scope(
+                        getattr(child, "cfg", None), root,
+                        task_id=str(ident.get("root_task_id") or "") or None,
+                        **{k: v for k, v in ident.items()
+                           if k in session_ctx._USAGE_LINEAGE_FIELDS}):
+                    session_ctx.spawn_thread_with_context(
+                        _target, name=f"pedacito-subagent-{cid}")
+        except Exception:
+            with session_ctx.use_session(child):
+                session_ctx.spawn_thread_with_context(
+                    _target, name=f"pedacito-subagent-{cid}")
         start = time.monotonic()
         deadline = start + max_seconds if max_seconds > 0 else None
         error_kind = ""
@@ -2687,6 +2726,25 @@ class SubagentScheduler:
                                client_override=client_override)
         child.child_id = cid
         child.attempt_id = attempt
+        try:
+            if getattr(child, "cfg", None) is not None:
+                ident = session_ctx.usage_lineage_identity(child.cfg)
+                session_ctx.apply_usage_lineage(
+                    child.cfg,
+                    session_id=str(child.session_id),
+                    child_id=str(cid),
+                    role=str(spec.role or "subagent"),
+                    actor=str(spec.role or "subagent"),
+                    site="subagent",
+                    retry_of=(str(ident.get("parent_task_id") or "")
+                              if attempt > 1 else ""),
+                    attempt_index=int(attempt or 1),
+                    root_task_id=str(ident.get("root_task_id") or ""),
+                    parent_task_id=str(ident.get("parent_task_id") or ""),
+                    campaign_id=str(ident.get("campaign_id") or ""),
+                )
+        except Exception:
+            pass
         child.cancel_event = self._cancel_events[cid]
         child.dependency_evidence = self._evidence_for(spec)
         self._emit_start(spec, child, attempt)

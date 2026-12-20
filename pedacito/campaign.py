@@ -2478,6 +2478,34 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
             except Exception:  # noqa: BLE001 - fall back to the resolved cfg
                 run_cfg = base_run_cfg
 
+        try:
+            from . import billing as _billing
+            from . import session_ctx as _sctx
+            ident = _sctx.usage_lineage_identity(cfg)
+            _sctx.apply_usage_lineage(
+                run_cfg, **{k: v for k, v in ident.items()
+                            if k in _sctx._USAGE_LINEAGE_FIELDS})
+            led = _billing.current_ledger(cfg) or _billing.current_ledger(run_cfg)
+            if led is None:
+                led = _billing.create_task_ledger(
+                    str(ident.get("root_task_id")
+                        or ident.get("campaign_id") or ctx.campaign_session_id
+                        or "") or None,
+                    strict=bool(getattr(run_cfg, "strict_cost_budget", False)),
+                    max_cost_usd=float(getattr(run_cfg, "max_cost", 0.0) or 0.0),
+                    workspace_root=workspace,
+                )
+                try:
+                    cfg._billing_ledger = led
+                    run_cfg._billing_ledger = led
+                except Exception:
+                    pass
+            _sctx.bind_usage_ledger(
+                run_cfg, led,
+                **{k: v for k, v in ident.items()
+                   if k in _sctx._USAGE_LINEAGE_FIELDS})
+        except Exception:
+            pass
         client = LLMClient(run_cfg)
         agent = Agent(idx, client, run_cfg)
         task = _wp_task_text(wp, ctx, run_cfg)
@@ -2554,6 +2582,19 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
             cost_usd = float(stats.get("cost") or stats.get("cost_usd") or 0.0)
         except (TypeError, ValueError):
             cost_usd = 0.0
+        missing_calls = int(stats.get("usage_missing_calls") or 0)
+        partial_calls = int(stats.get("usage_partial_calls") or 0)
+        complete_calls = int(stats.get("usage_complete_calls") or 0)
+        calls = int(stats.get("calls") or 0)
+        if missing_calls:
+            usage_status = "missing"
+        elif partial_calls:
+            usage_status = "partial"
+        elif calls == 0 or complete_calls >= calls:
+            usage_status = "complete" if calls else "missing"
+        else:
+            usage_status = "legacy_unverified"
+        usage_complete = usage_status == "complete"
         return {
             "ok": bool(ok),
             "changed_files": list(changed),
@@ -2564,6 +2605,12 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
             "tokens_out": tokens_out,
             "cached_tokens": cached_tokens,
             "cost_usd": max(0.0, cost_usd),
+            "cost_micro_usd": (int(round(max(0.0, cost_usd) * 1_000_000))
+                               if usage_complete or partial_calls else None),
+            "usage_status": usage_status,
+            "usage_complete": usage_complete,
+            "usage_evidence": ("reported" if usage_complete
+                               else "legacy_unverified"),
             "no_change_needed": bool(no_change_needed),
         }
 
@@ -2754,6 +2801,7 @@ class CampaignRunner:
         # plan.max_cost, checked before launching each WP/wave.
         self._started_monotonic = time.monotonic()
         self._spent_usd = 0.0
+        self._usage_ledger = None
 
     def rescue_action(self, action: str, params: Any = None, *,
                       transport: Any = None) -> dict[str, Any]:
@@ -3602,42 +3650,129 @@ class CampaignRunner:
 
     @staticmethod
     def _result_usage(result: Any) -> dict[str, Any]:
-        """Token/cost usage reported by a WP executor (zeros when absent).
+        """Token/cost usage reported by a WP executor.
 
-        Preserved so the journal hook can add the real totals to the campaign
-        ledger instead of recording a permanent ``0`` (CAMPAIGN-03)."""
-        usage: dict[str, Any] = {"tokens_in": 0, "tokens_out": 0,
-                                 "cached_tokens": 0, "cost_usd": 0.0}
+        Missing values are marked ``unknown``/``missing`` evidence rather than
+        being presented as confirmed zero; the numeric legacy fields remain
+        for existing journal consumers."""
+        usage: dict[str, Any] = {
+            "tokens_in": 0, "tokens_out": 0, "cached_tokens": 0,
+            "cost_usd": 0.0, "cost_micro_usd": None,
+            "usage_status": "missing", "usage_complete": False,
+            "usage_evidence": "missing", "usage_observed": False,
+        }
         if not isinstance(result, dict):
             return usage
+        observed = False
         for key in ("tokens_in", "tokens_out", "cached_tokens"):
+            if key in result and result.get(key) is not None:
+                observed = True
+                try:
+                    usage[key] = max(0, int(result.get(key) or 0))
+                except (TypeError, ValueError):
+                    usage[key] = 0
+        if "cost_usd" in result and result.get("cost_usd") is not None:
+            observed = True
             try:
-                usage[key] = max(0, int(result.get(key) or 0))
+                usage["cost_usd"] = max(0.0, float(result.get("cost_usd") or 0.0))
             except (TypeError, ValueError):
-                usage[key] = 0
-        try:
-            usage["cost_usd"] = max(0.0, float(result.get("cost_usd") or 0.0))
-        except (TypeError, ValueError):
-            usage["cost_usd"] = 0.0
+                usage["cost_usd"] = 0.0
+        if "cost_micro_usd" in result and result.get("cost_micro_usd") is not None:
+            try:
+                usage["cost_micro_usd"] = int(result.get("cost_micro_usd"))
+            except (TypeError, ValueError):
+                usage["cost_micro_usd"] = None
+        if not observed:
+            return usage
+        usage["usage_observed"] = True
+        status = str(result.get("usage_status") or "").strip().lower()
+        complete = result.get("usage_complete")
+        evidence = str(result.get("usage_evidence") or "").strip().lower()
+        if complete is None:
+            # Legacy executor reports are not independently evidenced.
+            complete = False
+            status = status or "legacy_unverified"
+            evidence = evidence or "legacy_unverified"
+        else:
+            complete = bool(complete)
+            status = status or ("complete" if complete else "partial")
+            evidence = evidence or ("reported" if complete else "partial")
+        if status == "complete" and not complete:
+            status = "partial"
+        usage["usage_status"] = status
+        usage["usage_complete"] = complete
+        usage["usage_evidence"] = evidence
+        if usage.get("cost_micro_usd") is None and observed:
+            try:
+                usage["cost_micro_usd"] = int(round(
+                    float(usage["cost_usd"]) * 1_000_000))
+            except (TypeError, ValueError):
+                usage["cost_micro_usd"] = None
         return usage
 
     def _record_usage(self, wp: WorkPackage, usage: dict[str, Any]) -> None:
-        """Stash a WP's token/cost usage on ``micro_facts['_usage']`` so the
-        ``journal_hook(plan, wp, event)`` callback can add it to the ledger, and
-        accumulate the cumulative dollar spend for
-        ``plan.max_cost`` enforcement (ARCH-03)."""
-        if not usage or not any(usage.values()):
+        """Stash a WP's token/cost usage evidence on ``micro_facts['_usage']``."""
+        if not isinstance(usage, dict) or not usage:
+            return
+        numeric_keys = ("tokens_in", "tokens_out", "cached_tokens",
+                        "cost_usd", "cost_micro_usd")
+        observed = bool(usage.get("usage_observed"))
+        if not observed and not any(usage.get(k) for k in numeric_keys):
             return
         if not isinstance(wp.micro_facts, dict):
             wp.micro_facts = {}
-        # A terminal hook may replay this batch, e.g. on re-verification.
-        # Aggregate genuine repair executions until the batch is journaled.
         previous = wp.micro_facts.get("_usage") or {}
-        wp.micro_facts["_usage"] = {
-            k: previous.get(k, 0) + v for k, v in usage.items()}
+        merged: dict[str, Any] = dict(previous)
+        for key in numeric_keys:
+            prev_val = previous.get(key)
+            new_val = usage.get(key)
+            if key == "cost_micro_usd":
+                if prev_val is None and new_val is None:
+                    merged[key] = None
+                else:
+                    try:
+                        merged[key] = int(prev_val or 0) + int(new_val or 0)
+                    except (TypeError, ValueError):
+                        merged[key] = None
+                continue
+            if key == "cost_usd":
+                try:
+                    merged[key] = float(prev_val or 0.0) + float(new_val or 0.0)
+                except (TypeError, ValueError):
+                    merged[key] = 0.0
+            else:
+                try:
+                    merged[key] = int(prev_val or 0) + int(new_val or 0)
+                except (TypeError, ValueError):
+                    merged[key] = 0
+        # Preserve conservative evidence aggregation across repair attempts.
+        statuses = [str(previous.get("usage_status") or ""),
+                    str(usage.get("usage_status") or "")]
+        statuses = [s for s in statuses if s]
+        if any(s in ("missing", "missing_usage") for s in statuses):
+            merged["usage_status"] = "missing"
+        elif any(s in ("partial", "legacy_unverified") for s in statuses):
+            merged["usage_status"] = "partial"
+        elif "complete" in statuses:
+            merged["usage_status"] = "complete"
+        else:
+            merged["usage_status"] = statuses[-1] if statuses else "missing"
+        complete_vals = [v for v in (previous.get("usage_complete"),
+                                     usage.get("usage_complete"))
+                         if v is not None]
+        merged["usage_complete"] = bool(complete_vals) and all(complete_vals)
+        evs = [str(previous.get("usage_evidence") or ""),
+               str(usage.get("usage_evidence") or "")]
+        evs = [e for e in evs if e]
+        merged["usage_evidence"] = (
+            "missing" if "missing" in evs else
+            "legacy_unverified" if "legacy_unverified" in evs else
+            (evs[-1] if evs else "missing"))
+        merged["usage_observed"] = True
+        wp.micro_facts["_usage"] = merged
         wp.micro_facts["_usage_id"] = uuid.uuid4().hex
         try:
-            cost = float((usage or {}).get("cost_usd") or 0.0)
+            cost = float(usage.get("cost_usd") or 0.0)
         except (TypeError, ValueError):
             cost = 0.0
         if cost <= 0:
@@ -3824,8 +3959,78 @@ class CampaignRunner:
 
         return _cm()
 
+    def _ensure_usage_capture(self) -> Any:
+        """Bind a durable capture ledger for the campaign (uncapped or capped)."""
+        try:
+            from . import billing
+            from . import session_ctx as _sctx
+            if self.cfg is None:
+                self.cfg = self._default_cfg()
+            if self.cfg is None:
+                return None
+            led = self._usage_ledger or billing.current_ledger(self.cfg)
+            if led is None:
+                led = billing.create_task_ledger(
+                    str(self.plan.campaign_id),
+                    strict=bool(getattr(self.cfg, "strict_cost_budget", False)),
+                    max_cost_usd=float(getattr(self.cfg, "max_cost", 0.0) or 0.0),
+                    workspace_root=self.root,
+                )
+                try:
+                    self.cfg._billing_ledger = led
+                except Exception:
+                    pass
+            self._usage_ledger = led
+            _sctx.bind_usage_ledger(
+                self.cfg, led,
+                root_task_id=str(self.plan.campaign_id),
+                campaign_id=str(self.plan.campaign_id),
+                session_id=str(self._campaign_session_id or ""),
+                parent_task_id=str(self._campaign_session_id or self.plan.campaign_id),
+                actor="campaign",
+                role="coordinator",
+                site="campaign",
+            )
+            return led
+        except Exception:
+            return None
+
     def _execute(self, wp: WorkPackage, work_root: Path,
                  ws: Any) -> Any:
+        self._ensure_usage_capture()
+        try:
+            from . import session_ctx as _sctx
+            if not isinstance(wp.micro_facts, dict):
+                wp.micro_facts = {}
+            attempt = int(wp.micro_facts.get("_exec_attempt", 0) or 0) + 1
+            wp.micro_facts["_exec_attempt"] = attempt
+            _sctx.apply_usage_lineage(
+                self.cfg,
+                root_task_id=str(self.plan.campaign_id),
+                campaign_id=str(self.plan.campaign_id),
+                session_id=str(self._campaign_session_id or ""),
+                parent_task_id=str(self._campaign_session_id
+                                   or self.plan.campaign_id),
+                child_id=str(wp.wp_id),
+                actor="campaign",
+                role=("verifier" if str(wp.wp_id).lower().startswith(
+                    ("verify", "review", "gate")) else "worker"),
+                site="campaign",
+                retry_of=(str(wp.wp_id) if attempt > 1 else ""),
+                attempt_index=attempt,
+                model_version=str(getattr(self.cfg, "model_version", "") or ""),
+            )
+            try:
+                self.cfg._child_task_id = str(wp.wp_id)
+                self.cfg._parent_task_id = str(self._campaign_session_id
+                                               or self.plan.campaign_id)
+                self.cfg._session_id = str(self._campaign_session_id or "")
+                self.cfg._campaign_id = str(self.plan.campaign_id)
+                self.cfg._attempt_id = attempt
+            except Exception:
+                pass
+        except Exception:
+            pass
         tdec = resolve_wp_thinking_decision(wp, self.plan, self.cfg)
         self._emit("wp_thinking_policy", wp, tdec)
         try:

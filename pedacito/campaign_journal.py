@@ -2317,9 +2317,28 @@ def make_journal_hook(journal: CampaignJournal) -> Callable[..., Any]:
                                        usage.get("cached_tokens") or 0)
                     journal.add_cost(usage.get("cost_usd") or 0.0)
                     if wid:
+                        try:
+                            rec = journal.wp_records.setdefault(wid, {})
+                            rec["usage_evidence"] = {
+                                "tokens_in": int(usage.get("tokens_in") or 0),
+                                "tokens_out": int(usage.get("tokens_out") or 0),
+                                "cached_tokens": int(usage.get("cached_tokens") or 0),
+                                "cost_usd": float(usage.get("cost_usd") or 0.0),
+                                "cost_micro_usd": usage.get("cost_micro_usd"),
+                                "usage_status": str(
+                                    usage.get("usage_status") or "missing"),
+                                "usage_complete": bool(
+                                    usage.get("usage_complete")),
+                                "usage_evidence": str(
+                                    usage.get("usage_evidence") or "missing"),
+                                "source": "executor_report",
+                            }
+                        except Exception:
+                            pass
                         if charge:
                             accounted.add((wid, charge))
-                        micro["_usage_accounted"] = charge or True
+                        if isinstance(micro, dict):
+                            micro["_usage_accounted"] = charge or True
             journal.save()
         except Exception:  # noqa: BLE001 - journal must never break the run
             pass
@@ -2522,6 +2541,7 @@ class HandoffReport:
     ci_results: list[dict[str, Any]] = field(default_factory=list)
     ci_links: list[str] = field(default_factory=list)
     ledger: dict[str, Any] = field(default_factory=dict)
+    usage: dict[str, Any] = field(default_factory=dict)
     caveats: list[str] = field(default_factory=list)
     status: str = ""
 
@@ -2540,6 +2560,7 @@ class HandoffReport:
             "ci_results": [dict(r) for r in self.ci_results],
             "ci_links": list(self.ci_links),
             "ledger": dict(self.ledger),
+            "usage": dict(self.usage),
             "caveats": list(self.caveats),
         }
 
@@ -2617,6 +2638,32 @@ class HandoffReport:
             lines.append(f"- cached_tokens: {self.ledger.get('cached_tokens', 0)}")
             lines.append(f"- cost_usd: {self.ledger.get('cost_usd', 0.0)}")
             lines.append(f"- elapsed_seconds: {self.ledger.get('elapsed_seconds', 0.0)}")
+        if self.usage:
+            u = self.usage
+            cov = u.get("coverage") or {}
+            lines.append("")
+            lines.append("## Usage evidence")
+            lines.append(f"- contract: {u.get('contract', '')}")
+            lines.append(f"- evidence_source: {u.get('evidence_source', '')}")
+            lines.append(f"- complete: {str(bool(u.get('complete'))).lower()}")
+            lines.append(f"- ledger_revision: {u.get('ledger_revision')}")
+            lines.append(
+                f"- coverage: dispatched={cov.get('dispatched_attempts', 0)} "
+                f"complete={cov.get('complete', 0)} "
+                f"partial={cov.get('partial', 0)} "
+                f"missing={cov.get('missing', 0)}")
+            own = u.get("own") or {}
+            inc = u.get("inclusive") or {}
+            lines.append(
+                f"- own_attempts: {own.get('attempts', 0)}; "
+                f"inclusive_attempts: {inc.get('attempts', 0)}")
+            lines.append(f"- unattributed: {len(u.get('unattributed') or [])}")
+            lines.append(f"- corrections: {u.get('corrections', 0)}")
+            if u.get("legacy_incomplete"):
+                lines.append("- legacy fallback: INCOMPLETE (no confirmed "
+                             "per-attempt evidence)")
+            for warning in u.get("warnings") or ():
+                lines.append(f"- warning: {warning}")
 
         if self.caveats:
             lines.append("")
@@ -2863,6 +2910,12 @@ class PostCampaignPipeline:
                 if getattr(wp, "checkpoint_id", None):
                     report.checkpoints.append(str(wp.checkpoint_id))
         report.ledger = journal.ledger.to_dict()
+        try:
+            from . import campaign_cockpit as _cockpit
+            report.usage = _cockpit.campaign_usage_summary(
+                root, journal.campaign_id, journal=journal)
+        except Exception:
+            report.usage = {}
 
         report.test_results.append(self._run_tests(root))
         report.dogfood_results = self._run_dogfood(root)

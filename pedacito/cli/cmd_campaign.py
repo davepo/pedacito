@@ -174,8 +174,14 @@ def _campaign_status_payload(journal) -> dict:
     # wall-clock elapsed so far, not the pre-completion persisted value (0.0s).
     ledger = journal.ledger.to_dict()
     ledger["elapsed_seconds"] = journal.live_elapsed_seconds()
-    from ..campaign_cockpit import canonical_campaign_status
+    from ..campaign_cockpit import (canonical_campaign_status,
+                                    campaign_usage_summary)
     verdict_payload = _campaign_verdicts(journal)[0]
+    try:
+        usage_summary = campaign_usage_summary(
+            journal.project_root, journal.campaign_id, journal=journal)
+    except Exception:
+        usage_summary = {}
     return {
         "campaign_id": journal.campaign_id,
         "status": canonical_campaign_status(journal, verdict_payload),
@@ -188,6 +194,7 @@ def _campaign_status_payload(journal) -> dict:
         "work_packages": _campaign_wp_rows(journal),
         "verdict": verdict_payload,
         "ledger": ledger,
+        "usage": usage_summary,
         "cooldown_seconds": round(cooldown, 3),
         "resume_reason": journal.ledger.resume_reason,
     }
@@ -297,6 +304,17 @@ def _campaign_print_status(journal) -> None:
           f"{time_cap}; tokens in/out "
           f"{int(ledger.get('tokens_in') or 0)}/"
           f"{int(ledger.get('tokens_out') or 0)}")
+    usage = payload.get("usage") or {}
+    if usage:
+        cov = usage.get("coverage") or {}
+        print(f"Usage evidence: {usage.get('evidence_source') or 'unknown'}"
+              f" complete={'yes' if usage.get('complete') else 'no'}"
+              f" dispatched={int(cov.get('dispatched_attempts') or 0)}"
+              f" complete={int(cov.get('complete') or 0)}"
+              f" partial={int(cov.get('partial') or 0)}"
+              f" missing={int(cov.get('missing') or 0)}"
+              + (" [legacy fallback INCOMPLETE]"
+                 if usage.get("legacy_incomplete") else ""))
 
 
 def _campaign_handoff_report(journal, verdict_payload=None):
@@ -324,7 +342,13 @@ def _campaign_handoff_report(journal, verdict_payload=None):
         if not branch and plan.is_git:
             from ..campaign_journal import current_git_branch
             branch = current_git_branch(journal.project_root)
-    from ..campaign_cockpit import canonical_campaign_status
+    from ..campaign_cockpit import (canonical_campaign_status,
+                                    campaign_usage_summary)
+    try:
+        usage_summary = campaign_usage_summary(
+            journal.project_root, journal.campaign_id, journal=journal)
+    except Exception:
+        usage_summary = {}
     return HandoffReport(
         campaign_id=journal.campaign_id,
         branch=branch,
@@ -332,6 +356,7 @@ def _campaign_handoff_report(journal, verdict_payload=None):
         checkpoints=checkpoints,
         wp_statuses=statuses,
         ledger=journal.ledger.to_dict(),
+        usage=usage_summary,
         caveats=caveats,
         status=canonical_campaign_status(journal, verdict_payload),
     )
@@ -915,6 +940,7 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
             "ok": bool((summary or {}).get("ok")),
             "summary": summary or {},
             "report": report.to_dict(),
+            "usage": report.to_dict().get("usage", {}),
             "verdict": verdict_payload,
             "journal_path": str(journal.path),
             "gates_enabled": gates_enabled,

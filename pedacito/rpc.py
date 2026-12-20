@@ -221,6 +221,29 @@ class _RpcRunBudget:
             self._ctx.__enter__()
             self.root_task_id = str(
                 getattr(self.ledger, "root_task_id", "") or "")
+            try:
+                from . import session_ctx as _sctx
+                sess = _sctx.current_session()
+                sid = str(params.get("session_id") or
+                          getattr(cfg, "_session_id", "") or
+                          (sess.session_id if sess is not None else "") or
+                          params.get("root_task_id") or params.get("task_id") or "")
+                _sctx.bind_usage_ledger(
+                    cfg, self.ledger,
+                    root_task_id=self.root_task_id,
+                    session_id=sid,
+                    parent_task_id=str(getattr(cfg, "_parent_task_id", "") or ""),
+                    campaign_id=str(params.get("campaign_id") or
+                                    getattr(cfg, "_campaign_id", "") or ""),
+                    actor="rpc",
+                    role="coordinator",
+                    scheduled_task_id=str(getattr(cfg, "_scheduled_task_id", "") or ""),
+                    retry_of=str(getattr(cfg, "_retry_of", "") or ""),
+                    attempt_index=int(getattr(cfg, "_attempt_id", 1) or 1),
+                    model_version=str(getattr(cfg, "model_version", "") or ""),
+                )
+            except Exception:
+                pass
         explicit = params.get("receipt")
         if not explicit and args is not None:
             explicit = getattr(args, "receipt", None)
@@ -251,7 +274,7 @@ class _RpcRunBudget:
             snapshot = self.ledger.snapshot()
         except Exception:
             snapshot = {}
-        return {
+        meta = {
             "budget_mode": self.mode,
             "budget_label": _rpc_budget_label(self.mode, self.max_cost),
             "receipt_path": (str(self.receipt_path)
@@ -260,6 +283,28 @@ class _RpcRunBudget:
             "snapshot": snapshot,
             "root_task_id": self.root_task_id,
         }
+        try:
+            from . import usage_reporting as _ur
+            rep = _ur.project_usage(self.ledger,
+                                    _ur.UsageQuery(scope="project"))
+            meta["usage_evidence"] = {
+                "contract": rep.get("contract"),
+                "schema_version": rep.get("schema_version"),
+                "identity": {
+                    "ledger_revision": (rep.get("identity") or {}).get(
+                        "ledger_revision"),
+                    "freshness": (rep.get("identity") or {}).get("freshness"),
+                },
+                "coverage": dict(rep.get("coverage") or {}),
+                "known_cost": (rep.get("summary") or {}).get("known_cost"),
+                "pending_maximum_liability": (
+                    rep.get("summary") or {}).get("pending_maximum_liability"),
+                "rule_counters": rep.get("rule_counters"),
+                "headroom": rep.get("headroom"),
+            }
+        except Exception:
+            pass
+        return meta
 
     def close(self) -> None:
         if self.ledger is not None and not self._exported:
@@ -337,6 +382,9 @@ def _attach_rpc_budget(payload: dict, meta: dict) -> dict:
     cost["max_cost_usd"] = float(snapshot.get("max_cost_usd") or 0.0)
     cost["committed_usd"] = float(snapshot.get("committed_usd") or 0.0)
     cost["remaining_usd"] = snapshot.get("remaining_usd")
+    if isinstance(meta.get("usage_evidence"), dict):
+        payload["usage_evidence"] = meta["usage_evidence"]
+        cost["usage_evidence"] = meta["usage_evidence"]
     payload["cost"] = cost
     payload["metered_api_usd"] = float(totals.get("metered_api_usd") or 0.0)
     payload["flat_rate_quota_calls"] = int(
@@ -392,7 +440,7 @@ def _external_write_covered(allowed, key: str) -> bool:
 
 _METHODS = _TASK_METHODS + ("steer", "permission_reply", "cancel",
                             "consolidate", "switch_profile", "status",
-                            "hello")
+                            "usage", "hello")
 
 #: Per-method documentation for `pedacito rpc --describe`. Kept next to the
 #: dispatcher so a machine client can discover the wire without scraping help.
@@ -434,6 +482,20 @@ _METHOD_DOCS: dict[str, dict] = {
                                        "context_utilization_pct, budget_mode, "
                                        "max_cost, busy, protocol_version, "
                                        "capabilities, instance"},
+    "usage": {
+        "params": {"scope": "session|tree|project|campaign|day",
+                   "session_id": "string (authorized session only)",
+                   "root_task_id": "string (or tree alias)",
+                   "project_id": "string",
+                   "campaign_id": "string",
+                   "day": "YYYY-MM-DD",
+                   "timezone": "IANA timezone (default UTC)",
+                   "breakdowns": "string[]"},
+        "result": "versioned wp9619.usage-report.v1 read-only projection "
+                  "(schema_version, contract, identity, coverage, summary, "
+                  "detail, rule_counters, headroom, statement_comparison, "
+                  "warnings); never mutates the ledger or calls a model",
+    },
     "hello": {"params": {}, "result": "protocol_version, capabilities, "
                                       "instance"},
 }
@@ -519,6 +581,179 @@ def _turn_id(value: Any) -> Optional[int]:
         return int(s)
     except (TypeError, ValueError):
         return None
+
+
+
+def _usage_report_for_context(params: dict, context: Optional[dict]) -> dict:
+    """Authorized read-only UsageReport for an RPC/ACP usage request."""
+    from . import billing, usage_reporting as ur
+    ctx = context or {}
+    cfg = ctx.get("cfg")
+    root = ctx.get("root")
+    if root is None and cfg is not None:
+        raw_root = getattr(cfg, "_root", None)
+        if raw_root:
+            root = Path(str(raw_root)).expanduser()
+    if root is None:
+        raise ur.UsageAuthorizationError(
+            "usage requires an authorized project root")
+    root_path = Path(str(root)).expanduser().resolve()
+    if not root_path.is_dir():
+        raise ur.UsageAuthorizationError("authorized project root not found")
+    for key in ("ledger_path", "path", "receipt_path"):
+        if str(params.get(key) or "").strip():
+            raise ur.UsageAuthorizationError(
+                f"arbitrary {key} is not authorized")
+    scope = str(params.get("scope") or "session").strip().lower()
+    if scope not in ("session", "tree", "project", "campaign", "day"):
+        raise ur.UsageReportError(f"invalid usage scope: {scope!r}")
+    def _ident(name: str) -> str:
+        val = str(params.get(name) or "").strip()
+        if not val:
+            return ""
+        if ("/" in val or "\\" in val or "\x00" in val
+                or val.startswith(".") or ".." in val):
+            raise ur.UsageAuthorizationError(f"unsafe {name} identifier")
+        return val
+    project_id = _ident("project_id") or _ident("project")
+    root_task_id = _ident("root_task_id") or _ident("tree")
+    campaign_id = _ident("campaign_id") or _ident("campaign")
+    session_id = _ident("session_id") or _ident("session")
+    sess = None
+    try:
+        from . import session_ctx as _sctx
+        sess = _sctx.current_session()
+    except Exception:
+        sess = None
+    authorized_sid = str(getattr(cfg, "_session_id", "") or "") \
+        if cfg is not None else ""
+    if not authorized_sid and sess is not None:
+        authorized_sid = str(getattr(sess, "session_id", "") or "")
+    if session_id and authorized_sid and session_id != authorized_sid:
+        raise ur.UsageAuthorizationError(
+            "requested session is not authorized for this context")
+    timezone = str(params.get("timezone") or "UTC").strip()
+    ur._tz(timezone)
+    day = str(params.get("day") or "").strip() or None
+    raw_breakdowns = params.get("breakdowns") or params.get("breakdown") or []
+    if isinstance(raw_breakdowns, str):
+        raw_breakdowns = [raw_breakdowns]
+    breakdowns: list[str] = []
+    for item in raw_breakdowns if isinstance(raw_breakdowns, (list, tuple)) else []:
+        name = str(item or "").strip()
+        if name and name not in breakdowns:
+            breakdowns.append(name)
+    ledger = None
+    # Prefer the ledger already bound to this authorized run context when no
+    # narrower ledger identifier was requested.
+    if not (project_id or root_task_id or campaign_id or session_id):
+        if cfg is not None:
+            bound = billing.current_ledger(cfg)
+            if isinstance(bound, billing.BillingLedger):
+                try:
+                    from . import instance_paths
+                    auth_dir = (instance_paths.project_state_dir(root_path)
+                                / "billing").resolve()
+                    cand = Path(bound.ledger_path).resolve()
+                    if cand.is_relative_to(auth_dir):
+                        ledger = bound
+                except Exception:
+                    ledger = None
+    try:
+        if ledger is None:
+            from . import session_ctx as _sctx
+            if project_id:
+                ledger = _sctx.resolve_read_only_ledger(
+                    root_path, project_id=project_id)
+            elif root_task_id:
+                ledger = _sctx.resolve_read_only_ledger(
+                    root_path, root_task_id=root_task_id)
+            elif campaign_id:
+                try:
+                    ledger = _sctx.resolve_read_only_ledger(
+                        root_path, root_task_id=campaign_id)
+                except ur.UsageAuthorizationError:
+                    ledger = _rpc_find_usage_ledger(
+                        root_path, "campaign_id", campaign_id)
+            elif session_id:
+                try:
+                    ledger = _sctx.resolve_read_only_ledger(
+                        root_path, root_task_id=session_id)
+                except ur.UsageAuthorizationError:
+                    ledger = _rpc_find_usage_ledger(
+                        root_path, "session_id", session_id)
+            else:
+                ledger = _rpc_latest_usage_ledger(root_path)
+    except ur.UsageAuthorizationError:
+        raise
+    if scope == "session" and not session_id and authorized_sid:
+        # A session-scoped request over a dedicated ledger stays scoped to
+        # its authorized session when rows carry that identity.
+        session_id = "" if ledger is not None else authorized_sid
+    query = ur.UsageQuery(
+        project_id=project_id,
+        root_task_id=root_task_id,
+        session_id=session_id,
+        campaign_id=campaign_id,
+        scope=scope,
+        timezone=timezone,
+        day=day,
+        breakdowns=tuple(breakdowns),
+    )
+    return ur.project_usage(ledger, query)
+
+
+def _rpc_billing_dir(root: Path):
+    from . import instance_paths
+    return (instance_paths.project_state_dir(root) / "billing").resolve()
+
+
+def _rpc_latest_usage_ledger(root: Path):
+    from . import usage_reporting as ur
+    bdir = _rpc_billing_dir(root)
+    if not bdir.is_dir():
+        raise ur.UsageAuthorizationError("no authorized billing ledger found")
+    rows = []
+    for path in bdir.glob("*.json"):
+        try:
+            real = path.resolve()
+            if real.is_relative_to(bdir) and real.is_file():
+                rows.append((real.stat().st_mtime, real))
+        except OSError:
+            continue
+    if not rows:
+        raise ur.UsageAuthorizationError("no authorized billing ledger found")
+    rows.sort()
+    from . import session_ctx as _sctx
+    return _sctx.read_only_ledger(rows[-1][1])
+
+
+def _rpc_find_usage_ledger(root: Path, field: str, ident: str):
+    from . import usage_reporting as ur
+    bdir = _rpc_billing_dir(root)
+    if not bdir.is_dir():
+        raise ur.UsageAuthorizationError("no authorized billing ledger found")
+    for path in sorted(bdir.glob("*.json")):
+        try:
+            real = path.resolve()
+        except OSError:
+            continue
+        if not real.is_relative_to(bdir):
+            continue
+        try:
+            data = json.loads(real.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        entries = data.get("entries") or []
+        if str(data.get(field) or "") == ident or any(
+                isinstance(e, dict) and str(e.get(field) or "") == ident
+                for e in entries):
+            from . import session_ctx as _sctx
+            return _sctx.read_only_ledger(real)
+    raise ur.UsageAuthorizationError(
+        "no authorized ledger found for the requested scope")
 
 
 class RpcOut:
@@ -839,6 +1074,18 @@ class RpcServer:
                 return self._frame(req_id, method, error=str(exc))
             return self._frame(req_id, method,
                                result={"profile": name, "kind": kind})
+
+        if method == "usage":
+            try:
+                payload = _usage_report_for_context(params, _RPC_RUN_CONTEXT.get())
+            except Exception as exc:
+                from . import usage_reporting as _ur
+                if isinstance(exc, (_ur.UsageAuthorizationError,
+                                    _ur.UsageReportError,
+                                    ValueError, OSError)):
+                    return self._frame(req_id, method, error=str(exc))
+                return self._frame(req_id, method, error=str(exc))
+            return self._frame(req_id, method, result=payload)
 
         if method == "status":
             try:

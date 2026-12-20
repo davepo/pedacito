@@ -52,6 +52,36 @@ export interface AskResult {
   readonly raw: Record<string, unknown>;
 }
 
+export interface UsageOptions {
+  scope?: "session" | "tree" | "project" | "campaign" | "day";
+  timezone?: string;
+  sessionId?: string;
+  session_id?: string;
+  rootTaskId?: string;
+  root_task_id?: string;
+  tree?: string;
+  projectId?: string;
+  project_id?: string;
+  campaignId?: string;
+  campaign_id?: string;
+  day?: string;
+  breakdowns?: readonly string[] | string;
+}
+
+export interface UsageReport {
+  readonly schema_version: number;
+  readonly contract: "wp9619.usage-report.v1";
+  readonly identity: Record<string, unknown>;
+  readonly coverage: Record<string, unknown>;
+  readonly summary: Record<string, unknown>;
+  readonly detail: Record<string, unknown>;
+  readonly rule_counters: Record<string, unknown>;
+  readonly headroom: Record<string, unknown>;
+  readonly statement_comparison: unknown;
+  readonly warnings: readonly string[];
+  readonly [extra: string]: unknown;
+}
+
 export interface AskOptions {
   apply?: boolean;
   refine?: boolean;
@@ -85,6 +115,7 @@ export declare class PedacitoClient extends EventEmitter {
   close(): Promise<void>;
   hello(): Promise<Record<string, unknown>>;
   status(): Promise<Record<string, unknown>>;
+  usage(options?: UsageOptions): Promise<UsageReport>;
   ask(task: string, options?: AskOptions): Promise<AskResult>;
   explain(question: string): Promise<string>;
   steer(text: string): Promise<Record<string, unknown>>;

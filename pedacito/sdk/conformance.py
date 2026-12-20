@@ -329,6 +329,37 @@ for raw in sys.stdin:
         emit(response(req_id, method, result={
             "profile": str(params.get("profile") or ""),
             "kind": str(params.get("kind") or "main")}))
+    elif method == "usage":
+        emit(response(req_id, method, result={
+            "schema_version": 1,
+            "contract": "wp9619.usage-report.v1",
+            "identity": {
+                "ledger_revision": 0,
+                "freshness": "fresh",
+                "query": {"scope": str(params.get("scope") or "session"),
+                          "timezone": str(params.get("timezone") or "UTC")},
+                "timezone_reporting": str(params.get("timezone") or "UTC"),
+                "enforcement_timezone": "UTC",
+            },
+            "coverage": {"dispatched_attempts": 0, "complete": 0,
+                         "partial": 0, "missing": 0},
+            "summary": {"known_cost": {"amount_usd": 0.0,
+                                       "amount_micro_usd": 0,
+                                       "currency": "USD"},
+                        "cumulative": {"prompt_tokens": 0,
+                                       "completion_tokens": 0,
+                                       "total_tokens": 0,
+                                       "evidence": "exact"}},
+            "detail": {"attempts": [], "adjustments": [],
+                       "rollups": {}, "own": {}, "inclusive": {},
+                       "unattributed": [], "lineage": {}},
+            "rule_counters": {"schema": "wp9619.rule-counters.v1",
+                              "revision": 0, "counters": {}},
+            "headroom": {"status": "unavailable", "amount_usd": None,
+                         "amount_micro_usd": None},
+            "statement_comparison": None,
+            "warnings": [],
+        }))
     else:
         emit(response(req_id, method, error="unknown method %r" % method))
 
@@ -509,4 +540,15 @@ def run_client_conformance(client: Any,
     cancel = client.cancel()
     if not cancel.get("cancelled"):
         errors.append("cancel did not report cancelled=true")
+    try:
+        usage = client.usage(scope="session", timezone="UTC")
+        usage_dict = usage.to_dict() if hasattr(usage, "to_dict") else dict(usage)
+        seen["usage_contract"] = usage_dict.get("contract")
+        if usage_dict.get("contract") != "wp9619.usage-report.v1":
+            errors.append("usage did not return the versioned usage report")
+        if usage_dict.get("schema_version") != 1:
+            errors.append("usage schema_version is not 1")
+    except Exception as exc:
+        if "unknown method" not in str(exc):
+            errors.append(f"usage request failed: {exc}")
     return {"ok": not errors, "errors": errors, "seen": seen}

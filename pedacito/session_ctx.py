@@ -18,7 +18,7 @@ import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator, TypeVar
 
@@ -38,6 +38,12 @@ __all__ = [
     "set_run_budget",
     "spawn_thread_with_context",
     "use_session",
+    "usage_lineage_identity",
+    "apply_usage_lineage",
+    "bind_usage_ledger",
+    "usage_ledger_scope",
+    "read_only_ledger",
+    "resolve_read_only_ledger",
 ]
 
 
@@ -595,6 +601,283 @@ class SessionContext:
                     pass
         report["closed"] = True
         return report
+
+
+# ---------------------------------------------------------------------------
+# WP-9619 durable usage lineage + uncapped capture helpers
+# ---------------------------------------------------------------------------
+
+_USAGE_LINEAGE_FIELDS = (
+    "session_id", "root_task_id", "parent_task_id", "campaign_id",
+    "actor", "role", "site", "scheduled_task_id", "retry_of",
+    "attempt_index", "model_version", "upstream",
+)
+
+
+def usage_lineage_identity(cfg: Any = None) -> dict[str, Any]:
+    """The WP-9619 lineage identity bound to ``cfg``/the active session."""
+    out: dict[str, Any] = {}
+    sess = current_session()
+    if sess is not None:
+        out["session_id"] = str(getattr(sess, "session_id", "") or "")
+        parent_sid = str(getattr(sess, "parent_session_id", "") or "")
+        if parent_sid:
+            out["parent_task_id"] = parent_sid
+    if cfg is not None:
+        stored = getattr(cfg, "_usage_lineage", None)
+        if isinstance(stored, dict):
+            for key in _USAGE_LINEAGE_FIELDS:
+                val = stored.get(key)
+                if val not in (None, ""):
+                    out[key] = val
+        legacy = {
+            "root_task_id": getattr(cfg, "_root_task_id", ""),
+            "session_id": getattr(cfg, "_usage_session_id",
+                                  getattr(cfg, "_session_id", "")),
+            "parent_task_id": getattr(cfg, "_parent_task_id", ""),
+            "campaign_id": getattr(cfg, "_campaign_id", ""),
+            "actor": getattr(cfg, "_usage_actor", ""),
+            "role": getattr(cfg, "_usage_role", ""),
+            "site": getattr(cfg, "_usage_site", ""),
+            "scheduled_task_id": getattr(cfg, "_scheduled_task_id", ""),
+            "retry_of": getattr(cfg, "_retry_of", ""),
+            "attempt_index": getattr(cfg, "_attempt_id", ""),
+            "model_version": getattr(cfg, "model_version", ""),
+            "upstream": getattr(cfg, "_upstream", ""),
+        }
+        for key, val in legacy.items():
+            if val not in (None, "") and out.get(key) in (None, ""):
+                out[key] = val
+        child = getattr(cfg, "_child_task_id", "")
+        if child not in (None, "") and out.get("child_id") in (None, ""):
+            out["child_id"] = child
+    return out
+
+
+def apply_usage_lineage(cfg: Any, **lineage: Any) -> dict[str, Any]:
+    """Attach durable attempt lineage to ``cfg`` without clobbering existing."""
+    if cfg is None:
+        return {}
+    stored = dict(getattr(cfg, "_usage_lineage", None) or {})
+    for key in _USAGE_LINEAGE_FIELDS:
+        if key not in lineage:
+            continue
+        val = lineage.get(key)
+        if val is None:
+            continue
+        if key == "attempt_index":
+            try:
+                val = max(1, int(val))
+            except (TypeError, ValueError):
+                continue
+        else:
+            val = str(val or "")
+            if not val:
+                continue
+        stored[key] = val
+    try:
+        cfg._usage_lineage = stored
+    except Exception:
+        pass
+    # Keep the legacy roots the LLM client already reads in sync.
+    if stored.get("root_task_id"):
+        try:
+            cfg._root_task_id = stored["root_task_id"]
+        except Exception:
+            pass
+    return stored
+
+
+def _enrich_quote_lineage(quote: Any, ledger: Any, fallback_cfg: Any = None):
+    """Fill empty WP-9619 identity fields on a Quote before reserve()."""
+    try:
+        cfg = fallback_cfg
+        sess = current_session()
+        if sess is not None and getattr(sess, "cfg", None) is not None:
+            cfg = sess.cfg
+        elif fallback_cfg is not None:
+            cfg = fallback_cfg
+        ident = usage_lineage_identity(cfg)
+        updates: dict[str, Any] = {}
+        mapping = {
+            "root_task_id": "root_task_id",
+            "child_id": "child_id",
+            "session_id": "session_id",
+            "parent_task_id": "parent_task_id",
+            "campaign_id": "campaign_id",
+            "actor": "actor",
+            "role": "role",
+            "model_version": "model_version",
+            "upstream": "upstream",
+            "retry_of": "retry_of",
+            "scheduled_task_id": "scheduled_task_id",
+        }
+        for qidx, iidx in mapping.items():
+            if getattr(quote, qidx, "") not in (None, ""):
+                continue
+            val = ident.get(iidx) or ident.get(qidx) or ""
+            if val:
+                updates[qidx] = val
+        if int(getattr(quote, "attempt_index", 1) or 1) <= 1:
+            raw_att = ident.get("attempt_index") or 1
+            try:
+                att = max(1, int(raw_att))
+            except (TypeError, ValueError):
+                att = 1
+            if att > 1:
+                updates["attempt_index"] = att
+        if not updates:
+            return quote
+        return replace(quote, **updates)
+    except Exception:
+        return quote
+
+
+def bind_usage_ledger(cfg: Any, ledger: Any, **lineage: Any) -> Any:
+    """Bind lineage to ``cfg`` and make ``ledger.reserve`` persist it.
+
+    This is the consumer-side bridge for the frozen backend contract: the
+    LLM client still calls the unchanged backend reserve(), while every quote
+    reserved through a consumer-bound ledger carries the active durable
+    session/root/parent/campaign/actor/role/retry identity.
+    """
+    if ledger is None:
+        return ledger
+    apply_usage_lineage(cfg, **lineage)
+    try:
+        setattr(ledger, "_wp9619_cfg", cfg)
+    except Exception:
+        pass
+    if getattr(ledger, "_wp9619_lineage_wrapped", False):
+        return ledger
+    orig_reserve = ledger.reserve
+    fallback_cfg = cfg
+
+    def _reserve_with_lineage(quote, *, now=None):
+        enriched = _enrich_quote_lineage(quote, ledger, fallback_cfg)
+        return orig_reserve(enriched, now=now)
+
+    try:
+        ledger.reserve = _reserve_with_lineage  # type: ignore[method-assign]
+        setattr(ledger, "_wp9619_lineage_wrapped", True)
+    except Exception:
+        pass
+    return ledger
+
+
+@contextmanager
+def usage_ledger_scope(
+    cfg: Any,
+    root: Any,
+    *,
+    task_id: str | None = None,
+    strict: bool = False,
+    max_cost_usd: float = 0.0,
+    project_id: str = "",
+    **lineage: Any,
+):
+    """Bind an existing ledger or open a durable uncapped capture ledger.
+
+    Viewing/reporting never calls this; only execution paths do. A fresh
+    ledger is bound to ``cfg`` for the requested scope and restored on exit.
+    """
+    from . import billing
+
+    existing = billing.current_ledger(cfg) if cfg is not None else None
+    if existing is not None:
+        bind_usage_ledger(cfg, existing, **lineage)
+        yield existing
+        return
+    led = billing.create_task_ledger(
+        task_id or (str(lineage.get("root_task_id") or "") or None),
+        strict=bool(strict),
+        max_cost_usd=float(max_cost_usd or 0.0),
+        workspace_root=root,
+        project_id=str(project_id or ""),
+    )
+    with billing.use_ledger(led, cfg):
+        bind_usage_ledger(cfg, led, **lineage)
+        yield led
+
+
+def read_only_ledger(path: Any):
+    """A BillingLedger view for read-only projection without constructor writes.
+
+    ``BillingLedger.__init__`` persists/updates root metadata through the
+    write lock even when merely reopening an existing file. Reports must never
+    mutate accounting state, so consumers build this minimal view over the
+    already-authorized path; all projection methods use ``mutate=False``.
+    """
+    from . import billing
+    led = object.__new__(billing.BillingLedger)
+    led.ledger_path = Path(path)
+    led._lock_path = led.ledger_path.with_suffix(led.ledger_path.suffix + ".lock")
+    led._thread_lock = threading.RLock()
+    led._clock = None
+    led._root_task_id = ""
+    led._budget_mode = billing.BUDGET_MODE_ADVISORY
+    led._max_cost_usd = 0.0
+    led._currency = "USD"
+    led._project_id = ""
+    led._daily_limit_usd = 0.0
+    led._max_reservation_usd = 0.0
+    led._project_limits_usd = {}
+    return led
+
+
+def _safe_ledger_id(value: Any, *, name: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if ("/" in raw or "\\" in raw or "\x00" in raw
+            or raw.startswith(".") or ".." in raw):
+        raise ValueError(f"unsafe {name} identifier")
+    clean = "".join(ch if (ch.isalnum() or ch in "_.-") else "_"
+                    for ch in raw).strip("_")
+    if not clean or clean in (".", ".."):
+        raise ValueError(f"unsafe {name} identifier")
+    return clean
+
+
+def resolve_read_only_ledger(root: Any, *, project_id: str = "",
+                             root_task_id: str = ""):
+    """Authorize and open an existing project ledger without mutating it."""
+    from . import instance_paths, usage_reporting as ur
+    root_path = Path(str(root)).expanduser()
+    if not root_path.exists():
+        raise ur.UsageAuthorizationError(f"workspace root not found: {root}")
+    state_dir = instance_paths.project_state_dir(root_path)
+    billing_dir = state_dir / "billing"
+    if not billing_dir.is_dir():
+        raise ur.UsageAuthorizationError("no authorized billing ledger found")
+    real_dir = billing_dir.resolve()
+    if project_id:
+        try:
+            safe = _safe_ledger_id(project_id, name="project_id")
+        except ValueError as exc:
+            raise ur.UsageAuthorizationError(str(exc)) from exc
+        candidate = real_dir / f"project_{safe}.json"
+    elif root_task_id:
+        try:
+            safe = _safe_ledger_id(root_task_id, name="root_task_id")
+        except ValueError as exc:
+            raise ur.UsageAuthorizationError(str(exc)) from exc
+        candidate = real_dir / f"{safe}.json"
+    else:
+        raise ur.UsageAuthorizationError(
+            "a project_id or root_task_id is required")
+    try:
+        real = candidate.resolve()
+    except OSError as exc:
+        raise ur.UsageAuthorizationError(
+            f"cannot resolve requested ledger: {exc}") from exc
+    if not real.is_relative_to(real_dir):
+        raise ur.UsageAuthorizationError(
+            "ledger resolves outside the authorized project state directory")
+    if not real.is_file():
+        raise ur.UsageAuthorizationError(
+            f"no ledger found for the requested scope: {candidate.name}")
+    return read_only_ledger(real)
 
 
 _CURRENT_SESSION: contextvars.ContextVar[SessionContext | None] = (

@@ -1323,6 +1323,471 @@ def _cmd_index_scope(args, root: Path) -> int:
     return 2
 
 
-__all__ = ['_cmd_prune', '_reset_worktrees', '_reset_reindex', '_cmd_reset', '_cmd_checkpoints', '_cmd_export', '_context_task_paths', '_context_nested_instructions', '_cmd_context', '_cmd_history', '_cmd_checkout', '_cmd_undo', '_recover_root', '_recover_status_text', '_recover_candidate_reason', '_recover_code_reason', '_recover_journal_display', '_cmd_recover_list', '_cmd_recover', '_cmd_index_scope']
+
+# ---------------------------------------------------------------------------
+# WP-9619 read-only usage command
+# ---------------------------------------------------------------------------
+
+_USAGE_SCOPES = ("session", "tree", "project", "campaign", "day")
+_USAGE_BREAKDOWNS = {
+    "session": "by_session", "sessions": "by_session",
+    "root": "by_root", "tree": "by_root",
+    "project": "by_project", "projects": "by_project",
+    "campaign": "by_campaign", "campaigns": "by_campaign",
+    "day": "by_day", "days": "by_day",
+    "model": "by_model", "models": "by_model",
+    "provider": "by_provider", "providers": "by_provider",
+    "upstream": "by_upstream",
+    "role": "by_role", "roles": "by_role",
+    "attempt": "by_attempt", "attempts": "by_attempt",
+}
+
+
+def _usage_text(key: str, fallback: str, **kw) -> str:
+    """Localized usage text with an English fallback (new keys not yet in catalogs)."""
+    text = i18n.t(key, **kw)
+    if text == key:
+        try:
+            return fallback.format(**kw)
+        except Exception:
+            return fallback
+    return text
+
+
+def _usage_money(micro) -> str:
+    from decimal import Decimal
+    if micro is None:
+        return "unknown"
+    d = Decimal(int(micro)) / Decimal(1_000_000)
+    return f"${d:.6f}"
+
+
+def _usage_evidence_label(ev: str) -> str:
+    return {
+        "exact": "confirmed",
+        "defensible_upper_bound": "at least",
+        "estimated": "at least (estimated)",
+        "unknown": "unknown",
+        "legacy_unverified": "legacy/unverified",
+    }.get(str(ev or ""), "unknown")
+
+
+def _usage_amount_source_label(source: str) -> str:
+    return {
+        "calculated_from_reported_usage": "calculated",
+        "provider_reported": "reported",
+        "invoice_matched": "invoice-matched",
+        "pending": "pending",
+        "usage_estimated": "at least (estimated)",
+    }.get(str(source or ""), "unknown")
+
+
+def _usage_mode_label(mode: str) -> str:
+    if str(mode or "") in ("flat_rate_quota", "token_plan", "subscription"):
+        return "flat-rate"
+    if str(mode or "") == "local_gpu":
+        return "local"
+    return "calculated"
+
+
+def _usage_validate_ident(name: str, value: str) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if ("/" in text or "\\" in text or "\x00" in text
+            or text.startswith(".") or ".." in text):
+        raise ValueError(f"unsafe {name} identifier")
+    return text
+
+
+def _usage_authorized_billing_dir(root: Path) -> Path:
+    from .. import instance_paths
+    state_dir = instance_paths.project_state_dir(root)
+    billing_dir = (state_dir / "billing")
+    return billing_dir
+
+
+def _usage_find_ledger(root: Path, *, project_id: str = "",
+                       root_task_id: str = "", field: str = "",
+                       ident: str = ""):
+    from .. import session_ctx, usage_reporting as ur
+    try:
+        return session_ctx.resolve_read_only_ledger(
+            root, project_id=project_id, root_task_id=root_task_id)
+    except ur.UsageAuthorizationError:
+        if not (field and ident):
+            raise
+    billing_dir = _usage_authorized_billing_dir(root)
+    if not billing_dir.is_dir():
+        raise ur.UsageAuthorizationError("no authorized billing ledger found")
+    real_dir = billing_dir.resolve()
+    candidates = []
+    for path in sorted(billing_dir.glob("*.json")):
+        try:
+            real = path.resolve()
+        except OSError:
+            continue
+        if not real.is_relative_to(real_dir):
+            continue
+        try:
+            data = json.loads(real.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        entries = data.get("entries") or []
+        if field == "session_id":
+            if any(isinstance(e, dict) and str(e.get("session_id") or "") == ident
+                   for e in entries):
+                candidates.append((real.stat().st_mtime, real))
+        elif field == "campaign_id":
+            if (str(data.get("campaign_id") or "") == ident
+                    or any(isinstance(e, dict)
+                           and str(e.get("campaign_id") or "") == ident
+                           for e in entries)):
+                candidates.append((real.stat().st_mtime, real))
+        elif field == "root_task_id":
+            if (str(data.get("root_task_id") or "") == ident
+                    or any(isinstance(e, dict)
+                           and str(e.get("root_task_id") or "") == ident
+                           for e in entries)):
+                candidates.append((real.stat().st_mtime, real))
+    if not candidates:
+        raise ur.UsageAuthorizationError(
+            "no authorized ledger found for the requested scope")
+    candidates.sort()
+    return session_ctx.read_only_ledger(candidates[-1][1])
+
+
+def _usage_latest_ledger(root: Path):
+    from .. import usage_reporting as ur
+    billing_dir = _usage_authorized_billing_dir(root)
+    if not billing_dir.is_dir():
+        raise ur.UsageAuthorizationError("no billing ledger found")
+    real_dir = billing_dir.resolve()
+    rows = []
+    for path in billing_dir.glob("*.json"):
+        try:
+            real = path.resolve()
+            if real.is_relative_to(real_dir) and real.is_file():
+                rows.append((real.stat().st_mtime, real))
+        except OSError:
+            continue
+    if not rows:
+        raise ur.UsageAuthorizationError("no billing ledger found")
+    rows.sort()
+    from .. import session_ctx
+    return session_ctx.read_only_ledger(rows[-1][1])
+
+
+def _usage_parse_breakdowns(values) -> list[str]:
+    out: list[str] = []
+    for raw in values or ():
+        for part in str(raw or "").split(","):
+            name = part.strip().lower()
+            if not name:
+                continue
+            if name == "all":
+                for key in _USAGE_BREAKDOWNS.values():
+                    if key not in out:
+                        out.append(key)
+                continue
+            key = _USAGE_BREAKDOWNS.get(name)
+            if key is None:
+                raise ValueError(f"unknown breakdown {part.strip()!r}")
+            if key not in out:
+                out.append(key)
+    return out
+
+
+def _usage_render_human(report: dict, breakdowns: list[str]) -> str:
+    lines: list[str] = []
+    ident = report.get("identity") or {}
+    query = ident.get("query") or {}
+    lines.append(_usage_text(
+        "cli.usage.header",
+        "Usage report [{contract}] revision {revision} scope={scope} "
+        "timezone={tz} freshness={freshness}",
+        contract=report.get("contract", ""),
+        revision=ident.get("ledger_revision"),
+        scope=query.get("scope", ""),
+        tz=ident.get("timezone_reporting", "UTC"),
+        freshness=ident.get("freshness", "")))
+    cov = report.get("coverage") or {}
+    lines.append(_usage_text(
+        "cli.usage.coverage",
+        "Coverage: dispatched={dispatched} complete={complete} "
+        "partial={partial} missing={missing} unattributed={unattributed} "
+        "pre_dispatch_refusals_excluded={excluded}",
+        dispatched=cov.get("dispatched_attempts", 0),
+        complete=cov.get("complete", 0),
+        partial=cov.get("partial", 0),
+        missing=cov.get("missing", 0),
+        unattributed=len((report.get("detail") or {}).get("unattributed") or []),
+        excluded=cov.get("pre_dispatch_refusals_excluded", 0)))
+    summary = report.get("summary") or {}
+    cum = summary.get("cumulative") or {}
+    ctx = summary.get("context") or {}
+    lines.append(
+        f"{_usage_text('cli.usage.context', 'Context occupancy')}: "
+        + ("unknown" if ctx.get("occupancy_tokens") is None
+           else f"{int(ctx.get('occupancy_tokens') or 0):,} "
+                f"[{_usage_evidence_label(ctx.get('occupancy_evidence'))}]"))
+    lines.append(
+        f"{_usage_text('cli.usage.cumulative', 'Cumulative tokens')}: "
+        f"{int(cum.get('prompt_tokens') or 0):,} in / "
+        f"{int(cum.get('completion_tokens') or 0):,} out / "
+        f"{int(cum.get('cached_tokens') or 0):,} cached / "
+        f"{int(cum.get('cache_write_tokens') or 0):,} cache-write "
+        f"[{_usage_evidence_label(cum.get('evidence'))}]")
+    known = summary.get("known_cost") or {}
+    settled = int(known.get("settled_attempts") or 0)
+    known_micro = known.get("amount_micro_usd")
+    if (not settled and int(cov.get("missing") or 0) > 0
+            and not known_micro):
+        cost_text = "unknown (no settled attempts; pending exposure below)"
+    elif known_micro == 0 and not settled:
+        cost_text = "unknown [unknown]"
+    elif known_micro == 0:
+        cost_text = "$0.000000 [confirmed zero]"
+    else:
+        cost_text = _usage_money(known_micro) + " [calculated]"
+    lines.append(f"{_usage_text('cli.usage.cost', 'Known cost')}: {cost_text}")
+    pend = summary.get("pending_maximum_liability") or {}
+    pend_micro = pend.get("amount_micro_usd")
+    lines.append(
+        f"{_usage_text('cli.usage.pending', 'Pending maximum liability')}: "
+        + ("$0.000000 [confirmed zero]" if not pend_micro
+           else f"{_usage_money(pend_micro)} [pending]") )
+    lines.append(
+        f"{_usage_text('cli.usage.flat_rate', 'Flat-rate quota')}: "
+        f"{int((summary.get('flat_rate_quota') or {}).get('calls') or 0)} "
+        "calls [flat-rate]")
+    local = summary.get("local_usage") or {}
+    lines.append(
+        f"{_usage_text('cli.usage.local', 'Local usage')}: "
+        f"{int(local.get('calls') or 0)} calls [local]")
+    prov = summary.get("provisional") or {}
+    lines.append(
+        f"{_usage_text('cli.usage.provisional', 'Provisional')}: "
+        f"{int(prov.get('partial_usage_attempts') or 0)} partial attempt(s) "
+        "[provisional]")
+    lines.append(
+        f"{_usage_text('cli.usage.missing_receipts', 'Missing receipts')}: "
+        f"{int(summary.get('missing_receipts') or 0)}")
+    detail = report.get("detail") or {}
+    corrections = list(detail.get("adjustments") or [])
+    lines.append(_usage_text(
+        "cli.usage.corrections", "Corrections: {count}", count=len(corrections)))
+    headroom = report.get("headroom") or {}
+    if headroom:
+        lines.append(
+            f"{_usage_text('cli.usage.headroom', 'Headroom')}: "
+            f"{headroom.get('status', 'unknown')}"
+            + (f" {_usage_money(headroom.get('amount_micro_usd'))} "
+               f"[{_usage_evidence_label('exact' if headroom.get('guarantee') else 'estimated')}]"
+               if headroom.get("amount_micro_usd") is not None else " [unknown]"))
+    for warning in report.get("warnings") or []:
+        lines.append(f"warning: {warning}")
+    attempts = list(detail.get("attempts") or [])
+    if attempts:
+        lines.append(_usage_text("cli.usage.attempts", "Attempts:"))
+        for row in attempts:
+            row_tokens = row.get("tokens") or {}
+            row_cost = row.get("cost") or {}
+            mode = str(row.get("billing_mode") or "")
+            money_ev = (row.get("money_evidence") or {})
+            source = str(row_cost.get("amount_source")
+                         or money_ev.get("amount_source") or "")
+            if mode in ("flat_rate_quota", "token_plan", "subscription"):
+                cost_desc = "flat-rate"
+            elif mode == "local_gpu":
+                cost_desc = "local"
+            elif row_cost.get("actual_micro_usd") is not None:
+                cost_desc = (f"{_usage_money(row_cost.get('actual_micro_usd'))} "
+                             f"[{_usage_amount_source_label(source)}]")
+            elif row_cost.get("retained_liability_micro_usd"):
+                cost_desc = (f"{_usage_money(row_cost.get('retained_liability_micro_usd'))} "
+                             "[pending]")
+            else:
+                cost_desc = "unknown"
+            lines.append(
+                "  - {eid} attempt={att} root={root} child={child} "
+                "parent={parent} session={session} campaign={campaign} "
+                "role={role} status={status} tokens={pin}/{cout} "
+                "[{tev}] cost={cost} mode={mode}".format(
+                    eid=row.get("entry_id", ""),
+                    att=row.get("attempt_id", ""),
+                    root=row.get("root_task_id", ""),
+                    child=row.get("child_id", ""),
+                    parent=row.get("parent_task_id", ""),
+                    session=row.get("session_id", ""),
+                    campaign=row.get("campaign_id", ""),
+                    role=row.get("role", ""),
+                    status=row.get("status", ""),
+                    pin=int(row_tokens.get("prompt") or 0),
+                    cout=int(row_tokens.get("completion") or 0),
+                    tev=_usage_evidence_label(row.get("token_evidence")),
+                    cost=cost_desc,
+                    mode=_usage_mode_label(mode)))
+    rollups = detail.get("rollups") or {}
+    for key in breakdowns:
+        bucket_map = rollups.get(key) or {}
+        lines.append(f"{key}:")
+        if not bucket_map:
+            lines.append("  (none)")
+            continue
+        for name, row in sorted(bucket_map.items()):
+            lines.append(
+                f"  {name}: attempts={int(row.get('attempts') or 0)} "
+                f"complete={int(row.get('complete') or 0)} "
+                f"partial={int(row.get('partial') or 0)} "
+                f"missing={int(row.get('missing') or 0)} "
+                f"settled={_usage_money(row.get('settled_micro_usd'))} "
+                f"pending={_usage_money(row.get('retained_liability_micro_usd'))}")
+    own = detail.get("own") or {}
+    inc = detail.get("inclusive") or {}
+    lines.append(
+        f"Own: attempts={int(own.get('attempts') or 0)} "
+        f"settled={_usage_money(own.get('settled_micro_usd'))}; "
+        f"Inclusive: attempts={int(inc.get('attempts') or 0)} "
+        f"settled={_usage_money(inc.get('settled_micro_usd'))}")
+    return "\n".join(lines)
+
+
+def _cmd_usage(args) -> int:
+    """`pedacito usage`: read-only evidence report (no config/model/index)."""
+    from .. import usage_reporting as ur
+    raw_paths = getattr(args, "paths", None) or []
+    raw_pos = getattr(args, "root_path", None)
+    raw_root = getattr(args, "root", None)
+    if raw_root:
+        root = Path(str(raw_root)).expanduser().resolve()
+    elif raw_pos:
+        root = Path(str(raw_pos)).expanduser().resolve()
+    elif raw_paths:
+        root = Path(str(raw_paths[0])).expanduser().resolve()
+    else:
+        root = Path.cwd().resolve()
+    if not root.exists() or not root.is_dir():
+        print(_usage_text("cli.usage.error", "usage: project root not found"),
+              file=sys.stderr)
+        return 2
+    legacy = getattr(args, "legacy_receipt", None)
+    if legacy:
+        try:
+            from .. import instance_paths
+            receipts = (instance_paths.project_state_dir(root)
+                        / "receipts").resolve()
+            cand = Path(str(legacy)).expanduser()
+            if not cand.is_absolute():
+                cand = (root / cand)
+            cand = cand.resolve()
+            if not cand.is_relative_to(receipts) or not cand.is_file():
+                raise ur.UsageAuthorizationError(
+                    "legacy receipt path is outside the authorized receipts directory")
+            data = json.loads(cand.read_text(encoding="utf-8"))
+            view = ur.legacy_receipt_view(data)
+        except (ur.UsageReportError, OSError, ValueError) as exc:
+            print(f"usage: {exc}", file=sys.stderr)
+            return 2
+        text = json.dumps(view, indent=2, sort_keys=True, default=str)
+        out_path = getattr(args, "output", None)
+        if out_path:
+            try:
+                Path(str(out_path)).expanduser().write_text(
+                    text + "\n", encoding="utf-8")
+            except OSError as exc:
+                print(f"usage: could not write output: {exc}", file=sys.stderr)
+                return 2
+        else:
+            print(text)
+        return 0
+    try:
+        project_id = _usage_validate_ident(
+            "project", getattr(args, "project_id", ""))
+        session_id = _usage_validate_ident(
+            "session", getattr(args, "session_id", ""))
+        root_task_id = _usage_validate_ident(
+            "tree", getattr(args, "root_task_id", ""))
+        campaign_id = _usage_validate_ident(
+            "campaign", getattr(args, "campaign_id", ""))
+        scope = str(getattr(args, "scope", None) or "").strip().lower()
+        if not scope:
+            if getattr(args, "day", None):
+                scope = "day"
+            elif campaign_id:
+                scope = "campaign"
+            elif project_id:
+                scope = "project"
+            elif root_task_id:
+                scope = "tree"
+            else:
+                scope = "session"
+        if scope not in _USAGE_SCOPES:
+            raise ValueError(f"invalid scope {scope!r}")
+        day = getattr(args, "day", None)
+        if day is not None:
+            day = str(day).strip()
+            if not day:
+                day = None
+        timezone = str(getattr(args, "timezone", None) or "UTC").strip()
+        breakdowns = _usage_parse_breakdowns(
+            getattr(args, "breakdown", None) or [])
+        if project_id:
+            ledger = _usage_find_ledger(root, project_id=project_id)
+        elif root_task_id:
+            ledger = _usage_find_ledger(
+                root, root_task_id=root_task_id,
+                field="root_task_id", ident=root_task_id)
+        elif campaign_id:
+            ledger = _usage_find_ledger(
+                root, root_task_id=campaign_id,
+                field="campaign_id", ident=campaign_id)
+        elif session_id:
+            ledger = _usage_find_ledger(
+                root, root_task_id=session_id,
+                field="session_id", ident=session_id)
+        else:
+            ledger = _usage_latest_ledger(root)
+        query = ur.UsageQuery(
+            project_id=project_id,
+            root_task_id=root_task_id,
+            session_id=session_id,
+            campaign_id=campaign_id,
+            scope=scope,
+            timezone=timezone,
+            day=day,
+            breakdowns=tuple(breakdowns),
+        )
+        report = ur.project_usage(ledger, query)
+        if getattr(args, "csv", False) and getattr(args, "json", False):
+            raise ValueError("--json and --csv are mutually exclusive")
+        if getattr(args, "csv", False):
+            text = ur.export_usage_csv(report)
+        elif getattr(args, "json", False):
+            text = ur.export_usage_json(report)
+        else:
+            text = _usage_render_human(report, breakdowns)
+    except ur.UsageAuthorizationError as exc:
+        print(f"usage: unauthorized: {exc}", file=sys.stderr)
+        return 2
+    except (ur.UsageReportError, ValueError, OSError) as exc:
+        print(f"usage: {exc}", file=sys.stderr)
+        return 2
+    out_path = getattr(args, "output", None)
+    if out_path:
+        try:
+            Path(str(out_path)).expanduser().write_text(
+                text if text.endswith("\n") else text + "\n",
+                encoding="utf-8")
+        except OSError as exc:
+            print(f"usage: could not write output: {exc}", file=sys.stderr)
+            return 2
+    else:
+        print(text, end="" if text.endswith("\n") else "\n")
+    return 0
+
+__all__ = ['_cmd_prune', '_reset_worktrees', '_reset_reindex', '_cmd_reset', '_cmd_checkpoints', '_cmd_export', '_context_task_paths', '_context_nested_instructions', '_cmd_context', '_cmd_history', '_cmd_checkout', '_cmd_undo', '_recover_root', '_recover_status_text', '_recover_candidate_reason', '_recover_code_reason', '_recover_journal_display', '_cmd_recover_list', '_cmd_recover', '_cmd_index_scope', '_cmd_usage']
 
 _common.forward_handlers(globals(), __all__)

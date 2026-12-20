@@ -9,6 +9,7 @@ history a later frame depends on.
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -21,6 +22,7 @@ __all__ = [
     "RpcEvent",
     "RpcError",
     "RpcTimeoutError",
+    "UsageReport",
 ]
 
 
@@ -116,6 +118,76 @@ class AskResult:
             cost=dict(cost) if isinstance(cost, dict) else {},
             raw=dict(raw or data),
         )
+
+
+
+@dataclass(frozen=True)
+class UsageReport(Mapping[str, Any]):
+    """Versioned read-only usage projection returned by the ``usage`` method.
+
+    Behaves as a read-only mapping over the wire report (so ``report["summary"]``
+    works like the dict returned by ``status()``) while also exposing the
+    contract fields as attributes.
+    """
+
+    raw: dict[str, Any] = field(default_factory=dict)
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any] | None) -> "UsageReport":
+        return cls(raw=dict(payload) if isinstance(payload, dict) else {})
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self.raw)
+
+    def __getitem__(self, key: str) -> Any:
+        return self.raw[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.raw)
+
+    def __len__(self) -> int:
+        return len(self.raw)
+
+    @property
+    def contract(self) -> str:
+        return str(self.raw.get("contract") or "")
+
+    @property
+    def schema_version(self) -> int:
+        try:
+            return int(self.raw.get("schema_version") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    @property
+    def identity(self) -> dict[str, Any]:
+        val = self.raw.get("identity")
+        return dict(val) if isinstance(val, dict) else {}
+
+    @property
+    def coverage(self) -> dict[str, Any]:
+        val = self.raw.get("coverage")
+        return dict(val) if isinstance(val, dict) else {}
+
+    @property
+    def summary(self) -> dict[str, Any]:
+        val = self.raw.get("summary")
+        return dict(val) if isinstance(val, dict) else {}
+
+    @property
+    def detail(self) -> dict[str, Any]:
+        val = self.raw.get("detail")
+        return dict(val) if isinstance(val, dict) else {}
+
+    @property
+    def rule_counters(self) -> dict[str, Any]:
+        val = self.raw.get("rule_counters")
+        return dict(val) if isinstance(val, dict) else {}
+
+    @property
+    def headroom(self) -> dict[str, Any]:
+        val = self.raw.get("headroom")
+        return dict(val) if isinstance(val, dict) else {}
 
 
 @dataclass(frozen=True)

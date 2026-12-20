@@ -14,7 +14,9 @@ micro-facts, which the runner passes to dependent packages.
 
 from __future__ import annotations
 
+import json
 import re
+import time
 from pathlib import Path
 from typing import Any, Mapping, Iterable
 
@@ -114,7 +116,7 @@ def _budget(journal: CampaignJournal) -> dict[str, Any]:
     exceeded = bool(
         (led.max_cost is not None and led.cost_usd >= led.max_cost)
         or (time_cap is not None and elapsed >= time_cap))
-    return {
+    out = {
         "tokens_in": int(led.tokens_in),
         "tokens_out": int(led.tokens_out),
         "cached_tokens": int(led.cached_tokens),
@@ -125,6 +127,270 @@ def _budget(journal: CampaignJournal) -> dict[str, Any]:
         "max_minutes": led.max_minutes,
         "elapsed_pct": time_pct,
         "exceeded": exceeded,
+    }
+    try:
+        out["usage"] = campaign_usage_summary(
+            journal.project_root, journal.campaign_id, journal=journal)
+    except Exception:  # noqa: BLE001 - reporting never breaks budget view
+        pass
+    return out
+
+
+def _campaign_ledger_path_report(root: Path | str, campaign_id: str):
+    """Find the authorized durable billing ledger for a campaign, if any."""
+    from . import instance_paths
+    from . import usage_reporting as ur
+    root_path = Path(root).expanduser().resolve()
+    from . import session_ctx as _sctx
+    try:
+        return _sctx.resolve_read_only_ledger(
+            root_path, root_task_id=campaign_id)
+    except ur.UsageAuthorizationError:
+        pass
+    bdir = instance_paths.project_state_dir(root_path) / "billing"
+    if not bdir.is_dir():
+        return None
+    try:
+        real_dir = bdir.resolve()
+    except OSError:
+        return None
+    for path in sorted(bdir.glob("*.json")):
+        try:
+            real = path.resolve()
+        except OSError:
+            continue
+        if not real.is_relative_to(real_dir):
+            continue
+        try:
+            data = json.loads(real.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        entries = data.get("entries") or []
+        if (str(data.get("campaign_id") or "") == campaign_id
+                or any(isinstance(e, dict)
+                       and str(e.get("campaign_id") or "") == campaign_id
+                       for e in entries)):
+            return _sctx.read_only_ledger(real)
+    return None
+
+
+def campaign_usage_report(root: Path | str, campaign_id: Any, *,
+                          journal: CampaignJournal | None = None,
+                          timezone: str = "UTC", day: str | None = None,
+                          scope: str = "tree") -> dict[str, Any]:
+    """Shared-evidence usage report for one campaign.
+
+    When the durable campaign ledger exists it is projected through the frozen
+    ``usage_reporting`` contract (unique attempt rows, lineage coverage,
+    corrections, exact money evidence). Older/cost-only journals without a
+    durable ledger return a clearly marked legacy-incomplete fallback instead
+    of fabricating confirmed zero-cost evidence.
+    """
+    from . import usage_reporting as ur
+    from .campaign_journal import load_campaign_journal
+    if journal is None:
+        try:
+            journal = load_campaign_journal(root, campaign_id)
+        except Exception:
+            journal = None
+    cid = str(getattr(journal, "campaign_id", "") or campaign_id or "")
+    root_path = Path(root).expanduser().resolve()
+    ledger = _campaign_ledger_path_report(root_path, cid)
+    if ledger is not None:
+        query = ur.UsageQuery(
+            campaign_id=cid,
+            root_task_id=cid,
+            scope=("session" if scope in ("tree", "campaign") else scope),
+            timezone=str(timezone or "UTC"),
+            day=day,
+        )
+        try:
+            report = ur.project_usage(ledger, query)
+            wp_records = dict(getattr(journal, "wp_records", {}) or {}) if journal else {}
+            done_wps = sum(
+                1 for rec in wp_records.values()
+                if str((rec or {}).get("status") or "") not in ("pending", ""))
+            legacy_cost = float(getattr(journal.ledger, "cost_usd", 0.0) or 0.0) \
+                if journal is not None else 0.0
+            attempts = (report.get("detail") or {}).get("attempts") or []
+            if not attempts and (done_wps > 0 or legacy_cost > 0.0):
+                fallback_error = ("durable campaign ledger has no captured "
+                                  "attempt rows for recorded work-package spend")
+            else:
+                report["evidence_source"] = "durable-ledger"
+                cov = report.get("coverage") or {}
+                report["complete"] = not bool(
+                    cov.get("missing") or cov.get("partial"))
+                if done_wps:
+                    report["journal_dispatched_wps"] = done_wps
+                if legacy_cost > 0.0 and not attempts:
+                    report["complete"] = False
+                return report
+        except Exception as exc:  # noqa: BLE001 - fall back conservatively
+            fallback_error = f"{type(exc).__name__}: {exc}"
+    else:
+        fallback_error = ""
+    # Legacy journal fallback: explicitly incomplete, never confirmed.
+    led = journal.ledger if journal is not None else None
+    tokens_in = int(getattr(led, "tokens_in", 0) or 0)
+    tokens_out = int(getattr(led, "tokens_out", 0) or 0)
+    cached = int(getattr(led, "cached_tokens", 0) or 0)
+    cost_usd = float(getattr(led, "cost_usd", 0.0) or 0.0)
+    micro = int(round(cost_usd * 1_000_000)) if cost_usd else 0
+    wp_records = dict(getattr(journal, "wp_records", {}) or {}) if journal else {}
+    dispatched = sum(
+        1 for rec in wp_records.values()
+        if str((rec or {}).get("status") or "") not in ("pending", ""))
+    missing = dispatched
+    return {
+        "schema_version": ur.SCHEMA_VERSION,
+        "contract": ur.CONTRACT,
+        "generated_at": time.time(),
+        "evidence_source": "legacy_journal_incomplete",
+        "complete": False,
+        "identity": {
+            "ledger_revision": None,
+            "as_of": time.time(),
+            "last_sync": time.time(),
+            "freshness": "legacy_incomplete",
+            "query": {"campaign_id": cid, "root_task_id": cid,
+                      "scope": scope, "timezone": timezone, "day": day},
+            "timezone_reporting": timezone,
+            "enforcement_timezone": "UTC",
+        },
+        "coverage": {
+            "dispatched_attempts": dispatched,
+            "complete": 0,
+            "partial": 0,
+            "missing": missing,
+            "unattributed": 0,
+            "pre_dispatch_refusals_excluded": 0,
+        },
+        "summary": {
+            "context": {"occupancy_tokens": None,
+                        "occupancy_evidence": "unknown",
+                        "source": "unavailable", "capacity_tokens": None},
+            "cumulative": {
+                "prompt_tokens": tokens_in,
+                "completion_tokens": tokens_out,
+                "total_tokens": tokens_in + tokens_out,
+                "cached_tokens": cached,
+                "cache_write_tokens": 0,
+                "evidence": "legacy_unverified",
+            },
+            "known_cost": {
+                "amount_usd": cost_usd,
+                "amount_micro_usd": micro if cost_usd else None,
+                "currency": "USD",
+                "source": "legacy_journal_unverified",
+                "settled_attempts": 0,
+            },
+            "pending_maximum_liability": {
+                "amount_usd": None,
+                "amount_micro_usd": None,
+                "note": "legacy journal has no per-attempt receipt rows",
+            },
+            "missing_receipts": missing,
+            "protected_allocations": {},
+            "flat_rate_quota": {"calls": 0, "tokens": 0},
+            "local_usage": {"calls": 0, "seconds": None},
+            "provisional": {"partial_usage_attempts": 0},
+            "last_update": time.time(),
+            "as_of": time.time(),
+        },
+        "detail": {
+            "attempts": [],
+            "adjustments": [],
+            "rollups": {},
+            "own": {"attempts": 0, "settled_micro_usd": 0},
+            "inclusive": {"attempts": 0, "settled_micro_usd": 0},
+            "unattributed": [],
+            "lineage": {
+                "root_task_id": cid,
+                "descendant_children": sorted(wp_records),
+                "grandchildren": [], "cycles": [], "orphans": [],
+                "unavailable_evidence": sorted(wp_records),
+            },
+            "legacy_wp_count": len(wp_records),
+        },
+        "rule_counters": {
+            "schema": "wp9619.rule-counters.v1",
+            "revision": None,
+            "counters": {
+                "assembled_next_request_input_tokens": {
+                    "value": None, "unit": "tokens",
+                    "evidence": "legacy_unverified",
+                    "applicability": "wp-9621 context cutover routing",
+                    "blocking_reasons": ["legacy_incomplete"],
+                },
+                "cumulative_session_tokens": {
+                    "value": tokens_in + tokens_out, "unit": "tokens",
+                    "evidence": "legacy_unverified",
+                    "applicability": "reporting and budget visibility",
+                    "blocking_reasons": ["legacy_incomplete"],
+                },
+                "cumulative_settled_spend": {
+                    "value_micro_usd": None, "value_usd": None,
+                    "unit": "micro_usd", "evidence": "legacy_unverified",
+                    "applicability": "spend-boundary rule evaluation",
+                    "blocking_reasons": ["legacy_incomplete"],
+                },
+            },
+            "display_note": "legacy fallback is incomplete; never use for "
+                            "rule eligibility or confirmed-zero claims",
+        },
+        "headroom": {
+            "status": "unavailable",
+            "amount_usd": None,
+            "amount_micro_usd": None,
+            "guarantee": False,
+            "reason": fallback_error or "no durable campaign ledger",
+            "warnings": [],
+        },
+        "statement_comparison": None,
+        "warnings": [
+            "legacy campaign journal ledger is incomplete; no durable "
+            "per-attempt rows are available"
+            + (f" ({fallback_error})" if fallback_error else "")
+        ],
+    }
+
+
+def campaign_usage_summary(root: Path | str, campaign_id: Any, *,
+                           journal: CampaignJournal | None = None) -> dict[str, Any]:
+    """Compact shared-evidence block for status/handoff/cockpit surfaces."""
+    report = campaign_usage_report(root, campaign_id, journal=journal)
+    detail = report.get("detail") or {}
+    summary = report.get("summary") or {}
+    adjustments = list(detail.get("adjustments") or [])
+    coverage = dict(report.get("coverage") or {})
+    return {
+        "contract": report.get("contract"),
+        "schema_version": report.get("schema_version"),
+        "evidence_source": report.get("evidence_source"),
+        "complete": bool(report.get("complete")),
+        "legacy_incomplete": report.get("evidence_source") != "durable-ledger",
+        "ledger_revision": (report.get("identity") or {}).get("ledger_revision"),
+        "freshness": (report.get("identity") or {}).get("freshness"),
+        "coverage": coverage,
+        "own": dict(detail.get("own") or {}),
+        "inclusive": dict(detail.get("inclusive") or {}),
+        "unattributed": list(detail.get("unattributed") or []),
+        "corrections": len(adjustments),
+        "unique_attempt_rows": len(detail.get("attempts") or []),
+        "money_evidence": {
+            "known_cost": summary.get("known_cost"),
+            "pending_maximum_liability": summary.get(
+                "pending_maximum_liability"),
+            "missing_receipts": summary.get("missing_receipts"),
+            "flat_rate_quota": summary.get("flat_rate_quota"),
+            "local_usage": summary.get("local_usage"),
+        },
+        "rule_counters": report.get("rule_counters"),
+        "headroom": report.get("headroom"),
+        "warnings": list(report.get("warnings") or []),
     }
 
 
@@ -549,6 +815,11 @@ def list_payload(root: Path | str) -> dict[str, Any]:
                 counts[status] = counts.get(status, 0) + 1
             item["wp_counts"] = counts
             try:
+                item["usage"] = campaign_usage_summary(
+                    root, journal.campaign_id, journal=journal)
+            except Exception:  # noqa: BLE001 - listing never crashes
+                pass
+            try:
                 verdict = campaign_verdict_payload(
                     root, entry["campaign_id"], journal=journal)
                 verdict_summary: dict[str, Any] = {
@@ -612,6 +883,8 @@ def detail_payload(root: Path | str, campaign_id: Any, *,
             "resume_reason": journal.ledger.resume_reason,
             "takeover_wp_id": journal.takeover_wp_id,
             "journal_path": str(journal.path),
+            "usage": campaign_usage_summary(
+                root, journal.campaign_id, journal=journal),
         },
         "budget": _budget(journal),
         "work_packages": rows,
@@ -1297,6 +1570,7 @@ __all__ = [
     "pause_campaign", "plan_campaign_action", "reassign_campaign",
     "restore_campaign_checkpoint", "resume_campaign", "run_campaign",
     "steer_campaign", "takeover_campaign", "validate_run_campaign",
+    "campaign_usage_report", "campaign_usage_summary",
 ]
 
 

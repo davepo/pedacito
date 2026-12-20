@@ -144,8 +144,10 @@ class _BudgetScope:
             except (TypeError, ValueError):
                 max_cost = 0.0
             try:
+                env_root = str(
+                    os.environ.get("PEDACITO_USAGE_ROOT_TASK_ID", "") or "").strip()
                 self.ledger = billing.create_task_ledger(
-                    None,
+                    env_root or None,
                     strict=strict,
                     max_cost_usd=max_cost,
                     workspace_root=self.root,
@@ -164,6 +166,33 @@ class _BudgetScope:
             pass
         self.root_task_id = str(
             getattr(self.ledger, "root_task_id", "") or "")
+        if self.ledger is not None:
+            try:
+                from .. import session_ctx as _sctx
+                _sctx.bind_usage_ledger(
+                    self.cfg, self.ledger,
+                    root_task_id=str(os.environ.get(
+                        "PEDACITO_USAGE_ROOT_TASK_ID", "") or self.root_task_id),
+                    session_id=str(os.environ.get(
+                        "PEDACITO_USAGE_SESSION_ID", "")
+                        or getattr(self.cfg, "_session_id", "") or ""),
+                    parent_task_id=str(getattr(self.cfg, "_parent_task_id", "") or ""),
+                    campaign_id=str(os.environ.get(
+                        "PEDACITO_USAGE_CAMPAIGN_ID", "")
+                        or getattr(self.cfg, "_campaign_id", "") or ""),
+                    actor=str(os.environ.get(
+                        "PEDACITO_USAGE_ACTOR", "") or self.label or "run"),
+                    role=str(os.environ.get(
+                        "PEDACITO_USAGE_ROLE", "") or "coordinator"),
+                    scheduled_task_id=str(os.environ.get(
+                        "PEDACITO_USAGE_SCHEDULED_TASK_ID", "")
+                        or getattr(self.cfg, "_scheduled_task_id", "") or ""),
+                    retry_of=str(getattr(self.cfg, "_retry_of", "") or ""),
+                    attempt_index=int(getattr(self.cfg, "_attempt_id", 1) or 1),
+                    model_version=str(getattr(self.cfg, "model_version", "") or ""),
+                )
+            except Exception:
+                pass
         explicit = getattr(self.args, "receipt", None)
         if explicit:
             rp = Path(str(explicit)).expanduser()
@@ -307,6 +336,34 @@ class _BudgetScope:
                     local_seconds=float(totals.get("local_gpu_seconds") or 0.0),
                     electricity=float(totals.get("electricity_usd_est") or 0.0),
                 ), file=sys.stderr)
+            if receipt:
+                try:
+                    from .. import usage_reporting as _ur
+                    if self.ledger is not None:
+                        rep = _ur.project_usage(
+                            self.ledger, _ur.UsageQuery(scope="project"))
+                        cost = (rep.get("summary") or {}).get("known_cost") or {}
+                        micro = cost.get("amount_micro_usd")
+                        cov = rep.get("coverage") or {}
+                        from decimal import Decimal as _D
+                        if micro is None or (not cost.get("settled_attempts")
+                                             and not (cost.get("amount_usd"))):
+                            cost_txt = "unknown"
+                        else:
+                            cost_txt = (f"${_D(int(micro))/_D(1_000_000):.6f}"
+                                        f" [calculated]")
+                        label = ("unknown" if int(cov.get("missing") or 0)
+                                 else "confirmed")
+                        print(
+                            "Usage evidence: known cost " + cost_txt
+                            + f", dispatched={int(cov.get('dispatched_attempts') or 0)}"
+                            + f", complete={int(cov.get('complete') or 0)}"
+                            + f", partial={int(cov.get('partial') or 0)}"
+                            + f", missing={int(cov.get('missing') or 0)}"
+                            + f", coverage={label}",
+                            file=sys.stderr)
+                except Exception:
+                    pass
             if receipt_ok and not self._export_failed:
                 print(i18n.t("cli.budget.receipt",
                              path=str(self.receipt_path)), file=sys.stderr)
@@ -427,6 +484,34 @@ def _attach_budget_json_fields(payload: dict, scope, cfg=None,
                 + str(meta.get("receipt_export_error")
                       or scope._export_error
                       or "could not write the requested receipt"))
+    try:
+        from .. import usage_reporting as _ur
+        if scope.ledger is not None:
+            rep = _ur.project_usage(scope.ledger,
+                                    _ur.UsageQuery(scope="project"))
+            payload["usage_evidence"] = {
+                "contract": rep.get("contract"),
+                "schema_version": rep.get("schema_version"),
+                "identity": {
+                    "ledger_revision": (rep.get("identity") or {}).get(
+                        "ledger_revision"),
+                    "freshness": (rep.get("identity") or {}).get("freshness"),
+                },
+                "coverage": dict(rep.get("coverage") or {}),
+                "summary": {
+                    "known_cost": (rep.get("summary") or {}).get("known_cost"),
+                    "pending_maximum_liability": (
+                        rep.get("summary") or {}).get(
+                            "pending_maximum_liability"),
+                    "cumulative": (rep.get("summary") or {}).get("cumulative"),
+                    "missing_receipts": (rep.get("summary") or {}).get(
+                        "missing_receipts"),
+                },
+                "rule_counters": rep.get("rule_counters"),
+                "headroom": rep.get("headroom"),
+            }
+    except Exception:
+        pass
     return payload
 
 
@@ -932,6 +1017,15 @@ def _chat_command(line: str, args, cfg, ref) -> bool:
                   + (f"  {row['cache_write_tokens']:>8,} written"
                      if row.get("cache_write_tokens") else ""),
                   file=sys.stderr)
+        sstats = getattr(c, "stats", {}) or {}
+        if sstats.get("usage_missing_calls"):
+            print(f"    evidence: {sstats['usage_missing_calls']} call(s) "
+                  "missing usage — cost unknown", file=sys.stderr)
+        if sstats.get("usage_partial_calls"):
+            print(f"    evidence: {sstats['usage_partial_calls']} call(s) "
+                  "partial usage — provisional / at least", file=sys.stderr)
+        if sstats.get("usage_complete_calls") and not sstats.get("cost"):
+            print("    evidence: $0.0000 confirmed zero", file=sys.stderr)
         return True
 
     if cmd == "memory":
