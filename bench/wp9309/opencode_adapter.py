@@ -7,7 +7,9 @@ the external OpenCode comparator arm:
 
 * strict environment allowlist — personal ``OPENCODE_*``/``OPENCHAMBER_*``
   variables, proxies and provider credentials never survive into an attempt;
-  ``HOME``/XDG are forced onto per-attempt disposable directories;
+  ``HOME``/XDG are forced onto per-attempt disposable directories (the
+  offline ``--version`` probe likewise runs against a fresh disposable
+  writable HOME/XDG tree, WP-9309 G6c-prep repair);
 * an explicitly isolated OpenCode config bound to the exact loopback
   Lemonade endpoint/model, external providers disabled, no hosted fallback;
 * workspace-only tool/permission scope;
@@ -30,8 +32,10 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -91,18 +95,42 @@ def _is_loopback(host: str) -> bool:
 
 
 def probe_binary_version(binary_path: str, *, timeout_s: float = 10.0) -> str:
-    """Offline ``--version`` probe in a minimal isolated env; never inference."""
-    env = {"PATH": os.environ.get("PATH", ""), "HOME": "/nonexistent-wp9309",
-           "NO_COLOR": "1"}
+    """Offline ``--version`` probe in a minimal isolated env; never inference.
+
+    WP-9309 G6c-prep repair A: the probe used to force the unwritable
+    ``HOME=/nonexistent-wp9309``; the real OpenCode v2.5.1 CLI creates
+    ``$HOME/.local/share/opencode/log`` at startup and exits 1 with
+    PermissionDenied, so a real binary could never pass profile validation
+    and the external comparator arm was never scheduled. The probe now runs
+    the binary against a fresh disposable WRITABLE HOME/XDG tree (created
+    per probe, removed afterwards) with a minimal sanitized environment —
+    ``PATH`` + ``NO_COLOR`` + the five disposable dirs only, so no personal
+    HOME/XDG, no proxy/credential state and no network can leak in. Missing/
+    non-executable/timed-out binaries still fail closed to "" (the caller
+    treats a probe lacking the required version as a validation problem).
+    """
+    env = {"PATH": os.environ.get("PATH", ""), "NO_COLOR": "1"}
+    root = tempfile.mkdtemp(prefix="wp9309-opencode-probe-")
     try:
-        proc = subprocess.run(
-            [str(binary_path), "--version"], capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=timeout_s,
-            stdin=subprocess.DEVNULL, env=env, start_new_session=True)
-    except (OSError, subprocess.SubprocessError):
-        return ""
-    text = (proc.stdout or proc.stderr or "").strip()
-    return text.splitlines()[0][:160] if text else ""
+        for key, var in (("home", "HOME"),
+                         ("config", "XDG_CONFIG_HOME"),
+                         ("state", "XDG_STATE_HOME"),
+                         ("data", "XDG_DATA_HOME"),
+                         ("cache", "XDG_CACHE_HOME")):
+            path = os.path.join(root, key)
+            os.makedirs(path, exist_ok=True)
+            env[var] = path
+        try:
+            proc = subprocess.run(
+                [str(binary_path), "--version"], capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=timeout_s,
+                stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        text = (proc.stdout or proc.stderr or "").strip()
+        return text.splitlines()[0][:160] if text else ""
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def isolated_config_document(*, base_url: str, model: str,

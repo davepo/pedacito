@@ -191,7 +191,7 @@ ARM_ENV_OPTIONAL_KEYS = ("adapter", "python", "venv", "home", "config",
                          "wheel_path", "expected_version", "profile",
                          "binary_path")
 
-RUNNER_VERSION = "wp9309-g6c-4"
+RUNNER_VERSION = "wp9309-g6c-5"
 # WP9309-D01/D02: the runner file identity is recorded in the manifest so final
 # evidence names the exact runner binary that produced it.
 RUNNER_FILE_SHA256 = hashlib.sha256(
@@ -1251,6 +1251,32 @@ def bwrap_smoke() -> dict:
     return result
 
 
+# WP-9309 G6c-prep repair B: post-run honesty residuals. These two items are
+# deliberately NOT final-gate blockers: first-useful precision is tracked per
+# row/scorecard (exact/bounded/approximate/unobserved mix) and the LH7
+# human-intent review happens AFTER the measured attempts
+# (validate_human_review_document + report --human-review). Unconditionally
+# blocking the final freeze on them made the final-frozen-candidate freeze
+# circularly impossible. The gate returns them as explicit NON-BLOCKING
+# residuals (gate['residuals'] -> preflight final_qualification / freeze
+# inventory) so freeze can PASS once the real inputs are complete, while
+# report/scorecard keep marking pending human review as pending/unverified
+# and the precision mix honestly — a freeze PASS never claims either item
+# resolved.
+GATE_RESIDUAL_FIRST_USEFUL_PRECISION = (
+    "product gap: first-useful precision is "
+    "product-telemetry dependent — comparator arms and any "
+    "row without pedacito.actions.v1 telemetry (old rows, LH7 "
+    "bench path) provide no product action log, so their "
+    "first-useful stays bounded/approximate; adapter "
+    "timestamps are required for comparator precision")
+GATE_RESIDUAL_LH7_HUMAN_REVIEW = (
+    "LH7 human-intent review pending: verified LH7 metrics stay "
+    "blocked until independent resolution evidence is imported")
+GATE_RESIDUALS = (GATE_RESIDUAL_FIRST_USEFUL_PRECISION,
+                  GATE_RESIDUAL_LH7_HUMAN_REVIEW)
+
+
 def final_readiness_gate(*, config: dict | None = None, candidate: dict,
                          wheels: dict | None = None, models: dict | None,
                          server: dict | None, arms: dict | None,
@@ -1262,10 +1288,21 @@ def final_readiness_gate(*, config: dict | None = None, candidate: dict,
 
     This gate is deliberately separate from the tooling preflight verdict: a
     passing tooling preflight never certifies qualification. The final phase
-    fails closed on every missing input below. The two product-code gaps and
-    the pending LH7 human review keep the gate BLOCKED until separate product
-    work and independent review evidence exist — an offline repair cannot
-    certify them.
+    fails closed on every missing REAL input below: candidate wheel identity/
+    import isolation, hashed weights for the scheduled tiers, frozen server
+    metadata, verified baseline environments, a verified external comparator
+    and the bwrap enforcement proof.
+
+    WP-9309 G6c-prep repair B: the first-useful precision gap and the pending
+    LH7 human-intent review are POST-RUN items — the precision mix is tracked
+    per row/scorecard and the human-intent review is resolved after the
+    measured attempts via independently validated evidence
+    (validate_human_review_document + report --human-review). They are
+    therefore NOT blocking missing inputs (blocking them made the final
+    freeze circularly impossible) but are returned as explicit non-blocking
+    residuals in ``gate['residuals']``; report/scorecard keep marking them
+    honestly, so a final freeze PASS never claims verified LH7 metrics or
+    exact full-matrix first-useful precision.
     """
     missing: list[str] = []
     flags = list((candidate or {}).get("missing_flags") or [])
@@ -1330,20 +1367,25 @@ def final_readiness_gate(*, config: dict | None = None, candidate: dict,
     #     measured as comparators. The bench's OWN bwrap enforcement for the
     #     LH7 external holdout checks it controls is separate and still fails
     #     closed above when unproven.
-    # The remaining product gap is the telemetry-coverage residual below.
-    missing.append("product gap: first-useful precision is "
-                   "product-telemetry dependent — comparator arms and any "
-                   "row without pedacito.actions.v1 telemetry (old rows, LH7 "
-                   "bench path) provide no product action log, so their "
-                   "first-useful stays bounded/approximate; adapter "
-                   "timestamps are required for comparator precision")
-    missing.append("LH7 human-intent review pending: verified LH7 metrics stay "
-                   "blocked until independent resolution evidence is imported")
+    # WP-9309 G6c-prep repair B: the first-useful precision gap and the
+    # pending LH7 human-intent review are NOT blocking missing inputs here —
+    # both are post-run items (per-row/scorecard precision mix; independent
+    # human-review evidence imported after the measured attempts via
+    # validate_human_review_document + report --human-review). Blocking the
+    # freeze on them was circularly impossible. They are returned as
+    # explicit non-blocking residuals (GATE_RESIDUALS) so the final freeze can
+    # PASS once the real inputs above are complete, while report/scorecard
+    # keep marking them honestly (never weakened). The baseline-wheel
+    # confinement residual (pre-WP-9629 wheels measured unconfined as
+    # comparators) stays documented in docs/WP9309_LOCAL_BENCHMARKS.md §7.
     return {
         "status": "BLOCKED" if missing else "PASS",
         "missing": missing,
+        "residuals": list(GATE_RESIDUALS),
         "note": "tooling preflight is not qualification; the final phase fails "
-                "closed on every entry above",
+                "closed on every entry above. Residuals are non-blocking "
+                "post-run items tracked per row/scorecard and by report "
+                "--human-review; a freeze PASS never claims them resolved",
     }
 
 
@@ -2231,6 +2273,7 @@ def cmd_freeze(args) -> int:
     # WP9309-D02/D05/D16: final-phase fail-closed gate on top of the manifest
     # validation (candidate wheel/weights/server metadata/baseline/comparator/
     # bwrap enforcement).
+    gate_residuals: list[str] = []
     if phase == FINAL_PHASE:
         gate = final_readiness_gate(
             config=config, candidate=candidate, wheels=wheels, models=models,
@@ -2245,6 +2288,15 @@ def cmd_freeze(args) -> int:
                 print(f"freeze error: final gate BLOCKED — {entry}",
                       file=sys.stderr)
             return 2
+        # WP-9309 G6c-prep repair B: record the NON-BLOCKING residuals in the
+        # freeze evidence. The frozen manifest schema carries no residuals
+        # field (validate_frozen_manifest hashes every manifest key), so the
+        # residuals land in the freeze inventory and the preflight report
+        # (final_qualification.residuals); the gate itself still failed closed
+        # on every real missing input above.
+        gate_residuals = list(gate.get("residuals") or [])
+        for entry in gate_residuals:
+            print(f"freeze: non-blocking residual — {entry}")
     if errors:
         for err in errors:
             print(f"freeze error: {err}", file=sys.stderr)
@@ -2259,6 +2311,9 @@ def cmd_freeze(args) -> int:
         "models": models, "comparators": comparators,
         "comparator_verification": comparator_verification,
         "environment_specs": environment_specs,
+        # WP-9309 G6c-prep repair B: non-blocking final-gate residuals
+        # (empty outside the final phase / when the gate did not run).
+        "final_gate_residuals": gate_residuals,
         "inference_performed": False,
     })
     atomic_write_json(out / "comparator-probes.json", comparators)
@@ -5155,7 +5210,8 @@ def cmd_preflight(args) -> int:
           f"inference_performed=False")
     print(f"preflight: final_qualification="
           f"{final_gate.get('status', 'BLOCKED')} "
-          f"({len(final_gate.get('missing', []))} required inputs missing) — "
+          f"({len(final_gate.get('missing', []))} required inputs missing, "
+          f"{len(final_gate.get('residuals', []))} non-blocking residuals) — "
           f"tooling preflight is not qualification")
     for check in report["checks"]:
         if check["status"] != "PASS":
