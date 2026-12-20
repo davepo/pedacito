@@ -25,6 +25,40 @@ _EMPTY_GIT_STATE = {"branch": "", "dirty": [], "untracked": [], "conflicts": []}
 _ANSI_SGR_RE = re.compile(r"\x1b\[([0-9;]*)m")
 _ANSI_TOKEN_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _USAGE_CACHE_TTL_S = 1.5
+_USAGE_EVIDENCE_KEYS = {
+    "unknown": "unknown",
+    "missing": "unknown",
+    "unavailable": "unknown",
+    "exact": "confirmed",
+    "confirmed": "confirmed",
+    "defensible_upper_bound": "at_least",
+    "at_least": "at_least",
+    "estimated": "provisional",
+    "partial": "provisional",
+    "provisional": "provisional",
+    "usage_estimated": "provisional",
+    "pending": "pending",
+    "calculated": "calculated",
+    "calculated_from_reported_usage": "calculated",
+    "reported": "reported",
+    "provider_reported": "reported",
+    "provider_corrected": "provider_corrected",
+    "provider-corrected": "provider_corrected",
+    "invoice_matched": "invoice_matched",
+    "invoice-matched": "invoice_matched",
+    "flat_rate": "flat_rate",
+    "flat-rate": "flat_rate",
+    "token_plan": "flat_rate",
+    "subscription": "flat_rate",
+    "flat_rate_quota": "flat_rate",
+    "local": "local",
+    "local_gpu": "local",
+    "confirmed_zero": "confirmed_zero",
+    "confirmed zero": "confirmed_zero",
+    "legacy_unverified": "legacy_unverified",
+    "legacy_journal_unverified": "legacy_unverified",
+    "legacy/unverified": "legacy_unverified",
+}
 
 
 def _split_clusters(text: str) -> list[tuple[str, int, int, int]]:
@@ -301,29 +335,25 @@ class RenderMixin:
         return value
 
     def _usage_label(self, value: str) -> str:
-        key = str(value or "unknown")
+        """Translate a canonical evidence key, never its localized display text."""
+        raw = str(value or "unknown").strip().lower()
+        key = _USAGE_EVIDENCE_KEYS.get(raw, "unknown")
         fallbacks = {
-            "exact": "confirmed",
-            "defensible_upper_bound": "at least",
-            "estimated": "at least (estimated)",
             "unknown": "unknown",
-            "legacy_unverified": "legacy/unverified",
-            "calculated_from_reported_usage": "calculated",
-            "provider_reported": "reported",
-            "invoice_matched": "invoice-matched",
-            "pending": "pending",
-            "usage_estimated": "at least (estimated)",
+            "at_least": "at least",
             "provisional": "provisional",
-            "flat-rate": "flat-rate",
-            "local": "local",
-            "confirmed_zero": "confirmed zero",
+            "pending": "pending",
             "calculated": "calculated",
             "reported": "reported",
-            "invoice-matched": "invoice-matched",
+            "provider_corrected": "provider-corrected",
+            "invoice_matched": "invoice-matched",
+            "flat_rate": "flat-rate",
+            "local": "local",
+            "confirmed_zero": "confirmed zero",
             "confirmed": "confirmed",
+            "legacy_unverified": "legacy/unverified",
         }
-        return self._usage_text(
-            f"label.{key}", fallbacks.get(key, fallbacks["unknown"]))
+        return self._tt(f"usage.evidence.{key}", fallbacks[key])
 
     def _usage_money(self, micro) -> str:
         if micro is None:
@@ -521,26 +551,32 @@ class RenderMixin:
             return self._usage_label("unknown")
         try:
             amount = int(micro)
+            settled = int(known.get("settled_attempts") or 0)
+            complete = int(coverage.get("complete") or 0)
+            missing = int(coverage.get("missing") or 0)
+            partial = int(coverage.get("partial") or 0)
+            summary_missing = int(summary.get("missing_receipts") or 0)
         except (TypeError, ValueError, OverflowError):
             return self._usage_label("unknown")
-        settled = known.get("settled_attempts")
-        if amount == 0:
-            # Zero is confirmable only with complete settled evidence
-            # (including an explicit provider zero), never merely because a
-            # total defaulted or another attempt is missing its receipt.
-            incomplete = bool(summary.get("missing_receipts")
-                              or coverage.get("partial") or coverage.get("missing"))
-            try:
-                confirmed = (not incomplete and settled is not None
-                             and int(settled) > 0)
-            except (TypeError, ValueError, OverflowError):
-                confirmed = False
-            if not confirmed:
-                return self._usage_label("unknown")
-            return f"{self._usage_money(0)} [{self._usage_label('confirmed_zero')}]"
+        if min(settled, complete, missing, partial, summary_missing) < 0:
+            return self._usage_label("unknown")
         source = str(known.get("amount_source")
                      or known.get("source") or "unknown")
-        return f"{self._usage_money(amount)} [{self._usage_label(source)}]"
+        source_label = self._usage_label(source)
+        incomplete = missing > 0 or partial > 0 or summary_missing > 0
+        if incomplete:
+            if amount == 0 and settled == 0:
+                return self._usage_label("unknown")
+            return (f"{self._usage_label('at_least')} "
+                    f"{self._usage_money(amount)} [{source_label}]")
+        if amount == 0:
+            if settled == 0:
+                return self._usage_label("unknown")
+            if complete == 0:
+                return (f"{self._usage_label('at_least')} "
+                        f"{self._usage_money(0)} [{source_label}]")
+            return f"{self._usage_money(0)} [{self._usage_label('confirmed_zero')}]"
+        return f"{self._usage_money(amount)} [{source_label}]"
 
     def _usage_evidence_fields(self, report: dict | None,
                                error: str = "") -> dict:

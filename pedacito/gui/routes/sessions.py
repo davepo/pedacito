@@ -882,17 +882,26 @@ def _usage_authorized_sessions(root, sid: str) -> set[str]:
 
 def _usage_local_report(sid: str, query) -> tuple[int, dict]:
     """Authorize a SessionStore session, then project its own ledger rows."""
-    from .. import instance_paths, usage_reporting as ur
+    from .. import instance_paths, session_store, usage_reporting as ur
     root = _project_root()
     if root is None:
         return 400, {"ok": False, "detail": "Open a project first."}
     scope = _q1(query, "scope", "session").strip().lower() or "session"
+    if scope in ("project", "campaign"):
+        return 403, {"ok": False,
+                     "detail": f"{scope} scope is not authorized for this session"}
     if scope not in ("session", "tree"):
         return 400, {"ok": False, "detail": "scope must be session or tree"}
     timezone = _q1(query, "timezone", "UTC") or "UTC"
     tree = _q1(query, "tree", "").strip()
     try:
         authorized = _usage_authorized_sessions(root, sid)
+        with session_store.SessionStore(root, read_only=True) as store:
+            store_session_ids = {
+                str(rec.session_id)
+                for rec in store.list_sessions(limit=10000, include_archived=True)
+            }
+        foreign_store_ids = store_session_ids - authorized
         billing_dir = (instance_paths.project_state_dir(root) / "billing").resolve()
         if not billing_dir.is_dir():
             return 404, {"ok": False, "detail": "no authorized usage ledger"}
@@ -915,20 +924,74 @@ def _usage_local_report(sid: str, query) -> tuple[int, dict]:
                                     str(e.get("root_task_id") or ""))
                             for e in entries))
             if owned:
-                # project_usage() takes summary totals from the whole ledger.
-                # Refuse a shared/foreign ledger rather than leaking another
-                # session's totals alongside scope-filtered attempt rows.
-                safe = True
-                for entry in entries:
-                    direct = str(entry.get("session_id")
-                                 or entry.get("child_id") or "")
-                    entry_root = str(entry.get("root_task_id") or root_id)
-                    if scope == "session":
-                        safe = safe and direct == sid
-                    else:
-                        safe = (safe and (not direct or direct in authorized)
-                                and entry_root in (root_id, sid))
-                if not safe:
+                # SessionStore contains GUI threads, not SessionContext
+                # subagents.  Authorize the latter only through durable
+                # root/parent/retry lineage rooted at an authorized thread.
+                # The fixed point also covers grandchildren and retries.
+                active_entry = next((entry for entry in entries if sid in {
+                    str(entry.get("session_id") or ""),
+                    str(entry.get("child_id") or ""),
+                }), None)
+                active_project = str(
+                    data.get("project_id")
+                    or (active_entry or {}).get("project_id") or "")
+                active_campaign = str(
+                    data.get("campaign_id")
+                    or (active_entry or {}).get("campaign_id") or "")
+                lineage_nodes = set(authorized) | {sid}
+                lineage_roots: set[str] = set()
+                authorized_entries: set[int] = set()
+                changed = True
+                while changed:
+                    changed = False
+                    for index, entry in enumerate(entries):
+                        direct = {
+                            str(entry.get(key) or "")
+                            for key in ("session_id", "child_id")
+                        } - {""}
+                        entry_root = str(entry.get("root_task_id") or root_id)
+                        parent = str(entry.get("parent_task_id") or "")
+                        retry = str(entry.get("retry_of") or "")
+                        project = str(entry.get("project_id") or "")
+                        campaign = str(entry.get("campaign_id") or "")
+                        scope_ok = (
+                            (not active_project or not project
+                             or project == active_project)
+                            and (not active_campaign or not campaign
+                                 or campaign == active_campaign)
+                        )
+                        foreign_store = bool(direct & foreign_store_ids)
+                        direct_ok = (scope_ok and not foreign_store
+                                     and bool(direct & lineage_nodes))
+                        descendant_ok = (scope_ok and not foreign_store
+                                         and bool(direct) and (
+                            entry_root in lineage_nodes
+                            or parent in lineage_nodes
+                            or retry in lineage_nodes
+                            or parent in lineage_roots
+                            or retry in lineage_roots
+                        ))
+                        anonymous_ok = (
+                            scope == "tree" and not direct and scope_ok
+                            and entry_root in (root_id, sid)
+                            and entry_root in (lineage_nodes | lineage_roots)
+                        )
+                        if not (direct_ok or descendant_ok or anonymous_ok):
+                            continue
+                        if index not in authorized_entries:
+                            authorized_entries.add(index)
+                            changed = True
+                        new_nodes = direct - lineage_nodes
+                        if new_nodes:
+                            lineage_nodes.update(new_nodes)
+                            changed = True
+                        # A root becomes a parent-lineage anchor only when an
+                        # authorized direct row establishes that relationship;
+                        # a foreign row merely sharing the root is not enough.
+                        if direct_ok and entry_root and entry_root not in lineage_roots:
+                            lineage_roots.add(entry_root)
+                            changed = True
+                if len(authorized_entries) != len(entries):
                     raise ur.UsageAuthorizationError(
                         "shared ledger contains unauthorized session totals; "
                         "use an authorized tree export")
@@ -971,7 +1034,8 @@ def _sessions_usage(sid: str, query, *, export: bool = False):
     from .. import usage_reporting as ur
     if not _agent_sid_ok(sid):
         return 400, {"ok": False, "detail": "bad session id"}
-    for key in ("root", "path", "ledger_path", "receipt_path"):
+    for key in ("root", "path", "ledger_path", "receipt_path",
+                "project_id", "campaign_id"):
         if _q1(query, key, "").strip():
             return 403, {"ok": False,
                          "detail": f"arbitrary {key} is not authorized"}

@@ -136,7 +136,7 @@ def test_real_billing_summary_drilldown_telemetry_and_no_model_calls(
         assert "dispatched=2 complete=1 partial=1" in tree
         assert "1,000 in / 200 out / 1,200 total" in tree
         assert "400 cached" in tree and "80 reasoning" in tree
-        assert "Known cost: $0.003000 [calculated]" in tree
+        assert "Known cost: at least $0.003000 [calculated]" in tree
         assert "Pending maximum liability" in tree and "[pending]" in tree
         assert "Attempt detail" in tree and "by_model_version:" in tree
         assert "by_provider:" in tree and "by_role:" in tree
@@ -270,7 +270,7 @@ def test_uncapped_scope_binds_lineage_and_completion_preserves_receipt(
         session.close()
 
 
-def test_missing_usage_is_unknown_not_confirmed_zero(tmp_path, monkeypatch):
+def test_partial_usage_is_at_least_not_confirmed_zero(tmp_path, monkeypatch):
     root = tmp_path / "proj"
     root.mkdir()
     cfg = _cfg()
@@ -283,8 +283,8 @@ def test_missing_usage_is_unknown_not_confirmed_zero(tmp_path, monkeypatch):
         report = session._usage_report(
             scope="tree", root_task_id="task_missing", refresh=True)
         text = session._usage_report_text(report, detail=True)
-        assert "Known cost: unknown" in text
-        assert "Known cost: $0.000000" not in text
+        assert "Known cost: at least $0.000000 [calculated]" in text
+        assert "Known cost: unknown" not in text
         assert "confirmed zero" not in text
         assert "Pending maximum liability" in text and "[pending]" in text
         assert "at least" in text

@@ -2166,6 +2166,7 @@
   "usage.evidence.pending": "pending",
   "usage.evidence.calculated": "calculated",
   "usage.evidence.reported": "reported",
+  "usage.evidence.provider_corrected": "provider-corrected",
   "usage.evidence.invoice_matched": "invoice-matched",
   "usage.evidence.flat_rate": "flat-rate",
   "usage.evidence.local": "local",

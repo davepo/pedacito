@@ -77,12 +77,68 @@ EVIDENCE_LABELS = {
     "usage.evidence.pending": "pending",
     "usage.evidence.calculated": "calculated",
     "usage.evidence.reported": "reported",
+    "usage.evidence.provider_corrected": "provider-corrected",
     "usage.evidence.invoice_matched": "invoice-matched",
     "usage.evidence.flat_rate": "flat-rate",
     "usage.evidence.local": "local",
     "usage.evidence.confirmed_zero": "confirmed zero",
     "usage.evidence.confirmed": "confirmed",
     "usage.evidence.legacy_unverified": "legacy/unverified",
+}
+
+TRANSLATED_EVIDENCE_LABELS = {
+    "es": {
+        "unknown": "desconocido", "at_least": "al menos",
+        "provisional": "provisional", "pending": "pendiente",
+        "calculated": "calculado", "reported": "reportado",
+        "provider_corrected": "corregido por el proveedor",
+        "invoice_matched": "conciliado con factura", "flat_rate": "tarifa plana",
+        "local": "local", "confirmed_zero": "cero confirmado",
+        "confirmed": "confirmado", "legacy_unverified": "heredado/sin verificar",
+    },
+    "de": {
+        "unknown": "unbekannt", "at_least": "mindestens",
+        "provisional": "vorläufig", "pending": "ausstehend",
+        "calculated": "berechnet", "reported": "gemeldet",
+        "provider_corrected": "vom Anbieter korrigiert",
+        "invoice_matched": "mit Rechnung abgeglichen", "flat_rate": "Pauschaltarif",
+        "local": "lokal", "confirmed_zero": "bestätigter Nullbetrag",
+        "confirmed": "bestätigt", "legacy_unverified": "Legacy/unbestätigt",
+    },
+    "fr": {
+        "unknown": "inconnu", "at_least": "au moins",
+        "provisional": "provisoire", "pending": "en attente",
+        "calculated": "calculé", "reported": "déclaré",
+        "provider_corrected": "corrigé par le fournisseur",
+        "invoice_matched": "rapproché de la facture", "flat_rate": "forfait",
+        "local": "local", "confirmed_zero": "zéro confirmé",
+        "confirmed": "confirmé", "legacy_unverified": "hérité/non vérifié",
+    },
+    "ja": {
+        "unknown": "不明", "at_least": "少なくとも", "provisional": "暫定",
+        "pending": "保留中", "calculated": "計算値", "reported": "報告済み",
+        "provider_corrected": "プロバイダー訂正済み",
+        "invoice_matched": "請求書照合済み", "flat_rate": "定額",
+        "local": "ローカル", "confirmed_zero": "確定ゼロ", "confirmed": "確定",
+        "legacy_unverified": "レガシー／未検証",
+    },
+    "pt-br": {
+        "unknown": "desconhecido", "at_least": "pelo menos",
+        "provisional": "provisório", "pending": "pendente",
+        "calculated": "calculado", "reported": "informado",
+        "provider_corrected": "corrigido pelo provedor",
+        "invoice_matched": "conciliado com a fatura", "flat_rate": "tarifa fixa",
+        "local": "local", "confirmed_zero": "zero confirmado",
+        "confirmed": "confirmado", "legacy_unverified": "legado/não verificado",
+    },
+    "zh": {
+        "unknown": "未知", "at_least": "至少", "provisional": "临时",
+        "pending": "待定", "calculated": "计算得出", "reported": "提供商报告",
+        "provider_corrected": "提供商已更正", "invoice_matched": "已与发票核对",
+        "flat_rate": "固定费率", "local": "本地",
+        "confirmed_zero": "已确认零费用", "confirmed": "已确认",
+        "legacy_unverified": "旧版／未验证",
+    },
 }
 
 NEW_KEYS = {**HANDOFF_CLI, **VISUAL_FALLBACKS, **EVIDENCE_LABELS}
@@ -125,11 +181,20 @@ def test_english_handoff_and_visual_fallbacks_are_exact():
 
 
 @pytest.mark.parametrize("code", CODES)
-def test_canonical_evidence_tags_are_english_in_every_locale(code):
+def test_canonical_evidence_keys_have_exact_locale_labels(code):
     catalog = _catalog(code)
-    assert {key: catalog[key] for key in EVIDENCE_LABELS} == EVIDENCE_LABELS
-    for key in EVIDENCE_LABELS:
-        assert i18n.t(key, lang=code) == EVIDENCE_LABELS[key]
+    expected = EVIDENCE_LABELS if code == "en" else {
+        f"usage.evidence.{key}": value
+        for key, value in TRANSLATED_EVIDENCE_LABELS[code].items()
+    }
+    assert set(expected) == set(EVIDENCE_LABELS)
+    assert {key: catalog[key] for key in EVIDENCE_LABELS} == expected
+    for key, label in expected.items():
+        assert i18n.t(key, lang=code) == label
+    if code != "en":
+        for key in ("unknown", "at_least", "calculated", "provider_corrected"):
+            catalog_key = f"usage.evidence.{key}"
+            assert catalog[catalog_key] != EVIDENCE_LABELS[catalog_key]
 
 
 @pytest.mark.parametrize("code", COMMUNITY_CODES)
@@ -203,3 +268,12 @@ def test_usage_labels_and_placeholders_render_through_i18n(lang):
     for key, values, english, spanish in RENDER_CASES:
         expected = english if lang == "en" else spanish
         assert i18n.t(key, lang=lang, **values) == expected, (lang, key)
+
+
+@pytest.mark.parametrize("lang", ("en", "es"))
+def test_all_evidence_labels_render_through_i18n(lang):
+    spanish = TRANSLATED_EVIDENCE_LABELS["es"]
+    for key, english in EVIDENCE_LABELS.items():
+        evidence_key = key.removeprefix("usage.evidence.")
+        expected = english if lang == "en" else spanish[evidence_key]
+        assert i18n.t(key, lang=lang) == expected, (lang, key)

@@ -12,6 +12,7 @@ const EVIDENCE_KEYS = {
   usage_estimated: 'provisional', pending: 'pending',
   calculated: 'calculated', calculated_from_reported_usage: 'calculated',
   reported: 'reported', provider_reported: 'reported',
+  provider_corrected: 'provider_corrected', 'provider-corrected': 'provider_corrected',
   invoice_matched: 'invoice_matched', 'invoice-matched': 'invoice_matched',
   flat_rate: 'flat_rate', 'flat-rate': 'flat_rate', token_plan: 'flat_rate',
   subscription: 'flat_rate', flat_rate_quota: 'flat_rate',
@@ -24,6 +25,7 @@ const EVIDENCE_KEYS = {
 const EVIDENCE_TEXT = {
   unknown: 'unknown', at_least: 'at least', provisional: 'provisional',
   pending: 'pending', calculated: 'calculated', reported: 'reported',
+  provider_corrected: 'provider-corrected',
   invoice_matched: 'invoice-matched', flat_rate: 'flat-rate', local: 'local',
   confirmed_zero: 'confirmed zero', confirmed: 'confirmed',
   legacy_unverified: 'legacy/unverified',
@@ -33,9 +35,13 @@ function tt(key, fallback, vars) {
   return PDC.t('gui.usage.' + key, vars || null, fallback);
 }
 
-function evidenceLabel(value) {
+function canonicalEvidenceKey(value) {
   const raw = String(value == null || value === '' ? 'unknown' : value).toLowerCase();
-  const key = EVIDENCE_KEYS[raw] || 'unknown';
+  return EVIDENCE_KEYS[raw] || 'unknown';
+}
+
+function evidenceLabel(value) {
+  const key = canonicalEvidenceKey(value);
   const fallback = EVIDENCE_TEXT[key] || 'unknown';
   return PDC.t('usage.evidence.' + key, null, fallback);
 }
@@ -104,13 +110,7 @@ function normalizeUsage(input) {
 }
 
 function sourceLabel(source) {
-  const raw = String(source || '').toLowerCase();
-  if (raw.includes('invoice')) return evidenceLabel('invoice_matched');
-  if (raw.includes('pending')) return evidenceLabel('pending');
-  if (raw.includes('calculated')) return evidenceLabel('calculated');
-  if (raw.includes('reported')) return evidenceLabel('reported');
-  if (raw.includes('legacy')) return evidenceLabel('legacy_unverified');
-  return evidenceLabel('provisional');
+  return evidenceLabel(canonicalEvidenceKey(source));
 }
 
 function knownCost(report) {
@@ -128,9 +128,7 @@ function knownCost(report) {
     return moneyMicro(0) + ' [' + evidenceLabel('confirmed_zero') + ']';
   }
   const prefix = incomplete || !complete ? evidenceLabel('at_least') + ' ' : '';
-  const reported = String(known.source || '').includes('reported')
-    ? ' [' + evidenceLabel('reported') + ']' : '';
-  return prefix + moneyMicro(micro) + ' [' + sourceLabel(known.source) + ']' + reported;
+  return prefix + moneyMicro(micro) + ' [' + sourceLabel(known.source) + ']';
 }
 
 function pendingCost(report) {
@@ -154,14 +152,12 @@ function pendingCost(report) {
 
 function tokenText(value, evidence) {
   if (value == null) return evidenceLabel('unknown');
-  const label = evidenceLabel(evidence);
-  if (Number(value) === 0 && ['confirmed', 'exact'].includes(String(evidence || '').toLowerCase())) {
+  const key = canonicalEvidenceKey(evidence);
+  const label = evidenceLabel(key);
+  if (Number(value) === 0 && key === 'confirmed') {
     return numberOrUnknown(value) + ' [' + evidenceLabel('confirmed_zero') + ']';
   }
-  if (['unknown', 'legacy/unverified'].includes(label)) {
-    return evidenceLabel('at_least') + ' ' + numberOrUnknown(value) + ' [' + label + ']';
-  }
-  if (label === 'provisional' || label === 'at least') {
+  if (['unknown', 'legacy_unverified', 'provisional', 'at_least'].includes(key)) {
     return evidenceLabel('at_least') + ' ' + numberOrUnknown(value) + ' [' + label + ']';
   }
   return numberOrUnknown(value) + ' [' + label + ']';
@@ -360,8 +356,11 @@ function detailLines(input) {
         + ' pending=' + rollupMoney(row.retained_liability_micro_usd, row, true));
     });
   });
-  lines.push('Evidence labels: unknown · at least · provisional · pending · calculated · reported'
-    + ' · invoice-matched · flat-rate · local · confirmed zero · confirmed · legacy/unverified');
+  lines.push('Evidence labels: ' + [
+    'unknown', 'at_least', 'provisional', 'pending', 'calculated', 'reported',
+    'provider_corrected', 'invoice_matched', 'flat_rate', 'local',
+    'confirmed_zero', 'confirmed', 'legacy_unverified',
+  ].map(evidenceLabel).join(' · '));
   return lines;
 }
 
@@ -389,12 +388,10 @@ function usageFooterCostText(status) {
   const amount = Number(s.session_cost_usd);
   if (!Number.isFinite(amount)) return evidenceLabel('unknown');
   if (amount !== 0) return '$' + amount.toFixed(4);
-  if (s.session_cost_display === 'unknown') return evidenceLabel('unknown');
-  if (amount === 0 && !String(s.session_cost_display || '').includes('confirmed zero')) {
-    return String(s.session_cost_display || '').includes('provisional')
-      ? '$0.0000?' : evidenceLabel('unknown');
-  }
-  return '$' + amount.toFixed(4);
+  const key = canonicalEvidenceKey(s.cost_evidence || s.usage_cost_evidence);
+  if (key === 'confirmed') return '$' + amount.toFixed(4);
+  if (['provisional', 'at_least', 'pending'].includes(key)) return '$0.0000?';
+  return evidenceLabel('unknown');
 }
 
 function usageDom(input, options) {
@@ -502,6 +499,6 @@ function UsageEvidence(props) {
   </section>`;
 }
 
-export { UsageEvidence, attemptCost, detailLines, evidenceLabel, knownCost, moneyMicro,
-  normalizeUsage, pendingCost, sourceLabel, summaryLines, usageCostText,
-  usageFooterCostText, usageDom };
+export { UsageEvidence, attemptCost, canonicalEvidenceKey, detailLines, evidenceLabel,
+  knownCost, moneyMicro, normalizeUsage, pendingCost, sourceLabel, summaryLines,
+  tokenText, usageCostText, usageFooterCostText, usageDom };
