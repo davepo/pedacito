@@ -4679,7 +4679,13 @@ class CommandsMixin:
                 try:
                     params = _json.loads(parts[1]) if len(parts) > 1 else {}
                 except ValueError:
-                    params = {}
+                    self._append("rescue: params must be valid JSON",
+                                 "error")
+                    return
+                if not isinstance(params, dict):
+                    self._append("rescue: params must be a JSON object",
+                                 "error")
+                    return
                 try:
                     out = cockpit.rescue_action(self.root, self.cfg, step,
                                                 params)

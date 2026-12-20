@@ -1805,6 +1805,7 @@ class ProfilePolicyEnforcer:
         if self.cfg is None:
             raise GateError("scoped rescue requires a configured campaign")
         from . import hybrid_routing as rescue
+        rescue.check_cfg_rescue_consent(self.cfg)
         return rescue.rescue_session_from_cfg(self.cfg, root)
 
     def resolve_policy(self, role: str, name: str = ""):

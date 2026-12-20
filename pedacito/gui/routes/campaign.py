@@ -387,10 +387,17 @@ def _campaign_rescue(q, body):
         return 400, {"ok": False, "detail": "No project is open."}
     with STATE.lock:
         cfg = STATE.cfg
+    if not isinstance(body, dict):
+        return 400, {"ok": False, "detail": "request body must be a JSON object"}
     body = body or {}
     action = str(body.get("action") or body.get("rescue_action") or "").strip()
-    params = body.get("params") if isinstance(body.get("params"), dict) else {
-        k: v for k, v in body.items() if k not in ("action", "rescue_action")}
+    if "params" in body:
+        if not isinstance(body.get("params"), dict):
+            return 400, {"ok": False, "detail": "params must be a JSON object"}
+        params = body.get("params")
+    else:
+        params = {k: v for k, v in body.items()
+                  if k not in ("action", "rescue_action")}
     try:
         result = cockpit.rescue_action(root, cfg, action, params)
     except cockpit.CockpitError as exc:

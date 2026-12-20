@@ -1030,9 +1030,11 @@ class LLMClient(
         """Run one scoped-rescue action through the real client path."""
         from .. import hybrid_routing
         cfg = getattr(self, "_policy_source_cfg", None) or self.cfg
+        hybrid_routing.check_cfg_rescue_consent(cfg)
         return hybrid_routing.rescue_workflow_action(
             cfg, root if root is not None else self._outbound_root(),
-            action, params, transport=transport, clock=clock)
+            action, params, transport=transport, clock=clock,
+            billing_ledger=self._billing_ledger())
 
     def telemetry(self) -> dict:
         """One snapshot for the GUI footer / CLI ribbon / `/status`: the

@@ -48,6 +48,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import secrets
 import tempfile
 import threading
@@ -304,6 +305,147 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+_SECRET_VALUE_RE = re.compile(
+    r"(?:sk-[A-Za-z0-9_-]{8,}"
+    r"|gh[pousr]_[A-Za-z0-9]{8,}"
+    r"|AKIA[0-9A-Z]{12,}"
+    r"|xox[baprs]-[A-Za-z0-9-]{8,}"
+    r"|(?i:bearer)\s+[A-Za-z0-9._~+/-]{8,}={0,2})")
+
+
+def _redact_secret_text(value: Any) -> str:
+    text = str(value or "")
+    return _SECRET_VALUE_RE.sub("[REDACTED]", text)
+
+
+def _workspace_root(root: str | Path | None) -> Path:
+    if root is None:
+        raise RescueDenied(("workspace_root_required",))
+    try:
+        return Path(root).expanduser().resolve()
+    except OSError as exc:
+        raise RescueDenied(("invalid_workspace_root",)) from exc
+
+
+def _contained_path(
+    root: str | Path, raw: Any, *,
+    allow_absolute: bool = False,
+    must_exist: bool = False,
+) -> Path:
+    """Resolve a caller path and require it to stay inside the workspace root.
+
+    Absolute paths, ``..`` traversal and symlink escapes are refused unless the
+    resolved target remains inside ``root`` (and ``allow_absolute`` is true for
+    internal callers only).
+    """
+    root_p = _workspace_root(root)
+    raw_s = str(raw or "").strip()
+    if not raw_s or "\x00" in raw_s:
+        raise RescueDenied(("invalid_path",))
+    p = Path(raw_s)
+    if p.is_absolute() and not allow_absolute:
+        raise RescueDenied(("path_outside_workspace",
+                            "absolute_path_not_allowed"))
+    candidate = p if p.is_absolute() else (root_p / p)
+    try:
+        resolved = candidate.resolve(strict=must_exist)
+    except FileNotFoundError as exc:
+        raise RescueDenied(("file_not_found",)) from exc
+    except OSError as exc:
+        raise RescueDenied(("invalid_path",)) from exc
+    if resolved != root_p and root_p not in resolved.parents:
+        raise RescueDenied(("path_outside_workspace",))
+    return resolved
+
+
+def _contained_relative(root: str | Path, raw: Any) -> str:
+    root_p = _workspace_root(root)
+    resolved = _contained_path(root_p, raw)
+    try:
+        return resolved.relative_to(root_p).as_posix()
+    except ValueError as exc:
+        raise RescueDenied(("path_outside_workspace",)) from exc
+
+
+def _filter_files_payload(files: Any, segments: Iterable[Any]) -> Any:
+    """Reduce an extra ``files`` payload to the surviving segment content."""
+    segs = list(segments or ())
+    by_path: dict[str, Any] = {}
+    by_id: dict[str, Any] = {}
+    for seg in segs:
+        by_id[str(seg.id)] = seg
+        paths = tuple(getattr(seg.label, "paths", ()) or ())
+        for p in paths:
+            by_path[str(p)] = seg
+        if isinstance(seg.id, str) and seg.id.startswith("file:"):
+            by_path.setdefault(seg.id[5:], seg)
+
+    def _match(entry: Any):
+        if isinstance(entry, Mapping):
+            for key in ("path", "name", "id"):
+                raw = str(entry.get(key) or "")
+                if raw:
+                    if raw in by_id:
+                        return by_id[raw]
+                    if raw in by_path:
+                        return by_path[raw]
+                    if raw.startswith("file:") and raw in by_id:
+                        return by_id[raw]
+            return None
+        raw = str(entry)
+        if raw in by_id:
+            return by_id[raw]
+        if raw in by_path:
+            return by_path[raw]
+        return None
+
+    if isinstance(files, Mapping):
+        reduced: dict[str, Any] = {}
+        for key, value in files.items():
+            seg = _match(key)
+            if seg is None:
+                continue
+            reduced[str(key)] = seg.text
+        return reduced
+    if isinstance(files, (list, tuple)):
+        reduced_list: list[Any] = []
+        for entry in files:
+            seg = _match(entry)
+            if seg is None:
+                continue
+            if isinstance(entry, Mapping):
+                clean = dict(entry)
+                replaced = False
+                for key in ("text", "content"):
+                    if key in clean:
+                        clean[key] = seg.text
+                        replaced = True
+                if not replaced:
+                    clean["text"] = seg.text
+                reduced_list.append(clean)
+            else:
+                reduced_list.append(str(entry))
+        return reduced_list
+    return None
+
+
+def _sanitize_extra(extra: Any, segments: Iterable[Any]) -> dict:
+    """Strip reserved/leaky keys from caller extra payload fields."""
+    source = dict(extra) if isinstance(extra, Mapping) else {}
+    clean: dict[str, Any] = {}
+    for key, value in source.items():
+        if key == "messages":
+            # Caller extra can never replace the narrowed messages list.
+            continue
+        if key == "files":
+            reduced = _filter_files_payload(value, segments)
+            if reduced not in (None, {}, []):
+                clean["files"] = reduced
+            continue
+        clean[key] = value
+    return clean
+
+
 def _cost_decimal(value: Any) -> Decimal:
     try:
         dec = Decimal(str(value))
@@ -436,11 +578,12 @@ class RescueBlocker:
     attempts: int = 1
 
     def __post_init__(self):
-        object.__setattr__(self, "reason", str(self.reason or "").strip())
+        object.__setattr__(self, "reason",
+                           _redact_secret_text(self.reason or "").strip())
         object.__setattr__(self, "local_model",
                            str(self.local_model or "").strip())
         object.__setattr__(self, "evidence",
-                           str(self.evidence or "").strip())
+                           _redact_secret_text(self.evidence or "").strip())
         failed = self.failed_models
         if isinstance(failed, str):
             failed = (failed,)
@@ -462,17 +605,30 @@ class RescueBlocker:
         }
 
 
-def snapshot_files(paths: Iterable[str | Path]) -> dict[str, str]:
+def snapshot_files(
+    paths: Iterable[str | Path], *, root: str | Path | None = None,
+) -> dict[str, str]:
     """Hash current file bytes for revision binding (paths -> sha256)."""
     out: dict[str, str] = {}
     for path in paths or ():
-        p = Path(path)
-        out[str(path)] = _sha256_bytes(p.read_bytes())
+        if root is not None:
+            p = _contained_path(root, path, must_exist=True)
+        else:
+            p = Path(path)
+        try:
+            data = p.read_bytes()
+        except FileNotFoundError as exc:
+            raise RescueDenied(("file_not_found",)) from exc
+        except OSError as exc:
+            raise RescueDenied(("file_unreadable",)) from exc
+        out[str(path)] = _sha256_bytes(data)
     return out
 
 
 def _normalize_file_sources(
     files: Mapping[str, Any] | Iterable[str | Path] | None,
+    *,
+    root: str | Path | None = None,
 ) -> tuple[dict[str, str], tuple[str, ...]]:
     """Return ``(path_hashes, auto_rechecked_paths)``.
 
@@ -486,6 +642,8 @@ def _normalize_file_sources(
         hashes: dict[str, str] = {}
         for key, value in files.items():
             name = str(key)
+            if root is not None and name:
+                _contained_path(root, name)
             if isinstance(value, (bytes, bytearray)):
                 data = bytes(value)
             else:
@@ -493,7 +651,10 @@ def _normalize_file_sources(
             hashes[name] = _sha256_bytes(data)
         return hashes, ()
     paths = tuple(str(p) for p in files)
-    return snapshot_files(paths), paths
+    if root is not None:
+        for p in paths:
+            _contained_path(root, p)
+    return snapshot_files(paths, root=root), paths
 
 
 def _coerce_destination(value: Any):
@@ -858,6 +1019,8 @@ class ScopedRescueSession:
         billing_cfg: Any = None,
         billing_ledger: Any = None,
         max_output_tokens: int | None = None,
+        workspace_root: str | Path | None = None,
+        consent_cfg: Any = None,
     ):
         if isinstance(policy, RescuePolicy):
             if allowed_providers or max_cost_usd is not None:
@@ -886,6 +1049,10 @@ class ScopedRescueSession:
         )
         self.transport = transport
         self.offline = bool(offline)
+        self.workspace_root = (
+            Path(workspace_root).resolve() if workspace_root is not None
+            else None)
+        self._consent_cfg = consent_cfg
         self.state_path = Path(state_path) if state_path else None
         self.billing_cfg = billing_cfg
         self.billing_ledger = billing_ledger
@@ -922,10 +1089,14 @@ class ScopedRescueSession:
         if self.state_path is not None:
             lock_path = self.state_path.with_name(self.state_path.name + ".lock")
             lock_path.parent.mkdir(parents=True, exist_ok=True)
-            fd = open(lock_path, "a+b")
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                os.chmod(lock_path, 0o600)
+            except OSError:
+                pass
             try:
                 import fcntl
-                fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
+                fcntl.flock(fd, fcntl.LOCK_EX)
             except (ImportError, OSError):
                 pass
         try:
@@ -934,14 +1105,23 @@ class ScopedRescueSession:
             if fd is not None:
                 try:
                     import fcntl
-                    fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
                 except (ImportError, OSError):
                     pass
                 try:
-                    fd.close()
+                    os.close(fd)
                 except OSError:
                     pass
             del lock_path
+
+    @contextlib.contextmanager
+    def _transaction(self):
+        """Atomic read-modify-write of durable state across sessions/processes."""
+        with self._lock, self._state_lock():
+            if self.state_path is not None:
+                self._reload_state()
+            yield
+            self._save_state()
 
     def _preview_state(self, preview: RescuePreview) -> dict:
         return {
@@ -1016,7 +1196,11 @@ class ScopedRescueSession:
                 role=str(seg.get("role") or "user"),
                 name=str(seg.get("name") or ""))
             for i, seg in enumerate(raw.get("segments") or ()))
-        payload_bytes = base64.b64decode(str(raw.get("payload_b64") or ""))
+        try:
+            payload_bytes = base64.b64decode(
+                str(raw.get("payload_b64") or ""), validate=True)
+        except Exception as exc:
+            raise RescueConsentError(("rescue_state_corrupt",)) from exc
         try:
             payload = json.loads(payload_bytes.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
@@ -1177,6 +1361,42 @@ class ScopedRescueSession:
             raise RescueConsentError(("rescue_state_write_failed",)) from exc
 
     # -- pre-send billing bound / reservation / settlement -----------------
+    def _destination_billing_cfg(self, cfg: Any, dest: Any) -> Any:
+        """Price the actual destination route as hosted/metered, never local $0."""
+        import copy as _copy
+        derived = _copy.copy(cfg)
+        dest_provider = str(dest.provider or "").strip().lower()
+        orig_provider = str(getattr(cfg, "provider", "") or "").strip().lower()
+        # Never let local-first cfg/local_gpu/free tiers price a hosted send at $0.
+        try:
+            derived.provider = str(dest.provider or "")
+            derived.base_url = str(dest.endpoint or "")
+            derived.model = str(dest.model or getattr(cfg, "model", "") or "")
+            derived.billing_mode = "metered_api"
+            derived.active_tier = "hosted"
+            derived.tier = "hosted"
+            derived._hosted_server = True
+            derived.local_only = False
+            if orig_provider and dest_provider and orig_provider != dest_provider:
+                for key in (
+                        "price_input_per_mtok", "price_output_per_mtok",
+                        "price_cached_per_mtok", "price_cache_write_per_mtok",
+                        "price_cache_storage_per_mtok_hour",
+                        "price_storage_per_mtok_hour",
+                        "price_storage_per_mtok"):
+                    try:
+                        setattr(derived, key, None)
+                    except Exception:
+                        pass
+                sources = getattr(derived, "sources", None)
+                if isinstance(sources, Mapping):
+                    derived.sources = {
+                        k: v for k, v in dict(sources).items()
+                        if not str(k).startswith("price_")}
+        except Exception:
+            return cfg
+        return derived
+
     def _billing_estimate(self, payload_obj: Any, dest: Any,
                           max_cost_usd: float) -> tuple[Any, float]:
         from . import billing
@@ -1187,8 +1407,10 @@ class ScopedRescueSession:
         if isinstance(payload_obj, Mapping) and isinstance(
                 payload_obj.get("messages"), list):
             messages = list(payload_obj.get("messages"))
+        billing_cfg = self._destination_billing_cfg(cfg, dest)
         quote = billing.quote_attempt(
-            cfg, payload=payload_obj if isinstance(payload_obj, dict) else None,
+            billing_cfg,
+            payload=payload_obj if isinstance(payload_obj, dict) else None,
             messages=messages, max_tokens=int(self.max_output_tokens or 0),
             wire_model=str(dest.model or getattr(cfg, "model", "") or ""),
             endpoint=str(dest.endpoint or getattr(cfg, "base_url", "") or ""),
@@ -1263,8 +1485,14 @@ class ScopedRescueSession:
                     merged.update(result)
                     result = merged
         status_code = int(result.get("status_code") or 0)
-        if status_code >= 400 or result.get("error") or result.get("offline"):
-            self._release_billing(res_id, reason=f"http_{status_code}" if status_code else "error")
+        if status_code >= 500 or result.get("error") or result.get("offline"):
+            # Ambiguous outcome: bytes were sent and the provider may bill us.
+            self._retain_billing(
+                res_id, reason=(f"http_{status_code}" if status_code else "ambiguous"))
+            return
+        if status_code >= 400:
+            self._release_billing(
+                res_id, reason=f"http_{status_code}" if status_code else "error")
             return
         usage = result.get("usage") if isinstance(result.get("usage"), Mapping) else {}
         reported_cost = result.get(
@@ -1294,11 +1522,8 @@ class ScopedRescueSession:
         except Exception as exc:
             self._record("billing_settle_failed",
                          error_type=type(exc).__name__)
-            try:
-                self.billing_ledger.release_unbilled(
-                    res_id, reason="settle_failed")
-            except Exception:
-                pass
+            # Settlement failed after bytes were sent: keep worst-case liability.
+            self._retain_billing(res_id, reason="settle_failed")
 
     def _now(self, now: float | None = None) -> float:
         return float(self._clock() if now is None else now)
@@ -1312,6 +1537,10 @@ class ScopedRescueSession:
         except Exception:
             pass
 
+    def _check_cfg_consent(self, provider: str = "") -> None:
+        if self._consent_cfg is not None:
+            check_cfg_rescue_consent(self._consent_cfg, provider)
+
     def _validate_policy_destination(self, destination: Any) -> Any:
         dest = _coerce_destination(destination)
         if not self.policy.allows_hosted:
@@ -1320,6 +1549,7 @@ class ScopedRescueSession:
             raise RescueDenied(("hosted_destination_required",))
         if not self.policy.allows_provider(dest.provider):
             raise RescueDenied(("provider_not_allowed",))
+        self._check_cfg_consent(dest.provider)
         return dest
 
     def preview(
@@ -1362,14 +1592,18 @@ class ScopedRescueSession:
         if payload is None and not segs:
             self._record("preview_denied", reasons=["empty_outbound_context"])
             raise RescueDenied(("empty_outbound_context",))
-        file_hashes, file_paths = _normalize_file_sources(files)
-        return self._build_preview(
+        file_hashes, file_paths = _normalize_file_sources(
+            files, root=self.workspace_root)
+        preview = self._build_preview(
             blocker=blocker, destination=dest, segments=segs,
             payload_override=payload, extra=dict(extra or {}),
             file_hashes=file_hashes, file_paths=file_paths,
             max_cost_usd=max_cost, project=project, purpose=purpose,
             credential_id=credential_id, storage=storage,
             retention=retention, now=now, narrowed_from="")
+        with self._transaction():
+            self._previews[preview.preview_id] = preview
+        return preview
 
     def _build_preview(
         self, *, blocker: RescueBlocker, destination: Any, segments: tuple,
@@ -1377,6 +1611,7 @@ class ScopedRescueSession:
         file_paths: tuple[str, ...], max_cost_usd: float, project: str,
         purpose: str, credential_id: str, storage: bool, retention: str,
         now: float, narrowed_from: str,
+        dropped_texts: tuple[str, ...] = (),
     ) -> RescuePreview:
         op = _op()
         request = op.OutboundRequest(
@@ -1391,6 +1626,7 @@ class ScopedRescueSession:
         )
         decision = self.gate.evaluate(request)
         dropped_ids: list[str] = []
+        blocked_texts = [str(t) for t in dropped_texts if str(t)]
         if not decision.allowed:
             self._record("preview_denied", reasons=list(decision.reasons),
                          provider=destination.provider,
@@ -1406,6 +1642,8 @@ class ScopedRescueSession:
                 segments, decision.allowed_categories,
                 allowed_sensitivity=decision.allowed_sensitivity)
             dropped_ids = [seg.id for seg in dropped]
+            blocked_texts.extend(str(seg.text) for seg in dropped
+                                 if str(seg.text))
             if not kept:
                 reasons = tuple(
                     ["narrowing_left_no_context"]
@@ -1427,10 +1665,16 @@ class ScopedRescueSession:
             if not decision.allowed:
                 self._record("preview_denied", reasons=list(decision.reasons))
                 raise RescueDenied(decision.reasons)
+        safe_extra = _sanitize_extra(extra, segments)
         if payload_override is not None:
             payload_obj = payload_override
         else:
-            payload_obj = op.messages_from_segments(segments, extra=extra)
+            payload_obj = op.messages_from_segments(segments, extra=safe_extra)
+        # Include the effective output bound on the wire payload that was
+        # priced, so the estimate and bytes-on-wire cannot diverge.
+        if isinstance(payload_obj, dict):
+            payload_obj = dict(payload_obj)
+            payload_obj["max_tokens"] = int(self.max_output_tokens or 0)
         try:
             quote = self.gate.quote(request, payload_obj, now=now)
         except Exception as exc:
@@ -1444,6 +1688,14 @@ class ScopedRescueSession:
         if quote.content_hash != payload_hash:
             self._record("preview_denied", reasons=["payload_hash_mismatch"])
             raise RescueDenied(("payload_hash_mismatch",))
+        for blocked in blocked_texts:
+            token = blocked.strip()
+            if token and token.encode("utf-8") in payload_bytes:
+                self._record(
+                    "preview_denied",
+                    reasons=["dropped_segment_content_in_payload"])
+                raise RescueDenied((
+                    "dropped_segment_content_in_payload",))
         billing_quote = None
         estimated_upper = None
         if self.billing_cfg is not None:
@@ -1478,7 +1730,7 @@ class ScopedRescueSession:
             created_at=now,
             expires_at=float(quote.expires_at),
             request=request,
-            extra=dict(extra),
+            extra=dict(safe_extra),
             project=project,
             purpose=purpose,
             credential_id=credential_id,
@@ -1487,9 +1739,6 @@ class ScopedRescueSession:
             narrowed_from=narrowed_from,
             status="pending",
         )
-        with self._lock:
-            self._previews[preview.preview_id] = preview
-            self._save_state()
         self._record(
             "preview",
             preview_id=preview.preview_id,
@@ -1517,52 +1766,60 @@ class ScopedRescueSession:
         narrower payload (and vice versa): the approved payload hash changes.
         """
         op = _op()
-        preview = self._get_preview(preview)
-        if preview.status != "pending":
-            raise RescueDenied((f"preview_{preview.status}",))
-        if keep_segment_ids is None and allowed_categories is None:
-            raise RescueDenied(("narrow_requires_selection",))
-        if preview.expires_at and self._now(now) >= preview.expires_at:
-            raise RescueDenied(("preview_expired",))
-        segments = list(preview.segments)
-        if keep_segment_ids is not None:
-            wanted = {str(s) for s in keep_segment_ids}
-            existing = {seg.id for seg in segments}
-            unknown = wanted - existing
-            if unknown:
-                raise RescueDenied(("segment_not_in_preview",))
-            segments = [seg for seg in segments if seg.id in wanted]
-            if not segments:
-                raise RescueDenied(("narrowing_left_no_context",))
-        if allowed_categories is not None:
-            wanted_cats = op.normalize_categories(allowed_categories)
-            allowed_parent = set(preview.allowed_categories)
-            if not wanted_cats <= allowed_parent:
-                raise RescueDenied(("narrow_cannot_expand_categories",))
-            kept, dropped = op.narrow_segments(
-                segments, wanted_cats,
-                allowed_sensitivity=preview.allowed_sensitivity)
-            if not kept:
-                raise RescueDenied(("narrowing_left_no_context",))
-            segments = list(kept)
-        new_preview = self._build_preview(
-            blocker=preview.blocker,
-            destination=preview.destination,
-            segments=tuple(segments),
-            payload_override=None,
-            extra=dict(preview.extra),
-            file_hashes=dict(preview.file_hashes),
-            file_paths=tuple(preview.file_paths),
-            max_cost_usd=preview.max_cost_usd,
-            project=preview.project,
-            purpose=preview.purpose,
-            credential_id=preview.credential_id,
-            storage=preview.storage,
-            retention=preview.retention,
-            now=self._now(now),
-            narrowed_from=preview.preview_id,
-        )
-        with self._lock:
+        with self._lock, self._state_lock():
+            if self.state_path is not None:
+                self._reload_state()
+            preview = self._get_preview(preview)
+            if preview.status != "pending":
+                raise RescueDenied((f"preview_{preview.status}",))
+            if keep_segment_ids is None and allowed_categories is None:
+                raise RescueDenied(("narrow_requires_selection",))
+            if preview.expires_at and self._now(now) >= preview.expires_at:
+                raise RescueDenied(("preview_expired",))
+            segments = list(preview.segments)
+            dropped_texts: list[str] = []
+            if keep_segment_ids is not None:
+                wanted = {str(s) for s in keep_segment_ids}
+                existing = {seg.id for seg in segments}
+                unknown = wanted - existing
+                if unknown:
+                    raise RescueDenied(("segment_not_in_preview",))
+                dropped_texts.extend(
+                    seg.text for seg in segments
+                    if seg.id not in wanted and seg.text)
+                segments = [seg for seg in segments if seg.id in wanted]
+                if not segments:
+                    raise RescueDenied(("narrowing_left_no_context",))
+            if allowed_categories is not None:
+                wanted_cats = op.normalize_categories(allowed_categories)
+                allowed_parent = set(preview.allowed_categories)
+                if not wanted_cats <= allowed_parent:
+                    raise RescueDenied(("narrow_cannot_expand_categories",))
+                kept, dropped = op.narrow_segments(
+                    segments, wanted_cats,
+                    allowed_sensitivity=preview.allowed_sensitivity)
+                dropped_texts.extend(seg.text for seg in dropped if seg.text)
+                if not kept:
+                    raise RescueDenied(("narrowing_left_no_context",))
+                segments = list(kept)
+            new_preview = self._build_preview(
+                blocker=preview.blocker,
+                destination=preview.destination,
+                segments=tuple(segments),
+                payload_override=None,
+                extra=dict(preview.extra),
+                file_hashes=dict(preview.file_hashes),
+                file_paths=tuple(preview.file_paths),
+                max_cost_usd=preview.max_cost_usd,
+                project=preview.project,
+                purpose=preview.purpose,
+                credential_id=preview.credential_id,
+                storage=preview.storage,
+                retention=preview.retention,
+                now=self._now(now),
+                narrowed_from=preview.preview_id,
+                dropped_texts=tuple(dropped_texts),
+            )
             self._previews[new_preview.preview_id] = new_preview
             self._save_state()
         return new_preview
@@ -1570,8 +1827,12 @@ class ScopedRescueSession:
     def decline(
         self, preview: RescuePreview | str, *, now: float | None = None,
     ) -> ScopedRescueOutcome:
-        preview = self._get_preview(preview)
-        with self._lock:
+        preview_id = (preview.preview_id if isinstance(preview, RescuePreview)
+                      else str(preview))
+        with self._lock, self._state_lock():
+            if self.state_path is not None:
+                self._reload_state()
+            preview = self._get_preview(preview_id)
             preview.status = "declined"
             for consent in self._consents.values():
                 if consent.preview_id == preview.preview_id:
@@ -1639,14 +1900,22 @@ class ScopedRescueSession:
                     success = bool(raw)
                     output = raw if isinstance(raw, str) else None
         if preview is not None:
-            pv = self._get_preview(preview)
+            preview_id = (preview.preview_id
+                          if isinstance(preview, RescuePreview) else str(preview))
             if success:
-                with self._lock:
+                with self._lock, self._state_lock():
+                    if self.state_path is not None:
+                        self._reload_state()
+                    pv = self._get_preview(preview_id)
                     pv.status = "resolved_locally"
                     for consent in self._consents.values():
                         if consent.preview_id == pv.preview_id:
                             consent.revoked = True
                     self._save_state()
+                if isinstance(preview, RescuePreview):
+                    preview.status = "resolved_locally"
+            elif not isinstance(preview, RescuePreview):
+                self._get_preview(preview)
         self._record(
             "local_retry", model=model_name,
             destination=dest_dict, executed=executed, success=success,
@@ -1698,9 +1967,22 @@ class ScopedRescueSession:
             expires_at = float(preview.expires_at or (now + 300.0))
         if expires_at <= now:
             raise RescueConsentError(("consent_expired",))
+        preview_id = preview.preview_id
         with self._lock, self._state_lock():
-            self._reload_state()
-            preview = self._get_preview(preview.preview_id)
+            if self.state_path is not None:
+                self._reload_state()
+            preview = self._get_preview(preview_id)
+            if preview.status != "pending":
+                raise RescueConsentError((f"preview_{preview.status}",))
+            if preview.expires_at and now >= preview.expires_at:
+                raise RescueConsentError(("preview_expired",))
+            self._check_cfg_consent(preview.destination.provider)
+            decision = self.gate.evaluate(preview.request)
+            if not decision.allowed:
+                self._record("authorize_denied",
+                             reasons=list(decision.reasons),
+                             preview_id=preview.preview_id)
+                raise RescueDenied(decision.reasons)
             if nonce_value in self._consents:
                 raise RescueConsentError(("nonce_reused",))
             dest = preview.destination
@@ -1742,7 +2024,9 @@ class ScopedRescueSession:
     def revoke(self, consent: ScopedConsent | str) -> bool:
         nonce = consent.nonce if isinstance(consent, ScopedConsent) else str(
             consent or "")
-        with self._lock:
+        with self._lock, self._state_lock():
+            if self.state_path is not None:
+                self._reload_state()
             cv = self._consents.get(nonce)
             if cv is None:
                 return False
@@ -1767,13 +2051,15 @@ class ScopedRescueSession:
         current_files: Mapping[str, Any] | Iterable[str | Path] | None,
     ) -> bool:
         if current_files is not None:
-            current, _ = _normalize_file_sources(current_files)
+            current, _ = _normalize_file_sources(
+                current_files, root=self.workspace_root)
             return dict(current) == dict(baseline)
         paths_tuple = tuple(paths or ())
         if paths_tuple:
             try:
-                current = snapshot_files(paths_tuple)
-            except OSError:
+                current = snapshot_files(
+                    paths_tuple, root=self.workspace_root)
+            except (OSError, RescueDenied):
                 return False
             return current == dict(baseline)
         if baseline:
@@ -1834,6 +2120,7 @@ class ScopedRescueSession:
                 raise RescueDenied(("hosted_destination_required",))
             if not self.policy.allows_provider(dest.provider):
                 raise RescueDenied(("provider_not_allowed",))
+            self._check_cfg_consent(dest.provider)
             if (dest.fingerprint() != cv.destination_fingerprint
                     or dest.normalized_endpoint() != cv.endpoint_normalized
                     or dest.provider.lower() != cv.provider.lower()
@@ -2001,13 +2288,12 @@ class ScopedRescueSession:
                 type(exc).__name__,))
             offline = any("send_failed" in r or "offline" in r.lower()
                           for r in reasons)
-            if offline:
-                # A transport error after bytes may have left the process is
-                # ambiguous; retain the worst-case reservation instead of
-                # silently releasing liability.
-                self._retain_billing(ledger_res_id, reason="send_failed")
-            else:
-                self._release_billing(ledger_res_id, reason="send_blocked")
+            # Any transport error after dispatch/bytes may have left the
+            # process is ambiguous; retain the worst-case reservation instead
+            # of silently releasing liability.
+            self._retain_billing(
+                ledger_res_id,
+                reason="send_failed" if offline else "ambiguous_transport_error")
             status = "offline_fallback" if offline else "consultation_failed"
             self._record(status, nonce=cv.nonce,
                          preview_id=preview.preview_id,
@@ -2155,7 +2441,9 @@ class ScopedRescueSession:
             baseline_revision=revision,
             requires_local_verification=True,
         )
-        with self._lock:
+        with self._lock, self._state_lock():
+            if self.state_path is not None:
+                self._reload_state()
             self._advices[advice.consultation_id] = advice
             self._save_state()
         self._record("consulted", nonce=cv.nonce,
@@ -2514,35 +2802,66 @@ def outbound_policy_from_cfg(cfg: Any):
     op = _op()
     local_only = bool(getattr(cfg, "local_only", False)
                       or getattr(cfg, "offline", False)
+                      or getattr(cfg, "hybrid_consent_revoked", False)
                       or not bool(getattr(cfg, "hybrid_consent", False)))
-    allowed_providers = {
-        str(p).strip().lower()
-        for p in (getattr(cfg, "hybrid_rescue_allowed_providers", ()) or ())
-        if str(p).strip()}
-    consent_provider = str(
-        getattr(cfg, "hybrid_consent_provider", "") or "").strip().lower()
-    if consent_provider:
-        allowed_providers.add(consent_provider)
-    endpoints = {
+    raw_providers = [
+        str(p).strip() for p in (getattr(
+            cfg, "hybrid_rescue_allowed_providers", ()) or ())
+        if str(p).strip()]
+    raw_endpoints = [
         str(e).strip() for e in (getattr(
             cfg, "hybrid_rescue_allowed_endpoints", ()) or ())
-        if str(e).strip()}
+        if str(e).strip()]
+    wildcard_requested = "*" in raw_providers or "*" in raw_endpoints
+    configured_providers = {
+        p.lower() for p in raw_providers if p != "*"}
+    consent_provider = str(
+        getattr(cfg, "hybrid_consent_provider", "") or "").strip().lower()
+    provider_constraint_conflict = wildcard_requested
+    if consent_provider:
+        # WP-9618 consent provider is a hard constraint, never an addition.
+        if configured_providers and consent_provider not in configured_providers:
+            provider_constraint_conflict = True
+            allowed_providers: set[str] = set()
+        else:
+            allowed_providers = {consent_provider}
+    else:
+        allowed_providers = set(configured_providers)
+    explicit_provider_allowlist = bool(allowed_providers)
+    endpoints = {e for e in raw_endpoints if e != "*"}
     profiles = getattr(cfg, "profiles", None) or {}
-    if isinstance(profiles, dict):
+    if isinstance(profiles, dict) and not provider_constraint_conflict:
         for body in profiles.values():
             if not isinstance(body, Mapping):
                 continue
             prov = str(body.get("provider") or "").strip().lower()
             base = str(body.get("base_url") or "").strip()
-            if prov and (not allowed_providers or prov in allowed_providers):
-                if base:
-                    endpoints.add(base.rstrip("/"))
-                    allowed_providers.add(prov)
+            if not prov or not base:
+                continue
+            if consent_provider:
+                if prov != consent_provider:
+                    continue
+            elif explicit_provider_allowlist and prov not in allowed_providers:
+                continue
+            endpoints.add(base.rstrip("/"))
+            allowed_providers.add(prov)
     base = str(getattr(cfg, "base_url", "") or "").strip()
     prov = str(getattr(cfg, "provider", "") or "").strip().lower()
-    if base and prov and (not allowed_providers or prov in allowed_providers):
+    provider_ok = (
+        not provider_constraint_conflict
+        and (not consent_provider or prov == consent_provider)
+        and (not explicit_provider_allowlist or prov in allowed_providers))
+    if base and prov and provider_ok:
         endpoints.add(base.rstrip("/"))
         allowed_providers.add(prov)
+    if provider_constraint_conflict:
+        allowed_providers = set()
+        endpoints = set()
+    if not allowed_providers or not endpoints:
+        # Fail closed: never fall back to "*" wildcards.
+        allowed_providers = {"__no_allowed_provider__"}
+        endpoints = {"__no_allowed_endpoint__"}
+        local_only = True
     categories = tuple(getattr(
         cfg, "hybrid_rescue_allowed_categories",
         ("file_content", "history", "logs", "tool_output", "summary",
@@ -2550,8 +2869,8 @@ def outbound_policy_from_cfg(cfg: Any):
     rule = op.OutboundRule(
         name="wp9613-scoped-rescue",
         categories=categories,
-        providers=tuple(sorted(allowed_providers)) or ("*",),
-        endpoints=tuple(sorted(endpoints)) or ("*",),
+        providers=tuple(sorted(allowed_providers)),
+        endpoints=tuple(sorted(endpoints)),
         upstreams=("*",),
         projects=("*",),
         paths=("*",),
@@ -2568,24 +2887,33 @@ def outbound_policy_from_cfg(cfg: Any):
 
 
 def check_cfg_rescue_consent(cfg: Any, provider: str = "") -> None:
-    """Require the explicit WP-9618 hybrid consent mirror before preview."""
+    """Require the explicit WP-9618 hybrid consent mirror before any egress."""
+    if cfg is None:
+        raise RescueDenied(("wp9618_hybrid_consent_required",
+                            "consent_missing"))
+    if bool(getattr(cfg, "local_only", False)):
+        raise RescueDenied(("local_only", "cfg_local_only"))
+    if bool(getattr(cfg, "offline", False)):
+        raise RescueDenied(("local_only", "offline"))
     from . import model_policy as mp
     consent = mp.consent_from_cfg(cfg)
     if consent is None or not consent.active():
         status = consent.status() if consent is not None else "missing"
+        if consent is not None and consent.revoked:
+            status = "revoked"
         raise RescueDenied(("wp9618_hybrid_consent_required",
                             "consent_" + status))
     want = str(provider or "").strip().lower()
     if consent.provider and want and consent.provider.lower() != want:
         raise RescueDenied(("consent_provider_mismatch",))
+    cfg_provider = str(
+        getattr(cfg, "hybrid_consent_provider", "") or "").strip().lower()
+    if cfg_provider and want and cfg_provider != want:
+        raise RescueDenied(("consent_provider_mismatch",))
 
 
 def rescue_state_dir(cfg: Any, root: str | Path | None = None) -> Path:
-    explicit = str(getattr(cfg, "hybrid_rescue_state_path", "") or "").strip()
-    if explicit:
-        p = Path(explicit)
-        return p.parent if p.suffix else p
-    base = Path(root) if root else Path(".")
+    base = _workspace_root(root if root is not None else Path.cwd())
     return base / ".pedacito" / "rescue"
 
 
@@ -2604,13 +2932,37 @@ def rescue_session_from_cfg(cfg: Any, root: str | Path | None = None, *,
     WP-9618 hybrid consent mirror, and WP-9611 billing reservation/ledger.
     """
     from . import billing as billing_mod
+    check_cfg_rescue_consent(cfg)
     op = _op()
     policy = outbound_policy_from_cfg(cfg)
-    state_dir = rescue_state_dir(cfg, root)
+    workspace_root = Path(root).resolve() if root is not None else Path.cwd().resolve()
+    state_dir = rescue_state_dir(cfg, workspace_root)
     if state_path is None:
-        explicit = str(getattr(cfg, "hybrid_rescue_state_path", "") or "").strip()
-        state_path = (Path(explicit) if explicit
-                      else state_dir / "state.json")
+        pinned_state = state_dir / "state.json"
+    else:
+        sp = Path(str(state_path))
+        if sp.is_absolute():
+            raise RescueDenied(("state_path_outside_workspace",
+                                "absolute_path_not_allowed"))
+        try:
+            pinned_state = (state_dir / sp).resolve(strict=False)
+        except OSError as exc:
+            raise RescueDenied(("invalid_state_path",)) from exc
+        if pinned_state == state_dir or state_dir not in pinned_state.parents:
+            raise RescueDenied(("state_path_outside_workspace",))
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        for lock_name in ("state.json.lock", "outbound_consent.json.lock",
+                          "billing_ledger.json.lock"):
+            lpath = state_dir / lock_name
+            lfd = os.open(str(lpath), os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(lfd)
+            try:
+                os.chmod(lpath, 0o600)
+            except OSError:
+                pass
+    except OSError:
+        pass
     if consent_store is None:
         consent_store = op.ConsentStore(state_dir / "outbound_consent.json")
     if audit is None:
@@ -2618,13 +2970,12 @@ def rescue_session_from_cfg(cfg: Any, root: str | Path | None = None, *,
     if billing_ledger is None:
         billing_ledger = billing_mod.current_ledger(cfg)
     if billing_ledger is None:
-        base_root = Path(root) if root else Path.cwd()
         billing_ledger = billing_mod.create_task_ledger(
             root_task_id=str(getattr(cfg, "_root_task_id", "") or "") or None,
             max_cost_usd=float(getattr(cfg, "max_cost", 0.0) or 0.0),
             strict=bool(getattr(cfg, "strict_cost_budget", False)
                         or (getattr(cfg, "max_cost", 0.0) or 0.0) > 0),
-            workspace_root=base_root,
+            workspace_root=workspace_root,
             ledger_path=(state_dir / "billing_ledger.json"))
     rescue_policy = rescue_policy_from_cfg(cfg)
     return ScopedRescueSession(
@@ -2633,33 +2984,70 @@ def rescue_session_from_cfg(cfg: Any, root: str | Path | None = None, *,
         max_cost_usd=rescue_policy.max_cost_usd,
         consent_store=consent_store, audit=audit, transport=transport,
         offline=offline or bool(getattr(cfg, "offline", False)), clock=clock,
-        state_path=state_path, billing_cfg=cfg, billing_ledger=billing_ledger)
+        state_path=pinned_state, billing_cfg=cfg,
+        billing_ledger=billing_ledger, workspace_root=workspace_root,
+        consent_cfg=cfg)
 
 
 def cfg_segments_from_params(cfg: Any, *,
                              segments: Any = None,
-                             files: Any = None) -> tuple[tuple, dict]:
-    """Build WP-9625 ContentSegments from preview spec params/files."""
+                             files: Any = None,
+                             root: str | Path | None = None) -> tuple[tuple, dict]:
+    """Build WP-9625 ContentSegments from preview spec params/files.
+
+    When ``root`` is supplied every file path is resolved and contained under
+    the workspace root; absolute paths, traversal and symlink escapes fail.
+    """
     op = _op()
     project = str(getattr(cfg, "_rescue_project", "") or "")
+    if not isinstance(files, (list, tuple)):
+        if files is not None and segments is None:
+            raise RescueDenied(("invalid_files",))
     if segments is None and files:
         segs = []
         for item in files:
             if isinstance(item, Mapping):
                 path = str(item.get("path") or item.get("name") or "")
+                if root is not None and path:
+                    _contained_path(root, path)
                 text = item.get("text", item.get("content"))
                 if text is None:
-                    text = Path(path).read_text(encoding="utf-8", errors="replace")
+                    if root is not None:
+                        resolved = _contained_path(
+                            root, path, must_exist=True)
+                    else:
+                        resolved = Path(path)
+                    try:
+                        text = resolved.read_text(
+                            encoding="utf-8", errors="replace")
+                    except FileNotFoundError as exc:
+                        raise RescueDenied(("file_not_found",)) from exc
+                    except OSError as exc:
+                        raise RescueDenied(("file_unreadable",)) from exc
                 kind = str(item.get("kind") or "file_content")
                 segs.append(op.make_segment(
                     str(item.get("id") or f"file:{path}"), kind,
                     str(text), path=path, project=project))
             else:
-                p = Path(str(item))
+                raw_path = str(item)
+                if root is not None:
+                    resolved = _contained_path(
+                        root, raw_path, must_exist=True)
+                    seg_path = resolved.relative_to(
+                        _workspace_root(root)).as_posix()
+                else:
+                    resolved = Path(raw_path)
+                    seg_path = raw_path
+                try:
+                    text = resolved.read_text(
+                        encoding="utf-8", errors="replace")
+                except FileNotFoundError as exc:
+                    raise RescueDenied(("file_not_found",)) from exc
+                except OSError as exc:
+                    raise RescueDenied(("file_unreadable",)) from exc
                 segs.append(op.make_segment(
-                    f"file:{p}", "file_content",
-                    p.read_text(encoding="utf-8", errors="replace"),
-                    path=str(p), project=project))
+                    f"file:{seg_path}", "file_content", text,
+                    path=seg_path, project=project))
         return tuple(segs), {"files": files} if all(
             isinstance(f, Mapping) for f in files) else {}
     segs = _coerce_segments(segments, project=project)
@@ -2684,16 +3072,29 @@ def rescue_local_verifier(root: Path, cfg: Any, command: str):
 
 def rescue_local_apply(root: Path, cfg: Any, apply_path: str = ""):
     """Write untrusted advice to an inert local artifact (never executes it)."""
+    root_p = _workspace_root(root)
+    if apply_path:
+        # Validate now so caller-supplied escapes fail before any local write.
+        _contained_path(root_p, apply_path)
     def _apply(advice: RescueAdvice) -> dict:
         if apply_path:
-            target = Path(apply_path)
-            if not target.is_absolute():
-                target = Path(root) / target
+            target = _contained_path(root_p, apply_path)
         else:
-            target = (Path(root) / ".pedacito" / "rescue" / "applied"
+            target = (root_p / ".pedacito" / "rescue" / "applied"
                       / f"{advice.consultation_id}.txt")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(str(advice.text), encoding="utf-8")
+            target = _contained_path(
+                root_p, target.relative_to(root_p).as_posix())
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            # Re-check after mkdir in case a parent symlink changed.
+            resolved = target.resolve(strict=False)
+            if resolved != root_p and root_p not in resolved.parents:
+                raise RescueDenied(("path_outside_workspace",))
+            target.write_text(str(advice.text), encoding="utf-8")
+        except RescueError:
+            raise
+        except OSError as exc:
+            raise RescueDenied(("apply_write_failed",)) from exc
         return {"applied_path": str(target), "consultation_id":
                 advice.consultation_id}
     return _apply
@@ -2733,18 +3134,26 @@ def rescue_local_model_runner(root: Path, cfg: Any, *, max_tokens: int = 512):
 def rescue_workflow_action(cfg: Any, root: str | Path, action: str,
                            params: Mapping[str, Any] | None = None, *,
                            transport: Callable[[ConsultationEnvelope], Any] | None = None,
-                           clock: Callable[[], float] | None = None) -> dict:
+                           clock: Callable[[], float] | None = None,
+                           billing_ledger: Any = None) -> dict:
     """Shared application workflow used by CLI/TUI/GUI/campaign surfaces.
 
     Every action operates on the durable state under ``root/.pedacito/rescue``;
     a fresh process/session re-opens the same state so one-use consent cannot
     be replayed across restarts.
     """
+    if params is not None and not isinstance(params, Mapping):
+        raise RescueDenied(("invalid_params",))
     params = dict(params or {})
-    root_path = Path(root)
+    root_path = _workspace_root(root)
     session = rescue_session_from_cfg(
         cfg, root_path, transport=transport,
-        state_path=params.get("state_path"), clock=clock)
+        clock=clock, billing_ledger=billing_ledger)
+    def _snapshot_paths() -> list[str]:
+        raw_paths = params.get("snapshot_paths")
+        if not isinstance(raw_paths, (list, tuple)):
+            raise RescueDenied(("invalid_snapshot_paths",))
+        return [_contained_relative(root_path, p) for p in raw_paths]
     op_name = str(action or "").strip().lower().replace("_", "-")
     if op_name == "preview":
         dest_raw = params.get("destination") or {}
@@ -2755,6 +3164,8 @@ def rescue_workflow_action(cfg: Any, root: str | Path, action: str,
             "local_model": params.get("local_model") or "",
             "evidence": params.get("evidence") or "",
             "attempts": params.get("attempts", 1)}
+        if not isinstance(blocker_raw, Mapping):
+            raise RescueDenied(("invalid_blocker",))
         blocker = RescueBlocker(
             reason=str(blocker_raw.get("reason") or ""),
             local_model=str(blocker_raw.get("local_model") or ""),
@@ -2762,20 +3173,29 @@ def rescue_workflow_action(cfg: Any, root: str | Path, action: str,
             failed_models=tuple(blocker_raw.get("failed_models") or ()),
             attempts=int(blocker_raw.get("attempts", 1) or 1))
         segs, extra_files = cfg_segments_from_params(
-            cfg, segments=params.get("segments"), files=params.get("files"))
-        extra = dict(params.get("extra") or {})
+            cfg, segments=params.get("segments"), files=params.get("files"),
+            root=root_path)
+        raw_extra = params.get("extra")
+        if raw_extra is not None and not isinstance(raw_extra, Mapping):
+            raise RescueDenied(("invalid_extra",))
+        extra = dict(raw_extra or {})
         extra.update(extra_files or {})
         files_arg = None
         if params.get("snapshot_paths"):
             # Revision binding tracks disk paths so changed files are detected
             # at dispatch/apply even across process restarts.
-            files_arg = [str(root_path / p) if not Path(str(p)).is_absolute()
-                         else str(p) for p in params["snapshot_paths"]]
+            files_arg = _snapshot_paths()
         elif params.get("files") and all(
                 isinstance(f, Mapping) for f in params.get("files") or ()):
-            files_arg = {str(f.get("path") or f.get("name") or ""):
-                         str(f.get("text", f.get("content", "")))
-                         for f in params["files"]}
+            files_arg = {}
+            for f in params["files"]:
+                path_key = str(f.get("path") or f.get("name") or "")
+                if path_key:
+                    _contained_path(root_path, path_key)
+                files_arg[path_key] = str(f.get("text", f.get("content", "")))
+        elif params.get("files"):
+            files_arg = [_contained_relative(root_path, p)
+                         for p in params["files"]]
         pv = session.preview(
             blocker, destination=dest, segments=segs,
             extra=extra, files=files_arg,
@@ -2815,8 +3235,7 @@ def rescue_workflow_action(cfg: Any, root: str | Path, action: str,
     if op_name == "dispatch":
         current_files = params.get("current_files")
         if current_files is None and params.get("snapshot_paths"):
-            current_files = [str(root_path / p) if not Path(str(p)).is_absolute()
-                             else str(p) for p in params["snapshot_paths"]]
+            current_files = _snapshot_paths()
         outcome = session.dispatch(
             str(params.get("nonce") or params.get("consent") or ""),
             current_files=current_files,
@@ -2847,12 +3266,13 @@ def rescue_workflow_action(cfg: Any, root: str | Path, action: str,
             raise RescueError(("consultation_id_required",))
         current_files = params.get("current_files")
         if current_files is None and params.get("snapshot_paths"):
-            current_files = [str(root_path / p) if not Path(str(p)).is_absolute()
-                             else str(p) for p in params["snapshot_paths"]]
+            current_files = _snapshot_paths()
+        apply_path = str(params.get("apply_path") or "")
+        if apply_path:
+            _contained_path(root_path, apply_path)
         result = session.apply(
             target_advice, current_files=current_files,
-            local_apply=rescue_local_apply(
-                root_path, cfg, str(params.get("apply_path") or "")),
+            local_apply=rescue_local_apply(root_path, cfg, apply_path),
             local_verifier=rescue_local_verifier(
                 root_path, cfg, str(params.get("verify_command") or "")))
         return {"ok": bool(result.success), "action": "apply",
