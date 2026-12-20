@@ -521,6 +521,8 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
                 "it to run tests or linters from the gather loop, or run the "
                 "command yourself.")
     cmd = _as_text(command).strip()
+    from .. import confinement as _confinement
+    _strict_ctx = _confinement.is_strict_context(cfg)
     # --- async command jobs (task-scoped) ---------------------------------
     action = str(job_action or "").strip().lower()
     if action == "status":
@@ -532,6 +534,9 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
         info = processes.stop_async_job(index.root, str(job_id or "").strip())
         return _render_async_job(info)
     if action == "start" or (background and not str(job_id or "").strip()):
+        if _strict_ctx:
+            return ("ERROR: background commands are disabled under strict "
+                    "grading confinement.")
         # Route through the SAME approval gate as the foreground path before
         # spawning anything: policy, allowlist, install + broker, unattended
         # gate (WP-8101 closes the async approval bypass here).
@@ -578,46 +583,62 @@ def tool_run(index, cfg, command: str, *, background: bool = False,
     cmd_rw_paths = security.select_command_external_rw_paths(
         argv, security.collect_external_write_roots(cfg, index.root),
         cwd=index.root)
-    try:
-        run_argv, box = sandbox.wrap(
-            argv, cfg, index.root,
-            extra_rw_paths=cmd_rw_paths,
-            allowed_loopback_ports=cmd_loopback_ports)
-    except sandbox.SandboxRefused as e:
-        return f"ERROR: {e}"
-    resolved, env = _resolved_execution_env(cfg, index.root)
-    rc, out, stopped, _elapsed = proc.run(
-        run_argv, cwd=index.root, timeout=timeout, idle_timeout=idle,
-        max_output=cap, env=env,
-        cancel_event=_session_cancel_event(),
-        windows_sandbox=sandbox.windows_sandbox_active(cfg, root=index.root),
-        sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=index.root),
-        bin_dirs=resolved.bin_dirs,
-        sandbox_extra_rw=cmd_rw_paths,
-        sandbox_loopback_ports=cmd_loopback_ports)
     plugin_retry_note = ""
-    if (stopped == ""
-            and _is_pytest_argv(argv)
-            and not _argv_has_pytest_plugin_override(argv)
-            and _needs_pytest_plugin_retry(rc, (out or "").strip())):
-        initial_rc = rc
-        retry_flags, retry_env = _pytest_plugin_retry_params(out or "", env)
+    if _strict_ctx:
+        resolved, env = _strict_resolved_execution_env(index.root)
+        res = _confinement.run_confined(
+            argv, root=index.root, timeout=timeout, cwd=index.root,
+            env=env, cfg=cfg, max_output=cap,
+            cancel_event=_session_cancel_event(), idle_timeout=idle)
+        if res.status == "blocked":
+            return f"ERROR: {res.error or 'confinement-unavailable'}"
+        if res.status in ("cancelled", "unreaped", "error") or not res.launched:
+            return (f"ERROR: confined command failed ({res.status}): "
+                    f"{(res.error or res.output or '')[:300]}")
+        rc = res.rc
+        out = res.output or ""
+        stopped = "timeout" if res.status == "timeout" else ""
+        box = f"strict confinement ({res.backend})"
+    else:
+        try:
+            run_argv, box = sandbox.wrap(
+                argv, cfg, index.root,
+                extra_rw_paths=cmd_rw_paths,
+                allowed_loopback_ports=cmd_loopback_ports)
+        except sandbox.SandboxRefused as e:
+            return f"ERROR: {e}"
+        resolved, env = _resolved_execution_env(cfg, index.root)
         rc, out, stopped, _elapsed = proc.run(
-            run_argv + retry_flags, cwd=index.root, timeout=timeout,
-            idle_timeout=idle, max_output=cap, env=retry_env,
+            run_argv, cwd=index.root, timeout=timeout, idle_timeout=idle,
+            max_output=cap, env=env,
             cancel_event=_session_cancel_event(),
             windows_sandbox=sandbox.windows_sandbox_active(cfg, root=index.root),
             sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=index.root),
             bin_dirs=resolved.bin_dirs,
             sandbox_extra_rw=cmd_rw_paths,
             sandbox_loopback_ports=cmd_loopback_ports)
-        flags_str = " ".join(retry_flags)
-        cmd = f"{cmd} {flags_str}"
-        plugin_retry_note = (
-            "[note: initial pytest run failed due to missing pytest "
-            f"plugin/addopts (exit {initial_rc}); automatically retried "
-            f"with `{flags_str}`]"
-        )
+        if (stopped == ""
+                and _is_pytest_argv(argv)
+                and not _argv_has_pytest_plugin_override(argv)
+                and _needs_pytest_plugin_retry(rc, (out or "").strip())):
+            initial_rc = rc
+            retry_flags, retry_env = _pytest_plugin_retry_params(out or "", env)
+            rc, out, stopped, _elapsed = proc.run(
+                run_argv + retry_flags, cwd=index.root, timeout=timeout,
+                idle_timeout=idle, max_output=cap, env=retry_env,
+                cancel_event=_session_cancel_event(),
+                windows_sandbox=sandbox.windows_sandbox_active(cfg, root=index.root),
+                sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=index.root),
+                bin_dirs=resolved.bin_dirs,
+                sandbox_extra_rw=cmd_rw_paths,
+                sandbox_loopback_ports=cmd_loopback_ports)
+            flags_str = " ".join(retry_flags)
+            cmd = f"{cmd} {flags_str}"
+            plugin_retry_note = (
+                "[note: initial pytest run failed due to missing pytest "
+                f"plugin/addopts (exit {initial_rc}); automatically retried "
+                f"with `{flags_str}`]"
+            )
     if stopped == "error":
         return f"ERROR: could not run command: {out}"
 
@@ -756,6 +777,13 @@ def _resolved_execution_env(cfg, root) -> tuple:
     return resolved, env_resolve.command_env(resolved, cfg)
 
 
+def _strict_resolved_execution_env(root) -> tuple:
+    """Strict-grading child environment: ignore cfg.env_passthrough and
+    scrub_env=false; always use the allow-list scrub."""
+    resolved = env_resolve.resolve_environment(root)
+    return resolved, env_resolve.command_env(resolved, None)
+
+
 # ------------------------------------------------------------ run_test ----
 # The gather phase's scoped test runner: ONE pytest invocation, argv-only
 # (NEVER a shell), a workspace-validated file/node target, a tight timeout,
@@ -812,6 +840,17 @@ def _pytest_runner_ok(argv: list[str], root: Path, cfg) -> bool:
     if hit is not None:
         return True
     try:
+        from .. import confinement
+        if confinement.is_strict_context(cfg):
+            _resolved, env = _strict_resolved_execution_env(root)
+            res = confinement.run_confined(
+                argv + ["--version"], root=Path(root), timeout=15, cwd=Path(root),
+                env=env, cfg=cfg, max_output=4096,
+                cancel_event=_session_cancel_event())
+            if res.ok:
+                cache[key] = argv
+                return True
+            return False
         resolved, env = _resolved_execution_env(cfg, root)
         rc, _out, stopped, _el = proc.run(
             argv + ["--version"], cwd=root, timeout=15, max_output=4096,
@@ -875,6 +914,14 @@ def _run_test_runner(root: Path, cfg) -> list[str] | None:
             candidates.append(argv)
     if shutil.which("pytest"):
         candidates.append(["pytest"])
+    try:
+        from .. import confinement
+        if confinement.is_strict_context(cfg):
+            # Strict grading always runs the canonical interpreter argv; the
+            # confined execution + refusal path lives in tool_run_test.
+            return [sys.executable, "-m", "pytest"]
+    except Exception:
+        pass
     for argv in candidates:
         if _pytest_runner_ok(argv, root, cfg):
             return list(argv)
@@ -979,20 +1026,36 @@ def _maybe_run_test_node(root: Path, cfg, tgt: str, filt: str):
     gate_err = _pkg_call("_run_gate", cfg, display, root)
     if gate_err:
         return gate_err
-    try:
-        run_argv, box = sandbox.wrap(argv, cfg, root)
-    except sandbox.SandboxRefused as e:
-        return f"ERROR: {e}"
-    resolved, env = _resolved_execution_env(cfg, root)
-    rc, out, stopped, _elapsed = proc.run(
-        run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
-        max_output=cap, env=env,
-        cancel_event=_session_cancel_event(),
-        windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
-        sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
-        bin_dirs=resolved.bin_dirs)
-    if stopped == "error":
-        return f"ERROR: could not run the Node tests: {str(out)[:300]}"
+    from .. import confinement
+    if confinement.is_strict_context(cfg):
+        resolved, env = _strict_resolved_execution_env(root)
+        res = confinement.run_confined(
+            argv, root=Path(root), timeout=timeout, cwd=Path(root),
+            env=env, cfg=cfg, max_output=cap,
+            cancel_event=_session_cancel_event(), idle_timeout=timeout)
+        if res.status == "blocked":
+            return f"ERROR: {res.error or 'confinement-unavailable'}"
+        if res.status in ("cancelled", "unreaped", "error") or not res.launched:
+            return (f"ERROR: could not run the Node tests under confinement "
+                    f"({res.status}): {(res.error or res.output or '')[:300]}")
+        rc, out = res.rc, res.output or ""
+        stopped = "timeout" if res.status == "timeout" else ""
+        box = f"strict confinement ({res.backend})"
+    else:
+        try:
+            run_argv, box = sandbox.wrap(argv, cfg, root)
+        except sandbox.SandboxRefused as e:
+            return f"ERROR: {e}"
+        resolved, env = _resolved_execution_env(cfg, root)
+        rc, out, stopped, _elapsed = proc.run(
+            run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
+            max_output=cap, env=env,
+            cancel_event=_session_cancel_event(),
+            windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+            sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
+            bin_dirs=resolved.bin_dirs)
+        if stopped == "error":
+            return f"ERROR: could not run the Node tests: {str(out)[:300]}"
     try:
         from .. import memory
         memory.observe_command(root, display, rc == 0 and stopped == "",
@@ -1162,20 +1225,36 @@ def _run_polyglot_test(root: Path, cfg, argv: list[str], kind: str,
     gate_err = _pkg_call("_run_gate", cfg, display, root)
     if gate_err:
         return gate_err
-    try:
-        run_argv, box = sandbox.wrap(argv, cfg, root)
-    except sandbox.SandboxRefused as e:
-        return f"ERROR: {e}"
-    resolved, env = _resolved_execution_env(cfg, root)
-    rc, out, stopped, _elapsed = proc.run(
-        run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
-        max_output=cap, env=env,
-        cancel_event=_session_cancel_event(),
-        windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
-        sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
-        bin_dirs=resolved.bin_dirs)
-    if stopped == "error":
-        return f"ERROR: could not run the tests: {str(out)[:300]}"
+    from .. import confinement
+    if confinement.is_strict_context(cfg):
+        resolved, env = _strict_resolved_execution_env(root)
+        res = confinement.run_confined(
+            argv, root=Path(root), timeout=timeout, cwd=Path(root),
+            env=env, cfg=cfg, max_output=cap,
+            cancel_event=_session_cancel_event(), idle_timeout=timeout)
+        if res.status == "blocked":
+            return f"ERROR: {res.error or 'confinement-unavailable'}"
+        if res.status in ("cancelled", "unreaped", "error") or not res.launched:
+            return (f"ERROR: could not run the tests under confinement "
+                    f"({res.status}): {(res.error or res.output or '')[:300]}")
+        rc, out = res.rc, res.output or ""
+        stopped = "timeout" if res.status == "timeout" else ""
+        box = f"strict confinement ({res.backend})"
+    else:
+        try:
+            run_argv, box = sandbox.wrap(argv, cfg, root)
+        except sandbox.SandboxRefused as e:
+            return f"ERROR: {e}"
+        resolved, env = _resolved_execution_env(cfg, root)
+        rc, out, stopped, _elapsed = proc.run(
+            run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
+            max_output=cap, env=env,
+            cancel_event=_session_cancel_event(),
+            windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+            sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
+            bin_dirs=resolved.bin_dirs)
+        if stopped == "error":
+            return f"ERROR: could not run the tests: {str(out)[:300]}"
     try:
         from .. import memory
         memory.observe_command(root, display, rc == 0 and stopped == "",
@@ -1589,48 +1668,64 @@ def tool_run_test(index, cfg, target: str = "", k_filter: str = "") -> str:
     gate_err = _pkg_call("_run_gate", cfg, display, root)
     if gate_err:
         return gate_err
-    try:
-        run_argv, box = sandbox.wrap(argv, cfg, root)
-    except sandbox.SandboxRefused as e:
-        return f"ERROR: {e}"
-    resolved, env = _resolved_execution_env(cfg, root)
-    # BUG-009: a private basetemp keeps pytest's `pytest-of-<user>` tree out
-    # of the project root (also a Windows sandbox writable dir and temp env).
-    from .. import testsel as testsel_mod
-    scratch = tempfile.mkdtemp(prefix="pdc-pytest-")
-    run_argv += testsel_mod._pytest_temp_args(testsel_mod._pytest_basetemp(scratch))
-    env = dict(env)
-    env.update(testsel_mod._pytest_temp_env(scratch))
     plugin_retry_note = ""
-    try:
-        rc, out, stopped, _elapsed = proc.run(
-            run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
-            max_output=cap, env=env,
-            cancel_event=_session_cancel_event(),
-            windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
-            sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
-            writable_dirs=(Path(scratch),),
-            bin_dirs=resolved.bin_dirs)
-        if stopped == "" and _needs_pytest_plugin_retry(rc, (out or "").strip()):
-            initial_rc = rc
-            retry_flags, retry_env = _pytest_plugin_retry_params(out or "", env)
+    from .. import confinement
+    if confinement.is_strict_context(cfg):
+        resolved, env = _strict_resolved_execution_env(root)
+        res = confinement.run_confined(
+            argv, root=Path(root), timeout=timeout, cwd=Path(root),
+            env=env, cfg=cfg, max_output=cap,
+            cancel_event=_session_cancel_event(), idle_timeout=timeout)
+        if res.status == "blocked":
+            return f"ERROR: {res.error or 'confinement-unavailable'}"
+        if res.status in ("cancelled", "unreaped", "error") or not res.launched:
+            return (f"ERROR: could not run pytest under confinement "
+                    f"({res.status}): {(res.error or res.output or '')[:300]}")
+        rc, out = res.rc, res.output or ""
+        stopped = "timeout" if res.status == "timeout" else ""
+        box = f"strict confinement ({res.backend})"
+    else:
+        try:
+            run_argv, box = sandbox.wrap(argv, cfg, root)
+        except sandbox.SandboxRefused as e:
+            return f"ERROR: {e}"
+        resolved, env = _resolved_execution_env(cfg, root)
+        # BUG-009: a private basetemp keeps pytest's `pytest-of-<user>` tree out
+        # of the project root (also a Windows sandbox writable dir and temp env).
+        from .. import testsel as testsel_mod
+        scratch = tempfile.mkdtemp(prefix="pdc-pytest-")
+        run_argv += testsel_mod._pytest_temp_args(testsel_mod._pytest_basetemp(scratch))
+        env = dict(env)
+        env.update(testsel_mod._pytest_temp_env(scratch))
+        try:
             rc, out, stopped, _elapsed = proc.run(
-                run_argv + retry_flags, cwd=root, timeout=timeout,
-                idle_timeout=timeout, max_output=cap, env=retry_env,
+                run_argv, cwd=root, timeout=timeout, idle_timeout=timeout,
+                max_output=cap, env=env,
                 cancel_event=_session_cancel_event(),
                 windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
                 sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
                 writable_dirs=(Path(scratch),),
                 bin_dirs=resolved.bin_dirs)
-            flags_str = " ".join(retry_flags)
-            display = f"{display} {flags_str}"[:200]
-            plugin_retry_note = (
-                "[note: initial pytest run failed due to missing pytest "
-                f"plugin/addopts (exit {initial_rc}); automatically retried "
-                f"with `{flags_str}`]"
-            )
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+            if stopped == "" and _needs_pytest_plugin_retry(rc, (out or "").strip()):
+                initial_rc = rc
+                retry_flags, retry_env = _pytest_plugin_retry_params(out or "", env)
+                rc, out, stopped, _elapsed = proc.run(
+                    run_argv + retry_flags, cwd=root, timeout=timeout,
+                    idle_timeout=timeout, max_output=cap, env=retry_env,
+                    cancel_event=_session_cancel_event(),
+                    windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+                    sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
+                    writable_dirs=(Path(scratch),),
+                    bin_dirs=resolved.bin_dirs)
+                flags_str = " ".join(retry_flags)
+                display = f"{display} {flags_str}"[:200]
+                plugin_retry_note = (
+                    "[note: initial pytest run failed due to missing pytest "
+                    f"plugin/addopts (exit {initial_rc}); automatically retried "
+                    f"with `{flags_str}`]"
+                )
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
     if stopped == "error":
         return f"ERROR: could not run pytest: {str(out)[:300]}"
 

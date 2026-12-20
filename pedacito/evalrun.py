@@ -35,7 +35,6 @@ import copy
 import hashlib
 import json
 import math
-import os
 import platform
 import random
 import re
@@ -576,7 +575,8 @@ def classify_failure(task: EvalTask, tr, ok_edit: bool, tests_ok, root: Path,
     if task.kind == "question":
         return "" if _answer_ok(task, reply) else _classify_question(
             task, tr, root)
-    if ok_edit and tests_ok is not False:
+    if ok_edit and (tests_ok is True or (
+            tests_ok is None and not getattr(task, "test_cmd", ""))):
         return ""
     if tests_ok is False and ok_edit:
         return "test regression"
@@ -756,56 +756,80 @@ def _grader_target(root: Path, task, grader_dir) -> Path | None:
     return candidates[0] if candidates else gd
 
 
-def _run_tests_status(root: Path, task: EvalTask, *, grader_dir=None
-                      ) -> tuple[bool | None, str]:
-    """Run the task's test; return (ok, status) where status is '' normally
-    and 'timeout' when the test process hit its time budget."""
+def _run_tests_status(root: Path, task: EvalTask, *, grader_dir=None,
+                      cfg=None) -> tuple[bool | None, str]:
+    """Run the task's test inside strict confinement.
+
+    Returns ``(ok, status)``.  ``status`` is ``""`` for a normal test verdict,
+    ``"timeout"`` when the test process hit its budget, or an explicit
+    confinement outcome (``"confinement-unavailable"``, ``"cancelled"``,
+    ``"unreaped"``, ``"error"``).  A confinement refusal/stop is NEVER mapped
+    to ``None`` (which legacy callers read as an optional missing-pytest pass).
+    """
     if not task.test_cmd:
         return None, ""
     if grader_dir is None:
         grader_dir = getattr(task, "grader_dir", "") or None
-    from . import proc
+    from . import confinement
     cmd = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider"]
-    env = None
+    env: dict[str, str] = {}
     target = _grader_target(Path(root), task, grader_dir)
+    read_only: list[Path] = []
     if target is not None:
         cmd.append(str(target))
-        env = dict(os.environ)
-        existing = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = str(Path(root)) + (
-            os.pathsep + existing if existing else "")
+        env["PYTHONPATH"] = str(Path(root))
+        gd = Path(str(grader_dir)) if grader_dir is not None else target.parent
+        if not gd.is_absolute() and not gd.exists():
+            gd = Path(root) / gd
+        try:
+            gd_real = gd.resolve() if gd.exists() else target.parent.resolve()
+        except OSError:
+            gd_real = target.parent
+        read_only.append(gd_real)
     else:
         cmd.append(task.test_cmd)
     timeout = getattr(task, "timeout_s", None)
     timeout = float(timeout) if isinstance(timeout, (int, float)) \
         and not isinstance(timeout, bool) and timeout > 0 else 120.0
-    rc, out, stopped, _el = proc.run(
-        cmd, cwd=root, timeout=timeout, max_output=4000, env=env)
-    if stopped == "timeout":
+    res = confinement.run_confined(
+        cmd, root=Path(root), timeout=timeout, cwd=Path(root),
+        read_only_paths=read_only, env=env, cfg=cfg, max_output=4000)
+    if res.status == "blocked":
+        return False, "confinement-unavailable"
+    if res.status == "timeout":
         return False, "timeout"
-    if stopped or rc is None or "No module named pytest" in out:
-        return None, ""
-    return rc == 0, ""
+    if res.status in ("cancelled", "unreaped", "error"):
+        return False, "confinement-unavailable"
+    if not res.launched:
+        return False, "confinement-unavailable"
+    out = res.output or ""
+    if "No module named pytest" in out:
+        # Genuine optional missing pytest distinction (only after the test
+        # actually ran inside confinement; never a confinement failure).
+        return None, "pytest-unavailable"
+    return res.status == "ok" and res.rc == 0, ""
 
 
-def _run_tests(root: Path, task: EvalTask, *, grader_dir=None):
+def _run_tests(root: Path, task: EvalTask, *, grader_dir=None, cfg=None):
     """True/False for the task's test, None when it has none or pytest is
     unavailable."""
-    return _run_tests_status(root, task, grader_dir=grader_dir)[0]
+    return _run_tests_status(root, task, grader_dir=grader_dir,
+                             cfg=cfg)[0]
 
 
 _DEFAULT_RUN_TESTS = _run_tests
 
 
-def isolated_grade(root: Path, task: EvalTask, grader_dir=None):
+def isolated_grade(root: Path, task: EvalTask, grader_dir=None, *, cfg=None):
     """Grade `task` using an immutable test directory outside `root`.
 
     The workspace copy stays untouched: tests run from `grader_dir` with
-    `PYTHONPATH=str(root)` so source imports resolve against the copy.
-    Returns True/False/None like `_run_tests`."""
+    `PYTHONPATH=str(root)` so source imports resolve against the copy, and the
+    test subprocess runs inside strict confinement.  Returns True/False/None
+    like `_run_tests`; confinement failure yields False, never None/pass."""
     if grader_dir is None:
         grader_dir = getattr(task, "grader_dir", None)
-    return _run_tests(Path(root), task, grader_dir=grader_dir)
+    return _run_tests(Path(root), task, grader_dir=grader_dir, cfg=cfg)
 
 
 def _site_calls(client, site: str) -> int:
@@ -871,6 +895,13 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
         c.review = False
         c.allow_shell = task.verify_tests
         c.verify_tests = task.verify_tests
+        # Strict grading boundary for this eval run: any model-triggered
+        # shell/test execution (verify_tests) is confined, never host-access.
+        from . import confinement as _confinement
+        try:
+            setattr(c, _confinement.STRICT_ATTR, True)
+        except Exception:
+            pass
         c.log_sessions = False
         c.refresh_summaries = 0
         c.sources = dict(cfg.sources or {})
@@ -990,11 +1021,25 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
                         test_status = ""
                     else:
                         tests_ok, test_status = _run_tests_status(
-                            tmp, task, grader_dir=grader_dir)
+                            tmp, task, grader_dir=grader_dir, cfg=c)
                 else:
                     tests_ok = None if not task.test_cmd else False
                 row["tests_ok"] = tests_ok
-                row["passed"] = bool(ok_edit and tests_ok is not False)
+                row["confinement_status"] = test_status or "ok"
+                if not task.test_cmd:
+                    tests_passed = tests_ok is None or tests_ok is True
+                elif test_status in ("confinement-unavailable", "timeout"):
+                    tests_passed = False
+                elif tests_ok is True:
+                    tests_passed = True
+                elif tests_ok is None and test_status in ("", "pytest-unavailable"):
+                    # Legacy optional-pytest contract: genuinely missing
+                    # pytest after a confined run; confinement failures are
+                    # explicit False above and never reach this branch.
+                    tests_passed = True
+                else:
+                    tests_passed = False
+                row["passed"] = bool(ok_edit and tests_passed)
                 row["criteria"] = build_criteria(task, tmp, tests_ok=tests_ok)
         else:
             tests_ok = None
@@ -1029,6 +1074,8 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
             row["failure"] = ""
         elif test_status == "timeout":
             row["failure"] = "timeout"
+        elif test_status == "confinement-unavailable":
+            row["failure"] = "confinement-unavailable"
         else:
             row["failure"] = classify_failure(
                 task, tr, ok_edit, tests_ok, tmp, truncated)
@@ -1258,7 +1305,7 @@ _LABELS_V1 = frozenset({
 # v2 splits question failures ("wrong answer") into the prose taxonomy.
 _LABELS_V2 = (_LABELS_V1 - {"wrong answer"}) | {
     "retrieval miss", "ungrounded citation", "invented behaviour",
-    "over-refusal", "test_tampering", "timeout"}
+    "over-refusal", "test_tampering", "timeout", "confinement-unavailable"}
 _LABELS = {1: _LABELS_V1, 2: _LABELS_V2}
 
 # One task more or fewer passing is noise; the gate tolerates exactly that.

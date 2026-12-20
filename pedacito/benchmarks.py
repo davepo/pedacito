@@ -1789,9 +1789,32 @@ def _suite_from_pytest(kind: str, proc: subprocess.CompletedProcess,
                        ran=True)
 
 
-def run_model_tests(project_dir: Path, timeout: int = 180) -> SuiteResult:
+def _blocked_suite(kind: str, result, *, checks=None) -> SuiteResult:
+    text = (result.error
+            or f"confinement-unavailable: strict confinement refused ({result.status})")
+    if not text.lower().startswith("confinement-unavailable"):
+        text = "confinement-unavailable: " + text
+    if checks is not None:
+        for c in checks:
+            c.passed = False
+            c.detail = text[:500]
+        return SuiteResult(kind, False, 0, len(checks), -1, output=text,
+                           ran=False, checks=list(checks))
+    return SuiteResult(kind, False, 0, 0, -1, output=text, ran=False)
+
+
+def _confined_completed(cmd: list[str], result) -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(
+        cmd, int(result.rc if result.rc is not None else -1),
+        stdout=result.output or "", stderr="")
+
+
+def run_model_tests(project_dir: Path, timeout: int = 180, *,
+                    cfg=None) -> SuiteResult:
     """Run the tests the model generated (`pytest -q`), or its verification
-    script for an HTML benchmark when it generated no pytest file."""
+    script for an HTML benchmark when it generated no pytest file, inside
+    strict confinement."""
+    from . import confinement
     project_dir = Path(project_dir)
     test_files = [
         p for p in project_dir.rglob("*.py")
@@ -1803,34 +1826,42 @@ def run_model_tests(project_dir: Path, timeout: int = 180) -> SuiteResult:
     if test_files:
         cmd = [sys.executable, "-m", "pytest", "-q", "--tb=short",
                "-p", "no:cacheprovider"]
-        try:
-            proc = subprocess.run(cmd, cwd=str(project_dir),
-                                  capture_output=True, text=True,
-                                  encoding="utf-8", errors="replace",
-                                  timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
+        res = confinement.run_confined(
+            cmd, root=project_dir, timeout=timeout, cwd=project_dir, cfg=cfg)
+        if res.status == "blocked":
+            return _blocked_suite("model_tests", res)
+        if res.status == "timeout":
             return SuiteResult(
                 "model_tests", False, 0, 0, -1,
-                output=f"Model tests timed out after {timeout}s.\n{exc}",
+                output=f"Model tests timed out after {timeout}s "
+                       f"inside strict confinement.\n{res.output or ''}",
                 ran=True)
-        return _suite_from_pytest("model_tests", proc)
+        if res.status in ("cancelled", "unreaped", "error") or not res.launched:
+            return _blocked_suite("model_tests", res)
+        return _suite_from_pytest(
+            "model_tests", _confined_completed(cmd, res))
     for verify_name in ("verify_kanban.py", "verify_viewer3d.py"):
         verify = project_dir / verify_name
         if not verify.is_file():
             continue
-        try:
-            proc = subprocess.run(
-                [sys.executable, str(verify)], cwd=str(project_dir),
-                capture_output=True, text=True, encoding="utf-8",
-                errors="replace", timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            return SuiteResult("model_tests", False, 0, 0, -1,
-                               output=f"{verify_name} timed out.\n{exc}")
-        output = (proc.stdout or "") + (("\n" + proc.stderr)
-                                        if proc.stderr else "")
-        return SuiteResult("model_tests", proc.returncode == 0,
-                           1 if proc.returncode == 0 else 0, 1,
-                           proc.returncode, output=output, ran=True)
+        cmd = [sys.executable, str(verify)]
+        res = confinement.run_confined(
+            cmd, root=project_dir, timeout=timeout, cwd=project_dir, cfg=cfg)
+        if res.status == "blocked":
+            return _blocked_suite("model_tests", res)
+        if res.status == "timeout":
+            return SuiteResult(
+                "model_tests", False, 0, 0, -1,
+                output=f"{verify_name} timed out after {timeout}s inside "
+                       f"strict confinement.\n{res.output or ''}",
+                ran=True)
+        if res.status in ("cancelled", "unreaped", "error") or not res.launched:
+            return _blocked_suite("model_tests", res)
+        output = res.output or ""
+        return SuiteResult("model_tests", res.status == "ok" and res.rc == 0,
+                           1 if res.status == "ok" and res.rc == 0 else 0, 1,
+                           res.rc if res.rc is not None else -1,
+                           output=output, ran=True)
     return SuiteResult(
         "model_tests", False, 0, 0, -1, ran=False,
         output="No model-generated test files were found "
@@ -1854,8 +1885,10 @@ def _parse_holdout_verdicts(output: str,
 
 
 def run_holdout(project_dir: Path, benchmark: Benchmark | str,
-                timeout: int = 180) -> SuiteResult:
-    """Run the hidden rubric against a generated project."""
+                timeout: int = 180, *, cfg=None) -> SuiteResult:
+    """Run the hidden rubric against a generated project inside strict
+    confinement, with the holdout test directory mounted read-only."""
+    from . import confinement
     project_dir = Path(project_dir)
     if isinstance(benchmark, str):
         benchmark = get_benchmark(benchmark)
@@ -1863,27 +1896,36 @@ def run_holdout(project_dir: Path, benchmark: Benchmark | str,
     with tempfile.TemporaryDirectory(prefix="pedacito_bench_") as td:
         test_path = Path(td) / f"test_holdout_{benchmark.id}.py"
         test_path.write_text(source, encoding="utf-8")
-        env = os.environ.copy()
-        old_path = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = str(project_dir) + (
-            os.pathsep + old_path if old_path else "")
-        env["PEDC_BENCH_PROJECT"] = str(project_dir)
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env = {
+            "PYTHONPATH": str(project_dir),
+            "PEDC_BENCH_PROJECT": str(project_dir),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
         cmd = _pytest_command(test_path)
-        try:
-            proc = subprocess.run(cmd, cwd=td, env=env, capture_output=True,
-                                  text=True, encoding="utf-8",
-                                  errors="replace", timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            output = (f"Holdout rubric timed out after {timeout}s.\n{exc}\n")
+        res = confinement.run_confined(
+            cmd, root=project_dir, timeout=timeout, cwd=Path(td),
+            read_only_paths=[Path(td)], env=env, cfg=cfg)
+        if res.status == "blocked":
+            checks = [CheckResult(c.id, c.description, False,
+                                  "confinement-unavailable")
+                      for c in benchmark.rubric]
+            return _blocked_suite("holdout", res, checks=checks)
+        if res.status == "timeout":
+            output = (f"Holdout rubric timed out after {timeout}s inside "
+                      f"strict confinement.\n{res.output or ''}\n")
             results = [CheckResult(c.id, c.description, False,
                                    "timed out") for c in benchmark.rubric]
             return SuiteResult("holdout", False, 0, len(results), -1,
                                output=output, ran=True, checks=results)
-    output = (proc.stdout or "") + (("\n" + proc.stderr)
-                                   if proc.stderr else "")
+        if res.status in ("cancelled", "unreaped", "error") or not res.launched:
+            checks = [CheckResult(c.id, c.description, False,
+                                  res.error or res.status)
+                      for c in benchmark.rubric]
+            return _blocked_suite("holdout", res, checks=checks)
+        proc = _confined_completed(cmd, res)
+    output = proc.stdout or ""
     verdicts = _parse_holdout_verdicts(output, benchmark.rubric)
-    checks: list[CheckResult] = []
+    checks = []
     for check in benchmark.rubric:
         verdict = verdicts.get(check.test_name, "")
         passed = verdict.startswith("PASSED")
@@ -2244,14 +2286,16 @@ def _write_task_file(project: Path, benchmark: Benchmark) -> None:
 
 def _generate_with_scaffold(project: Path, cfg, client,
                             benchmark: Benchmark) -> int:
-    """Run the normal plan -> skeleton -> build loop for one benchmark."""
-    from . import scaffold
+    """Run the normal plan -> skeleton -> build loop for one benchmark under
+    the strict grading confinement context."""
+    from . import confinement, scaffold
+    strict_cfg = confinement.mark_strict_context(cfg)
     spec = scaffold.Spec(text=benchmark.task,
                          name_hint=benchmark.title)
     return scaffold.run_new(
-        project, cfg, client, spec, apply=True,
+        project, strict_cfg, client, spec, apply=True,
         repair_rounds=getattr(cfg, "auto_repair_rounds", 2),
-        verbose=True,
+        verbose=True, strict=True,
     )
 
 
@@ -2340,12 +2384,12 @@ def run_benchmark(profile: str = "", benchmark_id: str = "",
     _write_task_file(project, benchmark)
 
     say("Running the model's own tests...")
-    model_tests = run_model_tests(project, timeout=model_timeout)
+    model_tests = run_model_tests(project, timeout=model_timeout, cfg=cfg)
     say(f"Model tests: {model_tests.passed}/{model_tests.total} "
         f"({'passed' if model_tests.ok else 'failed'})")
 
     say("Running the hidden holdout rubric...")
-    rubric = run_holdout(project, benchmark, timeout=holdout_timeout)
+    rubric = run_holdout(project, benchmark, timeout=holdout_timeout, cfg=cfg)
     say(f"Holdout rubric: {rubric.passed}/{rubric.total} checks passed")
     _delete_bytecode(project)
 
@@ -2788,18 +2832,48 @@ def _files_ok(root: Path, expect: dict, forbid: dict | None = None) -> bool:
     return True
 
 
-def _rubric_tests_ok(root: Path, test_cmd: str):
-    """True/False for a rubric's pytest command, None when it has none or the
-    run could not happen (mirrors evalrun._run_tests)."""
+def _rubric_tests_status(root: Path, test_cmd: str, *, cfg=None
+                         ) -> tuple[bool | None, str]:
+    """Run a rubric's pytest command inside strict confinement.
+
+    Returns ``(ok, status)``.  Confinement refusal/stopped/unreaped/timeout
+    yields ``(False, status)``; only a genuinely missing pytest returns
+    ``(None, "pytest-unavailable")`` after the confined process actually ran.
+    """
     if not test_cmd:
-        return None
-    from . import proc
-    rc, out, stopped, _el = proc.run(
-        [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
-         test_cmd], cwd=root, timeout=120, max_output=4000)
-    if stopped or rc is None or "No module named pytest" in out:
-        return None
-    return rc == 0
+        return None, ""
+    from . import confinement
+    cmd = [sys.executable, "-m", "pytest", "-q", "-x", "-p",
+           "no:cacheprovider", test_cmd]
+    timeout = float(getattr(cfg, "test_timeout", 120) or 120) \
+        if cfg is not None and isinstance(getattr(cfg, "test_timeout", None),
+                                          (int, float)) else 120.0
+    timeout = max(1.0, min(timeout, 120.0))
+    res = confinement.run_confined(
+        cmd, root=Path(root), timeout=timeout, cwd=Path(root),
+        cfg=cfg, max_output=4000)
+    if res.status == "blocked":
+        return False, "confinement-unavailable"
+    if res.status == "timeout":
+        return False, "timeout"
+    if res.status in ("cancelled", "unreaped", "error") or not res.launched:
+        return False, "confinement-unavailable"
+    out = res.output or ""
+    if "No module named pytest" in out:
+        return None, "pytest-unavailable"
+    return res.status == "ok" and res.rc == 0, ""
+
+
+_DEFAULT_RUBRIC_TESTS_OK = None
+
+
+def _rubric_tests_ok(root: Path, test_cmd: str, *, cfg=None):
+    """True/False for a rubric's pytest command, None when it has none or
+    pytest is genuinely unavailable (mirrors evalrun._run_tests)."""
+    return _rubric_tests_status(root, test_cmd, cfg=cfg)[0]
+
+
+_DEFAULT_RUBRIC_TESTS_OK = _rubric_tests_ok
 
 
 def run_rubric_task(task, cfg, client, *, files: dict,
@@ -2853,6 +2927,11 @@ def run_rubric_task(task, cfg, client, *, files: dict,
         c.review = False
         c.allow_shell = bool(test_cmd)
         c.verify_tests = bool(test_cmd)
+        from . import confinement as _confinement
+        try:
+            setattr(c, _confinement.STRICT_ATTR, True)
+        except Exception:
+            pass
         c.log_sessions = False
         c.refresh_summaries = 0
         c.sources = dict(getattr(cfg, "sources", {}) or {})
@@ -2886,8 +2965,37 @@ def run_rubric_task(task, cfg, client, *, files: dict,
             blocks_ok = all(r.ok for r in (tr.results or []))
             ok_edit = bool(tr.applied and blocks_ok
                            and _files_ok(tmp, expect, forbid))
-            tests_ok = _rubric_tests_ok(tmp, test_cmd) if ok_edit else None
-            row["passed"] = bool(ok_edit and tests_ok is not False)
+            test_status = ""
+            tests_ok = None
+            if ok_edit and test_cmd:
+                if _rubric_tests_ok is _DEFAULT_RUBRIC_TESTS_OK:
+                    tests_ok, test_status = _rubric_tests_status(
+                        tmp, test_cmd, cfg=c)
+                else:
+                    try:
+                        tests_ok = _rubric_tests_ok(tmp, test_cmd, cfg=c)
+                    except TypeError:
+                        tests_ok = _rubric_tests_ok(tmp, test_cmd)
+                    test_status = ""
+            elif not test_cmd:
+                tests_ok = None
+            row["tests_ok"] = tests_ok
+            row["confinement_status"] = test_status or "ok"
+            if not test_cmd:
+                tests_passed = True
+            elif test_status in ("confinement-unavailable", "timeout"):
+                tests_passed = False
+            elif tests_ok is True:
+                tests_passed = True
+            elif tests_ok is None and test_status in ("", "pytest-unavailable"):
+                tests_passed = True
+            else:
+                tests_passed = False
+            row["passed"] = bool(ok_edit and tests_passed)
+            if test_status == "confinement-unavailable":
+                row["error"] = "confinement-unavailable: strict confinement refused"
+            elif test_status == "timeout" and not row.get("error"):
+                row["error"] = "confinement timeout"
             row["repair_calls"] = max(0, site_calls("repair") - repair_before)
             fuzzy = sum(1 for r in (tr.results or [])
                         if getattr(r, "fuzzy", False))
