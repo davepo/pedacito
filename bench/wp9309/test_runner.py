@@ -4492,3 +4492,323 @@ def test_report_and_verify_accept_additive_telemetry_fields(tmp_path):
     names = {c["name"]: c for c in verification["checks"]}
     assert names["receipt-hashes"]["ok"] is True
     assert verification["coverage"]["measured_cells"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# WP-9309 runner action_log consumer REPAIR 1 (AL-F01..AL-F05)
+# --------------------------------------------------------------------------- #
+
+def _comparator_row(now: float | None = None) -> dict:
+    """A VALID opencode_adapter comparator row (REQUIRED_ROW_FIELDS incl.
+    timestamps) — it carries NO product action telemetry."""
+    now = time.time() if now is None else now
+    return {"replies": "done", "steps": ["s1"], "changed": ["f"],
+            "turns": 1, "timestamps": {"start_epoch": now - 1.0,
+                                       "finish_epoch": now},
+            "tokens": {"prompt": 10, "output": 5},
+            "metrics": {"calls": 1}, "failure": None}
+
+
+def _default_empty_benchmark_result(tmp_path):
+    """A real BenchmarkResult with the WP-9630 telemetry defaults empty
+    (action_log=[], action_log_meta={}, timestamps={}, first_useful_action=
+    None)."""
+    from pedacito import benchmarks
+    ok = benchmarks.SuiteResult(kind="model_tests", ok=True, passed=1,
+                                total=1, returncode=0)
+    return benchmarks.BenchmarkResult(
+        benchmark_id="b", title="t", category="c", profile="p", model="m",
+        project_dir=tmp_path, base_dir=tmp_path, started_at="2026-01-01",
+        duration=1.0, generation_rc=0, generation_error="", stats={},
+        repair_rounds=0, requirement_ledger=[], model_tests=ok, rubric=ok)
+
+
+def test_al_f01_comparator_row_not_product_telemetry():
+    """AL-F01: a VALID comparator row (timestamps dict, no action log) is not
+    classified as product telemetry — extract returns None (no fabricated
+    action_log_summary / malformed flag)."""
+    row = _comparator_row()
+    assert opencode_adapter.validate_row(row) == []  # genuinely valid
+    assert runner.extract_product_telemetry(row) is None
+    # timestamps alone is not a marker key
+    assert "timestamps" not in runner.PRODUCT_TELEMETRY_MARKER_KEYS
+
+
+def test_al_f01_default_empty_benchmark_result_not_telemetry(tmp_path):
+    """AL-F01: a default-empty BenchmarkResult (action_log=[], meta={},
+    timestamps={}) is not classified as (malformed) product telemetry."""
+    result = _default_empty_benchmark_result(tmp_path)
+    assert result.action_log == [] and result.action_log_meta == {}
+    assert result.first_useful_action is None
+    assert runner.extract_product_telemetry(result) is None
+    # through a build-shaped row whose nested result is default-empty
+    row = {"passed": True, "generation_ok": True, "model_tests_ok": True,
+           "rubric_ok": True, "repair_rounds": 0, "duration": 1.0,
+           "generation_error": "", "deliverables": [], "result": result}
+    assert runner.extract_product_telemetry(row) is None
+
+
+def test_al_f01_comparator_row_through_run_single_attempt(tmp_path):
+    """AL-F01 end-to-end: a valid comparator row through run_single_attempt
+    yields action_log_summary.present=false and no malformed flag."""
+    row = _comparator_row()
+    result, receipts, events, _, _ = _run_dev_cell(
+        tmp_path, lambda count, item: dict(row))
+    rec = receipts[0]
+    assert rec["action_log_summary"]["present"] is False
+    assert rec["action_log_summary"]["schema_version"] is None
+    fu = rec["first_useful_action"]
+    assert not any(f == "product-telemetry-malformed"
+                   for f in fu.get("missing_flags", []))
+    assert not any(e["event"] in ("cell-crash", "attempt-crash-fallback")
+                   for e in events)
+
+
+def test_al_f01_default_empty_result_through_run_single_attempt(tmp_path):
+    """AL-F01 end-to-end: a default-empty BenchmarkResult (nested) through a
+    build cell yields action_log_summary.present=false, no malformed flag."""
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = _dev_cell(schedule, "benchmark_build:")
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    result_obj = _default_empty_benchmark_result(tmp_path)
+    build_row = {"passed": True, "generation_ok": True, "model_tests_ok": True,
+                 "rubric_ok": True, "repair_rounds": 0, "duration": 1.0,
+                 "generation_error": "", "deliverables": [],
+                 "result": result_obj}
+    deps, _calls = _deps(
+        server=FakeServer(),
+        build_result=lambda count, item: dict(build_row))
+    runner.execute_cell(cell, manifest=manifest, deps=deps, log=log, events=[],
+                        lh7_corpus={"tasks": []}, config={},
+                        instance=tmp_path / "inst", bwrap_enabled=False,
+                        deadline=1e9)
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    rec = receipts[0]
+    assert rec["action_log_summary"]["present"] is False
+    fu = rec["first_useful_action"]
+    assert not any(f == "product-telemetry-malformed"
+                   for f in fu.get("missing_flags", []))
+
+
+def test_al_f02_run_build_task_surfaces_action_log(monkeypatch, tmp_path):
+    """AL-F02: run_build_task surfaces the raw action_log from the
+    BenchmarkResult so the returned row is self-contained (entries>0)."""
+    from pedacito import benchmarks
+    now = time.time()
+    fu = {"kind": "lookup", "observed": True, "timestamp_epoch": now,
+          "timestamp_mono": now, "elapsed_s": 0.1, "epoch_lower": now,
+          "epoch_upper": now, "precision": "exact", "action_seq": 1,
+          "missing_flags": []}
+    result_obj = SimpleNamespace(
+        generation_rc=0, generation_error="",
+        model_tests=SimpleNamespace(ok=True),
+        rubric=SimpleNamespace(ok=True), repair_rounds=0, duration=1.0,
+        requirement_ledger=[], first_useful_action=fu,
+        action_log_meta={"schema_version": "pedacito.actions.v1",
+                         "truncated": False, "dropped": 0, "complete": True},
+        timestamps={}, changed=["calc.py"],
+        action_log=[{"seq": 1, "action": "read", "phase": "lookup",
+                     "ok": True, "useful_kind": "lookup", "duration_s": 0.1},
+                    {"seq": 2, "action": "edit", "phase": "edit", "ok": True,
+                     "useful_kind": "edit", "duration_s": 0.2}])
+    monkeypatch.setattr(benchmarks, "run_benchmark", lambda **kw: result_obj)
+    row = runner.run_build_task({"id": "rpn_expression_calc"}, None, None,
+                                tmp_path, {"attempt_id": "att-1"})
+    # the row is self-contained: raw action_log surfaced
+    assert isinstance(row["action_log"], list) and len(row["action_log"]) == 2
+    assert row["action_log_entries"] == 2
+    # extract on the returned row yields entries>0 and a bounded first-useful
+    # entry whose useful_kind matches the action_seq
+    tel = runner.extract_product_telemetry(row)
+    assert tel is not None and tel["entries"] == 2
+    assert tel["first_useful_entry"]["useful_kind"] == "lookup"
+    assert tel["first_useful_entry"]["seq"] == 1
+
+
+def test_al_f02_nested_fallback_when_row_omits_log(tmp_path):
+    """AL-F02: when the top-level row carries first_useful_action but no
+    action_log entries, extract falls back to the nested result object's log."""
+    now = time.time()
+    fu = {"kind": "edit", "observed": True, "timestamp_epoch": now,
+          "timestamp_mono": now, "elapsed_s": 0.2, "epoch_lower": now,
+          "epoch_upper": now, "precision": "exact", "action_seq": 2,
+          "missing_flags": []}
+    nested = SimpleNamespace(
+        first_useful_action=fu,
+        action_log_meta={"schema_version": "pedacito.actions.v1",
+                         "truncated": False, "dropped": 0, "complete": True},
+        timestamps={}, changed=["calc.py"],
+        action_log=[{"seq": 1, "action": "read", "phase": "lookup",
+                     "ok": True, "useful_kind": "lookup", "duration_s": 0.1},
+                    {"seq": 2, "action": "edit", "phase": "edit", "ok": True,
+                     "useful_kind": "edit", "duration_s": 0.2}])
+    # row WITHOUT a top-level action_log (only summary fields + nested result)
+    row = {"passed": True, "first_useful_action": fu, "result": nested}
+    tel = runner.extract_product_telemetry(row)
+    assert tel is not None and tel["entries"] == 2
+    assert tel["first_useful_entry"]["useful_kind"] == "edit"
+    assert tel["first_useful_entry"]["seq"] == 2
+
+
+def test_al_f02_build_end_to_end_entries_preserved(monkeypatch, tmp_path):
+    """AL-F02 end-to-end: a real BenchmarkResult with a non-empty action_log
+    through execute_cell/run_single_attempt (real run_build_task) keeps
+    entries>0 and the matching useful_kind on the receipt."""
+    from pedacito import benchmarks
+    now = time.time()
+    fu = {"kind": "lookup", "observed": True, "timestamp_epoch": now,
+          "timestamp_mono": now, "elapsed_s": 0.1, "epoch_lower": now,
+          "epoch_upper": now, "precision": "exact", "action_seq": 1,
+          "missing_flags": []}
+    ok = benchmarks.SuiteResult(kind="model_tests", ok=True, passed=1,
+                                total=1, returncode=0)
+    result_obj = benchmarks.BenchmarkResult(
+        benchmark_id="rpn_expression_calc", title="t", category="c",
+        profile="p", model="m", project_dir=tmp_path, base_dir=tmp_path,
+        started_at="2026-01-01", duration=1.0, generation_rc=0,
+        generation_error="", stats={}, repair_rounds=0,
+        requirement_ledger=[], model_tests=ok, rubric=ok,
+        first_useful_action=fu,
+        action_log_meta={"schema_version": "pedacito.actions.v1",
+                         "truncated": False, "dropped": 0, "complete": True},
+        timestamps={"task_started_epoch": now - 5.0}, changed=["calc.py"],
+        action_log=[{"seq": 1, "action": "read", "phase": "lookup",
+                     "ok": True, "useful_kind": "lookup", "duration_s": 0.1},
+                    {"seq": 2, "action": "edit", "phase": "edit", "ok": True,
+                     "useful_kind": "edit", "duration_s": 0.2}])
+    monkeypatch.setattr(benchmarks, "run_benchmark", lambda **kw: result_obj)
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = _dev_cell(schedule, "benchmark_build:")
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    deps = runner.ExecuteDeps(
+        server=FakeServer(),
+        make_client=lambda model_id, context: ScriptedClient(),
+        make_cfg=lambda model_id, context: SimpleNamespace(),
+        run_build_task=runner.run_build_task,  # REAL build path
+        clock=FakeClock(), sampler=None)
+    runner.execute_cell(cell, manifest=manifest, deps=deps, log=log, events=[],
+                        lh7_corpus={"tasks": []}, config={},
+                        instance=tmp_path / "inst", bwrap_enabled=False,
+                        deadline=1e9)
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    rec = receipts[0]
+    summary = rec["action_log_summary"]
+    assert summary["present"] is True
+    assert summary["entries"] == 2
+    assert summary["first_useful_entry"]["useful_kind"] == "lookup"
+    assert summary["first_useful_entry"]["seq"] == 1
+    # the product claim is consumed (exact, within the attempt window)
+    assert rec["first_useful_action"]["source"] == "product-action-log"
+    assert rec["first_useful_action"]["precision"] == "exact"
+
+
+def test_al_f04_missing_flags_non_iterable_no_crash():
+    """AL-F04: a non-iterable missing_flags (int) never raises and a string is
+    never split into characters — both are ignored (no product flags kept)."""
+    now = time.time()
+    base = {"kind": "edit", "observed": True, "timestamp_epoch": now,
+            "timestamp_mono": now, "elapsed_s": 0.1, "epoch_lower": now,
+            "epoch_upper": now, "precision": "exact", "action_seq": 1}
+    # int missing_flags: no crash, ignored
+    fu_int = dict(base, missing_flags=5)
+    validated, flags = runner.validate_product_first_useful(fu_int)
+    assert validated is not None and flags == []
+    assert validated["missing_flags"] == []
+    # string missing_flags: NOT split into characters
+    fu_str = dict(base, missing_flags="abc")
+    validated_s, flags_s = runner.validate_product_first_useful(fu_str)
+    assert validated_s is not None and flags_s == []
+    assert validated_s["missing_flags"] == []
+    # unobserved + int/string missing_flags: no crash, flags preserved list
+    fu_u = dict(base, observed=False, missing_flags=7)
+    validated_u, flags_u = runner.validate_product_first_useful(fu_u)
+    assert validated_u is None
+    assert flags_u == ["product-first-useful-unobserved"]
+    fu_us = dict(base, observed=False, missing_flags="xy")
+    _, flags_us = runner.validate_product_first_useful(fu_us)
+    assert flags_us == ["product-first-useful-unobserved"]
+    # None missing_flags treated as empty
+    fu_none = dict(base, missing_flags=None)
+    validated_n, flags_n = runner.validate_product_first_useful(fu_none)
+    assert validated_n is not None and validated_n["missing_flags"] == []
+
+
+def test_al_f04_epoch_bounds_window_and_positive_checked():
+    """AL-F04: epoch_lower/epoch_upper get positive + attempt-window sanity."""
+    now = time.time()
+    base = {"kind": "edit", "observed": True, "timestamp_epoch": now,
+            "timestamp_mono": now, "elapsed_s": 0.1, "precision": "bounded",
+            "action_seq": 1}
+    # valid bounds inside the window -> no flags
+    ok = dict(base, epoch_lower=now - 0.5, epoch_upper=now + 0.25)
+    validated, flags = runner.validate_product_first_useful(
+        ok, start_epoch=now - 1.0, finish_epoch=now + 1.0)
+    assert validated is not None and flags == []
+    # lower before the window
+    low_bad = dict(base, epoch_lower=now - 100.0, epoch_upper=now + 0.25)
+    _, flags_low = runner.validate_product_first_useful(
+        low_bad, start_epoch=now - 1.0, finish_epoch=now + 1.0)
+    assert "product-telemetry-epoch_lower-before-attempt" in flags_low
+    # upper after the window
+    up_bad = dict(base, epoch_lower=now - 0.5, epoch_upper=now + 100.0)
+    _, flags_up = runner.validate_product_first_useful(
+        up_bad, start_epoch=now - 1.0, finish_epoch=now + 1.0)
+    assert "product-telemetry-epoch_upper-after-attempt" in flags_up
+    # non-positive bounds
+    neg = dict(base, epoch_lower=-1.0, epoch_upper=now + 0.25)
+    _, flags_neg = runner.validate_product_first_useful(neg)
+    assert "product-telemetry-invalid-epoch_lower" in flags_neg
+    zero = dict(base, epoch_lower=now - 0.5, epoch_upper=0)
+    _, flags_zero = runner.validate_product_first_useful(zero)
+    assert "product-telemetry-invalid-epoch_upper" in flags_zero
+
+
+def test_al_f05_summary_strings_bounded():
+    """AL-F05: useful_kind and schema_version strings are bounded in the
+    normalized telemetry / action summary."""
+    now = time.time()
+    fu = {"kind": "edit", "observed": True, "timestamp_epoch": now,
+          "timestamp_mono": now, "elapsed_s": 0.1, "epoch_lower": now,
+          "epoch_upper": now, "precision": "exact", "action_seq": 1,
+          "missing_flags": []}
+    row = {"first_useful_action": fu,
+           "action_log_meta": {"schema_version": "S" * 200,
+                               "truncated": False, "dropped": 0,
+                               "complete": True},
+           "timestamps": {}, "changed": [],
+           "action_log": [{"seq": 1, "action": "a" * 200, "phase": "p" * 200,
+                           "ok": True, "useful_kind": "k" * 200,
+                           "duration_s": 0.1}]}
+    tel = runner.extract_product_telemetry(row)
+    assert tel is not None
+    assert len(tel["schema_version"]) <= 64
+    assert len(tel["first_useful_entry"]["useful_kind"]) <= 40
+    assert len(tel["first_useful_entry"]["action"]) <= 64
+    assert len(tel["first_useful_entry"]["phase"]) <= 48
+
+
+def test_al_f05_scorecard_exact_requires_product_source():
+    """AL-F05: build_scorecard only trusts precision='exact' from
+    source='product-action-log'; a non-product 'exact' claim falls back to the
+    upper bound and counts as approximate."""
+    manifest, schedule, dev_cells = _scorecard_inputs()
+    cell_a = dev_cells[0]
+    rec = _final_receipt(cell_a, manifest, passed=True, start=100.0,
+                         finish=105.0)
+    rec["first_useful_action"] = {
+        "kind": "edit", "observed": True, "source": "runner-tracker",
+        "precision": "exact",  # NOT product-sourced: must be distrusted
+        "timestamp_epoch": 999.0, "epoch_lower": 100.5, "epoch_upper": 105.0,
+        "missing_flags": []}
+    card = runner.build_scorecard([rec], schedule, manifest)
+    cell = next(c for c in card["cells"] if c["corpus"] == "development"
+                and c["tier"] == "4B" and c["context"] == 8192
+                and c["repetition"] == 0)
+    # a non-product 'exact' counts as approximate, not exact
+    assert cell["first_useful_precision_counts"]["exact"] == 0
+    assert cell["first_useful_precision_counts"]["approximate"] == 1
+    # the timestamp used is the upper bound (105-100=5.0), NOT 999-100
+    assert cell["p50_first_useful_seconds"] == 5.0
+    assert cell["first_useful_seconds"] == [5.0]

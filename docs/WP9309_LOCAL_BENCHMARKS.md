@@ -11,8 +11,8 @@ remains explicitly BLOCKED — an offline repair cannot certify qualification.**
 This document describes the local benchmark runner, its frozen protocol, and how
 to read its evidence. **No complete benchmark measurement is claimed here.** The
 runner is implemented and validated offline (preflight, freeze, verify, report
-and **157** offline runner unit tests; **291** across the plan §6 nine-file
-targeted suite = 134 repo + 157 runner). Bounded development-calibration windows
+and **168** offline runner unit tests; **302** across the plan §6 nine-file
+targeted suite = 134 repo + 168 runner). Bounded development-calibration windows
 were run at development-calibration commits (§9 Run History); the full matrix
 (core 2,208 cells; final minimum 2,928 with one verified external comparator;
 optional 3,648 with the published v0.9.5 baseline) has **not** been run. Every
@@ -316,7 +316,11 @@ with the workspace as the only writable mount; **the final phase never falls
 back to unsandboxed grading** (a missing/disabled bwrap BLOCKS the cell), and
 development-calibration runs without bwrap record the honest
 `sandbox_enforced: false` flag. The **product's own** test/holdout/build-
-generation subprocesses are not bwrap-sandboxed (see §7 product gaps).
+generation subprocesses run inside strict `confinement.run_confined` (WP-9629:
+bubblewrap on Linux with a minimal read-only allowlist, failing closed
+`confinement-unavailable` without a qualifying backend — never unsandboxed);
+the pre-WP-9629 baseline wheels predate this confinement (see §7 product
+gaps).
 Isolated comparator/baseline arms receive a **strict environment allowlist**
 (no personal `OPENCODE_*`/`OPENCHAMBER_*`/proxy/credential variables, forced
 per-attempt disposable HOME/XDG) and only the **sanitized harness-view
@@ -353,35 +357,44 @@ recorded, the product timestamp/epoch bounds/elapsed/kind/action_seq ride on
 the receipt, and the product `missing_flags` are preserved verbatim. The
 sanity check rejects (never silently corrects) claims that are malformed,
 unobserved, carry an unknown precision, violate the bound ordering
-`lower <= timestamp <= upper`, have a non-negative-elapsed violation or a
-timestamp outside the attempt window (slack `PRODUCT_TS_SANITY_SLACK_S`);
+`lower <= timestamp <= upper`, have negative `elapsed_s`, a non-positive or
+out-of-window `epoch_lower`/`epoch_upper`, or a timestamp outside the attempt
+window (slack `PRODUCT_TS_SANITY_SLACK_S`); malformed `missing_flags` (not a
+list/tuple) are ignored, never crash and never split into characters;
 rejections are flagged (`product-telemetry-*` missing flags) and fall back to
 the runner tracker. `run_build_task` surfaces the `BenchmarkResult` object's
-telemetry (attribute or `to_dict` access) into the harness row so builds are
-consumed like any other row. The receipt also carries an additive
+telemetry (attribute or `to_dict` access) into the harness row — including the
+raw `action_log` — so builds are consumed like any other row with their entry
+counts intact. The receipt also carries an additive
 `action_log_summary` (schema version, truncated/dropped/complete meta, entry
 count and a bounded redacted first-useful entry summary — never prompts, raw
 replies or secrets); truncated/partial logs keep their flags, since the
 recorder preserves the earliest actions.
 
-**Runner tracker fallback (approximate, never exact).** Rows without product
-telemetry — old rows, the LH7 bench path, comparator arms and injected fakes —
-keep the predeclared request/return bound (WP9309-D08): lower = the **previous
-call return**, upper = the **request time of the first later call whose
-messages first carried the observation** (or the final call return when no
-later call exists). The first call only carries the task prompt, so
-observation-carrying calls start at the second call; a single-exchange attempt
-has no previous call return (lower stays null with a flag). Every fallback
-result is stamped `source: "runner-tracker"` and `precision: "approximate"`
-(with `first-useful-bound-approximate` when bounds exist) — a fallback is never
-claimed exact. The receipt's `first_useful_action` distinguishes the three
-origins explicitly: `source: "product-action-log"` with `precision
-"exact"/"bounded"`, `source: "runner-tracker"` with `precision "approximate"`,
-or unobserved (`observed: false`, null bounds). Unobservable values stay
-`null` with a missing flag — never fabricated; a development row with an
-integer `steps` count and no telemetry remains honestly unobservable. The
-OpenCode comparator adapter contract requires timestamps in its JSON rows so
-comparator first-useful timing is observable when that arm runs.
+**Runner tracker fallback (approximate, never exact).** A row only counts as
+carrying product telemetry when it actually has some: a non-null
+`first_useful_action`, a non-empty `action_log_meta` or a non-empty
+`action_log`. A `timestamps` dict alone is **not** a marker, so valid
+opencode_adapter comparator rows (whose contract requires `timestamps`) and
+default-empty `BenchmarkResult`s (`action_log=[]`/`action_log_meta={}`) are
+correctly classified as having **no** product telemetry — `present: false`, no
+malformed flag. Rows without product telemetry — old rows, the LH7 bench path,
+comparator arms and injected fakes — keep the predeclared request/return bound
+(WP9309-D08): lower = the **previous call return**, upper = the **request time
+of the first later call whose messages first carried the observation** (or the
+final call return when no later call exists). The first call only carries the
+task prompt, so observation-carrying calls start at the second call; a
+single-exchange attempt has no previous call return (lower stays null with a
+flag). Every fallback result is stamped `source: "runner-tracker"` and
+`precision: "approximate"` (with `first-useful-bound-approximate` when bounds
+exist) — a fallback is never claimed exact. The receipt's `first_useful_action`
+distinguishes the three origins explicitly: `source: "product-action-log"` with
+`precision "exact"/"bounded"`, `source: "runner-tracker"` with `precision
+"approximate"`, or unobserved (`observed: false`, null bounds). Unobservable
+values stay `null` with a missing flag — never fabricated; a development row
+with an integer `steps` count and no telemetry remains honestly unobservable.
+The OpenCode comparator adapter contract requires timestamps in its JSON rows
+so comparator first-useful timing is observable when that arm runs.
 
 ---
 
@@ -527,28 +540,35 @@ unexecuted and are recorded as such, never faked:
 
 ### Product-code gaps (reported separately; not edited here)
 
-Per scope, product code was **not** modified. The gaps below are reported for
-separate product WPs (WP9309-D05/D08); the first was **resolved by WP-9630**
-and is recorded here as history, the second remains open:
+Per scope, product code was **not** modified. Both former product-code gaps
+are now **resolved by their product WPs** and are recorded here as history; the
+remaining blockers are the true external inputs, not product code:
 
-1. **Per-step timestamps in the harness steps log — RESOLVED by WP-9630.**
-   `evalrun.run_task`/`run_rubric_task` rows and the `BenchmarkResult` now
-   carry bounded `pedacito.actions.v1` action telemetry
+1. **Per-step timestamps in the harness steps log — RESOLVED by WP-9630
+   (`2b7541c3`).** `evalrun.run_task`/`run_rubric_task` rows and the
+   `BenchmarkResult` now carry bounded `pedacito.actions.v1` action telemetry
    (`action_log`/`action_log_meta`/`timestamps`/`replies`/`changed`/
    `first_useful_action`), so first-useful-action time is observed exactly or
    bounded (not merely runner-approximate) for candidate development rows.
    The bench consumes it per §5. Comparator arms and the LH7 bench path still
    lack product telemetry and stay approximate.
-2. **In-product test/grading subprocesses are not bwrap-sandboxed.**
-   `evalrun._run_tests_status` uses `proc.run` and `benchmarks.run_model_tests`/
-   `run_holdout` use `subprocess.run` with inherited env — no bwrap. The runner
-   sandboxes the LH7 external holdout checks it controls and **fails closed in
-   the final phase** when bwrap enforcement is not proven (never unsandboxed
-   grading), but sandboxing the product's own test subprocesses requires a
-   separate product WP or trusted outer isolation.
+2. **In-product test/grading subprocess confinement — RESOLVED by WP-9629
+   (`14227d21`).** `evalrun._run_tests_status`, `benchmarks.run_model_tests`,
+   `run_holdout` and the rubric-test path now run inside strict
+   `confinement.run_confined` (bubblewrap on Linux with a minimal read-only
+   runtime allowlist; it **fails closed** `confinement-unavailable` when no
+   qualifying backend exists — never unsandboxed). Honest residuals, recorded
+   and **not** candidate blockers: the pre-WP-9629 baseline wheels
+   (v0.9.2/v0.9.5) predate this confinement and stay unconfined when measured
+   as comparators; and the bench's **own** bwrap enforcement for the LH7
+   external holdout checks it controls is separate and still fails closed in
+   the final phase when unproven (never unsandboxed grading).
 
-The open gap (and the comparator/LH7 telemetry residual) keep full G6c
-explicitly **BLOCKED**; an offline bench repair cannot certify them away.
+With both product-code gaps resolved, full G6c stays explicitly **BLOCKED** on
+the true external inputs — the frozen final wheel/weights, a verified external
+comparator arm (and its adapter timestamps), the LH7 human-intent review, the
+bench's own bwrap enforcement proof, and the unexecuted matrix. An offline bench
+repair cannot certify those away, and this document self-certifies nothing.
 
 ---
 
@@ -634,3 +654,22 @@ runner-approximate fallback with explicit `source`/`precision` flags. This is a
 bench/docs consumer change only — no product code is edited, no live matrix has
 been run, and full G6c remains **BLOCKED**. An independent critical review
 follows; nothing here is self-certification.
+
+An independent Neon Medium review of the consumer update (`42932555`) returned
+FAIL with five findings (AL-F01–AL-F05); **REPAIR 1** (owner pre-approved)
+fixed them all: valid opencode_adapter comparator rows and default-empty
+`BenchmarkResult`s are no longer misclassified as (malformed) product telemetry
+(`timestamps` is not a marker key; a carrier with no `first_useful_action`, no
+non-empty `action_log_meta` and no non-empty `action_log` degrades to
+`present: false`); `run_build_task` surfaces the raw `action_log` (and
+`extract_product_telemetry` falls back to the nested result object when the row
+omits the log) so build receipts keep their entry counts; the readiness gate and
+docs no longer claim the in-product subprocess confinement gap that WP-9629
+(`14227d21`) already resolved (honest residuals kept: pre-WP-9629 baseline
+wheels, the bench's own bwrap enforcement); `validate_product_first_useful` is
+crash-safe on malformed `missing_flags` (list/tuple only — never a crash, never
+a character split) and sanity-checks `epoch_lower`/`epoch_upper` for positivity
+and the attempt window; and `build_scorecard` only trusts `precision: "exact"`
+from `source: "product-action-log"`. Eleven regression tests were added (168
+runner / 302 targeted). An independent recheck follows; nothing here is
+self-certification.

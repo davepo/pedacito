@@ -1315,14 +1315,22 @@ def final_readiness_gate(*, config: dict | None = None, candidate: dict,
     if not bwrap_ok:
         missing.append("bwrap sandbox enforcement not proven; unsandboxed "
                        "grading is refused, never a fallback")
-    # Product-code gaps/residuals: cannot be fixed inside bench/docs scope
-    # (WP9309-D05/D08). The per-step-timestamp gap (WP-9630) is RESOLVED for
-    # candidate development rows: product rows now carry bounded
-    # pedacito.actions.v1 action telemetry with an observed first_useful_action
-    # (exact/bounded), which the runner consumes. What remains is the
-    # telemetry coverage residual below plus the subprocess confinement gap.
-    missing.append("product gap: in-product test/holdout subprocesses are not "
-                   "bwrap-sandboxed (separate product WP required)")
+    # Product-code gaps/residuals (WP9309-D05/D08). BOTH former product-code
+    # gaps are now RESOLVED by their product WPs and are no longer blocking:
+    #   - per-step timestamps (WP-9630 @ 2b7541c3): candidate development rows
+    #     carry bounded pedacito.actions.v1 action telemetry with an observed
+    #     first_useful_action (exact/bounded), consumed by the runner;
+    #   - in-product test/holdout subprocess confinement (WP-9629 @
+    #     14227d21): evalrun/benchmarks/rubric test+holdout paths run inside
+    #     strict confinement.run_confined (bwrap on Linux with a minimal
+    #     read-only allowlist; fails closed "confinement-unavailable" without
+    #     a qualifying backend — never unsandboxed). Residual, recorded for
+    #     honesty and NOT a candidate blocker: the pre-WP-9629 baseline wheels
+    #     (v0.9.2/v0.9.5) predate this confinement and stay unconfined when
+    #     measured as comparators. The bench's OWN bwrap enforcement for the
+    #     LH7 external holdout checks it controls is separate and still fails
+    #     closed above when unproven.
+    # The remaining product gap is the telemetry-coverage residual below.
     missing.append("product gap: first-useful precision is "
                    "product-telemetry dependent — comparator arms and any "
                    "row without pedacito.actions.v1 telemetry (old rows, LH7 "
@@ -2744,11 +2752,18 @@ def rss_mb() -> float | None:
 
 PRODUCT_ACTIONS_SCHEMA = "pedacito.actions.v1"
 # Keys whose presence marks a row as carrying product action telemetry.
-# "changed" alone is NOT a marker: the LH7 bench rows carry their own
-# runner-collected "changed" list and are not product telemetry.
+# AL-F01: "timestamps" is deliberately NOT a marker — valid opencode_adapter
+# comparator rows carry a timestamps dict (their REQUIRED_ROW_FIELDS) with no
+# product action log, and a default BenchmarkResult carries
+# action_log=[]/action_log_meta={}/timestamps={}; both must stay "no product
+# telemetry". "changed" alone is also NOT a marker: the LH7 bench rows carry
+# their own runner-collected "changed" list.
 PRODUCT_TELEMETRY_MARKER_KEYS = ("first_useful_action", "action_log_meta",
-                                 "timestamps", "action_log")
-PRODUCT_TELEMETRY_ROW_KEYS = PRODUCT_TELEMETRY_MARKER_KEYS + ("changed",)
+                                 "action_log")
+# Keys read when collecting an object's telemetry attributes ("timestamps" is
+# read for completeness but is not a telemetry marker — AL-F01).
+PRODUCT_TELEMETRY_ROW_KEYS = PRODUCT_TELEMETRY_MARKER_KEYS + ("timestamps",
+                                                              "changed")
 # Sanity slack (seconds) for the product-timestamp-inside-attempt-window
 # check; the product and runner clocks are the same machine's wall clock.
 PRODUCT_TS_SANITY_SLACK_S = 5.0
@@ -2767,7 +2782,8 @@ def _bounded_entry_summary(entry) -> dict | None:
 
     Only scalar taxonomy fields are copied — never targets, prompts, raw
     replies or meta payloads (the product entries are already redacted, and
-    the receipt stays small and disclosure-free).
+    the receipt stays small and disclosure-free). AL-F05: the string fields
+    are explicitly bounded.
     """
     if not isinstance(entry, dict):
         return None
@@ -2778,30 +2794,56 @@ def _bounded_entry_summary(entry) -> dict | None:
         "phase": str(entry.get("phase") or "")[:48],
         "seq": seq if isinstance(seq, int) and not isinstance(seq, bool) \
             else None,
-        "useful_kind": useful if isinstance(useful, str) and useful.strip() \
-            else None,
+        "useful_kind": useful.strip()[:40]
+        if isinstance(useful, str) and useful.strip() else None,
         "ok": bool(entry.get("ok")),
         "duration_s": _finite_float(entry.get("duration_s")),
     }
 
 
+def _product_missing_flags(fu) -> list[str]:
+    """AL-F04: product ``missing_flags`` only when a list/tuple.
+
+    An int/other non-iterable must never raise (the old comprehension raised
+    TypeError) and a string must never be split into characters; anything not
+    a list/tuple is ignored (no product flags preserved, no crash).
+    """
+    raw = fu.get("missing_flags") if isinstance(fu, dict) else None
+    if isinstance(raw, (list, tuple)):
+        return [str(f) for f in raw]
+    return []
+
+
 def _telemetry_from_mapping(src: dict) -> dict | None:
-    """Normalize one mapping-shaped telemetry carrier (row or to_dict)."""
-    if not any(key in src for key in PRODUCT_TELEMETRY_MARKER_KEYS):
+    """Normalize one mapping-shaped telemetry carrier (row or to_dict).
+
+    AL-F01: a carrier counts as product telemetry only when it actually
+    carries some — ``first_useful_action`` non-None (even malformed), a
+    non-empty ``action_log_meta`` or a non-empty ``action_log``. Valid
+    opencode_adapter comparator rows (timestamps dict, no action log) and
+    default-empty BenchmarkResults (action_log=[]/action_log_meta={}) carry
+    NONE of those and must degrade to None (runner fallback,
+    action_log_summary.present=false) instead of being classified as
+    (malformed) product telemetry.
+    """
+    fu_raw = src.get("first_useful_action")
+    meta_raw = src.get("action_log_meta")
+    log_raw = src.get("action_log")
+    has_fu = fu_raw is not None
+    has_meta = isinstance(meta_raw, dict) and bool(meta_raw)
+    has_log = isinstance(log_raw, list) and bool(log_raw)
+    if not (has_fu or has_meta or has_log):
         return None
-    meta = src.get("action_log_meta")
-    meta = meta if isinstance(meta, dict) else {}
+    meta = meta_raw if isinstance(meta_raw, dict) else {}
     ts = src.get("timestamps")
     ts = ts if isinstance(ts, dict) else {}
-    fu = src.get("first_useful_action")
-    fu = fu if isinstance(fu, dict) else None
-    log = src.get("action_log")
-    entries = [e for e in log if isinstance(e, dict)] \
-        if isinstance(log, list) else []
+    fu_dict = fu_raw if isinstance(fu_raw, dict) else None
+    entries = [e for e in log_raw if isinstance(e, dict)] \
+        if isinstance(log_raw, list) else []
     # bounded first-useful entry summary: match by action_seq, else the first
     # useful ok entry (both already redacted by the product)
     first_entry = None
-    want_seq = fu.get("action_seq") if fu else None
+    want_seq = fu_dict.get("action_seq") if fu_dict else None
     if isinstance(want_seq, int) and not isinstance(want_seq, bool):
         first_entry = next((e for e in entries
                             if e.get("seq") == want_seq), None)
@@ -2812,11 +2854,15 @@ def _telemetry_from_mapping(src: dict) -> dict | None:
     changed = src.get("changed")
     changed_out = [str(c) for c in changed if isinstance(c, str)][:12] \
         if isinstance(changed, list) else []
+    # AL-F05: bound the schema string.
+    schema = str(meta.get("schema_version") or "")[:64]
     return {
-        "first_useful_action": fu,
+        # AL-F01: keep the RAW first_useful_action so finalize can tell a
+        # malformed value (present, non-dict) from an absent/null one.
+        "first_useful_action": fu_raw,
         "action_log_meta": meta,
         "timestamps": ts,
-        "schema_version": str(meta.get("schema_version") or "") or None,
+        "schema_version": schema or None,
         "truncated": bool(meta["truncated"])
         if isinstance(meta.get("truncated"), bool) else None,
         "dropped": meta.get("dropped")
@@ -2854,21 +2900,28 @@ def extract_product_telemetry(harness_result) -> dict | None:
     """Extract WP-9630 product action telemetry from a harness result.
 
     Returns the normalized telemetry dict, or None when the result carries
-    NO product telemetry (old rows and injected fakes keep the runner
-    tracker fallback with explicit source/approximate flags). Never raises:
-    malformed fields degrade to None/null, never fabricated values.
+    NO product telemetry (old rows, valid comparator rows and injected fakes
+    keep the runner tracker fallback with explicit source/approximate flags
+    and action_log_summary.present=false). Never raises: malformed fields
+    degrade to None/null, never fabricated values.
+
+    AL-F02: when the top-level row carries no action-log entries, the nested
+    ``result`` object (BenchmarkResult/TaskResult) is consulted — the row
+    summary may omit the log the object carries.
     """
     try:
         if isinstance(harness_result, dict):
             got = _telemetry_from_mapping(harness_result)
-            if got is not None:
+            if got is not None and int(got.get("entries") or 0) > 0:
                 return got
             nested = harness_result.get("result")
             if nested is not None:
-                return _telemetry_from_mapping(nested) \
+                nested_got = _telemetry_from_mapping(nested) \
                     if isinstance(nested, dict) \
                     else _telemetry_from_object(nested)
-            return None
+                if nested_got is not None:
+                    return nested_got
+            return got
         return _telemetry_from_object(harness_result)
     except Exception:
         return None
@@ -2887,6 +2940,10 @@ def validate_product_first_useful(fu, *, start_epoch: float | None = None,
     violation REJECTS the product claim — the caller falls back to the
     runner tracker with explicit rejection flags.
 
+    AL-F04: ``missing_flags`` is only read when a list/tuple (an int never
+    raises, a string is never split into characters), and epoch_lower /
+    epoch_upper get the same positive/attempt-window sanity as the timestamp.
+
     Returns ``(validated_dict_or_None, flags)``.
     """
     flags: list[str] = []
@@ -2894,7 +2951,7 @@ def validate_product_first_useful(fu, *, start_epoch: float | None = None,
         return None, ["product-telemetry-malformed"]
     if not fu.get("observed"):
         return None, (["product-first-useful-unobserved"]
-                      + [str(f) for f in fu.get("missing_flags") or []])
+                      + _product_missing_flags(fu))
     precision = fu.get("precision")
     if precision not in ("exact", "bounded"):
         return None, ["product-telemetry-invalid-precision"]
@@ -2917,6 +2974,17 @@ def validate_product_first_useful(fu, *, start_epoch: float | None = None,
         if finish_epoch is not None \
                 and ts > finish_epoch + PRODUCT_TS_SANITY_SLACK_S:
             flags.append("product-telemetry-timestamp-after-attempt")
+    # AL-F04: bounds get their own positive/attempt-window sanity.
+    for _bname, _bval in (("epoch_lower", lower), ("epoch_upper", upper)):
+        if _bval is not None:
+            if _bval <= 0:
+                flags.append(f"product-telemetry-invalid-{_bname}")
+            if start_epoch is not None and \
+                    _bval < start_epoch - PRODUCT_TS_SANITY_SLACK_S:
+                flags.append(f"product-telemetry-{_bname}-before-attempt")
+            if finish_epoch is not None and \
+                    _bval > finish_epoch + PRODUCT_TS_SANITY_SLACK_S:
+                flags.append(f"product-telemetry-{_bname}-after-attempt")
     elapsed = _finite_float(fu.get("elapsed_s"))
     if fu.get("elapsed_s") is not None and (elapsed is None or elapsed < 0):
         flags.append("product-telemetry-invalid-elapsed")
@@ -2935,8 +3003,9 @@ def validate_product_first_useful(fu, *, start_epoch: float | None = None,
         "epoch_lower": lower,
         "epoch_upper": upper,
         "action_seq": seq,
-        # product missing flags preserved verbatim (never dropped)
-        "missing_flags": [str(f) for f in fu.get("missing_flags") or []],
+        # product missing flags preserved verbatim (never dropped); AL-F04:
+        # list/tuple only, so a malformed value can never crash or split
+        "missing_flags": _product_missing_flags(fu),
     }
     return validated, []
 
@@ -3104,7 +3173,16 @@ class FirstUsefulActionTracker:
                                 "window); sanity-checked against the "
                                 "attempt window",
                     }
+            elif fu_raw is None:
+                # AL-F01: first_useful_action absent/null. When the carrier
+                # has other product telemetry the honest reading is "no
+                # observed first useful action", not a malformed claim.
+                flags = ["product-first-useful-unobserved"] \
+                    if (product_telemetry.get("entries")
+                        or product_telemetry.get("action_log_meta")) \
+                    else ["product-telemetry-malformed"]
             else:
+                # first_useful_action present but malformed (non-dict)
                 flags = ["product-telemetry-malformed"]
             # product telemetry present but unusable (unobserved, invalid or
             # rejected): fall back to the runner tracker and record why,
@@ -3254,6 +3332,12 @@ def run_build_task(item: dict, client, cfg, workdir: Path, meta: dict) -> dict:
         out["action_log_meta"] = telemetry["action_log_meta"]
         out["timestamps"] = telemetry["timestamps"]
         out["changed"] = telemetry["changed"]
+        # AL-F02: expose the raw action log too, so the row is self-contained
+        # (extract recomputes entries/first_useful_entry from it instead of
+        # reporting entries=0 when only the summary fields were surfaced).
+        out["action_log"] = [dict(e) for e in
+                             (getattr(result, "action_log", None) or [])
+                             if isinstance(e, dict)]
         out["action_log_entries"] = telemetry["entries"]
         out["action_log_schema_version"] = telemetry["schema_version"]
     return out
@@ -4816,8 +4900,13 @@ def build_scorecard(attempts: list[dict], schedule: list[dict],
             else:
                 counts["unobserved"] += 1
             if starts:
+                # AL-F05: only a genuine product-action-log exact claim may
+                # use timestamp_epoch; anything else falls back to the upper
+                # bound (never trust precision="exact" from a non-product
+                # source).
                 epoch = fu.get("timestamp_epoch") \
-                    if (fu.get("observed") and precision == "exact") \
+                    if (fu.get("observed") and precision == "exact"
+                        and source == "product-action-log") \
                     else fu.get("epoch_upper")
                 if epoch:
                     bucket["first_useful_seconds"].append(epoch - min(starts))

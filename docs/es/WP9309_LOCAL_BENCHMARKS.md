@@ -13,8 +13,8 @@ reparación offline no puede certificar la cualificación.** Este documento
 describe el ejecutor de benchmark local, su protocolo congelado y cómo leer su
 evidencia. **No se reclama aquí ninguna medición de benchmark completa.** El
 ejecutor está implementado y validado sin conexión (preflight, freeze, verify,
-report y **157** pruebas unitarias offline del ejecutor; **291** en la suite
-dirigida de nueve archivos de la §6 del plan = 134 del repo + 157 del ejecutor).
+report y **168** pruebas unitarias offline del ejecutor; **302** en la suite
+dirigida de nueve archivos de la §6 del plan = 134 del repo + 168 del ejecutor).
 Se ejecutaron ventanas acotadas de calibración de desarrollo en los commits de
 calibración de desarrollo (§9 Historial de ejecuciones); la matriz completa
 (núcleo 2,208 celdas; mínimo final 2,928 con un comparador externo verificado;
@@ -352,8 +352,12 @@ acceso de red en sandbox `bwrap` desechables con el espacio de trabajo como úni
 montaje escribible; **la fase final nunca retrocede a calificación sin sandbox**
 (un bwrap faltante/inactivo BLOQUEA la celda), y las ejecuciones de
 calibración de desarrollo sin bwrap registran la marca honesta
-`sandbox_enforced: false`. Los subprocessos de prueba **propios del producto** no
-están en sandbox bwrap (ver huecos de producto §7). Los brazos comparador/base
+`sandbox_enforced: false`. Los subprocessos de prueba **propios del producto**
+se ejecutan dentro de `confinement.run_confined` estricto (WP-9629: bubblewrap
+en Linux con una allowlist mínima de solo lectura, que falla cerrado
+`confinement-unavailable` sin un backend cualificado — nunca sin sandbox); las
+wheels base anteriores a WP-9629 son anteriores a este confinamiento (ver huecos
+de producto §7). Los brazos comparador/base
 aislados reciben un **entorno estricto con allowlist** (sin variables personales
 `OPENCODE_*`/`OPENCHAMBER_*`/proxy/credencial, HOME/XDG desechables forzados por
 intento) y solo el **payload de vista del arnés sanitizado** — los campos LH7
@@ -393,19 +397,30 @@ tiempo/cotas de época/elapsed/kind/action_seq de producto viajan en el recibo y
 los `missing_flags` de producto se preservan verbatim. La validación de cordura
 rechaza (nunca corrige en silencio) las afirmaciones malformadas, no observadas,
 con precisión desconocida, que violan el orden de cotas
-`lower <= timestamp <= upper`, con elapsed negativo o con una marca de tiempo
-fuera de la ventana del intento (margen `PRODUCT_TS_SANITY_SLACK_S`); los
-rechazos se marcan (missing flags `product-telemetry-*`) y recurren al rastreador
-del ejecutor. `run_build_task` expone la telemetría del objeto `BenchmarkResult`
-(acceso por atributo o `to_dict`) a la fila de arnés, de modo que las
-compilaciones se consumen igual que cualquier otra fila. El recibo lleva además
+`lower <= timestamp <= upper`, con `elapsed_s` negativo, con
+`epoch_lower`/`epoch_upper` no positivos o fuera de ventana, o con una marca de
+tiempo fuera de la ventana del intento (margen `PRODUCT_TS_SANITY_SLACK_S`);
+los `missing_flags` malformados (no lista/tupla) se ignoran, nunca provocan un
+fallo y nunca se dividen en caracteres; los rechazos se marcan (missing flags
+`product-telemetry-*`) y recurren al rastreador del ejecutor. `run_build_task`
+expone la telemetría del objeto `BenchmarkResult` (acceso por atributo o
+`to_dict`) a la fila de arnés —incluido el `action_log` crudo—, de modo que las
+compilaciones se consumen igual que cualquier otra fila con sus conteos de
+entradas intactos. El recibo lleva además
 un `action_log_summary` aditivo (versión de esquema, meta truncated/dropped/
 complete, conteo de entradas y un resumen acotado y redactado de la entrada de
 primera acción útil — nunca prompts, respuestas crudas ni secretos); los registros
 truncados/parciales conservan sus marcas, ya que el registrador preserva las
 acciones más tempranas.
 
-**Respaldo del rastreador del ejecutor (aproximado, nunca exacto).** Las filas
+**Respaldo del rastreador del ejecutor (aproximado, nunca exacto).** Una fila
+cuenta como portadora de telemetría de producto solo cuando realmente lleva
+alguna: un `first_useful_action` no nulo, un `action_log_meta` no vacío o un
+`action_log` no vacío. Un diccionario `timestamps` por sí solo **no** es una
+marca, de modo que las filas de comparador opencode_adapter válidas (cuyo
+contrato exige `timestamps`) y los `BenchmarkResult` vacíos por defecto
+(`action_log=[]`/`action_log_meta={}`) se clasifican correctamente **sin**
+telemetría de producto — `present: false`, sin marca de malformado. Las filas
 sin telemetría de producto — filas antiguas, la ruta de bench de LH7, los brazos
 comparadores y los falsos inyectados — conservan la cota solicitud/retorno
 predeclarada (WP9309-D08): inferior = el **retorno de la llamada anterior**,
@@ -587,13 +602,13 @@ fingido:
 
 ### Huecos de código de producto (reportados por separado; no editados aquí)
 
-Por alcance, el código de producto **no** se modificó. Los huecos siguientes se
-reportan para WPs de producto separados (WP9309-D05/D08); el primero fue
-**resuelto por WP-9630** y se registra aquí como historia, el segundo sigue
-abierto:
+Por alcance, el código de producto **no** se modificó. Los dos huecos de
+código de producto anteriores están ahora **resueltos por sus WPs de producto**
+y se registran aquí como historia; los bloqueos restantes son las verdaderas
+entradas externas, no el código de producto:
 
 1. **Marcas de tiempo por paso en el log de pasos del arnés — RESUELTO por
-   WP-9630.** Las filas de `evalrun.run_task`/`run_rubric_task` y el
+   WP-9630 (`2b7541c3`).** Las filas de `evalrun.run_task`/`run_rubric_task` y el
    `BenchmarkResult` ahora llevan telemetría de acciones acotada
    `pedacito.actions.v1` (`action_log`/`action_log_meta`/`timestamps`/`replies`/
    `changed`/`first_useful_action`), de modo que el tiempo de primera acción útil
@@ -601,18 +616,25 @@ abierto:
    las filas de desarrollo del candidato. El bench la consume según §5. Los
    brazos comparadores y la ruta de bench de LH7 aún carecen de telemetría de
    producto y siguen aproximados.
-2. **Los subprocessos de prueba/calificación dentro del producto no están en
-   sandbox bwrap.** `evalrun._run_tests_status` usa `proc.run` y
-   `benchmarks.run_model_tests`/`run_holdout` usan `subprocess.run` con entorno
-   heredado — sin bwrap. El ejecutor pone en sandbox las comprobaciones externas
-   holdout de LH7 que controla y **falla cerrado en la fase final** cuando la
-   imposición de bwrap no está probada (nunca calificación sin sandbox), pero
-   sandboxar los subprocessos de prueba propios del producto requiere un WP de
-   producto separado o aislamiento externo confiable.
+2. **Confinamiento de subprocessos de prueba/calificación dentro del producto —
+   RESUELTO por WP-9629 (`14227d21`).** `evalrun._run_tests_status`,
+   `benchmarks.run_model_tests`, `run_holdout` y la ruta de prueba de rúbrica se
+   ejecutan ahora dentro de `confinement.run_confined` estricto (bubblewrap en
+   Linux con una allowlist mínima de solo lectura; **falla cerrado**
+   `confinement-unavailable` cuando no existe un backend cualificado — nunca sin
+   sandbox). Residuales honestos, registrados y **no** bloqueadores del
+   candidato: las wheels base anteriores a WP-9629 (v0.9.2/v0.9.5) son anteriores
+   a este confinamiento y siguen sin confinar cuando se miden como comparadores;
+   y la **propia** imposición de bwrap del bench para las comprobaciones externas
+   holdout de LH7 que controla es separada y sigue fallando cerrado en la fase
+   final cuando no está probada (nunca calificación sin sandbox).
 
-El hueco abierto (y el residuo de telemetría de comparador/LH7) mantienen G6c
-completo explícitamente **BLOCKED**; una reparación de bench offline no puede
-certificarlos ni resolverlos.
+Con los dos huecos de código de producto resueltos, G6c completo sigue
+explícitamente **BLOCKED** por las verdaderas entradas externas — la wheel/pesos
+finales congelados, un brazo comparador externo verificado (y sus marcas de
+tiempo del adaptador), la revisión de intención humana de LH7, la prueba de
+imposición de bwrap propia del bench y la matriz sin ejecutar. Una reparación de
+bench offline no puede certificarlas, y este documento no autocertifica nada.
 
 ---
 
@@ -707,4 +729,26 @@ conservan el respaldo aproximado del ejecutor con marcas de `source`/`precision`
 explícitas. Este es un cambio consumidor solo de bench/docs — no se edita código
 de producto, no se ha ejecutado ninguna matriz en vivo y G6c completo sigue
 **BLOCKED**. Sigue una revisión crítica independiente; nada aquí es
+autocertificación.
+
+Una revisión independiente de Neon Medium de la actualización consumidora
+(`42932555`) devolvió FAIL con cinco hallazgos (AL-F01–AL-F05); **REPAIR 1**
+(pre-aprobado por el propietario) los corrigió todos: las filas de comparador
+opencode_adapter válidas y los `BenchmarkResult` vacíos por defecto ya no se
+clasifican por error como telemetría de producto (malformada) (`timestamps` no
+es una clave de marca; un portador sin `first_useful_action`, sin
+`action_log_meta` no vacío y sin `action_log` no vacío decae a
+`present: false`); `run_build_task` expone el `action_log` crudo (y
+`extract_product_telemetry` recurre al objeto de resultado anidado cuando la
+fila omite el log), de modo que los recibos de compilación conservan sus conteos
+de entradas; la puerta de preparación y la documentación ya no afirman el hueco
+de confinamiento de subprocessos dentro del producto que WP-9629 (`14227d21`)
+ya resolvió (residuales honestos conservados: wheels base anteriores a WP-9629,
+la propia imposición de bwrap del bench); `validate_product_first_useful` es
+inmune a fallos con `missing_flags` malformados (solo lista/tupla — nunca un
+fallo, nunca una división en caracteres) y valida que `epoch_lower`/
+`epoch_upper` sean positivos y estén dentro de la ventana del intento; y
+`build_scorecard` solo confía en `precision: "exact"` cuando proviene de
+`source: "product-action-log"`. Se añadieron once pruebas de regresión (168
+ejecutor / 302 dirigidas). Sigue una re-verificación independiente; nada aquí es
 autocertificación.
