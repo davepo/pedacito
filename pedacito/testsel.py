@@ -549,37 +549,66 @@ def run_command(root, cfg, command: str, timeout: int | None = None, *,
         gate_err = f"ERROR: denied by policy: policy evaluation error: {exc}"
     if gate_err:
         return False, gate_err
-    try:
-        argv, box = sandbox.wrap(argv, cfg, root)
-    except sandbox.SandboxRefused as e:
-        return False, f"could not run `{command}`: {e}"
-    resolved = env_resolve.resolve_environment(root)
-    # BUG-009: give pytest a private basetemp OUTSIDE the project root, so its
-    # `pytest-of-<user>` tree never lands in the project (and never gets
-    # indexed/checkpointed). The scratch dir is also a Windows sandbox writable
-    # dir and the child's temp env, so the Low-Integrity child can write it.
-    scratch = ""
-    writable: tuple[Path, ...] = ()
-    if _is_pytest_command(command):
-        scratch = tempfile.mkdtemp(prefix="pdc-pytest-")
-        writable = (Path(scratch),)
-        argv += _pytest_temp_args(_pytest_basetemp(scratch))
-    child_env = dict(env) if env is not None else \
-        env_resolve.command_env(resolved, cfg)
-    if scratch:
-        child_env.update(_pytest_temp_env(scratch))
-    try:
-        rc, out, stopped, _el = proc.run(
-            argv, cwd=Path(root), timeout=timeout, idle_timeout=0,
-            max_output=int(getattr(cfg, "max_shell_output_chars", 8000) or 8000) * 2,
-            env=child_env,
-            windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
-            sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
-            writable_dirs=writable,
-            bin_dirs=resolved.bin_dirs)
-    finally:
+    from . import confinement
+    strict_ctx = confinement.is_strict_context(cfg)
+    if strict_ctx:
+        resolved = env_resolve.resolve_environment(root)
+        child_env = dict(env) if env is not None else \
+            env_resolve.command_env(resolved, None)
+        if _is_pytest_command(command):
+            # Keep pytest's temp tree out of the project; run_confined's
+            # private TMPDIR already points at the confined temp directory.
+            argv += ["-o", "tmp_path_retention_policy=none"]
+        try:
+            _backend = confinement.select_strict_backend().backend
+        except Exception:
+            _backend = "unavailable"
+        box = f"strict confinement ({_backend})"
+        cap = int(getattr(cfg, "max_shell_output_chars", 8000) or 8000) * 2
+        res = confinement.run_confined(
+            argv, root=Path(root), timeout=timeout, cwd=Path(root),
+            env=child_env, cfg=cfg, max_output=cap)
+        if res.status == "blocked":
+            return False, (f"could not run `{command}`: "
+                           f"{res.error or 'confinement-unavailable'}")
+        if res.status in ("timeout", "cancelled", "unreaped", "error") \
+                or not res.launched:
+            rc, out, stopped = res.rc, (res.output or res.error or ""), \
+                res.status
+        else:
+            rc, out, stopped = res.rc, res.output or "", ""
+    else:
+        try:
+            argv, box = sandbox.wrap(argv, cfg, root)
+        except sandbox.SandboxRefused as e:
+            return False, f"could not run `{command}`: {e}"
+        resolved = env_resolve.resolve_environment(root)
+        # BUG-009: give pytest a private basetemp OUTSIDE the project root, so its
+        # `pytest-of-<user>` tree never lands in the project (and never gets
+        # indexed/checkpointed). The scratch dir is also a Windows sandbox writable
+        # dir and the child's temp env, so the Low-Integrity child can write it.
+        scratch = ""
+        writable: tuple[Path, ...] = ()
+        if _is_pytest_command(command):
+            scratch = tempfile.mkdtemp(prefix="pdc-pytest-")
+            writable = (Path(scratch),)
+            argv += _pytest_temp_args(_pytest_basetemp(scratch))
+        child_env = dict(env) if env is not None else \
+            env_resolve.command_env(resolved, cfg)
         if scratch:
-            shutil.rmtree(scratch, ignore_errors=True)
+            child_env.update(_pytest_temp_env(scratch))
+        try:
+            rc, out, stopped, _el = proc.run(
+                argv, cwd=Path(root), timeout=timeout, idle_timeout=0,
+                max_output=int(getattr(cfg, "max_shell_output_chars", 8000) or 8000) * 2,
+                env=child_env,
+                windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+                sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
+                writable_dirs=writable,
+                bin_dirs=resolved.bin_dirs)
+        finally:
+            if scratch:
+                shutil.rmtree(scratch, ignore_errors=True)
     # BUG-011: type the run outcome so autopsy can classify a test failure
     # (the auto/recipe `run_impacted` path never emitted `test_result` before).
     try:

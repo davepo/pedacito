@@ -1839,13 +1839,34 @@ def _normalize_python_commands(root: Path, rel: str) -> bool:
     return True
 
 
-def _ensure_git_repo(root: Path) -> bool:
-    """Initialise a git repo in a freshly applied scaffold (best effort)."""
+def _ensure_git_repo(root: Path, *, cfg=None, strict: bool | None = None) -> bool:
+    """Initialise a git repo in a freshly applied scaffold (best effort).
+
+    In a strict grading/build context, git init runs inside strict
+    confinement with a hardened config environment; refusal yields False
+    without spawning an unsandboxed git process."""
+    from . import confinement
     root = Path(root)
     if (root / ".git").exists() or not root.is_dir():
         return False
-    if not shutil.which("git"):
+    git = shutil.which("git")
+    if not git:
         return False
+    if confinement.is_strict_context(cfg, strict):
+        git_env = {
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_AUTHOR_NAME": "Pedacito",
+            "GIT_AUTHOR_EMAIL": "pedacito@localhost",
+            "GIT_COMMITTER_NAME": "Pedacito",
+            "GIT_COMMITTER_EMAIL": "pedacito@localhost",
+        }
+        res = confinement.run_confined(
+            [git, "init", "--quiet"], root=root, timeout=60, cwd=root,
+            env=git_env, cfg=cfg)
+        return bool(res.ok and (root / ".git").exists())
     try:
         proc = subprocess.run(
             ["git", "init"], cwd=str(root), shell=False, capture_output=True,
@@ -1853,6 +1874,15 @@ def _ensure_git_repo(root: Path) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return proc.returncode == 0 and (root / ".git").exists()
+
+
+def _ensure_git_repo_for(root: Path, cfg) -> bool:
+    """Call `_ensure_git_repo` with strict context only when requested, so
+    existing local tests/callers with a one-argument monkeypatch keep working."""
+    from . import confinement
+    if confinement.is_strict_context(cfg):
+        return _ensure_git_repo(root, cfg=cfg)
+    return _ensure_git_repo(root)
 
 
 def _readme_run_command(plan: Plan) -> str:
@@ -3055,9 +3085,14 @@ def summarise_result(summary: dict, verbose: bool = True) -> str:
     return text
 
 
-def _first_import_error(root: Path, plan: Plan) -> str | None:
+def _first_import_error(root: Path, plan: Plan, *, cfg=None,
+                        strict: bool | None = None) -> str | None:
     """Import the project's entry point in a subprocess; return the first
-    error, or None if it imports cleanly (catches cross-file name mismatches)."""
+    error, or None if it imports cleanly (catches cross-file name mismatches).
+
+    In a strict grading/build context the import check runs inside strict
+    confinement; refusal returns an explicit error (never None/pass)."""
+    from . import confinement
     py = [f.path for f in plan.files
           if f.path.endswith(".py") and (root / f.path).is_file()]
     if not py:
@@ -3068,6 +3103,20 @@ def _first_import_error(root: Path, plan: Plan) -> str | None:
     if entry is None:
         entry = py[0]
     mod = entry[:-3].replace("/", ".").removesuffix(".__init__")
+    if confinement.is_strict_context(cfg, strict):
+        res = confinement.run_confined(
+            [sys.executable, "-c", f"import {mod}"], root=Path(root),
+            timeout=120, cwd=Path(root), cfg=cfg)
+        if res.status == "blocked":
+            return f"(could not run import check: {res.error})"
+        if res.status == "timeout":
+            return "(could not run import check: strict confinement timed out)"
+        if res.status in ("cancelled", "unreaped", "error") or not res.launched:
+            return (f"(could not run import check: confinement "
+                    f"{res.status}: {res.error or res.output})")
+        if res.status == "ok" and res.rc == 0:
+            return None
+        return (res.output or res.error or "").strip()
     try:
         proc = subprocess.run(
             [sys.executable, "-c", f"import {mod}"], cwd=str(root),
@@ -3080,17 +3129,32 @@ def _first_import_error(root: Path, plan: Plan) -> str | None:
     return (proc.stderr or proc.stdout).strip()
 
 
+def _run_import_check(root: Path, plan: Plan, cfg) -> str | None:
+    from . import confinement
+    if confinement.is_strict_context(cfg):
+        return _first_import_error(root, plan, cfg=cfg)
+    return _first_import_error(root, plan)
+
+
 def fix_import_errors(client, cfg, idx: Index, plan: Plan, backup_dir,
                       verbose: bool = True, rounds: int = 3) -> int:
     """Repair import errors left by the per-file build: each round imports the
     project and, on failure, sends the model the error plus every .py file.
     Returns the number of fix blocks applied."""
+    from . import confinement as _confinement
     from .agent import ANSWER_SYSTEM
 
     fixed = 0
     for _ in range(rounds):
-        err = _first_import_error(idx.root, plan)
+        err = _run_import_check(idx.root, plan, cfg)
         if err is None:
+            break
+        if _confinement.is_strict_context(cfg) and (
+                _confinement.confinement_blocked_output(err)
+                or "strict confinement timed out" in (err or "").lower()
+                or "confinement timeout" in (err or "").lower()):
+            # Confinement refusal/stop/timeout is an infrastructure boundary
+            # failure, not a code error to ask the model to repair.
             break
         files = {}
         for f in plan.files:
@@ -3474,13 +3538,37 @@ def _skip_test_run_notice(root: Path, cmd: str, verbose: bool = True,
 
 
 def _smoke_run_detail(root: Path, entry: str = "main.py",
-                      timeout: int = 20) -> tuple[bool, str, bool, int | None]:
+                      timeout: int = 20, *, cfg=None,
+                      strict: bool | None = None
+                      ) -> tuple[bool, str, bool, int | None]:
     """Run the entry point once, returning ``(passed, output, timed_out, rc)``.
 
     BUG-007: the structured detail lets the check label distinguish a real
     timeout (``timed_out=True``, ``rc=None``) from a normal exit (``rc`` set).
     A crash is a failure; a process still running at the timeout counts as
-    started (games and servers never exit) and its process group is killed."""
+    started (games and servers never exit) and its process group is killed.
+    In strict grading contexts the smoke run is confined and a timeout or
+    confinement refusal FAILS closed instead of counting as started."""
+    from . import confinement
+    root = Path(root)
+    if confinement.is_strict_context(cfg, strict):
+        res = confinement.run_confined(
+            [sys.executable, entry], root=root, timeout=timeout, cwd=root,
+            cfg=cfg, max_output=200_000)
+        if res.status == "blocked":
+            return (False, f"(confinement unavailable: {res.error})",
+                    False, None)
+        if res.status == "timeout":
+            return (False, f"(strict smoke run timed out after {timeout}s; "
+                           "process tree killed)", True, None)
+        if res.status in ("cancelled", "unreaped", "error") or not res.launched:
+            return (False, f"(confinement {res.status}: "
+                           f"{res.error or res.output})", False, None)
+        out = (res.output or "").strip()
+        rc = res.rc
+        if res.status == "ok" and rc == 0:
+            return True, out, False, 0
+        return False, out, False, rc
     from . import proc as proc_mod
     rc, out, stopped, _ = proc_mod.run(
         [sys.executable, entry], cwd=root, timeout=timeout,
@@ -3494,12 +3582,14 @@ def _smoke_run_detail(root: Path, entry: str = "main.py",
 
 
 def smoke_run(root: Path, entry: str = "main.py",
-              timeout: int = 20) -> tuple[bool, str]:
+              timeout: int = 20, *, cfg=None,
+              strict: bool | None = None) -> tuple[bool, str]:
     """Run the entry point once. Returns (passed, output) -- the stable public
     contract callers and tests rely on. A normal exit's output carries a
     trailing ``(exit N)`` marker so the check label can report the real exit
     code (BUG-007) instead of the old literal ``(timeout = started)``."""
-    ok, out, timed_out, rc = _smoke_run_detail(root, entry, timeout)
+    ok, out, timed_out, rc = _smoke_run_detail(
+        root, entry, timeout, cfg=cfg, strict=strict)
     if not timed_out and rc is not None:
         out = f"{out}\n(exit {rc})" if out else f"(exit {rc})"
     return ok, out
@@ -3563,20 +3653,30 @@ def verify_and_fix(client, cfg, idx: Index, py_rels, project_name: str,
                    backup_dir, *, explicit_cmd: str = "", rounds: int = 2,
                    smoke: bool = True, smoke_timeout: int = 20,
                    verbose: bool = True,
-                   deadline: float | None = None) -> tuple[bool, str]:
+                   deadline: float | None = None,
+                   strict: bool | None = None) -> tuple[bool, str]:
     """Run the explicit --verify and/or a smoke run, feeding failures back to
     the model for up to `rounds` repairs. Returns (passed, final_output).
     Missing dependencies are reported, not repaired; environment failures count
     as "could not verify". `deadline` (a `time.monotonic()` value) stops the
     repair rounds once the run's time budget has passed."""
-    from . import loop
+    from . import confinement, loop
+    strict_ctx = confinement.is_strict_context(cfg, strict)
 
     def checks():
         if explicit_cmd:
-            ok, out = loop.run_verify(idx.root, explicit_cmd, cfg=cfg)
+            if strict_ctx:
+                ok, out = loop.run_verify(idx.root, explicit_cmd, cfg=cfg,
+                                          strict=True)
+            else:
+                ok, out = loop.run_verify(idx.root, explicit_cmd, cfg=cfg)
             yield f"$ {explicit_cmd}", ok, out
         if smoke and (idx.root / "main.py").is_file():
-            ok, out = smoke_run(idx.root, "main.py", smoke_timeout)
+            if strict_ctx:
+                ok, out = smoke_run(idx.root, "main.py", smoke_timeout,
+                                    cfg=cfg, strict=True)
+            else:
+                ok, out = smoke_run(idx.root, "main.py", smoke_timeout)
             yield _smoke_check_label(out, smoke_timeout), ok, out
 
     last = ""
@@ -3584,6 +3684,16 @@ def verify_and_fix(client, cfg, idx: Index, py_rels, project_name: str,
         failures = [(label, out) for label, ok, out in checks() if not ok]
         if not failures:
             return True, ""
+        if strict_ctx:
+            blocked = [(l, o) for l, o in failures
+                       if confinement.confinement_blocked_output(o)]
+            timed = [(l, o) for l, o in failures
+                     if "timed out" in (o or "").lower()
+                     or "timedout" in (o or "").lower()]
+            if blocked:
+                return False, blocked[0][1]
+            if timed:
+                return False, timed[0][1]
         env = [(l, o) for l, o in failures if _environment_issue(o)]
         deps = [(l, o) for l, o in failures
                 if loop.missing_modules(o, root=idx.root)]
@@ -4027,7 +4137,8 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
             max_minutes: int | None = None,
             keep_going: bool = False, auto_install: bool = False,
             design: bool = False, log_command: str = "",
-            no_complex: bool = False, no_git: bool = False) -> int:
+            no_complex: bool = False, no_git: bool = False,
+            strict: bool | None = None) -> int:
     """Plan a new project from `spec`, lay down its skeleton, and (unless asked
     to stop earlier) implement every source file. Returns a process exit code;
     progress goes to stderr.
@@ -4059,7 +4170,7 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
                     max_minutes=max_minutes, keep_going=keep_going,
                     auto_install=auto_install, design=design,
                     log_command=log_command, no_complex=no_complex,
-                    no_git=no_git)
+                    no_git=no_git, strict=strict)
     if code not in (0, 2):
         if not issues:
             issues.append(("build", "a step reported failure without detail"))
@@ -4083,9 +4194,13 @@ def _run_new(root: Path, cfg, client, spec: Spec, *,
              max_minutes: int | None = None,
              keep_going: bool = False, auto_install: bool = False,
              design: bool = False, log_command: str = "",
-             no_complex: bool = False, no_git: bool = False) -> int:
+             no_complex: bool = False, no_git: bool = False,
+             strict: bool | None = None) -> int:
     """The body of `run_new`. Each gate that makes the run fail appends a
     `(gate, reason)` pair to `issues` next to the exit code it sets."""
+    from . import confinement as _confinement
+    if strict is True:
+        cfg = _confinement.mark_strict_context(cfg)
     # Establish the run's deadline + strict cost budget before any model load.
     from .loop import ensure_run_budget
     ensure_run_budget(cfg, int(max_minutes or 0))
@@ -4254,7 +4369,7 @@ def _run_new(root: Path, cfg, client, spec: Spec, *,
         if apply and _diagnose_gate(root, cfg, client, idx, plan,
                                     verbose=verbose, issues=issues):
             code = 1
-        if not no_git and _ensure_git_repo(root) and verbose:
+        if not no_git and _ensure_git_repo_for(root, cfg) and verbose:
             print("  initialized git repository (git init only; no commit "
                   "was made)", file=sys.stderr)
         _new_checkpoint(f"new: {plan.project_name}")
@@ -4417,7 +4532,7 @@ def _run_new(root: Path, cfg, client, spec: Spec, *,
         # repository so `git status`/checkpoints/worktrees work immediately.
         # CLI-03: `--no-git` skips this for a caller that wants the directory
         # intentionally left out of version control.
-        if not no_git and _ensure_git_repo(root) and verbose:
+        if not no_git and _ensure_git_repo_for(root, cfg) and verbose:
             print("  initialized git repository (git init only; no commit "
                   "was made)", file=sys.stderr)
 
@@ -4495,6 +4610,7 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
     each run in a fresh context with optional `verify` repair. Returns the
     loop's exit code. `started` is the monotonic start of the whole run, so
     the --max-minutes budget also bounds the optional README pass at the end."""
+    from . import confinement as _confinement
     from . import loop, plan as plan_mod
 
     if started is None:
@@ -4539,6 +4655,7 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
     print(f"\n--- auto: implementing {len(titles)} task(s) in fresh contexts "
           f"(plan: {plan_file}) ---", file=sys.stderr)
     workspace.log_event(root, f"complex: {len(titles)} task(s) -> {plan_file.name}")
+    _strict_build = _confinement.is_strict_context(cfg)
     code = loop.run_loop(
         root, cfg, client, idx, plan_file,
         apply=True,
@@ -4549,7 +4666,7 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
         max_minutes=mm,
         stop_on_fail=not keep_going,
         answer_system=AUTO_IMPLEMENT_SYSTEM,
-        auto_install=auto_install,
+        auto_install=False if _strict_build else auto_install,
         validate_plan=False,
         goal=goal,
     )
@@ -4596,18 +4713,24 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
         # BUG-05: fresh contexts can write `def main()` without the guard; the
         # smoke run below would otherwise pass with no output.
         _ensure_python_cli_entrypoint(root, plan)
-        err = _first_import_error(root, plan)
+        err = _run_import_check(root, plan, cfg)
         missing = loop.missing_modules(err or "", root=root)
         if missing:
             dists = ", ".join(loop.pip_name(m) for m in missing)
-            if auto_install:
+            if auto_install and _confinement.is_strict_context(cfg):
+                print(f"  [import check: package install refused under "
+                      f"strict confinement: {dists}]", file=sys.stderr)
+                workspace.log_event(
+                    root, f"import check: package install refused under "
+                          f"strict confinement: {dists}", "ERROR")
+            elif auto_install:
                 print(f"  [import check: installing missing dependencies: "
                       f"{dists}]", file=sys.stderr)
                 workspace.log_event(root, f"import check: installing {dists}")
                 ok, _out = loop.install_modules(missing, root)
                 workspace.log_event(root, f"pip install {'ok' if ok else 'FAILED'}: "
                                           f"{dists}", "INFO" if ok else "ERROR")
-                err = _first_import_error(root, plan)
+                err = _run_import_check(root, plan, cfg)
                 missing = loop.missing_modules(err or "", root=root)
             else:
                 print(f"  [import check blocked by missing dependencies: "
@@ -4620,7 +4743,7 @@ def _run_complex(root: Path, cfg, client, idx, plan: Plan, spec: Spec, *,
                                         verbose=verbose)
             if n_fixed and verbose:
                 print(f"  fixed {n_fixed} import issue(s)", file=sys.stderr)
-            err = _first_import_error(root, plan)
+            err = _run_import_check(root, plan, cfg)
             missing = loop.missing_modules(err or "", root=root)
         if err:
             if missing:
