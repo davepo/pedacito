@@ -3,14 +3,15 @@
 # WP-9309 G6c — Local Benchmark Protocol
 
 Status: **implementation + bounded development-calibration windows run +
-WP-9309 REPAIR 2 (readiness findings D01–D16) and REPAIR 3 (independent review
-findings R2-F01–R2-F07) applied; the full matrix has NOT run and full G6c
+WP-9309 REPAIR 2 (readiness findings D01–D16), REPAIR 3 (independent review
+findings R2-F01–R2-F07) and the post-REPAIR-3 follow-up (R3-F01–R3-F03)
+applied; the full matrix has NOT run and full G6c
 remains explicitly BLOCKED — an offline repair cannot certify qualification.**
 This document describes the local benchmark runner, its frozen protocol, and how
 to read its evidence. **No complete benchmark measurement is claimed here.** The
 runner is implemented and validated offline (preflight, freeze, verify, report
-and **138** offline runner unit tests; **272** across the plan §6 nine-file
-targeted suite = 134 repo + 138 runner). Bounded development-calibration windows
+and **142** offline runner unit tests; **276** across the plan §6 nine-file
+targeted suite = 134 repo + 142 runner). Bounded development-calibration windows
 were run at development-calibration commits (§9 Run History); the full matrix
 (core 2,208 cells; final minimum 2,928 with one verified external comparator;
 optional 3,648 with the published v0.9.5 baseline) has **not** been run. Every
@@ -18,9 +19,10 @@ number a bounded or future run produces must come from raw receipts, never from
 this document.
 
 Work package: WP-9309 · Gate: G6c · Runner: `bench/wp9309/run.py` (version
-`wp9309-g6c-2`) · Branch: `wp-9309-r2` @ base commit
+`wp9309-g6c-3`) · Branch: `wp-9309-r2` @ base commit
 `02686081` (v0.9.6-dev), carrying the WP-9309 REPAIR 1 (F01–F10), REPAIR 2
-(D01–D16) and REPAIR 3 (R2-F01–R2-F07) fixes. The accepted pre-repair head was
+(D01–D16), REPAIR 3 (R2-F01–R2-F07) and the post-REPAIR-3 follow-up
+(R3-F01–R3-F03) fixes. The accepted pre-repair head was
 `4c6973ec`.
 
 This is bench-only tooling. It does not modify product code, does not make
@@ -565,7 +567,14 @@ unkillable comparator stops the lane; the sibling adapter loads under
 deadline instead of failing open to 180s, source-root/import checks use
 path-relative ancestry (no sibling-venv false positives), comparator emergency
 receipts carry `binary_sha256`, and final weight hashing is gated on the
-scheduled primary tiers. **No live matrix has been run since those fixes**; the
+scheduled primary tiers. An independent Neon recheck of Repair 3 returned
+**ACCEPT** on `991ec4be` with one MEDIUM and two LOW residuals; a targeted
+follow-up (R3-F01–R3-F03) fixed them: the shared VRAM sampler is reset per
+attempt (no stale peak leaks across cells; isolated/non-forked arms get an
+honest single read with a null interval), the incremental state flush is atomic
+(`temp` + `os.replace`, kill-safe recovery), and `RUNNER_VERSION` bumped to
+`wp9309-g6c-3`. **No live matrix has been run since those fixes**; the
 next bounded window must be re-authorized by the coordinator. None of these
-windows constitute a G6c qualification pass, and Repairs 2/3 themselves certify
-nothing — a fresh independent recheck follows.
+windows constitute a G6c qualification pass, and these repairs themselves
+certify nothing — a fresh independent recheck of the follow-up diff precedes
+integration.

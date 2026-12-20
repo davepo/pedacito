@@ -3557,6 +3557,139 @@ def test_fork_watchdog_samples_parentside_without_thread(tmp_path):
     assert sampler.result()["peak_vram_gb"] == pytest.approx(6.0)
 
 
+def test_sampler_reset_clears_accumulation(tmp_path):
+    """WP9309-R3-F01: PeriodicVramSampler.reset() clears peak/samples/readable
+    so a shared sampler never carries one attempt's accumulation into the
+    next."""
+    device = tmp_path / "card1" / "device"
+    device.mkdir(parents=True)
+    vram = device / "mem_info_vram_used"
+    vram.write_text(str(12 * 1024 ** 3))  # 12 GiB
+    s = runner.PeriodicVramSampler(interval_s=0.0, device_dir=str(device))
+    s.poll()
+    s.poll()
+    assert s.result()["peak_vram_gb"] == pytest.approx(12.0)
+    assert s.result()["samples"] >= 1
+    s.reset()
+    # after reset the accumulation is gone; a lower reading must not be
+    # masked by the old peak
+    vram.write_text(str(4 * 1024 ** 3))  # 4 GiB
+    s.poll()
+    r = s.result()
+    assert r["peak_vram_gb"] == pytest.approx(4.0)  # NOT 12.0 (stale peak)
+    assert r["samples"] == 1                        # count reset, not 2+
+
+
+def test_sampler_reset_per_attempt_no_stale_peak(tmp_path):
+    """WP9309-R3-F01: the shared sampler in build_live_deps must not leak a
+    previous attempt's peak into a later attempt (cell0 12GiB then cell1
+    4GiB must report 4, not 12)."""
+    device = tmp_path / "card1" / "device"
+    device.mkdir(parents=True)
+    vram = device / "mem_info_vram_used"
+    vram.write_text(str(12 * 1024 ** 3))  # attempt 1 sees 12 GiB
+    sampler = runner.PeriodicVramSampler(interval_s=0.0,
+                                         device_dir=str(device))
+    manifest, schedule, _ = _synthetic_manifest()
+    cells = [c for c in schedule if c["lane"] == "development"][:2]
+    # ONE shared sampler across both attempts (run_with_timeout=None ->
+    # non-forked path -> honest single read per attempt)
+    deps = runner.ExecuteDeps(
+        server=FakeServer(),
+        make_client=lambda model_id, context: ScriptedClient(),
+        make_cfg=lambda model_id, context: SimpleNamespace(),
+        run_dev_task=lambda item, suite, client, cfg, workdir, meta:
+            {"passed": True},
+        clock=FakeClock(),
+        sampler=sampler)
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    runner.execute_cell(cells[0], manifest=manifest, deps=deps, log=log,
+                        events=[], lh7_corpus={"tasks": []}, config={},
+                        instance=tmp_path / "inst", bwrap_enabled=False,
+                        deadline=1e9)
+    vram.write_text(str(4 * 1024 ** 3))  # attempt 2 now sees 4 GiB
+    runner.execute_cell(cells[1], manifest=manifest, deps=deps, log=log,
+                        events=[], lh7_corpus={"tasks": []}, config={},
+                        instance=tmp_path / "inst", bwrap_enabled=False,
+                        deadline=1e9)
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    peaks = [r["memory"]["peak_vram_gb"] for r in receipts]
+    assert peaks[0] == pytest.approx(12.0)
+    assert peaks[1] == pytest.approx(4.0)  # NOT 12.0 (stale peak leak)
+
+
+def test_isolated_arm_sampler_single_read_honest(tmp_path):
+    """WP9309-R3-F01: an isolated arm (no fork poll_hook) reports an honest
+    single read (sampling_interval_s null, real peak) rather than a false
+    'vram-unreadable' or a stale peak from another attempt."""
+    device = tmp_path / "card1" / "device"
+    device.mkdir(parents=True)
+    (device / "mem_info_vram_used").write_text(str(6 * 1024 ** 3))  # 6 GiB
+    sampler = runner.PeriodicVramSampler(interval_s=0.5,
+                                         device_dir=str(device))
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = next(c for c in schedule if c["lane"] == "lh7"
+                and c["arm"] == "baseline_v092")
+    config = {"environments": {"baseline_v092": {
+        "command": ["true"], "wheel_sha256": "w" * 64, "version": "0.9.2"}}}
+    deps, _ = _deps(lh7_result={"replies": "done", "steps": [],
+                                "changed": [], "turns": 1})
+    deps.sampler = sampler
+    deps.run_isolated_arm = lambda arm_spec, adapter, payload, kind, client, \
+        cfg, workdir, meta: {"replies": "done", "steps": [], "changed": [],
+                             "turns": 1}
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    runner.execute_cell(cell, manifest=manifest, deps=deps, log=log,
+                        events=[], lh7_corpus={"tasks": _synthetic_lh7_tasks()},
+                        config=config, instance=tmp_path / "inst",
+                        bwrap_enabled=False, deadline=1e9)
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    mem = receipts[0]["memory"]
+    assert receipts[0]["arm"] == "baseline_v092"
+    assert mem["peak_vram_gb"] == pytest.approx(6.0)  # honest single read
+    assert mem["sampling_interval_s"] is None          # no periodic claim
+    assert "vram-unreadable" not in (
+        receipts[0].get("missing_flags", []))          # sysfs WAS readable
+
+
+def test_flush_state_atomic_replace(tmp_path, monkeypatch):
+    """WP9309-R3-F02: _flush_state writes a temp file then os.replace (atomic)
+    so a kill mid-flush never leaves a truncated/partial state file."""
+    import pickle
+    state_file = tmp_path / "state.bin"
+    tracker = runner.FirstUsefulActionTracker({"a.py"})
+    tracker.state_file = str(state_file)
+    tracker.call_times = [{"epoch": 1.0, "phase": "request",
+                           "return_epoch": 2.0}]
+    client = SimpleNamespace(stats={"calls": 3, "prompt_tokens": 300})
+    replaced = []
+    real_replace = os.replace
+
+    def fake_replace(src, dst):
+        replaced.append((src, dst))
+        # the temp source must already hold the COMPLETE snapshot before the
+        # atomic move (never a truncated target)
+        with open(src, "rb") as handle:
+            data = pickle.load(handle)
+        assert data["client_stats"]["calls"] == 3
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fake_replace)
+    tracker._flush_state(client)
+    assert replaced and replaced[0][1] == str(state_file)
+    assert replaced[0][0] != str(state_file)          # wrote a temp, not target
+    assert replaced[0][0].endswith(".tmp")
+    # the final state file is a complete, loadable snapshot
+    with open(state_file, "rb") as handle:
+        final = pickle.load(handle)
+    assert final["client_stats"]["calls"] == 3
+    assert len(final["call_times"]) == 1
+    # no leftover temp file (os.replace moved it)
+    assert not list(tmp_path.glob("*.tmp"))
+
+
 def test_per_attempt_profile_dirs_created(tmp_path):
     """WP9309-D12: fresh per-attempt HOME/XDG/profile directories exist for
     every attempt (no shared-profile false claims)."""

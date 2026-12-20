@@ -3,15 +3,16 @@
 # WP-9309 G6c — Protocolo de benchmark local
 
 Estado: **implementación + ventanas acotadas de calibración de desarrollo
-ejecutadas + WP-9309 REPAIR 2 (hallazgos de diagnóstico D01–D16) y REPAIR 3
-(hallazgos de revisión independiente R2-F01–R2-F07) aplicados; la matriz
+ejecutadas + WP-9309 REPAIR 2 (hallazgos de diagnóstico D01–D16), REPAIR 3
+(hallazgos de revisión independiente R2-F01–R2-F07) y el seguimiento posterior
+a REPAIR 3 (R3-F01–R3-F03) aplicados; la matriz
 completa NO se ha ejecutado y G6c completo sigue explícitamente BLOCKED — una
 reparación offline no puede certificar la cualificación.** Este documento
 describe el ejecutor de benchmark local, su protocolo congelado y cómo leer su
 evidencia. **No se reclama aquí ninguna medición de benchmark completa.** El
 ejecutor está implementado y validado sin conexión (preflight, freeze, verify,
-report y **138** pruebas unitarias offline del ejecutor; **272** en la suite
-dirigida de nueve archivos de la §6 del plan = 134 del repo + 138 del ejecutor).
+report y **142** pruebas unitarias offline del ejecutor; **276** en la suite
+dirigida de nueve archivos de la §6 del plan = 134 del repo + 142 del ejecutor).
 Se ejecutaron ventanas acotadas de calibración de desarrollo en los commits de
 calibración de desarrollo (§9 Historial de ejecuciones); la matriz completa
 (núcleo 2,208 celdas; mínimo final 2,928 con un comparador externo verificado;
@@ -20,9 +21,10 @@ que produzca una ejecución acotada o futura debe provenir de recibos en crudo,
 nunca de este documento.
 
 Paquete de trabajo: WP-9309 · Puerta: G6c · Ejecutor: `bench/wp9309/run.py`
-(versión `wp9309-g6c-2`) · Rama: `wp-9309-r2` en el commit base `02686081`
+(versión `wp9309-g6c-3`) · Rama: `wp-9309-r2` en el commit base `02686081`
 (v0.9.6-dev), con las correcciones WP-9309 REPAIR 1 (F01–F10), REPAIR 2
-(D01–D16) y REPAIR 3 (R2-F01–R2-F07). La cabeza aceptada pre-reparación fue
+(D01–D16), REPAIR 3 (R2-F01–R2-F07) y el seguimiento posterior a REPAIR 3
+(R3-F01–R3-F03). La cabeza aceptada pre-reparación fue
 `4c6973ec`.
 
 Esto es herramienta solo de bench. No modifica código de producto, no hace
@@ -631,8 +633,15 @@ ventana restante rechaza un intento que cruza el plazo en lugar de fallar abiert
 a 180 s, las comprobaciones de raíz de fuente/import usan ascendencia relativa
 de ruta (sin falsos positivos de venvs hermanos), los recibos de emergencia del
 comparador llevan `binary_sha256`, y el hashing de pesos final se limita a los
-niveles primarios programados. **No se ha ejecutado ninguna matriz en vivo desde
+niveles primarios programados. Una re-verificación independiente de Neon de
+Repair 3 devolvió **ACCEPT** sobre `991ec4be` con un residual MEDIUM y dos
+LOW; un seguimiento objetivo (R3-F01–R3-F03) los corrigió: el sampler compartido
+de VRAM se restablece por intento (no se filtra un pico obsoleto entre celdas;
+los brazos aislados/no forkeados reciben una lectura única honesta con intervalo
+nulo), el volcado de estado incremental es atómico (`temp` + `os.replace`,
+recuperación a prueba de eliminación) y `RUNNER_VERSION` se elevó a
+`wp9309-g6c-3`. **No se ha ejecutado ninguna matriz en vivo desde
 esas correcciones**; la siguiente ventana acotada debe ser re-autorizada por el
 coordinador. Ninguna de estas ventanas constituye una pasada de cualificación de
-G6c, y Repairs 2/3 mismos no certifican nada — sigue una re-verificación
-independiente fresca.
+G6c, y estas reparaciones mismas no certifican nada — una re-verificación
+independiente fresca del diff de seguimiento precede a la integración.

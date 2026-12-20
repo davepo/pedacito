@@ -183,7 +183,7 @@ ARM_ENV_OPTIONAL_KEYS = ("adapter", "python", "venv", "home", "config",
                          "wheel_path", "expected_version", "profile",
                          "binary_path")
 
-RUNNER_VERSION = "wp9309-g6c-2"
+RUNNER_VERSION = "wp9309-g6c-3"
 # WP9309-D01/D02: the runner file identity is recorded in the manifest so final
 # evidence names the exact runner binary that produced it.
 RUNNER_FILE_SHA256 = hashlib.sha256(
@@ -2629,6 +2629,19 @@ class PeriodicVramSampler:
         self._readable = None
         self._last_poll = None
 
+    def reset(self) -> None:
+        """WP9309-R3-F01: clear per-attempt accumulation.
+
+        The live path shares ONE sampler across every cell (build_live_deps);
+        without a reset the peak/samples/readability/throttle state leaks from
+        a previous attempt, so a later low-VRAM cell would falsely report the
+        earlier peak. Reset at the start of each attempt.
+        """
+        self._peak_bytes = None
+        self._samples = 0
+        self._readable = None
+        self._last_poll = None
+
     def _read_bytes(self):
         try:
             return int(self._used_path.read_text().strip())
@@ -2709,17 +2722,32 @@ class FirstUsefulActionTracker:
         self.state_file: str | None = None
 
     def _flush_state(self, client) -> None:
-        """Best-effort incremental flush of committed telemetry (R2-F01)."""
+        """Best-effort incremental flush of committed telemetry (R2-F01).
+
+        WP9309-R3-F02: write a temp file then ``os.replace`` (atomic rename)
+        instead of truncating the target in place, so a kill MID-flush can
+        never leave a truncated/partial state file — kill-safe recovery always
+        sees a complete snapshot (the old complete one or the new one).
+        """
         if self.state_file is None:
             return
+        import pickle
+        tmp_path = f"{self.state_file}.{os.getpid()}.tmp"
         try:
-            import pickle
             snapshot = {"client_stats": dict(getattr(client, "stats", {}) or {}),
                         "call_times": list(self.call_times)}
-            with open(self.state_file, "wb") as handle:
+            with open(tmp_path, "wb") as handle:
                 pickle.dump(snapshot, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, self.state_file)
         except Exception:
-            pass  # best-effort; the IPC payload is authoritative on success
+            # best-effort; never leave a partial temp file behind. The IPC
+            # payload remains authoritative on the success path.
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
     def wrap(self, client):
         tracker = self
@@ -3456,6 +3484,12 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
     # fakes keep the plain (fn, timeout) contract unchanged.
     watchdog_extended = _watchdog_supports_extended(deps.run_with_timeout)
     sampler = deps.sampler
+    # WP9309-R3-F01: reset the shared sampler at the start of EVERY attempt so
+    # peak/samples never accumulate across cells (the live path reuses one
+    # sampler from build_live_deps; a stale peak from a prior attempt would be
+    # reported for this one).
+    if sampler is not None and hasattr(sampler, "reset"):
+        sampler.reset()
     sampler_has_poll = sampler is not None and hasattr(sampler, "poll") \
         and hasattr(sampler, "result")
     state_file = None
@@ -3652,20 +3686,23 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
     elapsed = deps.clock() - start_mono
     setup_seconds = deps.clock() - t_setup
 
-    # WP9309-D12/R2-F02: thread-free sampler. On the fork path the watchdog
-    # polled the sampler parent-side during the attempt (poll_hook); collect
-    # the honest peak/interval now. On the non-fork path a single honest read
-    # never claims a periodic interval; plain callables keep the legacy
-    # single-read contract.
+    # WP9309-D12/R2-F02/R3-F01: thread-free sampler. Periodic sampling only
+    # happens on the forked CANDIDATE path (poll_hook in the watchdog wait
+    # loop). Isolated arms and non-forked paths do not sample during the
+    # attempt, so they get an honest single read (sampling_interval_s null, no
+    # stale peak, and "vram-unreadable" only when sysfs truly is) rather than a
+    # false unreadable claim or a previous attempt's leaked peak.
     if sampler is None:
         telemetry = {"peak_vram_gb": None, "sampling_interval_s": None,
                      "missing_flags": ["vram-unreadable"]}
     elif sampler_has_poll:
-        if watchdog_extended:
-            # poll_hook sampled periodically during the attempt (parent-side)
+        sample_count = getattr(sampler, "_samples", 0)
+        isolated_arm = arm_spec.get("kind") == "isolated"
+        if sample_count > 0 and not isolated_arm:
+            # forked candidate path: poll_hook sampled periodically
             telemetry = sampler.result()
         else:
-            # non-fork path: single honest read (no periodic-interval claim)
+            # isolated arm / non-forked / no periodic samples: single read
             telemetry = sampler()
     elif callable(sampler):
         telemetry = sampler()
