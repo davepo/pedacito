@@ -1257,6 +1257,12 @@ def resolve_project_ledger(
     Rejects arbitrary paths, foreign instances, sibling sessions, traversal
     and symlink escapes: the resolved ledger must live inside this instance's
     project state directory for the given root.
+
+    WP-9619 P0: the returned handle is a read-only :class:`BillingLedger`
+    (``BillingLedger.open_read_only``) — resolving a report scope never
+    rewrites ledger bytes, bumps the revision or mutates accounting state,
+    while strict/authorization semantics are preserved. Missing ledger
+    authorization remains fail-closed.
     """
     from . import instance_paths
     root_path = Path(root)
@@ -1286,7 +1292,9 @@ def resolve_project_ledger(
     if not real_candidate.exists():
         raise UsageAuthorizationError(
             f"no ledger found for the requested scope: {candidate.name}")
-    return BillingLedger(real_candidate, strict=strict)
+    # Read-only reporting open: never rewrite ledger state bytes or bump the
+    # revision when merely resolving a report scope (WP-9619 P0).
+    return BillingLedger.open_read_only(real_candidate, strict=strict)
 
 
 def legacy_receipt_view(receipt: Mapping[str, Any]) -> dict[str, Any]:

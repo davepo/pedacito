@@ -3463,6 +3463,12 @@ class BillingLedger:
     WP-9611 extends the ledger across roots, projects, daily limits (UTC day
     rollover), nested agents/children, retries, scheduled tasks, clients,
     provider switches and restarts while keeping the WP-9208 receipt contract.
+
+    WP-9619 P0 adds an explicit read-only open mode
+    (:meth:`open_read_only` / ``read_only=True``): reporting opens the
+    persisted state without rewriting the file, bumping the revision or
+    mutating accounting state; mutating operations on such a handle raise
+    :class:`BillingError`. Default writer behaviour is unchanged.
     """
 
     def __init__(
@@ -3481,11 +3487,13 @@ class BillingLedger:
         max_liability_usd: float | None = None,
         project_limits_usd: dict[str, float] | None = None,
         clock=None,
+        read_only: bool = False,
     ) -> None:
         self.ledger_path = Path(ledger_path)
         self._lock_path = self.ledger_path.with_suffix(self.ledger_path.suffix + ".lock")
         self._thread_lock = threading.RLock()
         self._clock = clock
+        self._read_only = bool(read_only)
 
         requested_cap = max(0.0, float(max_cost_usd or 0.0))
         requested_task_id = str(root_task_id or "").strip() or f"task_{uuid.uuid4().hex[:16]}"
@@ -3513,6 +3521,21 @@ class BillingLedger:
                 mode = BUDGET_MODE_STRICT
             else:
                 mode = BUDGET_MODE_ADVISORY
+
+        if self._read_only:
+            # WP-9619 P0 read-only reporting open: mirror the persisted
+            # state without any write, revision bump or metadata rewrite.
+            self._load_read_only_view(
+                root_task_id=requested_task_id,
+                max_cost_usd=requested_cap,
+                budget_mode=mode,
+                currency=currency,
+                project_id=requested_project,
+                daily_limit_usd=requested_daily,
+                max_reservation_usd=requested_max_res,
+                project_limits_usd=requested_proj_limits,
+            )
+            return
 
         with self._locked_state(
             init_root_task_id=requested_task_id,
@@ -3549,6 +3572,85 @@ class BillingLedger:
             self._daily_limit_usd = float(state.get("daily_limit_usd") or 0.0)
             self._max_reservation_usd = float(state.get("max_reservation_usd") or 0.0)
             self._project_limits_usd = dict(state.get("project_limits_usd") or {})
+
+    @classmethod
+    def open_read_only(
+        cls,
+        ledger_path: str | Path,
+        *,
+        strict: bool = False,
+        clock=None,
+    ) -> "BillingLedger":
+        """Open an existing ledger for read-only reporting (WP-9619 P0).
+
+        The returned handle never rewrites the ledger file, bumps its
+        revision or mutates accounting state: mutating operations on it
+        raise :class:`BillingError`. A missing ledger file raises
+        :class:`BillingError` (fail-closed: there is nothing to open);
+        corrupt/unreadable state opens as an empty in-memory view so
+        reports show visible uncertainty instead of rewriting the file.
+        """
+        return cls(ledger_path, strict=strict, clock=clock, read_only=True)
+
+    def _load_read_only_view(
+        self,
+        *,
+        root_task_id: str,
+        max_cost_usd: float,
+        budget_mode: str,
+        currency: str,
+        project_id: str,
+        daily_limit_usd: float,
+        max_reservation_usd: float | None,
+        project_limits_usd: dict[str, float],
+    ) -> None:
+        """Mirror persisted state without writing (WP-9619 P0 read-only open).
+
+        Reporting must never mutate accounting state, so the read-only view
+        reads the durable file directly: no revision bump, no root-metadata
+        rewrite, no cap/mode persistence. Requested caps/limits are never
+        applied to the view — persisted state is the single source of
+        truth. The in-memory budget mode only tightens (an explicit strict
+        request or a persisted strict ledger) and never weakens a persisted
+        strict mode, mirroring the writer's in-memory behaviour without the
+        persist step.
+        """
+        state = self._read_state_unlocked()
+        if state is None:
+            if not self.ledger_path.exists():
+                raise BillingError(
+                    f"read-only open requires an existing ledger file: "
+                    f"{self.ledger_path}")
+            # Corrupt/unreadable durable state: keep an empty in-memory
+            # view so reports surface visible uncertainty; never rewrite.
+            state = self._empty_state(
+                root_task_id,
+                max_cost_usd,
+                budget_mode,
+                currency,
+                project_id=project_id,
+                daily_limit_usd=daily_limit_usd,
+                max_reservation_usd=max_reservation_usd,
+                project_limits_usd=project_limits_usd,
+            )
+        existing_root = str(state.get("root_task_id") or "")
+        self._root_task_id = existing_root or root_task_id
+        existing_mode = str(state.get("budget_mode") or BUDGET_MODE_ADVISORY)
+        if budget_mode == BUDGET_MODE_STRICT or existing_mode == BUDGET_MODE_STRICT:
+            self._budget_mode = BUDGET_MODE_STRICT
+        else:
+            self._budget_mode = BUDGET_MODE_ADVISORY
+        self._max_cost_usd = float(state.get("max_cost_usd") or 0.0)
+        self._currency = str(state.get("currency") or "USD")
+        self._project_id = project_id or str(state.get("project_id") or "")
+        self._daily_limit_usd = float(state.get("daily_limit_usd") or 0.0)
+        self._max_reservation_usd = float(state.get("max_reservation_usd") or 0.0)
+        self._project_limits_usd = dict(state.get("project_limits_usd") or {})
+
+    @property
+    def read_only(self) -> bool:
+        """True for handles opened without writer/mutation rights."""
+        return bool(getattr(self, "_read_only", False))
 
     def _now(self, now: float | None) -> float:
         if now is not None:
@@ -3658,6 +3760,11 @@ class BillingLedger:
         init_max_reservation_usd: float | None = None,
         init_project_limits_usd: dict[str, float] | None = None,
     ):
+        if getattr(self, "_read_only", False) and mutate:
+            # WP-9619 P0: a read-only handle must never mutate accounting
+            # state; fail closed instead of silently dropping the write.
+            raise BillingError(
+                "read-only ledger handle cannot mutate accounting state")
         with self._thread_lock:
             with _exclusive_file_lock(self._lock_path):
                 state = self._read_state_unlocked()
@@ -3730,6 +3837,12 @@ class BillingLedger:
                 state.setdefault("revision", 0)
                 yield state
                 if mutate or created:
+                    if getattr(self, "_read_only", False):
+                        # Read-only handles never persist: missing or
+                        # corrupt durable state stays an in-memory view
+                        # (visible uncertainty), never a rewritten file
+                        # and never a revision bump.
+                        return
                     state["revision"] = int(state.get("revision") or 0) + 1
                     state["updated_at"] = self._now(None)
                     _atomic_write_json(self.ledger_path, state)
