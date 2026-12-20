@@ -4,15 +4,17 @@
 
 Estado: **implementación + ventanas acotadas de calibración de desarrollo
 ejecutadas + WP-9309 REPAIR 2 (hallazgos de diagnóstico D01–D16), REPAIR 3
-(hallazgos de revisión independiente R2-F01–R2-F07) y el seguimiento posterior
-a REPAIR 3 (R3-F01–R3-F03) aplicados; la matriz
+(hallazgos de revisión independiente R2-F01–R2-F07), el seguimiento posterior
+a REPAIR 3 (R3-F01–R3-F03) y la actualización consumidora del registro de
+acciones de WP-9309 para la telemetría de acciones de producto de WP-9630
+aplicados; la matriz
 completa NO se ha ejecutado y G6c completo sigue explícitamente BLOCKED — una
 reparación offline no puede certificar la cualificación.** Este documento
 describe el ejecutor de benchmark local, su protocolo congelado y cómo leer su
 evidencia. **No se reclama aquí ninguna medición de benchmark completa.** El
 ejecutor está implementado y validado sin conexión (preflight, freeze, verify,
-report y **142** pruebas unitarias offline del ejecutor; **276** en la suite
-dirigida de nueve archivos de la §6 del plan = 134 del repo + 142 del ejecutor).
+report y **157** pruebas unitarias offline del ejecutor; **291** en la suite
+dirigida de nueve archivos de la §6 del plan = 134 del repo + 157 del ejecutor).
 Se ejecutaron ventanas acotadas de calibración de desarrollo en los commits de
 calibración de desarrollo (§9 Historial de ejecuciones); la matriz completa
 (núcleo 2,208 celdas; mínimo final 2,928 con un comparador externo verificado;
@@ -21,11 +23,14 @@ que produzca una ejecución acotada o futura debe provenir de recibos en crudo,
 nunca de este documento.
 
 Paquete de trabajo: WP-9309 · Puerta: G6c · Ejecutor: `bench/wp9309/run.py`
-(versión `wp9309-g6c-3`) · Rama: `wp-9309-r2` en el commit base `02686081`
+(versión `wp9309-g6c-4`) · Rama: `wp-9309-r2` en el commit base `02686081`
 (v0.9.6-dev), con las correcciones WP-9309 REPAIR 1 (F01–F10), REPAIR 2
 (D01–D16), REPAIR 3 (R2-F01–R2-F07) y el seguimiento posterior a REPAIR 3
 (R3-F01–R3-F03). La cabeza aceptada pre-reparación fue
-`4c6973ec`.
+`4c6973ec`. La actualización consumidora actual
+(`wp-9309-actionlog` en el commit base `2b7541c3`, que integró la telemetría de
+acciones de producto de WP-9630) actualiza solo los consumidores de bench/docs:
+aquí no se edita código de producto.
 
 Esto es herramienta solo de bench. No modifica código de producto, no hace
 llamadas alojadas ni de pago y no descarga nada.
@@ -371,19 +376,53 @@ espacio de trabajo de la tarea. **La simple llegada de una respuesta nunca es
 una acción útil** — el defecto del ejecutor anterior de tratar la primera
 respuesta como acción útil no se hereda.
 
-Dado que el arnés de producto actual registra pasos **sin marcas de tiempo por
-paso**, la época observada se informa como **cota** que implementa exactamente
-el método predeclarado del manifiesto (WP9309-D08): inferior = el **retorno de la
-llamada anterior**, superior = el **tiempo de la solicitud de la primera llamada
-posterior cuyos mensajes transportaron primero la observación** (o el retorno de
-la llamada final cuando no existe llamada posterior). La primera llamada solo
-lleva el prompt de la tarea, de modo que las llamadas portadoras de observación
-empiezan en la segunda llamada; un intento de un solo intercambio no tiene
-retorno de llamada anterior (inferior queda null con una marca). La cota se
-marca además `first-useful-bound-approximate` hasta que aterrice el WP de
-producto de marcas de tiempo por paso. Los valores no observables quedan `null`
-con una marca de ausencia — nunca fabricados; las filas de desarrollo con un
-conteo `steps` entero siguen honestamente no observables. El contrato del
+Desde WP-9630 el producto candidato registra telemetría por acción acotada y
+redactada (esquema `pedacito.actions.v1`). Sus filas/resultados de arnés llevan
+campos aditivos `action_log`/`action_log_meta`/`timestamps`/`replies`/`changed`/
+`first_useful_action`, y el `first_useful_action` de producto registra la
+primera acción útil con marcas de tiempo reales de reloj de pared y monótonas:
+`kind`, `observed`, `timestamp_epoch`, `timestamp_mono`, `elapsed_s`,
+`epoch_lower`/`epoch_upper`, `precision` (`exact` punto de despacho o `bounded`
+ventana de respuesta), `action_seq` y `missing_flags`.
+
+**Consumo de la telemetría de producto (preferido).** Cuando una fila de arnés
+medida lleva un `first_useful_action` de producto observado, el ejecutor la
+consume verbatim tras una validación de cordura básica: se conserva la
+precisión `exact`/`bounded` tal como la registró el producto, la marca de
+tiempo/cotas de época/elapsed/kind/action_seq de producto viajan en el recibo y
+los `missing_flags` de producto se preservan verbatim. La validación de cordura
+rechaza (nunca corrige en silencio) las afirmaciones malformadas, no observadas,
+con precisión desconocida, que violan el orden de cotas
+`lower <= timestamp <= upper`, con elapsed negativo o con una marca de tiempo
+fuera de la ventana del intento (margen `PRODUCT_TS_SANITY_SLACK_S`); los
+rechazos se marcan (missing flags `product-telemetry-*`) y recurren al rastreador
+del ejecutor. `run_build_task` expone la telemetría del objeto `BenchmarkResult`
+(acceso por atributo o `to_dict`) a la fila de arnés, de modo que las
+compilaciones se consumen igual que cualquier otra fila. El recibo lleva además
+un `action_log_summary` aditivo (versión de esquema, meta truncated/dropped/
+complete, conteo de entradas y un resumen acotado y redactado de la entrada de
+primera acción útil — nunca prompts, respuestas crudas ni secretos); los registros
+truncados/parciales conservan sus marcas, ya que el registrador preserva las
+acciones más tempranas.
+
+**Respaldo del rastreador del ejecutor (aproximado, nunca exacto).** Las filas
+sin telemetría de producto — filas antiguas, la ruta de bench de LH7, los brazos
+comparadores y los falsos inyectados — conservan la cota solicitud/retorno
+predeclarada (WP9309-D08): inferior = el **retorno de la llamada anterior**,
+superior = el **tiempo de la solicitud de la primera llamada posterior cuyos
+mensajes transportaron primero la observación** (o el retorno de la llamada final
+cuando no existe llamada posterior). La primera llamada solo lleva el prompt de
+la tarea, de modo que las llamadas portadoras de observación empiezan en la
+segunda llamada; un intento de un solo intercambio no tiene retorno de llamada
+anterior (inferior queda null con una marca). Todo resultado de respaldo se
+sella con `source: "runner-tracker"` y `precision: "approximate"` (con
+`first-useful-bound-approximate` cuando existen cotas) — un respaldo nunca se
+reclama exacto. El `first_useful_action` del recibo distingue los tres orígenes
+explícitamente: `source: "product-action-log"` con `precision "exact"/"bounded"`,
+`source: "runner-tracker"` con `precision "approximate"`, o no observado
+(`observed: false`, cotas null). Los valores no observables quedan `null` con una
+marca de ausencia — nunca fabricados; una fila de desarrollo con un conteo
+`steps` entero y sin telemetría sigue honestamente no observable. El contrato del
 adaptador comparador OpenCode exige marcas de tiempo en sus filas JSON para que
 la temporización de primera acción útil del comparador sea observable cuando ese
 brazo se ejecute.
@@ -405,7 +444,12 @@ brazo se ejecute.
   cuyas bandas de nivel pueden agrupar 4B/9B/14B), latencia de primera acción
   útil, intentos, intervenciones humanas, reparaciones del modelo, llamadas
   redundantes, tokens de prompt/salida, tokens de prompt por resolución,
-  reutilización de caché y memoria;
+  reutilización de caché y memoria. La agregación de primera acción útil es
+  **consciente de la precisión**: se prefiere la marca de tiempo exacta de
+  producto cuando está presente; las ventanas acotadas de producto y las cotas
+  aproximadas del ejecutor usan la cota superior, y cada celda lleva una mezcla
+  aditiva `first_useful_precision_counts` (exacta / acotada / aproximada /
+  no observada) para que el scorecard nunca difumine los tres orígenes;
 - intervalos de confianza y diferencias emparejadas usando **bootstrap
   agrupado por tarea** (con semilla, determinista), más dispersión a nivel de
   repetición y conteos de muestra. El **IC de resueltas/hora** es un bootstrap
@@ -533,24 +577,30 @@ fingido:
 - **Nivel 35B y contexto 32768:** extensiones presupuestadas por separado, no
   ejecutadas por defecto.
 - **Objetivo de primera acción útil:** el objetivo «−25% tiempo hasta la primera
-  acción útil» no puede medirse exactamente para desarrollo/construcciones (hueco
-  de producto 1 abajo) y se requieren marcas de tiempo del adaptador comparador
-  para el brazo comparador; las cotas LH7 implementan el método declarado pero
-  siguen marcadas como aproximadas. La cualificación final sigue BLOCKED mientras
-  la métrica obligatoria no esté disponible.
+  acción útil» ahora es medible para las filas de desarrollo/construcciones del
+  candidato mediante la telemetría de acciones de producto de WP-9630
+  (`first_useful_action` exacta/acotada, §5), pero el brazo comparador aún
+  requiere marcas de tiempo del adaptador y la ruta de bench de LH7 sigue
+  marcada como aproximada, de modo que el objetivo aún no es medible en toda la
+  matriz. La cualificación final sigue BLOCKED mientras la métrica obligatoria no
+  esté disponible en todas partes.
 
 ### Huecos de código de producto (reportados por separado; no editados aquí)
 
-Por alcance, el código de producto **no** se modificó. Se observaron dos huecos
-y se reportan para WPs de producto separados (WP9309-D05/D08):
+Por alcance, el código de producto **no** se modificó. Los huecos siguientes se
+reportan para WPs de producto separados (WP9309-D05/D08); el primero fue
+**resuelto por WP-9630** y se registra aquí como historia, el segundo sigue
+abierto:
 
-1. **Sin marcas de tiempo por paso en el log de pasos del arnés.**
-   `evalrun.run_task` devuelve `steps` como un conteo entero y sin listas de
-   replies/changed; `run_rubric_task`/`run_build_task` no devuelven lista de
-   pasos. El tiempo de primera acción útil solo puede acotarse, no medirse
-   exactamente (ver §5). Se requiere un WP de producto separado para texto/
-   marcas de tiempo por paso y clasificación de acciones (o instrumentación
-   externa confiable).
+1. **Marcas de tiempo por paso en el log de pasos del arnés — RESUELTO por
+   WP-9630.** Las filas de `evalrun.run_task`/`run_rubric_task` y el
+   `BenchmarkResult` ahora llevan telemetría de acciones acotada
+   `pedacito.actions.v1` (`action_log`/`action_log_meta`/`timestamps`/`replies`/
+   `changed`/`first_useful_action`), de modo que el tiempo de primera acción útil
+   se observa de forma exacta o acotada (no solo aproximada por el ejecutor) para
+   las filas de desarrollo del candidato. El bench la consume según §5. Los
+   brazos comparadores y la ruta de bench de LH7 aún carecen de telemetría de
+   producto y siguen aproximados.
 2. **Los subprocessos de prueba/calificación dentro del producto no están en
    sandbox bwrap.** `evalrun._run_tests_status` usa `proc.run` y
    `benchmarks.run_model_tests`/`run_holdout` usan `subprocess.run` con entorno
@@ -560,8 +610,9 @@ y se reportan para WPs de producto separados (WP9309-D05/D08):
    sandboxar los subprocessos de prueba propios del producto requiere un WP de
    producto separado o aislamiento externo confiable.
 
-Ambos huecos mantienen G6c completo explícitamente **BLOCKED**; una reparación
-de bench offline no puede certificarlos ni resolverlos.
+El hueco abierto (y el residuo de telemetría de comparador/LH7) mantienen G6c
+completo explícitamente **BLOCKED**; una reparación de bench offline no puede
+certificarlos ni resolverlos.
 
 ---
 
@@ -645,3 +696,15 @@ esas correcciones**; la siguiente ventana acotada debe ser re-autorizada por el
 coordinador. Ninguna de estas ventanas constituye una pasada de cualificación de
 G6c, y estas reparaciones mismas no certifican nada — una re-verificación
 independiente fresca del diff de seguimiento precede a la integración.
+
+La telemetría de acciones de producto de WP-9630 se integró en `2b7541c3`. La
+actualización consumidora de `wp-9309-actionlog` (ejecutor `wp9309-g6c-4`) enseña
+al bench a consumirla honestamente (§5): los valores de `first_useful_action`
+de producto observados se consumen verbatim con precisión exacta/acotada tras la
+validación de cordura, `run_build_task` expone la telemetría del `BenchmarkResult`,
+el scorecard cuenta la mezcla de precisión por celda y las filas sin telemetría
+conservan el respaldo aproximado del ejecutor con marcas de `source`/`precision`
+explícitas. Este es un cambio consumidor solo de bench/docs — no se edita código
+de producto, no se ha ejecutado ninguna matriz en vivo y G6c completo sigue
+**BLOCKED**. Sigue una revisión crítica independiente; nada aquí es
+autocertificación.

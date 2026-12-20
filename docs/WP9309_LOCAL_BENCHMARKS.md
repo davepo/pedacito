@@ -4,14 +4,15 @@
 
 Status: **implementation + bounded development-calibration windows run +
 WP-9309 REPAIR 2 (readiness findings D01–D16), REPAIR 3 (independent review
-findings R2-F01–R2-F07) and the post-REPAIR-3 follow-up (R3-F01–R3-F03)
+findings R2-F01–R2-F07), the post-REPAIR-3 follow-up (R3-F01–R3-F03) and the
+WP-9309 action-log consumer update for the WP-9630 product action telemetry
 applied; the full matrix has NOT run and full G6c
 remains explicitly BLOCKED — an offline repair cannot certify qualification.**
 This document describes the local benchmark runner, its frozen protocol, and how
 to read its evidence. **No complete benchmark measurement is claimed here.** The
 runner is implemented and validated offline (preflight, freeze, verify, report
-and **142** offline runner unit tests; **276** across the plan §6 nine-file
-targeted suite = 134 repo + 142 runner). Bounded development-calibration windows
+and **157** offline runner unit tests; **291** across the plan §6 nine-file
+targeted suite = 134 repo + 157 runner). Bounded development-calibration windows
 were run at development-calibration commits (§9 Run History); the full matrix
 (core 2,208 cells; final minimum 2,928 with one verified external comparator;
 optional 3,648 with the published v0.9.5 baseline) has **not** been run. Every
@@ -19,11 +20,14 @@ number a bounded or future run produces must come from raw receipts, never from
 this document.
 
 Work package: WP-9309 · Gate: G6c · Runner: `bench/wp9309/run.py` (version
-`wp9309-g6c-3`) · Branch: `wp-9309-r2` @ base commit
+`wp9309-g6c-4`) · Branch: `wp-9309-r2` @ base commit
 `02686081` (v0.9.6-dev), carrying the WP-9309 REPAIR 1 (F01–F10), REPAIR 2
 (D01–D16), REPAIR 3 (R2-F01–R2-F07) and the post-REPAIR-3 follow-up
 (R3-F01–R3-F03) fixes. The accepted pre-repair head was
-`4c6973ec`.
+`4c6973ec`. The current consumer update
+(`wp-9309-actionlog` @ base `2b7541c3`, which integrated the WP-9630 product
+action telemetry) updates the bench/docs consumers only: no product code is
+edited here.
 
 This is bench-only tooling. It does not modify product code, does not make
 hosted or paid calls, and does not download anything.
@@ -333,19 +337,51 @@ targets a file of the task fixture/workspace, (b) an applied valid edit, or
 workspace file. **Response arrival alone is never a useful action** — the prior
 runner's defect of treating first response as useful action is not inherited.
 
-Because the current product harness records steps **without per-step
-timestamps**, the observed epoch is reported as a **bound** implementing the
-manifest's predeclared method exactly (WP9309-D08): lower = the **previous call
-return**, upper = the **request time of the first later call whose messages
-first carried the observation** (or the final call return when no later call
-exists). The first call only carries the task prompt, so observation-carrying
-calls start at the second call; a single-exchange attempt has no previous call
-return (lower stays null with a flag). The bound is additionally flagged
-`first-useful-bound-approximate` until the product per-step timestamp WP lands.
-Unobservable values stay `null` with a missing flag — never fabricated; the
-development rows with an integer `steps` count remain honestly unobservable.
-The OpenCode comparator adapter contract requires timestamps in its JSON rows
-so comparator first-useful timing is observable when that arm runs.
+Since WP-9630 the candidate product records bounded, redacted per-action
+telemetry (schema `pedacito.actions.v1`). Its harness rows/results carry
+additive `action_log`/`action_log_meta`/`timestamps`/`replies`/`changed`/
+`first_useful_action` fields, and the product `first_useful_action` records
+the first useful action with real wall-clock and monotonic timestamps:
+`kind`, `observed`, `timestamp_epoch`, `timestamp_mono`, `elapsed_s`,
+`epoch_lower`/`epoch_upper`, `precision` (`exact` dispatch point or `bounded`
+reply window), `action_seq` and `missing_flags`.
+
+**Product telemetry consumption (preferred).** When a measured harness row
+carries an observed product `first_useful_action`, the runner consumes it
+verbatim after basic sanity validation: `exact`/`bounded` precision is kept as
+recorded, the product timestamp/epoch bounds/elapsed/kind/action_seq ride on
+the receipt, and the product `missing_flags` are preserved verbatim. The
+sanity check rejects (never silently corrects) claims that are malformed,
+unobserved, carry an unknown precision, violate the bound ordering
+`lower <= timestamp <= upper`, have a non-negative-elapsed violation or a
+timestamp outside the attempt window (slack `PRODUCT_TS_SANITY_SLACK_S`);
+rejections are flagged (`product-telemetry-*` missing flags) and fall back to
+the runner tracker. `run_build_task` surfaces the `BenchmarkResult` object's
+telemetry (attribute or `to_dict` access) into the harness row so builds are
+consumed like any other row. The receipt also carries an additive
+`action_log_summary` (schema version, truncated/dropped/complete meta, entry
+count and a bounded redacted first-useful entry summary — never prompts, raw
+replies or secrets); truncated/partial logs keep their flags, since the
+recorder preserves the earliest actions.
+
+**Runner tracker fallback (approximate, never exact).** Rows without product
+telemetry — old rows, the LH7 bench path, comparator arms and injected fakes —
+keep the predeclared request/return bound (WP9309-D08): lower = the **previous
+call return**, upper = the **request time of the first later call whose
+messages first carried the observation** (or the final call return when no
+later call exists). The first call only carries the task prompt, so
+observation-carrying calls start at the second call; a single-exchange attempt
+has no previous call return (lower stays null with a flag). Every fallback
+result is stamped `source: "runner-tracker"` and `precision: "approximate"`
+(with `first-useful-bound-approximate` when bounds exist) — a fallback is never
+claimed exact. The receipt's `first_useful_action` distinguishes the three
+origins explicitly: `source: "product-action-log"` with `precision
+"exact"/"bounded"`, `source: "runner-tracker"` with `precision "approximate"`,
+or unobserved (`observed: false`, null bounds). Unobservable values stay
+`null` with a missing flag — never fabricated; a development row with an
+integer `steps` count and no telemetry remains honestly unobservable. The
+OpenCode comparator adapter contract requires timestamps in its JSON rows so
+comparator first-useful timing is observable when that arm runs.
 
 ---
 
@@ -363,7 +399,11 @@ so comparator first-useful timing is observable when that arm runs.
   latency percentiles use attempt durations and whose tier bands can pool
   4B/9B/14B), first-useful-action latency, attempts, human interventions, model
   repairs, redundant calls, prompt/output tokens, prompt tokens per solve, cache
-  reuse and memory;
+  reuse and memory. First-useful aggregation is **precision-aware**: the exact
+  product timestamp is preferred when present, bounded product windows and
+  runner-approximate bounds use the upper bound, and each cell carries an
+  additive `first_useful_precision_counts` mix (exact / bounded /
+  approximate / unobserved) so the scorecard never blurs the three origins;
 - confidence intervals and paired differences using **task-cluster bootstrap**
   (seeded, deterministic), plus repeat-level spread and sample counts. The
   **solves/hour CI** is a task-cluster bootstrap over per-root
@@ -478,22 +518,27 @@ unexecuted and are recorded as such, never faked:
 - **35B tier and 32768 context:** separately budgeted extensions, unexecuted by
   default.
 - **First-useful-action target:** the "−25% time to first useful action" target
-  cannot be measured exactly for development/builds (product gap 1 below) and
-  comparator adapter timestamps are required for the comparator arm; LH7 bounds
-  implement the declared method but stay flagged approximate. The final
-  qualification stays BLOCKED while the mandatory metric is unavailable.
+  is now measurable for candidate development/build rows through the WP-9630
+  product action telemetry (exact/bounded `first_useful_action`, §5), but the
+  comparator arm still requires adapter timestamps and the LH7 bench path stays
+  flagged approximate, so the target is not yet measurable across the full
+  matrix. The final qualification stays BLOCKED while the mandatory metric is
+  unavailable everywhere.
 
 ### Product-code gaps (reported separately; not edited here)
 
-Per scope, product code was **not** modified. Two gaps were observed and are
-reported for separate product WPs (WP9309-D05/D08):
+Per scope, product code was **not** modified. The gaps below are reported for
+separate product WPs (WP9309-D05/D08); the first was **resolved by WP-9630**
+and is recorded here as history, the second remains open:
 
-1. **No per-step timestamps in the harness steps log.** `evalrun.run_task`
-   returns `steps` as an integer count and no replies/changed lists;
-   `run_rubric_task`/`run_build_task` return no step list. First-useful-action
-   time can only be bounded, not measured exactly (see §5). A separate product
-   WP is needed for per-step text/timestamps and action classification (or
-   trusted outer instrumentation).
+1. **Per-step timestamps in the harness steps log — RESOLVED by WP-9630.**
+   `evalrun.run_task`/`run_rubric_task` rows and the `BenchmarkResult` now
+   carry bounded `pedacito.actions.v1` action telemetry
+   (`action_log`/`action_log_meta`/`timestamps`/`replies`/`changed`/
+   `first_useful_action`), so first-useful-action time is observed exactly or
+   bounded (not merely runner-approximate) for candidate development rows.
+   The bench consumes it per §5. Comparator arms and the LH7 bench path still
+   lack product telemetry and stay approximate.
 2. **In-product test/grading subprocesses are not bwrap-sandboxed.**
    `evalrun._run_tests_status` uses `proc.run` and `benchmarks.run_model_tests`/
    `run_holdout` use `subprocess.run` with inherited env — no bwrap. The runner
@@ -502,8 +547,8 @@ reported for separate product WPs (WP9309-D05/D08):
    grading), but sandboxing the product's own test subprocesses requires a
    separate product WP or trusted outer isolation.
 
-Both gaps keep full G6c explicitly **BLOCKED**; an offline bench repair cannot
-certify them away.
+The open gap (and the comparator/LH7 telemetry residual) keep full G6c
+explicitly **BLOCKED**; an offline bench repair cannot certify them away.
 
 ---
 
@@ -578,3 +623,14 @@ next bounded window must be re-authorized by the coordinator. None of these
 windows constitute a G6c qualification pass, and these repairs themselves
 certify nothing — a fresh independent recheck of the follow-up diff precedes
 integration.
+
+The WP-9630 product action telemetry was integrated at `2b7541c3`. The
+`wp-9309-actionlog` consumer update (runner `wp9309-g6c-4`) teaches the bench
+to consume it honestly (§5): observed product `first_useful_action` values are
+consumed verbatim with exact/bounded precision after sanity validation,
+`run_build_task` surfaces the `BenchmarkResult` telemetry, the scorecard counts
+the precision mix per cell, and rows without telemetry keep the
+runner-approximate fallback with explicit `source`/`precision` flags. This is a
+bench/docs consumer change only — no product code is edited, no live matrix has
+been run, and full G6c remains **BLOCKED**. An independent critical review
+follows; nothing here is self-certification.

@@ -3999,3 +3999,496 @@ def test_first_useful_bound_single_exchange_fallback():
     assert result["epoch_upper"] == tracker.call_times[-1]["return_epoch"]
     assert result["epoch_lower"] is None
     assert "first-useful-bound-lower-unavailable" in result["missing_flags"]
+
+
+# --------------------------------------------------------------------------- #
+# WP-9630 product action telemetry consumption (pedacito.actions.v1)
+# --------------------------------------------------------------------------- #
+
+def _product_fu(*, kind="edit", precision="exact", ts=None, seq=3,
+                elapsed=1.5, lower=None, upper=None, observed=True,
+                missing_flags=()):
+    """One product first_useful_action dict in the WP-9630 shape."""
+    ts = time.time() if ts is None else ts
+    if precision == "bounded":
+        lower = ts - 0.5 if lower is None else lower
+        upper = ts + 0.25 if upper is None else upper
+    else:
+        lower = ts if lower is None else lower
+        upper = ts if upper is None else upper
+    return {"kind": kind, "observed": observed, "timestamp_epoch": ts,
+            "timestamp_mono": ts, "elapsed_s": elapsed,
+            "epoch_lower": lower, "epoch_upper": upper,
+            "precision": precision, "action_seq": seq,
+            "missing_flags": list(missing_flags)}
+
+
+def _product_telemetry_row(passed=True, *, fu=None, truncated=False,
+                           dropped=0, entries=None, **extra):
+    """A development harness row shaped like the WP-9630 product output:
+    an evalrun.run_task / run_rubric_task row with the additive telemetry
+    fields (int steps included — the crash-safe path)."""
+    now = time.time()
+    row = _evalrun_shaped_row(passed)
+    row["first_useful_action"] = fu if fu is not None else _product_fu()
+    row["action_log_meta"] = {
+        "schema_version": "pedacito.actions.v1",
+        "truncated": truncated, "dropped": dropped,
+        "complete": not truncated and dropped == 0}
+    row["timestamps"] = {"task_started_epoch": now - 5.0,
+                         "task_started_mono": 1000.0,
+                         "task_finished_epoch": now,
+                         "task_finished_mono": 1005.0}
+    row["action_log"] = entries if entries is not None else [{
+        "seq": 3, "start_epoch": now - 3.0, "end_epoch": now - 2.5,
+        "start_mono": 1002.0, "end_mono": 1002.5, "duration_s": 0.5,
+        "phase": "edit", "action": "edit_file", "source": "two_phase",
+        "role": "worker", "target": "shop/pricing.py",
+        "targets": ["shop/pricing.py"], "ok": True, "useful_kind": "edit",
+        "root_task_id": None, "attempt_id": None, "child_id": None,
+        "parent_action_id": None, "meta": {}}]
+    row["changed"] = ["shop/pricing.py"]
+    row.update(extra)
+    return row
+
+
+def test_product_telemetry_exact_first_useful_consumed_eval_fixture(tmp_path):
+    """WP-9630: an eval_fixture row with an observed product first_useful_action
+    is consumed verbatim — exact precision, product timestamp/kind/seq/elapsed,
+    product missing flags preserved; the runner never adds an approximate flag
+    on top of a product claim. The int steps count stays crash-safe."""
+    row = _product_telemetry_row(True)
+    expected = row["first_useful_action"]
+    result, receipts, events, _, _ = _run_dev_cell(
+        tmp_path, lambda count, item: dict(row))
+    assert result["status"] == "measured"
+    rec = receipts[0]
+    fu = rec["first_useful_action"]
+    assert fu["observed"] is True
+    assert fu["source"] == "product-action-log"
+    assert fu["precision"] == "exact"
+    assert fu["kind"] == "edit"
+    assert fu["timestamp_epoch"] == expected["timestamp_epoch"]
+    assert fu["epoch_lower"] == expected["epoch_lower"]
+    assert fu["epoch_upper"] == expected["epoch_upper"]
+    assert fu["action_seq"] == 3
+    assert fu["elapsed_s"] == 1.5
+    assert "first-useful-bound-approximate" not in fu["missing_flags"]
+    assert "first-useful-action-unobservable" not in fu["missing_flags"]
+    # the int steps count is still surfaced safely alongside telemetry
+    assert rec["harness_metrics"]["steps"] == 3
+    # additive bounded action-log summary (redacted scalars only)
+    summary = rec["action_log_summary"]
+    assert summary["present"] is True
+    assert summary["schema_version"] == "pedacito.actions.v1"
+    assert summary["entries"] == 1
+    assert summary["truncated"] is False
+    assert summary["first_useful_entry"]["useful_kind"] == "edit"
+    assert summary["first_useful_entry"]["action"] == "edit_file"
+    assert summary["first_useful_source"] == "product-action-log"
+    assert summary["first_useful_precision"] == "exact"
+    assert not any(e["event"] in ("cell-crash", "attempt-crash-fallback")
+                   for e in events)
+
+
+def test_product_telemetry_bounded_reply_citation_consumed(tmp_path):
+    """WP-9630: a bounded product first_useful_action (reply window) is
+    consumed with its precision and bounds intact."""
+    fu = _product_fu(kind="reply_citation", precision="bounded", seq=7)
+    row = _product_telemetry_row(True, fu=fu)
+    result, receipts, events, _, _ = _run_dev_cell(
+        tmp_path, lambda count, item: dict(row))
+    rec = receipts[0]
+    consumed = rec["first_useful_action"]
+    assert consumed["observed"] is True
+    assert consumed["source"] == "product-action-log"
+    assert consumed["precision"] == "bounded"
+    assert consumed["kind"] == "reply_citation"
+    assert consumed["epoch_lower"] == fu["epoch_lower"]
+    assert consumed["epoch_upper"] == fu["epoch_upper"]
+    assert consumed["epoch_lower"] < consumed["timestamp_epoch"] \
+        <= consumed["epoch_upper"]
+    assert consumed["action_seq"] == 7
+
+
+def test_product_telemetry_rubric_and_noisy_rows_consumed(tmp_path):
+    """WP-9630: language_rubric and noisy_workspace rows (run_rubric_task
+    shape) carry the same additive telemetry and are consumed identically."""
+    manifest, schedule, _ = _synthetic_manifest()
+    for prefix in ("language_rubric:", "noisy_workspace:"):
+        cell = _dev_cell(schedule, prefix)
+        out = tmp_path / f"out-{prefix.rstrip(':')}"
+        log = runner.AttemptLog(out / "attempts.jsonl")
+        row = _product_telemetry_row(True)
+        deps, _calls = _deps(server=FakeServer(),
+                             dev_result=lambda count, item: dict(row))
+        result = runner.execute_cell(
+            cell, manifest=manifest, deps=deps, log=log, events=[],
+            lh7_corpus={"tasks": []}, config={}, instance=tmp_path / "inst",
+            bwrap_enabled=False, deadline=1e9)
+        assert result["status"] == "measured"
+        receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+        fu = receipts[0]["first_useful_action"]
+        assert fu["source"] == "product-action-log"
+        assert fu["precision"] == "exact"
+        assert fu["observed"] is True
+        assert receipts[0]["action_log_summary"]["present"] is True
+
+
+def test_run_build_task_surfaces_result_object_telemetry(monkeypatch,
+                                                         tmp_path):
+    """WP-9630: run_build_task surfaces the additive telemetry carried by the
+    BenchmarkResult-shaped object (attribute access) without changing the
+    existing returned fields."""
+    from pedacito import benchmarks
+    now = time.time()
+    fu = _product_fu(ts=now - 1.0)
+    result_obj = SimpleNamespace(
+        generation_rc=0, generation_error="",
+        model_tests=SimpleNamespace(ok=True),
+        rubric=SimpleNamespace(ok=True),
+        repair_rounds=1, duration=2.5,
+        requirement_ledger=[{"requirement": "calc.py", "state": "VERIFIED"}],
+        first_useful_action=fu,
+        action_log_meta={"schema_version": "pedacito.actions.v1",
+                         "truncated": False, "dropped": 0, "complete": True},
+        timestamps={"task_started_epoch": now - 5.0,
+                    "task_finished_epoch": now},
+        action_log=[{"seq": 3, "action": "edit_file", "phase": "edit",
+                     "ok": True, "useful_kind": "edit", "duration_s": 0.5}],
+        changed=["calc.py"])
+    monkeypatch.setattr(benchmarks, "run_benchmark", lambda **kwargs: result_obj)
+    result = runner.run_build_task({"id": "rpn_expression_calc"}, None, None,
+                                   tmp_path, {"attempt_id": "att-1"})
+    # existing fields preserved
+    assert result["passed"] is True
+    assert result["repair_rounds"] == 1
+    assert result["deliverables"] == ["calc.py"]
+    # additive telemetry surfaced
+    assert result["first_useful_action"] == fu
+    assert result["action_log_meta"]["schema_version"] == "pedacito.actions.v1"
+    assert result["action_log_entries"] == 1
+    assert result["action_log_schema_version"] == "pedacito.actions.v1"
+    assert result["changed"] == ["calc.py"]
+    assert result["result"] is result_obj
+
+
+def test_run_build_task_surfaces_to_dict_telemetry(monkeypatch, tmp_path):
+    """WP-9630: a result object exposing telemetry through to_dict() (the
+    BenchmarkResult serialization path) is consumed too."""
+    from pedacito import benchmarks
+    now = time.time()
+    fu = _product_fu(ts=now - 2.0, seq=9)
+
+    class ResultLike:
+        generation_rc = 0
+        generation_error = ""
+        model_tests = SimpleNamespace(ok=True)
+        rubric = SimpleNamespace(ok=True)
+        repair_rounds = 0
+        duration = 1.0
+        requirement_ledger: list = []
+
+        def to_dict(self, **kwargs):
+            return {
+                "first_useful_action": fu,
+                "action_log_meta": {"schema_version": "pedacito.actions.v1",
+                                    "truncated": False, "dropped": 0,
+                                    "complete": True},
+                "timestamps": {"task_started_epoch": now - 6.0},
+                "action_log": [{"seq": 9, "action": "write", "phase": "edit",
+                                "ok": True, "useful_kind": "edit",
+                                "duration_s": 0.25}],
+                "changed": ["app.py"],
+            }
+
+    monkeypatch.setattr(benchmarks, "run_benchmark", lambda **kwargs: ResultLike())
+    result = runner.run_build_task({"id": "ttl_lru_cache"}, None, None,
+                                   tmp_path, {})
+    assert result["passed"] is True
+    assert result["first_useful_action"] == fu
+    assert result["action_log_entries"] == 1
+    assert result["changed"] == ["app.py"]
+
+
+def test_build_cell_consumes_nested_result_object_telemetry(tmp_path):
+    """WP-9630 end-to-end: a benchmark_build cell whose harness row carries a
+    nested result OBJECT with telemetry (the run_build_task return shape) is
+    consumed; truncated/partial action_log flags are preserved honestly."""
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = _dev_cell(schedule, "benchmark_build:")
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    now = time.time()
+    fu = _product_fu(ts=now - 1.0, kind="edit", seq=4)
+    nested = SimpleNamespace(
+        first_useful_action=fu,
+        action_log_meta={"schema_version": "pedacito.actions.v1",
+                         "truncated": True, "dropped": 2, "complete": False},
+        timestamps={}, action_log=[], changed=["calc.py"])
+    build_row = {"passed": True, "generation_ok": True, "model_tests_ok": True,
+                 "rubric_ok": True, "repair_rounds": 0, "duration": 1.0,
+                 "generation_error": "", "deliverables": [], "result": nested}
+    deps, _calls = _deps(
+        server=FakeServer(),
+        build_result=lambda count, item: dict(build_row))
+    runner.execute_cell(cell, manifest=manifest, deps=deps, log=log, events=[],
+                        lh7_corpus={"tasks": []}, config={},
+                        instance=tmp_path / "inst", bwrap_enabled=False,
+                        deadline=1e9)
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    rec = receipts[0]
+    consumed = rec["first_useful_action"]
+    assert consumed["observed"] is True
+    assert consumed["source"] == "product-action-log"
+    assert consumed["precision"] == "exact"
+    summary = rec["action_log_summary"]
+    assert summary["present"] is True
+    assert summary["truncated"] is True
+    assert summary["dropped"] == 2
+    assert summary["complete"] is False
+
+
+def test_truncated_action_log_flags_preserved(tmp_path):
+    """WP-9630: truncated/partial action logs keep their meta flags on the
+    receipt; truncation preserves the earliest actions, so an observed
+    product first_useful_action is still consumed."""
+    row = _product_telemetry_row(True, truncated=True, dropped=3)
+    result, receipts, events, _, _ = _run_dev_cell(
+        tmp_path, lambda count, item: dict(row))
+    rec = receipts[0]
+    assert rec["first_useful_action"]["source"] == "product-action-log"
+    summary = rec["action_log_summary"]
+    assert summary["truncated"] is True
+    assert summary["dropped"] == 3
+    assert summary["complete"] is False
+
+
+def test_product_unobservable_falls_back_to_tracker_approx(tmp_path):
+    """WP-9630: a product first_useful_action with observed=false is NEVER
+    claimed as product-observed; the runner tracker fallback keeps working
+    with explicit source/approximate flags and the product flags preserved."""
+    fu = _product_fu(observed=False, missing_flags=["no_useful_action"])
+    row = _product_telemetry_row(True, fu=fu, changed=["shop/pricing.py"])
+    result, receipts, events, _, _ = _run_dev_cell(
+        tmp_path, lambda count, item: dict(row))
+    rec = receipts[0]
+    consumed = rec["first_useful_action"]
+    # the tracker fallback observed the applied change (approximate, NOT exact)
+    assert consumed["observed"] is True
+    assert consumed["kind"] == "edit"
+    assert consumed["source"] == "runner-tracker"
+    assert consumed["precision"] == "approximate"
+    assert "product-first-useful-unobserved" in consumed["missing_flags"]
+    assert "no_useful_action" in consumed["missing_flags"]
+    # telemetry was present: the summary records it with the fallback source
+    assert rec["action_log_summary"]["present"] is True
+    assert rec["action_log_summary"]["first_useful_source"] == "runner-tracker"
+
+
+def test_product_unobservable_and_no_steps_stays_unobservable(tmp_path):
+    """WP-9630: product unobserved AND nothing runner-observable stays
+    unobservable — null bounds with honest flags, never fabricated."""
+    fu = _product_fu(observed=False, missing_flags=["no_useful_action"])
+    row = _product_telemetry_row(True, fu=fu, changed=[])
+    result, receipts, events, _, _ = _run_dev_cell(
+        tmp_path, lambda count, item: dict(row))
+    rec = receipts[0]
+    consumed = rec["first_useful_action"]
+    assert consumed["observed"] is False
+    assert consumed["epoch_lower"] is None and consumed["epoch_upper"] is None
+    assert consumed["precision"] is None
+    assert consumed["source"] == "runner-tracker"
+    flags = consumed["missing_flags"]
+    assert "first-useful-action-unobservable" in flags
+    assert "product-first-useful-unobserved" in flags
+    assert "no_useful_action" in flags
+
+
+def test_old_row_without_telemetry_uses_tracker_fallback(tmp_path):
+    """WP-9630: an old harness row with NO telemetry keys keeps working via
+    the runner tracker fallback — explicit source/approximate flags, never
+    an exact claim, and present=False in the additive summary."""
+    row = _evalrun_shaped_row(True)
+    row["changed"] = ["shop/pricing.py"]
+    result, receipts, events, _, _ = _run_dev_cell(
+        tmp_path, lambda count, item: dict(row))
+    rec = receipts[0]
+    fu = rec["first_useful_action"]
+    assert fu["observed"] is True
+    assert fu["kind"] == "edit"
+    assert fu["source"] == "runner-tracker"
+    assert fu["precision"] == "approximate"
+    assert not any(f.startswith("product-") for f in fu["missing_flags"])
+    assert rec["action_log_summary"]["present"] is False
+    assert rec["action_log_summary"]["schema_version"] is None
+
+
+def test_invalid_product_timestamp_rejected_and_flagged(tmp_path):
+    """WP-9630: a product timestamp outside the attempt window is rejected —
+    the receipt flags it and falls back to the honest runner approximation
+    instead of consuming the impossible claim."""
+    fu = _product_fu(ts=1.0)  # 1970: far before the attempt window
+    row = _product_telemetry_row(True, fu=fu, changed=["shop/pricing.py"])
+    result, receipts, events, _, _ = _run_dev_cell(
+        tmp_path, lambda count, item: dict(row))
+    rec = receipts[0]
+    consumed = rec["first_useful_action"]
+    assert consumed["source"] == "runner-tracker"
+    assert consumed["precision"] == "approximate"
+    assert "product-telemetry-timestamp-before-attempt" in \
+        consumed["missing_flags"]
+    # the rejected product timestamp never reaches the receipt bounds
+    assert consumed.get("timestamp_epoch") != fu["timestamp_epoch"]
+
+
+def test_invalid_product_telemetry_variants_rejected(tmp_path):
+    """WP-9630: bound-invariant violations, unknown precision and malformed
+    fields are rejected with explicit flags — the runner never consumes or
+    silently corrects them."""
+    # bound invariant violated (lower > upper)
+    fu = _product_fu(precision="bounded")
+    fu["epoch_lower"] = fu["timestamp_epoch"] + 1.0
+    fu["epoch_upper"] = fu["timestamp_epoch"] - 1.0
+    row = _product_telemetry_row(True, fu=fu, changed=["shop/pricing.py"])
+    _, receipts, _, _, _ = _run_dev_cell(
+        tmp_path / "a", lambda count, item: dict(row))
+    consumed = receipts[0]["first_useful_action"]
+    assert consumed["source"] == "runner-tracker"
+    assert "product-telemetry-bound-invariant-violated" in \
+        consumed["missing_flags"]
+    # unknown precision value
+    fu2 = _product_fu()
+    fu2["precision"] = "approximate"
+    row2 = _product_telemetry_row(True, fu=fu2, changed=["shop/pricing.py"])
+    _, receipts2, _, _, _ = _run_dev_cell(
+        tmp_path / "b", lambda count, item: dict(row2))
+    consumed2 = receipts2[0]["first_useful_action"]
+    assert consumed2["source"] == "runner-tracker"
+    assert "product-telemetry-invalid-precision" in \
+        consumed2["missing_flags"]
+    # non-numeric timestamp
+    fu3 = _product_fu()
+    fu3["timestamp_epoch"] = "not-a-number"
+    row3 = _product_telemetry_row(True, fu=fu3, changed=["shop/pricing.py"])
+    _, receipts3, _, _, _ = _run_dev_cell(
+        tmp_path / "c", lambda count, item: dict(row3))
+    consumed3 = receipts3[0]["first_useful_action"]
+    assert consumed3["source"] == "runner-tracker"
+    assert "product-telemetry-invalid-timestamp" in \
+        consumed3["missing_flags"]
+
+
+def test_product_telemetry_validation_unit():
+    """WP-9630: the validator preserves product missing flags and rejects
+    without fabricating; extract never crashes on malformed carriers."""
+    fu = _product_fu(missing_flags=["missing_task_start"])
+    validated, flags = runner.validate_product_first_useful(fu)
+    assert validated is not None and flags == []
+    assert validated["missing_flags"] == ["missing_task_start"]
+    # unobserved preserves the product flags
+    fu_u = _product_fu(observed=False, missing_flags=["no_useful_action"])
+    validated_u, flags_u = runner.validate_product_first_useful(fu_u)
+    assert validated_u is None
+    assert "product-first-useful-unobserved" in flags_u
+    assert "no_useful_action" in flags_u
+    # malformed carriers degrade to None, never raise
+    assert runner.extract_product_telemetry(None) is None
+    assert runner.extract_product_telemetry({}) is None
+    assert runner.extract_product_telemetry({"changed": ["x.py"]}) is None
+    assert runner.extract_product_telemetry(42) is None
+    assert runner.extract_product_telemetry(object()) is None
+    # the LH7-style row (runner-collected changed, no telemetry markers) is
+    # NOT product telemetry
+    assert runner.extract_product_telemetry(
+        {"replies": "done", "steps": [], "changed": ["a.py"], "turns": 1}) \
+        is None
+
+
+def test_scorecard_first_useful_precision_counts_and_exact_preference():
+    """WP-9630: scorecard aggregation counts the precision mix honestly and
+    prefers the exact product timestamp when present; unobserved stays
+    counted as unobserved, never as a measurement."""
+    manifest, schedule, dev_cells = _scorecard_inputs()
+    cell_a, cell_b, cell_c, cell_d = dev_cells[0], dev_cells[1], dev_cells[2], \
+        dev_cells[3]
+    rec_exact = _final_receipt(cell_a, manifest, passed=True)
+    rec_exact["first_useful_action"] = {
+        "kind": "edit", "observed": True, "source": "product-action-log",
+        "precision": "exact", "timestamp_epoch": 102.0,
+        "timestamp_mono": 102.0, "elapsed_s": 2.0, "epoch_lower": 102.0,
+        "epoch_upper": 102.0, "action_seq": 3, "missing_flags": []}
+    rec_bounded = _final_receipt(cell_b, manifest, passed=True)
+    rec_bounded["first_useful_action"] = {
+        "kind": "reply_citation", "observed": True,
+        "source": "product-action-log", "precision": "bounded",
+        "timestamp_epoch": 103.0, "epoch_lower": 102.5, "epoch_upper": 104.0,
+        "action_seq": 5, "missing_flags": []}
+    rec_approx = _final_receipt(cell_c, manifest, passed=True)
+    rec_approx["first_useful_action"] = {
+        "kind": "edit", "observed": True, "source": "runner-tracker",
+        "precision": "approximate", "epoch_lower": 100.5,
+        "epoch_upper": 105.0,
+        "missing_flags": ["first-useful-bound-approximate"]}
+    # cell_d keeps the default unobserved receipt shape
+    receipts = [rec_exact, rec_bounded, rec_approx,
+                _final_receipt(cell_d, manifest, passed=True)]
+    card = runner.build_scorecard(receipts, schedule, manifest)
+    cell = next(c for c in card["cells"] if c["corpus"] == "development"
+                and c["tier"] == "4B" and c["context"] == 8192
+                and c["repetition"] == 0)
+    assert cell["first_useful_precision_counts"] == {
+        "exact": 1, "bounded": 1, "approximate": 1, "unobserved": 1}
+    # exact receipt: timestamp_epoch preferred (102 - 100 = 2.0); bounded
+    # uses its upper bound (104 - 100 = 4.0); approximate uses its upper
+    # bound (105 - 100 = 5.0); unobserved contributes nothing
+    assert cell["p50_first_useful_seconds"] == 4.0
+    assert sorted(cell["first_useful_seconds"]) == [2.0, 4.0, 5.0]
+
+
+def test_report_and_verify_accept_additive_telemetry_fields(tmp_path):
+    """WP-9630: receipts carrying the additive telemetry fields validate,
+    score and render without breaking the report/verify contracts."""
+    manifest, schedule, _ = _synthetic_manifest()
+    out = tmp_path / "out"
+    out.mkdir(parents=True)
+    runner.atomic_write_json(out / "manifest.json", manifest)
+    runner.atomic_write_json(out / "schedule.json",
+                             {"seed": runner.SEED, "cells": schedule})
+    rec = _final_receipt(schedule[0], manifest, passed=True)
+    rec["first_useful_action"] = {
+        "kind": "edit", "observed": True, "source": "product-action-log",
+        "precision": "exact", "timestamp_epoch": 102.0,
+        "timestamp_mono": 102.0, "elapsed_s": 2.0, "epoch_lower": 102.0,
+        "epoch_upper": 102.0, "action_seq": 3, "missing_flags": []}
+    rec["action_log_summary"] = {
+        "present": True, "schema_version": "pedacito.actions.v1",
+        "truncated": False, "dropped": 0, "complete": True, "entries": 4,
+        "first_useful_entry": {"action": "edit_file", "phase": "edit",
+                               "seq": 3, "useful_kind": "edit", "ok": True,
+                               "duration_s": 0.5},
+        "first_useful_source": "product-action-log",
+        "first_useful_precision": "exact"}
+    rec["receipt_sha256"] = runner.sha256_json(
+        {k: v for k, v in rec.items() if k != "receipt_sha256"})
+    # receipt validation accepts the additive fields (no schema break)
+    problems = runner.validate_receipt(rec, manifest=manifest,
+                                       task_digests={},
+                                       expected_artifact_sha=None,
+                                       cell_map=None, artifact_map=None,
+                                       strict=False)
+    assert problems == []
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    log.append(rec)
+    args = SimpleNamespace(manifest=str(out / "manifest.json"), out=str(out),
+                           v095="")
+    assert runner.cmd_report(args) == 0
+    sc = json.loads((out / "scorecard.json").read_text())
+    cell = next(c for c in sc["cells"] if c["corpus"] == "development")
+    assert cell["first_useful_precision_counts"]["exact"] == 1
+    md = (out / "scorecard.md").read_text()
+    assert "First-useful precision mix" in md
+    verification = runner.verify_run(manifest, schedule, out)
+    names = {c["name"]: c for c in verification["checks"]}
+    assert names["receipt-hashes"]["ok"] is True
+    assert verification["coverage"]["measured_cells"] == 1

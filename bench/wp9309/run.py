@@ -36,6 +36,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import os
 import platform
 import random
@@ -124,12 +125,19 @@ FIRST_USEFUL_ACTION_DEFINITION = (
     "content targets a file of the task fixture/workspace, (b) an applied "
     "valid edit to a workspace file, or (c) for question/navigation tasks, "
     "the first reply that cites at least one task workspace file. Response "
-    "arrival alone is never a useful action. Because the current product "
-    "harness records steps without per-step timestamps, the observed epoch is "
-    "reported as a bound: lower = previous call return, upper = request time "
-    "of the call whose messages first carried the action's observation (or "
-    "the final call return when no later call exists). Unobservable values "
-    "stay null with a missing flag."
+    "arrival alone is never a useful action. Since WP-9630 the candidate "
+    "product records bounded per-action telemetry (pedacito.actions.v1): "
+    "when a harness row carries an observed product first_useful_action, "
+    "the runner consumes it after basic sanity validation against the "
+    "attempt window — exact or bounded precision, the product timestamp / "
+    "epoch bounds / elapsed / kind / action_seq, product missing flags "
+    "preserved, source=product-action-log. Rows without product telemetry "
+    "(old rows, LH7, comparator arms) fall back to the runner tracker's "
+    "predeclared request/return bound (lower = previous call return, upper "
+    "= request time of the call whose messages first carried the action's "
+    "observation, or the final call return when no later call exists), "
+    "always source=runner-tracker and precision=approximate; a fallback is "
+    "never claimed exact. Unobservable values stay null with a missing flag."
 )
 
 PROXY_ENV_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy",
@@ -183,7 +191,7 @@ ARM_ENV_OPTIONAL_KEYS = ("adapter", "python", "venv", "home", "config",
                          "wheel_path", "expected_version", "profile",
                          "binary_path")
 
-RUNNER_VERSION = "wp9309-g6c-3"
+RUNNER_VERSION = "wp9309-g6c-4"
 # WP9309-D01/D02: the runner file identity is recorded in the manifest so final
 # evidence names the exact runner binary that produced it.
 RUNNER_FILE_SHA256 = hashlib.sha256(
@@ -1307,12 +1315,20 @@ def final_readiness_gate(*, config: dict | None = None, candidate: dict,
     if not bwrap_ok:
         missing.append("bwrap sandbox enforcement not proven; unsandboxed "
                        "grading is refused, never a fallback")
-    # Product-code gaps: cannot be fixed inside bench/docs scope (WP9309-D05/D08).
+    # Product-code gaps/residuals: cannot be fixed inside bench/docs scope
+    # (WP9309-D05/D08). The per-step-timestamp gap (WP-9630) is RESOLVED for
+    # candidate development rows: product rows now carry bounded
+    # pedacito.actions.v1 action telemetry with an observed first_useful_action
+    # (exact/bounded), which the runner consumes. What remains is the
+    # telemetry coverage residual below plus the subprocess confinement gap.
     missing.append("product gap: in-product test/holdout subprocesses are not "
                    "bwrap-sandboxed (separate product WP required)")
-    missing.append("product gap: harness steps lack per-step timestamps; "
-                   "first-useful-action stays bounded/unobservable "
-                   "(separate product WP required)")
+    missing.append("product gap: first-useful precision is "
+                   "product-telemetry dependent — comparator arms and any "
+                   "row without pedacito.actions.v1 telemetry (old rows, LH7 "
+                   "bench path) provide no product action log, so their "
+                   "first-useful stays bounded/approximate; adapter "
+                   "timestamps are required for comparator precision")
     missing.append("LH7 human-intent review pending: verified LH7 metrics stay "
                    "blocked until independent resolution evidence is imported")
     return {
@@ -1676,6 +1692,13 @@ def build_frozen_manifest(*, run_id: str, measurement_phase: str,
                     "with explicit missing flags (WP9309-D12)",
             "rss": "resource.getrusage per attempt",
             "sampling_interval_s": 0.5,
+            "first_useful_action": "product pedacito.actions.v1 "
+                                   "first_useful_action consumed when "
+                                   "observed (exact/bounded precision, "
+                                   "product missing flags preserved); "
+                                   "runner request/return bound fallback "
+                                   "(always approximate) for rows without "
+                                   "product telemetry (WP-9630 consumer)",
         },
     }
 
@@ -2706,10 +2729,230 @@ def rss_mb() -> float | None:
         return None
 
 
+# --------------------------------------------------------------------------- #
+# WP-9630 product action telemetry consumption (pedacito.actions.v1)
+# --------------------------------------------------------------------------- #
+# The candidate product records bounded, redacted per-action telemetry. Its
+# harness rows/results carry the additive fields the bench consumes here:
+#   - evalrun.run_task / benchmarks.run_rubric_task metric rows (dicts);
+#   - benchmarks.run_benchmark BenchmarkResult objects (run_build_task
+#     surfaces them into its returned row);
+#   - loop TaskResult-shaped objects (attribute or to_dict access).
+# Extraction is robust by contract: absent/malformed telemetry degrades to
+# None (the runner tracker fallback keeps working for old rows/fakes) and no
+# value is ever fabricated.
+
+PRODUCT_ACTIONS_SCHEMA = "pedacito.actions.v1"
+# Keys whose presence marks a row as carrying product action telemetry.
+# "changed" alone is NOT a marker: the LH7 bench rows carry their own
+# runner-collected "changed" list and are not product telemetry.
+PRODUCT_TELEMETRY_MARKER_KEYS = ("first_useful_action", "action_log_meta",
+                                 "timestamps", "action_log")
+PRODUCT_TELEMETRY_ROW_KEYS = PRODUCT_TELEMETRY_MARKER_KEYS + ("changed",)
+# Sanity slack (seconds) for the product-timestamp-inside-attempt-window
+# check; the product and runner clocks are the same machine's wall clock.
+PRODUCT_TS_SANITY_SLACK_S = 5.0
+
+
+def _finite_float(value) -> float | None:
+    """A finite float, or None (bools/strings/NaN/inf never coerce)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    result = float(value)
+    return result if math.isfinite(result) else None
+
+
+def _bounded_entry_summary(entry) -> dict | None:
+    """Bounded, secret-free summary of one product action entry.
+
+    Only scalar taxonomy fields are copied — never targets, prompts, raw
+    replies or meta payloads (the product entries are already redacted, and
+    the receipt stays small and disclosure-free).
+    """
+    if not isinstance(entry, dict):
+        return None
+    seq = entry.get("seq")
+    useful = entry.get("useful_kind")
+    return {
+        "action": str(entry.get("action") or "")[:64],
+        "phase": str(entry.get("phase") or "")[:48],
+        "seq": seq if isinstance(seq, int) and not isinstance(seq, bool) \
+            else None,
+        "useful_kind": useful if isinstance(useful, str) and useful.strip() \
+            else None,
+        "ok": bool(entry.get("ok")),
+        "duration_s": _finite_float(entry.get("duration_s")),
+    }
+
+
+def _telemetry_from_mapping(src: dict) -> dict | None:
+    """Normalize one mapping-shaped telemetry carrier (row or to_dict)."""
+    if not any(key in src for key in PRODUCT_TELEMETRY_MARKER_KEYS):
+        return None
+    meta = src.get("action_log_meta")
+    meta = meta if isinstance(meta, dict) else {}
+    ts = src.get("timestamps")
+    ts = ts if isinstance(ts, dict) else {}
+    fu = src.get("first_useful_action")
+    fu = fu if isinstance(fu, dict) else None
+    log = src.get("action_log")
+    entries = [e for e in log if isinstance(e, dict)] \
+        if isinstance(log, list) else []
+    # bounded first-useful entry summary: match by action_seq, else the first
+    # useful ok entry (both already redacted by the product)
+    first_entry = None
+    want_seq = fu.get("action_seq") if fu else None
+    if isinstance(want_seq, int) and not isinstance(want_seq, bool):
+        first_entry = next((e for e in entries
+                            if e.get("seq") == want_seq), None)
+    if first_entry is None:
+        first_entry = next((e for e in entries
+                            if isinstance(e.get("useful_kind"), str)
+                            and e.get("ok")), None)
+    changed = src.get("changed")
+    changed_out = [str(c) for c in changed if isinstance(c, str)][:12] \
+        if isinstance(changed, list) else []
+    return {
+        "first_useful_action": fu,
+        "action_log_meta": meta,
+        "timestamps": ts,
+        "schema_version": str(meta.get("schema_version") or "") or None,
+        "truncated": bool(meta["truncated"])
+        if isinstance(meta.get("truncated"), bool) else None,
+        "dropped": meta.get("dropped")
+        if isinstance(meta.get("dropped"), int)
+        and not isinstance(meta.get("dropped"), bool) else None,
+        "complete": bool(meta["complete"])
+        if isinstance(meta.get("complete"), bool) else None,
+        "entries": len(entries),
+        "first_useful_entry": _bounded_entry_summary(first_entry),
+        "changed": changed_out,
+    }
+
+
+def _telemetry_from_object(obj) -> dict | None:
+    """Normalize one object-shaped telemetry carrier (BenchmarkResult/
+    TaskResult): to_dict() first, then the additive attribute names."""
+    if obj is None or isinstance(obj, (str, bytes, int, float, bool)):
+        return None
+    to_dict = getattr(obj, "to_dict", None)
+    if callable(to_dict):
+        try:
+            as_dict = to_dict()
+        except Exception:
+            as_dict = None
+        if isinstance(as_dict, dict):
+            got = _telemetry_from_mapping(as_dict)
+            if got is not None:
+                return got
+    attrs = {key: getattr(obj, key)
+             for key in PRODUCT_TELEMETRY_ROW_KEYS if hasattr(obj, key)}
+    return _telemetry_from_mapping(attrs) if attrs else None
+
+
+def extract_product_telemetry(harness_result) -> dict | None:
+    """Extract WP-9630 product action telemetry from a harness result.
+
+    Returns the normalized telemetry dict, or None when the result carries
+    NO product telemetry (old rows and injected fakes keep the runner
+    tracker fallback with explicit source/approximate flags). Never raises:
+    malformed fields degrade to None/null, never fabricated values.
+    """
+    try:
+        if isinstance(harness_result, dict):
+            got = _telemetry_from_mapping(harness_result)
+            if got is not None:
+                return got
+            nested = harness_result.get("result")
+            if nested is not None:
+                return _telemetry_from_mapping(nested) \
+                    if isinstance(nested, dict) \
+                    else _telemetry_from_object(nested)
+            return None
+        return _telemetry_from_object(harness_result)
+    except Exception:
+        return None
+
+
+def validate_product_first_useful(fu, *, start_epoch: float | None = None,
+                                  finish_epoch: float | None = None):
+    """Sanity-validate one product first_useful_action before consuming it.
+
+    Checks (WP-9309 consumer honesty — never fabricate, never silently
+    correct): observed must be true; precision must be the product's
+    'exact'/'bounded'; kind non-empty; epoch bounds ordered
+    lower <= timestamp <= upper; elapsed non-negative; action_seq a
+    non-negative int; and the timestamp inside the attempt window when the
+    window is known. Product missing flags are preserved verbatim. Any
+    violation REJECTS the product claim — the caller falls back to the
+    runner tracker with explicit rejection flags.
+
+    Returns ``(validated_dict_or_None, flags)``.
+    """
+    flags: list[str] = []
+    if not isinstance(fu, dict):
+        return None, ["product-telemetry-malformed"]
+    if not fu.get("observed"):
+        return None, (["product-first-useful-unobserved"]
+                      + [str(f) for f in fu.get("missing_flags") or []])
+    precision = fu.get("precision")
+    if precision not in ("exact", "bounded"):
+        return None, ["product-telemetry-invalid-precision"]
+    kind = fu.get("kind")
+    if not isinstance(kind, str) or not kind.strip():
+        flags.append("product-telemetry-invalid-kind")
+    ts = _finite_float(fu.get("timestamp_epoch"))
+    if ts is None or ts <= 0:
+        flags.append("product-telemetry-invalid-timestamp")
+    lower = _finite_float(fu.get("epoch_lower"))
+    upper = _finite_float(fu.get("epoch_upper"))
+    if precision == "bounded" and (lower is None or upper is None):
+        flags.append("product-telemetry-missing-bounds")
+    if ts is not None:
+        if lower is not None and upper is not None \
+                and not (lower <= ts <= upper):
+            flags.append("product-telemetry-bound-invariant-violated")
+        if start_epoch is not None and ts < start_epoch - PRODUCT_TS_SANITY_SLACK_S:
+            flags.append("product-telemetry-timestamp-before-attempt")
+        if finish_epoch is not None \
+                and ts > finish_epoch + PRODUCT_TS_SANITY_SLACK_S:
+            flags.append("product-telemetry-timestamp-after-attempt")
+    elapsed = _finite_float(fu.get("elapsed_s"))
+    if fu.get("elapsed_s") is not None and (elapsed is None or elapsed < 0):
+        flags.append("product-telemetry-invalid-elapsed")
+    seq = fu.get("action_seq")
+    if seq is not None and (not isinstance(seq, int)
+                            or isinstance(seq, bool) or seq < 0):
+        flags.append("product-telemetry-invalid-action-seq")
+    if flags:
+        return None, flags
+    validated = {
+        "kind": kind.strip()[:40],
+        "precision": precision,
+        "timestamp_epoch": ts,
+        "timestamp_mono": _finite_float(fu.get("timestamp_mono")),
+        "elapsed_s": elapsed,
+        "epoch_lower": lower,
+        "epoch_upper": upper,
+        "action_seq": seq,
+        # product missing flags preserved verbatim (never dropped)
+        "missing_flags": [str(f) for f in fu.get("missing_flags") or []],
+    }
+    return validated, []
+
+
 class FirstUsefulActionTracker:
     """Predeclared first-useful-action observation (see the manifest
-    definition). Response arrival alone never counts. Steps without product
-    timestamps yield bounded epochs; unobservable values stay null."""
+    definition). Response arrival alone never counts.
+
+    WP-9630 consumer update: when the harness row carries product action
+    telemetry (pedacito.actions.v1), ``finalize`` consumes the product
+    ``first_useful_action`` verbatim (exact/bounded precision, source=
+    product-action-log) after sanity validation. Rows without product
+    telemetry keep the runner tracker's request/return bound below — always
+    source=runner-tracker and precision=approximate, never exact.
+    Unobservable values stay null with explicit flags.
+    """
 
     def __init__(self, relevant_files: set[str]):
         self.relevant_files = {p.replace("\\", "/") for p in relevant_files}
@@ -2825,7 +3068,49 @@ class FirstUsefulActionTracker:
         return (self.call_times[-2].get("return_epoch"),
                 self.call_times[-1].get("return_epoch"))
 
-    def finalize(self, steps: list, reply: str, changed: list | None) -> dict:
+    def finalize(self, steps: list, reply: str, changed: list | None,
+                 product_telemetry: dict | None = None,
+                 attempt_start_epoch: float | None = None,
+                 attempt_finish_epoch: float | None = None) -> dict:
+        # WP-9630: consume the product action telemetry first when the harness
+        # row carries it and it passes basic sanity; old rows/fakes without
+        # telemetry (product_telemetry None) keep the predeclared runner
+        # tracker bound below, always flagged approximate — never exact.
+        if product_telemetry is not None:
+            fu_raw = product_telemetry.get("first_useful_action")
+            if isinstance(fu_raw, dict):
+                validated, flags = validate_product_first_useful(
+                    fu_raw, start_epoch=attempt_start_epoch,
+                    finish_epoch=attempt_finish_epoch)
+                if validated is not None:
+                    return {
+                        "kind": validated["kind"],
+                        "detail": "product action telemetry consumed "
+                                  "(pedacito.actions.v1 first_useful_action)",
+                        "observed": True,
+                        "epoch_lower": validated["epoch_lower"],
+                        "epoch_upper": validated["epoch_upper"],
+                        "timestamp_epoch": validated["timestamp_epoch"],
+                        "timestamp_mono": validated["timestamp_mono"],
+                        "elapsed_s": validated["elapsed_s"],
+                        "action_seq": validated["action_seq"],
+                        "precision": validated["precision"],
+                        "source": "product-action-log",
+                        # product missing flags preserved verbatim
+                        "missing_flags": list(validated["missing_flags"]),
+                        "note": "product per-action telemetry (WP-9630): "
+                                "precision as recorded by the product "
+                                "('exact' dispatch point; 'bounded' reply "
+                                "window); sanity-checked against the "
+                                "attempt window",
+                    }
+            else:
+                flags = ["product-telemetry-malformed"]
+            # product telemetry present but unusable (unobserved, invalid or
+            # rejected): fall back to the runner tracker and record why,
+            # honestly — never claim the product observed what it did not.
+        else:
+            flags = []
         relevant = self.relevant_files
         kind = None
         detail = ""
@@ -2846,7 +3131,7 @@ class FirstUsefulActionTracker:
                     break
         result = {"kind": kind, "detail": detail, "observed": kind is not None,
                   "epoch_lower": None, "epoch_upper": None,
-                  "missing_flags": []}
+                  "missing_flags": list(flags)}
         if kind is None:
             result["missing_flags"].append("first-useful-action-unobservable")
         elif self.call_times:
@@ -2860,10 +3145,15 @@ class FirstUsefulActionTracker:
             if lower is None:
                 result["missing_flags"].append(
                     "first-useful-bound-lower-unavailable")
-            # The product harness records steps WITHOUT per-step timestamps,
-            # so the bound stays approximate until the product WP lands
-            # (WP9309-D08); record that honestly.
+            # The runner tracker observes request/return epochs only, so the
+            # bound stays approximate; the product-exact claim lives solely
+            # in the source=product-action-log path above (WP9309-D08 +
+            # WP-9630 consumer update).
             result["missing_flags"].append("first-useful-bound-approximate")
+        # additive source/precision fields: distinguish product exact/bounded
+        # from runner approximate from unobservable in every receipt.
+        result["source"] = "runner-tracker"
+        result["precision"] = "approximate" if kind is not None else None
         return result
 
     def first_response_epoch(self) -> float | None:
@@ -2939,7 +3229,7 @@ def run_build_task(item: dict, client, cfg, workdir: Path, meta: dict) -> dict:
     rubric = getattr(result, "rubric", None)
     model_tests_ok = bool(getattr(model_tests, "ok", False))
     rubric_ok = bool(getattr(rubric, "ok", False))
-    return {
+    out = {
         "benchmark_id": item["id"],
         "generation_ok": generation_ok,
         "model_tests_ok": model_tests_ok,
@@ -2953,6 +3243,20 @@ def run_build_task(item: dict, client, cfg, workdir: Path, meta: dict) -> dict:
                          if isinstance(d, dict)][:12],
         "result": result,
     }
+    # WP-9630: surface the additive product action telemetry carried by the
+    # BenchmarkResult object (attributes or to_dict) into the returned row so
+    # the receipt path consumes it exactly like an eval/rubric row. Purely
+    # additive: the existing returned fields above are unchanged, and a
+    # result object without telemetry (old shapes/fakes) adds nothing.
+    telemetry = extract_product_telemetry(result)
+    if telemetry is not None:
+        out["first_useful_action"] = telemetry["first_useful_action"]
+        out["action_log_meta"] = telemetry["action_log_meta"]
+        out["timestamps"] = telemetry["timestamps"]
+        out["changed"] = telemetry["changed"]
+        out["action_log_entries"] = telemetry["entries"]
+        out["action_log_schema_version"] = telemetry["schema_version"]
+    return out
 
 
 def run_lh7_task(task: dict, client, cfg, workdir: Path, meta: dict) -> dict:
@@ -3737,10 +4041,19 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
         _safe_str(harness_result.get("reply"))
     changed = _safe_iterable(harness_result.get("changed")) or \
         _safe_iterable(harness_result.get("changed_files"))
-    first_useful = tracker.finalize(steps, reply, changed) \
+    # WP-9630: consume product action telemetry when the harness row/result
+    # carries it (eval_fixture/rubric/noisy rows and build results); old rows,
+    # LH7 and comparator fakes keep the runner tracker fallback with explicit
+    # source/approximate flags.
+    product_telemetry = extract_product_telemetry(harness_result)
+    first_useful = tracker.finalize(
+        steps, reply, changed, product_telemetry=product_telemetry,
+        attempt_start_epoch=start_epoch,
+        attempt_finish_epoch=time.time()) \
         if status == "measured" and tracker is not None else {
             "kind": None, "detail": "", "observed": False,
             "epoch_lower": None, "epoch_upper": None,
+            "precision": None, "source": None,
             "missing_flags": ["attempt-not-measured"]}
 
     stats = dict(getattr(client, "stats", {}) or {}) if client is not None else {}
@@ -3810,6 +4123,29 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                     "blocked" if status == "blocked" else "failed"),
     })
     receipt["harness_metrics"] = _safe_metrics(harness_result)
+    # WP-9630: bounded product action-log summary (additive receipt field).
+    # Only redacted scalar taxonomy fields and meta — never prompts, raw
+    # replies or secrets. Old rows/fakes record present=False honestly.
+    if product_telemetry is not None:
+        receipt["action_log_summary"] = {
+            "present": True,
+            "schema_version": product_telemetry.get("schema_version"),
+            "truncated": product_telemetry.get("truncated"),
+            "dropped": product_telemetry.get("dropped"),
+            "complete": product_telemetry.get("complete"),
+            "entries": product_telemetry.get("entries"),
+            "first_useful_entry": product_telemetry.get("first_useful_entry"),
+            "first_useful_source": first_useful.get("source"),
+            "first_useful_precision": first_useful.get("precision"),
+        }
+    else:
+        receipt["action_log_summary"] = {
+            "present": False, "schema_version": None, "truncated": None,
+            "dropped": None, "complete": None, "entries": None,
+            "first_useful_entry": None,
+            "first_useful_source": first_useful.get("source"),
+            "first_useful_precision": first_useful.get("precision"),
+        }
     receipt["missing_flags"].append("redundant-calls-unobservable")
     if telemetry.get("missing_flags"):
         receipt["missing_flags"].extend(telemetry["missing_flags"])
@@ -3822,7 +4158,10 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
     if corpus == "lh7" and graded_passed:
         receipt["grading"]["verified"] = False
         receipt["grading"]["pending_human_review"] = True
-    if corpus == "development" and graded_passed is False and status == "measured":
+    if corpus == "development" and graded_passed is False and status == "measured" \
+            and product_telemetry is None:
+        # only rows WITHOUT product telemetry genuinely lack timestamps; a
+        # row that carried WP-9630 telemetry never gets this false claim.
         first_useful.setdefault("missing_flags", []).append(
             "dev-harness-steps-not-timestamped")
     return receipt, {"status": status, "passed": graded_passed,
@@ -4325,6 +4664,10 @@ def _new_cell_bucket(cell: dict) -> dict:
         "first_pass": 0, "final_passed": 0, "attempts": 0,
         "elapsed_seconds": 0.0, "root_elapsed_seconds": [],
         "first_response_seconds": [], "first_useful_seconds": [],
+        # WP-9630: first-useful precision mix (product exact/bounded vs
+        # runner-approximate vs unobserved) — kept honest per cell.
+        "first_useful_precision_counts": {
+            "exact": 0, "bounded": 0, "approximate": 0, "unobserved": 0},
         "human_approvals": 0, "human_corrections": None,
         "model_repairs": 0, "redundant_calls": None,
         "prompt_tokens": None, "output_tokens": None, "cached_tokens": None,
@@ -4455,8 +4798,29 @@ def build_scorecard(attempts: list[dict], schedule: list[dict],
             if first_response and starts:
                 bucket["first_response_seconds"].append(first_response - min(starts))
             fu = first.get("first_useful_action") or {}
-            if fu.get("epoch_upper") and starts:
-                bucket["first_useful_seconds"].append(fu["epoch_upper"] - min(starts))
+            # WP-9630: precision-aware first-useful aggregation — an exact
+            # product timestamp is preferred when present; bounded product
+            # windows and runner-approximate bounds use the upper bound as
+            # before. The counts keep the precision mix honest per cell.
+            precision = str(fu.get("precision") or "")
+            source = str(fu.get("source") or "")
+            counts = bucket["first_useful_precision_counts"]
+            if fu.get("observed") and source == "product-action-log" \
+                    and precision == "exact":
+                counts["exact"] += 1
+            elif fu.get("observed") and source == "product-action-log" \
+                    and precision == "bounded":
+                counts["bounded"] += 1
+            elif fu.get("observed"):
+                counts["approximate"] += 1
+            else:
+                counts["unobserved"] += 1
+            if starts:
+                epoch = fu.get("timestamp_epoch") \
+                    if (fu.get("observed") and precision == "exact") \
+                    else fu.get("epoch_upper")
+                if epoch:
+                    bucket["first_useful_seconds"].append(epoch - min(starts))
 
             # aggregate counters/tokens/memory across ALL finished attempts
             for r in finished:
@@ -4642,6 +5006,20 @@ def render_scorecard_md(scorecard: dict) -> str:
                 f"{_fmt_num(c['verified_solves_per_hour'], 1)} | "
                 f"{_fmt_num(c['p50_root_seconds'], 1)} | "
                 f"{c['pending_human_review']} |")
+        # WP-9630: honest first-useful precision mix across the scored roots
+        # (product exact/bounded vs runner-approximate vs unobserved).
+        totals = {"exact": 0, "bounded": 0, "approximate": 0, "unobserved": 0}
+        for c in scorecard["cells"]:
+            counts = c.get("first_useful_precision_counts") or {}
+            for key in totals:
+                totals[key] += int(counts.get(key) or 0)
+        if any(totals.values()):
+            lines += ["",
+                      "- First-useful precision mix (first receipt per root): "
+                      f"{totals['exact']} exact / {totals['bounded']} bounded "
+                      "(product action telemetry, WP-9630) / "
+                      f"{totals['approximate']} approximate (runner fallback) "
+                      f"/ {totals['unobserved']} unobserved."]
     intersection = scorecard.get("v095_intersection")
     if intersection:
         lines += ["", "## v0.9.5 comparable intersection", ""]
