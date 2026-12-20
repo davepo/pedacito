@@ -108,7 +108,7 @@ def _make_dist(tmp_path: Path) -> dict:
 def _base_manifest(dist: dict) -> dict:
     return ev.build_manifest(
         dist["dir"], COMMIT, repo=dist["repo"], release="v0.9.6",
-        built_at="2026-12-18T00:00:00+00:00")
+        built_at="2026-12-18T00:00:00+00:00", immutable=True)
 
 
 def _base_plan(wheel_sha: str, sdist_sha: str, **overrides) -> dict:
@@ -152,8 +152,15 @@ def _base_observed(wheel_sha: str, sdist_sha: str, **overrides) -> dict:
         "records": records,
         "ci_jobs": [{"name": job, "status": "success"} for job in BASE_JOBS],
         "cleanup": {"completed": True, "timestamp": "2026-12-18T00:00:00Z"},
-        "approval": {"present": True, "owner": "release-owner",
-                     "at": "2026-12-18T00:00:00Z"},
+        "approval": {
+            "present": True, "owner": "release-owner",
+            "at": "2026-12-18T00:00:00Z",
+            "release": "v0.9.6",
+            "candidate_commit": COMMIT,
+            "wheel_sha256": wheel_sha,
+            "sdist_sha256": sdist_sha,
+            "approve_publication": "approve",
+        },
     }
     observed.update(overrides)
     return observed
@@ -167,9 +174,16 @@ def _findings_with(report: dict, code: str) -> list[dict]:
     return [f for f in report["findings"] if f["code"] == code]
 
 
-def _approval() -> dict:
-    return {"present": True, "owner": "release-owner",
-            "at": "2026-12-18T00:00:00Z", "scope": "promotion"}
+def _approval(dist: dict) -> dict:
+    return {
+        "present": True, "owner": "release-owner",
+        "at": "2026-12-18T00:00:00Z", "scope": "promotion",
+        "release": "v0.9.6",
+        "candidate_commit": COMMIT,
+        "wheel_sha256": dist["wheel_sha"],
+        "sdist_sha256": dist["sdist_sha"],
+        "approve_publication": "approve",
+    }
 
 
 def _run_cli(*args: str, timeout: int = 120) -> subprocess.CompletedProcess:
@@ -223,14 +237,22 @@ def test_manifest_verify_detects_missing_artifact(tmp_path):
 
 def test_manifest_verify_independent_sdist_validation(tmp_path):
     dist = _make_dist(tmp_path)
-    # Rebuild the sdist without PKG-INFO and re-record: hashes match, but the
-    # independent sdist validation must still fail.
-    _write_sdist(dist["sdist"], pkginfo=False)
     manifest = _base_manifest(dist)
+    # Replace the sdist with one lacking PKG-INFO and update the manifest
+    # hash/size so hashes still match: independent sdist validation must fail.
+    _write_sdist(dist["sdist"], pkginfo=False)
+    sdist_entry = next(
+        a for a in manifest["artifacts"] if a["kind"] == "sdist")
+    sdist_entry["sha256"] = _sha_file(dist["sdist"])
+    sdist_entry["size"] = dist["sdist"].stat().st_size
     report = ev.verify_manifest(manifest, dist["dir"])
     assert report["verdict"] == ev.VERDICT_FAIL
     assert "sdist_validation_failed" in _codes(report)
     assert report["sdist_check"]["passed"] is False
+
+    # build_manifest itself rejects an sdist without PKG-INFO/version.
+    with pytest.raises(ev.ValidatorError, match="release_version_mismatch"):
+        _base_manifest(dist)
 
 
 def test_manifest_verify_published_hashes(tmp_path):
@@ -519,7 +541,7 @@ def test_promotion_dry_run_valid_succeeds(tmp_path):
     dest = tmp_path / "promoted"
 
     report = ev.promote_dry_run(
-        manifest, dist["dir"], dest, plan, observed, approval=_approval())
+        manifest, dist["dir"], dest, plan, observed, approval=_approval(dist))
     assert report["verdict"] == ev.VERDICT_PASS
     assert dest.is_dir()
     for name in report["promoted"]:
@@ -562,7 +584,7 @@ def test_promotion_refuses_changed_bytes(tmp_path):
 
     dist["wheel"].write_bytes(dist["wheel"].read_bytes() + b"x")
     report = ev.promote_dry_run(
-        manifest, dist["dir"], dest, plan, observed, approval=_approval())
+        manifest, dist["dir"], dest, plan, observed, approval=_approval(dist))
     assert report["verdict"] == "REFUSED"
     assert report["code"] == "byte_mismatch"
     assert not dest.exists()
@@ -578,7 +600,7 @@ def test_promotion_refuses_incomplete_plan(tmp_path):
     dest = tmp_path / "promoted"
 
     report = ev.promote_dry_run(
-        manifest, dist["dir"], dest, plan, observed, approval=_approval())
+        manifest, dist["dir"], dest, plan, observed, approval=_approval(dist))
     assert report["verdict"] == "REFUSED"
     assert report["code"] == "incomplete_plan"
     assert not dest.exists()
@@ -593,7 +615,7 @@ def test_promotion_refuses_remote_destination(tmp_path):
     for remote in ("https://pypi.org/manage/", "pypi:upload", "git+ssh://x"):
         report = ev.promote_dry_run(
             manifest, dist["dir"], remote, plan, observed,
-            approval=_approval())
+            approval=_approval(dist))
         assert report["verdict"] == "REFUSED"
         assert report["code"] == "invalid_destination"
 
@@ -605,7 +627,7 @@ def test_promotion_refuses_destination_inside_dist(tmp_path):
     observed = _base_observed(dist["wheel_sha"], dist["sdist_sha"])
     report = ev.promote_dry_run(
         manifest, dist["dir"], dist["dir"] / "promoted", plan, observed,
-        approval=_approval())
+        approval=_approval(dist))
     assert report["code"] == "invalid_destination"
 
 
@@ -620,14 +642,14 @@ def test_promotion_recovery_after_refusal(tmp_path):
     # Refusal first: changed bytes leave the destination untouched.
     dist["wheel"].write_bytes(original_wheel + b"drift")
     refused = ev.promote_dry_run(
-        manifest, dist["dir"], dest, plan, observed, approval=_approval())
+        manifest, dist["dir"], dest, plan, observed, approval=_approval(dist))
     assert refused["verdict"] == "REFUSED"
     assert not dest.exists()
 
     # Recovery: restore the exact verified bytes, then promote successfully.
     dist["wheel"].write_bytes(original_wheel)
     recovered = ev.promote_dry_run(
-        manifest, dist["dir"], dest, plan, observed, approval=_approval())
+        manifest, dist["dir"], dest, plan, observed, approval=_approval(dist))
     assert recovered["verdict"] == ev.VERDICT_PASS
     assert (dest / "pedacito-0.9.6-py3-none-any.whl").is_file()
 
@@ -687,9 +709,14 @@ def test_v095_closeout_is_an_evidence_gap_fixture():
                                    "verdict": "PASS"}
                                   for rid in observed_round_ids],
                               ci_jobs=[],
-                              approval={"present": True,
-                                        "owner": "fixture",
-                                        "at": "2026-12-19T00:00:00Z"})
+                              approval={
+                                  "present": True, "owner": "fixture",
+                                  "at": "2026-12-19T00:00:00Z",
+                                  "release": "v0.9.6",
+                                  "candidate_commit":
+                                      "6f707d0de241378efed377e8c25acd8d8de604e3",
+                                  "wheel_sha256": published_wheel,
+                                  "sdist_sha256": published_sdist})
 
     report = ev.validate_evidence(plan, observed)
 
@@ -739,7 +766,7 @@ def test_promotion_refuses_manifest_plan_commit_mismatch(tmp_path):
 
     manifest["commit"] = "f" * 40
     report = ev.promote_dry_run(
-        manifest, dist["dir"], dest, plan, observed, approval=_approval())
+        manifest, dist["dir"], dest, plan, observed, approval=_approval(dist))
     assert report["verdict"] == "REFUSED"
     assert report["code"] == "manifest_plan_mismatch"
     assert _findings_with(report, "manifest_plan_commit_mismatch")
@@ -757,7 +784,7 @@ def test_promotion_refuses_manifest_plan_wheel_mismatch(tmp_path):
         if artifact["kind"] == "wheel":
             artifact["sha256"] = "e" * 64
     report = ev.promote_dry_run(
-        manifest, dist["dir"], dest, plan, observed, approval=_approval())
+        manifest, dist["dir"], dest, plan, observed, approval=_approval(dist))
     assert report["verdict"] == "REFUSED"
     assert report["code"] == "manifest_plan_mismatch"
     assert _findings_with(report, "manifest_plan_distribution_mismatch")
@@ -777,13 +804,13 @@ def test_promotion_forwards_frozen_base_to_evidence(tmp_path):
 
     # Without the frozen base, the document resolves against cwd and fails.
     refused = ev.promote_dry_run(
-        manifest, dist["dir"], dest, plan, observed, approval=_approval())
+        manifest, dist["dir"], dest, plan, observed, approval=_approval(dist))
     assert refused["verdict"] == "REFUSED"
     assert "frozen_document_mismatch" in _codes(
         {"findings": refused["findings"]})
 
     ok = ev.promote_dry_run(
-        manifest, dist["dir"], dest, plan, observed, approval=_approval(),
+        manifest, dist["dir"], dest, plan, observed, approval=_approval(dist),
         frozen_base=tmp_path)
     assert ok["verdict"] == ev.VERDICT_PASS
 
@@ -944,7 +971,7 @@ def test_promote_disjointness_resolves_symlinked_dest(tmp_path):
     alias.symlink_to(dist["dir"])
 
     report = ev.promote_dry_run(
-        manifest, dist["dir"], alias, plan, observed, approval=_approval())
+        manifest, dist["dir"], alias, plan, observed, approval=_approval(dist))
     assert report["verdict"] == "REFUSED"
     assert report["code"] == "invalid_destination"
 
@@ -1077,7 +1104,7 @@ def test_cli_record_verify_and_promote(tmp_path):
             tmp_path / "observed.json",
             _base_observed(dist["wheel_sha"], dist["sdist_sha"]))),
         "--approval", str(_write_json(
-            tmp_path / "approval.json", _approval())))
+            tmp_path / "approval.json", _approval(dist))))
     assert result.returncode == 0, result.stdout + result.stderr
 
     result = _run_cli(
@@ -1116,3 +1143,269 @@ def test_cli_evidence_validate_exit_codes(tmp_path):
                       "--observed", str(observed_path))
     assert result.returncode == 1
     assert "INCOMPLETE" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# 7. WP-9319 RI-02 / RI-06 integrity negative controls
+# ---------------------------------------------------------------------------
+
+def test_manifest_build_rejects_tag_version_mismatch_and_placeholder(tmp_path):
+    dist = _make_dist(tmp_path)
+    # Wheel/sdist say 0.9.6, tag says v0.9.5 -> refused.
+    with pytest.raises(ev.ValidatorError, match="release_version_mismatch"):
+        ev.build_manifest(dist["dir"], COMMIT, repo=dist["repo"],
+                          release="v0.9.5", immutable=True)
+    # Non-canonical PEP 440 / placeholder tags are refused.
+    for bad_tag in ("v0.9.6-foo", "v0.9.6-rc1", "vPENDING", "0.9.6"):
+        with pytest.raises(ev.ValidatorError,
+                           match="release_version_mismatch"):
+            ev.build_manifest(dist["dir"], COMMIT, repo=dist["repo"],
+                              release=bad_tag, immutable=True)
+    # PENDING placeholder commit is not a strict 40-hex SHA.
+    with pytest.raises(ev.ValidatorError, match="invalid_sha_format"):
+        ev.build_manifest(dist["dir"], "PENDING-G6B-FREEZE:" + "a" * 24,
+                          repo=dist["repo"], release="v0.9.6",
+                          immutable=True)
+
+
+def test_manifest_build_and_verify_reject_wheel_sdist_version_drift(tmp_path):
+    dist = _make_dist(tmp_path)
+    # Rebuild both artifacts at 0.9.5 but ask for tag v0.9.6 -> refused.
+    with zipfile.ZipFile(dist["wheel"], "w") as archive:
+        archive.writestr(
+            "pedacito-0.9.5.dist-info/METADATA",
+            "Metadata-Version: 2.1\nName: pedacito\nVersion: 0.9.5\n")
+        archive.writestr("pedacito/__init__.py", "VERSION = '0.9.5'\n")
+    _write_sdist(dist["sdist"], version="0.9.5")
+    with pytest.raises(ev.ValidatorError, match="release_version_mismatch"):
+        ev.build_manifest(dist["dir"], COMMIT, repo=dist["repo"],
+                          release="v0.9.6", immutable=True)
+
+    # A valid manifest verified against a wheel whose METADATA version
+    # drifted (same bytes/hash) is refused with release_version_mismatch.
+    (tmp_path / "v2").mkdir()
+    dist2 = _make_dist(tmp_path / "v2")
+    manifest = _base_manifest(dist2)
+    wheel_entry = next(
+        a for a in manifest["artifacts"] if a["kind"] == "wheel")
+    with zipfile.ZipFile(dist2["wheel"], "w") as archive:
+        archive.writestr(
+            "pedacito-0.9.6.dist-info/METADATA",
+            "Metadata-Version: 2.1\nName: pedacito\nVersion: 0.9.5\n")
+        archive.writestr("pedacito/__init__.py", "VERSION = '0.9.5'\n")
+    wheel_entry["sha256"] = _sha_file(dist2["wheel"])
+    wheel_entry["size"] = dist2["wheel"].stat().st_size
+    report = ev.verify_manifest(manifest, dist2["dir"])
+    assert report["verdict"] == ev.VERDICT_FAIL
+    assert "release_version_mismatch" in _codes(report)
+
+    # Manifest release != f"v{version}".
+    bad_manifest = json.loads(json.dumps(manifest))
+    bad_manifest["release"] = "v0.9.5"
+    report = ev.verify_manifest(bad_manifest, dist2["dir"])
+    assert report["verdict"] == ev.VERDICT_FAIL
+    assert "release_version_mismatch" in _codes(report)
+
+
+def test_manifest_verify_checks_artifact_size(tmp_path):
+    dist = _make_dist(tmp_path)
+    manifest = _base_manifest(dist)
+    wheel_entry = next(
+        a for a in manifest["artifacts"] if a["kind"] == "wheel")
+    wheel_entry["size"] += 1
+    report = ev.verify_manifest(manifest, dist["dir"])
+    assert report["verdict"] == ev.VERDICT_FAIL
+    assert "artifact_size_mismatch" in _codes(report)
+
+
+def test_manifest_storage_immutable_is_explicit_not_hardcoded(tmp_path):
+    dist = _make_dist(tmp_path)
+    mutable = ev.build_manifest(
+        dist["dir"], COMMIT, repo=dist["repo"], release="v0.9.6",
+        built_at="2026-12-18T00:00:00+00:00")
+    assert mutable["storage"]["immutable"] is False
+    report = ev.verify_manifest(mutable, dist["dir"])
+    assert report["verdict"] == ev.VERDICT_FAIL
+    assert "storage_not_immutable" in _codes(report)
+
+    # CLI record without --immutable fails verification; with it passes.
+    manifest_path = tmp_path / "cli-manifest.json"
+    result = _run_cli(
+        "manifest", "record", "--dist", str(dist["dir"]),
+        "--commit", COMMIT, "--release", "v0.9.6",
+        "--repo", str(dist["repo"]), "--out", str(manifest_path))
+    assert result.returncode == 0, result.stdout + result.stderr
+    verify = _run_cli(
+        "manifest", "verify", "--manifest", str(manifest_path),
+        "--dist", str(dist["dir"]))
+    assert verify.returncode == 1
+    assert "storage_not_immutable" in verify.stdout
+    result = _run_cli(
+        "manifest", "record", "--dist", str(dist["dir"]),
+        "--commit", COMMIT, "--release", "v0.9.6", "--immutable",
+        "--repo", str(dist["repo"]), "--out", str(manifest_path))
+    assert result.returncode == 0, result.stdout + result.stderr
+    verify = _run_cli(
+        "manifest", "verify", "--manifest", str(manifest_path),
+        "--dist", str(dist["dir"]))
+    assert verify.returncode == 0, verify.stdout + verify.stderr
+
+
+def test_evidence_rejects_pending_placeholders(tmp_path):
+    _make_dist(tmp_path)
+    placeholder = "PENDING-G6B-FREEZE:" + "0" * 32
+    plan = _base_plan(placeholder, placeholder,
+                      candidate_commit=placeholder,
+                      qualified_wheel_sha256=placeholder)
+    observed = _base_observed(placeholder, placeholder,
+                              candidate_commit=placeholder)
+    observed["approval"] = {
+        "present": True, "owner": "release-owner",
+        "release": "v0.9.6",
+        "candidate_commit": placeholder,
+        "wheel_sha256": placeholder,
+        "sdist_sha256": placeholder,
+    }
+    report = ev.validate_evidence(plan, observed)
+    assert report["verdict"] == ev.VERDICT_FAIL
+    invalid = _findings_with(report, "invalid_sha_format")
+    assert len(invalid) >= 3
+    assert report["verdict"] != ev.VERDICT_PASS
+
+
+def test_missing_round_day_cleanup_approval_is_incomplete(tmp_path):
+    dist = _make_dist(tmp_path)
+    plan = _base_plan(dist["wheel_sha"], dist["sdist_sha"])
+    observed = _base_observed(dist["wheel_sha"], dist["sdist_sha"],
+                              cleanup={"completed": False},
+                              approval={"present": False})
+    observed["records"] = [
+        r for r in observed["records"]
+        if r["id"] not in ("R07", "DayA", "DayB")]
+    report = ev.validate_evidence(plan, observed)
+    assert report["verdict"] == ev.VERDICT_INCOMPLETE
+    codes = _codes(report)
+    assert "missing_round" in codes
+    assert "missing_unattended_day" in codes
+    assert "cleanup_missing" in codes
+    assert "approval_missing" in codes
+
+
+def test_candidate_reconciliation_cannot_waive_qualified_wheel_mismatch(tmp_path):
+    dist = _make_dist(tmp_path)
+    other = _sha_bytes(b"a different wheel")
+    plan = _base_plan(dist["wheel_sha"], dist["sdist_sha"],
+                      qualified_wheel_sha256=other)
+    observed = _base_observed(dist["wheel_sha"], dist["sdist_sha"])
+    observed["records"].append({
+        "id": "RECON-1", "kind": "reconciliation", "verdict": "PASS",
+    })
+    report = ev.validate_evidence(plan, observed)
+    assert report["verdict"] == ev.VERDICT_FAIL
+    assert report["verdict"] != ev.VERDICT_PASS
+    findings = _findings_with(
+        report, "qualification_reconciliation_required")
+    assert findings and all(f["severity"] == ev.SEV_FAIL for f in findings)
+
+    manifest = _base_manifest(dist)
+    dest = tmp_path / "promoted"
+    refusal = ev.promote_dry_run(
+        manifest, dist["dir"], dest, plan, observed,
+        approval={**_approval(dist), "wheel_sha256": dist["wheel_sha"]})
+    assert refusal["verdict"] == "REFUSED"
+    assert not dest.exists()
+
+
+def test_substituted_artifacts_with_regenerated_manifest_fail_closed(tmp_path):
+    dist = _make_dist(tmp_path)
+    manifest = _base_manifest(dist)
+    plan = _base_plan(dist["wheel_sha"], dist["sdist_sha"])
+    observed = _base_observed(dist["wheel_sha"], dist["sdist_sha"])
+    dest = tmp_path / "promoted"
+
+    # Flip 1 byte in the wheel: the old approved manifest catches it.
+    original_wheel = dist["wheel"].read_bytes()
+    dist["wheel"].write_bytes(original_wheel + b"X")
+    old_report = ev.verify_manifest(manifest, dist["dir"])
+    assert old_report["verdict"] == ev.VERDICT_FAIL
+    assert "substituted_wheel" in _codes(old_report)
+
+    # Rebuild a valid but different wheel (same declared version) and
+    # regenerate a self-consistent manifest.
+    with zipfile.ZipFile(dist["wheel"], "w") as archive:
+        archive.writestr(
+            "pedacito-0.9.6.dist-info/METADATA",
+            "Metadata-Version: 2.1\nName: pedacito\nVersion: 0.9.6\n")
+        archive.writestr("pedacito/__init__.py", "VERSION = '0.9.6'\n# changed\n")
+    regen = _base_manifest(dist)
+    assert regen["artifacts"] != manifest["artifacts"]
+
+    # The self-consistent replacement manifest no longer matches the frozen
+    # plan's approved hash and is refused before any write.
+    refused = ev.promote_dry_run(
+        regen, dist["dir"], dest, plan, observed,
+        approval=_approval(dist))
+    assert refused["verdict"] == "REFUSED"
+    assert refused["code"] in ("manifest_plan_mismatch",
+                               "unauthorized_publication")
+    assert not dest.exists()
+
+    # Same for a 1-byte sdist substitution with regenerated manifest.
+    (tmp_path / "sdist-case").mkdir()
+    dist2 = _make_dist(tmp_path / "sdist-case")
+    manifest2 = _base_manifest(dist2)
+    plan2 = _base_plan(dist2["wheel_sha"], dist2["sdist_sha"])
+    observed2 = _base_observed(dist2["wheel_sha"], dist2["sdist_sha"])
+    dist2["sdist"].write_bytes(dist2["sdist"].read_bytes() + b"X")
+    old_sdist_report = ev.verify_manifest(manifest2, dist2["dir"])
+    assert old_sdist_report["verdict"] == ev.VERDICT_FAIL
+    assert "artifact_hash_mismatch" in _codes(old_sdist_report)
+    # Rewrite a valid sdist with different bytes (same version).
+    with tarfile.open(dist2["sdist"], "w:gz") as archive:
+        pkginfo = (
+            b"Metadata-Version: 2.1\nName: pedacito\nVersion: 0.9.6\n")
+        info = tarfile.TarInfo("pedacito-0.9.6/PKG-INFO")
+        info.size = len(pkginfo)
+        archive.addfile(info, io.BytesIO(pkginfo))
+        payload = b'"""changed package."""\n'
+        info = tarfile.TarInfo("pedacito-0.9.6/pedacito/__init__.py")
+        info.size = len(payload)
+        archive.addfile(info, io.BytesIO(payload))
+    regen2 = _base_manifest(dist2)
+    refused2 = ev.promote_dry_run(
+        regen2, dist2["dir"], tmp_path / "promoted2", plan2, observed2,
+        approval=_approval(dist2))
+    assert refused2["verdict"] == "REFUSED"
+    assert not (tmp_path / "promoted2").exists()
+    assert manifest2["artifacts"] != regen2["artifacts"]
+
+
+def test_promotion_refuses_stale_or_unbound_approval(tmp_path):
+    dist = _make_dist(tmp_path)
+    manifest = _base_manifest(dist)
+    plan = _base_plan(dist["wheel_sha"], dist["sdist_sha"])
+    observed = _base_observed(dist["wheel_sha"], dist["sdist_sha"])
+    dest = tmp_path / "promoted"
+
+    good = _approval(dist)
+    variants = [
+        {**good, "candidate_commit": "f" * 40},
+        {**good, "wheel_sha256": _sha_bytes(b"other wheel")},
+        {**good, "sdist_sha256": _sha_bytes(b"other sdist")},
+        {**good, "release": "v0.9.5"},
+        {**good, "approve_publication": "deny"},
+    ]
+    for bad in variants:
+        report = ev.promote_dry_run(
+            manifest, dist["dir"], dest, plan, observed, approval=bad)
+        assert report["verdict"] == "REFUSED"
+        assert report["code"] == "unauthorized_publication"
+        assert report["destination_untouched"] is True
+        assert not dest.exists()
+
+    # An observed approval bound to another commit fails evidence validation.
+    observed_bad = _base_observed(dist["wheel_sha"], dist["sdist_sha"])
+    observed_bad["approval"]["candidate_commit"] = "f" * 40
+    report = ev.validate_evidence(plan, observed_bad)
+    assert report["verdict"] == ev.VERDICT_FAIL
+    assert "approval_binding_mismatch" in _codes(report)

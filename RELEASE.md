@@ -1,8 +1,8 @@
 # Releasing Pedacito
 
 This is the checklist for cutting a Pedacito (`pdc`) release. It covers the
-two-file version contract, the pre-flight gates, and the merge → tag → build →
-publish sequence.
+two-file version contract, the pre-flight gates, and the merge → tag →
+single build/freeze → manual approval-gated exact-byte promotion sequence.
 
 ## Current release: v0.9.5 (prerelease)
 
@@ -125,9 +125,10 @@ above. Keep the license change prominent in the release notes.
 
 ### 5. Merge the release branch into `main`
 
-CI (`.github/workflows/ci.yml`) runs on **pushes to `main` and on pull
-requests only**. It does not run on pushes to a release branch, so the merge is
-the first full CI run on the release candidate.
+CI (`.github/workflows/ci.yml`) runs on pushes to `main`, `v*-dev` and
+`release/*` branches and on pull requests. It does not run on arbitrary topic
+branches, so the release merge must still be validated by the full CI matrix
+before tagging.
 
 ```bash
 git fetch origin
@@ -138,30 +139,47 @@ git merge --no-ff <release-branch>
 git push origin main
 ```
 
-Wait for the CI matrix (Linux 3.11–3.14, Windows and macOS on 3.12) to pass
-before tagging.
+Wait for the CI matrix (Linux 3.11–3.14, Windows and macOS on 3.12) to pass,
+then record the exact merge commit `C` that CI validated. The release tag,
+CHANGELOG heading, `pyproject.toml` version and `pedacito/__init__.py`
+`__version__` must all agree on the canonical PEP 440 version (for example
+`v0.9.6` ↔ `0.9.6` or `v0.9.6rc1` ↔ `0.9.6rc1`; never `v0.9.6-rc1`).
 
 ### 6. Tag the release
 
-Tag the commit that CI just validated on `main`:
+Tag exactly commit `C` that CI validated on `main`:
 
 ```bash
 git switch main
 git pull --ff-only origin main
-git tag -a vX.Y.Z -m "pedacito vX.Y.Z"
+git rev-parse main             # must equal C
+git tag -a vX.Y.Z -m "pedacito vX.Y.Z" C
 git push origin vX.Y.Z
 ```
 
-Check `git tag --list` first and never move an existing tag.
+Check `git tag --list` first and never move an existing tag. The tag push
+triggers the Release workflow **build job only** (validate tag/version,
+single build with `SOURCE_DATE_EPOCH`, isolated-wheel SBOMs, Sigstore/SLSA
+signing, integrity manifest, bundle upload). A tag push never publishes to
+PyPI or GitHub Releases.
 
-### 7. Build the sdist and wheel
+### 7. Build once, freeze the prebuilt bundle, and record its manifest
 
-Build from the tagged `main` checkout, and clear the stale artifacts first:
+Build the exact release bytes **once** from a clean disposable export of
+commit `C` (never mutate tracked files such as `README.md`, and never rebuild
+during publication). Pin the build environment and use the commit timestamp:
 
 ```bash
+# Disposable export of exact commit C (outside the checkout).
+rm -rf /tmp/pedacito-release-C && mkdir -p /tmp/pedacito-release-C
+git archive C | tar -x -C /tmp/pedacito-release-C
+cd /tmp/pedacito-release-C
+export SOURCE_DATE_EPOCH="$(git -C <repo> show -s --format=%ct C)"
+export PYTHONHASHSEED=0 TZ=UTC
 rm -rf dist build
 python -m pip install --upgrade build twine
 python -m build
+python -m twine check dist/*
 ls -l dist/
 ```
 
@@ -170,13 +188,40 @@ ls -l dist/
 - `pedacito-X.Y.Z.tar.gz` (sdist)
 - `pedacito-X.Y.Z-py3-none-any.whl` (wheel)
 
-Clearing `dist/` first matters: PyPI rejects duplicate filenames, and an old
-artifact uploaded by mistake would republish a previous version.
+The Release workflow's tag-push build job produces the same verified bundle
+artifact (`release-bundle-vX.Y.Z`) with no `README.md` rewrite and with
+SBOMs generated from an isolated venv containing that exact wheel. Freeze the
+integrity manifest with the trusted validator from `main` (the validator
+rejects non-canonical tags, non-PEP 440 versions and wheel/sdist metadata
+mismatches):
 
-Before uploading, confirm the wheel bundles the package data it needs (the
-locales, the GUI assets, the `how` JSON data, the architecture library and the
-runtime modules). Check the license expression and verify that both the wheel
-and sdist include the license and the third-party notices:
+```bash
+python <repo>/scripts/evidence_validator.py manifest record \
+  --dist dist \
+  --commit C \
+  --release vX.Y.Z \
+  --immutable \
+  --storage-uri "<immutable-bundle-uri>" \
+  --out dist/artifact-manifest.json
+python <repo>/scripts/evidence_validator.py manifest verify \
+  --manifest dist/artifact-manifest.json \
+  --dist dist
+python <repo>/scripts/ci_preflight.py wheel --root . --dist dist
+```
+
+`manifest verify` checks every artifact's SHA-256 and size, the wheel
+`METADATA` version, and independently extracts the sdist to verify its
+`PKG-INFO` version. Record the exact `wheel_sha256` and `sdist_sha256` in the
+owner-approved qualification plan and run G6a/G6c/G6d/G6e against that exact
+wheel. Any byte change requires fresh qualification; a regenerated
+self-consistent manifest is not accepted as a replacement.
+
+### 8. Validate the prebuilt bundle before promotion
+
+Confirm the wheel bundles the package data it needs (the locales, the GUI
+assets, the `how` JSON data, the architecture library and the runtime
+modules), and check the license expression, license files and third-party
+notices in both the wheel and sdist:
 
 ```bash
 python -m zipfile -l dist/pedacito-X.Y.Z-py3-none-any.whl | grep -E \
@@ -184,34 +229,48 @@ python -m zipfile -l dist/pedacito-X.Y.Z-py3-none-any.whl | grep -E \
 unzip -p dist/*.whl '*/METADATA' | grep '^License-Expression: AGPL-3.0-only'
 python -m zipfile -l dist/*.whl | grep -E 'dist-info/licenses/(LICENSE|THIRD_PARTY_NOTICES)'
 tar -tzf dist/*.tar.gz | grep -E '/(LICENSE|THIRD_PARTY_NOTICES)$'
-```
-
-### 8. Check the artifacts with twine
-
-```bash
 python -m twine check dist/*
 ```
 
-Both files must report `PASSED`. A failure here stops the release: fix the
-metadata and rebuild; never upload an unchecked artifact.
+Both distributions must report `PASSED`, and `manifest verify` must report
+`PASS` for the exact bundle. A failure stops the release: fix the source and
+requalify; never upload an unchecked artifact.
 
-### 9. Publish to PyPI
+### 9. Promote the exact bytes (manual approval-gated workflow)
+
+Publication is performed by `.github/workflows/release.yml` through a manual
+`workflow_dispatch` with owner-supplied expected commit and digests. Never
+run a local `twine upload` or publish manually: PyPI publication uses OIDC
+trusted publishing and the `release-publication` GitHub Actions environment
+(configured by the owner with required reviewers). Trigger only after the
+owner approval gate is confirmed:
 
 ```bash
-python -m twine upload dist/*
+gh workflow run release.yml --ref main \
+  -f promote_tag=vX.Y.Z \
+  -f expected_commit=C \
+  -f expected_wheel_sha256=<wheel_sha256> \
+  -f expected_sdist_sha256=<sdist_sha256> \
+  -f build_run_id=<tag-build-run-id> \
+  -f approve_publication=approve
 ```
 
-Use a PyPI API token (`TWINE_USERNAME=__token__`, password = the token). This
-is irreversible: PyPI does not allow replacing a published file, and a version
-number cannot be reused after upload. Upload only the `dist/*` built in step 7.
-If you want a rehearsal, use TestPyPI first with
-`python -m twine upload --repository testpypi dist/*`.
+The publish job fails closed before any upload on any mismatch: the tag must
+resolve to `expected_commit`; `ci.yml` must have succeeded on that exact
+commit; the explicit build run must be the successful tag-push Release run
+carrying `release-bundle-vX.Y.Z`; the manifest must bind the tag, commit and
+canonical PEP 440 version; actual wheel/sdist bytes and manifest digests must
+equal the owner-approved expected SHA-256 values; and
+`evidence_validator.py manifest verify` must pass. It then publishes only the
+manifest-listed wheel and sdist to PyPI with `skip-existing: false`, and
+creates the GitHub Release from the tagged commit's `CHANGELOG.md` section
+without overwriting an existing release (`--clobber` is forbidden). Never
+move or retag an existing release.
 
-### 10. Verify `pdc update` from a real prior-version install
+### 10. Verify `pdc update` and post-publication hashes
 
-Do this in a clean venv, not the checkout's editable environment. Start from
-the last version actually published on PyPI, and verify the upgrade path and
-the update checker in sequence:
+Verify the upgrade path from the last published version in a clean venv, not
+the checkout's editable environment:
 
 ```bash
 # Real prior-version install (clean venv).
@@ -228,7 +287,8 @@ XDG_CONFIG_HOME=/tmp/pdc-prior-config pdc update
 # Expected: installed X.Y.Z, latest X.Y.Z, "You are up to date"
 ```
 
-Also confirm PyPI itself serves the new version:
+Confirm PyPI itself serves the new version, then record the published hashes
+from PyPI/GitHub Release and verify them against the frozen manifest:
 
 ```bash
 python - <<'PY'
@@ -236,15 +296,27 @@ import json, urllib.request
 info = json.load(urllib.request.urlopen("https://pypi.org/pypi/pedacito/json"))["info"]
 print(info["version"])
 PY
+cat > published.json <<'JSON'
+{"wheel": "<published-wheel-sha256>", "sdist": "<published-sdist-sha256>"}
+JSON
+python scripts/evidence_validator.py manifest verify \
+  --manifest <bundle>/artifact-manifest.json \
+  --dist <bundle>/dist \
+  --published published.json
 ```
 
-The update-available branch (an older install being told a newer version
-exists) needs a prior release that already contains `pdc update`. A fresh
-`XDG_CONFIG_HOME` avoids the 24-hour `update_check.json` cache when testing.
+`manifest verify --published` must report `PASS`; any hash mismatch is a
+release incident, not a retry to ignore. The update-available branch (an
+older install being told a newer version exists) needs a prior release that
+already contains `pdc update`. A fresh `XDG_CONFIG_HOME` avoids the 24-hour
+`update_check.json` cache when testing.
 
 ### 11. Finish the release
 
-- Publish the GitHub release for the tag, with the CHANGELOG section as notes.
+- Confirm the GitHub Release created by the approved workflow for the tag
+  contains the manifest-listed wheel, sdist, SBOMs, signatures and
+  `artifact-manifest.json`, and that its notes match the tagged commit's
+  `CHANGELOG.md` section. Never manually re-upload assets or use `--clobber`.
 - Confirm `pip install pedacito` and `pdc --version` in a fresh venv resolve to
   the new version.
 - If the docs name the new version as the PyPI install (the `Quick install from

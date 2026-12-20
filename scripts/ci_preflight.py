@@ -48,6 +48,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CI_WORKFLOW = ".github/workflows/ci.yml"
+RELEASE_WORKFLOW = ".github/workflows/release.yml"
 
 SERIAL_ONLY_TESTS: tuple[str, ...] = (
     "tests/test_wp9101_scale_bench.py",
@@ -100,6 +101,8 @@ _MIN_ACTION_MAJORS = {
     "actions/setup-python": 6,
     "actions/cache": 5,
     "actions/attest-build-provenance": 4,
+    "actions/upload-artifact": 4,
+    "actions/download-artifact": 4,
 }
 
 _TEST_DOCS_PATHS = (
@@ -1426,6 +1429,348 @@ def _validate_ci_workflow(
                 "ci.yml: preflight job must validate workflows/shards/assets")
 
 
+def _workflow_on_block(data: Mapping[str, Any]) -> Any:
+    for key in ("on", True, "True"):
+        if key in data:
+            return data[key]
+    return None
+
+
+def _validate_release_action_ref(uses: str, errors: list[str], rel: str) -> None:
+    if not isinstance(uses, str) or "@" not in uses:
+        return
+    action, ref = uses.rsplit("@", 1)
+    if action.startswith("./"):
+        return
+    if re.fullmatch(r"[0-9a-f]{40}", ref):
+        return
+    if action.startswith("actions/"):
+        match = re.fullmatch(r"v(\d+)(?:\.\d+)*", ref)
+        if match is None:
+            errors.append(
+                f"{rel}: action {uses} is not pinned to an immutable commit "
+                "SHA or major version tag")
+            return
+        minimum = _MIN_ACTION_MAJORS.get(action)
+        if minimum is not None and int(match.group(1)) < minimum:
+            errors.append(
+                f"{rel}: {action}@v{match.group(1)} is older than required "
+                f"minimum v{minimum}")
+        return
+    # Third-party actions: immutable commit SHA or an exact release tag.
+    # Mutable branches (release/v1, main, master) and bare unpinned refs are
+    # rejected. Commit-SHA resolution requires network access; exact tags are
+    # the documented offline fallback until SHAs can be verified.
+    if re.fullmatch(r"v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?", ref):
+        return
+    errors.append(
+        f"{rel}: third-party action {uses} must be pinned to an immutable "
+        "commit SHA or exact release tag (mutable branch refs are forbidden)")
+
+
+def validate_release_workflow_data(
+    data: Mapping[str, Any],
+    errors: list[str] | None = None,
+    *,
+    rel: str = RELEASE_WORKFLOW,
+) -> list[str]:
+    """Enforce the WP-9319 release.yml integrity invariants on parsed YAML."""
+    errors = [] if errors is None else errors
+
+    on_block = _workflow_on_block(data)
+    if not isinstance(on_block, Mapping):
+        errors.append(f"{rel}: missing 'on' trigger mapping")
+    else:
+        dispatch = on_block.get("workflow_dispatch")
+        if dispatch is None:
+            errors.append(f"{rel}: missing workflow_dispatch trigger")
+        else:
+            inputs = dispatch.get("inputs") if isinstance(dispatch, Mapping) else None
+            if not isinstance(inputs, Mapping):
+                inputs = {}
+            for name in (
+                "promote_tag", "expected_commit", "expected_wheel_sha256",
+                "expected_sdist_sha256", "build_run_id",
+                "approve_publication",
+            ):
+                if name not in inputs:
+                    errors.append(
+                        f"{rel}: workflow_dispatch input {name!r} is missing")
+            approve = inputs.get("approve_publication")
+            if isinstance(approve, Mapping):
+                options = approve.get("options") or []
+                if "approve" not in options:
+                    errors.append(
+                        f"{rel}: approve_publication options must include "
+                        "'approve'")
+                if approve.get("default") != "deny":
+                    errors.append(
+                        f"{rel}: approve_publication default must be 'deny'")
+            else:
+                errors.append(
+                    f"{rel}: approve_publication input must be a choice")
+
+    jobs = data.get("jobs")
+    if not isinstance(jobs, dict):
+        errors.append(f"{rel}: jobs must be a mapping")
+        return errors
+    for required_job in ("build", "publish"):
+        if required_job not in jobs:
+            errors.append(f"{rel}: required job {required_job!r} is missing")
+    if not isinstance(jobs.get("build"), dict) or not isinstance(
+            jobs.get("publish"), dict):
+        return errors
+
+    build_job = jobs["build"]
+    publish_job = jobs["publish"]
+    all_steps: list[dict[str, Any]] = []
+    for job in jobs.values():
+        if isinstance(job, Mapping):
+            all_steps.extend(_job_steps(job))
+    all_runs = "\n".join(_step_run(step) for step in all_steps)
+
+    # No in-place README mutation during build.
+    if re.search(
+            r"readme\.write_text|_rewrite_html_img|_rewrite_md_img|"
+            r"_rewrite_md_link", all_runs):
+        errors.append(
+            f"{rel}: build must not mutate README.md in place")
+
+    # Action pinning across the workflow.
+    for step in all_steps:
+        uses = step.get("uses")
+        if isinstance(uses, str):
+            _validate_release_action_ref(uses, errors, rel)
+
+    # Tag pushes must never publish.
+    cond = str(publish_job.get("if") or "")
+    if not re.search(
+            r"github\.event_name\s*==\s*['\"]workflow_dispatch['\"]", cond):
+        errors.append(
+            f"{rel}: publish must require github.event_name == "
+            "'workflow_dispatch'")
+    if not re.search(
+            r"inputs\.approve_publication\s*==\s*['\"]approve['\"]", cond):
+        errors.append(
+            f"{rel}: publish must require inputs.approve_publication == "
+            "'approve'")
+    base_inputs = {
+        "promote_tag": "v0.9.6",
+        "expected_commit": "a" * 40,
+        "expected_wheel_sha256": "b" * 64,
+        "expected_sdist_sha256": "c" * 64,
+        "build_run_id": "12345",
+        "approve_publication": "approve",
+    }
+    contexts = {
+        "dispatch_approve": {
+            "github": {"event_name": "workflow_dispatch",
+                       "ref": "refs/heads/main"},
+            "inputs": dict(base_inputs),
+        },
+        "dispatch_deny": {
+            "github": {"event_name": "workflow_dispatch",
+                       "ref": "refs/heads/main"},
+            "inputs": {**base_inputs, "approve_publication": "deny"},
+        },
+        "tag_push": {
+            "github": {"event_name": "push", "ref": "refs/tags/v0.9.6"},
+            # Even if an approval-like input were present, a tag push must
+            # still be refused by the event_name condition.
+            "inputs": dict(base_inputs),
+        },
+    }
+    expected = {"dispatch_approve": True, "dispatch_deny": False,
+                "tag_push": False}
+    for name, context in contexts.items():
+        try:
+            result = evaluate_condition(cond, context)
+        except ValueError as exc:
+            errors.append(f"{rel}: cannot evaluate publish condition: {exc}")
+            break
+        if result is not expected[name]:
+            errors.append(
+                f"{rel}: publish condition must evaluate to "
+                f"{str(expected[name]).lower()} for {name} context")
+
+    env = publish_job.get("environment")
+    env_name = env.get("name") if isinstance(env, Mapping) else env
+    if env_name != "release-publication":
+        errors.append(
+            f"{rel}: publish must use environment 'release-publication'")
+    permissions = publish_job.get("permissions") or {}
+    if not isinstance(permissions, Mapping) or \
+            permissions.get("id-token") != "write":
+        errors.append(
+            f"{rel}: publish must request id-token: write for OIDC publishing")
+
+    publish_steps = _job_steps(publish_job)
+    publish_run = "\n".join(_step_run(step) for step in publish_steps)
+    publish_blob = json.dumps(publish_job, default=str)
+    full_blob = json.dumps(data, default=str)
+
+    # Trusted validator code must come from main while notes come from the
+    # tagged commit.
+    checkout_steps = [
+        step for step in publish_steps
+        if str(step.get("uses") or "").startswith("actions/checkout@")
+    ]
+    if not checkout_steps or not any(
+            isinstance(step.get("with"), Mapping)
+            and step["with"].get("ref") == "main"
+            for step in checkout_steps):
+        errors.append(
+            f"{rel}: publish must checkout the trusted validator from main")
+
+    if "--clobber" in full_blob:
+        errors.append(f"{rel}: --clobber is forbidden")
+    if "--skip-existing" in all_runs:
+        errors.append(f"{rel}: --skip-existing is forbidden")
+
+    # skip-existing must be explicitly false on the PyPI publish action.
+    pypi_steps = [
+        step for step in publish_steps
+        if str(step.get("uses") or "").startswith(
+            "pypa/gh-action-pypi-publish@")
+    ]
+    for step in publish_steps:
+        with_block = step.get("with")
+        if isinstance(with_block, Mapping) and "skip-existing" in with_block:
+            value = with_block.get("skip-existing")
+            if value is True or str(value).strip().lower() in (
+                    "true", "yes", "1"):
+                errors.append(
+                    f"{rel}: skip-existing: true is forbidden")
+    if pypi_steps:
+        for step in pypi_steps:
+            with_block = step.get("with")
+            if not isinstance(with_block, Mapping):
+                errors.append(
+                    f"{rel}: PyPI publish step must set skip-existing: false")
+                continue
+            value = with_block.get("skip-existing")
+            if not (value is False or str(value).strip().lower() == "false"):
+                errors.append(
+                    f"{rel}: PyPI publish step must set skip-existing: false")
+
+    # External owner digest verification.
+    for token in (
+        "expected_commit", "expected_wheel_sha256",
+        "expected_sdist_sha256", "build_run_id",
+    ):
+        if token not in publish_blob:
+            errors.append(
+                f"{rel}: publish must verify/use {token}")
+    if not re.search(r"hashlib\.sha256|sha256sum", publish_blob):
+        errors.append(
+            f"{rel}: publish must verify actual artifact SHA-256 digests")
+    if not re.search(r"git\s+(?:rev-parse|rev-list)", publish_run):
+        errors.append(
+            f"{rel}: publish must bind the tag to the expected commit")
+
+    # Trusted validator re-verification and CI-green gate.
+    if not re.search(r"evidence_validator\.py\s+manifest\s+verify",
+                     publish_run):
+        errors.append(
+            f"{rel}: publish must run evidence_validator.py manifest verify")
+    if "ci.yml" not in publish_run or not (
+            "--workflow ci.yml" in publish_run
+            or "--workflow=ci.yml" in publish_run):
+        errors.append(
+            f"{rel}: publish must verify the required ci.yml run")
+    for token in ("conclusion", "success", "headSha"):
+        if token not in (publish_run + publish_blob):
+            errors.append(
+                f"{rel}: publish CI gate must check {token}")
+
+    # Release notes must come from the tagged commit, never default-branch
+    # working tree CHANGELOG.md.
+    if not re.search(
+            r"git\s+show\s+[^\n]*\$\{?COMMIT\}?:CHANGELOG\.md",
+            publish_run):
+        errors.append(
+            f"{rel}: release notes must be read from the tagged commit "
+            "(`git show \"${COMMIT}:CHANGELOG.md\"`)")
+
+    # Existing published GitHub Releases must fail closed (no overwrite).
+    if "gh release upload" in publish_run:
+        errors.append(
+            f"{rel}: publish must not upload/overwrite existing release "
+            "assets")
+    if "gh release create" in publish_run:
+        if "gh release view" not in publish_run or "exit 1" not in publish_run:
+            errors.append(
+                f"{rel}: publish must refuse an existing GitHub Release")
+
+    # Explicit provenance run id for artifact download + artifact minimums.
+    download_steps = [
+        step for step in publish_steps
+        if str(step.get("uses") or "").startswith(
+            "actions/download-artifact@")
+    ]
+    if not download_steps:
+        errors.append(
+            f"{rel}: publish must download the prebuilt bundle with "
+            "actions/download-artifact")
+    for step in download_steps:
+        uses = str(step.get("uses"))
+        match = re.search(r"@v(\d+)", uses)
+        if match and int(match.group(1)) < 4:
+            errors.append(
+                f"{rel}: actions/download-artifact must be v4 or newer")
+        with_block = step.get("with")
+        run_id = with_block.get("run-id") if isinstance(
+            with_block, Mapping) else None
+        if not isinstance(run_id, str) or "build_run_id" not in run_id:
+            errors.append(
+                f"{rel}: download-artifact must use explicit build_run_id "
+                "provenance")
+    upload_steps = [
+        step for step in _job_steps(build_job)
+        if str(step.get("uses") or "").startswith(
+            "actions/upload-artifact@")
+    ]
+    if not upload_steps:
+        errors.append(
+            f"{rel}: build must upload the prebuilt bundle with "
+            "actions/upload-artifact")
+    for step in upload_steps:
+        uses = str(step.get("uses"))
+        match = re.search(r"@v(\d+)", uses)
+        if match and int(match.group(1)) < 4:
+            errors.append(
+                f"{rel}: actions/upload-artifact must be v4 or newer")
+
+    # Any other job must not publish (tag push safety).
+    for job_id, job in jobs.items():
+        if job_id == "publish" or not isinstance(job, Mapping):
+            continue
+        blob = json.dumps(job, default=str)
+        if any(token in blob for token in (
+                "gh-action-pypi-publish", "twine upload",
+                "gh release create", "gh release upload")):
+            errors.append(
+                f"{rel}: job {job_id!r} contains publishing steps; only the "
+                "manual approval-gated publish job may publish")
+
+    # SBOMs must be generated from an isolated venv with the exact wheel.
+    if "cyclonedx-py" in all_runs:
+        if "python -m venv" not in all_runs or not re.search(
+                r"pip install[^\n]*dist/\*\.whl", all_runs):
+            errors.append(
+                f"{rel}: SBOM generation must use an isolated venv installing "
+                "the exact built wheel")
+        if re.search(r"(?m)^\s*cyclonedx-py\s+environment", all_runs):
+            errors.append(
+                f"{rel}: cyclonedx-py must not run against the build-tooling "
+                "environment")
+        if not re.search(r"venv/bin/cyclonedx-py\s+environment", all_runs):
+            errors.append(
+                f"{rel}: SBOM generation must invoke cyclonedx-py from the "
+                "isolated venv")
+    return errors
+
+
 def validate_workflows(root: str | Path = REPO_ROOT) -> dict[str, Any]:
     """Validate every workflow file plus the complete CI matrix/selection."""
     base = Path(root).resolve()
@@ -1456,9 +1801,16 @@ def validate_workflows(root: str | Path = REPO_ROOT) -> dict[str, Any]:
             errors.append(f"{CI_WORKFLOW}: missing or unparsable")
     else:
         _validate_ci_workflow(parsed[ci_rel], base, errors)
+    release_rel = normalize_path(RELEASE_WORKFLOW)
+    if release_rel not in parsed:
+        if not any(RELEASE_WORKFLOW in msg for msg in errors):
+            errors.append(f"{RELEASE_WORKFLOW}: missing or unparsable")
+    else:
+        validate_release_workflow_data(parsed[release_rel], errors,
+                                       rel=release_rel)
     return {
         "ok": not errors,
-        "errors": errors,
+        "errors": sorted(set(errors)),
         "warnings": warnings,
         "files": sorted(parsed),
     }

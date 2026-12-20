@@ -16,9 +16,14 @@
   ],
   "properties": {
     "schema": { "type": "string", "const": "pedacito/release-artifact-manifest/v1" },
-    "release": { "type": "string" },
-    "version": { "type": "string" },
-    "commit": { "type": "string", "minLength": 7 },
+    "release": { "type": "string", "minLength": 2 },
+    "version": { "type": "string", "minLength": 1 },
+    "commit": {
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]{40}$"
+    },
     "built_at": { "type": "string" },
     "builder": {
       "type": "object",
@@ -52,7 +57,12 @@
         "properties": {
           "kind": { "type": "string", "enum": ["wheel", "sdist", "sbom", "signature"] },
           "name": { "type": "string" },
-          "sha256": { "type": "string" },
+          "sha256": {
+            "type": "string",
+            "minLength": 64,
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$"
+          },
           "size": { "type": "integer" },
           "sbom_refs": { "type": "array", "items": { "type": "string" } },
           "provenance": { "type": "object" }

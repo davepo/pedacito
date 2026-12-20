@@ -1,20 +1,30 @@
 name: Release
 
-# WP-9628: build once from the exact integrated commit, freeze the artifact
-# integrity manifest (after signing, so signatures are covered), and promote
-# the *same verified bytes* under explicit owner approval. Publication never
-# edits source and never rebuilds.
+# WP-9319 / WP-9628 Option 1A: exact-byte promotion of an immutable prebuilt
+# bundle.
 #
-# - Tag push (v*)           -> freeze + build + sign + verify only. No
-#   publication.
+# - Tag push (v*)           -> validate tag/version, build once with
+#   SOURCE_DATE_EPOCH, generate SBOMs from an isolated venv containing the
+#   exact wheel, sign/attest, record and verify the integrity manifest, and
+#   upload the release bundle. Tag pushes NEVER publish.
 # - workflow_dispatch       -> manual, approval-gated promotion of the exact
-#   prebuilt bundle for a tag. The bundle is downloaded cross-run from the
-#   tag's build run, re-verified against the approved manifest, and its
-#   release/commit binding is checked before publication; any mismatch
-#   refuses publication.
+#   prebuilt bundle identified by an explicit build run id. The owner supplies
+#   the expected commit and expected wheel/sdist SHA-256 digests; publish
+#   verifies the tag commit, CI success on that commit, build provenance,
+#   manifest/version binding and actual bytes (including the independently
+#   extracted sdist). Any 1-byte mismatch fails closed before PyPI or GitHub
+#   publication. Publication never rebuilds and never mutates source files.
 #
 # The `release-publication` environment must be configured in repository
 # settings with required reviewers (manual approval gate).
+#
+# Action pinning note (honest offline limitation): the release-integrity
+# worktree had no network access, so remote commit-SHA resolution for GitHub
+# Actions was unavailable. First-party actions use the reviewed major pins
+# checked by ci_preflight; third-party actions use exact release tags (never
+# mutable branch refs such as `release/v1`). Resolve these exact tags to
+# verified commit SHAs before production dispatch; ci_preflight rejects
+# mutable branch refs and unpinned third-party refs.
 
 on:
   push:
@@ -23,7 +33,23 @@ on:
   workflow_dispatch:
     inputs:
       promote_tag:
-        description: "Tag whose verified bundle should be promoted (e.g. v0.9.6)"
+        description: "Tag whose verified prebuilt bundle should be promoted (e.g. v0.9.6)"
+        required: true
+        type: string
+      expected_commit:
+        description: "Owner-approved full 40-hex commit SHA for the tag"
+        required: true
+        type: string
+      expected_wheel_sha256:
+        description: "Owner-approved full 64-hex SHA-256 of the exact wheel"
+        required: true
+        type: string
+      expected_sdist_sha256:
+        description: "Owner-approved full 64-hex SHA-256 of the exact sdist"
+        required: true
+        type: string
+      build_run_id:
+        description: "Explicit release build/bundle provenance run ID (digits)"
         required: true
         type: string
       approve_publication:
@@ -49,64 +75,90 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v6
+      - name: Checkout tagged commit
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
-      - uses: actions/setup-python@v6
+      - name: Set up Python
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
 
-      - name: Install build tooling
-        run: |
-          python -m pip install --upgrade pip
-          pip install build twine cyclonedx-py
-
-      - name: Freeze release metadata (README link rewrite happens once, before build)
+      - name: Validate tag and version contract
         env:
           TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           python - <<'PY'
-          import os, pathlib, re
+          import os, pathlib, re, sys, tomllib
+          sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
+          from evidence_validator import canonical_release_tag
 
           tag = os.environ["TAG"]
-          raw_base = f"https://raw.githubusercontent.com/davepo/pedacito/{tag}/"
-          blob_base = f"https://github.com/davepo/pedacito/blob/{tag}/"
-          readme = pathlib.Path("README.md")
-          text = readme.read_text(encoding="utf-8")
-
-          def _rewrite_html_img(m):
-              pre, url, post = m.group(1), m.group(2), m.group(3)
-              if url.startswith(("http://", "https://", "data:", "#")):
-                  return m.group(0)
-              return f"{pre}{raw_base}{url.lstrip('./')}{post}"
-
-          def _rewrite_md_img(m):
-              alt, url = m.group(1), m.group(2)
-              if url.startswith(("http://", "https://", "data:", "#")):
-                  return m.group(0)
-              return f"![{alt}]({raw_base}{url.lstrip('./')})"
-
-          def _rewrite_md_link(m):
-              url = m.group(1)
-              if url.startswith(("http://", "https://", "mailto:", "#")):
-                  return m.group(0)
-              return f"]({blob_base}{url.lstrip('./')})"
-
-          text = re.sub(r'(<img\b[^>]*\bsrc=")([^"]+)(")', _rewrite_html_img, text)
-          text = re.sub(r'!\[([^\]]*)\]\(([^)\s]+)\)', _rewrite_md_img, text)
-          text = re.sub(r'\]\(([^)\s]+)\)', _rewrite_md_link, text)
-          readme.write_text(text, encoding="utf-8")
+          canon = canonical_release_tag(tag)
+          if canon is None:
+              sys.exit(
+                  f"release_version_mismatch: non-canonical or non-PEP440 "
+                  f"tag {tag!r}")
+          data = tomllib.loads(pathlib.Path("pyproject.toml").read_text(
+              encoding="utf-8"))
+          py_version = data.get("project", {}).get("version")
+          init_text = pathlib.Path("pedacito/__init__.py").read_text(
+              encoding="utf-8")
+          match = re.search(
+              r"(?m)^__version__\s*=\s*['\"]([^'\"]+)['\"]", init_text)
+          init_version = match.group(1) if match else None
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          if py_version != canon or init_version != canon:
+              sys.exit(
+                  f"release_version_mismatch: tag {tag!r} does not match "
+                  f"pyproject={py_version!r} __init__={init_version!r}")
+          if not re.search(
+                  rf"^##\s+v?{re.escape(canon)}(?:\s|$)", changelog,
+                  re.MULTILINE):
+              sys.exit(
+                  f"release_version_mismatch: CHANGELOG.md has no heading "
+                  f"for {canon!r}")
+          print(f"tag/version contract ok: {tag}")
           PY
+
+      - name: Install build tooling
+        # Offline prep worktree cannot resolve exact tool wheels; versions are
+        # recorded in manifest builder.tools and publication fails closed
+        # unless actual bytes match the owner-approved digests.
+        run: |
+          python -m pip install --upgrade pip
+          pip install build twine
 
       - name: Build sdist and wheel once
         run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct "${GITHUB_SHA}")"
+          export PYTHONHASHSEED=0
+          export TZ=UTC
+          echo "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"
+          rm -rf dist build
           python -m build
           python -m twine check dist/*
 
-      - name: Generate CycloneDX SBOM
+      - name: Validate wheel assets
         run: |
-          cyclonedx-py environment --of JSON -o dist/sbom.cyclonedx.json
-          cyclonedx-py environment --of XML -o dist/sbom.cyclonedx.xml
+          python scripts/ci_preflight.py wheel --dist dist
+
+      - name: Generate CycloneDX SBOM from isolated wheel venv
+        run: |
+          set -euo pipefail
+          rm -rf .sbom-venv
+          python -m venv .sbom-venv
+          .sbom-venv/bin/python -m pip install --upgrade pip
+          .sbom-venv/bin/python -m pip install dist/*.whl
+          .sbom-venv/bin/python -m pip install cyclonedx-py
+          .sbom-venv/bin/cyclonedx-py environment --of JSON \
+            -o dist/sbom.cyclonedx.json
+          .sbom-venv/bin/cyclonedx-py environment --of XML \
+            -o dist/sbom.cyclonedx.xml
 
       - name: Publish build provenance (SLSA attestation)
         uses: actions/attest-build-provenance@v4
@@ -120,14 +172,15 @@ jobs:
       - name: Sign artifacts with Sigstore
         uses: sigstore/gh-action-sigstore-python@v3.5.0
         with:
-          inputs: >-
+          inputs: |
             dist/*.tar.gz
             dist/*.whl
             dist/sbom.cyclonedx.json
             dist/sbom.cyclonedx.xml
 
       # Recorded AFTER signing so the .sigstore.json bundles are covered by
-      # the frozen manifest.
+      # the frozen manifest. --immutable is an explicit attestation, never
+      # hardcoded by the validator.
       - name: Record release artifact integrity manifest
         env:
           COMMIT: ${{ github.sha }}
@@ -137,9 +190,11 @@ jobs:
             --dist dist \
             --commit "${COMMIT}" \
             --release "${TAG}" \
+            --immutable \
+            --storage-uri "github-actions-artifact://release-bundle-${TAG}" \
             --out dist/artifact-manifest.json
 
-      - name: Verify built bytes and independent sdist validation
+      - name: Verify manifest bytes and independent sdist
         run: |
           python scripts/evidence_validator.py manifest verify \
             --manifest dist/artifact-manifest.json \
@@ -155,9 +210,9 @@ jobs:
 
   publish:
     # Manual, approval-gated promotion of the exact prebuilt verified bytes.
-    # No source edits and no rebuilds: the bundle is downloaded cross-run
-    # from the tag's build run, its manifest binding is verified, and only
-    # manifest-listed filenames are uploaded.
+    # No source edits and no rebuilds: the bundle is imported from an explicit
+    # build run, verified against owner-supplied expected commit/digests,
+    # CI-green on the exact commit, and the tagged version contract.
     if: github.event_name == 'workflow_dispatch' && inputs.approve_publication == 'approve'
     runs-on: ubuntu-latest
     environment: release-publication
@@ -166,67 +221,141 @@ jobs:
       id-token: write
       actions: read
     steps:
-      - uses: actions/checkout@v6
+      - name: Checkout trusted validator from main
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
 
-      - uses: actions/setup-python@v6
+      - name: Set up Python
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
 
-      - name: Validate promotion tag
+      - name: Validate dispatch inputs and approval gate
         env:
           TAG: ${{ inputs.promote_tag }}
+          COMMIT: ${{ inputs.expected_commit }}
+          WHEEL_SHA: ${{ inputs.expected_wheel_sha256 }}
+          SDIST_SHA: ${{ inputs.expected_sdist_sha256 }}
+          RUN_ID: ${{ inputs.build_run_id }}
+          APPROVE: ${{ inputs.approve_publication }}
         run: |
+          set -euo pipefail
           python - <<'PY'
-          import os, re, sys
+          import os, pathlib, re, sys
+          sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
+          from evidence_validator import (
+              canonical_release_tag, is_commit_sha, is_sha256)
 
+          if os.environ.get("APPROVE") != "approve":
+              sys.exit("approval gate refused: approve_publication != 'approve'")
           tag = os.environ.get("TAG", "")
-          pattern = r"v[0-9]+\.[0-9]+\.[0-9]+([a-zA-Z0-9._-]*)?"
-          if not re.fullmatch(pattern, tag):
+          if canonical_release_tag(tag) is None:
               sys.exit(
-                  f"invalid promote_tag {tag!r}: expected e.g. v0.9.6 or "
-                  f"v0.9.6-rc1")
-          print(f"promote_tag ok: {tag}")
+                  f"release_version_mismatch: non-canonical or non-PEP440 "
+                  f"promote_tag {tag!r}")
+          if not is_commit_sha(os.environ.get("COMMIT", "")):
+              sys.exit("invalid expected_commit: strict 40-hex lowercase SHA required")
+          if not is_sha256(os.environ.get("WHEEL_SHA", "")):
+              sys.exit("invalid expected_wheel_sha256: strict 64-hex lowercase SHA-256 required")
+          if not is_sha256(os.environ.get("SDIST_SHA", "")):
+              sys.exit("invalid expected_sdist_sha256: strict 64-hex lowercase SHA-256 required")
+          if not re.fullmatch(r"[0-9]+", os.environ.get("RUN_ID", "")):
+              sys.exit("invalid build_run_id: numeric workflow run id required")
+          print(f"dispatch inputs ok for {tag}")
           PY
 
-      - name: Resolve verified build run for the tag
+      - name: Resolve tag commit and verify expected commit
         id: resolve
         env:
           TAG: ${{ inputs.promote_tag }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+        run: |
+          set -euo pipefail
+          git fetch --quiet --force --tags origin
+          COMMIT="$(git rev-parse "${TAG}^{commit}")"
+          if [ "${COMMIT}" != "${EXPECTED_COMMIT}" ]; then
+            echo "tag ${TAG} resolves to ${COMMIT}, expected ${EXPECTED_COMMIT}" >&2
+            exit 1
+          fi
+          echo "commit=${COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "tag ${TAG} bound to expected commit ${COMMIT}"
+
+      - name: Verify required ci.yml succeeded on exact commit
+        env:
+          COMMIT: ${{ steps.resolve.outputs.commit }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          git fetch --quiet origin "refs/tags/${TAG}:refs/tags/${TAG}"
-          COMMIT="$(git rev-list -n1 "${TAG}")"
-          RUN_ID="$(gh run list --workflow release.yml --event push \
+          CI_RUN_ID="$(gh run list --workflow ci.yml --event push \
             --status success --limit 100 \
             --json databaseId,headSha,conclusion \
             --jq "[.[] | select(.headSha == \"${COMMIT}\" and .conclusion == \"success\")][0].databaseId // empty")"
-          if [ -z "${RUN_ID}" ]; then
-            echo "no verified build run found for tag ${TAG} (commit ${COMMIT})" >&2
+          if [ -z "${CI_RUN_ID}" ]; then
+            echo "required ci.yml has no successful push run on commit ${COMMIT}" >&2
             exit 1
           fi
-          {
-            echo "run_id=${RUN_ID}"
-            echo "commit=${COMMIT}"
-          } >> "$GITHUB_OUTPUT"
-          echo "build run ${RUN_ID} for ${TAG} @ ${COMMIT}"
+          echo "required ci.yml succeeded on ${COMMIT} (run ${CI_RUN_ID})"
 
-      - name: Download verified bundle (exact prebuilt bytes, no rebuild)
+      - name: Verify explicit build run provenance
+        env:
+          TAG: ${{ inputs.promote_tag }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+          RUN_ID: ${{ inputs.build_run_id }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          RUN_JSON="$(gh run view "${RUN_ID}" \
+            --json workflowName,event,headSha,conclusion,status)"
+          printf '%s' "${RUN_JSON}" | python -c '
+          import json, os, sys
+          run = json.load(sys.stdin)
+          expected_commit = os.environ["EXPECTED_COMMIT"]
+          run_id = os.environ["RUN_ID"]
+          if run.get("workflowName") != "Release":
+              sys.exit(f"bundle run {run_id} is not the Release workflow")
+          if run.get("event") != "push":
+              sys.exit("bundle build run was not triggered by a tag push")
+          conclusion = run.get("conclusion")
+          if conclusion != "success":
+              sys.exit(f"bundle build run is not successful: {conclusion!r}")
+          if run.get("headSha") != expected_commit:
+              sys.exit("bundle build run headSha differs from expected_commit")
+          '
+          ARTIFACTS="$(gh api \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts" \
+            --jq '[.artifacts[].name]')"
+          printf '%s' "${ARTIFACTS}" | python -c '
+          import json, os, sys
+          names = json.load(sys.stdin)
+          expected = "release-bundle-" + os.environ["TAG"]
+          run_id = os.environ["RUN_ID"]
+          if expected not in names:
+              sys.exit(f"build run {run_id} lacks artifact {expected}")
+          '
+          echo "build run ${RUN_ID} provenance matches ${TAG} @ ${EXPECTED_COMMIT}"
+
+      - name: Download verified prebuilt bundle (no rebuild)
         uses: actions/download-artifact@v4
         with:
           name: release-bundle-${{ inputs.promote_tag }}
           path: dist
-          run-id: ${{ steps.resolve.outputs.run_id }}
+          run-id: ${{ inputs.build_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Verify manifest binding to promotion tag
+      - name: Verify manifest binding to tag commit and version
         env:
           TAG: ${{ inputs.promote_tag }}
           COMMIT: ${{ steps.resolve.outputs.commit }}
         run: |
+          set -euo pipefail
           python - <<'PY'
           import json, os, pathlib, sys
+          sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
+          from evidence_validator import (
+              canonical_pep440, canonical_release_tag)
 
           tag = os.environ["TAG"]
           commit = os.environ["COMMIT"]
@@ -234,12 +363,61 @@ jobs:
               pathlib.Path("dist/artifact-manifest.json").read_text(
                   encoding="utf-8"))
           if manifest.get("release") != tag:
-              sys.exit(f"manifest release {manifest.get('release')!r} != "
-                       f"promote tag {tag!r}")
+              sys.exit(f"release_version_mismatch: manifest release "
+                       f"{manifest.get('release')!r} != promote tag {tag!r}")
           if manifest.get("commit") != commit:
               sys.exit(f"manifest commit {manifest.get('commit')!r} != tag "
                        f"commit {commit!r}")
+          tag_version = canonical_release_tag(tag)
+          manifest_version = canonical_pep440(manifest.get("version"))
+          if tag_version is None or manifest_version != tag_version:
+              sys.exit(f"release_version_mismatch: tag {tag!r} != manifest "
+                       f"version {manifest.get('version')!r}")
           print(f"manifest bound to {tag} @ {commit[:12]}…")
+          PY
+
+      - name: Verify owner-approved expected digests
+        env:
+          TAG: ${{ inputs.promote_tag }}
+          COMMIT: ${{ inputs.expected_commit }}
+          WHEEL_SHA: ${{ inputs.expected_wheel_sha256 }}
+          SDIST_SHA: ${{ inputs.expected_sdist_sha256 }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib, json, os, pathlib, sys
+          sys.path.insert(0, str(pathlib.Path("scripts").resolve()))
+          from evidence_validator import is_sha256
+
+          expected = {
+              "wheel": os.environ["WHEEL_SHA"],
+              "sdist": os.environ["SDIST_SHA"],
+          }
+          for kind, digest in expected.items():
+              if not is_sha256(digest):
+                  sys.exit(f"invalid expected {kind} sha256")
+
+          manifest = json.loads(
+              pathlib.Path("dist/artifact-manifest.json").read_text(
+                  encoding="utf-8"))
+          if manifest.get("release") != os.environ["TAG"]:
+              sys.exit("artifact_hash_mismatch: manifest release wrong")
+          if manifest.get("commit") != os.environ["COMMIT"]:
+              sys.exit("artifact_hash_mismatch: manifest commit wrong")
+          entries = {a.get("kind"): a for a in manifest.get("artifacts", [])}
+          for kind in ("wheel", "sdist"):
+              entry = entries.get(kind)
+              if not entry:
+                  sys.exit(f"artifact_hash_mismatch: manifest has no {kind}")
+              path = pathlib.Path("dist") / str(entry.get("name"))
+              if not path.is_file():
+                  sys.exit(f"artifact_hash_mismatch: missing {path}")
+              actual = hashlib.sha256(path.read_bytes()).hexdigest()
+              if actual != expected[kind] or entry.get("sha256") != expected[kind]:
+                  sys.exit(
+                      f"artifact_hash_mismatch: {kind} bytes/manifest digest "
+                      f"differ from owner-approved {expected[kind]}")
+              print(f"{kind} digest matches owner-approved {expected[kind]}")
           PY
 
       - name: Re-verify exact bytes against approved manifest
@@ -264,22 +442,40 @@ jobs:
                                pathlib.Path("pypi-dist") / artifact["name"])
           PY
 
-      - name: Publish to PyPI (approved distributions only)
-        uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Refuse to overwrite an existing GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.promote_tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "GitHub Release ${TAG} already exists; refusing to overwrite" >&2
+            exit 1
+          fi
+
+      - name: Publish to PyPI (approved distributions only, no skip-existing)
+        uses: pypa/gh-action-pypi-publish@v1.12.4
         with:
           packages-dir: pypi-dist/
-          skip-existing: true
+          skip-existing: false
 
       - name: Create GitHub Release (same verified bytes, manifest-listed only)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.promote_tag }}
+          COMMIT: ${{ steps.resolve.outputs.commit }}
         run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "GitHub Release ${TAG} already exists; refusing to overwrite" >&2
+            exit 1
+          fi
+          git show "${COMMIT}:CHANGELOG.md" > tagged-changelog.md
           python - <<'PY'
           import os, pathlib, re
 
           tag = os.environ["TAG"]
-          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          text = pathlib.Path("tagged-changelog.md").read_text(encoding="utf-8")
           m = re.search(rf"^## {re.escape(tag)}\b.*?(?=^## v|\Z)", text, re.M | re.S)
           notes = (m.group(0).strip() if m else f"Release {tag}")
           ver = tag.lstrip("v")
@@ -309,15 +505,11 @@ jobs:
             echo "manifest lists no artifacts; refusing to publish" >&2
             exit 1
           fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${RELEASE_FILES[@]}" --clobber
-          else
-            REL_FLAGS=(--latest)
-            if [[ "$TAG" == v0.* ]]; then
-              REL_FLAGS=(--prerelease)
-            fi
-            gh release create "$TAG" "${RELEASE_FILES[@]}" \
-              --title "Pedacito $TAG" \
-              --notes-file release_notes.md \
-              "${REL_FLAGS[@]}"
+          REL_FLAGS=(--latest)
+          if [[ "$TAG" == v0.* ]]; then
+            REL_FLAGS=(--prerelease)
           fi
+          gh release create "$TAG" "${RELEASE_FILES[@]}" \
+            --title "Pedacito $TAG" \
+            --notes-file release_notes.md \
+            "${REL_FLAGS[@]}"

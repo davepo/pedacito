@@ -92,7 +92,9 @@ merge-base de una PR:
 * **Rama/etiqueta nueva** — el diff se toma contra una base de integración
   verificada (`HEAD`/`main`/`master` del seguimiento remoto, `main`/`master`
   locales o `--integration-base`). Sin una, el push se bloquea con guía de
-  recuperación.
+  recuperación. Las etiquetas de lanzamiento (`v*` con contrato de versión)
+  también se comprueban contra `pyproject.toml`, `pedacito/__init__.py` y
+  `CHANGELOG.md`.
 * **Historial faltante o superficial** — se bloquea con guía de `git fetch`;
   el motor nunca adivina.
 
@@ -132,8 +134,16 @@ python scripts/pre_push_check.py inventory
 
 Reporta jobs eliminados, jobs inesperados, pasos faltantes o renombrados,
 pasos recién ignorados (`continue-on-error`), pasos deshabilitados
-(`if: false`) y huecos en la matriz de versiones de python. Un veredicto de
-deriva bloquea el push hasta que el propietario concilie el inventario.
+(`if: false`) y huecos en la matriz de versiones de python para `ci.yml` y
+`release.yml`. Para `release.yml` también impone las invariantes de integridad
+del lanzamiento: un push de etiqueta nunca publica; publicar exige
+`workflow_dispatch`, `approve_publication == 'approve'` y el entorno
+`release-publication`; están presentes la verificación externa de
+commit/digests y `evidence_validator.py manifest verify`; se prohíben
+`--clobber`, `skip-existing: true` y las referencias de acción a ramas
+mutables; y las acciones de subida/descarga de artefactos cumplen las
+versiones mayores mínimas. Un veredicto de deriva bloquea el push hasta que el
+propietario concilie el inventario.
 
 ## Configuración del hook opt-in (propietario, por repositorio)
 
@@ -170,12 +180,14 @@ python scripts/pre_push_check.py rehearse --merge-sha <sha-de-fusion>
 El plan cubre Ruff de árbol completo, validación de workflows y shards,
 detección de deriva, quality gates completos con ajustes de CI, sondas de
 compatibilidad en los intérpretes compatibles disponibles, un build limpio de
-distribución, `twine check` y un smoke aislado de la wheel fuera del checkout.
-Un prerrequisito local obligatorio ausente **bloquea** el ensayo y lista lo
-que falta; la suite completa `python -m pytest` queda reservada para la puerta
-final de lanzamiento (la evidencia coincidente de la puerta final se reutiliza,
-no se vuelve a ejecutar por paquete). Las comprobaciones genuinamente solo
-remotas — la
+distribución, `twine check`, `wheel-assets` (`ci_preflight.py wheel --dist
+dist`), `manifest-verify` (registro y verificación del manifiesto con
+validación independiente del sdist), pruebas de `release-hygiene` y un smoke
+aislado de la wheel fuera del checkout. Un prerrequisito local obligatorio
+ausente **bloquea** el ensayo y lista lo que falta; la suite completa
+`python -m pytest` queda reservada para la puerta final de lanzamiento (la
+evidencia coincidente de la puerta final se reutiliza, no se vuelve a
+ejecutar por paquete). Las comprobaciones genuinamente solo remotas — la
 matriz de GitHub en el SHA pusheado y `pip-audit` (red, requiere
 autorización) — se listan como pendientes, nunca se convierten en aprobados.
 La frescura de la auditoría de dependencias y los huecos de runners nativos se
@@ -183,8 +195,9 @@ registran por separado.
 
 Orden de lanzamiento: aterriza el trabajo en la rama de lanzamiento → ensaya
 la fusión prevista → haz push de `main` solo con evidencia del ensayo →
-espera la matriz completa de CI en ese SHA → etiqueta → construye → publica
-(consulta [RELEASE.md](../../RELEASE.md)).
+espera la matriz completa de CI en ese SHA → etiqueta → build único y
+verificación del manifiesto del paquete preconstruido → promoción manual con
+aprobación de los bytes exactos (consulta [RELEASE.md](../../RELEASE.md)).
 
 ## Solución de problemas
 

@@ -41,6 +41,7 @@ import importlib.metadata
 import json
 import os
 import platform
+import re
 import shutil
 import sys
 import tarfile
@@ -84,9 +85,114 @@ _METADATA_FREEZE_FILES = ("pyproject.toml", "README.md", "CHANGELOG.md")
 # Files allowed to sit in dist without being manifest-listed artifacts.
 _ALLOWED_DIST_EXTRAS = frozenset({"artifact-manifest.json"})
 
+# WP-9319 / RI-06: strict, lowercase hex identifiers. Placeholders such as
+# "PENDING-G6B-FREEZE" always fail these patterns.
+COMMIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+# PEP 440 version grammar (enough for canonical normalization; stdlib-only).
+_PEP440_RE = re.compile(
+    r"""
+    v?
+    (?:
+        (?:(?P<epoch>[0-9]+)!)?
+        (?P<release>[0-9]+(?:\.[0-9]+)*)
+        (?P<pre>
+            [-_\.]?
+            (?P<pre_l>a|b|c|rc|alpha|beta|pre|preview)
+            [-_\.]?
+            (?P<pre_n>[0-9]+)?
+        )?
+        (?P<post>
+            (?:-(?P<post_n1>[0-9]+))
+            |
+            (?:
+                [-_\.]?
+                (?P<post_l>post|rev|r)
+                [-_\.]?
+                (?P<post_n2>[0-9]+)?
+            )
+        )?
+        (?P<dev>
+            [-_\.]?
+            (?P<dev_l>dev)
+            [-_\.]?
+            (?P<dev_n>[0-9]+)?
+        )?
+    )
+    (?:\+(?P<local>[a-z0-9]+(?:[-_\.][a-z0-9]+)*))?
+    """,
+    re.VERBOSE | re.IGNORECASE,
+)
+
 
 class ValidatorError(Exception):
     """Usage or I/O error (exit code 2)."""
+
+
+def is_commit_sha(value) -> bool:
+    return isinstance(value, str) and COMMIT_SHA_RE.fullmatch(value) is not None
+
+
+def is_sha256(value) -> bool:
+    return isinstance(value, str) and SHA256_RE.fullmatch(value) is not None
+
+
+def canonical_pep440(value) -> str | None:
+    """Return the canonical PEP 440 spelling, or None when invalid."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    match = _PEP440_RE.fullmatch(text)
+    if match is None:
+        return None
+    parts: list[str] = []
+    epoch = match.group("epoch")
+    if epoch is not None and int(epoch) != 0:
+        parts.append(f"{int(epoch)}!")
+    release = ".".join(str(int(part)) for part in
+                       match.group("release").split("."))
+    parts.append(release)
+    pre_l = match.group("pre_l")
+    if pre_l is not None:
+        letter = {
+            "alpha": "a", "a": "a",
+            "beta": "b", "b": "b",
+            "c": "rc", "rc": "rc", "pre": "rc", "preview": "rc",
+        }[pre_l.lower()]
+        pre_n = match.group("pre_n")
+        parts.append(f"{letter}{int(pre_n) if pre_n is not None else 0}")
+    post_n1 = match.group("post_n1")
+    post_l = match.group("post_l")
+    if post_n1 is not None:
+        parts.append(f".post{int(post_n1)}")
+    elif post_l is not None:
+        post_n = match.group("post_n2")
+        parts.append(f".post{int(post_n) if post_n is not None else 0}")
+    dev_l = match.group("dev_l")
+    if dev_l is not None:
+        dev_n = match.group("dev_n")
+        parts.append(f".dev{int(dev_n) if dev_n is not None else 0}")
+    local = match.group("local")
+    if local is not None:
+        parts.append("+" + re.sub(r"[-_.]+", ".", local.lower()))
+    return "".join(parts)
+
+
+def canonical_release_tag(tag) -> str | None:
+    """Return the PEP 440 version for a canonical ``v<version>`` tag."""
+    if not isinstance(tag, str) or not tag.startswith("v"):
+        return None
+    version = canonical_pep440(tag[1:])
+    if version is None:
+        return None
+    # Only the canonical spelling is accepted (e.g. v0.9.6rc1, never
+    # v0.9.6-rc1 or v0.9.6-foo).
+    if tag != f"v{version}":
+        return None
+    return version
 
 
 # --------------------------------------------------------------------------
@@ -250,6 +356,9 @@ def validate_structural(instance, schema: dict, path: str = "$") -> list[str]:
             errors.append(
                 f"{path}: string longer than maxLength "
                 f"{schema['maxLength']} (got {len(instance)})")
+        pattern = schema.get("pattern")
+        if isinstance(pattern, str) and re.search(pattern, instance) is None:
+            errors.append(f"{path}: does not match pattern {pattern}")
     if isinstance(instance, dict):
         for required in schema.get("required", []):
             if required not in instance:
@@ -301,19 +410,56 @@ def _builder_info() -> dict:
     return info
 
 
+def _version_from_wheel_path(path: Path) -> str | None:
+    try:
+        with zipfile.ZipFile(path) as archive:
+            for name in archive.namelist():
+                if name.endswith(".dist-info/METADATA"):
+                    for line in archive.read(
+                            name).decode("utf-8", "replace").splitlines():
+                        if line.startswith("Version:"):
+                            return line.split(":", 1)[1].strip()
+    except (OSError, zipfile.BadZipFile):
+        return None
+    return None
+
+
 def _version_from_wheel(dist: Path) -> str | None:
     for whl in sorted(dist.glob("*.whl")):
-        try:
-            with zipfile.ZipFile(whl) as archive:
-                for name in archive.namelist():
-                    if name.endswith(".dist-info/METADATA"):
-                        for line in archive.read(
-                                name).decode("utf-8", "replace").splitlines():
-                            if line.startswith("Version:"):
-                                return line.split(":", 1)[1].strip()
-        except zipfile.BadZipFile:
-            continue
+        version = _version_from_wheel_path(whl)
+        if version is not None:
+            return version
     return None
+
+
+def _pkginfo_from_sdist_path(path: Path) -> dict:
+    """Read the top-level PKG-INFO fields from an sdist, safely."""
+    fields: dict[str, str] = {}
+    tmp = tempfile.mkdtemp(prefix="wp9319-sdist-meta-")
+    try:
+        with tarfile.open(path, "r:*") as archive:
+            try:
+                archive.extractall(tmp, filter="data")
+            except TypeError:  # Python < 3.11.4 without filter support
+                archive.extractall(tmp)
+        root = Path(tmp).resolve()
+        for dirpath, _dirs, names in os.walk(root):
+            if "PKG-INFO" in names:
+                candidate = Path(dirpath) / "PKG-INFO"
+                if candidate.is_file() and candidate.resolve().is_relative_to(
+                        root):
+                    text = candidate.read_text(encoding="utf-8",
+                                               errors="replace")
+                    for line in text.splitlines():
+                        if ":" in line and not line.startswith((" ", "\t")):
+                            key, _, value = line.partition(":")
+                            fields[key.strip()] = value.strip()
+                    break
+    except (OSError, tarfile.TarError):
+        return {}
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return fields
 
 
 def _version_from_pyproject(repo: Path) -> str | None:
@@ -329,13 +475,43 @@ def _version_from_pyproject(repo: Path) -> str | None:
     return version if isinstance(version, str) else None
 
 
+def _validate_manifest_version_and_release(manifest: dict) -> dict[str, str]:
+    """Return format/version findings for manifest-level identity fields."""
+    problems: dict[str, str] = {}
+    if not is_commit_sha(manifest.get("commit")):
+        problems["invalid_sha_format"] = (
+            f"manifest commit {manifest.get('commit')!r} is not a strict "
+            "40-character lowercase hex SHA (placeholders are rejected)")
+    version = manifest.get("version")
+    version_canon = canonical_pep440(version)
+    release = manifest.get("release")
+    tag_version = canonical_release_tag(release)
+    if version_canon is None:
+        problems["release_version_mismatch"] = (
+            f"manifest version {version!r} is not a valid PEP 440 version")
+    elif tag_version is None:
+        problems["release_version_mismatch"] = (
+            f"manifest release {release!r} is not a canonical PEP 440 tag "
+            f"(expected v{version_canon})")
+    elif tag_version != version_canon:
+        problems["release_version_mismatch"] = (
+            f"manifest release {release!r} does not match version "
+            f"{version!r} (expected v{version_canon})")
+    return problems
+
+
 def build_manifest(dist, commit: str, repo=None, storage_uri: str | None = None,
                    release: str | None = None,
-                   built_at: str | None = None) -> dict:
+                   built_at: str | None = None,
+                   immutable: bool = False) -> dict:
     """Freeze the integrity manifest for a once-built distribution directory."""
     dist = Path(dist).resolve()
     if not dist.is_dir():
         raise ValidatorError(f"dist directory not found: {dist}")
+    if not is_commit_sha(commit):
+        raise ValidatorError(
+            "invalid_sha_format: commit must be a strict 40-character "
+            f"lowercase hex SHA, got {commit!r}")
     repo = Path(repo) if repo else Path.cwd()
     built_at = built_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -365,17 +541,48 @@ def build_manifest(dist, commit: str, repo=None, storage_uri: str | None = None,
             }
         artifacts.append(entry)
 
-    wheel_count = sum(1 for a in artifacts if a["kind"] == "wheel")
-    sdist_count = sum(1 for a in artifacts if a["kind"] == "sdist")
-    if wheel_count != 1 or sdist_count != 1:
+    wheel_entries = [a for a in artifacts if a["kind"] == "wheel"]
+    sdist_entries = [a for a in artifacts if a["kind"] == "sdist"]
+    if len(wheel_entries) != 1 or len(sdist_entries) != 1:
         raise ValidatorError(
             "dist must contain exactly one wheel and one sdist "
-            f"(found {wheel_count} wheel(s), {sdist_count} sdist(s))")
+            f"(found {len(wheel_entries)} wheel(s), "
+            f"{len(sdist_entries)} sdist(s))")
 
-    version = _version_from_wheel(dist) or _version_from_pyproject(repo)
-    if not version:
+    wheel_path = dist / wheel_entries[0]["name"]
+    sdist_path = dist / sdist_entries[0]["name"]
+    wheel_version = _version_from_wheel_path(wheel_path)
+    sdist_fields = _pkginfo_from_sdist_path(sdist_path)
+    sdist_version = sdist_fields.get("Version")
+    if wheel_version is None:
         raise ValidatorError(
-            "cannot determine version from wheel METADATA or pyproject.toml")
+            "release_version_mismatch: wheel METADATA has no Version field")
+    if sdist_version is None:
+        raise ValidatorError(
+            "release_version_mismatch: sdist PKG-INFO has no Version field")
+    wheel_canon = canonical_pep440(wheel_version)
+    sdist_canon = canonical_pep440(sdist_version)
+    if wheel_canon is None:
+        raise ValidatorError(
+            "release_version_mismatch: wheel version "
+            f"{wheel_version!r} is not PEP 440")
+    if sdist_canon is None:
+        raise ValidatorError(
+            "release_version_mismatch: sdist PKG-INFO version "
+            f"{sdist_version!r} is not PEP 440")
+    if wheel_canon != sdist_canon:
+        raise ValidatorError(
+            "release_version_mismatch: wheel METADATA version "
+            f"{wheel_version!r} != sdist PKG-INFO version {sdist_version!r}")
+    version = wheel_canon
+    expected_release = f"v{version}"
+    if release is None:
+        release = expected_release
+    elif canonical_release_tag(release) != version:
+        raise ValidatorError(
+            "release_version_mismatch: release tag "
+            f"{release!r} does not equal canonical tag {expected_release!r} "
+            f"for package version {version!r}")
 
     metadata_freeze = {}
     for rel in _METADATA_FREEZE_FILES:
@@ -385,7 +592,7 @@ def build_manifest(dist, commit: str, repo=None, storage_uri: str | None = None,
 
     manifest = {
         "schema": MANIFEST_SCHEMA_ID,
-        "release": release or f"v{version}",
+        "release": release,
         "version": version,
         "commit": commit,
         "built_at": built_at,
@@ -393,7 +600,7 @@ def build_manifest(dist, commit: str, repo=None, storage_uri: str | None = None,
         "metadata_freeze": metadata_freeze,
         "storage": {
             "uri": storage_uri or dist.as_uri(),
-            "immutable": True,
+            "immutable": bool(immutable),
             "backend": "local",
         },
         "artifacts": artifacts,
@@ -448,10 +655,18 @@ def _validate_sdist_independently(manifest: dict, dist: Path,
                     fields[key.strip()] = value.strip()
             name = fields.get("Name", "")
             version = fields.get("Version", "")
-            if version != manifest.get("version"):
+            version_canon = canonical_pep440(version)
+            manifest_canon = canonical_pep440(manifest.get("version"))
+            if version_canon is None or version_canon != manifest_canon:
                 result["detail"] = (
                     f"PKG-INFO version {version!r} != manifest version "
                     f"{manifest.get('version')!r}")
+                findings.append(finding(
+                    "release_version_mismatch", SEV_FAIL, "local_readiness",
+                    ref=sdist_entry["name"],
+                    message=(
+                        f"sdist PKG-INFO version {version!r} does not match "
+                        f"manifest version {manifest.get('version')!r}")))
             elif result["files"] == 0:
                 result["detail"] = "sdist contains no files"
             else:
@@ -476,6 +691,25 @@ def verify_manifest(manifest: dict, dist, published: dict | None = None) -> dict
     findings: list[dict] = []
     dist = Path(dist)
 
+    if isinstance(manifest, dict):
+        for code, message in _validate_manifest_version_and_release(
+                manifest).items():
+            findings.append(finding(
+                code, SEV_FAIL, "local_readiness", message=message))
+        artifacts_pre = manifest.get("artifacts")
+        if isinstance(artifacts_pre, list):
+            for artifact in artifacts_pre:
+                if not isinstance(artifact, dict):
+                    continue
+                if not is_sha256(artifact.get("sha256")):
+                    findings.append(finding(
+                        "invalid_sha_format", SEV_FAIL, "local_readiness",
+                        ref=str(artifact.get("name", "")),
+                        message=(
+                            f"artifact sha256 {artifact.get('sha256')!r} is "
+                            "not a strict 64-character lowercase hex digest "
+                            "(placeholders are rejected)")))
+
     for error in validate_structural(
             manifest, _load_schema(MANIFEST_SCHEMA_FILE)):
         findings.append(finding(
@@ -486,7 +720,8 @@ def verify_manifest(manifest: dict, dist, published: dict | None = None) -> dict
     if structural_fail:
         return {
             "verdict": VERDICT_FAIL,
-            "findings": findings,
+            "findings": sorted(
+                findings, key=lambda f: (f["stage"], f["code"], str(f["ref"]))),
             "sdist_check": {"performed": False, "passed": False,
                             "detail": "manifest schema invalid"},
         }
@@ -570,6 +805,38 @@ def verify_manifest(manifest: dict, dist, published: dict | None = None) -> dict
                     f"{artifact['kind']} bytes differ from approved manifest "
                     f"(approved {str(artifact['sha256'])[:12]}…, found "
                     f"{actual[:12]}…); possible substitution or rebuild")))
+        if isinstance(artifact.get("size"), int) \
+                and path.stat().st_size != artifact["size"]:
+            findings.append(finding(
+                "artifact_size_mismatch", SEV_FAIL, "local_readiness",
+                ref=str(name),
+                message=(
+                    f"{artifact['kind']} size {path.stat().st_size} differs "
+                    f"from approved manifest size {artifact['size']}")))
+
+    # Verify the wheel's own METADATA version against the manifest version.
+    if len(wheel_entries) == 1:
+        wheel_entry = wheel_entries[0]
+        wheel_name = str(wheel_entry.get("name"))
+        if _is_plain_basename(wheel_name):
+            wheel_path = Path(dist) / wheel_name
+            if wheel_path.is_file() and not wheel_path.is_symlink():
+                wheel_version = _version_from_wheel_path(wheel_path)
+                manifest_canon = canonical_pep440(manifest.get("version"))
+                if wheel_version is None:
+                    findings.append(finding(
+                        "wheel_metadata_invalid", SEV_FAIL,
+                        "local_readiness", ref=wheel_name,
+                        message="wheel archive has no .dist-info/METADATA "
+                                "Version field"))
+                elif canonical_pep440(wheel_version) != manifest_canon:
+                    findings.append(finding(
+                        "release_version_mismatch", SEV_FAIL,
+                        "local_readiness", ref=wheel_name,
+                        message=(
+                            f"wheel METADATA version {wheel_version!r} does "
+                            f"not match manifest version "
+                            f"{manifest.get('version')!r}")))
 
     sdist_check = {"performed": False, "passed": False, "detail": ""}
     if len(sdist_entries) == 1:
@@ -595,6 +862,14 @@ def verify_manifest(manifest: dict, dist, published: dict | None = None) -> dict
                     "post_publication", ref=str(artifact.get("name")),
                     message=f"no published hash recorded for "
                             f"{artifact['kind']}"))
+            elif not is_sha256(published_hash):
+                findings.append(finding(
+                    "invalid_sha_format", SEV_FAIL, "post_publication",
+                    ref=str(artifact.get("name")),
+                    message=(
+                        f"published {artifact['kind']} hash "
+                        f"{published_hash!r} is not a strict 64-character "
+                        "lowercase hex digest")))
             elif published_hash != artifact["sha256"]:
                 code = ("substituted_wheel"
                         if artifact["kind"] == "wheel"
@@ -619,6 +894,105 @@ def verify_manifest(manifest: dict, dist, published: dict | None = None) -> dict
 # 2. Dogfooding & qualification evidence validator
 # --------------------------------------------------------------------------
 
+def _evidence_format_findings(plan: dict, observed: dict) -> list[dict]:
+    """Strict hex-format validation independent of structural schema checks."""
+    findings: list[dict] = []
+
+    def bad(ref: str, value, label: str, pattern: str) -> None:
+        findings.append(finding(
+            "invalid_sha_format", SEV_FAIL, "qualification", ref=ref,
+            message=(
+                f"{label} {value!r} is not a strict {pattern}-character "
+                "lowercase hex digest (placeholders are rejected)")))
+
+    if isinstance(plan, dict):
+        commit = plan.get("candidate_commit")
+        if commit is not None and not is_commit_sha(commit):
+            bad("plan.candidate_commit", commit, "plan candidate_commit", "40")
+        approved = plan.get("approved_distribution")
+        if isinstance(approved, dict):
+            for key in ("wheel_sha256", "sdist_sha256"):
+                value = approved.get(key)
+                if value is not None and not is_sha256(value):
+                    bad(f"plan.approved_distribution.{key}", value,
+                        f"plan approved {key}", "64")
+        qualified = plan.get("qualified_wheel_sha256")
+        if qualified is not None and not is_sha256(qualified):
+            bad("plan.qualified_wheel_sha256", qualified,
+                "plan qualified_wheel_sha256", "64")
+        docs = plan.get("frozen_documents")
+        if isinstance(docs, list):
+            for doc in docs:
+                if isinstance(doc, dict) and doc.get("sha256") is not None \
+                        and not is_sha256(doc.get("sha256")):
+                    bad(f"plan.frozen_documents[{doc.get('path')!r}]",
+                        doc.get("sha256"), "frozen document sha256", "64")
+    if isinstance(observed, dict):
+        commit = observed.get("candidate_commit")
+        if commit is not None and not is_commit_sha(commit):
+            bad("observed.candidate_commit", commit,
+                "observed candidate_commit", "40")
+        dist = observed.get("distribution_sha256")
+        if isinstance(dist, dict):
+            for key in ("wheel", "sdist"):
+                value = dist.get(key)
+                if value is not None and not is_sha256(value):
+                    bad(f"observed.distribution_sha256.{key}", value,
+                        f"observed {key} hash", "64")
+        records = observed.get("records")
+        if isinstance(records, list):
+            for record in records:
+                if not isinstance(record, dict):
+                    continue
+                commit = record.get("commit")
+                if commit is not None and not is_commit_sha(commit):
+                    bad(f"record:{record.get('id')}", commit,
+                        "record commit", "40")
+                evidence_sha = record.get("evidence_sha256")
+                if evidence_sha is not None and not is_sha256(evidence_sha):
+                    bad(f"record:{record.get('id')}", evidence_sha,
+                        "record evidence_sha256", "64")
+    return findings
+
+
+def _approval_binding_problems(approval: dict, plan: dict) -> list[tuple[str, str]]:
+    """Return (code, message) pairs for approval identity binding errors."""
+    problems: list[tuple[str, str]] = []
+    if not isinstance(approval, dict):
+        return [("approval_binding_mismatch",
+                 "approval record is not an object")]
+    if approval.get("approve_publication") not in (None, "approve"):
+        problems.append((
+            "approval_binding_mismatch",
+            f"approval decision {approval.get('approve_publication')!r} is "
+            "not 'approve'"))
+    approved = plan.get("approved_distribution")
+    approved = approved if isinstance(approved, dict) else {}
+    expected = {
+        "release": plan.get("release"),
+        "candidate_commit": plan.get("candidate_commit"),
+        "wheel_sha256": approved.get("wheel_sha256"),
+        "sdist_sha256": approved.get("sdist_sha256"),
+    }
+    for field, expected_value in expected.items():
+        if not expected_value:
+            problems.append((
+                "approval_binding_mismatch",
+                f"cannot bind approval: plan has no {field}"))
+            continue
+        actual = approval.get(field)
+        if actual is None:
+            problems.append((
+                "approval_binding_missing",
+                f"approval record does not bind {field}"))
+        elif actual != expected_value:
+            problems.append((
+                "approval_binding_mismatch",
+                f"approval {field} {actual!r} does not match plan "
+                f"{expected_value!r} (stale or replayed approval)"))
+    return problems
+
+
 def validate_evidence(plan: dict, observed: dict, evidence_dir=None,
                       published: dict | None = None,
                       frozen_base=None) -> dict:
@@ -628,6 +1002,7 @@ def validate_evidence(plan: dict, observed: dict, evidence_dir=None,
     INCOMPLETE (unwaived) or tracked EXCEPTION (owner-accepted waiver).
     """
     findings: list[dict] = []
+    findings.extend(_evidence_format_findings(plan, observed))
 
     for error in validate_structural(
             plan, _load_schema(PLAN_SCHEMA_FILE)):
@@ -801,26 +1176,19 @@ def validate_evidence(plan: dict, observed: dict, evidence_dir=None,
                 "hash")))
     qualified = plan.get("qualified_wheel_sha256")
     if qualified and qualified != approved.get("wheel_sha256"):
-        reconciled = any(
-            r.get("kind") == "reconciliation" and r.get("verdict") == VERDICT_PASS
-            for r in records)
-        if reconciled:
-            findings.append(finding(
-                "qualification_reconciliation_required", SEV_INFO,
-                "qualification",
-                message=(
-                    "qualified vs approved wheel hash difference is covered "
-                    "by a sealed reconciliation record")))
-        else:
-            findings.append(finding(
-                "qualification_reconciliation_required", SEV_INCOMPLETE,
-                "qualification",
-                message=(
-                    f"qualified wheel {qualified[:12]}… differs from the "
-                    f"approved wheel "
-                    f"{str(approved.get('wheel_sha256'))[:12]}…; sealed "
-                    f"reconciliation evidence is required. Note: different "
-                    f"hashes alone do not establish a product defect.")))
+        # WP-9319 / RI-06: a candidate-supplied reconciliation record can
+        # never downgrade a qualified/approved wheel-hash mismatch. The only
+        # accepted remedy is fresh qualification against the approved wheel.
+        findings.append(finding(
+            "qualification_reconciliation_required", SEV_FAIL,
+            "qualification",
+            message=(
+                f"qualified wheel {qualified[:12]}… differs from the "
+                f"approved wheel "
+                f"{str(approved.get('wheel_sha256'))[:12]}…; fresh "
+                f"qualification against the approved wheel is required. "
+                f"Note: different hashes alone do not establish a product "
+                f"defect.")))
 
     # --- sealed artifacts (SHA256SUMS integrity) -------------------------------
     sealed = observed.get("sealed_sums") or {}
@@ -955,6 +1323,13 @@ def validate_evidence(plan: dict, observed: dict, evidence_dir=None,
                 "approval_missing", SEV_INCOMPLETE, "approval",
                 message="no owner approval recorded; qualification cannot "
                         "proceed to publication"))
+        else:
+            for code, message in _approval_binding_problems(approval, plan):
+                severity = (SEV_INCOMPLETE
+                            if code == "approval_binding_missing"
+                            else SEV_FAIL)
+                findings.append(finding(
+                    code, severity, "approval", message=message))
 
     # --- post-publication verification ---------------------------------------------
     if published is not None:
@@ -1089,7 +1464,8 @@ def promote_dry_run(manifest: dict, dist, dest, plan: dict, observed: dict,
                      message=f"dist={dist} dest={dest}")])
 
     # 2. Authorization: explicit owner approval required.
-    if (not approval or approval.get("present") is not True
+    if (not isinstance(approval, dict)
+            or approval.get("present") is not True
             or not approval.get("owner")):
         return _refusal_report(
             "unauthorized_publication",
@@ -1105,6 +1481,17 @@ def promote_dry_run(manifest: dict, dist, dest, plan: dict, observed: dict,
             "promotion refused: frozen plan and observed evidence required",
             [finding("incomplete_plan", SEV_FAIL, "qualification",
                      message="plan/observed evidence not supplied")])
+
+    # 3a. Approval identity binding: release + commit + approved hashes.
+    approval_problems = _approval_binding_problems(approval, plan)
+    if approval_problems:
+        return _refusal_report(
+            "unauthorized_publication",
+            "publication refused before any write: approval record is not "
+            "bound to this release, commit and approved distribution hashes",
+            [finding(code, SEV_FAIL, "approval", message=message)
+             for code, message in approval_problems])
+
     evidence_report = validate_evidence(plan, observed,
                                         evidence_dir=evidence_dir,
                                         frozen_base=frozen_base)
@@ -1132,6 +1519,12 @@ def promote_dry_run(manifest: dict, dist, dest, plan: dict, observed: dict,
                 f"{str(manifest.get('commit'))[:12]}… differs from the "
                 f"planned candidate commit "
                 f"{str(plan.get('candidate_commit'))[:12]}…")))
+    if plan.get("release") and manifest.get("release") != plan.get("release"):
+        binding_findings.append(finding(
+            "manifest_plan_release_mismatch", SEV_FAIL, "qualification",
+            message=(
+                f"manifest release {manifest.get('release')!r} differs from "
+                f"planned release {plan.get('release')!r}")))
     if (manifest_wheel is None
             or manifest_wheel.get("sha256") != approved.get("wheel_sha256")):
         binding_findings.append(finding(
@@ -1352,7 +1745,7 @@ def _print_findings(findings: list[dict]) -> None:
 def _cmd_manifest_record(args) -> int:
     manifest = build_manifest(
         args.dist, args.commit, repo=args.repo, storage_uri=args.storage_uri,
-        release=args.release)
+        release=args.release, immutable=bool(args.immutable))
     out = Path(args.out) if args.out else Path(args.dist) / "artifact-manifest.json"
     out.write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n",
@@ -1450,6 +1843,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_record.add_argument("--repo", default=None)
     p_record.add_argument("--release", default=None)
     p_record.add_argument("--storage-uri", default=None)
+    p_record.add_argument(
+        "--immutable", action="store_true",
+        help="explicitly attest that the recorded bundle storage identity is "
+             "immutable (required for promotion; never assumed)")
     p_record.add_argument("--out", default=None)
     p_record.set_defaults(func=_cmd_manifest_record)
 

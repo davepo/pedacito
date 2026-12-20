@@ -67,6 +67,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -176,6 +177,47 @@ EXPECTED_WORKFLOW_INVENTORY: dict[str, Any] = {
                 "Install the wheel into an isolated target",
                 "Smoke-test `pdc how` and the installed docs corpus",
             ],
+        },
+    },
+    "additional_workflows": {
+        ".github/workflows/release.yml": {
+            "enforce_release_invariants": True,
+            "jobs": {
+                "build": {
+                    "steps": [
+                        "Checkout tagged commit",
+                        "Set up Python",
+                        "Validate tag and version contract",
+                        "Install build tooling",
+                        "Build sdist and wheel once",
+                        "Validate wheel assets",
+                        "Generate CycloneDX SBOM from isolated wheel venv",
+                        "Publish build provenance (SLSA attestation)",
+                        "Sign artifacts with Sigstore",
+                        "Record release artifact integrity manifest",
+                        "Verify manifest bytes and independent sdist",
+                        "Upload verified release bundle",
+                    ],
+                },
+                "publish": {
+                    "steps": [
+                        "Checkout trusted validator from main",
+                        "Set up Python",
+                        "Validate dispatch inputs and approval gate",
+                        "Resolve tag commit and verify expected commit",
+                        "Verify required ci.yml succeeded on exact commit",
+                        "Verify explicit build run provenance",
+                        "Download verified prebuilt bundle (no rebuild)",
+                        "Verify manifest binding to tag commit and version",
+                        "Verify owner-approved expected digests",
+                        "Re-verify exact bytes against approved manifest",
+                        "Stage clean PyPI distributions (promotion only, no edits)",
+                        "Refuse to overwrite an existing GitHub Release",
+                        "Publish to PyPI (approved distributions only, no skip-existing)",
+                        "Create GitHub Release (same verified bytes, manifest-listed only)",
+                    ],
+                },
+            },
         },
     },
 }
@@ -1718,6 +1760,72 @@ def _drift_detail(drift: Mapping[str, Any]) -> str:
     return "; ".join(parts) or "unspecified drift"
 
 
+_RELEASE_TAG_RE = re.compile(
+    r"v[0-9]+(?:\.[0-9]+)+(?:(?:a|b|rc)[0-9]+)?"
+    r"(?:\.post[0-9]+)?(?:\.dev[0-9]+)?(?:\+[a-z0-9.]+)?")
+
+
+def validate_tag_version(snapshot: str | Path, tag: str) -> list[str]:
+    """Validate a release tag against pyproject/__init__/CHANGELOG.
+
+    Minimal fixture tags (e.g. v1 on a repo with none of the version files)
+    are ignored; any repo carrying a version contract must match exactly.
+    """
+    snapshot = Path(snapshot)
+    if not (isinstance(tag, str) and tag.startswith("v") and len(tag) > 1):
+        return []
+    pyproject_path = snapshot / "pyproject.toml"
+    init_path = snapshot / "pedacito" / "__init__.py"
+    changelog_path = snapshot / "CHANGELOG.md"
+    version = None
+    if pyproject_path.is_file():
+        try:
+            data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        except (tomllib.TOMLDecodeError, OSError):
+            data = {}
+        raw_version = data.get("project", {}).get("version") \
+            if isinstance(data, dict) else None
+        version = raw_version if isinstance(raw_version, str) else None
+    init_version = None
+    if init_path.is_file():
+        text = init_path.read_text(encoding="utf-8", errors="replace")
+        match = re.search(
+            r"(?m)^__version__\s*=\s*['\"]([^'\"]+)['\"]", text)
+        init_version = match.group(1) if match else None
+    has_changelog = changelog_path.is_file()
+    if version is None and init_version is None and not has_changelog:
+        return []
+    errors: list[str] = []
+    if not _RELEASE_TAG_RE.fullmatch(tag):
+        errors.append(
+            f"tag {tag!r} is not a canonical PEP 440 release tag")
+    if version is None:
+        errors.append("pyproject.toml has no [project] version")
+    if init_version is None:
+        errors.append("pedacito/__init__.py has no __version__")
+    if version and init_version and version != init_version:
+        errors.append(
+            f"pyproject.toml version {version!r} != pedacito/__init__.py "
+            f"__version__ {init_version!r}")
+    effective = version or init_version
+    if effective:
+        if tag != f"v{effective}":
+            errors.append(
+                f"tag {tag!r} does not equal v{effective} "
+                f"(pyproject/__init__ version)")
+        if not has_changelog:
+            errors.append("CHANGELOG.md is missing")
+        else:
+            changelog = changelog_path.read_text(
+                encoding="utf-8", errors="replace")
+            if not re.search(
+                    rf"^##\s+v?{re.escape(effective)}(?:\s|$)",
+                    changelog, re.MULTILINE):
+                errors.append(
+                    f"CHANGELOG.md has no '## v{effective}' heading")
+    return errors
+
+
 def check_one_ref(repo: Path, ref: RefUpdate, options: CheckOptions,
                   *, workdir: Path, cache: CacheStore | None,
                   probe: IsolationProbe) -> dict[str, Any]:
@@ -1783,6 +1891,23 @@ def check_one_ref(repo: Path, ref: RefUpdate, options: CheckOptions,
                   "workflow drifted from the reviewed inventory: "
                   + _drift_detail(static["drift"]),
                   repro="python scripts/pre_push_check.py inventory")
+        if ref.is_tag:
+            tag_name = ref.local_ref.removeprefix("refs/tags/")
+            tag_errors = validate_tag_version(snapshot, tag_name)
+            result["tag_version"] = {
+                "tag": tag_name,
+                "ok": not tag_errors,
+                "errors": tag_errors,
+            }
+            if tag_errors:
+                block(
+                    "release-tag-mismatch",
+                    f"{ref.local_ref}: tag/version contract failed: "
+                    + "; ".join(tag_errors),
+                    repro=(
+                        f"git show {ref.local_sha}:pyproject.toml && "
+                        f"git show {ref.local_sha}:pedacito/__init__.py && "
+                        f"git show {ref.local_sha}:CHANGELOG.md"))
         if result["verdict"] == "block":
             return result
 
@@ -2053,6 +2178,60 @@ def detect_workflow_drift(root: str | Path,
         gaps = [v for v in expected_versions if v not in observed]
         if gaps:
             report["matrix_gaps"] = gaps
+    if workflow_rel == ci_preflight.RELEASE_WORKFLOW:
+        report["errors"].extend(ci_preflight.validate_release_workflow_data(
+            data, rel=workflow_rel))
+
+    # Additional reviewed workflows (release.yml): job/step drift plus the
+    # release-specific integrity invariants.
+    additional = inventory.get("additional_workflows") or {}
+    for rel, expected in additional.items():
+        path = root / rel
+        if not path.is_file():
+            report["errors"].append(f"{rel}: missing")
+            continue
+        try:
+            data = ci_preflight.load_workflow(path)
+        except ci_preflight.WorkflowError as exc:
+            report["errors"].append(f"{rel}: {exc}")
+            continue
+        jobs = data.get("jobs") or {}
+        expected_jobs = expected.get("jobs") or {}
+        for job in sorted(set(expected_jobs) - set(jobs)):
+            report["missing_jobs"].append(job)
+        for job in sorted(set(jobs) - set(expected_jobs)):
+            report["extra_jobs"].append(job)
+        for job, job_expected in expected_jobs.items():
+            if job not in jobs:
+                continue
+            observed_steps = [
+                step.get("name") for step in jobs[job].get("steps", [])
+                if isinstance(step, dict) and step.get("name")
+            ]
+            missing = [name for name in job_expected.get("steps", [])
+                       if name not in observed_steps]
+            if missing:
+                report["missing_steps"][job] = missing
+                report["missing_steps_flat"].extend(
+                    f"{job}:{name}" for name in missing)
+            expected_ignored = set(job_expected.get("ignored_steps", []))
+            for step in jobs[job].get("steps", []):
+                if not isinstance(step, dict):
+                    continue
+                name = step.get("name")
+                qualified = f"{job}:{name}"
+                if name in expected_ignored or qualified in expected_ignored:
+                    continue
+                if step.get("continue-on-error"):
+                    report["ignored_steps"].append(qualified)
+                condition = str(step.get("if", "")).strip().lower()
+                if condition == "false":
+                    report["disabled_steps"].append(qualified)
+        if expected.get("enforce_release_invariants", True):
+            inv_errors = ci_preflight.validate_release_workflow_data(
+                data, rel=rel)
+            report["errors"].extend(inv_errors)
+
     report["ok"] = not (report["missing_jobs"] or report["extra_jobs"]
                         or report["missing_steps_flat"] or report["ignored_steps"]
                         or report["disabled_steps"] or report["matrix_gaps"]
@@ -2108,6 +2287,24 @@ RELEASE_REHEARSAL_ITEMS: list[dict[str, Any]] = [
     {"id": "twine-check", "kind": "sandbox", "required": True,
      "prereq": "twine",
      "argv": [sys.executable, "-m", "twine", "check", "dist/*"]},
+    {"id": "wheel-assets", "kind": "sandbox", "required": True,
+     "prereq": (),
+     "argv": [sys.executable, "scripts/ci_preflight.py", "wheel",
+              "--dist", "dist"]},
+    {"id": "manifest-verify", "kind": "sandbox", "required": True,
+     "prereq": (),
+     "argv": [sys.executable, "scripts/evidence_validator.py", "manifest",
+              "verify", "--manifest", "dist/artifact-manifest.json",
+              "--dist", "dist"],
+     "record_argv": [sys.executable, "scripts/evidence_validator.py",
+                     "manifest", "record", "--dist", "dist", "--repo", ".",
+                     "--immutable", "--out", "dist/artifact-manifest.json"]},
+    {"id": "release-hygiene", "kind": "sandbox", "required": True,
+     "prereq": "pytest",
+     "argv": [sys.executable, "-m", "pytest", "-q",
+              "tests/test_release_hygiene.py",
+              "tests/test_v080_release_hygiene.py",
+              "tests/test_release_integrity_workflow.py"]},
     {"id": "wheel-smoke-isolated", "kind": "sandbox", "required": True,
      "prereq": "pip"},
     {"id": "full-pytest-final-gate", "kind": "deferred", "required": False,
@@ -2252,6 +2449,10 @@ def run_rehearsal(plan: Mapping[str, Any], root: str | Path,
                     outcome = _run_compatibility_probes(snapshot, probe,
                                                         options, workdir,
                                                         hide_paths=(root,))
+                elif item["id"] == "manifest-verify":
+                    outcome = _run_manifest_verify(
+                        snapshot, workdir, probe, options,
+                        merge_sha=merge_sha, hide_paths=(root,))
                 elif item["id"] == "wheel-smoke-isolated":
                     outcome = _run_wheel_smoke(snapshot, workdir, probe, options,
                                                hide_paths=(root,))
@@ -2292,6 +2493,45 @@ def _expand_argv(argv: Sequence[str], snapshot: Path) -> list[str]:
         else:
             expanded.append(arg)
     return expanded
+
+
+def _run_manifest_verify(snapshot: Path, workdir: Path,
+                         probe: IsolationProbe, options: CheckOptions,
+                         *, merge_sha: str | None = None,
+                         hide_paths: Sequence[str | Path] = ()
+                         ) -> dict[str, Any]:
+    """Record the once-built dist manifest and verify exact bytes +
+    independent sdist validation inside the rehearsal sandbox."""
+    commit = merge_sha
+    if not commit or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        proc = git(snapshot, "rev-parse", "HEAD")
+        commit = proc.stdout.strip() if proc.returncode == 0 else ""
+    if not re.fullmatch(r"[0-9a-f]{40}", commit or ""):
+        return {"ok": False, "detail": "no 40-hex commit available for manifest"}
+    env = scrubbed_env(workdir / "sandbox-env")
+    env["PYTHONPATH"] = str(snapshot)
+    record_argv = [
+        sys.executable, "scripts/evidence_validator.py", "manifest", "record",
+        "--dist", "dist", "--repo", ".", "--commit", commit, "--immutable",
+        "--out", "dist/artifact-manifest.json",
+    ]
+    record = run_isolated(
+        record_argv, snapshot, workdir=workdir,
+        timeout_s=options.timeout_s, env=env, probe=probe,
+        hide_paths=hide_paths, allow_nonempty_sandbox=True)
+    if not record.get("ok"):
+        record["id_detail"] = "manifest record failed"
+        return record
+    verify_argv = [
+        sys.executable, "scripts/evidence_validator.py", "manifest", "verify",
+        "--manifest", "dist/artifact-manifest.json", "--dist", "dist",
+    ]
+    verify = run_isolated(
+        verify_argv, snapshot, workdir=workdir,
+        timeout_s=options.timeout_s, env=env, probe=probe,
+        hide_paths=hide_paths, allow_nonempty_sandbox=True)
+    verify["record_ok"] = True
+    return verify
 
 
 def _run_wheel_smoke(snapshot: Path, workdir: Path, probe: IsolationProbe,

@@ -86,7 +86,8 @@ implicitly), and distinguishes the direct push diff from a PR merge-base diff:
 * **New branch/tag** — the diff is taken against a verified integration base
   (remote-tracking `HEAD`/`main`/`master`, local `main`/`master`, or
   `--integration-base`). Without one, the push is blocked with recovery
-  guidance.
+  guidance. Release tags (`v*` with a version contract) are also checked
+  against `pyproject.toml`, `pedacito/__init__.py` and `CHANGELOG.md`.
 * **Missing or shallow history** — blocked with `git fetch` guidance; the
   engine never guesses.
 
@@ -121,8 +122,15 @@ python scripts/pre_push_check.py inventory
 
 It reports deleted jobs, unexpected jobs, missing or renamed steps, newly
 ignored steps (`continue-on-error`), disabled steps (`if: false`) and
-python-version matrix gaps. A drift verdict blocks the push until the
-inventory is reconciled by the owner.
+python-version matrix gaps for both `ci.yml` and `release.yml`. For
+`release.yml` it also enforces the release-integrity invariants: tag pushes
+never publish; publish requires `workflow_dispatch`,
+`approve_publication == 'approve'` and the `release-publication` environment;
+external commit/digest verification and `evidence_validator.py manifest
+verify` are present; `--clobber`, `skip-existing: true` and mutable action
+branch refs are forbidden; and artifact upload/download actions meet the
+minimum majors. A drift verdict blocks the push until the inventory is
+reconciled by the owner.
 
 ## Opt-in hook setup (owner, per repository)
 
@@ -157,18 +165,22 @@ python scripts/pre_push_check.py rehearse --merge-sha <merge-sha>
 
 The plan covers full-tree Ruff, workflow and shard validation, drift
 detection, full quality gates with CI settings, compatibility probes on
-available supported interpreters, a clean distribution build, `twine check`
-and an isolated wheel smoke outside the checkout. A missing required local
-prerequisite **blocks** the rehearsal and lists what is missing; the full
-`python -m pytest` suite stays reserved for the final release gate (matching
-final-gate evidence is reused, not rerun per package). Genuinely remote-only
-checks — the GitHub matrix on the pushed SHA and `pip-audit` (network, needs
-authorization) — are listed as pending, never converted into passes.
-Dependency-audit freshness and native runner gaps are recorded separately.
+available supported interpreters, a clean distribution build, `twine check`,
+`wheel-assets` (`ci_preflight.py wheel --dist dist`), `manifest-verify`
+(manifest record + verify with independent sdist validation),
+`release-hygiene` tests and an isolated wheel smoke outside the checkout. A
+missing required local prerequisite **blocks** the rehearsal and lists what
+is missing; the full `python -m pytest` suite stays reserved for the final
+release gate (matching final-gate evidence is reused, not rerun per package).
+Genuinely remote-only checks — the GitHub matrix on the pushed SHA and
+`pip-audit` (network, needs authorization) — are listed as pending, never
+converted into passes. Dependency-audit freshness and native runner gaps are
+recorded separately.
 
 Release order: land work on the release branch → rehearse the intended merge
 → push `main` only with rehearsal evidence → wait for the full CI matrix on
-that SHA → tag → build → publish (see [RELEASE.md](../RELEASE.md)).
+that SHA → tag → single build/manifest verification of the prebuilt bundle →
+manual approval-gated exact-byte promotion (see [RELEASE.md](../RELEASE.md)).
 
 ## Troubleshooting
 

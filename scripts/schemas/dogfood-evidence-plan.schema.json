@@ -15,8 +15,13 @@
   ],
   "properties": {
     "schema": { "type": "string", "const": "pedacito/dogfood-evidence-plan/v1" },
-    "release": { "type": "string" },
-    "candidate_commit": { "type": "string" },
+    "release": { "type": "string", "minLength": 2 },
+    "candidate_commit": {
+      "type": "string",
+      "minLength": 40,
+      "maxLength": 40,
+      "pattern": "^[0-9a-f]{40}$"
+    },
     "frozen_documents": {
       "type": "array",
       "items": {
@@ -24,7 +29,12 @@
         "required": ["path", "sha256"],
         "properties": {
           "path": { "type": "string" },
-          "sha256": { "type": "string" },
+          "sha256": {
+            "type": "string",
+            "minLength": 64,
+            "maxLength": 64,
+            "pattern": "^[0-9a-f]{64}$"
+          },
           "role": { "type": "string" }
         }
       }
@@ -37,13 +47,26 @@
       "type": "object",
       "required": ["wheel_sha256", "sdist_sha256"],
       "properties": {
-        "wheel_sha256": { "type": "string" },
-        "sdist_sha256": { "type": "string" }
+        "wheel_sha256": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "sdist_sha256": {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        }
       }
     },
     "qualified_wheel_sha256": {
       "type": "string",
-      "description": "Wheel actually qualified; if it differs from the approved wheel, sealed reconciliation evidence is required. Different hashes alone do not establish a product defect."
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Wheel actually qualified. Must equal approved_distribution.wheel_sha256; any difference fails closed and requires fresh qualification against the approved wheel. Different hashes alone do not establish a product defect."
     },
     "required_stages": {
       "type": "array",
