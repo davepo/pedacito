@@ -5,16 +5,18 @@
 Estado: **implementación + ventanas acotadas de calibración de desarrollo
 ejecutadas + WP-9309 REPAIR 2 (hallazgos de diagnóstico D01–D16), REPAIR 3
 (hallazgos de revisión independiente R2-F01–R2-F07), el seguimiento posterior
-a REPAIR 3 (R3-F01–R3-F03) y la actualización consumidora del registro de
-acciones de WP-9309 para la telemetría de acciones de producto de WP-9630
-aplicados; la matriz
+a REPAIR 3 (R3-F01–R3-F03), la actualización consumidora del registro de
+acciones de WP-9309 para la telemetría de acciones de producto de WP-9630 y la
+reparación offline de bench de G6c-prep (sonda `--version` del comparador +
+residuales de la puerta final + política de proveedores de la configuración
+aislada) aplicados; la matriz
 completa NO se ha ejecutado y G6c completo sigue explícitamente BLOCKED — una
 reparación offline no puede certificar la cualificación.** Este documento
 describe el ejecutor de benchmark local, su protocolo congelado y cómo leer su
 evidencia. **No se reclama aquí ninguna medición de benchmark completa.** El
 ejecutor está implementado y validado sin conexión (preflight, freeze, verify,
-report y **168** pruebas unitarias offline del ejecutor; **302** en la suite
-dirigida de nueve archivos de la §6 del plan = 134 del repo + 168 del ejecutor).
+report y **173** pruebas unitarias offline del ejecutor; **307** en la suite
+dirigida de nueve archivos de la §6 del plan = 134 del repo + 173 del ejecutor).
 Se ejecutaron ventanas acotadas de calibración de desarrollo en los commits de
 calibración de desarrollo (§9 Historial de ejecuciones); la matriz completa
 (núcleo 2,208 celdas; mínimo final 2,928 con un comparador externo verificado;
@@ -23,7 +25,7 @@ que produzca una ejecución acotada o futura debe provenir de recibos en crudo,
 nunca de este documento.
 
 Paquete de trabajo: WP-9309 · Puerta: G6c · Ejecutor: `bench/wp9309/run.py`
-(versión `wp9309-g6c-4`) · Rama: `wp-9309-r2` en el commit base `02686081`
+(versión `wp9309-g6c-5`) · Rama: `wp-9309-r2` en el commit base `02686081`
 (v0.9.6-dev), con las correcciones WP-9309 REPAIR 1 (F01–F10), REPAIR 2
 (D01–D16), REPAIR 3 (R2-F01–R2-F07) y el seguimiento posterior a REPAIR 3
 (R3-F01–R3-F03). La cabeza aceptada pre-reparación fue
@@ -503,7 +505,10 @@ Reglas impuestas por el ejecutor y afirmadas por pruebas:
   desconocidas rechazadas, resoluciones contradictorias rechazadas, **nunca
   auto-aprobada**); una raíz pendiente se verifica **solo** con tal evidencia.
   Sin ella, pendiente sigue pendiente y las métricas LH7 verificadas siguen
-  bloqueadas (WP9309-D16);
+  bloqueadas (WP9309-D16). La puerta de congelación final registra esto como un
+  **residual no bloqueante** (`gate['residuals']`): la revisión ocurre después
+  de los intentos medidos, así que nunca bloquea la congelación final y nunca
+  gana una pasada de verificación por sí sola (§7).
 - los recibos se **validan (hash, run id, identidad del manifiesto, celda de
   programación, artefacto del brazo, digestes de tarea) antes de puntuar**; los
   recibos corruptos/de otra ejecución/de brazo incorrecto/mixtos se ponen en
@@ -540,7 +545,15 @@ fingido:
   final** (WP9309-D16): un preflight aprobado nunca certifica la cualificación.
   La fase final emite BLOCKED/FAIL ante una wheel candidate/pesos faltantes, una
   base/comparador no verificados, fallo de imposición de bwrap o evidencia
-  obligatoria faltante. Evidencia faltante/insuficiente: el candidate es una
+  obligatoria faltante. Con esas entradas reales completas la puerta final puede
+  dar PASS: la brecha de precisión de primera acción útil y la revisión de
+  intención humana de LH7 pendiente son **residuales no bloqueantes** de la
+  puerta (`gate['residuals']`, `final_qualification` del preflight,
+  `final_gate_residuals` del inventario de congelación), rastreados por fila/
+  scorecard y por `report --human-review` después de los intentos medidos — un
+  PASS de congelación nunca reclama métricas LH7 verificadas ni precisión
+  exacta de primera acción útil en toda la matriz (reparación offline de bench
+  de G6c-prep). Evidencia faltante/insuficiente: el candidate es una
   **instalación editable de código fuente de calibración de desarrollo** (no la
   distribución exacta de wheel congelada G6b/WP-9628); se ejecutaron **0
   observaciones holdout de LH7**; el **candidate final congelado**, la **cohort
@@ -567,9 +580,17 @@ fingido:
   proveedor/modelo loopback exacto, proveedores externos deshabilitados,
   presupuestos/timeouts y el contrato del wrapper
   (`bench/wp9309/opencode_adapter.py`) deben verificar todo antes de programar el
-  brazo (WP9309-D04/D06). **Aún no se ha suministrado ningún perfil autorizado
-  por el propietario**, de modo que el comparador sigue sin probar; un perfil de
-  solo declaración se rechaza, nunca READY. No se usa ningún retroceso alojado.
+  brazo (WP9309-D04/D06). **Reparación de G6c-prep:** la sonda `--version`
+  usaba forzado el no escribible `HOME=/nonexistent-wp9309`, de modo que el
+  CLI real de OpenCode v2.5.1 — que crea `$HOME/.local/share/opencode/log` al
+  arrancar — fallaba con PermissionDenied y un perfil real nunca podía
+  validarse; la sonda ahora se ejecuta contra un árbol HOME/XDG desechable
+  escribible recién creado con un entorno mínimo sanitizado (timeout, sin red,
+  limpieza) y sigue fallando cerrado ante un binario ausente/no ejecutable/con
+  timeout. **Aún no se ha suministrado ningún perfil autorizado por el
+  propietario a la evidencia de este repo**, de modo que el comparador sigue
+  sin probar; un perfil de solo declaración se rechaza, nunca READY. No se usa
+  ningún retroceso alojado.
 - **Development vs wheel final:** las mediciones en los commits de calibración
   de desarrollo se etiquetan **calibración de desarrollo**. El candidate en el
   venv actual es una **instalación editable desde el árbol de fuentes del
@@ -597,8 +618,13 @@ fingido:
   (`first_useful_action` exacta/acotada, §5), pero el brazo comparador aún
   requiere marcas de tiempo del adaptador y la ruta de bench de LH7 sigue
   marcada como aproximada, de modo que el objetivo aún no es medible en toda la
-  matriz. La cualificación final sigue BLOCKED mientras la métrica obligatoria no
-  esté disponible en todas partes.
+  matriz. Esta brecha de precisión se registra como un **residual no
+  bloqueante** de la puerta final (`gate['residuals']`, `final_qualification`
+  del preflight, inventario de congelación) y se rastrea por fila/scorecard
+  como una mezcla exacta/acotada/aproximada/no observada; nunca bloquea la
+  congelación final y nunca se reclama como resuelta — G6c completo aún requiere
+  que la matriz se ejecute de verdad y que la métrica obligatoria se mida antes
+  de juzgar el objetivo.
 
 ### Huecos de código de producto (reportados por separado; no editados aquí)
 
@@ -629,12 +655,24 @@ entradas externas, no el código de producto:
    holdout de LH7 que controla es separada y sigue fallando cerrado en la fase
    final cuando no está probada (nunca calificación sin sandbox).
 
-Con los dos huecos de código de producto resueltos, G6c completo sigue
-explícitamente **BLOCKED** por las verdaderas entradas externas — la wheel/pesos
-finales congelados, un brazo comparador externo verificado (y sus marcas de
-tiempo del adaptador), la revisión de intención humana de LH7, la prueba de
-imposición de bwrap propia del bench y la matriz sin ejecutar. Una reparación de
-bench offline no puede certificarlas, y este documento no autocertifica nada.
+Con los dos huecos de código de producto resueltos, la puerta final falla
+cerrada ante las verdaderas entradas externas — la wheel/pesos finales y los
+metadatos del servidor congelados, un brazo comparador externo verificado,
+entornos de base verificados y la prueba de imposición de bwrap propia del bench
+— y G6c completo sigue explícitamente **BLOCKED** hasta que la matriz se
+ejecute de verdad con esa evidencia. Los dos elementos posteriores a la
+ejecución — la precisión de primera acción útil para filas sin telemetría de
+producto (brazos comparadores, la ruta de bench de LH7) y la revisión de
+intención humana de LH7 — son **residuales no bloqueantes** de la puerta final
+(`gate['residuals']`, `final_qualification` del preflight,
+`final_gate_residuals` del inventario de congelación): se rastreados por
+fila/scorecard y se resuelven después de los intentos medidos (evidencia
+independiente de `report --human-review`), nunca debilitando esas marcas, y
+mantienen bloqueadas las métricas LH7 verificadas y las afirmaciones de
+precisión en toda la matriz hasta que exista evidencia real (reparación
+offline de bench de G6c-prep — bloquearlas hacía imposible circularmente la
+congelación final). Una reparación de bench offline no puede certificarlas, y
+este documento no autocertifica nada.
 
 ---
 
@@ -752,3 +790,38 @@ fallo, nunca una división en caracteres) y valida que `epoch_lower`/
 `source: "product-action-log"`. Se añadieron once pruebas de regresión (168
 ejecutor / 302 dirigidas). Sigue una re-verificación independiente; nada aquí es
 autocertificación.
+
+Dos bloqueadores demostrados durante la preparación offline de G6c
+(`reference/v096-runs/run-001/bench/g6c-prep/`) fueron corregidos por esta
+reparación (ejecutor `wp9309-g6c-5`): **(A)**
+`opencode_adapter.probe_binary_version()` forzaba el no escribible
+`HOME=/nonexistent-wp9309`, de modo que el CLI real de OpenCode v2.5.1 — que
+crea `$HOME/.local/share/opencode/log` al arrancar — fallaba con
+PermissionDenied, `validate_profile` rechazaba el perfil real y el brazo
+comparador externo nunca podía programarse; la sonda ahora se ejecuta contra un
+árbol HOME/XDG desechable escribible recién creado con un entorno mínimo
+sanitizado (timeout, sin red, limpieza) y sigue fallando cerrado ante un
+binario ausente/no ejecutable/con timeout. **(B)** `final_readiness_gate()`
+listaba incondicionalmente la brecha de precisión de primera acción útil y la
+revisión de intención humana de LH7 pendiente como entradas bloqueantes
+faltantes — ambos son elementos posteriores a la ejecución (mezcla de precisión
+por fila/scorecard; evidencia independiente de `report --human-review` después
+de los intentos medidos), de modo que bloquear con ellos hacía imposible
+circularmente la congelación del candidate final; ahora se devuelven como
+residuales no bloqueantes explícitos (`gate['residuals']`,
+`final_qualification` del preflight, `final_gate_residuals` del inventario de
+congelación), mientras la puerta sigue fallando cerrada ante las entradas reales
+(identidad de la wheel candidate, pesos hasheados, metadatos del servidor,
+entornos de base verificados, comparador verificado, prueba de bwrap). Una
+sonda posterior offline con el CLI real contra un servidor loopback falso
+determinista también corrigió la configuración aislada generada: emitía TANTO
+`enabled_providers=[proveedor]` COMO `disabled_providers=["*"]`, que el
+OpenCode v2.5.1 real rechazaba con `Model unavailable` / `provider.no-route`;
+ahora se omite `disabled_providers` — los proveedores externos siguen
+deshabilitados solo vía `enabled_providers`, que v2.5.1 resuelve como denegar
+`*` y luego permitir el proveedor — y una ejecución real `--standalone` contra
+el servidor falso funciona (2 turnos -> 2 solicitudes, fila capturada). Se
+añadieron cinco pruebas de regresión en total (173 ejecutor / 307 dirigidas).
+No se ejecutó ningún benchmark en vivo ni se cargó ningún modelo; G6c completo
+sigue **BLOCKED** hasta que exista la evidencia real. Sigue una revisión
+crítica independiente; nada aquí es autocertificación.

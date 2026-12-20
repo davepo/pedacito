@@ -4,15 +4,17 @@
 
 Status: **implementation + bounded development-calibration windows run +
 WP-9309 REPAIR 2 (readiness findings D01–D16), REPAIR 3 (independent review
-findings R2-F01–R2-F07), the post-REPAIR-3 follow-up (R3-F01–R3-F03) and the
+findings R2-F01–R2-F07), the post-REPAIR-3 follow-up (R3-F01–R3-F03), the
 WP-9309 action-log consumer update for the WP-9630 product action telemetry
-applied; the full matrix has NOT run and full G6c
+and the G6c-prep offline bench repair (comparator `--version` probe +
+final-gate residuals + isolated-config provider policy) applied; the full
+matrix has NOT run and full G6c
 remains explicitly BLOCKED — an offline repair cannot certify qualification.**
 This document describes the local benchmark runner, its frozen protocol, and how
 to read its evidence. **No complete benchmark measurement is claimed here.** The
 runner is implemented and validated offline (preflight, freeze, verify, report
-and **168** offline runner unit tests; **302** across the plan §6 nine-file
-targeted suite = 134 repo + 168 runner). Bounded development-calibration windows
+and **173** offline runner unit tests; **307** across the plan §6 nine-file
+targeted suite = 134 repo + 173 runner). Bounded development-calibration windows
 were run at development-calibration commits (§9 Run History); the full matrix
 (core 2,208 cells; final minimum 2,928 with one verified external comparator;
 optional 3,648 with the published v0.9.5 baseline) has **not** been run. Every
@@ -20,7 +22,7 @@ number a bounded or future run produces must come from raw receipts, never from
 this document.
 
 Work package: WP-9309 · Gate: G6c · Runner: `bench/wp9309/run.py` (version
-`wp9309-g6c-4`) · Branch: `wp-9309-r2` @ base commit
+`wp9309-g6c-5`) · Branch: `wp-9309-r2` @ base commit
 `02686081` (v0.9.6-dev), carrying the WP-9309 REPAIR 1 (F01–F10), REPAIR 2
 (D01–D16), REPAIR 3 (R2-F01–R2-F07) and the post-REPAIR-3 follow-up
 (R3-F01–R3-F03) fixes. The accepted pre-repair head was
@@ -452,7 +454,10 @@ Rules enforced by the runner and asserted by tests:
   unknown cells rejected, conflicting resolutions rejected, **never
   auto-passed**); a pending root becomes verified **only** with such evidence.
   Without it, pending stays pending and the verified LH7 metrics stay blocked
-  (WP9309-D16);
+  (WP9309-D16). The final freeze gate carries this as a **non-blocking
+  residual** (`gate['residuals']`): the review happens after the measured
+  attempts, so it never blocks the final freeze and never earns a
+  verification pass by itself (§7).
 - receipts are **validated (hash, run id, manifest identity, schedule cell,
   arm artifact, task digests) before scoring**; corrupt/cross-run/wrong-arm/
   mixed-arm receipts are quarantined and excluded, and the exclusion count,
@@ -484,7 +489,14 @@ unexecuted and are recorded as such, never faked:
   (WP9309-D16): a passing preflight never certifies qualification. The final
   phase emits BLOCKED/FAIL for a missing candidate wheel/weights, an
   unverified baseline/comparator, bwrap enforcement failure or missing
-  mandatory evidence. Missing/insufficient evidence: the candidate is a
+  mandatory evidence. With those real inputs complete the final gate can
+  PASS: the first-useful precision gap and the pending LH7 human-intent
+  review are **non-blocking residuals** of the gate (`gate['residuals']`,
+  preflight `final_qualification`, freeze inventory `final_gate_residuals`),
+  tracked per row/scorecard and by `report --human-review` after the measured
+  attempts — a freeze PASS never claims verified LH7 metrics or exact
+  full-matrix first-useful precision (WP-9309 G6c-prep repair). Missing/
+  insufficient evidence: the candidate is a
   **development-calibration editable repo-source install** (not the exact
   G6b/WP-9628 frozen wheel distribution); **0 LH7 held-out observations** were
   executed; the **final frozen candidate**, **R13 human cohort**, **larger
@@ -508,9 +520,16 @@ unexecuted and are recorded as such, never faked:
   path/SHA-256/version, isolated dirs, exact loopback provider/model, disabled
   external providers, budgets/timeouts and the wrapper contract
   (`bench/wp9309/opencode_adapter.py`) must all verify before the arm is
-  scheduled (WP9309-D04/D06). **No owner-authorized profile has been supplied
-  yet**, so the comparator remains unproven; a declaration-only profile is
-  rejected, never READY. No hosted fallback is used.
+  scheduled (WP9309-D04/D06). **G6c-prep repair:** the `--version` probe used
+  to force the unwritable `HOME=/nonexistent-wp9309`, so the real OpenCode
+  v2.5.1 CLI — which creates `$HOME/.local/share/opencode/log` at startup —
+  failed with PermissionDenied and a real profile could never validate; the
+  probe now runs against a fresh disposable writable HOME/XDG tree with a
+  minimal sanitized env (timeout, no network, cleanup) and still fails closed
+  on a missing/non-executable/timed-out binary. **No owner-authorized profile
+  has been supplied to this repo's evidence yet**, so the comparator remains
+  unproven; a declaration-only profile is rejected, never READY. No hosted
+  fallback is used.
 - **Development vs final wheel:** measurements at the development-calibration
   commits are labeled **development calibration**. The candidate in the current
   venv is an **editable install from the repository source tree** (flagged in
@@ -535,8 +554,12 @@ unexecuted and are recorded as such, never faked:
   product action telemetry (exact/bounded `first_useful_action`, §5), but the
   comparator arm still requires adapter timestamps and the LH7 bench path stays
   flagged approximate, so the target is not yet measurable across the full
-  matrix. The final qualification stays BLOCKED while the mandatory metric is
-  unavailable everywhere.
+  matrix. This precision gap is recorded as a **non-blocking residual** of the
+  final gate (`gate['residuals']`, preflight `final_qualification`, freeze
+  inventory) and tracked per row/scorecard as an exact/bounded/approximate/
+  unobserved mix; it never blocks the final freeze and is never claimed away —
+  full G6c still requires the matrix to actually run and the mandatory metric
+  to be measured before the target can be judged.
 
 ### Product-code gaps (reported separately; not edited here)
 
@@ -564,11 +587,21 @@ remaining blockers are the true external inputs, not product code:
    external holdout checks it controls is separate and still fails closed in
    the final phase when unproven (never unsandboxed grading).
 
-With both product-code gaps resolved, full G6c stays explicitly **BLOCKED** on
-the true external inputs — the frozen final wheel/weights, a verified external
-comparator arm (and its adapter timestamps), the LH7 human-intent review, the
-bench's own bwrap enforcement proof, and the unexecuted matrix. An offline bench
-repair cannot certify those away, and this document self-certifies nothing.
+With both product-code gaps resolved, the final gate fails closed on the true
+external inputs — the frozen final wheel/weights and server metadata, a
+verified external comparator arm, verified baseline environments and the
+bench's own bwrap enforcement proof — and full G6c stays explicitly
+**BLOCKED** until the matrix actually runs with that evidence. The two post-run
+items — first-useful precision for rows without product telemetry (comparator
+arms, the LH7 bench path) and the LH7 human-intent review — are **non-blocking
+residuals** of the final gate (`gate['residuals']`, preflight
+`final_qualification`, freeze inventory `final_gate_residuals`): they are
+tracked per row/scorecard and resolved after the measured attempts (independent
+`report --human-review` evidence), never by weakening those marks, and they
+keep verified LH7 metrics and full-matrix precision claims blocked until real
+evidence exists (WP-9309 G6c-prep repair — blocking them made the final freeze
+circularly impossible). An offline bench repair cannot certify those away, and
+this document self-certifies nothing.
 
 ---
 
@@ -673,3 +706,33 @@ and the attempt window; and `build_scorecard` only trusts `precision: "exact"`
 from `source: "product-action-log"`. Eleven regression tests were added (168
 runner / 302 targeted). An independent recheck follows; nothing here is
 self-certification.
+
+Two blockers demonstrated during the offline G6c preparation
+(`reference/v096-runs/run-001/bench/g6c-prep/`) were fixed by this repair
+(runner `wp9309-g6c-5`): **(A)** `opencode_adapter.probe_binary_version()`
+forced the unwritable `HOME=/nonexistent-wp9309`, so the real OpenCode v2.5.1
+CLI — which creates `$HOME/.local/share/opencode/log` at startup — failed with
+PermissionDenied, `validate_profile` rejected the real profile and the
+external comparator arm could never be scheduled; the probe now runs against a
+fresh disposable writable HOME/XDG tree with a minimal sanitized env (timeout,
+no network, cleanup) and still fails closed on a missing/non-executable/
+timed-out binary. **(B)** `final_readiness_gate()` unconditionally listed the
+first-useful precision gap and the pending LH7 human-intent review as blocking
+missing inputs — both are post-run items (per-row/scorecard precision mix;
+independent `report --human-review` evidence after the measured attempts), so
+blocking on them made the final-frozen-candidate freeze circularly impossible;
+they are now returned as explicit non-blocking residuals (`gate['residuals']`,
+preflight `final_qualification`, freeze inventory `final_gate_residuals`)
+while the gate still fails closed on the real inputs (candidate wheel identity,
+hashed weights, server metadata, verified baseline environments, verified
+comparator, bwrap proof). A follow-up offline probe with the real CLI against
+a deterministic fake loopback server also fixed the generated isolated config:
+it emitted BOTH `enabled_providers=[provider]` AND `disabled_providers=["*"]`,
+which real OpenCode v2.5.1 rejected with `Model unavailable` /
+`provider.no-route`; `disabled_providers` is now omitted — external providers
+stay disabled via `enabled_providers` only, which v2.5.1 resolves to deny `*`
+then allow the provider — and a real `--standalone` run against the fake
+server works (2 turns -> 2 requests, row captured). Five regression tests were
+added in total (173 runner / 307 targeted). No live benchmark was run and no
+model was loaded; full G6c remains **BLOCKED** until the real evidence exists.
+An independent critical review follows; nothing here is self-certification.

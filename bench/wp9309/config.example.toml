@@ -5,6 +5,18 @@
 # This example is parsed with tomllib and its schema/shape is asserted by
 # bench/wp9309/test_runner.py. Every field the final phase requires is listed
 # here; the final phase FAILS CLOSED on any missing value (never a fallback).
+#
+# Final-gate semantics (WP-9309 G6c-prep repair): the final phase fails closed
+# on the real inputs described below — candidate wheel identity, hashed
+# weights, server metadata, verified baseline environments, verified external
+# comparator and the bwrap proof. The first-useful precision gap for rows
+# without product telemetry and the pending LH7 human-intent review are NOT
+# freeze blockers: they are returned as non-blocking residuals
+# (gate['residuals'] / preflight final_qualification / freeze inventory
+# final_gate_residuals) and tracked honestly per row/scorecard and via
+# report --human-review after the measured attempts. A freeze PASS never
+# claims them resolved, and full G6c stays BLOCKED until the real evidence
+# exists.
 
 [server]
 # Exact trusted loopback destination. Only this endpoint may be contacted,

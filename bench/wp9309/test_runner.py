@@ -2405,7 +2405,15 @@ def test_preflight_candidate_identity_conditional_and_final_gate(monkeypatch):
     assert names["candidate-identity"]["status"] == "BLOCKED"
     assert report["final_qualification"]["status"] == "BLOCKED"
     missing = " ".join(report["final_qualification"]["missing"])
-    assert "product gap" in missing
+    # WP-9309 G6c-prep repair B: the first-useful precision gap and the
+    # pending LH7 human-intent review are post-run honesty items — never
+    # blocking missing inputs (that was circularly impossible); they are
+    # explicit non-blocking residuals instead.
+    assert "product gap" not in missing
+    assert "human-intent review pending" not in missing
+    residuals = " ".join(report["final_qualification"]["residuals"])
+    assert "product gap" in residuals
+    assert "LH7 human-intent review pending" in residuals
     assert report["verdict"] != "PASS"
 
 
@@ -2808,6 +2816,123 @@ def test_opencode_adapter_profile_validation(monkeypatch, tmp_path):
     enabled = dict(profile, disable_external_providers=False)
     issues = opencode_adapter.validate_profile(enabled, endpoint=ENDPOINT)
     assert any("external providers" in i for i in issues)
+
+
+def test_opencode_adapter_probe_disposable_writable_home(tmp_path):
+    """WP-9309 G6c-prep repair A: the ``--version`` probe must run against a
+    fresh disposable WRITABLE HOME/XDG tree. The real OpenCode v2.5.1 CLI
+    creates ``$HOME/.local/share/opencode/log`` at startup; the old probe
+    forced the unwritable ``HOME=/nonexistent-wp9309`` and failed closed with
+    PermissionDenied even for a valid binary, so a real profile never
+    validated. The fake CLI below reproduces that requirement: it fails
+    unless ``$HOME/.local/share/opencode/log`` can be created."""
+    record = tmp_path / "probe-home.txt"
+    binary = _write_fake_cli(
+        tmp_path / "opencode-cli",
+        'mkdir -p "$HOME/.local/share/opencode/log" || '
+        '{ echo "PlatformError: PermissionDenied $HOME" 1>&2; exit 1; }\n'
+        f'printf %s "$HOME" > "{record}"\n'
+        'echo "opencode v2.5.1"')
+    probed = opencode_adapter.probe_binary_version(str(binary))
+    # the version probe succeeds: the disposable HOME is writable
+    assert probed.splitlines() and probed.splitlines()[0] == "opencode v2.5.1"
+    assert "2.5.1" in probed
+    used_home = Path(record.read_text(encoding="utf-8"))
+    # a fresh disposable HOME under the system temp dir — never the
+    # unwritable placeholder, never the personal home. (It existed and was
+    # writable DURING the probe: the fake CLI's mkdir succeeded and the
+    # version printed; cleanup then removed it, asserted below.)
+    assert str(used_home) != "/nonexistent-wp9309"
+    assert used_home != Path.home()
+    assert used_home.is_relative_to(tempfile.gettempdir())
+    # cleanup: the disposable tree is removed when the probe returns
+    assert not used_home.exists()
+
+
+def test_opencode_adapter_probe_env_minimal_and_sanitized(monkeypatch,
+                                                          tmp_path):
+    """WP-9309 G6c-prep repair A: the probe env is minimal and sanitized —
+    fresh HOME/XDG dirs + PATH + NO_COLOR only; personal OPENCODE_*/
+    OPENCHAMBER_*, proxy and credential variables can never leak into the
+    probe, and the disposable dirs are cleaned up."""
+    _strip_comparator_env(monkeypatch)
+    monkeypatch.setenv("OPENCODE_PERSONAL_TEST", "secret")
+    monkeypatch.setenv("OPENCHAMBER_RUNTIME_TEST", "secret")
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.invalid:3128")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-not-a-real-key")
+    record = tmp_path / "probe-env.txt"
+    binary = _write_fake_cli(tmp_path / "opencode-cli",
+                             f'env > "{record}"\n'
+                             'echo "opencode v2.5.1"')
+    probed = opencode_adapter.probe_binary_version(str(binary))
+    assert "2.5.1" in probed
+    lines = [line for line in record.read_text(encoding="utf-8").splitlines()
+             if "=" in line]
+    env = dict(line.split("=", 1) for line in lines)
+    for key in ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "PATH", "NO_COLOR"):
+        assert key in env, key
+    assert env["HOME"] != str(Path.home())
+    # no personal comparator config, no proxies, no credentials in the probe
+    assert not any(name.startswith(prefix) for name in env
+                   for prefix in opencode_adapter.COMPARATOR_ENV_PREFIXES)
+    for name in (opencode_adapter.PROXY_ENV_VARS
+                 + opencode_adapter.CREDENTIAL_ENV_VARS):
+        assert name not in env
+    # cleanup: the disposable HOME is gone after the probe returns
+    assert not Path(env["HOME"]).exists()
+
+
+def test_opencode_adapter_probe_fails_closed(tmp_path):
+    """WP-9309 G6c-prep repair A: missing, non-executable and timing-out
+    binaries still fail closed to "" — validate_profile then keeps the arm
+    BLOCKED (never a silent pass)."""
+    # missing binary
+    assert opencode_adapter.probe_binary_version(str(tmp_path / "nope")) == ""
+    # present but NOT executable
+    inert = tmp_path / "inert.sh"
+    inert.write_text('#!/bin/sh\necho "opencode v2.5.1"\n', encoding="utf-8")
+    assert opencode_adapter.probe_binary_version(str(inert)) == ""
+    # hangs past the timeout (killed, reaped, no late effects)
+    hang = _write_fake_cli(tmp_path / "hang.sh", "exec sleep 30")
+    started = time.monotonic()
+    assert opencode_adapter.probe_binary_version(str(hang), timeout_s=0.5) == ""
+    assert time.monotonic() - started < 10
+
+
+def test_opencode_adapter_isolated_config_provider_policy():
+    """WP-9309 G6c-prep follow-up: the generated isolated config keeps
+    external providers disabled via ``enabled_providers`` ONLY — it must NOT
+    emit the wildcard ``disabled_providers`` key that the real OpenCode
+    v2.5.1 rejected with Model unavailable / provider.no-route. An offline
+    probe with the real CLI against a deterministic fake loopback server
+    verified the resulting resolution (policies deny * then allow the
+    provider) and a working --standalone run; no wildcard deny is added
+    back. validate_profile semantics are unchanged by this contract."""
+    model = "Qwen3.5-4B-3D-Coder-Q8_0"
+    doc = opencode_adapter.isolated_config_document(
+        base_url=f"{ENDPOINT}/v1", model=model)
+    # exactly one local provider bound to the exact loopback baseURL/model
+    assert list(doc["provider"]) == ["lemonade-local"]
+    provider = doc["provider"]["lemonade-local"]
+    assert provider["npm"] == "@ai-sdk/openai-compatible"
+    assert provider["options"]["baseURL"] == f"{ENDPOINT}/v1"
+    assert list(provider["models"]) == [model]
+    assert doc["model"] == f"lemonade-local/{model}"
+    assert doc["small_model"] == f"lemonade-local/{model}"
+    # external providers disabled via enabled_providers ONLY; no wildcard
+    assert doc["enabled_providers"] == ["lemonade-local"]
+    assert "disabled_providers" not in doc
+    assert doc["hosted_fallback"] == "disabled"
+    assert doc["autoupdate"] is False
+    assert doc["model_catalog_fetch"] is False
+    # a custom provider name flows through the same shape
+    doc2 = opencode_adapter.isolated_config_document(
+        base_url="http://127.0.0.1:9/v1", model="m", provider_name="other")
+    assert list(doc2["provider"]) == ["other"]
+    assert doc2["enabled_providers"] == ["other"]
+    assert "disabled_providers" not in doc2
+    assert doc2["model"] == "other/m"
 
 
 def test_opencode_adapter_row_validation_and_accounting():
@@ -3862,7 +3987,80 @@ def test_final_readiness_gate_lists_required_missing():
     assert "baseline_v092" in joined
     assert "comparator opencode" in joined
     assert "bwrap" in joined
-    assert "product gap" in joined
+    # WP-9309 G6c-prep repair B: the first-useful precision gap and the
+    # pending LH7 human-intent review are NO LONGER blocking missing inputs
+    # (blocking them made the final freeze circularly impossible); they are
+    # explicit non-blocking residuals instead.
+    assert "product gap" not in joined
+    assert "human-intent review pending" not in joined
+    residuals = " ".join(gate["residuals"])
+    assert "product gap" in residuals
+    assert "LH7 human-intent review pending" in residuals
+
+
+def test_final_readiness_gate_complete_inputs_pass_with_residuals():
+    """WP-9309 G6c-prep repair B: with the REAL inputs complete (candidate
+    wheel identity/import isolation, hashed primary-tier weights, frozen
+    server metadata, verified baseline environment, verified external
+    comparator, bwrap proof) the final gate PASSES. The first-useful
+    precision gap and the pending LH7 human-intent review are returned as
+    explicit NON-BLOCKING residuals (post-run items: per-row/scorecard
+    precision mix and report --human-review independent evidence), never as
+    missing inputs — and the gate still fails closed on the real inputs."""
+    candidate = {"wheel_sha256": "a" * 64, "version": "1.2.3",
+                 "import_path": "/v/site-packages/pedacito/__init__.py",
+                 "sys_prefix": "/v", "source_roots": [],
+                 "missing_flags": [], "editable": False,
+                 "resolves_to_repo_tree": False}
+    models = {tier: {"model_id": f"m{tier}", "gguf_sha256": "g" * 64,
+                     "weight_hash_status": "hashed"}
+              for tier in runner.DEVELOPMENT_TIERS}
+    server = {"endpoint": ENDPOINT, "backend": "b", "args": ["--x"],
+              "template": "t", "sampling": {"temperature": 0.2},
+              "reasoning": "r", "tools": "none", "effective_context": 8192}
+    arms = {"development": ["candidate"],
+            "lh7": ["candidate", "baseline_v092", "opencode"]}
+    kwargs = {"candidate": candidate, "models": models, "server": server,
+              "arms": arms,
+              "comparator_verification": {"opencode": {"verified": True}},
+              "bwrap_ok": True,
+              "environment_specs": {"baseline_v092": {"verified": True}}}
+    gate = runner.final_readiness_gate(**kwargs)
+    assert gate["status"] == "PASS"
+    assert gate["missing"] == []
+    assert len(gate["residuals"]) == 2
+    residuals = " ".join(gate["residuals"])
+    assert "first-useful precision" in residuals
+    assert "LH7 human-intent review pending" in residuals
+    # the gate dict (and therefore the preflight final_qualification block)
+    # always carries the residuals — they are never silently dropped
+    assert gate["residuals"] == list(runner.GATE_RESIDUALS)
+    # fail-closed still holds on the REAL inputs (wheel identity / weights /
+    # server metadata / baseline env / comparator verified / bwrap)
+    blocked = runner.final_readiness_gate(**{**kwargs, "bwrap_ok": False})
+    assert blocked["status"] == "BLOCKED"
+    assert any("bwrap" in m for m in blocked["missing"])
+    blocked = runner.final_readiness_gate(**{**kwargs,
+                                             "comparator_verification": {}})
+    assert blocked["status"] == "BLOCKED"
+    assert any("comparator" in m for m in blocked["missing"])
+    blocked = runner.final_readiness_gate(
+        **{**kwargs,
+           "environment_specs": {"baseline_v092": {"verified": False,
+                                                   "issues": ["bare path"]}}})
+    assert blocked["status"] == "BLOCKED"
+    assert any("baseline_v092" in m for m in blocked["missing"])
+    blocked = runner.final_readiness_gate(
+        **{**kwargs,
+           "models": {tier: {"weight_hash_status": "unavailable"}
+                      for tier in runner.DEVELOPMENT_TIERS}})
+    assert blocked["status"] == "BLOCKED"
+    assert any("weights" in m for m in blocked["missing"])
+    blocked = runner.final_readiness_gate(
+        **{**kwargs,
+           "server": {"endpoint": ENDPOINT, "backend": "b"}})
+    assert blocked["status"] == "BLOCKED"
+    assert any("server" in m for m in blocked["missing"])
 
 
 def test_human_review_document_validation():
