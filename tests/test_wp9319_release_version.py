@@ -13,7 +13,8 @@ test_doc_sync.py) with the canonical v0.9.6 candidate expectations:
   published, and still documents the Option 1A approval-gated flow;
 * README.md / README.es.md carry the matching 0.9.6 "What's new" sections,
   keep the previous-release details range in sync, and preserve the v0.9.5
-  history section.
+  history section;
+* the offline-shell service worker cache version tracks the package version.
 
 Hermetic: only repository file reads.
 """
@@ -134,3 +135,13 @@ def test_readme_whats_new_sections_track_the_release():
     # The v0.9.5 history section is preserved (inside the details block).
     assert "## What's new in 0.9.5" in en
     assert "## Novedades en 0.9.5" in es
+
+
+def test_service_worker_cache_version_tracks_the_release():
+    """The offline-shell service worker cache name must track the package
+    version, or an upgrade serves users the stale PWA shell. sw.js is
+    product code; this guard lives here because the release version bump
+    is the failure mode it catches (the same constant is also pinned by
+    test_gui_views_v082.py and test_wp9022a_gui_modularization.py)."""
+    sw = _read("pedacito/gui/static/sw.js")
+    assert f"const PED_VERSION = '{__version__}';" in sw
