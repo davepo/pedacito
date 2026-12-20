@@ -473,9 +473,10 @@ function UsageEvidence(props) {
   };
 
   const shown = detail || report;
+  const shownReport = normalizeUsage(shown);
   return html`<section class=${'usage-evidence' + (props.compact ? ' compact' : '')}
-    aria-label=${tt('title', 'Usage evidence')} data-contract=${(report || {}).contract || 'unknown'}>
-    <div class="usage-summary">${summaryLines(report).map((line, i) => html`
+    aria-label=${tt('title', 'Usage evidence')} data-contract=${(shownReport || {}).contract || 'unknown'}>
+    <div class="usage-summary">${summaryLines(shownReport).map((line, i) => html`
       <div key=${i} class=${line.startsWith('warning:') ? 'usage-warning' : 'usage-line'}
         role=${line.startsWith('warning:') ? 'status' : null}>${line}</div>`)}</div>
     <div class="usage-actions" role="group" aria-label=${tt('detail', 'Detail')}>
