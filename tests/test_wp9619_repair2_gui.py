@@ -359,5 +359,3 @@ def test_usage_evidence_summary_and_contract_follow_loaded_report(tmp_path):
     result = _run_node(tmp_path, source)
     assert result.returncode == 0, result.stderr + result.stdout
     assert "usage evidence load regression OK" in result.stdout
-
-
