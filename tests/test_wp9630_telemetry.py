@@ -1032,3 +1032,193 @@ def test_action_log_module_is_stdlib_local_only():
                       "node ", "https://", "http://"):
         assert forbidden not in text
     assert action_log.SCHEMA_VERSION == "pedacito.actions.v1"
+
+
+# ---------------------------------------------------------------------------
+# Repair 1 regressions (F1-F4)
+# ---------------------------------------------------------------------------
+def test_f1_non_test_run_not_useful_but_test_run_is_test_repro(tmp_path, monkeypatch):
+    import pedacito.agent as agent_mod
+
+    root, idx, cfg = _make_phase_project(tmp_path / "runs")
+    rec = action_log.ActionRecorder(root=root, root_task_id="task-run")
+    rec.set_task_start()
+    action_log.attach(cfg, rec)
+    cfg._root_task_id = "task-run"
+    cfg.allow_shell = True
+
+    def fake_dispatch(index, cfg_, step, client=None, agent=None, parent=None):
+        return "command output (redacted by test)"
+
+    monkeypatch.setattr(agent_mod, "dispatch", fake_dispatch)
+    client = _CaptureClient(
+        [{"action": "run", "command": "echo hello", "reasoning": "probe"},
+         {"action": "run", "command": "pytest -q", "reasoning": "test"},
+         {"action": "done", "reasoning": "done"}],
+        "done")
+    agent = Agent(idx, client, cfg)
+    agent.gather("run a command", verbose=False)
+    entries = rec.snapshot()
+    runs = [e for e in entries if e["action"] == "run"]
+    assert len(runs) == 2
+    by_target = {e["target"]: e for e in runs}
+    echo = next(e for t, e in by_target.items() if "echo hello" in t)
+    pytest_run = next(e for t, e in by_target.items() if "pytest -q" in t)
+    assert echo["useful_kind"] is None
+    assert echo["meta"].get("test_like") is not True
+    assert pytest_run["useful_kind"] == "test_repro"
+    assert pytest_run["meta"].get("test_like") is True
+    fua = rec.first_useful_action()
+    assert fua["observed"] and fua["kind"] == "test_repro"
+    assert fua["action_seq"] == pytest_run["seq"]
+
+    # Non-test run alone must not fabricate a first-useful action.
+    rec2 = action_log.ActionRecorder(root=root, root_task_id="task-run2")
+    rec2.set_task_start()
+    cfg2 = copy.copy(cfg)
+    action_log.attach(cfg2, rec2)
+    cfg2._root_task_id = "task-run2"
+    client2 = _CaptureClient(
+        [{"action": "run", "command": "ls -la", "reasoning": "list"},
+         {"action": "done", "reasoning": "done"}],
+        "done")
+    Agent(idx, client2, cfg2).gather("list files", verbose=False)
+    assert all(e["useful_kind"] is None for e in rec2.snapshot())
+    assert rec2.first_useful_action()["observed"] is False
+
+
+def test_f2_first_useful_marker_updates_for_earlier_late_committing_action():
+    rec = action_log.ActionRecorder(root="/tmp/proj", max_entries=1)
+    rec.set_task_start(0.0, 0.0)
+    rec.record(phase="gather", action="setup", ok=True, target="setup.py",
+               start_epoch=0.0, start_mono=0.0,
+               end_epoch=0.1, end_mono=0.1)
+    rec.record(phase="gather", action="read", ok=True, target="read.py",
+               start_epoch=10.0, start_mono=10.0,
+               end_epoch=10.1, end_mono=10.1)
+    assert rec.first_useful_action()["kind"] == "lookup"
+    assert rec.first_useful_action()["timestamp_epoch"] == pytest.approx(10.0)
+    # Earlier action committed later, after being dropped by max_entries:
+    # the first-useful marker must move to the earlier start timestamp.
+    rec.record(phase="apply", action="edit", ok=True, target="edit.py",
+               start_epoch=5.0, start_mono=5.0,
+               end_epoch=5.1, end_mono=5.1)
+    fua = rec.first_useful_action()
+    assert fua["observed"] and fua["kind"] == "edit"
+    assert fua["timestamp_epoch"] == pytest.approx(5.0)
+    assert fua["timestamp_mono"] == pytest.approx(5.0)
+    assert fua["action_seq"] == 3
+    # max_entries=1 kept the earliest non-useful entry, so the marker is the
+    # only retained proof of the dropped useful edit.
+    assert [e["action"] for e in rec.snapshot()] == ["setup"]
+
+
+def test_f3_serialized_cap_measures_utf8_bytes_for_multibyte_targets():
+    limit = 1600
+    rec = action_log.ActionRecorder(root="/tmp/proj",
+                                    max_serialized_bytes=limit)
+    rec.set_task_start()
+    target = "é" * 120 + ".py"
+    for i in range(6):
+        rec.record(phase="gather", action="read", ok=True,
+                   target=target, start_epoch=float(i), start_mono=float(i),
+                   end_epoch=float(i) + 0.1, end_mono=float(i) + 0.1)
+    entries = rec.snapshot()
+    blob = json.dumps(entries, ensure_ascii=False,
+                      separators=(",", ":")).encode("utf-8")
+    assert len(blob) <= limit
+    assert rec.meta()["truncated"] is True
+    assert len(entries) < 6
+
+
+def test_f4_benchmark_cfg_action_state_restored_on_exceptions(tmp_path,
+                                                               monkeypatch):
+    cfg = Config()
+    cfg.model = "golden-test-model"
+    cfg.active_profile = "golden"
+    cfg.sources = {}
+    cfg.log_events = False
+    cfg.log_sessions = False
+    cfg._action_role = "pre-existing-role"
+
+    def generator(project: Path, run_cfg, cl):
+        project.mkdir(parents=True, exist_ok=True)
+        (project / "calc.py").write_text("def evaluate(e, variables=None):\n"
+                                         "    return 0\n", encoding="utf-8")
+        # The recorder is attached while the generator runs.
+        assert getattr(run_cfg, "_action_recorder", None) is not None
+        return 0
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("model tests exploded")
+
+    monkeypatch.setattr(benchmarks, "run_model_tests", boom)
+    with pytest.raises(RuntimeError, match="model tests exploded"):
+        benchmarks.run_benchmark(
+            "golden", "rpn_expression_calc", cfg=cfg, client=_BenchClient(),
+            generator=generator, current_root=tmp_path / "projects" / "app",
+            stamp="20260102_030501")
+    assert not hasattr(cfg, "_action_recorder")
+    assert not hasattr(cfg, "_action_task_kind")
+    assert not hasattr(cfg, "_action_source_override")
+    assert cfg._action_role == "pre-existing-role"
+
+    # KeyboardInterrupt during holdout also restores the cfg action state.
+    cfg2 = Config()
+    cfg2.model = "golden-test-model"
+    cfg2.active_profile = "golden"
+    cfg2.sources = {}
+    cfg2.log_events = False
+    cfg2.log_sessions = False
+    monkeypatch.setattr(
+        benchmarks, "run_model_tests",
+        lambda *a, **k: SimpleNamespace(ok=True, passed=1, total=1))
+    monkeypatch.setattr(benchmarks, "run_holdout",
+                        lambda *a, **k: (_ for _ in ()).throw(
+                            KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        benchmarks.run_benchmark(
+            "golden", "rpn_expression_calc", cfg=cfg2, client=_BenchClient(),
+            generator=generator, current_root=tmp_path / "projects" / "app2",
+            stamp="20260102_030502")
+    assert not hasattr(cfg2, "_action_recorder")
+    assert not hasattr(cfg2, "_action_role")
+    assert not hasattr(cfg2, "_action_task_kind")
+    assert not hasattr(cfg2, "_action_source_override")
+    assert not hasattr(cfg2, "_root_task_id")
+
+
+def test_f4_run_new_cfg_action_state_restored_on_interrupt_and_return(
+        tmp_path, monkeypatch):
+    cfg = Config()
+    cfg.log_events = False
+    rec = action_log.ActionRecorder(root=tmp_path, root_task_id="new")
+    spec = scaffold.Spec("demo")
+
+    def interrupted(root, run_cfg, client, spec_, **kwargs):
+        assert run_cfg._action_recorder is rec
+        assert run_cfg._action_role == "worker"
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(scaffold, "_run_new", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        scaffold.run_new(tmp_path, cfg, None, spec,
+                         action_recorder=rec)
+    for attr in ("_action_recorder", "_action_role",
+                 "_action_task_kind", "_action_source_override"):
+        assert not hasattr(cfg, attr)
+
+    # Normal return also restores caller state, while actions still record.
+    def ok_run(root, run_cfg, client, spec_, **kwargs):
+        assert run_cfg._action_recorder is rec
+        action_log.record(run_cfg, phase="scaffold_plan",
+                          action="scaffold_plan", ok=True, source="scaffold")
+        return 0
+
+    monkeypatch.setattr(scaffold, "_run_new", ok_run)
+    assert scaffold.run_new(tmp_path, cfg, None, spec,
+                            action_recorder=rec) == 0
+    assert rec.snapshot()
+    for attr in ("_action_recorder", "_action_role",
+                 "_action_task_kind", "_action_source_override"):
+        assert not hasattr(cfg, attr)

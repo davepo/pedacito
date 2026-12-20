@@ -4300,7 +4300,14 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
     Every exit 1 names its failing gates: `new: N issue(s) -- <gate: reason>`
     goes to stderr before returning, and the write path records a `run_end`
     event with the exit code (BUG-5101)."""
+    _saved_action_attrs: dict[str, tuple[bool, Any]] = {}
     if action_recorder is not None:
+        for _attr in ("_action_recorder", "_action_role",
+                      "_action_task_kind", "_action_source_override"):
+            if hasattr(cfg, _attr):
+                _saved_action_attrs[_attr] = (True, getattr(cfg, _attr))
+            else:
+                _saved_action_attrs[_attr] = (False, None)
         try:
             cfg._action_recorder = action_recorder
             cfg._action_role = "worker"
@@ -4309,14 +4316,25 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
         except Exception:
             pass
     issues: list[tuple[str, str]] = []
-    code = _run_new(root, cfg, client, spec, issues=issues, apply=apply,
-                    review=review, plan_only=plan_only, force=force,
-                    verbose=verbose, complex=complex, verify=verify,
-                    repair_rounds=repair_rounds, max_tasks=max_tasks,
-                    max_minutes=max_minutes, keep_going=keep_going,
-                    auto_install=auto_install, design=design,
-                    log_command=log_command, no_complex=no_complex,
-                    no_git=no_git, strict=strict)
+    try:
+        code = _run_new(root, cfg, client, spec, issues=issues, apply=apply,
+                        review=review, plan_only=plan_only, force=force,
+                        verbose=verbose, complex=complex, verify=verify,
+                        repair_rounds=repair_rounds, max_tasks=max_tasks,
+                        max_minutes=max_minutes, keep_going=keep_going,
+                        auto_install=auto_install, design=design,
+                        log_command=log_command, no_complex=no_complex,
+                        no_git=no_git, strict=strict)
+    finally:
+        if action_recorder is not None:
+            for _attr, (_had, _val) in _saved_action_attrs.items():
+                try:
+                    if _had:
+                        setattr(cfg, _attr, _val)
+                    elif hasattr(cfg, _attr):
+                        delattr(cfg, _attr)
+                except Exception:
+                    pass
     if code not in (0, 2):
         if not issues:
             issues.append(("build", "a step reported failure without detail"))

@@ -2393,17 +2393,19 @@ def run_benchmark(profile: str = "", benchmark_id: str = "",
     for _attr in ("_action_recorder", "_action_role", "_action_task_kind",
                   "_action_source_override", "_root_task_id"):
         if hasattr(cfg, _attr):
-            _saved_action_state[_attr] = getattr(cfg, _attr)
+            _saved_action_state[_attr] = (True, getattr(cfg, _attr))
         else:
-            _saved_action_state[_attr] = None
-    try:
-        action_log_mod.attach(cfg, rec)
-        cfg._action_role = "worker"
-        cfg._action_task_kind = "build"
-        cfg._action_source_override = ""
-        cfg._root_task_id = str(benchmark.id)
-    except Exception:
-        pass
+            _saved_action_state[_attr] = (False, None)
+
+    def _restore_action_state() -> None:
+        for _attr, (_had, _val) in _saved_action_state.items():
+            try:
+                if _had:
+                    setattr(cfg, _attr, _val)
+                elif hasattr(cfg, _attr):
+                    delattr(cfg, _attr)
+            except Exception:
+                pass
     before_files = _project_file_snapshot(project)
 
     def say(line: str) -> None:
@@ -2432,6 +2434,14 @@ def run_benchmark(profile: str = "", benchmark_id: str = "",
     say("Generating the project (scaffold plan -> skeleton -> build)...")
     tee = _LineTee(sys.stderr, captured, on_line=log)
     try:
+        action_log_mod.attach(cfg, rec)
+        cfg._action_role = "worker"
+        cfg._action_task_kind = "build"
+        cfg._action_source_override = ""
+        cfg._root_task_id = str(benchmark.id)
+    except Exception:
+        pass
+    try:
         with contextlib.redirect_stderr(tee):
             result_rc = gen(project, cfg, client)
         rc = 0 if result_rc is None else int(result_rc)
@@ -2448,6 +2458,7 @@ def run_benchmark(profile: str = "", benchmark_id: str = "",
             tee.flush()
         except Exception:
             pass
+        _restore_action_state()
     after_gen_files = _project_file_snapshot(project)
     after = dict(getattr(client, "stats", {}) or {})
     stats = _stats_delta(before, after)
@@ -2500,15 +2511,7 @@ def run_benchmark(profile: str = "", benchmark_id: str = "",
     fields_tel = action_log_mod.telemetry_fields(
         rec, root=project, changed=changed_build, reply=None,
         mark_finished=True)
-    for _attr, _val in _saved_action_state.items():
-        try:
-            if _val is None:
-                if hasattr(cfg, _attr):
-                    delattr(cfg, _attr)
-            else:
-                setattr(cfg, _attr, _val)
-        except Exception:
-            pass
+    _restore_action_state()
     result = BenchmarkResult(
         benchmark_id=benchmark.id, title=benchmark.title,
         category=benchmark.category, profile=profile_name, model=model,

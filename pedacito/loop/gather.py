@@ -3559,12 +3559,14 @@ def run_gather(agent, task: str, verbose: bool = True,
             if str(obs or "").startswith("STAGED for Diff Review") \
                     or bool(getattr(agent.cfg, "_dry_run_mode", False)):
                 _dm["dry_run"] = True
-            if action in ("run", "run_test", "test", "pytest", "repro",
-                          "test_repro") or any(
-                              tok in str(stepjson.get("command") or "").lower()
-                              for tok in ("pytest", "unittest", "npm test",
-                                          "cargo test", "go test", "vitest",
-                                          "jest", "test_")):
+            _cmd_low = str(stepjson.get("command") or "").lower()
+            if action in ("run_test", "test", "pytest", "repro",
+                          "test_repro") or (
+                              action == "run" and any(
+                                  tok in _cmd_low
+                                  for tok in ("pytest", "unittest", "npm test",
+                                              "cargo test", "go test", "vitest",
+                                              "jest", "test_"))):
                 _dm["test_like"] = True
             _dispatch_pending.finish(ok=_ok_dispatch, meta=_dm)
             if action == "generate_image" and not obs.startswith("ERROR"):

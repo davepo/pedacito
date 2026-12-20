@@ -4200,10 +4200,7 @@ class _Loop:
         def merge_outcome(index: int, call: ToolCall,
                           outcome: ToolOutcome) -> None:
             nonlocal progressed, finished, stop
-            if call.name != "finish" or str(call.id) not in self._pending_calls:
-                self._finish_tool_action(call, outcome)
-            else:
-                self._finish_tool_action(call, outcome)
+            self._finish_tool_action(call, outcome)
             adaptive_on = bool(getattr(self.cfg, "adaptive_execution", False))
             sig = (_action_fingerprint(call, self.ws.revision)
                    if adaptive_on else _signature(call, self.ws.revision))

@@ -607,7 +607,10 @@ class ActionRecorder:
             "meta": clean_meta,
         }
         with self._lock:
-            if useful is not None and self._first_useful_entry is None:
+            if useful is not None and (
+                    self._first_useful_entry is None
+                    or _entry_sort_key(entry)
+                    < _entry_sort_key(self._first_useful_entry)):
                 self._first_useful_seq = entry["seq"]
                 self._first_useful_entry = dict(entry)
             self._store_entry_locked(entry)
@@ -642,8 +645,9 @@ class ActionRecorder:
     # ------------------------------------------------------------- storage
     def _serialized_len_locked(self, entries: list[dict]) -> int:
         try:
-            return len(json.dumps(entries, ensure_ascii=False,
-                                  separators=(",", ":"), default=str))
+            blob = json.dumps(entries, ensure_ascii=False,
+                              separators=(",", ":"), default=str)
+            return len(blob.encode("utf-8"))
         except Exception:
             return self.max_serialized_bytes + 1
 
@@ -783,13 +787,14 @@ class ActionRecorder:
                        else float(task_start_epoch))
             start_m = (self._task_started_mono if task_start_mono is None
                        else float(task_start_mono))
-        chosen = None
-        for entry in entries:
-            if entry.get("useful_kind") is not None and entry.get("ok", True):
-                chosen = entry
-                break
-        if chosen is None and marker is not None:
-            chosen = marker
+        candidates = [entry for entry in entries
+                      if entry.get("useful_kind") is not None
+                      and entry.get("ok", True)]
+        if (marker is not None and marker.get("useful_kind") is not None
+                and marker.get("ok", True)):
+            candidates.append(marker)
+        chosen = (min(candidates, key=_entry_sort_key)
+                  if candidates else None)
         if chosen is None:
             flags: list[str] = ["no_useful_action"]
             if start_e is None or start_m is None:
