@@ -1923,6 +1923,35 @@ def legacy_receipt_view(receipt: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+# --------------------------------------------------------------------------
+# WP-9306 read-only spend evidence for the economy routing context
+# --------------------------------------------------------------------------
+
+def economy_spend_evidence(ledger: Any, *, controller: Any | None = None,
+                           project_id: str = "",
+                           state: Mapping[str, Any] | None = None) -> dict:
+    """Read-only spend evidence for ``model_policy.economy_context_from_cfg``.
+
+    Wraps :func:`compute_headroom` (exact Decimal/micro-USD, protected funds
+    reported separately) and marks the result strictly read-only: projected
+    or display-rounded values are EVIDENCE for economy comparisons and never
+    trigger cutovers or substitute for an authoritative reservation. Money
+    limits are still enforced through :meth:`BillingLedger.reserve`.
+    """
+    headroom = compute_headroom(ledger, controller=controller,
+                                project_id=project_id, state=state)
+    return {
+        "status": headroom.get("status"),
+        "amount_usd": headroom.get("amount_usd"),
+        "amount_micro_usd": headroom.get("amount_micro_usd"),
+        "enforcement": headroom.get("enforcement"),
+        "guarantee": bool(headroom.get("guarantee")),
+        "warnings": list(headroom.get("warnings") or ()),
+        "read_only": True,
+        "settlement_authoritative": False,
+    }
+
+
 __all__ = [
     "CONTRACT",
     "SCHEMA_VERSION",
@@ -1932,6 +1961,7 @@ __all__ = [
     "aggregate_usage",
     "compare_statement",
     "compute_headroom",
+    "economy_spend_evidence",
     "export_usage_csv",
     "export_usage_json",
     "legacy_receipt_view",

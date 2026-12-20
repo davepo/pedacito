@@ -924,6 +924,13 @@ class LLMClient(
         self.headers = dict(self.headers)
         self._request_local.binding["dispatch"] = (
             base, profile, signature, self._bound_key, prompt_tokens, max_tokens, res)
+        # WP-9306: bind the immutable wp9306.decision.v1 record (when the
+        # economy ranking path ran) alongside the dispatch binding. Every
+        # new attempt/retry rebinds through _enforce_model_policy, so the
+        # decision is recomputed per attempt; an already rendered replay is
+        # never retargeted (see _validate_dispatch).
+        self._request_local.binding["economy_decision"] = (
+            getattr(res, "economy_decision", None) if res is not None else None)
         return res
 
     def _validate_dispatch(self, payload):
@@ -953,6 +960,19 @@ class LLMClient(
             target = self._cfg_for_policy_resolution(base, current)
             if current.route != previous.route:
                 raise mp.ModelPolicyError("model policy route changed before dispatch")
+            # WP-9306: a bound economy decision must still select the same
+            # route at dispatch; any drift fails closed and a rendered
+            # replay is never retargeted.
+            economy_prev = binding.get("economy_decision")
+            if economy_prev is not None:
+                economy_now = getattr(current, "economy_decision", None)
+                prev_id = str(getattr(economy_prev, "selected_route_id", "")
+                              or "")
+                now_id = (str(getattr(economy_now, "selected_route_id", "")
+                              or "") if economy_now is not None else "")
+                if prev_id != now_id:
+                    raise mp.ModelPolicyError(
+                        "economy decision changed before dispatch")
         if key != self._cfg_binding_key(target, _api_key(target)) or key != self._bound_key:
             raise mp.ModelPolicyError("request credentials or endpoint changed before dispatch")
 

@@ -56,6 +56,7 @@ import statistics
 import threading
 import time
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -1049,6 +1050,10 @@ class RouteDecision:
     needs_consent: bool = False
     preview_required: bool = False
     uncertainty: tuple[str, ...] = ()
+    # WP-9306: the immutable ``wp9306.decision.v1`` record when the economy
+    # ranking path ran; ``None`` for every other mode and for direct public
+    # calls without evidence (additive field, legacy-compatible).
+    economy: Any = None
 
     def to_dict(self) -> dict:
         return {
@@ -1168,6 +1173,7 @@ def resolve_route(
     override_route: Route | None = None,
     store: CapabilityStore | None = None,
     now: float | None = None,
+    economy: Any = None,
 ) -> RouteDecision:
     """Resolve one routing decision under a policy mode.
 
@@ -1384,6 +1390,41 @@ def resolve_route(
         return _deny(None, all_reasons or ("no_eligible_route",),
                      explanation="no route satisfies the constraints "
                                  "under this mode")
+    # WP-9306: an explicitly constructed economy context (built by
+    # resolve_cfg_route from validated economy settings + observed evidence)
+    # routes through the frozen pure contract in cost_router. Direct public
+    # calls without evidence keep the compatible WP-9618 price ranking.
+    if mode == "economy" and economy is not None:
+        # Precedence item 2: an explicit model pin wins over the economy
+        # comparison and a conflict fails closed -- economy never silently
+        # reroutes an explicit choice.
+        if pinned is not None:
+            target = _validated_prices(pinned.route)
+            reasons = _elig_for(target)
+            if reasons:
+                return _deny(None, reasons + ("explicit_pin_unavailable",),
+                             explanation=("explicit model pin is unavailable "
+                                          "under the hard constraints; "
+                                          "economy comparison fails closed "
+                                          "instead of rerouting"))
+            return RouteDecision(
+                mode=mode, route=target, allowed=True,
+                reasons=("explicit_pin",),
+                explanation="explicit model pin wins over economy comparison")
+        from . import cost_router
+        wp = cost_router.rank_completion_routes(eligible, economy)
+        selected = wp.selected_route
+        if selected is None:
+            return _deny(None, wp.reasons or ("no_eligible_route",),
+                         explanation=wp.explanation,
+                         uncertainty=wp.uncertainty)
+        return RouteDecision(
+            mode=mode, route=selected, allowed=True,
+            reasons=tuple(dict.fromkeys(
+                ("wp9306_economy_selected",) + wp.reasons)),
+            explanation=wp.explanation,
+            uncertainty=wp.uncertainty,
+            economy=wp)
     uncertainty: list[str] = []
     scored: list[tuple[int, Route, float | None, float | None,
                          float | None]] = []
@@ -1794,6 +1835,9 @@ class ConfigPolicyResolution:
     route: Route | None = None
     profile_for_key: Mapping[str, str] = field(default_factory=dict)
     stale_cards: tuple[str, ...] = ()
+    # WP-9306: the immutable ``wp9306.decision.v1`` record when the economy
+    # ranking path ran; ``None`` otherwise (additive field).
+    economy_decision: Any = None
 
 
 def cfg_policy_mode(cfg: Any) -> str:
@@ -1815,6 +1859,229 @@ def _canonical_policy_json(value: Any) -> str:
         return repr(value)
 
 
+# --------------------------------------------------------------------------
+# WP-9306 validated economy settings + evidence context
+# --------------------------------------------------------------------------
+#
+# The economy configuration is an OPTIONAL validated table (profile body
+# ``[profiles.NAME.economy]`` or the programmatic ``cfg.economy_settings``
+# attribute). Absence means the legacy WP-9618 economy price-ranking path
+# stays untouched -- WP-9306 comparison only activates on explicit opt-in.
+# ``cost_optimization="off"`` explicitly disables the new behavior.
+
+ECONOMY_SETTINGS_KEYS = frozenset({
+    "enabled", "max_attempts", "max_escalations", "min_samples",
+    "max_evidence_age_s", "min_switch_advantage", "min_completion_rate",
+    "max_liability_usd", "restriction_ids",
+})
+
+
+@dataclass(frozen=True)
+class EconomySettings:
+    """Validated economy routing settings (fail-closed on anything else)."""
+
+    enabled: bool = True
+    max_attempts: int = 3
+    max_escalations: int = 1
+    min_samples: int = 5
+    max_evidence_age_s: float = 604800.0
+    min_switch_advantage: float = 0.02
+    min_completion_rate: float | None = None
+    max_liability_usd: float | None = None
+    restriction_ids: tuple[str, ...] = ()
+
+
+def _economy_num(value: Any, name: str, *, lo: float, hi: float,
+                 integer: bool = False) -> float:
+    if isinstance(value, bool) or value is None:
+        raise ModelPolicyError(f"economy setting {name!r} must be a number")
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        raise ModelPolicyError(
+            f"economy setting {name!r} must be a number") from None
+    if not math.isfinite(num) or num < lo or num > hi:
+        raise ModelPolicyError(
+            f"economy setting {name!r} out of range [{lo}, {hi}]")
+    if integer:
+        return float(int(num))
+    return num
+
+
+def validate_economy_settings(raw: Any) -> EconomySettings:
+    """Strictly validate one economy settings table; fail closed."""
+    if not isinstance(raw, Mapping):
+        raise ModelPolicyError("economy settings must be a table/mapping")
+    unknown = set(str(k) for k in raw) - set(ECONOMY_SETTINGS_KEYS)
+    if unknown:
+        raise ModelPolicyError(
+            f"unknown economy settings: {sorted(unknown)}")
+    body = dict(raw)
+    enabled = body.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ModelPolicyError("economy setting 'enabled' must be a bool")
+    restriction = body.get("restriction_ids", ())
+    if isinstance(restriction, str) or not isinstance(restriction,
+                                                      (list, tuple, set)):
+        raise ModelPolicyError(
+            "economy setting 'restriction_ids' must be a list of ids")
+    floor = body.get("min_completion_rate")
+    if floor is not None:
+        floor = _economy_num(floor, "min_completion_rate",
+                             lo=0.0, hi=1.0)
+    liability = body.get("max_liability_usd")
+    if liability is not None:
+        liability = _economy_num(liability, "max_liability_usd",
+                                 lo=0.0, hi=1e9)
+    return EconomySettings(
+        enabled=enabled,
+        max_attempts=int(_economy_num(body.get("max_attempts", 3),
+                                      "max_attempts", lo=1, hi=12,
+                                      integer=True)),
+        max_escalations=int(_economy_num(body.get("max_escalations", 1),
+                                         "max_escalations", lo=0, hi=4,
+                                         integer=True)),
+        min_samples=int(_economy_num(body.get("min_samples", 5),
+                                     "min_samples", lo=1, hi=10000,
+                                     integer=True)),
+        max_evidence_age_s=_economy_num(
+            body.get("max_evidence_age_s", 604800.0),
+            "max_evidence_age_s", lo=1.0, hi=7776000.0),
+        min_switch_advantage=_economy_num(
+            body.get("min_switch_advantage", 0.02),
+            "min_switch_advantage", lo=0.0, hi=1.0),
+        min_completion_rate=floor,
+        max_liability_usd=liability,
+        restriction_ids=tuple(str(x) for x in restriction),
+    )
+
+
+def _economy_raw_from_cfg(cfg: Any) -> Mapping | None:
+    """The raw economy table from cfg.economy_settings or the active profile."""
+    direct = getattr(cfg, "economy_settings", None) if cfg is not None else None
+    if isinstance(direct, Mapping) and direct:
+        return direct
+    if cfg is None:
+        return None
+    try:
+        profiles = getattr(cfg, "profiles", None)
+        active = str(getattr(cfg, "active_profile", "") or "")
+        if isinstance(profiles, Mapping) and active:
+            body = profiles.get(active)
+            if isinstance(body, Mapping):
+                table = body.get("economy")
+                if isinstance(table, Mapping) and table:
+                    return table
+    except Exception:
+        return None
+    return None
+
+
+def economy_settings_from_cfg(cfg: Any) -> EconomySettings | None:
+    """Validated economy settings, or ``None`` when not configured (legacy)."""
+    raw = _economy_raw_from_cfg(cfg)
+    if raw is None:
+        return None
+    return validate_economy_settings(raw)
+
+
+def _economy_evidence_from_cfg(cfg: Any) -> dict:
+    """Observed per-route evidence from ``cfg._economy_evidence``.
+
+    Production wiring feeds observed verification outcomes here (workstream
+    B / integration); invalid entries are dropped, never fabricated.
+    """
+    from . import cost_router as _cr
+    raw = getattr(cfg, "_economy_evidence", None) if cfg is not None else None
+    out: dict = {}
+    if not isinstance(raw, Mapping):
+        return out
+    for key, body in raw.items():
+        if not isinstance(body, Mapping):
+            continue
+        try:
+            out[str(key)] = _cr.RouteCompletionEvidence(**dict(body))
+        except Exception:
+            continue
+    return out
+
+
+def economy_context_from_cfg(cfg: Any, *, routes: Sequence[Route],
+                             current_route: Route | None = None,
+                             spent_usd: float = 0.0,
+                             deadline_s: float | None = None,
+                             now: float | None = None) -> Any:
+    """Build the frozen WP-9306 economy context, or ``None`` (legacy path).
+
+    ``None`` keeps the compatible WP-9618 economy price ranking. The context
+    is only built for explicit economy opt-in with validated settings;
+    ``cost_optimization="off"`` and disabled settings return ``None``.
+    """
+    from . import cost_router as _cr
+    settings = economy_settings_from_cfg(cfg)
+    if settings is None or not settings.enabled:
+        return None
+    optimization = str(getattr(cfg, "cost_optimization", "auto")
+                       or "auto").strip().lower()
+    if optimization == "off":
+        return None
+    policy = _cr.EconomyPolicy(
+        max_attempts=settings.max_attempts,
+        max_escalations=settings.max_escalations,
+        min_samples=settings.min_samples,
+        max_evidence_age_s=settings.max_evidence_age_s,
+        min_switch_advantage=settings.min_switch_advantage,
+        min_completion_rate=(Decimal(str(settings.min_completion_rate))
+                             if settings.min_completion_rate is not None
+                             else None),
+        max_liability_usd=(Decimal(str(settings.max_liability_usd))
+                           if settings.max_liability_usd is not None
+                           else None),
+    )
+    flat_rate = str(getattr(cfg, "provider_plan", "") or "").strip().lower()
+    flat_keys = frozenset(
+        r.key for r in (routes or ())
+        if not r.local) if flat_rate in ("glm-coding-plan", "flat-rate") \
+        else frozenset()
+    allowance = getattr(cfg, "_economy_attempt_allowance", None)
+    try:
+        allowance = int(allowance) if allowance is not None else None
+    except (TypeError, ValueError):
+        allowance = None
+    return _cr.EconomyContext(
+        current_route_key=(current_route.key if current_route is not None
+                           else ""),
+        evidence=_economy_evidence_from_cfg(cfg),
+        policy=policy,
+        remaining_deadline_s=(_finite_or_none(deadline_s)),
+        spent_usd=Decimal(str(max(0.0, float(spent_usd or 0.0)))),
+        restriction_ids=settings.restriction_ids,
+        attempt_allowance=allowance,
+        flat_rate_keys=flat_keys,
+        now=now,
+    )
+
+
+def _economy_signature_parts(cfg: Any) -> tuple:
+    """Economy-affecting settings/evidence revision fingerprint (WP-9306).
+
+    Never raises: an invalid economy table fingerprints as ``invalid`` so a
+    broken configuration still invalidates cached/derived clients (fail
+    closed) instead of silently reusing a stale signature.
+    """
+    try:
+        raw = _economy_raw_from_cfg(cfg)
+        raw_json = _canonical_policy_json(dict(raw)) if raw else ""
+    except Exception:
+        raw_json = "invalid"
+    try:
+        evidence_rev = str(getattr(cfg, "_economy_evidence_revision", "")
+                           or "")
+    except Exception:
+        evidence_rev = ""
+    return (raw_json, evidence_rev)
+
+
 def policy_signature(cfg: Any) -> tuple:
     """Fingerprint of ALL policy-affecting fields of ``cfg``.
 
@@ -1823,6 +2090,9 @@ def policy_signature(cfg: Any) -> tuple:
     (local_only, offline, max_cost, auto_route_allow_hosted), prices/versions,
     credentials, nested custom rules, and configured profiles so any in-place
     mutation invalidates cached/derived clients before dispatch.
+    WP-9306: additionally fingerprints ``cost_optimization`` (the explicit
+    economy disable switch), the validated economy settings table and the
+    economy evidence revision.
     """
     if cfg is None:
         return ()
@@ -1831,6 +2101,7 @@ def policy_signature(cfg: Any) -> tuple:
         val = getattr(cfg, name, None)
         return None if val is None else bool(val)
 
+    economy_settings_json, economy_evidence_rev = _economy_signature_parts(cfg)
     return (
         str(getattr(cfg, "model_policy_mode", "") or ""),
         str(getattr(cfg, "model_policy_pin", "") or ""),
@@ -1861,6 +2132,9 @@ def policy_signature(cfg: Any) -> tuple:
         str(getattr(cfg, "credential_id", "") or ""),
         _canonical_policy_json(getattr(cfg, "model_policy_rules", None)),
         _canonical_policy_json(getattr(cfg, "profiles", None)),
+        str(getattr(cfg, "cost_optimization", "auto") or "auto"),
+        economy_settings_json,
+        economy_evidence_rev,
     )
 
 
@@ -2210,20 +2484,30 @@ def resolve_cfg_route(
                                         deadline_s=deadline_s)
     custom_rules = (_custom_rules_from_cfg(cfg, routes, profile_for_key)
                     if mode == "custom" else ())
+    # WP-9306: build the frozen economy context for explicit economy opt-in;
+    # ``None`` keeps the compatible WP-9618 price-ranking path untouched.
+    economy_ctx = None
+    if mode == "economy":
+        economy_ctx = economy_context_from_cfg(
+            cfg, routes=routes, current_route=current_route,
+            spent_usd=spent_usd, deadline_s=deadline_s, now=now)
     decision = resolve_route(
         mode, routes=routes, constraints=constraints, pinned=pinned,
         consent=consent_from_cfg(cfg), custom_rules=custom_rules,
         current=current_route, task_type=task_type,
         expected_input_tokens=expected_input_tokens,
         expected_output_tokens=expected_output_tokens,
-        override_route=override_route, store=store, now=now)
+        override_route=override_route, store=store, now=now,
+        economy=economy_ctx)
     selected = ""
     if decision.allowed and decision.route is not None:
         selected = profile_for_key.get(decision.route.key, "")
     return ConfigPolicyResolution(
         configured=True, decision=decision, selected_profile=selected,
         route=decision.route if decision.allowed else None,
-        profile_for_key=profile_for_key, stale_cards=tuple(stale))
+        profile_for_key=profile_for_key, stale_cards=tuple(stale),
+        economy_decision=(decision.economy
+                          if decision is not None else None))
 
 
 def apply_route_to_cfg(cfg: Any, route: Route, *, selected_profile: str = "",
@@ -2328,6 +2612,10 @@ __all__ = [
     "ConfigPolicyResolution",
     "cfg_policy_mode",
     "policy_signature",
+    "EconomySettings",
+    "validate_economy_settings",
+    "economy_settings_from_cfg",
+    "economy_context_from_cfg",
     "route_for_profile",
     "routes_from_cfg",
     "resolve_cfg_route",

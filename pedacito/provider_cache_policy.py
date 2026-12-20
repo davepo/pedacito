@@ -1719,6 +1719,60 @@ def decide_service_tier(capability: CapabilityRecord | None,
 
 
 # ---------------------------------------------------------------------------
+# WP-9306 batch-tier availability (frozen accounting boundary)
+# ---------------------------------------------------------------------------
+#
+# The inspected runtime has NO established real asynchronous batch
+# submission path. Synchronous requests may therefore never claim batch
+# savings; batch is permitted only for explicitly independent,
+# latency-tolerant jobs through a qualified asynchronous provider adapter
+# with submission/job/result identity, cancellation, restart and settlement.
+# Until such an adapter exists and is qualified, every batch claim returns
+# ``batch_unavailable`` and the caller must use an authorized synchronous
+# alternative or refuse. Simulated delivery is never real batch savings.
+
+BATCH_UNAVAILABLE = "batch_unavailable"
+
+# Set only by a qualified asynchronous batch adapter (submission/job/result
+# identity, cancellation, restart, settlement). None = no qualified adapter.
+QUALIFIED_ASYNC_BATCH_ADAPTER: Any = None
+
+
+def batch_tier_status(*, capability: CapabilityRecord | None = None) -> str:
+    """``batch_unavailable`` until a qualified async adapter is registered.
+
+    A documented ``supports_batch`` capability flag is provider metadata,
+    not an established synchronous submission path; it never unlocks batch
+    claims here on its own.
+    """
+    if QUALIFIED_ASYNC_BATCH_ADAPTER is None:
+        return BATCH_UNAVAILABLE
+    if capability is not None and not capability.supports_batch:
+        return "tier_unsupported"
+    return "batch_qualified"
+
+
+def economy_tier_recommendation(requested_tier: str, *,
+                                capability: CapabilityRecord | None = None,
+                                latency_tolerant: bool = False) -> str:
+    """The tier an economy decision may actually recommend (WP-9306 §4).
+
+    Batch never survives here without a qualified async adapter: the result
+    is ``batch_unavailable`` and the authorized synchronous alternative
+    (standard/flex where documented) applies instead.
+    """
+    req = _normalize_tier(requested_tier)
+    if req in ("batch", "async", "asynchronous"):
+        status = batch_tier_status(capability=capability)
+        if status == BATCH_UNAVAILABLE:
+            return BATCH_UNAVAILABLE
+        return req
+    decision = decide_service_tier(capability, req,
+                                   latency_tolerant=latency_tolerant)
+    return str(decision.delivered_tier or "standard")
+
+
+# ---------------------------------------------------------------------------
 # Settlement from receipts (usage + delivered tier)
 # ---------------------------------------------------------------------------
 

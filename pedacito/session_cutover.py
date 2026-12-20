@@ -2327,6 +2327,26 @@ def get_status(
     return out
 
 
+# --------------------------------------------------------------------------
+# WP-9306 economy precedence against an active cutover chain
+# --------------------------------------------------------------------------
+
+ECONOMY_SCOPE_STAGE_LOCKED = "stage_locked"
+ECONOMY_SCOPE_UNCONSTRAINED = "unconstrained"
+
+
+def economy_cutover_scope(cutover_active: bool) -> str:
+    """WP-9306 §2 precedence item 3: an ACTIVE WP-9621 policy selects the
+    stage and destination. Economy may then optimize only permissible
+    same-route settings; it can never move, skip, rewind or disable a stage
+    or add a hosted hop. With no active chain the economy comparison of
+    authorized hosted routes is unconstrained (still inside every hard
+    boundary). Pure predicate; cutover contracts are untouched.
+    """
+    return ECONOMY_SCOPE_STAGE_LOCKED if cutover_active \
+        else ECONOMY_SCOPE_UNCONSTRAINED
+
+
 __all__ = [
     "POLICY_SCHEMA", "STATE_SCHEMA", "STATUS_SCHEMA", "DECISION_SCHEMA",
     "PREVIEW_SCHEMA", "PREPARE_SCHEMA", "PERMIT_SCHEMA", "ERROR_SCHEMA",
@@ -2336,5 +2356,6 @@ __all__ = [
     "edit_policy", "disable_policy", "get_status", "prepare_attempt",
     "commit_attempt", "validate_dispatch", "resume_cutover", "record_pause",
     "payload_digest", "canonical_digest", "resolve_route_ref",
-    "consolidate_ledgers",
+    "consolidate_ledgers", "economy_cutover_scope",
+    "ECONOMY_SCOPE_STAGE_LOCKED", "ECONOMY_SCOPE_UNCONSTRAINED",
 ]

@@ -1596,7 +1596,20 @@ class BudgetCompletionController:
         grant: Any = None,
         *,
         now: float | None = None,
+        routing_check: Any = None,
+        routing_update: Any = None,
     ) -> str:
+        """Reserve under the protected controller, journal-first.
+
+        WP-9306: optional ``routing_check``/``routing_update`` carry the
+        WP-9621 cutover callbacks through the controller so the routing
+        decision is revalidated/committed in the SAME durable ledger write
+        as the protected reservation (controller-first lock ordering is
+        preserved). A ledger that cannot carry the callbacks is refused
+        BEFORE any reservation exists; a controller journal failure after
+        the ledger write rolls the reservation back (exactly one
+        reservation or none).
+        """
         ts = self._now(now)
         with self._locked() as state:
             lstate = self._read_ledger_state()
@@ -1678,40 +1691,90 @@ class BudgetCompletionController:
                 "created_at": ts,
             }
             self._save_state_unlocked(state)
+            carry_routing = routing_check is not None \
+                or routing_update is not None
+            if carry_routing:
+                # Fail closed BEFORE any reservation exists: the composed
+                # operation must never silently drop a cutover callback.
+                try:
+                    import inspect as _inspect
+                    ledger_params = _inspect.signature(
+                        self.ledger.reserve).parameters
+                except (TypeError, ValueError):
+                    ledger_params = {}
+                missing = [name for name, cb in
+                           (("routing_check", routing_check),
+                            ("routing_update", routing_update))
+                           if cb is not None and name not in ledger_params]
+                if missing:
+                    self._refuse_locked(
+                        state,
+                        reason_code="routing_callback_unsupported",
+                        message=(
+                            "Protected-budget reservation cannot carry the "
+                            f"WP-9621 routing callback(s) {missing}; refusing "
+                            "before egress rather than dropping cutover "
+                            "authority."
+                        ),
+                        category=cat,
+                        caller_id=caller_id,
+                        quote=quote,
+                    )
             try:
-                rid = self.ledger.reserve(quote, now=ts)
+                if carry_routing:
+                    rid = self.ledger.reserve(
+                        quote, now=ts,
+                        routing_check=routing_check,
+                        routing_update=routing_update)
+                else:
+                    rid = self.ledger.reserve(quote, now=ts)
             except Exception:
                 state["pending_reservations"].pop(nonce, None)
                 raise
             active = (self._read_ledger_state().get("active_reservations") or {}).get(rid)
             actual_bound = _active_bound_micro(active) if isinstance(active, dict) else bound_micro
-            state.setdefault("reservations", {})[rid] = {
-                "reservation_id": rid,
-                "category": cat,
-                "caller_id": str(caller_id or ""),
-                "grant_id": grant_id,
-                "root_task_id": str(getattr(quote, "root_task_id", "") or ""),
-                "child_id": str(getattr(quote, "child_id", "") or ""),
-                "attempt_id": str(getattr(quote, "attempt_id", "") or ""),
-                "request_id": str(getattr(quote, "request_id", "") or ""),
-                "retry_of": str(getattr(quote, "retry_of", "") or ""),
-                "provider": str(getattr(quote, "provider", "") or ""),
-                "model": str(getattr(quote, "model", "") or ""),
-                "endpoint": str(getattr(quote, "endpoint", "") or ""),
-                "bound_micro_usd": int(actual_bound),
-                "created_at": ts,
-                "status": "active",
-                "outcome_recorded": False,
-            }
-            state["pending_reservations"].pop(nonce, None)
-            if grec:
-                grec["uses_used"] = int(grec.get("uses_used") or 0) + 1
-                grec["last_used_at"] = ts
-                if cat == CATEGORY_RECOVERY:
-                    entitlement = (state.get("recovery_entitlements") or {}).get(failure_id)
-                    if isinstance(entitlement, dict):
-                        entitlement["consumed"] = True
-                        entitlement["reservation_id"] = rid
+            try:
+                state.setdefault("reservations", {})[rid] = {
+                    "reservation_id": rid,
+                    "category": cat,
+                    "caller_id": str(caller_id or ""),
+                    "grant_id": grant_id,
+                    "root_task_id": str(getattr(quote, "root_task_id", "") or ""),
+                    "child_id": str(getattr(quote, "child_id", "") or ""),
+                    "attempt_id": str(getattr(quote, "attempt_id", "") or ""),
+                    "request_id": str(getattr(quote, "request_id", "") or ""),
+                    "retry_of": str(getattr(quote, "retry_of", "") or ""),
+                    "provider": str(getattr(quote, "provider", "") or ""),
+                    "model": str(getattr(quote, "model", "") or ""),
+                    "endpoint": str(getattr(quote, "endpoint", "") or ""),
+                    "bound_micro_usd": int(actual_bound),
+                    "created_at": ts,
+                    "status": "active",
+                    "outcome_recorded": False,
+                }
+                state["pending_reservations"].pop(nonce, None)
+                if grec:
+                    grec["uses_used"] = int(grec.get("uses_used") or 0) + 1
+                    grec["last_used_at"] = ts
+                    if cat == CATEGORY_RECOVERY:
+                        entitlement = (state.get("recovery_entitlements") or {}).get(failure_id)
+                        if isinstance(entitlement, dict):
+                            entitlement["consumed"] = True
+                            entitlement["reservation_id"] = rid
+            except Exception:
+                if not carry_routing:
+                    raise
+                # Composed WP-9306 operation: the controller journal could
+                # not own the reservation, so roll it back -- exactly one
+                # reservation or none, never an orphan protected hold.
+                state["pending_reservations"].pop(nonce, None)
+                try:
+                    self.ledger.release_unbilled(
+                        rid, reason="controller_journal_failure")
+                except Exception:
+                    pass
+                self._save_state_unlocked(state)
+                raise
             lstate2 = self._read_ledger_state()
             self._reconcile_locked(state, lstate2)
             self._record_warnings_locked(state, lstate2)

@@ -1616,7 +1616,12 @@ PROFILE_EXTRA_FIELDS = {"model_size_bytes": int, "sort_order": int,
                          "model_digest": str, "server_build": str,
                          "server_version": str, "runtime_version": str,
                          "hardware_id": str, "capability_overrides": dict,
-                         "calibration_overrides": dict}
+                         "calibration_overrides": dict,
+                         # WP-9306: optional validated economy routing table
+                         # (limits/quality/evidence policy). Validated by
+                         # model_policy.validate_economy_settings; absent
+                         # means legacy WP-9618 economy behavior.
+                         "economy": dict}
 
 PROFILE_SORT_MODES = (
     "manual",
