@@ -502,6 +502,18 @@ def _path_within(path: Path, parent: Path) -> bool:
 # ---------------------------------------------------------------------------
 # Aggregation (wp9306.report.v1)
 # ---------------------------------------------------------------------------
+def _trial_is_measured(trial: dict) -> bool:
+    """True only when a trial is explicitly non-simulated (``simulated is
+    False``) AND carries the ``measured`` evidence label. Anything missing,
+    ambiguous or simulated fails closed -- it never counts as measured.
+
+    WP-9306 Repair 1 (F01): simulated/unmeasured evidence can never
+    establish adoption, so the comparator check below is strict."""
+    if trial.get("simulated") is not False:
+        return False
+    return str(trial.get("evidence") or "") == EVIDENCE_MEASURED
+
+
 def _trial_spend(trial: dict) -> Decimal | None:
     """Metered spend of one trial: corrections replace superseded amounts
     (latest receipt revision per attempt wins), summed over ALL billable
@@ -573,7 +585,7 @@ def aggregate_report(manifest: dict, trials: list[dict]) -> dict:
     errors: list[str] = []
     errors.extend(validate_manifest(manifest))
     candidate_sha = str(manifest.get("candidate_sha") or "")
-    seen_roots: dict[str, str] = {}
+    seen_roots: dict[str, tuple] = {}
     seen_identities: set[tuple] = set()
     clean = True
     tampered = False
@@ -591,16 +603,44 @@ def aggregate_report(manifest: dict, trials: list[dict]) -> dict:
             clean = False
         seen_identities.add(identity)
         root = str(trial.get("root_id") or "")
-        if root in seen_roots and seen_roots[root] != identity[0]:
-            # One root may span repetitions/conditions, but never two tasks.
-            errors.append(f"duplicated root across tasks: {root}")
-            clean = False
-        seen_roots.setdefault(root, identity[0])
+        if root:
+            # WP-9306 Repair 1 (F02): one root_id identifies exactly one
+            # (task, repetition) root trial. It may span the conditions of
+            # that root, but never two tasks, two repetitions, or two
+            # trials of the same (condition, cache regime).
+            prev = seen_roots.get(root)
+            if prev is None:
+                seen_roots[root] = identity
+            elif prev[0] != identity[0]:
+                errors.append(f"duplicated root across tasks: {root}")
+                clean = False
+            elif prev[1] != identity[1]:
+                errors.append(f"duplicated root across repetitions: "
+                              f"{root}")
+                clean = False
+            elif (prev[2], prev[3]) == (identity[2], identity[3]):
+                errors.append(f"duplicated root within the same "
+                              f"condition/cache regime: {root}")
+                clean = False
         grader_hash = str(trial.get("grader_hash") or "")
         expected = str((manifest.get("grader_hashes") or {}).get(
             identity[0], ""))
-        if expected and grader_hash and grader_hash != expected:
-            tampered = True
+        if expected:
+            # WP-9306 Repair 1 (F02): a manifest-required grader hash can
+            # never be missing -- silence is not verification.
+            if not grader_hash:
+                errors.append(f"missing grader hash for {identity[0]} "
+                              f"(required by the manifest)")
+                clean = False
+            elif grader_hash != expected:
+                tampered = True
+                clean = False
+        # WP-9306 Repair 1 (F02): every per-trial candidate binding must
+        # match the manifest candidate SHA.
+        trial_sha = str(trial.get("candidate_sha") or "")
+        if trial_sha and candidate_sha and trial_sha != candidate_sha:
+            errors.append(f"candidate mismatch: trial candidate_sha "
+                          f"{trial_sha!r} != manifest {candidate_sha!r}")
             clean = False
     if tampered:
         errors.append("grader tampering detected (hash mismatch)")
@@ -623,6 +663,7 @@ def aggregate_report(manifest: dict, trials: list[dict]) -> dict:
     insufficient = int(calibration.get("samples") or 0) < 3
 
     per_condition: dict[str, dict] = {}
+    ungraded_verified = 0
     for condition in manifest.get("condition_order") or []:
         rows = [t for t in trials if str(t.get("condition")) == condition]
         spend = Decimal("0")
@@ -647,7 +688,14 @@ def aggregate_report(manifest: dict, trials: list[dict]) -> dict:
             else:
                 spend += amount
             if trial.get("verification") == "verified":
-                verified_roots += 1
+                # WP-9306 Repair 1 (F02): an independently verified root
+                # requires independent grading (``graded is True``); an
+                # ungraded "verified" claim fails closed, is never counted
+                # as a verified root, and rejects the report below.
+                if trial.get("graded") is True:
+                    verified_roots += 1
+                else:
+                    ungraded_verified += 1
             if trial.get("first_pass_verified"):
                 first_pass += 1
             if trial.get("rescue"):
@@ -691,6 +739,15 @@ def aggregate_report(manifest: dict, trials: list[dict]) -> dict:
                     Decimal("0.000001"), rounding=ROUND_HALF_UP))
                 if spend_known and verified_roots > 0 else None),
         }
+
+    # WP-9306 Repair 1 (F02): an ungraded trial claiming
+    # verification=verified is an integrity failure -- the report is
+    # rejected, never silently counted as an independently verified root.
+    if ungraded_verified:
+        errors.append(f"{ungraded_verified} ungraded trial(s) claimed "
+                      f"verification=verified without independent grading "
+                      f"(graded is not True)")
+        clean = False
 
     # Paired comparator: economy-on versus the preregistered baseline,
     # matched by (task, repetition, cache regime).
@@ -738,6 +795,26 @@ def aggregate_report(manifest: dict, trials: list[dict]) -> dict:
 
     total_verified = sum(v["verified_roots"]
                          for v in per_condition.values())
+    # WP-9306 Repair 1 (F01): the adoption gate fails closed unless EVERY
+    # matched hosted-only baseline/candidate trial is measured (explicitly
+    # non-simulated with the ``measured`` evidence label). The facts are
+    # frozen into the report so evaluate_adoption never needs the raw
+    # trials, and a single non-simulated unrelated trial can never flip
+    # the report-level simulated flag.
+    matched_baseline = [baseline_rows[k] for k in matched_keys]
+    matched_candidate = [candidate_rows[k] for k in matched_keys]
+    adoption_evidence = {
+        "matched_trials": len(matched_keys),
+        "baseline_measured": (bool(matched_keys)
+                              and all(_trial_is_measured(t)
+                                      for t in matched_baseline)),
+        "candidate_measured": (bool(matched_keys)
+                               and all(_trial_is_measured(t)
+                                       for t in matched_candidate)),
+        "all_matched_measured": (bool(matched_keys) and all(
+            _trial_is_measured(t)
+            for t in matched_baseline + matched_candidate)),
+    }
     viability = "viable"
     inconclusive_reasons: list[str] = []
     if not clean or errors:
@@ -801,6 +878,7 @@ def aggregate_report(manifest: dict, trials: list[dict]) -> dict:
                 paired_elapsed["candidate"], 95),
         },
         "strata": strata,
+        "adoption_evidence": adoption_evidence,
         "viability": viability,
         "inconclusive_reasons": inconclusive_reasons,
         "rejection_reasons": errors,
@@ -821,8 +899,13 @@ def aggregate_report(manifest: dict, trials: list[dict]) -> dict:
                       "v0.9.2 baseline identity)"),
             "trials": historical.get("trials", 0),
         },
-        "simulated_evidence": all(
-            bool(t.get("simulated")) for t in trials) if trials else True,
+        # WP-9306 Repair 1 (F01): ANY non-measured trial (simulated flag or
+        # evidence label != measured) keeps this True -- a single measured
+        # unrelated trial can never flip the report to "measured".
+        "simulated_evidence": any(
+            bool(t.get("simulated"))
+            or str(t.get("evidence") or "") != EVIDENCE_MEASURED
+            for t in trials) if trials else True,
     }
     report["adoption"] = evaluate_adoption(report)
     return report
@@ -839,22 +922,36 @@ def evaluate_adoption(report: dict) -> dict:
     """The adoption gate. ONLY measured matched hosted-only results may
     establish adoption; simulated evidence always yields
     ``adoption_eligible=false``, even when synthetic values satisfy every
-    threshold."""
+    threshold.
+
+    WP-9306 Repair 1 (F01): the gate fails closed unless EVERY matched
+    hosted-only baseline/candidate trial is measured (``simulated is
+    False`` and ``evidence == "measured"``), per the frozen
+    ``report["adoption_evidence"]`` facts. Reports without those facts fail
+    closed as well."""
     per = report.get("conditions") or {}
     baseline = per.get(ADOPTION_BASELINE) or {}
     candidate = per.get(ADOPTION_CANDIDATE) or {}
     paired = report.get("paired") or {}
     simulated = bool(report.get("simulated_evidence", True))
+    adopt_evidence = report.get("adoption_evidence") or {}
+    matched_measured = (bool(adopt_evidence.get("all_matched_measured"))
+                        and int(adopt_evidence.get("matched_trials") or 0)
+                        > 0)
     checks: dict[str, dict] = {}
 
     def _record(name: str, ok: bool | None, detail: str):
         checks[name] = {"passed": ok, "detail": detail}
 
-    if simulated:
-        _record("measured_evidence", False,
-                "simulated evidence can never establish adoption")
+    if matched_measured:
+        _record("measured_evidence", True,
+                "every matched baseline/candidate trial is measured "
+                "(simulated is False and evidence == 'measured')")
     else:
-        _record("measured_evidence", True, "measured matched evidence")
+        _record("measured_evidence", False,
+                "simulated/unmeasured evidence can never establish "
+                "adoption: every matched baseline/candidate trial must be "
+                "measured (simulated is False and evidence == 'measured')")
     if report.get("viability") not in ("viable", None):
         _record("viability", False,
                 f"report viability is {report.get('viability')}")
@@ -917,7 +1014,10 @@ def evaluate_adoption(report: dict) -> dict:
     _record("hosted_only_matched", bool(hosted_only),
             "adoption comparators are hosted-only")
 
-    eligible = (not simulated
+    # WP-9306 Repair 1 (F01): fail closed -- eligibility requires every
+    # matched comparator trial to be measured, on top of viability, cap and
+    # every recorded check.
+    eligible = (matched_measured
                 and report.get("viability") == "viable"
                 and not report.get("cap_exhausted")
                 and all(check.get("passed") for check in checks.values()))

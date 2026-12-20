@@ -316,17 +316,26 @@ def tool_task(index, cfg, client, brief: str, parent=None) -> str:
     # WP-9306 §3: child + concurrent fan-out admission against the root
     # economy budget, enforced BEFORE the child is spawned (opt-in: inert
     # without cfg._economy_execution_state; a refusal never consumes budget).
+    # WP-9306 Repair 1 (F08): the fan-out slot is acquired FIRST and the
+    # child slot second, so a refused spawn (fan-out limit reached) never
+    # consumes children_spawned; if the child admission is then refused,
+    # the fan-out slot acquired here is released immediately.
     from .tools import navigation as _nav_mod
-    _eco_child, _child_ok = _nav_mod.economy_child_gate(cfg)
-    if not _child_ok:
-        return ("ERROR: economy execution bound reached: the child budget "
-                "for this root task is exhausted. Do the work yourself with "
-                "the existing tools.")
     _eco_fan, _fan_ok = _nav_mod.economy_fan_out_gate(cfg)
     if not _fan_ok:
         return ("ERROR: economy execution bound reached: the concurrent "
                 "fan-out limit for this root task is exhausted. Do the work "
                 "yourself with the existing tools.")
+    _eco_child, _child_ok = _nav_mod.economy_child_gate(cfg)
+    if not _child_ok:
+        if _eco_fan is not None:
+            try:
+                _eco_fan.release_fan_out()
+            except Exception:
+                pass
+        return ("ERROR: economy execution bound reached: the child budget "
+                "for this root task is exhausted. Do the work yourself with "
+                "the existing tools.")
     _fan_state = _eco_fan
     from .agent import Agent
     from .explain import EXPLAIN_GATHER_BASE

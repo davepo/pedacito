@@ -269,20 +269,42 @@ def _cmd_models_update_catalog(args) -> int:
     return 0
 
 
+def _economy_settings_presence(cfg) -> tuple[bool, str]:
+    """``(present, validation-error)`` for the WP-9306 economy settings.
+
+    WP-9306 Repair 1 (F10): resolves BOTH the programmatic
+    ``cfg.economy_settings`` table and the documented profile-level
+    ``[profiles.NAME.economy]`` table through the frozen
+    ``model_policy.economy_settings_from_cfg`` validation. Never raises:
+    an invalid table is reported safely as absent together with its error
+    text."""
+    try:
+        from .. import model_policy as mp
+        settings = mp.economy_settings_from_cfg(cfg)
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+    return settings is not None, ""
+
+
 def _economy_offline_view(cfg) -> dict:
     """The WP-9306 economy explanation from local config only (no network,
     no model calls, no metadata fetch). Counters are objective observations,
     never savings claims."""
+    settings_present, settings_error = _economy_settings_presence(cfg)
     view = {
         "policy_mode": str(getattr(cfg, "model_policy_mode", "") or ""),
         "cost_optimization": str(getattr(cfg, "cost_optimization", "") or ""),
-        "economy_settings_present": bool(
-            getattr(cfg, "economy_settings", None)),
+        "economy_settings_present": settings_present,
         "evidence_present": bool(getattr(cfg, "_economy_evidence", None)),
         "counters_are_observations": True,
         "savings_claimed": False,
         "notes": [],
     }
+    if settings_error:
+        view["notes"].append(
+            "economy settings failed validation and are treated as absent "
+            f"until fixed ({settings_error}); the legacy WP-9618 price "
+            "ranking stays untouched")
     if view["policy_mode"] == "economy":
         view["notes"].append(
             "economy mode ranks eligible hosted routes by expected completion "
