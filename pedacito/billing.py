@@ -4668,9 +4668,10 @@ class BillingLedger:
         Immutable adjustment records are appended and the effective attempt
         view is replaced atomically:
 
-        - duplicate (source, sequence, fingerprint) updates are no-ops;
-        - stale (older sequence/version from the same source) updates are
-          rejected;
+        - duplicate (source, version, sequence, fingerprint) tuple updates
+          are no-ops;
+        - stale (older (version, sequence) tuple from the same source)
+          updates are rejected;
         - conflicting updates (different content for the same target from a
           different source) are flagged and rejected, retaining the
           unresolved liability until valid reconciliation;
@@ -4724,9 +4725,12 @@ class BillingLedger:
                 no_write[0] = True
                 return {"status": "unknown_target", "applied": False}
             target_eid = str(target.get("entry_id") or "")
-            # Duplicate/stale/conflict bookkeeping scoped to this target.
-            max_version = 0
-            max_sequence = 0
+            # Duplicate/stale/conflict bookkeeping scoped to
+            # (source_id, target_entry_id). WP-9619 R1-F01: track the max
+            # applied (version, sequence) tuple, never independent component
+            # maxima (a version bump resets the sequence legitimately).
+            # Starting from None avoids a phantom (0, 0) prior tuple.
+            max_vs: tuple[int, int] | None = None
             for adj in adjustments:
                 if not isinstance(adj, dict) or adj.get("source_id") != source_id:
                     continue
@@ -4734,14 +4738,15 @@ class BillingLedger:
                     continue
                 adj_seq = int(adj.get("sequence") or 0)
                 adj_version = int(adj.get("version") or 0)
-                if adj_seq == sequence:
+                adj_vs = (adj_version, adj_seq)
+                if adj_vs == (version, sequence):
                     if adj.get("fingerprint") != fingerprint:
                         no_write[0] = True
                         return {
                             "status": "conflict",
                             "applied": False,
-                            "reason": "same source/sequence with a different "
-                                      "content fingerprint",
+                            "reason": "same source/version/sequence with a "
+                                      "different content fingerprint",
                         }
                     no_write[0] = True
                     return {
@@ -4749,9 +4754,10 @@ class BillingLedger:
                         "applied": False,
                         "adjustment_id": str(adj.get("adjustment_id") or ""),
                     }
-                max_version = max(max_version, adj_version)
-                max_sequence = max(max_sequence, adj_seq)
-            if (version, sequence) < (max_version, max_sequence):
+                if max_vs is None or adj_vs > max_vs:
+                    max_vs = adj_vs
+            if max_vs is not None and (version, sequence) < max_vs:
+                max_version, max_sequence = max_vs
                 no_write[0] = True
                 return {
                     "status": "stale",
@@ -4761,6 +4767,7 @@ class BillingLedger:
                               f"{max_sequence} for source {source_id} on "
                               f"target {target_eid}",
                     "latest_version": max_version,
+                    "latest_sequence": max_sequence,
                 }
             for adj in adjustments:
                 if (

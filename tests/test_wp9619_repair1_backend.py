@@ -663,11 +663,188 @@ def test_f06_monotonicity_scoped_per_target(tmp_path):
         "source_id": "sA", "sequence": 0, "version": 1,
         "reservation_id": rid_b, "actual_micro_usd": 2200})
     assert stale_seq["status"] == "stale"
-    # Same source+sequence with different content: conflict (not applied).
+    # Same (version, sequence) with different content: conflict (not applied).
     con = led.apply_receipt_correction({
-        "source_id": "sA", "sequence": 1, "version": 3,
+        "source_id": "sA", "sequence": 1, "version": 2,
         "reservation_id": rid_a, "actual_micro_usd": 1300})
     assert con["status"] == "conflict"
+    # WP9619-R1-F01: a version bump with a reset sequence is a new tuple and
+    # must apply, not be rejected as a sequence-only conflict.
+    bumped = led.apply_receipt_correction({
+        "source_id": "sA", "sequence": 1, "version": 3,
+        "reservation_id": rid_a, "actual_micro_usd": 1300})
+    assert bumped["status"] == "applied"
+
+
+# ================================================== WP9619-R1-F01 (Repair 2)
+
+
+def _row_for(rep, rid):
+    for row in rep["detail"]["attempts"]:
+        if row.get("reservation_id") == rid:
+            return row
+    raise AssertionError(f"no attempt row for reservation {rid}")
+
+
+def _apply_chain(led, rid, chain):
+    for version, sequence, micro in chain:
+        res = led.apply_receipt_correction({
+            "source_id": "srcA", "version": version, "sequence": sequence,
+            "reservation_id": rid, "actual_micro_usd": micro})
+        assert res["status"] == "applied"
+
+
+def test_r1f01_repro1_tuple_chain_all_applied(tmp_path):
+    # Exact repro 1: (1, 10) -> (2, 1) -> (2, 2) must all apply; the old
+    # component-max bookkeeping falsely rejected (2, 2) as "stale".
+    led, path, cfg, rid_a, _ = _two_settled(tmp_path, name="f06r1")
+    _apply_chain(led, rid_a, ((1, 10, 2000), (2, 1, 2100), (2, 2, 2200)))
+    rep = ur.project_usage(led, ur.UsageQuery())
+    assert len(rep["detail"]["adjustments"]) == 3
+    row = _row_for(rep, rid_a)
+    assert row["cost"]["actual_micro_usd"] == 2200
+    assert row["money_evidence"]["amount_source"] == "provider_corrected"
+    assert row["money_evidence"]["arithmetic"]["total_micro_usd"] == 2200
+    assert row["cost"]["retained_liability_micro_usd"] == 0
+
+
+def test_r1f01_repro2_version_bump_reset_sequence_applies(tmp_path):
+    # Exact repro 2: (1, 1) -> (2, 1) is a legitimate version bump with a
+    # reset sequence, never a sequence-only "conflict".
+    led, path, cfg, rid_a, _ = _two_settled(tmp_path, name="f06r2")
+    first = led.apply_receipt_correction({
+        "source_id": "srcA", "version": 1, "sequence": 1,
+        "reservation_id": rid_a, "actual_micro_usd": 1000})
+    assert first["status"] == "applied"
+    bump = led.apply_receipt_correction({
+        "source_id": "srcA", "version": 2, "sequence": 1,
+        "reservation_id": rid_a, "actual_micro_usd": 1100})
+    assert bump["status"] == "applied"
+    rep = ur.project_usage(led, ur.UsageQuery())
+    row = _row_for(rep, rid_a)
+    assert row["cost"]["actual_micro_usd"] == 1100
+    assert row["money_evidence"]["amount_source"] == "provider_corrected"
+    assert row["money_evidence"]["arithmetic"]["total_micro_usd"] == 1100
+
+
+def test_r1f01_ordering_stale_duplicate_conflict_after_chain(tmp_path):
+    # After (1, 10) -> (2, 1) -> (2, 2): tuple ordering, exact-tuple
+    # duplicate/conflict and historical replay/tamper are all true no-ops.
+    led, path, cfg, rid_a, _ = _two_settled(tmp_path, name="f06r1b")
+    _apply_chain(led, rid_a, ((1, 10, 2000), (2, 1, 2100), (2, 2, 2200)))
+    bytes1 = path.read_bytes()
+    rev1 = led.ledger_revision()
+    base = {"source_id": "srcA", "reservation_id": rid_a}
+
+    # Same version, lower sequence: stale with latest tuple reported.
+    st = led.apply_receipt_correction(
+        dict(base, version=2, sequence=0, actual_micro_usd=2050))
+    assert st["status"] == "stale"
+    assert st["latest_version"] == 2
+    assert st["latest_sequence"] == 2
+    # Lower version with a higher sequence than the historical (1, 10):
+    # still stale under exact tuple ordering.
+    st2 = led.apply_receipt_correction(
+        dict(base, version=1, sequence=11, actual_micro_usd=2050))
+    assert st2["status"] == "stale"
+    # Identical replay of the current tuple: duplicate.
+    dup = led.apply_receipt_correction(
+        dict(base, version=2, sequence=2, actual_micro_usd=2200))
+    assert dup["status"] == "duplicate"
+    # Differing content for the exact same tuple: conflict.
+    con = led.apply_receipt_correction(
+        dict(base, version=2, sequence=2, actual_micro_usd=2300))
+    assert con["status"] == "conflict"
+    # Historical replay of the applied (1, 10): duplicate, never re-applied.
+    hist = led.apply_receipt_correction(
+        dict(base, version=1, sequence=10, actual_micro_usd=2000))
+    assert hist["status"] == "duplicate"
+    # Historical tamper of (1, 10): conflict, never re-applied.
+    tamper = led.apply_receipt_correction(
+        dict(base, version=1, sequence=10, actual_micro_usd=9999))
+    assert tamper["status"] == "conflict"
+    # Every outcome above is a true no-op: bytes and revision unchanged.
+    assert path.read_bytes() == bytes1
+    assert led.ledger_revision() == rev1
+
+
+def test_r1f01_cross_target_independence(tmp_path):
+    # A high tuple (2, 10) on target e1 must never make (1, n) on target e2
+    # stale: monotonicity is scoped per (source_id, target_entry_id).
+    led, path, cfg, rid_a, rid_b = _two_settled(tmp_path, name="f06r1c")
+    hi = led.apply_receipt_correction({
+        "source_id": "srcA", "version": 2, "sequence": 10,
+        "reservation_id": rid_a, "actual_micro_usd": 5000})
+    assert hi["status"] == "applied"
+    one = led.apply_receipt_correction({
+        "source_id": "srcA", "version": 1, "sequence": 1,
+        "reservation_id": rid_b, "actual_micro_usd": 100})
+    assert one["status"] == "applied"
+    two = led.apply_receipt_correction({
+        "source_id": "srcA", "version": 1, "sequence": 2,
+        "reservation_id": rid_b, "actual_micro_usd": 200})
+    assert two["status"] == "applied"
+    rep = ur.project_usage(led, ur.UsageQuery())
+    assert _row_for(rep, rid_b)["cost"]["actual_micro_usd"] == 200
+
+
+def test_r1f01_cross_source_conflict_true_noop(tmp_path):
+    # A different source on the same target stays a conflict no-op even
+    # though its own tuple would not be stale.
+    led, path, cfg, rid_a, _ = _two_settled(tmp_path, name="f06r1d")
+    res = led.apply_receipt_correction({
+        "source_id": "srcA", "version": 1, "sequence": 1,
+        "reservation_id": rid_a, "actual_micro_usd": 1000})
+    assert res["status"] == "applied"
+    bytes1 = path.read_bytes()
+    rev1 = led.ledger_revision()
+    con = led.apply_receipt_correction({
+        "source_id": "srcB", "version": 1, "sequence": 1,
+        "reservation_id": rid_a, "actual_micro_usd": 1500})
+    assert con["status"] == "conflict"
+    assert path.read_bytes() == bytes1
+    assert led.ledger_revision() == rev1
+
+
+def test_r1f01_negative_micro_usd_rejected_true_noop(tmp_path):
+    # Invalid amounts raise BillingError without touching durable state.
+    led, path, cfg, rid_a, _ = _two_settled(tmp_path, name="f06r1e")
+    bytes0 = path.read_bytes()
+    rev0 = led.ledger_revision()
+    with pytest.raises(billing.BillingError):
+        led.apply_receipt_correction({
+            "source_id": "srcA", "version": 1, "sequence": 1,
+            "reservation_id": rid_a, "actual_micro_usd": -1})
+    with pytest.raises(billing.BillingError):
+        led.apply_receipt_correction({
+            "source_id": "srcA", "version": 1, "sequence": 1,
+            "reservation_id": rid_a, "actual_micro_usd": "not-an-int"})
+    assert path.read_bytes() == bytes0
+    assert led.ledger_revision() == rev0
+
+
+def test_r1f01_multistep_correction_keeps_complete_evidence(tmp_path):
+    # ambiguous_retained -> (1, 10) -> (2, 1) -> (2, 2): the final effective
+    # state stays complete/provider_corrected with zero retained liability.
+    path = tmp_path / "f06r1f.json"
+    led = billing.BillingLedger(
+        path, root_task_id="t_f06r1f", max_cost_usd=0.0)
+    cfg = _cfg()
+    rid_a = led.reserve(_quote(cfg))
+    led.mark_dispatched(rid_a)
+    led.retain_ambiguous(rid_a, reason="dropped after accept")
+    _apply_chain(led, rid_a, ((1, 10, 1000), (2, 1, 1100), (2, 2, 1200)))
+    rep = ur.project_usage(led, ur.UsageQuery())
+    row = rep["detail"]["attempts"][0]
+    assert row["status"] == "settled"
+    assert row["usage_status"] == "complete"
+    assert row["cost"]["actual_micro_usd"] == 1200
+    assert row["cost"]["amount_source"] == "provider_corrected"
+    assert row["cost"]["retained_liability_micro_usd"] == 0
+    assert rep["coverage"]["complete"] == 1
+    assert rep["coverage"]["missing"] == 0
+    assert row["money_evidence"]["arithmetic"]["total_micro_usd"] == 1200
+    assert row["money_evidence"]["arithmetic"]["correction_source"] == "srcA"
 
 
 # ============================================================ WP9619-F07
