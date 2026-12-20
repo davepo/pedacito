@@ -377,3 +377,22 @@ def _campaign_takeover(q, body):
         return exc.status, {"ok": False, "detail": exc.detail}
     _signal_campaign_job()
     return 200, result
+
+
+@post("/api/campaign/rescue")
+def _campaign_rescue(q, body):
+    """WP-9613 scoped rescue workflow (same cockpit implementation as CLI/TUI)."""
+    root = _campaign_root()
+    if root is None:
+        return 400, {"ok": False, "detail": "No project is open."}
+    with STATE.lock:
+        cfg = STATE.cfg
+    body = body or {}
+    action = str(body.get("action") or body.get("rescue_action") or "").strip()
+    params = body.get("params") if isinstance(body.get("params"), dict) else {
+        k: v for k, v in body.items() if k not in ("action", "rescue_action")}
+    try:
+        result = cockpit.rescue_action(root, cfg, action, params)
+    except cockpit.CockpitError as exc:
+        return exc.status, {"ok": False, "detail": exc.detail}
+    return 200, result

@@ -4669,8 +4669,26 @@ class CommandsMixin:
         action = words[0].lower() if words else ""
         rest = words[1].strip() if len(words) > 1 else ""
         known = ("plan", "approve", "pause", "resume", "run", "steer",
-                 "reassign", "gate", "restore", "takeover", "list", "status")
+                 "reassign", "gate", "restore", "takeover", "list", "status",
+                 "rescue")
         try:
+            if action == "rescue":
+                import json as _json
+                parts = rest.split(None, 1)
+                step = parts[0].lower() if parts else ""
+                try:
+                    params = _json.loads(parts[1]) if len(parts) > 1 else {}
+                except ValueError:
+                    params = {}
+                try:
+                    out = cockpit.rescue_action(self.root, self.cfg, step,
+                                                params)
+                except cockpit.CockpitError as exc:
+                    self._append(tr("error", detail=exc.detail), "error")
+                    return
+                self._append(_json.dumps(out, indent=2, sort_keys=True,
+                                         default=str), "system")
+                return
             if action == "plan":
                 if not rest:
                     self._append(tr("usage_plan"), "error")

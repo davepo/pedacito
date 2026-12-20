@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Mapping, Iterable
 
 from . import checkpoints as checkpoints_mod
 from .campaign_journal import (CampaignJournal, CampaignJournalError,
@@ -1298,3 +1298,23 @@ __all__ = [
     "restore_campaign_checkpoint", "resume_campaign", "run_campaign",
     "steer_campaign", "takeover_campaign", "validate_run_campaign",
 ]
+
+
+def rescue_action(root: Path | str, cfg: Any, action: str,
+                  params: Mapping[str, Any] | None = None, *,
+                  transport: Any = None) -> dict[str, Any]:
+    """Shared WP-9613 scoped-rescue operator workflow for CLI/TUI/GUI.
+
+    All state (preview bindings, one-use consents, advice) is durable under
+    ``<root>/.pedacito/rescue`` so a restart cannot replay a consent.
+    """
+    from . import hybrid_routing as rescue
+    try:
+        return rescue.rescue_workflow_action(
+            cfg, Path(root), action, params, transport=transport)
+    except rescue.RescueStaleError as exc:
+        raise CockpitError(409, "stale advice/resources: " + ", ".join(
+            exc.reasons or (type(exc).__name__,))) from exc
+    except rescue.RescueError as exc:
+        raise CockpitError(403, "scoped rescue refused: " + ", ".join(
+            exc.reasons or (str(exc),))) from exc

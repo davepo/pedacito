@@ -1011,6 +1011,15 @@ class Config:
     hybrid_consent: bool = False
     hybrid_consent_revoked: bool = False
     hybrid_consent_provider: str = ""
+    # WP-9613 explicit one-use scoped rescue workflow settings.
+    hybrid_rescue_policy: str = "local_preferred"
+    hybrid_rescue_max_cost_usd: float = 2.0
+    hybrid_rescue_allowed_providers: tuple[str, ...] = ()
+    hybrid_rescue_allowed_categories: tuple[str, ...] = (
+        "file_content", "history", "logs", "tool_output", "summary", "public")
+    hybrid_rescue_max_sensitivity: str = "internal"
+    hybrid_rescue_allowed_endpoints: tuple[str, ...] = ()
+    hybrid_rescue_state_path: str = ""
     # Provider service tier preference: "auto" lets the cost router pick
     # flex/batch for latency-tolerant work; an explicit value pins it.
     service_tier: str = "auto"
@@ -1568,7 +1577,10 @@ _TUPLE_FIELDS = ("extra_extensions", "shell_allowlist",
                  "sandbox_writable", "specialties",
                  "web_search_allow_domains", "web_search_deny_domains",
                  "package_registries", "workspace_roots",
-                 "allowed_read_roots", "allowed_write_roots")
+                 "allowed_read_roots", "allowed_write_roots",
+                 "hybrid_rescue_allowed_providers",
+                 "hybrid_rescue_allowed_categories",
+                 "hybrid_rescue_allowed_endpoints")
 
 
 # Settings that are a bool or a number, or None when the model card (or the
@@ -1724,6 +1736,10 @@ _ENUM_FIELDS = {
     "cost_optimization": ("auto", "aggressive", "off"),
     "model_policy_mode": ("", "economy", "balanced", "performance",
                           "fixed_model", "hybrid", "custom"),
+    "hybrid_rescue_policy": ("local_only", "local_preferred", "balanced",
+                             "quality_first", "custom"),
+    "hybrid_rescue_max_sensitivity": ("public", "internal", "private",
+                                      "confidential", "secret", "unknown"),
     "service_tier": ("auto", "standard", "flex", "batch"),
     "billing_mode": ("payg", "token_plan", "coding_plan", "free"),
 }

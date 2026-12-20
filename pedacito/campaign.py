@@ -2755,6 +2755,23 @@ class CampaignRunner:
         self._started_monotonic = time.monotonic()
         self._spent_usd = 0.0
 
+    def rescue_action(self, action: str, params: Any = None, *,
+                      transport: Any = None) -> dict[str, Any]:
+        """WP-9613: run one bounded scoped-rescue action against this campaign root."""
+        from . import hybrid_routing as rescue
+        return rescue.rescue_workflow_action(
+            self.cfg, self.root, action, params, transport=transport)
+
+    def build_rescue_preview(self, *, blocker: Any, destination: Any,
+                             segments: Any = None, files: Any = None,
+                             max_cost_usd: float | None = None,
+                             transport: Any = None) -> dict[str, Any]:
+        """Generate a user-visible rescue preview (zero hosted egress)."""
+        return self.rescue_action("preview", {
+            "blocker": blocker, "destination": destination,
+            "segments": segments, "files": files,
+            "max_cost_usd": max_cost_usd}, transport=transport)
+
     def _read_on_disk_pause(self) -> tuple[bool, str]:
         """Return ``(paused, takeover_wp_id)`` from the on-disk campaign journal."""
         cid = str(getattr(self.plan, "campaign_id", "") or "").strip()

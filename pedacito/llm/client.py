@@ -1009,6 +1009,31 @@ class LLMClient(
                     pass
         return total
 
+    def scoped_rescue_session(self, *, root=None, transport=None,
+                              offline: bool = False, state_path=None,
+                              clock=None):
+        """WP-9613/9618/9625/9611: build the application scoped rescue session.
+
+        The session is bound to this client's policy source config (WP-9618),
+        the SendGate outbound policy/audit + durable consent store (WP-9625),
+        and the active/durable billing ledger (WP-9611).
+        """
+        from .. import hybrid_routing
+        cfg = getattr(self, "_policy_source_cfg", None) or self.cfg
+        return hybrid_routing.rescue_session_from_cfg(
+            cfg, root if root is not None else self._outbound_root(),
+            transport=transport, offline=offline, state_path=state_path,
+            billing_ledger=self._billing_ledger(), clock=clock)
+
+    def rescue_action(self, action: str, params=None, *, root=None,
+                      transport=None, clock=None) -> dict:
+        """Run one scoped-rescue action through the real client path."""
+        from .. import hybrid_routing
+        cfg = getattr(self, "_policy_source_cfg", None) or self.cfg
+        return hybrid_routing.rescue_workflow_action(
+            cfg, root if root is not None else self._outbound_root(),
+            action, params, transport=transport, clock=clock)
+
     def telemetry(self) -> dict:
         """One snapshot for the GUI footer / CLI ribbon / `/status`: the
         last call, the session totals, the context window and who is

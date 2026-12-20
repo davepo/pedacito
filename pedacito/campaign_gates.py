@@ -1795,6 +1795,18 @@ class ProfilePolicyEnforcer:
         except Exception:
             return False
 
+    def scoped_rescue_context(self, root: Any = None):
+        """WP-9613: session factory bound to this enforcer's cfg/root.
+
+        Hosted work still requires explicit preview + one-use consent through
+        ``ScopedRescueSession``; this only exposes the bounded contract to the
+        campaign/gate layer.
+        """
+        if self.cfg is None:
+            raise GateError("scoped rescue requires a configured campaign")
+        from . import hybrid_routing as rescue
+        return rescue.rescue_session_from_cfg(self.cfg, root)
+
     def resolve_policy(self, role: str, name: str = ""):
         """WP-9618: resolve the configured model policy (None when unset)."""
         if self.cfg is None:

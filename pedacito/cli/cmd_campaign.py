@@ -1312,6 +1312,59 @@ def _campaign_cmd_restore(args) -> int:
 # dispatch
 # --------------------------------------------------------------------------- #
 
+def _campaign_cmd_rescue(args) -> int:
+    """`pdc campaign rescue ACTION [--spec FILE]` -- WP-9613 bounded workflow."""
+    from .. import campaign_cockpit as cockpit
+    from .. import hybrid_routing as rescue
+    root = _campaign_root(args)
+    cfg, code = _campaign_cfg(args)
+    if cfg is None:
+        return code
+    params: dict = {}
+    spec = getattr(args, "spec", None)
+    if spec:
+        try:
+            raw = json.loads(Path(spec).expanduser().read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"campaign rescue: cannot read --spec {spec}: {exc}",
+                  file=sys.stderr)
+            return 2
+        if not isinstance(raw, dict):
+            print("campaign rescue: --spec must be a JSON object",
+                  file=sys.stderr)
+            return 2
+        params.update(raw)
+    for key in ("preview_id", "nonce", "consultation_id", "verify_command",
+                "max_cost_usd"):
+        val = getattr(args, key, None)
+        if val not in (None, ""):
+            params[key] = val
+    action = str(getattr(args, "rescue_action", "") or "")
+    try:
+        out = cockpit.rescue_action(root, cfg, action, params)
+    except cockpit.CockpitError as exc:
+        if _campaign_json_out(args):
+            _campaign_print_json({"ok": False, "status": "refused",
+                                  "detail": exc.detail})
+        else:
+            print(f"campaign rescue: {exc.detail}", file=sys.stderr)
+        return 2
+    except rescue.RescueError as exc:
+        payload = {"ok": False, "status": exc.kind,
+                   "reasons": list(exc.reasons)}
+        if _campaign_json_out(args):
+            _campaign_print_json(payload)
+        else:
+            print("campaign rescue: " + ", ".join(exc.reasons or
+                  (str(exc),)), file=sys.stderr)
+        return 2
+    if _campaign_json_out(args):
+        _campaign_print_json(out)
+    else:
+        print(json.dumps(out, indent=2, sort_keys=True, default=str))
+    return 0 if out.get("ok", True) else 1
+
+
 _CAMPAIGN_ACTIONS = {
     "plan": _campaign_cmd_plan,
     "approve": _campaign_cmd_approve,
@@ -1325,6 +1378,7 @@ _CAMPAIGN_ACTIONS = {
     "pause": _campaign_cmd_pause,
     "takeover": _campaign_cmd_takeover,
     "restore": _campaign_cmd_restore,
+    "rescue": _campaign_cmd_rescue,
 }
 
 

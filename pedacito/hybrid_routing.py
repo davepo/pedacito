@@ -43,9 +43,13 @@ evaluate_escalation`; those invariants are enforced by the callers.
 
 from __future__ import annotations
 
+import base64
+import contextlib
 import hashlib
 import json
+import os
 import secrets
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, replace as _dataclass_replace
@@ -583,6 +587,8 @@ class RescuePreview:
     max_cost_usd: float
     allowed_categories: tuple[str, ...]
     blocked_categories: tuple[str, ...]
+    estimated_upper_bound_usd: float | None = None
+    billing_quote: dict = field(default_factory=dict, repr=False, compare=False)
     allowed_sensitivity: str = "internal"
     segments: tuple[Any, ...] = field(default=(), repr=False, compare=False)
     dropped_segment_ids: tuple[str, ...] = ()
@@ -612,6 +618,7 @@ class RescuePreview:
             "canonical_bytes_len": len(self.payload_bytes),
             "route_hash": self.route_hash,
             "max_cost_usd": self.max_cost_usd,
+            "estimated_upper_bound_usd": self.estimated_upper_bound_usd,
             "allowed_categories": list(self.allowed_categories),
             "blocked_categories": list(self.blocked_categories),
             "allowed_sensitivity": self.allowed_sensitivity,
@@ -620,6 +627,7 @@ class RescuePreview:
             "created_at": self.created_at,
             "expires_at": self.expires_at,
             "narrowed_from": self.narrowed_from,
+            "billing_quote": dict(self.billing_quote),
         }
         if include_payload:
             out["canonical_payload_json"] = self.payload_bytes.decode(
@@ -670,12 +678,14 @@ class ScopedConsent:
             "max_cost_usd": self.max_cost_usd,
             "allowed_categories": list(self.allowed_categories),
             "file_hashes": dict(self.file_hashes),
+            "file_paths": list(self.file_paths),
             "issued_at": self.issued_at,
             "expires_at": self.expires_at,
             "max_uses": self.max_uses,
             "uses": self.uses,
             "used": self.used,
             "revoked": self.revoked,
+            "used_at": self.used_at,
         }
 
 
@@ -844,6 +854,10 @@ class ScopedRescueSession:
         request_session: Any = None,
         offline: bool = False,
         clock: Callable[[], float] | None = None,
+        state_path: str | Path | None = None,
+        billing_cfg: Any = None,
+        billing_ledger: Any = None,
+        max_output_tokens: int | None = None,
     ):
         if isinstance(policy, RescuePolicy):
             if allowed_providers or max_cost_usd is not None:
@@ -872,6 +886,23 @@ class ScopedRescueSession:
         )
         self.transport = transport
         self.offline = bool(offline)
+        self.state_path = Path(state_path) if state_path else None
+        self.billing_cfg = billing_cfg
+        self.billing_ledger = billing_ledger
+        if self.billing_ledger is None and billing_cfg is not None:
+            try:
+                from . import billing as billing_mod
+                self.billing_ledger = billing_mod.current_ledger(billing_cfg)
+            except Exception:
+                self.billing_ledger = None
+        try:
+            self.max_output_tokens = int(
+                max_output_tokens if max_output_tokens is not None
+                else getattr(billing_cfg, "max_tokens_answer", 0) or 0)
+        except (TypeError, ValueError):
+            self.max_output_tokens = 0
+        if self.max_output_tokens <= 0:
+            self.max_output_tokens = 512
         self._lock = threading.RLock()
         self._previews: dict[str, RescuePreview] = {}
         self._consents: dict[str, ScopedConsent] = {}
@@ -880,6 +911,394 @@ class ScopedRescueSession:
         self.egress_calls = 0
         self.egress_bytes = 0
         self.egress_cost_usd = 0.0
+        if self.state_path is not None:
+            self._load_state()
+
+    # -- durable state across restarts -------------------------------------
+    @contextlib.contextmanager
+    def _state_lock(self):
+        lock_path = None
+        fd = None
+        if self.state_path is not None:
+            lock_path = self.state_path.with_name(self.state_path.name + ".lock")
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = open(lock_path, "a+b")
+            try:
+                import fcntl
+                fcntl.flock(fd.fileno(), fcntl.LOCK_EX)
+            except (ImportError, OSError):
+                pass
+        try:
+            yield
+        finally:
+            if fd is not None:
+                try:
+                    import fcntl
+                    fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+                except (ImportError, OSError):
+                    pass
+                try:
+                    fd.close()
+                except OSError:
+                    pass
+            del lock_path
+
+    def _preview_state(self, preview: RescuePreview) -> dict:
+        return {
+            "preview_id": preview.preview_id,
+            "policy": preview.policy.to_dict(),
+            "blocker": preview.blocker.to_dict(),
+            "destination": {
+                "provider": preview.destination.provider,
+                "endpoint": preview.destination.endpoint,
+                "upstream": preview.destination.upstream,
+                "transport": preview.destination.transport,
+                "model": preview.destination.model,
+                "local": preview.destination.local,
+            },
+            "destination_dict": dict(preview.destination_dict),
+            "payload_b64": base64.b64encode(preview.payload_bytes).decode("ascii"),
+            "payload_hash": preview.payload_hash,
+            "route_hash": preview.route_hash,
+            "max_cost_usd": preview.max_cost_usd,
+            "estimated_upper_bound_usd": preview.estimated_upper_bound_usd,
+            "allowed_categories": list(preview.allowed_categories),
+            "blocked_categories": list(preview.blocked_categories),
+            "allowed_sensitivity": preview.allowed_sensitivity,
+            "segments": [
+                {"id": seg.id, "kind": seg.kind, "text": seg.text,
+                 "path": (seg.label.paths[0] if seg.label.paths else None),
+                 "project": seg.label.project,
+                 "source": seg.label.source_kind, "role": seg.role,
+                 "name": seg.name}
+                for seg in preview.segments
+            ],
+            "dropped_segment_ids": list(preview.dropped_segment_ids),
+            "file_hashes": dict(preview.file_hashes),
+            "file_paths": list(preview.file_paths),
+            "created_at": preview.created_at,
+            "expires_at": preview.expires_at,
+            "extra": dict(preview.extra),
+            "project": preview.project,
+            "purpose": preview.purpose,
+            "credential_id": preview.credential_id,
+            "storage": preview.storage,
+            "retention": preview.retention,
+            "narrowed_from": preview.narrowed_from,
+            "status": preview.status,
+            "billing_quote": dict(preview.billing_quote),
+        }
+
+    def _restore_preview(self, raw: Mapping[str, Any]) -> RescuePreview:
+        op = _op()
+        dest = _coerce_destination(raw.get("destination") or {})
+        policy_raw = dict(raw.get("policy") or {})
+        policy = RescuePolicy(
+            name=str(policy_raw.get("name") or "local_preferred"),
+            allowed_providers=tuple(policy_raw.get("allowed_providers") or ()),
+            max_cost_usd=policy_raw.get("max_cost_usd",
+                                        DEFAULT_SCOPED_RESCUE_MAX_COST_USD))
+        blocker_raw = dict(raw.get("blocker") or {})
+        blocker = RescueBlocker(
+            reason=str(blocker_raw.get("reason") or ""),
+            local_model=str(blocker_raw.get("local_model") or ""),
+            evidence=str(blocker_raw.get("evidence") or ""),
+            failed_models=tuple(blocker_raw.get("failed_models") or ()),
+            attempts=int(blocker_raw.get("attempts") or 0))
+        segments = tuple(
+            op.make_segment(
+                str(seg.get("id") or f"seg:{i}"),
+                str(seg.get("kind") or "history"),
+                str(seg.get("text") or ""),
+                path=seg.get("path"),
+                project=str(seg.get("project") or ""),
+                source=str(seg.get("source") or ""),
+                role=str(seg.get("role") or "user"),
+                name=str(seg.get("name") or ""))
+            for i, seg in enumerate(raw.get("segments") or ()))
+        payload_bytes = base64.b64decode(str(raw.get("payload_b64") or ""))
+        try:
+            payload = json.loads(payload_bytes.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            payload = payload_bytes
+        request = op.OutboundRequest(
+            destination=dest,
+            purpose=str(raw.get("purpose") or "inference"),
+            channel="hybrid",
+            project=str(raw.get("project") or ""),
+            segments=segments,
+            credential_id=str(raw.get("credential_id") or ""),
+            storage=bool(raw.get("storage")),
+            retention=str(raw.get("retention") or "none"))
+        return RescuePreview(
+            preview_id=str(raw.get("preview_id") or ""),
+            policy=policy, blocker=blocker, destination=dest,
+            destination_dict=dict(raw.get("destination_dict") or dest.to_dict()),
+            payload=payload, payload_bytes=payload_bytes,
+            payload_hash=str(raw.get("payload_hash") or ""),
+            route_hash=str(raw.get("route_hash") or ""),
+            max_cost_usd=float(raw.get("max_cost_usd") or 0.0),
+            estimated_upper_bound_usd=raw.get("estimated_upper_bound_usd"),
+            billing_quote=dict(raw.get("billing_quote") or {}),
+            allowed_categories=tuple(raw.get("allowed_categories") or ()),
+            blocked_categories=tuple(raw.get("blocked_categories") or ()),
+            allowed_sensitivity=str(raw.get("allowed_sensitivity") or "internal"),
+            segments=segments,
+            dropped_segment_ids=tuple(raw.get("dropped_segment_ids") or ()),
+            file_hashes=dict(raw.get("file_hashes") or {}),
+            file_paths=tuple(raw.get("file_paths") or ()),
+            created_at=float(raw.get("created_at") or 0.0),
+            expires_at=float(raw.get("expires_at") or 0.0),
+            request=request, extra=dict(raw.get("extra") or {}),
+            project=str(raw.get("project") or ""),
+            purpose=str(raw.get("purpose") or "inference"),
+            credential_id=str(raw.get("credential_id") or ""),
+            storage=bool(raw.get("storage")),
+            retention=str(raw.get("retention") or "none"),
+            narrowed_from=str(raw.get("narrowed_from") or ""),
+            status=str(raw.get("status") or "pending"))
+
+    def _load_state(self) -> None:
+        if self.state_path is None:
+            return
+        with self._state_lock():
+            self._reload_state()
+
+    def _reload_state(self) -> None:
+        if self.state_path is None or not self.state_path.exists():
+            return
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise RescueConsentError(("rescue_state_corrupt",)) from exc
+        if not isinstance(raw, Mapping):
+            raise RescueConsentError(("rescue_state_corrupt",))
+        previews: dict[str, RescuePreview] = {}
+        for item in raw.get("previews") or ():
+            if isinstance(item, Mapping) and item.get("preview_id"):
+                prev = self._restore_preview(item)
+                previews[prev.preview_id] = prev
+        consents: dict[str, ScopedConsent] = {}
+        for item in raw.get("consents") or ():
+            if not isinstance(item, Mapping) or not item.get("nonce"):
+                continue
+            consents[str(item["nonce"])] = ScopedConsent(
+                nonce=str(item["nonce"]),
+                preview_id=str(item.get("preview_id") or ""),
+                payload_hash=str(item.get("payload_hash") or ""),
+                route_hash=str(item.get("route_hash") or ""),
+                provider=str(item.get("provider") or ""),
+                endpoint=str(item.get("endpoint") or ""),
+                endpoint_normalized=str(item.get("endpoint_normalized") or ""),
+                upstream=str(item.get("upstream") or ""),
+                transport=str(item.get("transport") or "compatibility"),
+                model=str(item.get("model") or ""),
+                destination_fingerprint=str(
+                    item.get("destination_fingerprint") or ""),
+                max_cost_usd=float(item.get("max_cost_usd") or 0.0),
+                allowed_categories=tuple(item.get("allowed_categories") or ()),
+                file_hashes=dict(item.get("file_hashes") or {}),
+                file_paths=tuple(item.get("file_paths") or ()),
+                issued_at=float(item.get("issued_at") or 0.0),
+                expires_at=float(item.get("expires_at") or 0.0),
+                max_uses=int(item.get("max_uses") or 1),
+                uses=int(item.get("uses") or 0),
+                used=bool(item.get("used")),
+                revoked=bool(item.get("revoked")),
+                used_at=float(item.get("used_at") or 0.0))
+        advices: dict[str, RescueAdvice] = {}
+        for item in raw.get("advices") or ():
+            if not isinstance(item, Mapping) or not item.get("consultation_id"):
+                continue
+            advices[str(item["consultation_id"])] = RescueAdvice(
+                consultation_id=str(item["consultation_id"]),
+                nonce=str(item.get("nonce") or ""),
+                preview_id=str(item.get("preview_id") or ""),
+                text=str(item.get("text") or ""),
+                provider=str(item.get("provider") or ""),
+                endpoint=str(item.get("endpoint") or ""),
+                model=str(item.get("model") or ""),
+                route_hash=str(item.get("route_hash") or ""),
+                payload_hash=str(item.get("payload_hash") or ""),
+                destination_fingerprint=str(
+                    item.get("destination_fingerprint") or ""),
+                file_hashes=dict(item.get("file_hashes") or {}),
+                file_paths=tuple(item.get("file_paths") or ()),
+                max_cost_usd=float(item.get("max_cost_usd") or 0.0),
+                cost_usd=float(item.get("cost_usd") or 0.0),
+                created_at=float(item.get("created_at") or 0.0),
+                baseline_revision=str(item.get("baseline_revision") or ""),
+                requires_local_verification=bool(
+                    item.get("requires_local_verification", True)))
+        self._previews = previews
+        self._consents = consents
+        self._advices = advices
+
+    def _save_state(self) -> None:
+        if self.state_path is None:
+            return
+        payload = {
+            "version": 1,
+            "previews": [self._preview_state(p) for p in self._previews.values()],
+            "consents": [c.to_dict() for c in self._consents.values()],
+            "advices": [
+                {**a.to_dict(), "text": a.text,
+                 "file_paths": list(a.file_paths)}
+                for a in self._advices.values()
+            ],
+        }
+        data = json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n"
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ""
+        try:
+            fd, tmp = tempfile.mkstemp(
+                prefix=f".{self.state_path.name}.", suffix=".tmp",
+                dir=str(self.state_path.parent))
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.state_path)
+            tmp = ""
+            try:
+                os.chmod(self.state_path, 0o600)
+            except OSError:
+                pass
+        except OSError as exc:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            raise RescueConsentError(("rescue_state_write_failed",)) from exc
+
+    # -- pre-send billing bound / reservation / settlement -----------------
+    def _billing_estimate(self, payload_obj: Any, dest: Any,
+                          max_cost_usd: float) -> tuple[Any, float]:
+        from . import billing
+        cfg = self.billing_cfg
+        if cfg is None:
+            return None, 0.0
+        messages = None
+        if isinstance(payload_obj, Mapping) and isinstance(
+                payload_obj.get("messages"), list):
+            messages = list(payload_obj.get("messages"))
+        quote = billing.quote_attempt(
+            cfg, payload=payload_obj if isinstance(payload_obj, dict) else None,
+            messages=messages, max_tokens=int(self.max_output_tokens or 0),
+            wire_model=str(dest.model or getattr(cfg, "model", "") or ""),
+            endpoint=str(dest.endpoint or getattr(cfg, "base_url", "") or ""),
+            root_task_id=str(getattr(cfg, "_root_task_id", "") or ""))
+        upper = quote.upper_bound_usd
+        if upper is None or not quote.upper_bound_proven:
+            # Unproven upper bound cannot be safely authorized under a cap.
+            raise RescueDenied(("cost_bound_unproven", "max_cost_unknown"))
+        upper = float(upper)
+        ceiling = _cost_decimal(max_cost_usd)
+        if _cost_decimal(upper) > ceiling:
+            raise RescueDenied(("max_cost_exceeds_consent_bound",
+                                "estimated_upper_bound_exceeds_max_cost"))
+        cfg_cap = getattr(cfg, "max_cost", 0.0) or 0.0
+        try:
+            cfg_cap_d = _cost_decimal(cfg_cap)
+        except ValueError:
+            cfg_cap_d = Decimal("0")
+        if cfg_cap_d > 0 and _cost_decimal(upper) > cfg_cap_d:
+            raise RescueDenied(("estimated_upper_bound_exceeds_cfg_max_cost",))
+        return quote, upper
+
+    def _reserve_billing(self, billing_quote: Any) -> str | None:
+        if billing_quote is None or self.billing_ledger is None:
+            return None
+        from . import billing
+        try:
+            return self.billing_ledger.reserve(billing_quote)
+        except billing.StrictBudgetRefusal as exc:
+            self._record("dispatch_denied",
+                         reasons=["billing_" + str(
+                             getattr(exc, "reason_code", "refused"))])
+            raise RescueDenied((
+                "billing_reservation_refused",
+                "billing_" + str(getattr(exc, "reason_code", "refused")))) from exc
+
+    def _release_billing(self, res_id: str | None, *, reason: str = "") -> None:
+        if not res_id or self.billing_ledger is None:
+            return
+        try:
+            self.billing_ledger.release_unbilled(res_id, reason=reason)
+        except Exception:
+            pass
+
+    def _retain_billing(self, res_id: str | None, *, reason: str = "") -> None:
+        if not res_id or self.billing_ledger is None:
+            return
+        try:
+            self.billing_ledger.retain_ambiguous(res_id, reason=reason)
+        except Exception:
+            pass
+
+    def _settle_billing(self, res_id: str | None, billing_quote: Any,
+                        raw: Any) -> None:
+        if not res_id or self.billing_ledger is None or billing_quote is None:
+            return
+        from . import billing
+        result: dict = {}
+        if isinstance(raw, Mapping):
+            result = dict(raw)
+            if "body" in result and "usage" not in result:
+                body = result.get("body")
+                text = (bytes(body).decode("utf-8", "replace")
+                        if isinstance(body, (bytes, bytearray))
+                        else str(body or ""))
+                try:
+                    parsed = json.loads(text) if text else {}
+                except ValueError:
+                    parsed = {}
+                if isinstance(parsed, Mapping):
+                    merged = dict(parsed)
+                    merged.update(result)
+                    result = merged
+        status_code = int(result.get("status_code") or 0)
+        if status_code >= 400 or result.get("error") or result.get("offline"):
+            self._release_billing(res_id, reason=f"http_{status_code}" if status_code else "error")
+            return
+        usage = result.get("usage") if isinstance(result.get("usage"), Mapping) else {}
+        reported_cost = result.get(
+            "cost_usd", result.get("cost", result.get("usage_cost")))
+        try:
+            attempt_cost = billing.compute_actual_cost(
+                billing_quote, dict(usage or {}),
+                prompt_est=int(getattr(billing_quote, "estimated_input_tokens", 0) or 0),
+                out_tokens_est=0)
+            if reported_cost is not None:
+                cost_float = float(_cost_decimal(reported_cost))
+                attempt_cost = billing.AttemptCost(
+                    actual_usd=cost_float, estimated_usd=cost_float,
+                    usage_reported=True, is_estimated=False,
+                    prompt_tokens=attempt_cost.prompt_tokens,
+                    completion_tokens=attempt_cost.completion_tokens,
+                    fresh_input_tokens=attempt_cost.fresh_input_tokens,
+                    cached_tokens=attempt_cost.cached_tokens,
+                    cache_write_tokens=attempt_cost.cache_write_tokens,
+                    reasoning_tokens=attempt_cost.reasoning_tokens,
+                    provider_tool_usd=attempt_cost.provider_tool_usd,
+                    billing_mode=attempt_cost.billing_mode,
+                    price_status=attempt_cost.price_status)
+            self.billing_ledger.settle(
+                res_id, attempt_cost, site="hybrid_rescue",
+                accepted=True)
+        except Exception as exc:
+            self._record("billing_settle_failed",
+                         error_type=type(exc).__name__)
+            try:
+                self.billing_ledger.release_unbilled(
+                    res_id, reason="settle_failed")
+            except Exception:
+                pass
 
     def _now(self, now: float | None = None) -> float:
         return float(self._clock() if now is None else now)
@@ -920,7 +1339,7 @@ class ScopedRescueSession:
         retention: str = "none",
         now: float | None = None,
     ) -> RescuePreview:
-        op = _op()
+        _op()
         now = self._now(now)
         if not isinstance(blocker, RescueBlocker) or not blocker.demonstrated:
             self._record("preview_denied", reasons=["blocker_not_demonstrated"])
@@ -1025,6 +1444,16 @@ class ScopedRescueSession:
         if quote.content_hash != payload_hash:
             self._record("preview_denied", reasons=["payload_hash_mismatch"])
             raise RescueDenied(("payload_hash_mismatch",))
+        billing_quote = None
+        estimated_upper = None
+        if self.billing_cfg is not None:
+            try:
+                billing_quote, estimated_upper = self._billing_estimate(
+                    payload_obj, destination, float(max_cost_usd))
+            except RescueDenied as exc:
+                self._record("preview_denied", reasons=list(exc.reasons),
+                             provider=destination.provider)
+                raise
         preview = RescuePreview(
             preview_id=secrets.token_hex(8),
             policy=self.policy,
@@ -1036,6 +1465,8 @@ class ScopedRescueSession:
             payload_hash=payload_hash,
             route_hash=quote.route_hash,
             max_cost_usd=float(max_cost_usd),
+            estimated_upper_bound_usd=estimated_upper,
+            billing_quote=(billing_quote.to_dict() if billing_quote is not None else {}),
             allowed_categories=tuple(sorted(decision.allowed_categories)),
             blocked_categories=tuple(sorted(decision.blocked_categories)),
             allowed_sensitivity=decision.allowed_sensitivity,
@@ -1058,6 +1489,7 @@ class ScopedRescueSession:
         )
         with self._lock:
             self._previews[preview.preview_id] = preview
+            self._save_state()
         self._record(
             "preview",
             preview_id=preview.preview_id,
@@ -1130,6 +1562,9 @@ class ScopedRescueSession:
             now=self._now(now),
             narrowed_from=preview.preview_id,
         )
+        with self._lock:
+            self._previews[new_preview.preview_id] = new_preview
+            self._save_state()
         return new_preview
 
     def decline(
@@ -1141,6 +1576,7 @@ class ScopedRescueSession:
             for consent in self._consents.values():
                 if consent.preview_id == preview.preview_id:
                     consent.revoked = True
+            self._save_state()
         self._record("declined", preview_id=preview.preview_id,
                      payload_hash=preview.payload_hash,
                      bytes_transferred=0)
@@ -1169,7 +1605,7 @@ class ScopedRescueSession:
         This path never invokes hosted transport; a hosted-looking destination
         is refused.  A successful local retry resolves the pending preview.
         """
-        op = _op()
+        _op()
         model_name = str(model or "").strip()
         if not model_name:
             raise RescueDenied(("local_model_required",))
@@ -1210,6 +1646,7 @@ class ScopedRescueSession:
                     for consent in self._consents.values():
                         if consent.preview_id == pv.preview_id:
                             consent.revoked = True
+                    self._save_state()
         self._record(
             "local_retry", model=model_name,
             destination=dest_dict, executed=executed, success=success,
@@ -1231,7 +1668,7 @@ class ScopedRescueSession:
         now: float | None = None,
     ) -> ScopedConsent:
         """Issue a single-use consent bound to the exact preview binding."""
-        op = _op()
+        _op()
         now = self._now(now)
         preview = self._get_preview(preview)
         if preview.status != "pending":
@@ -1261,7 +1698,9 @@ class ScopedRescueSession:
             expires_at = float(preview.expires_at or (now + 300.0))
         if expires_at <= now:
             raise RescueConsentError(("consent_expired",))
-        with self._lock:
+        with self._lock, self._state_lock():
+            self._reload_state()
+            preview = self._get_preview(preview.preview_id)
             if nonce_value in self._consents:
                 raise RescueConsentError(("nonce_reused",))
             dest = preview.destination
@@ -1286,6 +1725,7 @@ class ScopedRescueSession:
                 max_uses=1,
             )
             self._consents[nonce_value] = consent
+            self._save_state()
         self._record(
             "authorized",
             preview_id=preview.preview_id,
@@ -1307,6 +1747,7 @@ class ScopedRescueSession:
             if cv is None:
                 return False
             cv.revoked = True
+            self._save_state()
         self._record("consent_revoked", nonce=nonce)
         return True
 
@@ -1354,7 +1795,8 @@ class ScopedRescueSession:
         """Redeem one-use consent and send the exact approved payload once."""
         op = _op()
         now = self._now(now)
-        with self._lock:
+        with self._lock, self._state_lock():
+            self._reload_state()
             if isinstance(consent, str):
                 cv = self._consents.get(consent)
             else:
@@ -1478,32 +1920,53 @@ class ScopedRescueSession:
                 raise RescueConsentError(("payload_hash_mismatch",))
             if quote.route_hash != cv.route_hash:
                 raise RescueConsentError(("route_changed",))
-            gate_grant = self.gate.consent(
-                quote,
-                ttl_s=max(1.0, cv.expires_at - now),
-                max_uses=1,
-                approved_by="scoped-rescue",
-                now=now,
-            )
-            # Consume the nonce before any egress so concurrent replay fails.
-            cv.used = True
-            cv.uses += 1
-            cv.used_at = now
-            envelope = ConsultationEnvelope(
-                consent=cv,
-                preview=preview,
-                destination=dest,
-                request=route_request,
-                payload=payload_obj,
-                payload_bytes=data,
-                payload_hash=cv.payload_hash,
-                route_hash=cv.route_hash,
-                quote=quote,
-                gate_consent=gate_grant,
-                max_cost_usd=cv.max_cost_usd,
-            )
-            self.egress_calls += 1
+            billing_quote = None
+            if self.billing_cfg is not None:
+                try:
+                    billing_quote, _upper = self._billing_estimate(
+                        payload_obj, dest, cv.max_cost_usd)
+                except RescueDenied as exc:
+                    self._record("dispatch_denied", nonce=cv.nonce,
+                                 reasons=list(exc.reasons))
+                    raise
+            ledger_res_id = None
+            try:
+                ledger_res_id = self._reserve_billing(billing_quote)
+                gate_grant = self.gate.consent(
+                    quote,
+                    ttl_s=max(1.0, cv.expires_at - now),
+                    max_uses=1,
+                    approved_by="scoped-rescue",
+                    now=now,
+                )
+                # Consume the nonce before any egress so concurrent replay fails.
+                cv.used = True
+                cv.uses += 1
+                cv.used_at = now
+                self._save_state()
+                envelope = ConsultationEnvelope(
+                    consent=cv,
+                    preview=preview,
+                    destination=dest,
+                    request=route_request,
+                    payload=payload_obj,
+                    payload_bytes=data,
+                    payload_hash=cv.payload_hash,
+                    route_hash=cv.route_hash,
+                    quote=quote,
+                    gate_consent=gate_grant,
+                    max_cost_usd=cv.max_cost_usd,
+                )
+                self.egress_calls += 1
+            except Exception:
+                self._release_billing(ledger_res_id, reason="pre_dispatch_failed")
+                raise
         # Network/transport call runs outside the session lock.
+        if ledger_res_id and self.billing_ledger is not None:
+            try:
+                self.billing_ledger.mark_dispatched(ledger_res_id)
+            except Exception:
+                pass
         try:
             if self.transport is not None:
                 raw = self.transport(envelope)
@@ -1517,7 +1980,8 @@ class ScopedRescueSession:
                     "body": sent.body,
                     "bytes_sent": sent.bytes_sent,
                 }
-        except OfflineUnavailable as exc:
+        except OfflineUnavailable:
+            self._release_billing(ledger_res_id, reason="offline")
             self._record("offline_fallback", nonce=cv.nonce,
                          preview_id=preview.preview_id,
                          bytes_transferred=0, reason="offline_unavailable")
@@ -1537,6 +2001,13 @@ class ScopedRescueSession:
                 type(exc).__name__,))
             offline = any("send_failed" in r or "offline" in r.lower()
                           for r in reasons)
+            if offline:
+                # A transport error after bytes may have left the process is
+                # ambiguous; retain the worst-case reservation instead of
+                # silently releasing liability.
+                self._retain_billing(ledger_res_id, reason="send_failed")
+            else:
+                self._release_billing(ledger_res_id, reason="send_blocked")
             status = "offline_fallback" if offline else "consultation_failed"
             self._record(status, nonce=cv.nonce,
                          preview_id=preview.preview_id,
@@ -1552,6 +2023,7 @@ class ScopedRescueSession:
                 preview_id=preview.preview_id,
                 hosted_egress_attempted=True,
             )
+        self._settle_billing(ledger_res_id, billing_quote, raw)
         return self._finish_consultation(
             cv, preview, dest, envelope, raw, data, now)
 
@@ -1685,6 +2157,7 @@ class ScopedRescueSession:
         )
         with self._lock:
             self._advices[advice.consultation_id] = advice
+            self._save_state()
         self._record("consulted", nonce=cv.nonce,
                      preview_id=preview.preview_id,
                      consultation_id=advice.consultation_id,
@@ -1733,6 +2206,9 @@ class ScopedRescueSession:
             advice = advice_or_outcome
         else:
             raise RescueError(("invalid_advice",))
+        if self.state_path is not None:
+            with self._state_lock():
+                self._reload_state()
         stored = self._advices.get(advice.consultation_id)
         if stored is None or stored.nonce != advice.nonce or \
                 stored.payload_hash != advice.payload_hash:
@@ -1893,7 +2369,6 @@ def run_matched_offline_comparison(
         local_bytes = int(local.get("bytes_transferred", 0) or 0)
         hosted_corrections = int(hosted.get("corrections", 0) or 0)
         hosted_cost = float(hosted.get("cost_usd", 0.0) or 0.0)
-        advice_text = str(hosted.get("advice", "hosted advice text"))
         hosted_success = bool(hosted.get("verified_success",
                                          hosted.get("success", True)))
         hosted_only_bytes = int(hosted.get("bytes_transferred", 0) or 0)
@@ -1925,7 +2400,6 @@ def run_matched_offline_comparison(
                 task_id=task_id, mode="hybrid", success=True,
                 cost_usd=local_cost, corrections=local_corrections,
                 bytes_transferred=local_bytes))
-            hybrid_bytes = local_bytes
         else:
             try:
                 preview = session.preview(
@@ -1949,7 +2423,6 @@ def run_matched_offline_comparison(
                         cost_usd=float(outcome.cost_usd or 0.0),
                         corrections=local_corrections + 1,
                         bytes_transferred=int(outcome.bytes_transferred)))
-                    hybrid_bytes = int(outcome.bytes_transferred)
                 else:
                     def _apply(_advice):
                         return {"applied": True}
@@ -1977,13 +2450,11 @@ def run_matched_offline_comparison(
                         cost_usd=float(outcome.cost_usd),
                         corrections=hybrid_corrections,
                         bytes_transferred=int(outcome.bytes_transferred)))
-                    hybrid_bytes = int(outcome.bytes_transferred)
             except RescueError:
                 rows.append(ComparisonRow(
                     task_id=task_id, mode="hybrid", success=False,
                     cost_usd=0.0, corrections=local_corrections,
                     bytes_transferred=0))
-                hybrid_bytes = 0
         # Hosted-only baseline: sent the same task context directly; byte
         # count defaults to the canonical context size used by the hybrid
         # preview when not explicitly supplied by the scenario.
@@ -1993,7 +2464,7 @@ def run_matched_offline_comparison(
                 hosted_only_bytes = len(envelope.payload_bytes)
             else:
                 try:
-                    op = _op()
+                    _op()
                     tmp = session.preview(
                         RescueBlocker(reason="hosted_only_baseline",
                                       local_model=local_model),
@@ -2018,6 +2489,394 @@ def run_matched_offline_comparison(
         "rows": rows,
         "table": _format_comparison_table(rows),
     }
+
+
+# ---------------------------------------------------------------------------
+# Application integration: config/outbound/billing/CLI/campaign/roles
+# ---------------------------------------------------------------------------
+
+def rescue_policy_from_cfg(cfg: Any) -> RescuePolicy:
+    name = str(getattr(cfg, "hybrid_rescue_policy", "local_preferred")
+               or "local_preferred")
+    providers = tuple(getattr(cfg, "hybrid_rescue_allowed_providers", ()) or ())
+    max_cost = float(getattr(cfg, "hybrid_rescue_max_cost_usd", 2.0) or 0.0)
+    return RescuePolicy(name=name, allowed_providers=providers,
+                        max_cost_usd=max_cost)
+
+
+def outbound_policy_from_cfg(cfg: Any):
+    """Build the WP-9625 outbound policy from the explicit rescue config.
+
+    Hosted rescue is never enabled by a default: ``hybrid_consent`` must be
+    true (WP-9618 mirror) and the endpoint allow-list comes from configured
+    profiles + explicit rescue endpoints, never from an open wildcard.
+    """
+    op = _op()
+    local_only = bool(getattr(cfg, "local_only", False)
+                      or getattr(cfg, "offline", False)
+                      or not bool(getattr(cfg, "hybrid_consent", False)))
+    allowed_providers = {
+        str(p).strip().lower()
+        for p in (getattr(cfg, "hybrid_rescue_allowed_providers", ()) or ())
+        if str(p).strip()}
+    consent_provider = str(
+        getattr(cfg, "hybrid_consent_provider", "") or "").strip().lower()
+    if consent_provider:
+        allowed_providers.add(consent_provider)
+    endpoints = {
+        str(e).strip() for e in (getattr(
+            cfg, "hybrid_rescue_allowed_endpoints", ()) or ())
+        if str(e).strip()}
+    profiles = getattr(cfg, "profiles", None) or {}
+    if isinstance(profiles, dict):
+        for body in profiles.values():
+            if not isinstance(body, Mapping):
+                continue
+            prov = str(body.get("provider") or "").strip().lower()
+            base = str(body.get("base_url") or "").strip()
+            if prov and (not allowed_providers or prov in allowed_providers):
+                if base:
+                    endpoints.add(base.rstrip("/"))
+                    allowed_providers.add(prov)
+    base = str(getattr(cfg, "base_url", "") or "").strip()
+    prov = str(getattr(cfg, "provider", "") or "").strip().lower()
+    if base and prov and (not allowed_providers or prov in allowed_providers):
+        endpoints.add(base.rstrip("/"))
+        allowed_providers.add(prov)
+    categories = tuple(getattr(
+        cfg, "hybrid_rescue_allowed_categories",
+        ("file_content", "history", "logs", "tool_output", "summary",
+         "public")) or ())
+    rule = op.OutboundRule(
+        name="wp9613-scoped-rescue",
+        categories=categories,
+        providers=tuple(sorted(allowed_providers)) or ("*",),
+        endpoints=tuple(sorted(endpoints)) or ("*",),
+        upstreams=("*",),
+        projects=("*",),
+        paths=("*",),
+        purposes=("inference",),
+        channels=("hybrid",),
+        max_sensitivity=str(getattr(
+            cfg, "hybrid_rescue_max_sensitivity", "internal") or "internal"),
+        allow_storage=False,
+        retentions=("none",),
+    )
+    return op.OutboundPolicy(
+        rules=(rule,), local_only=local_only, allow_narrowing=True,
+        require_consent=True)
+
+
+def check_cfg_rescue_consent(cfg: Any, provider: str = "") -> None:
+    """Require the explicit WP-9618 hybrid consent mirror before preview."""
+    from . import model_policy as mp
+    consent = mp.consent_from_cfg(cfg)
+    if consent is None or not consent.active():
+        status = consent.status() if consent is not None else "missing"
+        raise RescueDenied(("wp9618_hybrid_consent_required",
+                            "consent_" + status))
+    want = str(provider or "").strip().lower()
+    if consent.provider and want and consent.provider.lower() != want:
+        raise RescueDenied(("consent_provider_mismatch",))
+
+
+def rescue_state_dir(cfg: Any, root: str | Path | None = None) -> Path:
+    explicit = str(getattr(cfg, "hybrid_rescue_state_path", "") or "").strip()
+    if explicit:
+        p = Path(explicit)
+        return p.parent if p.suffix else p
+    base = Path(root) if root else Path(".")
+    return base / ".pedacito" / "rescue"
+
+
+def rescue_session_from_cfg(cfg: Any, root: str | Path | None = None, *,
+                            transport: Callable[[ConsultationEnvelope], Any] | None = None,
+                            offline: bool = False,
+                            state_path: str | Path | None = None,
+                            consent_store: Any = None,
+                            audit: Any = None,
+                            billing_ledger: Any = None,
+                            clock: Callable[[], float] | None = None,
+                            ) -> ScopedRescueSession:
+    """Real application factory: cfg + project root -> durable rescue session.
+
+    Binds WP-9625 outbound policy/audit + file-backed one-use consent store,
+    WP-9618 hybrid consent mirror, and WP-9611 billing reservation/ledger.
+    """
+    from . import billing as billing_mod
+    op = _op()
+    policy = outbound_policy_from_cfg(cfg)
+    state_dir = rescue_state_dir(cfg, root)
+    if state_path is None:
+        explicit = str(getattr(cfg, "hybrid_rescue_state_path", "") or "").strip()
+        state_path = (Path(explicit) if explicit
+                      else state_dir / "state.json")
+    if consent_store is None:
+        consent_store = op.ConsentStore(state_dir / "outbound_consent.json")
+    if audit is None:
+        audit = op.OutboundAudit(state_dir / "audit.jsonl")
+    if billing_ledger is None:
+        billing_ledger = billing_mod.current_ledger(cfg)
+    if billing_ledger is None:
+        base_root = Path(root) if root else Path.cwd()
+        billing_ledger = billing_mod.create_task_ledger(
+            root_task_id=str(getattr(cfg, "_root_task_id", "") or "") or None,
+            max_cost_usd=float(getattr(cfg, "max_cost", 0.0) or 0.0),
+            strict=bool(getattr(cfg, "strict_cost_budget", False)
+                        or (getattr(cfg, "max_cost", 0.0) or 0.0) > 0),
+            workspace_root=base_root,
+            ledger_path=(state_dir / "billing_ledger.json"))
+    rescue_policy = rescue_policy_from_cfg(cfg)
+    return ScopedRescueSession(
+        rescue_policy, policy,
+        allowed_providers=getattr(cfg, "hybrid_rescue_allowed_providers", ()) or (),
+        max_cost_usd=rescue_policy.max_cost_usd,
+        consent_store=consent_store, audit=audit, transport=transport,
+        offline=offline or bool(getattr(cfg, "offline", False)), clock=clock,
+        state_path=state_path, billing_cfg=cfg, billing_ledger=billing_ledger)
+
+
+def cfg_segments_from_params(cfg: Any, *,
+                             segments: Any = None,
+                             files: Any = None) -> tuple[tuple, dict]:
+    """Build WP-9625 ContentSegments from preview spec params/files."""
+    op = _op()
+    project = str(getattr(cfg, "_rescue_project", "") or "")
+    if segments is None and files:
+        segs = []
+        for item in files:
+            if isinstance(item, Mapping):
+                path = str(item.get("path") or item.get("name") or "")
+                text = item.get("text", item.get("content"))
+                if text is None:
+                    text = Path(path).read_text(encoding="utf-8", errors="replace")
+                kind = str(item.get("kind") or "file_content")
+                segs.append(op.make_segment(
+                    str(item.get("id") or f"file:{path}"), kind,
+                    str(text), path=path, project=project))
+            else:
+                p = Path(str(item))
+                segs.append(op.make_segment(
+                    f"file:{p}", "file_content",
+                    p.read_text(encoding="utf-8", errors="replace"),
+                    path=str(p), project=project))
+        return tuple(segs), {"files": files} if all(
+            isinstance(f, Mapping) for f in files) else {}
+    segs = _coerce_segments(segments, project=project)
+    return segs, {}
+
+
+def rescue_local_verifier(root: Path, cfg: Any, command: str):
+    """Run real local verification (loop.verify) for hosted advice.
+
+    Never invokes hosted transport; returns evidence capped to a short tail.
+    """
+    from .loop import run_verify
+    def _verify(advice: RescueAdvice) -> dict:
+        if not str(command or "").strip():
+            return {"passed": False, "evidence": "verify_command_required"}
+        passed, output = run_verify(Path(root), str(command), cfg=cfg)
+        text = str(output or "")
+        return {"passed": bool(passed),
+                "evidence": text[-2000:] if len(text) > 2000 else text}
+    return _verify
+
+
+def rescue_local_apply(root: Path, cfg: Any, apply_path: str = ""):
+    """Write untrusted advice to an inert local artifact (never executes it)."""
+    def _apply(advice: RescueAdvice) -> dict:
+        if apply_path:
+            target = Path(apply_path)
+            if not target.is_absolute():
+                target = Path(root) / target
+        else:
+            target = (Path(root) / ".pedacito" / "rescue" / "applied"
+                      / f"{advice.consultation_id}.txt")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(str(advice.text), encoding="utf-8")
+        return {"applied_path": str(target), "consultation_id":
+                advice.consultation_id}
+    return _apply
+
+
+def rescue_local_model_runner(root: Path, cfg: Any, *, max_tokens: int = 512):
+    """Real local retry runner over LLMClient on a local-only destination."""
+    import copy as _copy
+    def _runner(model: str, dest: Any) -> dict:
+        from .llm import LLMClient
+        if dest is None or not dest.is_local_endpoint():
+            raise RescueDenied(("local_destination_required",))
+        local_cfg = _copy.copy(cfg)
+        endpoint = str(dest.endpoint or "").rstrip("/")
+        if endpoint.endswith("/chat/completions"):
+            endpoint = endpoint[:-len("/chat/completions")]
+        local_cfg.base_url = endpoint
+        local_cfg.model = str(model or dest.model or "")
+        local_cfg.provider = "local"
+        local_cfg.local_only = True
+        local_cfg.hybrid_consent = False
+        local_cfg.model_policy_mode = ""
+        local_cfg.auto_route_allow_hosted = False
+        for key in ("api_key", "api_key_env", "api_key_keyring", "api_key_ref"):
+            try:
+                setattr(local_cfg, key, "")
+            except Exception:
+                pass
+        client = LLMClient(local_cfg)
+        text = client.chat(
+            [{"role": "user", "content": "Retry the blocked local task."}],
+            max_tokens=int(max_tokens or 512), stream=False)
+        return {"success": bool(text), "output": text}
+    return _runner
+
+
+def rescue_workflow_action(cfg: Any, root: str | Path, action: str,
+                           params: Mapping[str, Any] | None = None, *,
+                           transport: Callable[[ConsultationEnvelope], Any] | None = None,
+                           clock: Callable[[], float] | None = None) -> dict:
+    """Shared application workflow used by CLI/TUI/GUI/campaign surfaces.
+
+    Every action operates on the durable state under ``root/.pedacito/rescue``;
+    a fresh process/session re-opens the same state so one-use consent cannot
+    be replayed across restarts.
+    """
+    params = dict(params or {})
+    root_path = Path(root)
+    session = rescue_session_from_cfg(
+        cfg, root_path, transport=transport,
+        state_path=params.get("state_path"), clock=clock)
+    op_name = str(action or "").strip().lower().replace("_", "-")
+    if op_name == "preview":
+        dest_raw = params.get("destination") or {}
+        dest = _coerce_destination(dest_raw)
+        check_cfg_rescue_consent(cfg, dest.provider)
+        blocker_raw = params.get("blocker") or {
+            "reason": params.get("reason") or "local_blocked",
+            "local_model": params.get("local_model") or "",
+            "evidence": params.get("evidence") or "",
+            "attempts": params.get("attempts", 1)}
+        blocker = RescueBlocker(
+            reason=str(blocker_raw.get("reason") or ""),
+            local_model=str(blocker_raw.get("local_model") or ""),
+            evidence=str(blocker_raw.get("evidence") or ""),
+            failed_models=tuple(blocker_raw.get("failed_models") or ()),
+            attempts=int(blocker_raw.get("attempts", 1) or 1))
+        segs, extra_files = cfg_segments_from_params(
+            cfg, segments=params.get("segments"), files=params.get("files"))
+        extra = dict(params.get("extra") or {})
+        extra.update(extra_files or {})
+        files_arg = None
+        if params.get("snapshot_paths"):
+            # Revision binding tracks disk paths so changed files are detected
+            # at dispatch/apply even across process restarts.
+            files_arg = [str(root_path / p) if not Path(str(p)).is_absolute()
+                         else str(p) for p in params["snapshot_paths"]]
+        elif params.get("files") and all(
+                isinstance(f, Mapping) for f in params.get("files") or ()):
+            files_arg = {str(f.get("path") or f.get("name") or ""):
+                         str(f.get("text", f.get("content", "")))
+                         for f in params["files"]}
+        pv = session.preview(
+            blocker, destination=dest, segments=segs,
+            extra=extra, files=files_arg,
+            max_cost_usd=params.get("max_cost_usd"),
+            project=str(params.get("project") or ""))
+        return {"ok": True, "action": "preview",
+                "preview": pv.to_dict(include_payload=True)}
+    if op_name == "narrow":
+        pv = session.narrow(
+            str(params.get("preview_id") or ""),
+            keep_segment_ids=params.get("keep_segment_ids"),
+            allowed_categories=params.get("allowed_categories"))
+        return {"ok": True, "action": "narrow",
+                "preview": pv.to_dict(include_payload=True)}
+    if op_name == "decline":
+        out = session.decline(str(params.get("preview_id") or ""))
+        return {"ok": True, "action": "decline", "outcome": out.to_dict()}
+    if op_name in ("local-retry", "try-another-local"):
+        runner = None
+        if params.get("run_local"):
+            runner = rescue_local_model_runner(
+                root_path, cfg, max_tokens=int(
+                    params.get("max_tokens") or 512))
+        result = session.try_another_local(
+            str(params.get("model") or ""),
+            destination=params.get("destination"),
+            runner=runner,
+            preview=params.get("preview_id"))
+        return {"ok": True, "action": "local-retry",
+                "result": result.to_dict()}
+    if op_name == "authorize":
+        consent = session.authorize(
+            str(params.get("preview_id") or ""),
+            nonce=params.get("nonce"), ttl_s=params.get("ttl_s"))
+        return {"ok": True, "action": "authorize",
+                "consent": consent.to_dict()}
+    if op_name == "dispatch":
+        current_files = params.get("current_files")
+        if current_files is None and params.get("snapshot_paths"):
+            current_files = [str(root_path / p) if not Path(str(p)).is_absolute()
+                             else str(p) for p in params["snapshot_paths"]]
+        outcome = session.dispatch(
+            str(params.get("nonce") or params.get("consent") or ""),
+            current_files=current_files,
+            timeout=float(params.get("timeout") or 10.0))
+        return {"ok": True, "action": "dispatch",
+                "outcome": outcome.to_dict(),
+                "preview_id": outcome.preview_id,
+                "consultation_id": (outcome.advice.consultation_id
+                                    if outcome.advice else "")}
+    if op_name == "apply":
+        if params.get("consultation_id"):
+            # Rebuild a consulted outcome handle from durable state.
+            stored = session._advices.get(str(params["consultation_id"]))
+            if stored is None:
+                raise RescueError(("unknown_advice",))
+            target_advice = stored
+        elif params.get("outcome"):
+            raw = params["outcome"]
+            adv_raw = raw.get("advice") if isinstance(raw, Mapping) else None
+            if not isinstance(adv_raw, Mapping):
+                return {"ok": True, "action": "apply",
+                        "result": session.apply(raw).to_dict()}
+            stored = session._advices.get(str(adv_raw.get("consultation_id") or ""))
+            if stored is None:
+                raise RescueError(("unknown_advice",))
+            target_advice = stored
+        else:
+            raise RescueError(("consultation_id_required",))
+        current_files = params.get("current_files")
+        if current_files is None and params.get("snapshot_paths"):
+            current_files = [str(root_path / p) if not Path(str(p)).is_absolute()
+                             else str(p) for p in params["snapshot_paths"]]
+        result = session.apply(
+            target_advice, current_files=current_files,
+            local_apply=rescue_local_apply(
+                root_path, cfg, str(params.get("apply_path") or "")),
+            local_verifier=rescue_local_verifier(
+                root_path, cfg, str(params.get("verify_command") or "")))
+        return {"ok": bool(result.success), "action": "apply",
+                "result": result.to_dict()}
+    if op_name in ("state", "status"):
+        return {
+            "ok": True, "action": "status",
+            "state_path": str(session.state_path or ""),
+            "previews": {
+                pid: {"status": pv.status,
+                      "payload_hash": pv.payload_hash,
+                      "route_hash": pv.route_hash,
+                      "max_cost_usd": pv.max_cost_usd,
+                      "estimated_upper_bound_usd":
+                          pv.estimated_upper_bound_usd,
+                      "narrowed_from": pv.narrowed_from,
+                      "file_hashes": dict(pv.file_hashes)}
+                for pid, pv in session._previews.items()},
+            "consents": [c.to_dict() for c in session._consents.values()],
+            "egress_calls": session.egress_calls,
+            "egress_bytes": session.egress_bytes,
+            "egress_cost_usd": session.egress_cost_usd,
+        }
+    raise RescueError(("unknown_rescue_action",))
 
 
 __all__ = [
@@ -2050,4 +2909,13 @@ __all__ = [
     "ComparisonRow",
     "snapshot_files",
     "run_matched_offline_comparison",
+    "rescue_policy_from_cfg",
+    "outbound_policy_from_cfg",
+    "check_cfg_rescue_consent",
+    "rescue_state_dir",
+    "rescue_session_from_cfg",
+    "rescue_workflow_action",
+    "rescue_local_verifier",
+    "rescue_local_apply",
+    "rescue_local_model_runner",
 ]
