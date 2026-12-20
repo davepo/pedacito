@@ -125,7 +125,19 @@ def _load_campaign_spec(path: str) -> tuple[str, list[dict]]:
 # payload / rendering helpers
 # --------------------------------------------------------------------------- #
 
-def _campaign_wp_rows(journal) -> list[dict]:
+def _campaign_verdicts(journal):
+    """WP-9627: campaign-wide verdict payload plus per-WP verdict rows.
+
+    The single bridge every campaign surface (CLI, TUI, GUI) uses, so all
+    clients render the same six-state verdict contract.
+    """
+    from ..campaign_cockpit import campaign_verdict_payload
+    payload = campaign_verdict_payload(journal.project_root,
+                                       journal.campaign_id, journal=journal)
+    return payload, {row["wp_id"]: row for row in payload["work_packages"]}
+
+
+def _campaign_wp_rows(journal, verdicts=None) -> list[dict]:
     plan = journal.plan
     ordered: list[str] = []
     titles: dict[str, str] = {}
@@ -134,6 +146,8 @@ def _campaign_wp_rows(journal) -> list[dict]:
         titles = {wp.wp_id: wp.title for wp in plan.work_packages}
     rows: list[dict] = []
     seen: set[str] = set()
+    if verdicts is None:
+        _, verdicts = _campaign_verdicts(journal)
     for wid in [*ordered, *sorted(journal.wp_records)]:
         if wid in seen:
             continue
@@ -147,6 +161,7 @@ def _campaign_wp_rows(journal) -> list[dict]:
             "repair_attempts": int(record.get("repair_attempts") or 0),
             "escalated": bool(record.get("escalated") or False),
             "error": record.get("error"),
+            "verdict": verdicts.get(wid, {}),
         })
     return rows
 
@@ -159,9 +174,11 @@ def _campaign_status_payload(journal) -> dict:
     # wall-clock elapsed so far, not the pre-completion persisted value (0.0s).
     ledger = journal.ledger.to_dict()
     ledger["elapsed_seconds"] = journal.live_elapsed_seconds()
+    from ..campaign_cockpit import canonical_campaign_status
+    verdict_payload = _campaign_verdicts(journal)[0]
     return {
         "campaign_id": journal.campaign_id,
-        "status": journal.status,
+        "status": canonical_campaign_status(journal, verdict_payload),
         "approved": bool(plan is not None and plan.approved),
         "goal": str(plan.goal if plan is not None else ""),
         "project_root": str(journal.project_root),
@@ -169,6 +186,7 @@ def _campaign_status_payload(journal) -> dict:
         "use_worktrees": bool(plan.use_worktrees if plan is not None else False),
         "journal_path": str(journal.path),
         "work_packages": _campaign_wp_rows(journal),
+        "verdict": verdict_payload,
         "ledger": ledger,
         "cooldown_seconds": round(cooldown, 3),
         "resume_reason": journal.ledger.resume_reason,
@@ -259,9 +277,16 @@ def _campaign_print_status(journal) -> None:
             line += f" repairs={row['repair_attempts']}"
         if row["escalated"]:
             line += " ESCALATED"
+        verdict = row.get("verdict") or {}
+        if verdict.get("state"):
+            line += f" verdict={verdict['state']}"
         print(line)
         if row["error"]:
             print(f"                 {row['error']}")
+    verdict = payload.get("verdict") or {}
+    if verdict.get("state"):
+        print(f"Verdict: {verdict['state']} (exit {verdict.get('exit_code')}) "
+              f"-- {verdict.get('reason', '')}")
     ledger = payload["ledger"]
     cost_cap = (f"${float(ledger['max_cost']):.4f}"
                 if ledger.get("max_cost") is not None else "unbounded")
@@ -274,10 +299,13 @@ def _campaign_print_status(journal) -> None:
           f"{int(ledger.get('tokens_out') or 0)}")
 
 
-def _campaign_handoff_report(journal):
+def _campaign_handoff_report(journal, verdict_payload=None):
     from ..campaign_journal import HandoffReport
     plan = journal.plan
-    rows = _campaign_wp_rows(journal)
+    if verdict_payload is None:
+        verdict_payload = _campaign_verdicts(journal)[0]
+    rows = _campaign_wp_rows(journal, {
+        r["wp_id"]: r for r in verdict_payload["work_packages"]})
     statuses = {row["wp_id"]: row["status"] for row in rows}
     checkpoints = [row["checkpoint_id"] for row in rows if row["checkpoint_id"]]
     caveats: list[str] = []
@@ -296,6 +324,7 @@ def _campaign_handoff_report(journal):
         if not branch and plan.is_git:
             from ..campaign_journal import current_git_branch
             branch = current_git_branch(journal.project_root)
+    from ..campaign_cockpit import canonical_campaign_status
     return HandoffReport(
         campaign_id=journal.campaign_id,
         branch=branch,
@@ -304,7 +333,7 @@ def _campaign_handoff_report(journal):
         wp_statuses=statuses,
         ledger=journal.ledger.to_dict(),
         caveats=caveats,
-        status=str(getattr(journal, "status", "") or ""),
+        status=canonical_campaign_status(journal, verdict_payload),
     )
 
 
@@ -387,7 +416,8 @@ def _campaign_make_alert_callback(channels_spec, cfg, journal):
             if summary.get("ok"):
                 _campaign_notify(channels_spec, cfg, "campaign_completed", {
                     "campaign_id": journal.campaign_id,
-                    "status": str(summary.get("status") or "done"),
+                    "status": "verified_at_dispatch",
+                    "reason": "Acceptance checks passed at dispatch; final status follows delivery.",
                     "applied": len(summary.get("applied") or ()),
                     "failed": len(summary.get("failed") or ()),
                     "blocked": len(summary.get("blocked") or ()),
@@ -605,22 +635,43 @@ def _campaign_resume_pending(runner, plan, event_cb) -> dict:
         "blocked": [],
         "gated": [],
     }
-    for wid in order:
+    for idx, wid in enumerate(order):
         wp = by_id[wid]
         if wp.status == "applied":
             summary["statuses"][wid] = "applied"
             summary["applied"].append(wid)
             continue
+        budget_reason = (runner._budget_stop_reason()
+                         if hasattr(runner, "_budget_stop_reason") else "")
+        if budget_reason:
+            summary["budget"] = budget_reason
+            detail = f"campaign budget exhausted ({budget_reason})"
+            for rem_wid in order[idx:]:
+                rem_wp = by_id[rem_wid]
+                if rem_wp.status == "applied":
+                    continue
+                rem_wp.status = "paused"
+                rem_wp.error = detail
+                if hasattr(runner, "record_wp_budget_exhausted"):
+                    runner.record_wp_budget_exhausted(rem_wp, detail)
+                if runner.journal_hook is not None:
+                    runner.journal_hook(plan, rem_wp, "failed")
+                summary["statuses"][rem_wid] = rem_wp.status
+            break
         missing = [dep for dep in wp.dependencies
                    if by_id[dep].status != "applied"]
         if missing:
             wp.status = "blocked"
             wp.error = ("a dependency failed or was not applied: "
                         + ", ".join(missing))
+            if hasattr(runner, "record_wp_blocked"):
+                runner.record_wp_blocked(wp, wp.error)
             if runner.journal_hook is not None:
                 runner.journal_hook(plan, wp, "failed")
         else:
-            runner.execute_wp(wp)
+            res = runner.execute_wp(wp)
+            if isinstance(res, dict) and res.get("budget"):
+                summary["budget"] = str(res["budget"])
         summary["statuses"][wid] = wp.status
         if wp.status == "applied":
             summary["applied"].append(wid)
@@ -631,13 +682,28 @@ def _campaign_resume_pending(runner, plan, event_cb) -> dict:
         elif wp.status == "gated":
             summary["gated"].append(wid)
 
-    if summary["blocked"]:
+    if hasattr(runner, "sync_verdict_states"):
+        reverify_failed = runner.sync_verdict_states() or []
+        for wid in reverify_failed:
+            if wid in summary["applied"]:
+                summary["applied"].remove(wid)
+            if wid not in summary["failed"]:
+                summary["failed"].append(wid)
+            summary["statuses"][wid] = "failed"
+    if summary.get("budget"):
+        summary["ok"] = False
+        summary["status"] = "budget_exhausted"
+    elif summary["blocked"]:
         summary["ok"] = False
         summary["status"] = "blocked"
     elif summary["failed"]:
         summary["ok"] = False
         summary["status"] = "failed"
-    if event_cb is not None:
+    # Deferred when a verdict store is wired: the canonical verdict alignment
+    # in _campaign_execute decides ``ok``/status, and campaign_end is emitted
+    # only after that alignment so a non-verified resume never emits a false
+    # completion notification. Legacy store-less callers keep the old event.
+    if event_cb is not None and getattr(runner, "verdict_store", None) is None:
         event_cb("campaign_end", None, summary)
     return summary
 
@@ -700,13 +766,16 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
                 "max_minutes": journal.ledger.max_minutes,
             })
         print(f"campaign: paused; {budget.reason}", file=sys.stderr)
-        return 1
+        from ..completion_verdict import exit_code_for
+        return exit_code_for(_campaign_verdicts(journal)[0]["state"])
     if journal.status == "paused":
         if not resume:
             print(f"campaign: {journal.campaign_id} is paused; run "
                   f"`pdc campaign resume {journal.campaign_id}` to continue",
                   file=sys.stderr)
-            return 1
+            from ..completion_verdict import exit_code_for
+            code = exit_code_for(_campaign_verdicts(journal)[0]["state"])
+            return code if code != 0 else 1
         journal.status = "pending"
     if journal.in_cooldown():
         import time as _time
@@ -732,9 +801,21 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
     alert_cb = _campaign_make_alert_callback(channels, cfg, journal)
 
     def event_cb(name: str, wp, data=None) -> None:
+        if name == "campaign_end":
+            # Both run and resume finalize here after elapsed time is charged.
+            return
         journal_events(name, wp, data)
         if alert_cb is not None:
             alert_cb(name, wp, data)
+
+    from ..campaign_cockpit import align_run_with_verdict, verdict_store
+    from ..completion_verdict import CompletionVerdictError
+    store = None
+    store_error = ""
+    try:
+        store = verdict_store(root, journal.campaign_id)
+    except CompletionVerdictError as exc:
+        store_error = f"{type(exc).__name__}: {exc}"
 
     # --json owns stdout for its single closing object (DF-092): every
     # human/progress line the indexer, executor or agent loop prints during the
@@ -742,49 +823,90 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
     want_json = _campaign_json_out(args)
     _run_stdout = (contextlib.redirect_stdout(sys.stderr) if want_json
                    else contextlib.nullcontext())
-    with _run_stdout:
-        index = load_or_build_index(root, cfg)
-        wp_executor = build_agent_wp_executor(cfg, index=index)
-        runner = CampaignRunner(
-            plan,
-            cfg=cfg,
-            index=index,
-            wp_executor=wp_executor,
-            gate_hook=gate_hook,
-            journal_hook=make_journal_hook(journal),
-            event_callback=event_cb,
-            repair_controller=repair_controller,
-            max_repair_attempts=repair_controller.max_repair_attempts,
-            run_test_commands=True,
-        )
+    if store_error:
+        summary = {
+            "ok": False,
+            "campaign_id": plan.campaign_id,
+            "status": "failed",
+            "statuses": {},
+            "applied": [],
+            "failed": [],
+            "blocked": [],
+            "gated": [],
+            "verdict_error": store_error,
+        }
+        print(f"campaign: completion verdict store error: {store_error}",
+              file=sys.stderr)
+    else:
+        # A prior completion belongs to an earlier execution. In particular,
+        # resume may skip every WP and therefore emit no wp_start event.
+        if journal.status == "completed":
+            journal.status = "running"
+            journal.save()
+        with _run_stdout:
+            index = load_or_build_index(root, cfg)
+            wp_executor = build_agent_wp_executor(cfg, index=index)
+            runner = CampaignRunner(
+                plan,
+                cfg=cfg,
+                index=index,
+                wp_executor=wp_executor,
+                gate_hook=gate_hook,
+                journal_hook=make_journal_hook(journal),
+                event_callback=event_cb,
+                repair_controller=repair_controller,
+                max_repair_attempts=repair_controller.max_repair_attempts,
+                run_test_commands=True,
+                verdict_store=store,
+            )
 
-        import time as _time
-        started = _time.monotonic()
-        try:
-            if resume:
-                summary = _campaign_resume_pending(runner, plan, event_cb)
-            else:
-                summary = runner.run()
-        except CampaignApprovalRequiredError as exc:
-            print(f"campaign: {exc}", file=sys.stderr)
-            return 2
-        except CampaignDAGError as exc:
-            print(f"campaign: invalid plan: {exc}", file=sys.stderr)
-            return 2
-        except CampaignError as exc:
-            print(f"campaign: {exc}", file=sys.stderr)
-            return 1
-        finally:
-            journal.add_elapsed(_time.monotonic() - started)
+            import time as _time
+            started = _time.monotonic()
             try:
-                journal.save()
-            except Exception:  # noqa: BLE001 - reporting follows either way
-                pass
+                if resume:
+                    summary = _campaign_resume_pending(runner, plan, event_cb)
+                else:
+                    summary = runner.run()
+            except CampaignApprovalRequiredError as exc:
+                print(f"campaign: {exc}", file=sys.stderr)
+                return 2
+            except CampaignDAGError as exc:
+                print(f"campaign: invalid plan: {exc}", file=sys.stderr)
+                return 2
+            except CampaignError as exc:
+                print(f"campaign: {exc}", file=sys.stderr)
+                return 1
+            finally:
+                journal.add_elapsed(_time.monotonic() - started)
+                try:
+                    journal.save()
+                except Exception:  # noqa: BLE001 - reporting follows either way
+                    pass
 
     budget = journal.check_budget()
     if budget.exceeded and journal.status == "paused":
         print(f"campaign: paused; {budget.reason}", file=sys.stderr)
-    report = _campaign_handoff_report(journal)
+    verdict_payload, _verdict_rows = _campaign_verdicts(journal)
+    paused = bool((summary or {}).get("paused")
+                  or (journal.status == "paused"
+                      and not budget.exceeded
+                      and not (summary or {}).get("budget")))
+    if alert_cb is not None and not paused:
+        # Dispatch only for a canonical pass (or a budget alert). The
+        # transport itself may modify files, so never reuse its input as the
+        # returned verdict or publish a completed journal before it returns.
+        try:
+            alert_cb("campaign_end", None, {
+                **summary, "ok": verdict_payload["verified"]})
+        except Exception:  # noqa: BLE001
+            pass
+        verdict_payload, _verdict_rows = _campaign_verdicts(journal)
+    align_run_with_verdict(summary, journal, verdict_payload, paused=paused)
+    try:
+        journal.save()
+    except Exception:  # noqa: BLE001 - reporting follows either way
+        pass
+    report = _campaign_handoff_report(journal, verdict_payload)
     gates_enabled = gate_hook is not None
     if _campaign_json_out(args):
         payload = {
@@ -793,6 +915,7 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
             "ok": bool((summary or {}).get("ok")),
             "summary": summary or {},
             "report": report.to_dict(),
+            "verdict": verdict_payload,
             "journal_path": str(journal.path),
             "gates_enabled": gates_enabled,
             "max_repair_attempts": repair_controller.max_repair_attempts,
@@ -807,12 +930,20 @@ def _campaign_execute(args, journal, *, resume: bool) -> int:
         if not gates_enabled:
             print("campaign: review gates: no gate profile configured")
         _campaign_print_summary(summary or {}, journal)
+        if verdict_payload.get("state"):
+            print(f"Verdict: {verdict_payload['state']} "
+                  f"(exit {verdict_payload['exit_code']}) "
+                  f"-- {verdict_payload.get('reason', '')}")
         if safety is not None and safety.is_self_target:
             print("Self-host note: " + (
                 "editable in-place edit allowed by --allow-unsafe-self-edit"
                 if allow_unsafe and safety.is_editable_in_place
                 else "running from outside the target tree"))
-    return 0 if (summary or {}).get("ok") else 1
+    # WP-9627: exit code always follows the canonical verdict contract for
+    # all six states (Verified=0, Partial=2, Implemented=3, Blocked=4,
+    # Budget exhausted=5, Failed=1). Only authoritative Verified exits 0.
+    from ..completion_verdict import exit_code_for
+    return exit_code_for(verdict_payload["state"])
 
 
 def _campaign_cmd_run(args) -> int:
@@ -849,16 +980,21 @@ def _campaign_cmd_status(args) -> int:
     journal, code = _campaign_load_journal(root, campaign_id)
     if journal is None:
         return code
+    payload = _campaign_status_payload(journal)
     if _campaign_json_out(args):
-        _campaign_print_json(_campaign_status_payload(journal))
+        _campaign_print_json(payload)
     else:
         _campaign_print_status(journal)
+    verdict = payload.get("verdict") or {}
+    if verdict.get("store_error"):
+        from ..completion_verdict import exit_code_for
+        return exit_code_for(verdict.get("state") or "Failed")
     return 0
 
 
 def _campaign_cmd_list(args) -> int:
-    from ..campaign_journal import list_campaigns
-    rows = list_campaigns(_campaign_root(args))
+    from ..campaign_cockpit import list_payload
+    rows = list_payload(_campaign_root(args))["campaigns"]
     if _campaign_json_out(args):
         _campaign_print_json({"campaigns": rows})
         return 0
@@ -866,8 +1002,10 @@ def _campaign_cmd_list(args) -> int:
         print("No campaigns. Plan one with `pdc campaign plan \"GOAL\"`.")
         return 0
     for row in rows:
+        verdict = row.get("verdict") or {}
+        vstate = f" verdict={verdict['state']}" if verdict.get("state") else ""
         print(f"{row['campaign_id']:<28} {row['status']:<10} "
-              f"{row['updated_at'] or row['created_at']}")
+              f"{row.get('updated_at') or row.get('created_at', '')}{vstate}")
     return 0
 
 
@@ -965,13 +1103,21 @@ def _campaign_cmd_report(args) -> int:
     report = _campaign_handoff_report(journal)
     packets = _campaign_review_packets(journal)
     grounding = _campaign_grounding(journal)
+    verdict_payload, _verdict_rows = _campaign_verdicts(journal)
     if _campaign_json_out(args):
         payload = report.to_dict()
         payload["review_packets"] = packets
         payload["grounding"] = grounding
+        payload["verdict"] = verdict_payload
         _campaign_print_json(payload)
     else:
         print(report.to_markdown())
+        print(f"\nCompletion verdict: {verdict_payload['state']} "
+              f"(exit {verdict_payload['exit_code']}) "
+              f"-- {verdict_payload.get('reason', '')}")
+        for row in verdict_payload["work_packages"]:
+            print(f"  {row['wp_id']:<14} {row['state']} "
+                  f"[{row['evidence']}]")
         print("\nGrounding check:")
         print(f"  {grounding['summary']}")
         for finding in grounding["findings"][:10]:
@@ -986,6 +1132,9 @@ def _campaign_cmd_report(args) -> int:
                        for p in packets.values())
             print(f"\nReview packets: {len(packets)} "
                   f"(redaction hits: {hits})")
+    if verdict_payload.get("store_error"):
+        from ..completion_verdict import exit_code_for
+        return exit_code_for(verdict_payload.get("state") or "Failed")
     return 0
 
 

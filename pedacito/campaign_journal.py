@@ -2290,6 +2290,8 @@ def make_journal_hook(journal: CampaignJournal) -> Callable[..., Any]:
     token/cost usage (from ``wp.micro_facts['_usage']``) to the campaign
     ledger, and persists atomically. Never raises back into the runner.
     """
+    accounted: set[tuple[str, str]] = set()
+
     def _hook(plan: Any, wp: Any, event: Any) -> None:
         try:
             journal.sync_plan(plan)
@@ -2297,15 +2299,51 @@ def make_journal_hook(journal: CampaignJournal) -> Callable[..., Any]:
             if str(event or "") in ("applied", "failed"):
                 usage = _wp_usage(wp)
                 if usage:
+                    wid = str(getattr(wp, "wp_id", "") or
+                              (wp.get("wp_id") if isinstance(wp, dict) else "")
+                              or "")
+                    micro = (wp.get("micro_facts") if isinstance(wp, dict)
+                             else getattr(wp, "micro_facts", None))
+                    charge = micro.get("_usage_id")
+                    marker = micro.get("_usage_accounted")
+                    # Older journals persisted a list of amounts, with no
+                    # identity. Only a fresh execution issues a new charge ID.
+                    if ((charge and ((wid, charge) in accounted or marker == charge))
+                            or (not charge and marker)):
+                        journal.save()
+                        return
                     journal.add_tokens(usage.get("tokens_in") or 0,
                                        usage.get("tokens_out") or 0,
                                        usage.get("cached_tokens") or 0)
                     journal.add_cost(usage.get("cost_usd") or 0.0)
+                    if wid:
+                        if charge:
+                            accounted.add((wid, charge))
+                        micro["_usage_accounted"] = charge or True
             journal.save()
         except Exception:  # noqa: BLE001 - journal must never break the run
             pass
 
     return _hook
+
+
+class PendingCampaignEnd(dict):
+    """An execution-end event whose journal writes await final evaluation."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.journals: list[CampaignJournal] = []
+
+    def budget_reason(self) -> str:
+        for journal in self.journals:
+            check = journal.check_budget()
+            if check.exceeded:
+                return check.reason
+        return ""
+
+    def publish(self, summary: dict[str, Any]) -> None:
+        for journal in self.journals:
+            make_journal_event_callback(journal)("campaign_end", None, summary)
 
 
 def make_journal_event_callback(journal: CampaignJournal) -> Callable[..., Any]:
@@ -2324,8 +2362,17 @@ def make_journal_event_callback(journal: CampaignJournal) -> Callable[..., Any]:
                 journal.record_wp(wp)
                 journal.save()
             elif name == "campaign_end":
-                journal.status = ("completed" if (data or {}).get("ok")
-                                  else "failed")
+                if isinstance(data, PendingCampaignEnd):
+                    data.journals.append(journal)
+                    return
+                payload = data if isinstance(data, dict) else {}
+                status = str(payload.get("status") or "")
+                if payload.get("ok") and status in ("", "done"):
+                    journal.status = "completed"
+                elif status in ("paused", "budget_exhausted"):
+                    journal.status = "paused"
+                else:
+                    journal.status = "failed"
                 journal.save()
         except Exception:  # noqa: BLE001 - journal must never break the run
             pass

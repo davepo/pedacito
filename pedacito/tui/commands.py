@@ -4685,9 +4685,15 @@ class CommandsMixin:
                 if not rows:
                     self._append(tr("none_yet"), "system")
                     return
-                self._append("\n".join(
-                    f"{row['campaign_id']:<28} {row['status']:<10} "
-                    f"{row.get('goal', '')[:60]}" for row in rows), "system")
+                lines = []
+                for row in rows:
+                    verdict = row.get("verdict") or {}
+                    vstate = (f" [{verdict['state']}]"
+                              if verdict.get("state") else "")
+                    lines.append(
+                        f"{row['campaign_id']:<28} {row['status']:<10}"
+                        f"{vstate} {row.get('goal', '')[:60]}")
+                self._append("\n".join(lines), "system")
                 return
             if action in ("", "status") or action not in known:
                 target = rest if action in ("", "status") else arg.strip()
@@ -4697,8 +4703,17 @@ class CommandsMixin:
                     self._append(tr("none_yet"), "system")
                     return
                 detail = cockpit.detail_payload(self.root, cid)
-                self._append("\n".join(
-                    render_mod.campaign_dag_lines(detail, tr)), "system")
+                lines = list(render_mod.campaign_dag_lines(detail, tr))
+                # WP-9627: the same six-state verdict the CLI reports.
+                verdict = detail.get("verdict") or {}
+                if verdict.get("state"):
+                    lines.append(f"verdict: {verdict['state']} "
+                                 f"(exit {verdict.get('exit_code')}) "
+                                 f"-- {verdict.get('reason', '')}")
+                    for row in verdict.get("work_packages") or []:
+                        lines.append(f"  {row.get('wp_id', '?'):<14} "
+                                     f"{row.get('state', '?')}")
+                self._append("\n".join(lines), "system")
                 return
             parts = rest.split(None, 3)
             cid = parts[0] if parts else ""
@@ -4719,6 +4734,11 @@ class CommandsMixin:
                         f"Campaign {out.get('campaign_id') or cid}: "
                         f"{out.get('status') or 'done'} "
                         f"(applied {applied}, failed {failed})", "system")
+                    verdict = out.get("verdict") or {}
+                    if verdict.get("state"):
+                        self._append(
+                            f"verdict: {verdict['state']} "
+                            f"(exit {verdict.get('exit_code')})", "system")
                 # WP-9107: /campaign run executes the real agent on the
                 # cancellable worker thread (permission prompts answered inline).
                 self._run_heavy(work)
