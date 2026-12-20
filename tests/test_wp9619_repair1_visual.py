@@ -169,26 +169,30 @@ def test_f12_tui_incomplete_cost_requires_at_least_and_localizes_canonical_keys(
         report = _cost_report(3000, missing=missing, partial=partial)
         english = _tui("en")._usage_cost_text(report)
         spanish = _tui("es")._usage_cost_text(report)
-        assert english == "at least $0.003000 [calculated]"
-        assert spanish == "al menos $0.003000 [calculado]"
+        assert english == "$0.003000 [calculated] [at least]"
+        assert spanish == "$0.003000 [calculado] [al menos]"
         assert "confirmed zero" not in english
         assert "cero confirmado" not in spanish
 
         zero = _cost_report(0, missing=missing, partial=partial)
         assert _tui("en")._usage_cost_text(zero) == \
-            "at least $0.000000 [calculated]"
+            "$0.000000 [calculated] [at least]"
         assert _tui("es")._usage_cost_text(zero) == \
-            "al menos $0.000000 [calculado]"
+            "$0.000000 [calculado] [al menos]"
 
     complete_zero = _cost_report(0)
     assert _tui("en")._usage_cost_text(complete_zero) == \
         "$0.000000 [confirmed zero]"
     assert _tui("es")._usage_cost_text(complete_zero) == \
         "$0.000000 [cero confirmado]"
+    incomplete_zero_en = ("unknown (no settled attempts; incomplete coverage; "
+                          "pending exposure below)")
+    incomplete_zero_es = ("desconocido (no settled attempts; incomplete "
+                          "coverage; pending exposure below)")
     assert _tui("en")._usage_cost_text(
-        _cost_report(0, settled=0, complete=0, missing=1)) == "unknown"
+        _cost_report(0, settled=0, complete=0, missing=1)) == incomplete_zero_en
     assert _tui("es")._usage_cost_text(
-        _cost_report(0, settled=0, complete=0, missing=1)) == "desconocido"
+        _cost_report(0, settled=0, complete=0, missing=1)) == incomplete_zero_es
 
     corrected = _cost_report(3100, source="provider_corrected")
     assert _tui("en")._usage_cost_text(corrected) == \
