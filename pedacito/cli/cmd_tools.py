@@ -2146,12 +2146,64 @@ def _build_submit_entry(results, meta, args, leaderboard):
                             "pedacito-core"))
 
 
+def _cmd_bench_economy(args) -> int:
+    """`pedacito bench economy`: the offline WP-9306 economy benchmark
+    readiness comparator (frozen manifest + seeded schedule + deterministic
+    simulated arms + wp9306.report.v1).
+
+    Strictly model-free: no config load, no model server, no live hosted run
+    and no paid probe. Simulated arm labels can never establish historical
+    results and simulated evidence always yields adoption_eligible=false."""
+    import json
+
+    from .. import economy_benchmark
+
+    out_dir = str(getattr(args, "out_dir", "") or "").strip()
+    try:
+        result = economy_benchmark.economy_readiness(
+            base_dir=Path(out_dir).expanduser() if out_dir else None,
+            candidate_sha=str(getattr(args, "candidate_sha", "") or ""),
+            baseline_identity=str(getattr(args, "baseline_identity", "") or ""),
+            seed=economy_benchmark.DEFAULT_SEED,
+            repetitions=economy_benchmark.DEFAULT_REPETITIONS,
+            cap_usd=str(getattr(args, "cap_usd", "0") or "0"))
+    except ValueError as exc:
+        print(f"Economy benchmark manifest error: {exc}", file=sys.stderr)
+        return 2
+    report = result["report"]
+    if getattr(args, "json", False):
+        print(json.dumps({"manifest": result["manifest"],
+                          "schedule_entries": result["schedule_entries"],
+                          "trials": result["trials"],
+                          "report": report,
+                          "grading_isolation": result["grading_isolation"],
+                          "exports": result["exports"]},
+                         indent=2, ensure_ascii=False, default=str))
+    else:
+        print(economy_benchmark.render_report(report))
+        print(f"\nschedule entries: {result['schedule_entries']}; "
+              f"trials: {result['trials']}")
+        for name, path in (result.get("exports") or {}).items():
+            print(f"export[{name}]: {path}")
+    print("\nOffline readiness only: simulated arms never establish "
+          "historical results or enable adoption; live hosted comparisons "
+          "remain unrun pending explicit authorization.", file=sys.stderr)
+    viability = str(report.get("viability") or "")
+    return 0 if viability in ("viable", "inconclusive") else 1
+
+
 def _cmd_bench(args) -> int:
     """`pedacito bench`: run the built-in diagnostic benchmarks and holdout."""
     import json
 
     from .. import benchmarks
 
+    # WP-9306 §5: `bench economy` is the offline economy benchmark-readiness
+    # comparator. It exits through a model-free path BEFORE any normal bench
+    # execution: no config load, no model server, no live runs. There is no
+    # live-run switch here without separate authorization.
+    if str(args.benchmark or "").strip() == "economy":
+        return _cmd_bench_economy(args)
     wanted_compare = str(args.benchmark or "").strip() == "compare"
     if wanted_compare:
         return _cmd_bench_compare(args)

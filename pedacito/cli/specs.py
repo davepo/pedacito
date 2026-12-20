@@ -1452,8 +1452,10 @@ COMMAND_SPECS = [
         arg(("--dry-run",), dest="dry_run", action="store_true",
             help="with pull/serve: print the exact argv/endpoint without executing"),
         arg(("--offline",), action="store_true", default=SUPPRESS,
-            help="with update-catalog: skip the live refresh and use only the "
-                 "cached or bundled offline catalog"),
+            help="skip live network access: with update-catalog use only the "
+                 "cached or bundled offline catalog; with show build the "
+                 "report (and the WP-9306 economy explanation) from local "
+                 "config only"),
         arg(("--root",), default=None, help="project root (with models serve)"),
         arg(("--json",), action="store_true", help=t_("cli.models.help.json")),
         arg(("--url",), action="append", default=[], metavar="URL",
@@ -2011,7 +2013,9 @@ COMMAND_SPECS = [
     ]},
     {"name": "bench", "help": t_("cli.cmd.bench"), "args": [
         arg(("benchmark",), nargs="?", default="",
-            help="benchmark id to run, or 'all' to run all six sequentially "
+            help="benchmark id to run, 'all' to run all six sequentially, or "
+                 "'economy' for the offline WP-9306 economy benchmark "
+                 "readiness comparator (no model, no live runs) "
                  "(default: all)"),
         arg(("bench_args",), nargs="*", default=[], help=SUPPRESS),
         arg(("--max-prompt-growth",), type=ref_("_finite_fraction"), default=0.0,

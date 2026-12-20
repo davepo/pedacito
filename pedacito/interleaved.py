@@ -62,6 +62,7 @@ from . import autopsy as autopsy_mod
 from . import events as events_mod
 from . import fileio, safety, security
 from . import tools as tools_mod
+from .tools import navigation as tools_nav
 from .edits import Result, locate
 from .edits.validate_targets import malformed_write_path_refusal
 from .workspace_overlay import (PathRefused, VirtualWorkspace, WorkspaceError)
@@ -76,6 +77,10 @@ STOP_TOKENS = "max_task_completion_tokens"
 STOP_CANCELLED = "cancelled"
 STOP_TRUNCATED = "truncated"
 STOP_ERROR = "error"
+# WP-9306 §3: an economy execution bound (provider attempts / tool calls /
+# repeated identical calls / reasoning tokens) was reached. Opt-in only: this
+# stop reason can never appear without cfg._economy_execution_state.
+STOP_ECONOMY_LIMIT = "economy_execution_limit"
 
 # LH4: Canonical terminal finish reasons normalised across all adapters.
 FINISH_NORMAL = "normal"
@@ -291,6 +296,9 @@ class ToolOutcome:
     file: str = ""
     finish: bool = False                    # the `finish` tool accepted
     summary: str = ""
+    # WP-9306 §3: the read-dedup key when a `read` result is now in context
+    # (empty when the economy state is absent or the call is not a read).
+    economy_read_key: tuple = ()
 
 
 @dataclass
@@ -1600,6 +1608,11 @@ class _ToolRunner:
         self.read_files: set[str] = set()
         self._read_files_lock = threading.RLock()
         self._named: set[str] | None = None
+        # WP-9306 §3: the root-scoped economy execution state (None unless
+        # the opt-in cfg._economy_execution_state is present; every use below
+        # is then inert).
+        self._economy = tools_nav.economy_state(self.cfg)
+        self._economy_tool_refusals = 0
         if attempt_id is None:
             try:
                 from .loop.types import task_context
@@ -1671,6 +1684,16 @@ class _ToolRunner:
         handler = getattr(self, "_t_" + name, None)
         if handler is None:
             return ToolOutcome(f"ERROR: `{name}` is not available.", ok=False)
+        # WP-9306 §3: enforce the root tool-call bound BEFORE running the call
+        # (opt-in: inert without the economy execution state; a refused
+        # admission never consumes budget and never turns into a success).
+        # `finish` is a local control call, never charged against the bound.
+        if self._economy is not None and name != "finish":
+            from .session_ctx import ECONOMY_ADMISSION_TOOL_CALL
+            if not self._economy.admit(ECONOMY_ADMISSION_TOOL_CALL):
+                self._economy_tool_refusals += 1
+                return ToolOutcome(tools_nav.ECONOMY_TOOL_LIMIT_TEXT,
+                                   ok=False)
         try:
             outcome = handler(call.arguments)
         except PathRefused as exc:
@@ -1683,6 +1706,9 @@ class _ToolRunner:
             outcome = ToolOutcome(
                 f"ERROR: `{name}` failed unexpectedly "
                 f"({type(exc).__name__}: {str(exc)[:200]}).", ok=False)
+        if self._economy is not None:
+            self._economy.record_tool_output(
+                len(outcome.text.encode("utf-8", "replace")))
         if name in safety.EXTERNAL_ACTIONS or name == "run_test":
             outcome.text = safety.frame(
                 "run" if name == "run_test" else name, outcome.text, self.cfg)
@@ -1696,6 +1722,16 @@ class _ToolRunner:
                 self.cfg, full, name, MAX_OBSERVATION_CHARS)
             if spilled is not full:
                 outcome.text = spilled
+                if self._economy is not None:
+                    # WP-9306 §3 output bounds: keep failing assertions, test
+                    # identifiers, statuses and source ranges in the compact
+                    # stub (the full log stays in authorized scratch).
+                    note = tools_nav.economy_spill_note(self.cfg, full)
+                    if note:
+                        outcome.text = spilled + note
+                    self._economy.record_compacted_output(max(
+                        0, len(full.encode("utf-8", "replace"))
+                        - len(outcome.text.encode("utf-8", "replace"))))
         return outcome
 
     def _not_found(self, name: str) -> str:
@@ -1766,7 +1802,40 @@ class _ToolRunner:
                     f"with start_line={end + 1} for more"
                     + ("; the per-call line cap applies" if capped else "")
                     + "]")
-        return ToolOutcome(f"{rel} lines {start}-{end} of {total}:\n{body}{note}")
+        full = f"{rel} lines {start}-{end} of {total}:\n{body}{note}"
+        # WP-9306 §3 read dedup: the shared bounded cache between this path
+        # and `tool_read`, keyed by authorized workspace identity, revision,
+        # normalized path, content hash and requested range (staged overlays
+        # and external edits change the hash -> a miss; authorization was
+        # rechecked above before any reuse). A repeat of unchanged content
+        # while the source is still in context returns a compact reference;
+        # after compaction/invalidation the actual text is served again.
+        economy_key = ()
+        if self._economy is not None:
+            cache = tools_nav.economy_read_cache(self.cfg)
+            digest = hashlib.sha1("\n".join(lines).encode(
+                "utf-8", "replace")).hexdigest()[:16]
+            # The revision component matches `tool_read`'s key (the index
+            # generation) so both read paths share one dedup cache; the
+            # content hash carries staged-overlay/external-edit changes.
+            economy_key = tools_nav.read_dedup_key(
+                self.ws.root, getattr(self.index, "generation", 0), rel,
+                digest, start, end)
+            prev = cache.get(economy_key) if cache is not None else None
+            if prev is not None and tools_nav.read_in_context(
+                    self._economy.state_id, economy_key):
+                self._economy.record_dedup_read(len(prev.encode(
+                    "utf-8", "replace")))
+                return ToolOutcome(
+                    f"{rel} lines {start}-{end} of {total}: [economy "
+                    f"read-dedup: identical unchanged content is already in "
+                    f"this context ({len(prev)} bytes not re-sent; content "
+                    f"{digest[:8]}). If the earlier read was folded away the "
+                    f"actual text is restored on the next read.]",
+                    economy_read_key=economy_key)
+            if cache is not None:
+                cache.put(economy_key, full)
+        return ToolOutcome(full, economy_read_key=economy_key)
 
     # ------------------------------------------------------- navigation
     def _t_grep(self, args: dict) -> ToolOutcome:
@@ -2910,6 +2979,11 @@ class _Loop:
             self._attempt_id = 1
         self.runner = _ToolRunner(agent, ws, self.schemas, self.emit, self.gates,
                                   attempt_id=self._attempt_id)
+        # WP-9306 §3: the root-scoped economy execution state (None unless the
+        # opt-in cfg._economy_execution_state is present; then every economy
+        # hook below is inert and existing behaviour is unchanged).
+        self._economy = tools_nav.economy_state(self.cfg)
+        self._economy_tool_refusals = 0
         self.messages: list[dict] = []
         self.records: list[dict] = []      # structured history (for re-render)
         self.transcript: list[dict] = []
@@ -3080,6 +3154,10 @@ class _Loop:
         self._rerender()
         if self.context_manager.prefix_hash(self.messages) != prefix_before:
             raise RuntimeError("interleaved compaction changed the prompt prefix")
+        if self._economy is not None:
+            # WP-9306 §3: compacted read results may no longer be in context;
+            # the next identical read restores the actual text.
+            tools_nav.clear_read_context(self._economy.state_id)
         return True
 
     def _fold_if_needed(self, force: bool = False) -> bool:
@@ -3119,6 +3197,10 @@ class _Loop:
         if changed:
             self.folds += 1
             self._rerender()
+            if self._economy is not None:
+                # WP-9306 §3: folded read results may no longer be in
+                # context; the next identical read restores the actual text.
+                tools_nav.clear_read_context(self._economy.state_id)
             # The two-message prefix is never part of an interleaved fold.
             if self.context_manager.prefix_hash(self.messages) != prefix_before:
                 self._system = None
@@ -3305,6 +3387,20 @@ class _Loop:
                 stop, res.error = exc.reason, exc.message
                 break
             self._count_tokens(turn)
+            # WP-9306 §3: charge reasoning output against the root bound; an
+            # exceeded bound stops the run (opt-in; inert without the state).
+            if self._economy is not None:
+                usage = turn.usage or {}
+                r_tokens = 0
+                with contextlib.suppress(TypeError, ValueError):
+                    r_tokens = int(usage.get("reasoning_tokens") or 0)
+                if not r_tokens and (turn.reasoning or ""):
+                    r_tokens = _estimate_tokens(turn.reasoning)
+                if r_tokens > 0 and not self._economy.use_reasoning(r_tokens):
+                    stop = STOP_ECONOMY_LIMIT
+                    res.error = ("economy execution bound: the reasoning-token "
+                                "limit for this root task is reached")
+                    break
             r_chars = (len(turn.reasoning or "")
                        or int(getattr(self.agent.client,
                                       "last_reasoning_chars", 0) or 0))
@@ -3351,6 +3447,7 @@ class _Loop:
 
     def _request(self, max_tokens: int) -> ModelTurn:
         from . import llm as llm_mod
+        from .session_ctx import ECONOMY_ADMISSION_REQUEST
         retried_overflow = False
         while True:
             try:
@@ -3360,14 +3457,29 @@ class _Loop:
             except llm_mod.LLMError as exc:
                 if not retried_overflow and self._fold_if_needed(force=True):
                     retried_overflow = True
+                    if self._economy is not None:
+                        self._economy.record_retry()
                     continue
                 raise _Stop(STOP_ERROR, str(exc))
+            # WP-9306 §3: the provider-attempt bound (retries/planning/
+            # verification included) is enforced BEFORE the request is sent.
+            # A refused admission never consumes budget and never sends.
+            if self._economy is not None \
+                    and not self._economy.admit(ECONOMY_ADMISSION_REQUEST):
+                raise _Stop(STOP_ECONOMY_LIMIT,
+                            "economy execution bound: the provider-attempt "
+                            "limit for this root task is reached")
             try:
-                return self.io.request(self.messages, self.schemas,
+                turn = self.io.request(self.messages, self.schemas,
                                        call_max_tokens,
                                        self.cancel_event, self.valid,
                                        self.result.turns)
+                if self._economy is not None:
+                    self._economy.record_provider_request()
+                return turn
             except NativeUnsupported:
+                if self._economy is not None:
+                    self._economy.record_retry()
                 self.io.mode = "json"
                 self._rebuild()
                 self.emit("interleaved_turn", calls=[], mode="json",
@@ -3382,6 +3494,8 @@ class _Loop:
             except llm_mod.ContextOverflowError as exc:
                 if retried_overflow or not self._fold_if_needed(force=True):
                     raise _Stop(STOP_ERROR, f"context window exceeded: {exc}")
+                if self._economy is not None:
+                    self._economy.record_retry()
                 retried_overflow = True
             except llm_mod.CancelledError:
                 raise _Stop(STOP_CANCELLED, "")
@@ -3865,6 +3979,35 @@ class _Loop:
             novel = sig not in self.seen
             self.seen.add(sig)
             oscillating = False
+            if self._economy is not None:
+                # WP-9306 §3: bounded repeated-identical-call enforcement,
+                # compact failure history and read-context registration
+                # (objective observations only -- never savings claims).
+                if not novel:
+                    allowed = self._economy.record_repeated_identical_call()
+                    if not allowed and not stop:
+                        stop = STOP_ECONOMY_LIMIT
+                        res.error = ("stopped: economy repeated-identical-call "
+                                     "limit ("
+                                     f"{self._economy.limits.max_repeated_identical_calls}"
+                                     ") reached")
+                if outcome.text.startswith("ERROR: economy execution bound"):
+                    self._economy_tool_refusals += 1
+                    if self._economy_tool_refusals >= 2 and not stop:
+                        stop = STOP_ECONOMY_LIMIT
+                        res.error = ("stopped: economy tool-call bound reached "
+                                     "repeatedly without progress")
+                if not outcome.ok and call.name in ("run_test", "run",
+                                                    "edit_file", "write_file"):
+                    log = tools_nav.failure_log_for(self.cfg)
+                    if log is not None:
+                        log.record(call.name, outcome.text[:200],
+                                   source_range=str(
+                                       getattr(outcome, "file", "") or ""))
+                key = getattr(outcome, "economy_read_key", ()) or ()
+                if key:
+                    tools_nav.register_read_in_context(self._economy.state_id,
+                                                       key)
             if outcome.staged or (outcome.ok and call.name in (
                     "edit_file", "write_file", "delete_file", "move")):
                 ws_fp = _workspace_state_fingerprint(self.ws)
@@ -3976,6 +4119,7 @@ class _Loop:
                     "rolled_back": outcome.rolled_back,
                     "file": outcome.file, "finish": outcome.finish,
                     "summary": outcome.summary,
+                    "economy_read_key": list(outcome.economy_read_key),
                 }
 
             try:
@@ -4001,6 +4145,7 @@ class _Loop:
                 file=str(data.get("file") or ""),
                 finish=bool(data.get("finish", False)),
                 summary=str(data.get("summary") or ""),
+                economy_read_key=tuple(data.get("economy_read_key") or ()),
             )
 
         index = 0
@@ -4222,9 +4367,18 @@ class _Loop:
                                  "reached",
                     STOP_CANCELLED: "cancelled",
                     STOP_TRUNCATED: "stopped: generation truncated before completion",
+                     STOP_ECONOMY_LIMIT: "stopped: economy execution bound "
+                                         "reached (provider attempts / tool "
+                                         "calls / repeated identical calls / "
+                                         "reasoning)",
                 }.get(stop, stop)
             if not res.summary:
                 res.summary = self._auto_summary()
+        if self._economy is not None:
+            # WP-9306 §3: expose the objective counter snapshot (telemetry /
+            # explanation surface). Counters are observations, never savings.
+            self.emit("economy_counters",
+                      **self._economy.snapshot_counters())
         self.emit("finish", ok=res.ok, stop_reason=res.stop_reason,
                   summary=res.summary[:1000], changed_files=res.changed_files,
                   turns=res.turns, tool_calls=res.tool_calls,

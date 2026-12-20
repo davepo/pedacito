@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -1229,7 +1230,34 @@ def tool_read(index, cfg, file: str, start: int, end: int,
                     context = "\n[context: " + "; ".join(bits) + "]"
                 break
     body = _numbered(lines[start - 1 : end], start)
-    return f"{rel} lines {start}-{end}:{context}\n{body}{note}{symbol_note}"
+    full = f"{rel} lines {start}-{end}:{context}\n{body}{note}{symbol_note}"
+    # WP-9306 §3 read dedup: shared bounded cache with `_ToolRunner._t_read`,
+    # keyed by authorized workspace identity/revision/normalized path/content
+    # hash/range. A repeat of unchanged content while the earlier read is
+    # still registered in context returns a compact reference; after
+    # compaction/invalidation the actual text is served again from source.
+    economy_key = ()
+    state = economy_state(cfg)
+    if state is not None:
+        import hashlib as _hashlib
+        cache = economy_read_cache(cfg)
+        digest = _hashlib.sha1("\n".join(lines).encode(
+            "utf-8", "replace")).hexdigest()[:16]
+        economy_key = read_dedup_key(index.root,
+                                     getattr(index, "generation", 0), rel,
+                                     digest, start, end)
+        prev = cache.get(economy_key) if cache is not None else None
+        if prev is not None and read_in_context(state.state_id, economy_key):
+            state.record_dedup_read(len(prev.encode("utf-8", "replace")))
+            return (f"{rel} lines {start}-{end}: [economy read-dedup: "
+                    f"identical unchanged content is already in this context "
+                    f"({len(prev)} bytes not re-sent; content {digest[:8]}). "
+                    f"If the earlier read was compacted away the actual text "
+                    f"is restored on the next read.]")
+        if cache is not None:
+            cache.put(economy_key, full)
+            register_read_in_context(state.state_id, economy_key)
+    return full
 
 
 _REF_IMPORT_RES = (
@@ -2395,3 +2423,369 @@ def tool_lsp(index, cfg, symbol: str = "", file: str = "",
                       line=_as_int(start, 1) or 1,
                       column=_as_int(end, 1) or 1,
                       environment=resolved)
+
+
+# ---------------------------------------------------------------------------
+# WP-9306 §3 -- economy execution reductions (workstream B)
+# ---------------------------------------------------------------------------
+#
+# The frozen root-scoped ``EconomyExecutionState`` (``session_ctx.py``,
+# WP-9306 workstream A) is wired into the tool/loop engine through the
+# helpers below. Everything here is strictly OPT-IN: when
+# ``economy_state(cfg)`` returns ``None`` (no ``cfg._economy_execution_state``
+# carried by the config), every helper is inert and the engine behaves exactly
+# as before. Counters are OBJECTIVE observations (provider requests,
+# duplicated read bytes, tool-output bytes, planner calls, retries, reasoning
+# usage, fan-out) and are never translated into claimed financial savings.
+
+_ECONOMY_READ_CACHE_MAX_ENTRIES = 128
+_ECONOMY_READ_CACHE_MAX_BYTES = 4 * 1024 * 1024
+_ECONOMY_FAILURE_HISTORY_MAX = 12
+
+from collections import OrderedDict as _OrderedDict
+
+_ECONOMY_LOCK = threading.RLock()
+_READ_CACHE_BY_ROOT: dict = {}        # workspace identity -> EconomyReadCache
+_READ_CONTEXT_BY_STATE: dict = {}     # state_id -> set of read dedup keys
+_FAILURE_LOG_BY_STATE: dict = {}      # state_id -> EconomyFailureLog
+
+ECONOMY_TOOL_LIMIT_TEXT = (
+    "ERROR: economy execution bound reached: the tool-call limit for this "
+    "root task is exhausted. Stop calling tools; summarize the current state "
+    "and call `finish`, or report the blocker.")
+
+
+def economy_state(cfg):
+    """The root economy execution state carried by ``cfg``, or ``None``.
+
+    Strictly opt-in: without ``cfg._economy_execution_state`` every WP-9306
+    reduction helper is inert and existing behaviour is unchanged."""
+    try:
+        from .. import session_ctx
+        return session_ctx.economy_state_for_cfg(cfg)
+    except Exception:
+        return None
+
+
+def workspace_identity(root) -> str:
+    """Stable authorized-workspace identity for read-dedup keys."""
+    try:
+        return os.path.abspath(str(root or ""))
+    except Exception:
+        return str(root or "")
+
+
+class EconomyReadCache:
+    """Bounded LRU of rendered read observations.
+
+    Entries are keyed by the full authorization-relevant identity:
+    ``(workspace identity, revision, normalized path, content hash, start,
+    end)`` -- so a staged overlay, an external edit (content hash change) or
+    a different requested range can never collide with an earlier entry, and
+    a same-size content change is a miss. Entries only ever serve a compact
+    reference while the original text is still registered in context; after
+    compaction/invalidation the actual text is served again from source."""
+
+    def __init__(self, *, max_entries: int = _ECONOMY_READ_CACHE_MAX_ENTRIES,
+                 max_bytes: int = _ECONOMY_READ_CACHE_MAX_BYTES):
+        self._lock = threading.RLock()
+        self._entries: dict = _OrderedDict()
+        self._max_entries = max(1, int(max_entries))
+        self._max_bytes = max(1, int(max_bytes))
+        self._bytes = 0
+
+    def get(self, key):
+        with self._lock:
+            text = self._entries.get(key)
+            if text is None:
+                return None
+            self._entries.move_to_end(key)
+            return text
+
+    def put(self, key: tuple, text: str) -> None:
+        with self._lock:
+            self._entries.pop(key, None)
+            self._entries[key] = text
+            self._bytes += len(text.encode("utf-8", "replace"))
+            while (len(self._entries) > self._max_entries
+                   or self._bytes > self._max_bytes):
+                _old_key, old = self._entries.popitem(last=False)
+                self._bytes -= len(old.encode("utf-8", "replace"))
+
+    def invalidate_file(self, rel: str) -> None:
+        """Drop every entry for one normalized path (external-edit safety)."""
+        rel = str(rel or "")
+        with self._lock:
+            for key in [k for k in self._entries if k[2] == rel]:
+                old = self._entries.pop(key)
+                self._bytes -= len(old.encode("utf-8", "replace"))
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._entries)
+
+
+def economy_read_cache(cfg):
+    """The root-scoped shared read cache for ``cfg``, or ``None`` when the
+    economy execution state is absent. Shared by ``tool_read`` and
+    ``_ToolRunner._t_read`` so both read paths dedup against one another."""
+    state = economy_state(cfg)
+    if state is None:
+        return None
+    ident = workspace_identity(getattr(cfg, "_root", None)) or state.root_id
+    with _ECONOMY_LOCK:
+        cache = _READ_CACHE_BY_ROOT.get(ident)
+        if cache is None:
+            cache = EconomyReadCache()
+            _READ_CACHE_BY_ROOT[ident] = cache
+        return cache
+
+
+def read_dedup_key(root, revision, rel: str, content_hash: str,
+                   start: int, end: int) -> tuple:
+    """The authorization-relevant dedup key: workspace identity, revision,
+    normalized path, content hash and requested range."""
+    return (workspace_identity(root), int(revision or 0), str(rel or ""),
+            str(content_hash or ""), int(start or 0), int(end or 0))
+
+
+def register_read_in_context(state_id: str, key: tuple) -> None:
+    """Record that the rendered read for ``key`` is in the live context."""
+    if not state_id:
+        return
+    with _ECONOMY_LOCK:
+        _READ_CONTEXT_BY_STATE.setdefault(str(state_id), set()).add(tuple(key))
+
+
+def read_in_context(state_id: str, key: tuple) -> bool:
+    if not state_id:
+        return False
+    with _ECONOMY_LOCK:
+        return tuple(key) in _READ_CONTEXT_BY_STATE.get(str(state_id), set())
+
+
+def clear_read_context(state_id: str) -> None:
+    """Conservative invalidation after compaction/folding: the compact
+    references may no longer point at live context, so the actual text is
+    restored on the next read."""
+    with _ECONOMY_LOCK:
+        _READ_CONTEXT_BY_STATE.pop(str(state_id), None)
+
+
+class EconomyFailureLog:
+    """Compact, bounded failure history for one economy root (WP-9306 §3).
+
+    Keeps only what an escalation needs: attempted changes, failing checks,
+    source ranges and unresolved facts -- never full transcripts."""
+
+    def __init__(self, *, max_entries: int = _ECONOMY_FAILURE_HISTORY_MAX):
+        self._lock = threading.RLock()
+        self._max = max(1, int(max_entries))
+        self._entries: list = []
+
+    def record(self, kind: str, detail: str, *, source_range: str = "",
+               checks: tuple = ()) -> None:
+        kind = str(kind or "failure")[:40]
+        detail = " ".join(str(detail or "").split())[:240]
+        if not detail:
+            return
+        with self._lock:
+            self._entries.append({
+                "kind": kind, "detail": detail,
+                "source_range": str(source_range or "")[:120],
+                "checks": [str(c)[:160] for c in list(checks or ())[:6]],
+            })
+            if len(self._entries) > self._max:
+                del self._entries[:-self._max]
+
+    def entries(self) -> list:
+        with self._lock:
+            return [dict(e) for e in self._entries]
+
+    def redacted_record(self, state, *, unresolved: tuple = ()) -> dict:
+        """The redacted escalation record: attempted changes/failing checks/
+        source ranges/unresolved facts/remaining limits (no credentials,
+        prompts or full histories)."""
+        with self._lock:
+            entries = [dict(e) for e in self._entries]
+        counters = state.snapshot_counters() if state is not None else {}
+        limits = state.limits.to_dict() if state is not None else {}
+        return {
+            "root_id": str(getattr(state, "root_id", "") or ""),
+            "attempted": entries,
+            "unresolved": [str(u)[:160] for u in list(unresolved or ())[:6]],
+            "counters": counters,
+            "remaining_limits": {
+                "provider_attempts": max(0, int(limits.get(
+                    "max_provider_attempts", 0)) - int(counters.get(
+                        "attempts_used", 0))),
+                "tool_calls": max(0, int(limits.get(
+                    "max_tool_calls", 0)) - int(counters.get(
+                        "tool_calls", 0))),
+                "escalations": max(0, int(limits.get(
+                    "max_escalations", 0)) - int(counters.get(
+                        "escalations_used", 0))),
+            },
+        }
+
+
+def failure_log_for(cfg):
+    """The compact failure history for ``cfg``'s economy root, or ``None``."""
+    state = economy_state(cfg)
+    if state is None:
+        return None
+    with _ECONOMY_LOCK:
+        log = _FAILURE_LOG_BY_STATE.get(state.state_id)
+        if log is None:
+            log = EconomyFailureLog()
+            _FAILURE_LOG_BY_STATE[state.state_id] = log
+        return log
+
+
+def economy_child_gate(cfg):
+    """Admit one child spawn against the root's child budget.
+
+    Returns ``(state, allowed)``; ``state`` is ``None`` when the economy
+    state is absent (opt-in inert, always allowed)."""
+    state = economy_state(cfg)
+    if state is None:
+        return None, True
+    try:
+        from ..session_ctx import ECONOMY_ADMISSION_CHILD
+        return state, state.admit(ECONOMY_ADMISSION_CHILD)
+    except Exception:
+        return state, False
+
+
+def economy_fan_out_gate(cfg):
+    """Admit one concurrent fan-out slot against the root's fan-out bound."""
+    state = economy_state(cfg)
+    if state is None:
+        return None, True
+    try:
+        from ..session_ctx import ECONOMY_ADMISSION_FAN_OUT
+        return state, state.admit(ECONOMY_ADMISSION_FAN_OUT)
+    except Exception:
+        return state, False
+
+
+def economy_planner_gate(cfg):
+    """Admit one paid planner call against the shared provider-attempt bound.
+
+    A refused planner admission means deterministic-first: the loop continues
+    with the existing tool_find/outline/diagnose/symbol/targeted-test path and
+    the ``avoided_planner_calls`` observation counter rises."""
+    state = economy_state(cfg)
+    if state is None:
+        return None, True
+    try:
+        from ..session_ctx import ECONOMY_ADMISSION_PLANNER
+        allowed = state.admit(ECONOMY_ADMISSION_PLANNER)
+        if not allowed:
+            state.avoided_planner_calls += 1
+        return state, allowed
+    except Exception:
+        return state, False
+
+
+def economy_escalation_gate(cfg, *, failed_check: str = "",
+                            evidence: str = "", no_progress: int = 0):
+    """WP-9306 §3 escalation admission (bounded, evidence-backed).
+
+    Requires a concrete failed check, insufficient evidence or bounded
+    repeated no-progress; admits against the root's escalation budget and
+    returns ``(allowed, reason, redacted_record)``. WP-9613 scoped-rescue
+    consent stays upstream: this gate never replaces the policy verdict."""
+    state = economy_state(cfg)
+    if state is None:
+        return True, "", {}
+    reason = ""
+    if str(failed_check or "").strip():
+        reason = "failed_check"
+    elif str(evidence or "").strip().lower() == "insufficient":
+        reason = "insufficient_evidence"
+    elif int(no_progress or 0) >= 2:
+        reason = "bounded_no_progress"
+    if not reason:
+        return False, ("escalation requires a concrete failed check, "
+                       "insufficient evidence or bounded repeated "
+                       "no-progress"), {}
+    if not state.admit(_ADMISSION_ESCALATION()):
+        log = failure_log_for(cfg)
+        record = (log.redacted_record(state) if log is not None
+                  else state.snapshot_counters())
+        return False, "economy escalation budget exhausted", record
+    log = failure_log_for(cfg)
+    record = (log.redacted_record(state) if log is not None
+              else {"root_id": state.root_id})
+    return True, reason, record
+
+
+def _ADMISSION_ESCALATION() -> str:
+    from ..session_ctx import ECONOMY_ADMISSION_ESCALATION
+    return ECONOMY_ADMISSION_ESCALATION
+
+
+def inherit_economy_state(parent_cfg, child_cfg):
+    """Wire the root economy state into a descendant/scheduled/campaign cfg.
+
+    The child shares THIS root's allowances through ``derive_child`` (the same
+    root identity and counters) -- a descendant, scheduled retry or campaign
+    phase can never acquire a fresh allowance accidentally. Across a
+    restart, ``economy_state_for_cfg`` restores the same root identity and
+    counters from the durable ``to_dict`` snapshot."""
+    state = economy_state(parent_cfg)
+    if state is None:
+        return None
+    try:
+        child_cfg._economy_execution_state = state.derive_child()
+    except Exception:
+        pass
+    return state
+
+
+_FAILURE_LINE_RE = re.compile(
+    r"(FAILED\s+\S+|ERROR\s+\S+|E\s+\S+|\w+Error:.{0,120}|assert\s+.{0,160}"
+    r"|={2,}\s*\w*[\w\s]*\b(failures?|errors)\b.{0,80}|tests?/[\w./-]+::[\w:\[\]. -]+"
+    r"|[\w./-]+\.py::[\w:\[\]. -]+)", re.IGNORECASE)
+
+
+def extract_failure_identifiers(obs: str, limit: int = 8) -> list:
+    """Failing assertions, test identifiers, statuses and source ranges from
+    an oversized failure observation, so a spilled/truncated failure keeps
+    its evidence and never turns into a success."""
+    found: list = []
+    seen = set()
+    for line in str(obs or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        for m in _FAILURE_LINE_RE.finditer(stripped):
+            item = " ".join(m.group(0).split())[:200]
+            if item and item not in seen:
+                seen.add(item)
+                found.append(item)
+            if len(found) >= limit:
+                return found
+    return found
+
+
+def economy_spill_note(cfg, obs: str) -> str:
+    """The extra failure-evidence note appended to a spilled observation when
+    the economy state is active: failing assertions/test identifiers/status
+    stay in the compact stub. Empty when economy is off or nothing failed."""
+    state = economy_state(cfg)
+    if state is None:
+        return ""
+    low = obs.lower()
+    if not any(k in low for k in ("fail", "error", "assert", "exception",
+                                  "traceback")):
+        return ""
+    ids = extract_failure_identifiers(obs)
+    if not ids:
+        return ""
+    log = failure_log_for(cfg)
+    if log is not None:
+        log.record("spilled_failure", ids[0], checks=tuple(ids[:6]))
+    return ("\n[economy failure evidence kept: "
+            + " | ".join(ids[:6]) + "]")

@@ -1517,6 +1517,22 @@ def _dispatch_main(argv=None) -> int:
             print("\n" + i18n.t("cli.cancelled"), file=sys.stderr)
             return 130
 
+    # `bench economy` is the offline WP-9306 economy benchmark-readiness
+    # comparator: it must exit through a model-free path BEFORE any normal
+    # bench execution (no config load, no model, no vram budget, no live
+    # run). Route it explicitly so the guarantee survives any reordering of
+    # the bench handling below.
+    if args.cmd == "bench" \
+            and str(getattr(args, "benchmark", "") or "").strip() == "economy":
+        try:
+            return _resolve_handler("bench")(args)
+        except ConfigError as e:
+            print(i18n.t("cli.config_error", message=str(e)), file=sys.stderr)
+            return 2
+        except KeyboardInterrupt:
+            print("\n" + i18n.t("cli.cancelled"), file=sys.stderr)
+            return 130
+
     # `bench --list`/`--recent` need no model or vram; a real run loads the
     # full config (and therefore the server settings) inside _cmd_bench.
     if args.cmd == "bench":

@@ -243,6 +243,14 @@ def child_config(cfg):
         pass
     depth = int(getattr(cfg, "_depth", 0) or 0) + 1
     child._depth = depth
+    # WP-9306 §3: a descendant inherits the root economy execution state
+    # through the usage lineage -- the same root allowances, never a fresh
+    # budget (opt-in; inert without cfg._economy_execution_state).
+    try:
+        from .tools.navigation import inherit_economy_state
+        inherit_economy_state(cfg, child)
+    except Exception:
+        pass
     for flag in ("allow_write", "allow_shell", "allow_browser",
                  "allow_screenshots", "allow_mcp", "enable_mcp",
                  "allow_fetch", "enable_web",
@@ -305,6 +313,21 @@ def tool_task(index, cfg, client, brief: str, parent=None) -> str:
         return "ERROR: task needs a model client."
     if int(getattr(cfg, "_depth", 0) or 0) >= max_depth(cfg):
         return "ERROR: sub-agent depth limit reached; do this yourself."
+    # WP-9306 §3: child + concurrent fan-out admission against the root
+    # economy budget, enforced BEFORE the child is spawned (opt-in: inert
+    # without cfg._economy_execution_state; a refusal never consumes budget).
+    from .tools import navigation as _nav_mod
+    _eco_child, _child_ok = _nav_mod.economy_child_gate(cfg)
+    if not _child_ok:
+        return ("ERROR: economy execution bound reached: the child budget "
+                "for this root task is exhausted. Do the work yourself with "
+                "the existing tools.")
+    _eco_fan, _fan_ok = _nav_mod.economy_fan_out_gate(cfg)
+    if not _fan_ok:
+        return ("ERROR: economy execution bound reached: the concurrent "
+                "fan-out limit for this root task is exhausted. Do the work "
+                "yourself with the existing tools.")
+    _fan_state = _eco_fan
     from .agent import Agent
     from .explain import EXPLAIN_GATHER_BASE
 
@@ -323,58 +346,62 @@ def tool_task(index, cfg, client, brief: str, parent=None) -> str:
         except Exception:
             gather_client = client
 
-    child_cfg = child_config(cfg)
-    # Single-slot shared-prefix forking: with no scout on a local tiny/small
-    # profile, reuse the parent's System Prompt + First User Turn byte-for-byte
-    # and append the helper brief, instead of wiping the server's cached KV.
-    seed: list[dict] = []
-    if parent is not None and not scout_active and _shared_prefix_eligible(cfg):
-        parent_msgs = getattr(parent, "_messages", None) or []
-        if (len(parent_msgs) >= 2
-                and parent_msgs[0].get("role") == "system"
-                and parent_msgs[1].get("role") == "user"):
-            seed = [dict(m) for m in parent_msgs[:2]]
-
-    child = Agent(index, gather_client, child_cfg)
-    prev_site = getattr(gather_client, "site", "")
     try:
-        gather_client.site = "subagent"
-        gathered = child.gather(brief, verbose=False,
-                                base=EXPLAIN_GATHER_BASE
-                                + "\n\n" + SUBAGENT_BASE_NOTE,
-                                prefix_messages=seed or None)
-        digest = child.answer(brief, gathered, system=DIGEST_SYSTEM,
-                              include_edit_format=False, stream=False,
-                              max_tokens=700)
-    except Exception as e:                          # a child never kills the parent
-        return f"ERROR: helper agent failed ({type(e).__name__}: {str(e)[:160]})."
+        child_cfg = child_config(cfg)
+        # Single-slot shared-prefix forking: with no scout on a local tiny/small
+        # profile, reuse the parent's System Prompt + First User Turn byte-for-byte
+        # and append the helper brief, instead of wiping the server's cached KV.
+        seed: list[dict] = []
+        if parent is not None and not scout_active and _shared_prefix_eligible(cfg):
+            parent_msgs = getattr(parent, "_messages", None) or []
+            if (len(parent_msgs) >= 2
+                    and parent_msgs[0].get("role") == "system"
+                    and parent_msgs[1].get("role") == "user"):
+                seed = [dict(m) for m in parent_msgs[:2]]
+
+        child = Agent(index, gather_client, child_cfg)
+        prev_site = getattr(gather_client, "site", "")
+        try:
+            gather_client.site = "subagent"
+            gathered = child.gather(brief, verbose=False,
+                                    base=EXPLAIN_GATHER_BASE
+                                    + "\n\n" + SUBAGENT_BASE_NOTE,
+                                    prefix_messages=seed or None)
+            digest = child.answer(brief, gathered, system=DIGEST_SYSTEM,
+                                  include_edit_format=False, stream=False,
+                                  max_tokens=700)
+        except Exception as e:                          # a child never kills the parent
+            return f"ERROR: helper agent failed ({type(e).__name__}: {str(e)[:160]})."
+        finally:
+            gather_client.site = prev_site
+            # Drop the child's ephemeral turns: only its digest + evidence cross
+            # the boundary back to the parent.
+            try:
+                del child._messages[len(seed):]
+            except (AttributeError, TypeError):
+                pass
+        digest = (digest or "").strip()
+        spans = []
+        if parent is not None and hasattr(parent, "absorb_subagent_evidence"):
+            try:
+                spans = parent.absorb_subagent_evidence(child)
+            except Exception:
+                spans = []
+        if not digest:
+            steps = "; ".join(getattr(child, "steps_log", [])[:6]) or "no steps"
+            return f"HELPER RESULT: the helper produced no answer ({steps})."
+        if len(digest) > DIGEST_MAX_CHARS:
+            digest = digest[:DIGEST_MAX_CHARS].rsplit("\n", 1)[0] + "\n[digest clipped]"
+        if spans and hasattr(parent, "append_subagent_evidence"):
+            try:
+                digest = parent.append_subagent_evidence(digest, spans)
+            except Exception:
+                pass
+        return ("HELPER RESULT (a read-only helper's digest; verify what you will "
+                "rely on):\n" + digest)
     finally:
-        gather_client.site = prev_site
-        # Drop the child's ephemeral turns: only its digest + evidence cross
-        # the boundary back to the parent.
-        try:
-            del child._messages[len(seed):]
-        except (AttributeError, TypeError):
-            pass
-    digest = (digest or "").strip()
-    spans = []
-    if parent is not None and hasattr(parent, "absorb_subagent_evidence"):
-        try:
-            spans = parent.absorb_subagent_evidence(child)
-        except Exception:
-            spans = []
-    if not digest:
-        steps = "; ".join(getattr(child, "steps_log", [])[:6]) or "no steps"
-        return f"HELPER RESULT: the helper produced no answer ({steps})."
-    if len(digest) > DIGEST_MAX_CHARS:
-        digest = digest[:DIGEST_MAX_CHARS].rsplit("\n", 1)[0] + "\n[digest clipped]"
-    if spans and hasattr(parent, "append_subagent_evidence"):
-        try:
-            digest = parent.append_subagent_evidence(digest, spans)
-        except Exception:
-            pass
-    return ("HELPER RESULT (a read-only helper's digest; verify what you will "
-            "rely on):\n" + digest)
+        if _fan_state is not None:
+            _fan_state.release_fan_out()
 
 
 # --------------------------------------------------------------------------- #
@@ -662,6 +689,13 @@ def _child_context(
         pass
     approval = str(getattr(cfg, "approval_policy", "ask") or "ask").lower()
     run_root = Path(root) if root is not None else getattr(parent_ctx, "root", None)
+    # WP-9306 §3: the child shares the root economy allowances (same root
+    # identity and counters); it can never acquire a fresh budget.
+    try:
+        from .tools.navigation import inherit_economy_state
+        inherit_economy_state(getattr(parent_ctx, "cfg", None), cfg)
+    except Exception:
+        pass
 
     # ARCH-18: resolve the verifier's REAL model via `roles.client_for` /
     # `spec.profile` (a distinct family where configured) instead of reusing the

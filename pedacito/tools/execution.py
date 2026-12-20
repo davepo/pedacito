@@ -56,7 +56,11 @@ from .schema import (
 from .navigation import (
     DEFAULT_OBSERVATION_CHARS as DEFAULT_OBSERVATION_CHARS,
     SCRATCH_SPILL_ACTIONS as SCRATCH_SPILL_ACTIONS,
+    economy_child_gate as economy_child_gate,
+    economy_fan_out_gate as economy_fan_out_gate,
+    economy_state as economy_state,
     hosted_observation_cap as hosted_observation_cap,
+    inherit_economy_state as inherit_economy_state,
     spill_observation as spill_observation,
     tool_api as tool_api,
     tool_callers as tool_callers,
@@ -2428,6 +2432,13 @@ def _build_child_cfg(
     from .. import session_ctx
     from ..loop.types import detach_task_context
     child = session_ctx.clone_config(base_cfg)
+    # WP-9306 §3: the child shares the root economy execution state through
+    # the usage lineage -- the same root allowances, never a fresh budget
+    # (opt-in; inert without cfg._economy_execution_state).
+    try:
+        inherit_economy_state(parent_cfg, child)
+    except Exception:
+        pass
     try:
         child._task_context = detach_task_context(parent_cfg)
     except Exception:
@@ -2880,6 +2891,27 @@ def _run_prepared_child(
             "model": prof_res.model_id,
             "digest": "",
             "error": "cancelled",
+            "spans": [],
+            "files_touched": [],
+            "worktree_branch": worktree_branch,
+            "independent_verification": False,
+            "cross_family": False,
+        }
+
+    # WP-9306 §3: per-child admission against the root economy child budget,
+    # enforced BEFORE the child is spawned (opt-in; inert without
+    # cfg._economy_execution_state; a refusal never consumes budget).
+    _eco_child, _child_ok = economy_child_gate(parent_cfg)
+    if not _child_ok:
+        return {
+            "ok": False,
+            "role": role,
+            "session_id": sid,
+            "profile": prof_res.profile_name,
+            "model": prof_res.model_id,
+            "digest": "",
+            "error": "economy execution bound reached: the child budget for "
+                     "this root task is exhausted",
             "spans": [],
             "files_touched": [],
             "worktree_branch": worktree_branch,
@@ -3344,34 +3376,49 @@ def make_subagent_runner(
         if child_idx is None and child_root is not None:
             from ..index import Index
             child_idx = Index.load(child_root) or Index(child_root, [])
-        res = _run_prepared_child(
-            eff_prepared,
-            parent_cfg=parent_cfg,
-            child_root=child_root,
-            child_idx=child_idx,
-            persist_root=parent_root or child_root,
-            child_session_id=eff_prepared["session_id"] or child_ctx.session_id,
-            parent_agent=parent_agent,
-            parent_bus=parent_bus,
-            ws=ws,
-            cancel_event=cancel_event or getattr(child_ctx, "cancel_event", None),
-            run_id=run_id,
-            parent_session_id=str(getattr(child_ctx, "parent_session_id", "") or ""),
-        )
-        if outcomes_meta is not None:
-            with queue_lock:
-                outcomes_meta[res["session_id"]] = res
-        return subagent.SubagentOutcome(
-            role=res["role"],
-            session_id=res["session_id"],
-            ok=res["ok"],
-            digest=res["digest"],
-            spans=res["spans"],
-            worktree_branch=res["worktree_branch"],
-            verifier_family=res["profile"] if res["role"] == "verifier" else "",
-            cross_family=res["cross_family"],
-            error=res["error"],
-        )
+        # WP-9306 §3: concurrent fan-out admission against the root economy
+        # bound, enforced BEFORE the child runs (opt-in; inert without
+        # cfg._economy_execution_state). The slot is released when the child
+        # finishes; queued children inherit the same root allowances.
+        _fan_state, _fan_ok = economy_fan_out_gate(parent_cfg)
+        if not _fan_ok:
+            return subagent.SubagentOutcome(
+                spec.role, child_ctx.session_id, False, "", [],
+                error="economy execution bound reached: the concurrent "
+                      "fan-out limit for this root task is exhausted",
+            )
+        try:
+            res = _run_prepared_child(
+                eff_prepared,
+                parent_cfg=parent_cfg,
+                child_root=child_root,
+                child_idx=child_idx,
+                persist_root=parent_root or child_root,
+                child_session_id=eff_prepared["session_id"] or child_ctx.session_id,
+                parent_agent=parent_agent,
+                parent_bus=parent_bus,
+                ws=ws,
+                cancel_event=cancel_event or getattr(child_ctx, "cancel_event", None),
+                run_id=run_id,
+                parent_session_id=str(getattr(child_ctx, "parent_session_id", "") or ""),
+            )
+            if outcomes_meta is not None:
+                with queue_lock:
+                    outcomes_meta[res["session_id"]] = res
+            return subagent.SubagentOutcome(
+                role=res["role"],
+                session_id=res["session_id"],
+                ok=res["ok"],
+                digest=res["digest"],
+                spans=res["spans"],
+                worktree_branch=res["worktree_branch"],
+                verifier_family=res["profile"] if res["role"] == "verifier" else "",
+                cross_family=res["cross_family"],
+                error=res["error"],
+            )
+        finally:
+            if _fan_state is not None:
+                _fan_state.release_fan_out()
 
     return _runner
 

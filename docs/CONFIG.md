@@ -1830,3 +1830,120 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `max_prefill_seconds` | `0.0` | Optional target maximum prompt-prefill latency (in seconds) for local models; caps `flat_map_token_budget` and `max_gathered_chars` using the card's measured prefill tok/s (`0.0` disables). |
 
 </details>
+
+## Economy routing and the offline economy benchmark (WP-9306)
+
+Pedacito can bound what an economy-optimized run is allowed to spend on
+work, and ships an offline benchmark-readiness comparator for evaluating it.
+Both are strictly **opt-in**: with the default configuration nothing changes.
+
+### Opting in
+
+Economy hosted routing activates only when the model policy mode is
+explicitly set to `economy` (`model_policy_mode = "economy"` in the profile,
+or the equivalent programmatic setting). Any other mode keeps the legacy
+WP-9618 price ranking untouched. An explicit model pin always wins over the
+economy comparison, and a conflict fails closed.
+
+Validated economy settings (an optional `[profiles.NAME.economy]` table, or
+the programmatic `cfg.economy_settings`) control the bounds:
+
+| Setting | Meaning |
+|---|---|
+| `enabled` | Must be true for the economy ranking to run. |
+| `max_attempts` | Provider-attempt horizon for the bounded decision tree. |
+| `max_escalations` | Permitted escalations per root task. |
+| `min_completion_rate` | Quality floor; never lowered by economy routing. |
+| `max_liability_usd` | Maximum liability the comparison may reserve. |
+| `restriction_ids` | Restriction identifiers that apply to the route. |
+
+`cost_optimization = "off"` explicitly disables the WP-9306 optimization
+behavior even in economy mode. Economy never moves, skips, rewinds or
+disables a WP-9621 cutover stage, never introduces a hosted hop from a
+local-only or privacy-constrained route, and never claims financial savings
+from its counters: the exposed counters (provider requests, duplicated read
+bytes, tool-output bytes, planner calls, retries, reasoning usage, fan-out)
+are objective observations only.
+
+### Execution reductions (what the bounds enforce)
+
+With economy enabled, a root-scoped execution state is enforced before work
+is spawned or requests are sent:
+
+- provider attempts (retries, planning and verification included), tool
+  calls, repeated identical calls, reasoning/output bounds, permitted
+  escalations, child count and concurrent fan-out;
+- descendants, scheduled retries and campaign phases inherit the same root
+  allowances -- they can never acquire a fresh budget accidentally, and the
+  root identity survives reconnect/restart;
+- deterministic-first: simple resolvable tasks use the existing
+  `find`/`outline`/`diagnose`/symbol-lookup/targeted-test/edit-guard tools
+  with no extra paid planner or fan-out;
+- shared bounded read dedup between the two read paths (unchanged repeats
+  return a compact reference while the source is in context; the actual text
+  is restored after compaction or invalidation; authorization is rechecked
+  before reuse);
+- output bounds that keep failing assertions, test identifiers, statuses and
+  source ranges in the compact stub (oversized logs stay in the authorized
+  `.pedacito/scratch/` store); a truncated failure is never turned into a
+  success;
+- escalation only on a concrete failed check, insufficient evidence or
+  bounded repeated no-progress, carrying a redacted record of attempted
+  changes, failing checks, source ranges, unresolved facts and remaining
+  limits.
+
+Approvals, sandboxing, verification, completion-verdict and effect
+safeguards are preserved unchanged.
+
+### Offline benchmark readiness: `pdc bench economy`
+
+`pedacito bench economy` runs the offline WP-9306 economy benchmark
+comparator. It exits through a model-free path before any normal bench
+execution: no model server, no live hosted run, no paid probe. It freezes the
+reproducible representative fixture manifest (>=30 distinct representative
+tasks across investigation/patch/migration/tests/multi-file/greenfield/
+ambiguous/large-repo/interruption/UI work types, short/long lengths and
+interactive/background modes), a seeded paired schedule (>=3 repetitions,
+cold and warm regimes measured separately), and exercises every condition
+arm with deterministic simulated receipts:
+
+1. archived v0.9.2 defaults (explicitly labeled **unavailable historical
+   execution** when the exact archived baseline identity is absent),
+2. fixed-model baseline (the preregistered adoption baseline),
+3. fixed model + universal optimization,
+4. fixed model + provider-specific optimization,
+5. candidate economy off,
+6. candidate economy on,
+7. local-assisted/hybrid (separately labeled, never in hosted-only
+   comparators).
+
+Unseen competitive fixtures stay reserved for v0.9.8 and are never executed.
+
+The report (`wp9306.report.v1`, readable plus full-precision JSON) covers the
+primary metric -- total metered spend across all billable attempts (planning,
+coordinators, children, repairs, failed attempts, cancellations, cache
+storage, reconstruction and verification) divided by independently verified
+successful root trials -- plus first-pass and final verification rates,
+manual rescues, safety regressions, p50/p95 elapsed time, requests, component
+tokens, cache reads/writes, route changes, retries, actual versus projected
+spend, receipt coverage and uncertainty. Zero verified solves is nonviable;
+unknown spend, unmatched trials, missing graders, stale calibration or
+insufficient evidence makes the ranking inconclusive.
+
+### Adoption and limitations
+
+Adoption is only ever established by **measured matched hosted-only**
+results: at least 20% lower metered cost per verified root versus the
+preregistered baseline, no lower final or first-pass success, no additional
+rescues, no safety regression and at most 10% p95 slowdown. Each comparator
+and stratum is reported separately.
+
+Limitations, stated plainly:
+
+- simulated results **always** produce `adoption_eligible = false`, even when
+  synthetic values satisfy every threshold, and simulated arm labels can
+  never establish historical results;
+- counters and projected savings are observations, not financial settlement;
+- there is no live-run switch in this package: live hosted comparisons remain
+  unrun pending explicit authorization for providers, data, duration and a
+  hard cap.

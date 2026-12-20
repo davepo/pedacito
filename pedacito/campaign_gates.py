@@ -1133,6 +1133,14 @@ def _default_llm_caller(cfg: Any, profile: str = "") -> Callable[..., Any]:
             if isinstance(exc, mp.ModelPolicyError):
                 raise
             pass
+    # WP-9306 §3: gate calls inherit the root economy execution state (same
+    # root allowances; never a fresh budget). Opt-in: inert without
+    # cfg._economy_execution_state.
+    try:
+        from .tools.navigation import inherit_economy_state
+        inherit_economy_state(cfg, client_cfg)
+    except Exception:
+        pass
     client = LLMClient(client_cfg)
     state: dict[str, Any] = {"usage": {}, "model": "", "provider": "",
                              "hosted": False}
@@ -1157,6 +1165,21 @@ def _default_llm_caller(cfg: Any, profile: str = "") -> Callable[..., Any]:
     def caller(messages: list[dict], max_tokens: int,
                schema: dict | None, tools: tuple) -> str:
         del tools
+        # WP-9306 §3: the gate's single-turn judge call is admitted against
+        # the root provider-attempt bound BEFORE it is sent (opt-in; a
+        # refusal fails the gate closed rather than spending over the bound).
+        try:
+            from .tools.navigation import economy_state
+            from .session_ctx import ECONOMY_ADMISSION_REQUEST
+            _eco = economy_state(client_cfg)
+            if _eco is not None and not _eco.admit(ECONOMY_ADMISSION_REQUEST):
+                raise RuntimeError(
+                    "economy execution bound reached: the provider-attempt "
+                    "limit for this root task is reached")
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
         # BUG-006: the gate judge is a structured-JSON call, so thinking is
         # disabled (matching WP-8105) to keep chain-of-thought out of the
         # verdict and the reasons.

@@ -639,6 +639,15 @@ def run_task_guarded(cfg, root, task: str, *, max_cost_usd: float = 0.50,
         "worktree": None, "patch": None, "error": "",
     }
     from . import session_ctx as _sctx0
+    # WP-9306 §3: scheduled retries inherit the root economy execution state
+    # (same root allowances; never a fresh budget). Across a restart the
+    # durable to_dict/from_dict snapshot restores the same root identity and
+    # counters. Opt-in: inert without cfg._economy_execution_state.
+    try:
+        from .tools.navigation import inherit_economy_state
+        inherit_economy_state(cfg, cfg)
+    except Exception:
+        pass
     session_ctx_obj = _sctx0.SessionContext(
         session_id=str(session_id), root=root, cfg=cfg, mode="subagent")
     existing_root = str(getattr(cfg, "_root_task_id", "") or "").strip()

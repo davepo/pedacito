@@ -2477,6 +2477,15 @@ def build_agent_wp_executor(cfg: Any, *, index: Any = None,
                     )
             except Exception:  # noqa: BLE001 - fall back to the resolved cfg
                 run_cfg = base_run_cfg
+        # WP-9306 §3: campaign phases inherit the root economy execution state
+        # (same root allowances, never a fresh budget). copy.copy already
+        # aliases the live state; a derive_config-built worker cfg gets it
+        # wired explicitly. Opt-in: inert without cfg._economy_execution_state.
+        try:
+            from .tools.navigation import inherit_economy_state
+            inherit_economy_state(cfg, run_cfg)
+        except Exception:
+            pass
 
         try:
             from . import billing as _billing

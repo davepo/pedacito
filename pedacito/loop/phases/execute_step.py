@@ -479,6 +479,28 @@ def _enforce_unified_escalation(root: Path, cfg, task: str, *, idx=None,
             return TaskResult(
                 [], message or "Permission denied for the switch from "
                 "read-only Q&A to edits.", False, [], idx)
+    # WP-9306 §3: economy escalation admission (opt-in; inert without
+    # cfg._economy_execution_state). Requires a concrete failed check,
+    # insufficient evidence or bounded repeated no-progress, spends from the
+    # root's escalation budget and carries a redacted record. The WP-9613
+    # scoped-rescue consent flow above (policy verdict + permission broker)
+    # is preserved unchanged.
+    try:
+        from ...tools import navigation as _nav_mod
+        _eco_allowed, _eco_reason, _eco_record = _nav_mod.economy_escalation_gate(
+            cfg,
+            failed_check=str(getattr(cfg, "_task_escalation_reason", "") or ""),
+            evidence=str(getattr(cfg, "_economy_escalation_evidence", "") or ""),
+            no_progress=int(getattr(cfg, "_economy_no_progress", 0) or 0),
+        )
+        if not _eco_allowed:
+            _remaining = (_eco_record or {}).get("remaining_limits") or {}
+            return TaskResult(
+                [], "Economy escalation refused "
+                f"({_eco_reason}). Remaining root limits: {_remaining}",
+                False, [], idx)
+    except Exception:
+        pass
     try:
         cfg._last_intent_route = decision.resolved_route
         cfg._last_intent_badge = decision.badge_label
@@ -2509,9 +2531,18 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
             and not structured
             and hasattr(agent, "incremental_eligible")
             and agent.incremental_eligible(task)):
-        intents = agent.plan_edit_intents(task, gathered)
-        if len(intents) < 2:
-            intents = []          # single target: the ordinary reply is cheaper
+        # WP-9306 §3: the paid planner shares the root provider-attempt bound.
+        # A refused admission means deterministic-first: the ordinary reply
+        # path continues with the existing tools (tool_find/outline/diagnose/
+        # symbol lookup/targeted tests/edit guards) and the
+        # avoided_planner_calls observation counter rises. Opt-in: inert
+        # without cfg._economy_execution_state.
+        from ...tools import navigation as _nav_mod
+        _eco_planner, _planner_ok = _nav_mod.economy_planner_gate(cfg)
+        if _planner_ok:
+            intents = agent.plan_edit_intents(task, gathered)
+            if len(intents) < 2:
+                intents = []          # single target: the ordinary reply is cheaper
     incremental = bool(intents) and not structured
 
     def _mark_fabricated(text: str) -> str:

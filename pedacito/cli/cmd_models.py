@@ -269,6 +269,39 @@ def _cmd_models_update_catalog(args) -> int:
     return 0
 
 
+def _economy_offline_view(cfg) -> dict:
+    """The WP-9306 economy explanation from local config only (no network,
+    no model calls, no metadata fetch). Counters are objective observations,
+    never savings claims."""
+    view = {
+        "policy_mode": str(getattr(cfg, "model_policy_mode", "") or ""),
+        "cost_optimization": str(getattr(cfg, "cost_optimization", "") or ""),
+        "economy_settings_present": bool(
+            getattr(cfg, "economy_settings", None)),
+        "evidence_present": bool(getattr(cfg, "_economy_evidence", None)),
+        "counters_are_observations": True,
+        "savings_claimed": False,
+        "notes": [],
+    }
+    if view["policy_mode"] == "economy":
+        view["notes"].append(
+            "economy mode ranks eligible hosted routes by expected completion "
+            "cost; any other mode keeps the legacy WP-9618 price ranking")
+    if view["cost_optimization"].lower() == "off":
+        view["notes"].append(
+            "cost_optimization=off explicitly disables WP-9306 optimization "
+            "behavior")
+    if view["policy_mode"] == "economy" and not view["evidence_present"]:
+        view["notes"].append(
+            "no observed completion evidence yet: the ranking conservatively "
+            "retains the eligible configured route and exposes uncertainty")
+    if view["policy_mode"] != "economy":
+        view["notes"].append(
+            "WP-9306 economy routing is opt-in: set model_policy_mode="
+            "'economy' (and validated economy settings) to activate it")
+    return view
+
+
 def _cmd_models_show(args) -> int:
     """`pedacito models list` / `show`: tuned numbers for the active profile.
     `list` is an accepted alias (BUG-001): the command surface uses the
@@ -281,7 +314,14 @@ def _cmd_models_show(args) -> int:
         return 2
     if getattr(args, "model", None):
         cfg.model = str(args.model)
-    report = profiler.build_report(cfg, fetch_metadata=True)
+    # WP-9306 §6: `models show --offline` is the genuinely offline
+    # explanation path -- no metadata fetch, no network; the WP-9306 economy
+    # posture comes from the local config only.
+    offline = bool(getattr(args, "offline", False))
+    report = profiler.build_report(cfg, fetch_metadata=not offline)
+    economy_view = _economy_offline_view(cfg)
+    if offline or economy_view.get("policy_mode") == "economy":
+        report["economy"] = economy_view
     policy_view = None
     try:
         from .. import model_policy as mp
@@ -343,6 +383,15 @@ def _cmd_models_show(args) -> int:
             if rec:
                 print(f"  recommendation confidence: {rec.get('confidence')} "
                       f"(stale={rec.get('stale')})")
+    economy_view = report.get("economy")
+    if economy_view is not None:
+        print("\nEconomy (offline explanation)")
+        print(f"  policy mode: {economy_view.get('policy_mode') or '-'}  "
+              f"cost optimization: "
+              f"{economy_view.get('cost_optimization') or '-'}")
+        for note in economy_view.get("notes") or []:
+            print(f"  - {note}")
+        print("  counters are objective observations, never savings claims")
     if cfg.profiles:
         print("\nProfiles")
         for name in sorted(cfg.profiles):
