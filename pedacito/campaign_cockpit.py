@@ -138,7 +138,6 @@ def _budget(journal: CampaignJournal) -> dict[str, Any]:
 
 def _campaign_ledger_path_report(root: Path | str, campaign_id: str):
     """Find the authorized durable billing ledger for a campaign, if any."""
-    from . import instance_paths
     from . import usage_reporting as ur
     root_path = Path(root).expanduser().resolve()
     from . import session_ctx as _sctx
@@ -147,19 +146,16 @@ def _campaign_ledger_path_report(root: Path | str, campaign_id: str):
             root_path, root_task_id=campaign_id)
     except ur.UsageAuthorizationError:
         pass
-    bdir = instance_paths.project_state_dir(root_path) / "billing"
-    if not bdir.is_dir():
-        return None
     try:
-        real_dir = bdir.resolve()
-    except OSError:
+        real_dir = _sctx.authorized_billing_dir(root_path)
+    except ur.UsageAuthorizationError:
         return None
-    for path in sorted(bdir.glob("*.json")):
+    for path in sorted(real_dir.glob("*.json")):
         try:
             real = path.resolve()
         except OSError:
             continue
-        if not real.is_relative_to(real_dir):
+        if not real.is_relative_to(real_dir) or not real.is_file():
             continue
         try:
             data = json.loads(real.read_text(encoding="utf-8"))
@@ -199,10 +195,13 @@ def campaign_usage_report(root: Path | str, campaign_id: Any, *,
     root_path = Path(root).expanduser().resolve()
     ledger = _campaign_ledger_path_report(root_path, cid)
     if ledger is not None:
+        # WP-9619 F09: keep campaign/tree scope intact so backend filters by
+        # campaign_id or transitive durable lineage; never rewrite to an
+        # unscoped session query that would include sibling campaigns.
         query = ur.UsageQuery(
             campaign_id=cid,
             root_task_id=cid,
-            scope=("session" if scope in ("tree", "campaign") else scope),
+            scope=str(scope or "tree"),
             timezone=str(timezone or "UTC"),
             day=day,
         )
@@ -227,7 +226,8 @@ def campaign_usage_report(root: Path | str, campaign_id: Any, *,
                     report["journal_dispatched_wps"] = done_wps
                 if legacy_cost > 0.0 and not attempts:
                     report["complete"] = False
-                return report
+                from . import session_ctx as _sctx
+                return _sctx.scrub_usage_payload(report)
         except Exception as exc:  # noqa: BLE001 - fall back conservatively
             fallback_error = f"{type(exc).__name__}: {exc}"
     else:

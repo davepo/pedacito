@@ -346,20 +346,39 @@ class _BudgetScope:
                         micro = cost.get("amount_micro_usd")
                         cov = rep.get("coverage") or {}
                         from decimal import Decimal as _D
-                        if micro is None or (not cost.get("settled_attempts")
+                        settled = int(cost.get("settled_attempts") or 0)
+                        missing_n = int(cov.get("missing") or 0)
+                        partial_n = int(cov.get("partial") or 0)
+                        incomplete = missing_n > 0 or partial_n > 0
+                        source = str(cost.get("source")
+                                     or cost.get("amount_source") or "")
+                        source_label = {
+                            "calculated_from_reported_usage": "calculated",
+                            "provider_reported": "reported",
+                            "provider_corrected": "provider-corrected",
+                            "invoice_matched": "invoice-matched",
+                            "pending": "pending",
+                            "usage_estimated": "at least (estimated)",
+                        }.get(source, "unknown")
+                        if micro is None or (not settled
                                              and not (cost.get("amount_usd"))):
-                            cost_txt = "unknown"
+                            cost_txt = "unknown [unknown]"
+                        elif incomplete:
+                            cost_txt = (
+                                f"${_D(int(micro))/_D(1_000_000):.6f}"
+                                f" [{source_label}] [at least]")
                         else:
-                            cost_txt = (f"${_D(int(micro))/_D(1_000_000):.6f}"
-                                        f" [calculated]")
-                        label = ("unknown" if int(cov.get("missing") or 0)
-                                 else "confirmed")
+                            cost_txt = (
+                                f"${_D(int(micro))/_D(1_000_000):.6f}"
+                                f" [{source_label}]")
+                        label = ("unknown" if missing_n
+                                 else ("partial" if partial_n else "confirmed"))
                         print(
                             "Usage evidence: known cost " + cost_txt
                             + f", dispatched={int(cov.get('dispatched_attempts') or 0)}"
                             + f", complete={int(cov.get('complete') or 0)}"
-                            + f", partial={int(cov.get('partial') or 0)}"
-                            + f", missing={int(cov.get('missing') or 0)}"
+                            + f", partial={partial_n}"
+                            + f", missing={missing_n}"
                             + f", coverage={label}",
                             file=sys.stderr)
                 except Exception:
@@ -1024,7 +1043,9 @@ def _chat_command(line: str, args, cfg, ref) -> bool:
         if sstats.get("usage_partial_calls"):
             print(f"    evidence: {sstats['usage_partial_calls']} call(s) "
                   "partial usage — provisional / at least", file=sys.stderr)
-        if sstats.get("usage_complete_calls") and not sstats.get("cost"):
+        if (sstats.get("usage_complete_calls") and not sstats.get("cost")
+                and not sstats.get("usage_missing_calls")
+                and not sstats.get("usage_partial_calls")):
             print("    evidence: $0.0000 confirmed zero", file=sys.stderr)
         return True
 

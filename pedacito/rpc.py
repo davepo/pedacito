@@ -585,8 +585,14 @@ def _turn_id(value: Any) -> Optional[int]:
 
 
 def _usage_report_for_context(params: dict, context: Optional[dict]) -> dict:
-    """Authorized read-only UsageReport for an RPC/ACP usage request."""
-    from . import billing, usage_reporting as ur
+    """Authorized read-only UsageReport for an RPC/ACP usage request.
+
+    WP-9619 F08: arbitrary paths are refused; explicit session/project/tree/
+    campaign scopes are checked against the authorized context identity;
+    default session scope is pinned to the authorized session (never the
+    whole ledger); outputs are the redacted allowlisted projection.
+    """
+    from . import billing, session_ctx as _sctx, usage_reporting as ur
     ctx = context or {}
     cfg = ctx.get("cfg")
     root = ctx.get("root")
@@ -607,6 +613,7 @@ def _usage_report_for_context(params: dict, context: Optional[dict]) -> dict:
     scope = str(params.get("scope") or "session").strip().lower()
     if scope not in ("session", "tree", "project", "campaign", "day"):
         raise ur.UsageReportError(f"invalid usage scope: {scope!r}")
+
     def _ident(name: str) -> str:
         val = str(params.get(name) or "").strip()
         if not val:
@@ -615,23 +622,75 @@ def _usage_report_for_context(params: dict, context: Optional[dict]) -> dict:
                 or val.startswith(".") or ".." in val):
             raise ur.UsageAuthorizationError(f"unsafe {name} identifier")
         return val
+
     project_id = _ident("project_id") or _ident("project")
     root_task_id = _ident("root_task_id") or _ident("tree")
     campaign_id = _ident("campaign_id") or _ident("campaign")
     session_id = _ident("session_id") or _ident("session")
     sess = None
     try:
-        from . import session_ctx as _sctx
         sess = _sctx.current_session()
     except Exception:
         sess = None
+    lineage = _sctx.usage_lineage_identity(cfg) if cfg is not None else {}
     authorized_sid = str(getattr(cfg, "_session_id", "") or "") \
         if cfg is not None else ""
     if not authorized_sid and sess is not None:
         authorized_sid = str(getattr(sess, "session_id", "") or "")
+    if not authorized_sid:
+        authorized_sid = str(lineage.get("session_id") or "")
     if session_id and authorized_sid and session_id != authorized_sid:
         raise ur.UsageAuthorizationError(
             "requested session is not authorized for this context")
+    authorized_roots: set[str] = set()
+    for value in (authorized_sid,
+                  lineage.get("root_task_id", ""),
+                  getattr(cfg, "_root_task_id", "") if cfg is not None else ""):
+        text = str(value or "").strip()
+        if text:
+            authorized_roots.add(text)
+    authorized_campaigns: set[str] = set()
+    for value in (lineage.get("campaign_id", ""),
+                  getattr(cfg, "_campaign_id", "") if cfg is not None else ""):
+        text = str(value or "").strip()
+        if text:
+            authorized_campaigns.add(text)
+    authorized_projects: set[str] = set()
+
+    def _absorb_info(info: dict[str, Any]) -> None:
+        nonlocal authorized_sid
+        top_root = str(info.get("top_root") or "").strip()
+        top_session = str(info.get("top_session") or "").strip()
+        if not authorized_sid and top_session:
+            authorized_sid = top_session
+        top_associated = bool(
+            (authorized_sid and top_session == authorized_sid)
+            or (top_root and top_root in authorized_roots)
+            or (not authorized_sid and not authorized_roots
+                and not authorized_campaigns))
+        if top_associated:
+            if top_root:
+                authorized_roots.add(top_root)
+            authorized_projects.update(
+                str(p) for p in (info.get("top_projects") or ()) if str(p))
+            authorized_campaigns.update(
+                str(c) for c in (info.get("top_campaigns") or ()) if str(c))
+        for ent in info.get("entries") or ():
+            if not isinstance(ent, dict):
+                continue
+            if not _sctx.usage_entry_owned(
+                    ent, session_id=authorized_sid,
+                    root_ids=authorized_roots | authorized_campaigns):
+                continue
+            for value, bucket in (
+                (ent.get("project_id"), authorized_projects),
+                (ent.get("campaign_id"), authorized_campaigns),
+                (ent.get("root_task_id"), authorized_roots),
+            ):
+                text = str(value or "").strip()
+                if text:
+                    bucket.add(text)
+
     timezone = str(params.get("timezone") or "UTC").strip()
     ur._tz(timezone)
     day = str(params.get("day") or "").strip() or None
@@ -643,53 +702,114 @@ def _usage_report_for_context(params: dict, context: Optional[dict]) -> dict:
         name = str(item or "").strip()
         if name and name not in breakdowns:
             breakdowns.append(name)
-    ledger = None
-    # Prefer the ledger already bound to this authorized run context when no
-    # narrower ledger identifier was requested.
-    if not (project_id or root_task_id or campaign_id or session_id):
-        if cfg is not None:
+
+    # Locate the authorized base ledger (bound or resolved from the
+    # authorized session/root lineage) before validating explicit scopes.
+    base_ledger = None
+    if cfg is not None:
+        try:
             bound = billing.current_ledger(cfg)
             if isinstance(bound, billing.BillingLedger):
-                try:
-                    from . import instance_paths
-                    auth_dir = (instance_paths.project_state_dir(root_path)
-                                / "billing").resolve()
-                    cand = Path(bound.ledger_path).resolve()
-                    if cand.is_relative_to(auth_dir):
-                        ledger = bound
-                except Exception:
-                    ledger = None
-    try:
-        if ledger is None:
-            from . import session_ctx as _sctx
-            if project_id:
+                auth_dir = _sctx.authorized_billing_dir(root_path)
+                cand = Path(bound.ledger_path).resolve()
+                if cand.is_relative_to(auth_dir):
+                    base_ledger = bound
+        except Exception:
+            base_ledger = None
+    if base_ledger is None and authorized_sid:
+        for rid in (str(lineage.get("root_task_id") or ""), authorized_sid):
+            if not rid:
+                continue
+            try:
+                base_ledger = _sctx.resolve_read_only_ledger(
+                    root_path, root_task_id=rid)
+                break
+            except ur.UsageAuthorizationError:
+                continue
+        if base_ledger is None:
+            try:
+                base_ledger = _rpc_find_usage_ledger(
+                    root_path, "session_id", authorized_sid)
+            except ur.UsageAuthorizationError:
+                base_ledger = None
+    auth_ctx_present = bool(
+        authorized_sid or authorized_roots or authorized_campaigns)
+    if base_ledger is not None:
+        _absorb_info(_sctx.usage_ledger_authorization_info(base_ledger))
+
+    # Validate caller-selected scopes before narrowing to a target ledger.
+    allowed_tree_roots = authorized_roots | authorized_campaigns
+    if root_task_id and auth_ctx_present \
+            and root_task_id not in allowed_tree_roots:
+        raise ur.UsageAuthorizationError(
+            "requested tree/root is not authorized for this context")
+    if campaign_id and auth_ctx_present \
+            and campaign_id not in authorized_campaigns:
+        raise ur.UsageAuthorizationError(
+            "requested campaign is not authorized for this context")
+    if project_id and auth_ctx_present \
+            and project_id not in authorized_projects:
+        raise ur.UsageAuthorizationError(
+            "requested project is not authorized for this context")
+
+    ledger = base_ledger if not (
+        project_id or root_task_id or campaign_id or session_id) else None
+    if ledger is None:
+        if project_id:
+            try:
                 ledger = _sctx.resolve_read_only_ledger(
                     root_path, project_id=project_id)
-            elif root_task_id:
+            except ur.UsageAuthorizationError:
+                if base_ledger is not None and project_id in authorized_projects:
+                    ledger = base_ledger
+                else:
+                    raise
+        elif root_task_id:
+            ledger = _sctx.resolve_read_only_ledger(
+                root_path, root_task_id=root_task_id)
+        elif campaign_id:
+            try:
                 ledger = _sctx.resolve_read_only_ledger(
-                    root_path, root_task_id=root_task_id)
-            elif campaign_id:
-                try:
-                    ledger = _sctx.resolve_read_only_ledger(
-                        root_path, root_task_id=campaign_id)
-                except ur.UsageAuthorizationError:
-                    ledger = _rpc_find_usage_ledger(
-                        root_path, "campaign_id", campaign_id)
-            elif session_id:
-                try:
-                    ledger = _sctx.resolve_read_only_ledger(
-                        root_path, root_task_id=session_id)
-                except ur.UsageAuthorizationError:
-                    ledger = _rpc_find_usage_ledger(
-                        root_path, "session_id", session_id)
+                    root_path, root_task_id=campaign_id)
+            except ur.UsageAuthorizationError:
+                ledger = _rpc_find_usage_ledger(
+                    root_path, "campaign_id", campaign_id)
+        elif session_id:
+            try:
+                ledger = _sctx.resolve_read_only_ledger(
+                    root_path, root_task_id=session_id)
+            except ur.UsageAuthorizationError:
+                ledger = _rpc_find_usage_ledger(
+                    root_path, "session_id", session_id)
+        else:
+            ledger = _rpc_latest_usage_ledger(root_path)
+    ledger_info = _sctx.usage_ledger_authorization_info(ledger)
+    if ledger is not base_ledger:
+        _absorb_info(ledger_info)
+
+    if scope == "session":
+        if not session_id:
+            session_id = authorized_sid
+        if not session_id:
+            sids = sorted({
+                str(ent.get("session_id") or "")
+                for ent in ledger_info.get("entries") or ()
+                if isinstance(ent, dict) and str(ent.get("session_id") or "")
+            })
+            if len(sids) == 1:
+                session_id = sids[0]
+            elif len(sids) > 1:
+                raise ur.UsageAuthorizationError(
+                    "session scope requires an authorized session id")
             else:
-                ledger = _rpc_latest_usage_ledger(root_path)
-    except ur.UsageAuthorizationError:
-        raise
-    if scope == "session" and not session_id and authorized_sid:
-        # A session-scoped request over a dedicated ledger stays scoped to
-        # its authorized session when rows carry that identity.
-        session_id = "" if ledger is not None else authorized_sid
+                session_id = str(ledger_info.get("top_session") or "")
+    if scope == "tree" and not root_task_id:
+        candidate = (str(lineage.get("root_task_id") or "")
+                     or (str(ledger_info.get("top_root") or "")
+                         if ledger_info.get("top_session") == authorized_sid
+                         or not auth_ctx_present else "")
+                     or authorized_sid)
+        root_task_id = candidate
     query = ur.UsageQuery(
         project_id=project_id,
         root_task_id=root_task_id,
@@ -700,19 +820,28 @@ def _usage_report_for_context(params: dict, context: Optional[dict]) -> dict:
         day=day,
         breakdowns=tuple(breakdowns),
     )
-    return ur.project_usage(ledger, query)
+    report = ur.project_usage(ledger, query)
+    if auth_ctx_present and scope not in ("session", "tree"):
+        allowed_roots = authorized_roots | authorized_campaigns
+        for row in (report.get("detail") or {}).get("attempts") or ():
+            if not _sctx.usage_entry_owned(
+                    row, session_id=authorized_sid or session_id,
+                    root_ids=allowed_roots):
+                raise ur.UsageAuthorizationError(
+                    "usage scope includes rows not authorized for this "
+                    "session")
+    safe_report = json.loads(ur.export_usage_json(report, indent=None))
+    return _sctx.scrub_usage_payload(safe_report)
 
 
 def _rpc_billing_dir(root: Path):
-    from . import instance_paths
-    return (instance_paths.project_state_dir(root) / "billing").resolve()
+    from . import session_ctx
+    return session_ctx.authorized_billing_dir(root)
 
 
 def _rpc_latest_usage_ledger(root: Path):
     from . import usage_reporting as ur
     bdir = _rpc_billing_dir(root)
-    if not bdir.is_dir():
-        raise ur.UsageAuthorizationError("no authorized billing ledger found")
     rows = []
     for path in bdir.glob("*.json"):
         try:
@@ -724,21 +853,23 @@ def _rpc_latest_usage_ledger(root: Path):
     if not rows:
         raise ur.UsageAuthorizationError("no authorized billing ledger found")
     rows.sort()
+    return _sctx_read_only_ledger(rows[-1][1])
+
+
+def _sctx_read_only_ledger(path: Path):
     from . import session_ctx as _sctx
-    return _sctx.read_only_ledger(rows[-1][1])
+    return _sctx.read_only_ledger(path)
 
 
 def _rpc_find_usage_ledger(root: Path, field: str, ident: str):
     from . import usage_reporting as ur
     bdir = _rpc_billing_dir(root)
-    if not bdir.is_dir():
-        raise ur.UsageAuthorizationError("no authorized billing ledger found")
     for path in sorted(bdir.glob("*.json")):
         try:
             real = path.resolve()
         except OSError:
             continue
-        if not real.is_relative_to(bdir):
+        if not real.is_relative_to(bdir) or not real.is_file():
             continue
         try:
             data = json.loads(real.read_text(encoding="utf-8"))
@@ -750,8 +881,7 @@ def _rpc_find_usage_ledger(root: Path, field: str, ident: str):
         if str(data.get(field) or "") == ident or any(
                 isinstance(e, dict) and str(e.get(field) or "") == ident
                 for e in entries):
-            from . import session_ctx as _sctx
-            return _sctx.read_only_ledger(real)
+            return _sctx_read_only_ledger(real)
     raise ur.UsageAuthorizationError(
         "no authorized ledger found for the requested scope")
 

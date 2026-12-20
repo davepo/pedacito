@@ -31,8 +31,12 @@ def _usage_line(client) -> str:
     missing = int(s.get("usage_missing_calls") or 0)
     partial = int(s.get("usage_partial_calls") or 0)
     complete = int(s.get("usage_complete_calls") or 0)
-    if missing and not s.get("cost"):
-        bits.append("cost unknown")
+    if missing:
+        if s.get("cost"):
+            bits.append(
+                f"cost at least ${s.get('cost', 0):.4f} (incomplete)")
+        else:
+            bits.append("cost unknown")
     elif partial:
         bits.append(f"cost at least ${s.get('cost', 0):.4f} (provisional)")
     elif s.get("cost"):

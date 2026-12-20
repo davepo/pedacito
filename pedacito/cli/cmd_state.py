@@ -1376,6 +1376,7 @@ def _usage_amount_source_label(source: str) -> str:
     return {
         "calculated_from_reported_usage": "calculated",
         "provider_reported": "reported",
+        "provider_corrected": "provider-corrected",
         "invoice_matched": "invoice-matched",
         "pending": "pending",
         "usage_estimated": "at least (estimated)",
@@ -1401,10 +1402,8 @@ def _usage_validate_ident(name: str, value: str) -> str:
 
 
 def _usage_authorized_billing_dir(root: Path) -> Path:
-    from .. import instance_paths
-    state_dir = instance_paths.project_state_dir(root)
-    billing_dir = (state_dir / "billing")
-    return billing_dir
+    from .. import session_ctx
+    return session_ctx.authorized_billing_dir(root)
 
 
 def _usage_find_ledger(root: Path, *, project_id: str = "",
@@ -1417,17 +1416,14 @@ def _usage_find_ledger(root: Path, *, project_id: str = "",
     except ur.UsageAuthorizationError:
         if not (field and ident):
             raise
-    billing_dir = _usage_authorized_billing_dir(root)
-    if not billing_dir.is_dir():
-        raise ur.UsageAuthorizationError("no authorized billing ledger found")
-    real_dir = billing_dir.resolve()
+    real_dir = _usage_authorized_billing_dir(root)
     candidates = []
-    for path in sorted(billing_dir.glob("*.json")):
+    for path in sorted(real_dir.glob("*.json")):
         try:
             real = path.resolve()
         except OSError:
             continue
-        if not real.is_relative_to(real_dir):
+        if not real.is_relative_to(real_dir) or not real.is_file():
             continue
         try:
             data = json.loads(real.read_text(encoding="utf-8"))
@@ -1459,14 +1455,31 @@ def _usage_find_ledger(root: Path, *, project_id: str = "",
     return session_ctx.read_only_ledger(candidates[-1][1])
 
 
+def _usage_authorized_ledgers(root: Path) -> list:
+    """Open every authorized ledger under this project's billing directory."""
+    from .. import session_ctx, usage_reporting as ur
+    real_dir = _usage_authorized_billing_dir(root)
+    ledgers = []
+    for path in sorted(real_dir.glob("*.json")):
+        try:
+            real = path.resolve()
+            if not real.is_relative_to(real_dir) or not real.is_file():
+                continue
+            ledgers.append(session_ctx.read_only_ledger(real))
+        except (OSError, ValueError, ur.UsageReportError):
+            continue
+        except Exception:
+            continue
+    if not ledgers:
+        raise ur.UsageAuthorizationError("no billing ledger found")
+    return ledgers
+
+
 def _usage_latest_ledger(root: Path):
     from .. import usage_reporting as ur
-    billing_dir = _usage_authorized_billing_dir(root)
-    if not billing_dir.is_dir():
-        raise ur.UsageAuthorizationError("no billing ledger found")
-    real_dir = billing_dir.resolve()
+    real_dir = _usage_authorized_billing_dir(root)
     rows = []
-    for path in billing_dir.glob("*.json"):
+    for path in real_dir.glob("*.json"):
         try:
             real = path.resolve()
             if real.is_relative_to(real_dir) and real.is_file():
@@ -1498,6 +1511,43 @@ def _usage_parse_breakdowns(values) -> list[str]:
             if key not in out:
                 out.append(key)
     return out
+
+
+def _usage_known_cost_text(known: dict, cov: dict) -> str:
+    """Evidence-aware known-cost label (WP-9619 F12).
+
+    Never renders a confirmed zero when any attempt is missing/partial and
+    never mislabels calculated-from-reported-usage evidence as reported.
+    """
+    settled = int(known.get("settled_attempts") or 0)
+    known_micro = known.get("amount_micro_usd")
+    missing = int(cov.get("missing") or 0)
+    partial = int(cov.get("partial") or 0)
+    incomplete = missing > 0 or partial > 0
+    source = str(known.get("source") or known.get("amount_source") or "")
+    source_label = _usage_amount_source_label(source)
+    if known_micro is None:
+        return "unknown [unknown]"
+    try:
+        micro = int(known_micro)
+    except (TypeError, ValueError):
+        return "unknown [unknown]"
+    if incomplete:
+        if settled == 0 and micro == 0:
+            return ("unknown (no settled attempts; incomplete coverage; "
+                    "pending exposure below)")
+        return f"{_usage_money(micro)} [{source_label}] [at least]"
+    if micro == 0 and settled == 0:
+        return "unknown [unknown]"
+    if micro == 0:
+        return "$0.000000 [confirmed zero]"
+    return f"{_usage_money(micro)} [{source_label}]"
+
+
+def _usage_redact_legacy_view(view: dict) -> dict:
+    """Scrub a legacy receipt view while preserving its compatibility keys."""
+    from .. import session_ctx, usage_reporting as ur
+    return session_ctx.scrub_usage_payload(ur._redact(view))
 
 
 def _usage_render_human(report: dict, breakdowns: list[str]) -> str:
@@ -1541,24 +1591,26 @@ def _usage_render_human(report: dict, breakdowns: list[str]) -> str:
         f"{int(cum.get('cache_write_tokens') or 0):,} cache-write "
         f"[{_usage_evidence_label(cum.get('evidence'))}]")
     known = summary.get("known_cost") or {}
-    settled = int(known.get("settled_attempts") or 0)
-    known_micro = known.get("amount_micro_usd")
-    if (not settled and int(cov.get("missing") or 0) > 0
-            and not known_micro):
-        cost_text = "unknown (no settled attempts; pending exposure below)"
-    elif known_micro == 0 and not settled:
-        cost_text = "unknown [unknown]"
-    elif known_micro == 0:
-        cost_text = "$0.000000 [confirmed zero]"
-    else:
-        cost_text = _usage_money(known_micro) + " [calculated]"
+    cost_text = _usage_known_cost_text(known, cov)
     lines.append(f"{_usage_text('cli.usage.cost', 'Known cost')}: {cost_text}")
     pend = summary.get("pending_maximum_liability") or {}
     pend_micro = pend.get("amount_micro_usd")
+    freshness = str(ident.get("freshness") or "")
+    known_source = str(known.get("source")
+                       or known.get("amount_source") or "")
+    if (pend_micro is None or freshness == "corrupt"
+            or known_source == "unknown"):
+        pend_text = "unknown [unknown]"
+    elif not pend_micro:
+        if int(cov.get("missing") or 0) or int(cov.get("partial") or 0):
+            pend_text = "$0.000000 [pending] [at least]"
+        else:
+            pend_text = "$0.000000 [confirmed zero]"
+    else:
+        pend_text = f"{_usage_money(pend_micro)} [pending]"
     lines.append(
         f"{_usage_text('cli.usage.pending', 'Pending maximum liability')}: "
-        + ("$0.000000 [confirmed zero]" if not pend_micro
-           else f"{_usage_money(pend_micro)} [pending]") )
+        f"{pend_text}")
     lines.append(
         f"{_usage_text('cli.usage.flat_rate', 'Flat-rate quota')}: "
         f"{int((summary.get('flat_rate_quota') or {}).get('calls') or 0)} "
@@ -1655,6 +1707,51 @@ def _usage_render_human(report: dict, breakdowns: list[str]) -> str:
     return "\n".join(lines)
 
 
+def _usage_enrich_aggregate(report: dict, ledgers: list, query) -> dict:
+    """Fill projection fields aggregate_usage omits and surface corruption."""
+    ident = report.setdefault("identity", {})
+    ident.setdefault("timezone_reporting", query.timezone)
+    ident.setdefault("enforcement_timezone", "UTC")
+    detail = report.setdefault("detail", {})
+    rows = list(detail.get("attempts") or [])
+    if "inclusive" not in detail:
+        detail["inclusive"] = {
+            "attempts": len(rows),
+            "settled_micro_usd": sum(
+                int((r.get("cost") or {}).get("actual_micro_usd") or 0)
+                for r in rows),
+        }
+    if "own" not in detail:
+        root = query.root_task_id
+        own_rows = [
+            r for r in rows
+            if not r.get("parent_task_id")
+            or (root and str(r.get("child_id") or "") == str(root))
+        ]
+        detail["own"] = {
+            "attempts": len(own_rows),
+            "settled_micro_usd": sum(
+                int((r.get("cost") or {}).get("actual_micro_usd") or 0)
+                for r in own_rows),
+        }
+    if "unattributed" not in detail:
+        detail["unattributed"] = [
+            r.get("entry_id") for r in rows
+            if not r.get("project_id") and not r.get("session_id")
+            and not r.get("actor")
+        ]
+    if any(str(getattr(led, "state_integrity", "ok")) == "corrupt"
+           for led in ledgers):
+        ident["freshness"] = "corrupt"
+        warnings = list(report.get("warnings") or [])
+        msg = ("ledger state is corrupt/unreadable: reported totals are "
+               "unknown and durable files were never rewritten")
+        if msg not in warnings:
+            warnings.append(msg)
+        report["warnings"] = warnings
+    return report
+
+
 def _cmd_usage(args) -> int:
     """`pedacito usage`: read-only evidence report (no config/model/index)."""
     from .. import usage_reporting as ur
@@ -1687,7 +1784,7 @@ def _cmd_usage(args) -> int:
                 raise ur.UsageAuthorizationError(
                     "legacy receipt path is outside the authorized receipts directory")
             data = json.loads(cand.read_text(encoding="utf-8"))
-            view = ur.legacy_receipt_view(data)
+            view = _usage_redact_legacy_view(ur.legacy_receipt_view(data))
         except (ur.UsageReportError, OSError, ValueError) as exc:
             print(f"usage: {exc}", file=sys.stderr)
             return 2
@@ -1734,22 +1831,6 @@ def _cmd_usage(args) -> int:
         timezone = str(getattr(args, "timezone", None) or "UTC").strip()
         breakdowns = _usage_parse_breakdowns(
             getattr(args, "breakdown", None) or [])
-        if project_id:
-            ledger = _usage_find_ledger(root, project_id=project_id)
-        elif root_task_id:
-            ledger = _usage_find_ledger(
-                root, root_task_id=root_task_id,
-                field="root_task_id", ident=root_task_id)
-        elif campaign_id:
-            ledger = _usage_find_ledger(
-                root, root_task_id=campaign_id,
-                field="campaign_id", ident=campaign_id)
-        elif session_id:
-            ledger = _usage_find_ledger(
-                root, root_task_id=session_id,
-                field="session_id", ident=session_id)
-        else:
-            ledger = _usage_latest_ledger(root)
         query = ur.UsageQuery(
             project_id=project_id,
             root_task_id=root_task_id,
@@ -1760,15 +1841,46 @@ def _cmd_usage(args) -> int:
             day=day,
             breakdowns=tuple(breakdowns),
         )
-        report = ur.project_usage(ledger, query)
+        # WP-9619 F13: project/day reports span every authorized durable
+        # ledger; session/tree/campaign keep single-ledger resolution.
+        if scope in ("project", "day"):
+            ledgers = _usage_authorized_ledgers(root)
+            if len(ledgers) == 1:
+                report = ur.project_usage(ledgers[0], query)
+            else:
+                report = _usage_enrich_aggregate(
+                    ur.aggregate_usage(ledgers, query), ledgers, query)
+        else:
+            if project_id:
+                ledger = _usage_find_ledger(root, project_id=project_id)
+            elif root_task_id:
+                ledger = _usage_find_ledger(
+                    root, root_task_id=root_task_id,
+                    field="root_task_id", ident=root_task_id)
+            elif campaign_id:
+                ledger = _usage_find_ledger(
+                    root, root_task_id=campaign_id,
+                    field="campaign_id", ident=campaign_id)
+            elif session_id:
+                ledger = _usage_find_ledger(
+                    root, root_task_id=session_id,
+                    field="session_id", ident=session_id)
+            else:
+                ledger = _usage_latest_ledger(root)
+            report = ur.project_usage(ledger, query)
         if getattr(args, "csv", False) and getattr(args, "json", False):
             raise ValueError("--json and --csv are mutually exclusive")
         if getattr(args, "csv", False):
             text = ur.export_usage_csv(report)
-        elif getattr(args, "json", False):
-            text = ur.export_usage_json(report)
         else:
-            text = _usage_render_human(report, breakdowns)
+            from .. import session_ctx
+            scrubbed = session_ctx.scrub_usage_payload(report)
+            if getattr(args, "json", False):
+                text = ur.export_usage_json(scrubbed)
+            else:
+                safe_report = json.loads(
+                    ur.export_usage_json(scrubbed, indent=None))
+                text = _usage_render_human(safe_report, breakdowns)
     except ur.UsageAuthorizationError as exc:
         print(f"usage: unauthorized: {exc}", file=sys.stderr)
         return 2

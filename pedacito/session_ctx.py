@@ -20,7 +20,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Callable, Iterator, TypeVar
+from typing import Any, Callable, Iterator, Mapping, TypeVar
 
 T = TypeVar("T")
 
@@ -44,6 +44,10 @@ __all__ = [
     "usage_ledger_scope",
     "read_only_ledger",
     "resolve_read_only_ledger",
+    "authorized_billing_dir",
+    "usage_ledger_authorization_info",
+    "usage_entry_owned",
+    "scrub_usage_payload",
 ]
 
 
@@ -800,29 +804,46 @@ def usage_ledger_scope(
         yield led
 
 
-def read_only_ledger(path: Any):
-    """A BillingLedger view for read-only projection without constructor writes.
+def authorized_billing_dir(root: Any) -> Path:
+    """Resolve this instance's billing directory, refusing symlink escapes.
 
-    ``BillingLedger.__init__`` persists/updates root metadata through the
-    write lock even when merely reopening an existing file. Reports must never
-    mutate accounting state, so consumers build this minimal view over the
-    already-authorized path; all projection methods use ``mutate=False``.
+    Every consumer report path must live under the project state directory
+    for the authorized root. The ``billing`` directory itself may not resolve
+    outside it (WP-9619 F08).
+    """
+    from . import instance_paths, usage_reporting as ur
+    root_path = Path(str(root)).expanduser()
+    try:
+        state_dir = instance_paths.project_state_dir(root_path)
+    except Exception as exc:
+        raise ur.UsageAuthorizationError(
+            f"cannot resolve project state directory: {exc}") from exc
+    billing_dir = state_dir / "billing"
+    if not billing_dir.is_dir():
+        raise ur.UsageAuthorizationError("no authorized billing ledger found")
+    try:
+        real_state = state_dir.resolve()
+        real_billing = billing_dir.resolve()
+    except OSError as exc:
+        raise ur.UsageAuthorizationError(
+            f"cannot resolve billing directory: {exc}") from exc
+    if not real_billing.is_relative_to(real_state):
+        raise ur.UsageAuthorizationError(
+            "billing directory resolves outside the authorized project "
+            "state directory")
+    return real_billing
+
+
+def read_only_ledger(path: Any):
+    """Open an authorized ledger through the backend read-only contract.
+
+    WP-9619 F03: every consumer must get ``read_only=True``, mutation refusal,
+    corrupt-state visibility and never-overwrite semantics from
+    :meth:`BillingLedger.open_read_only` instead of a bare ``object.__new__``
+    workaround. The helper keeps its original path-based consumer API.
     """
     from . import billing
-    led = object.__new__(billing.BillingLedger)
-    led.ledger_path = Path(path)
-    led._lock_path = led.ledger_path.with_suffix(led.ledger_path.suffix + ".lock")
-    led._thread_lock = threading.RLock()
-    led._clock = None
-    led._root_task_id = ""
-    led._budget_mode = billing.BUDGET_MODE_ADVISORY
-    led._max_cost_usd = 0.0
-    led._currency = "USD"
-    led._project_id = ""
-    led._daily_limit_usd = 0.0
-    led._max_reservation_usd = 0.0
-    led._project_limits_usd = {}
-    return led
+    return billing.BillingLedger.open_read_only(Path(path))
 
 
 def _safe_ledger_id(value: Any, *, name: str) -> str:
@@ -842,15 +863,11 @@ def _safe_ledger_id(value: Any, *, name: str) -> str:
 def resolve_read_only_ledger(root: Any, *, project_id: str = "",
                              root_task_id: str = ""):
     """Authorize and open an existing project ledger without mutating it."""
-    from . import instance_paths, usage_reporting as ur
+    from . import usage_reporting as ur
     root_path = Path(str(root)).expanduser()
     if not root_path.exists():
         raise ur.UsageAuthorizationError(f"workspace root not found: {root}")
-    state_dir = instance_paths.project_state_dir(root_path)
-    billing_dir = state_dir / "billing"
-    if not billing_dir.is_dir():
-        raise ur.UsageAuthorizationError("no authorized billing ledger found")
-    real_dir = billing_dir.resolve()
+    real_dir = authorized_billing_dir(root_path)
     if project_id:
         try:
             safe = _safe_ledger_id(project_id, name="project_id")
@@ -878,6 +895,93 @@ def resolve_read_only_ledger(root: Any, *, project_id: str = "",
         raise ur.UsageAuthorizationError(
             f"no ledger found for the requested scope: {candidate.name}")
     return read_only_ledger(real)
+
+
+def usage_ledger_authorization_info(ledger: Any) -> dict[str, Any]:
+    """Read durable top-level/entry identity from a read-only ledger view.
+
+    Used by machine consumers to validate project/campaign/root scope
+    ownership without trusting caller-supplied identifiers or mutating state.
+    """
+    info: dict[str, Any] = {
+        "projects": set(), "sessions": set(), "roots": set(),
+        "campaigns": set(), "top_projects": set(), "top_campaigns": set(),
+        "top_root": "", "top_session": "", "entries": [],
+    }
+    try:
+        with ledger._locked_state(mutate=False) as state:
+            def _add(bucket: str, value: Any) -> None:
+                text = str(value or "").strip()
+                if text:
+                    info[bucket].add(text)
+            _add("projects", state.get("project_id"))
+            _add("top_projects", state.get("project_id"))
+            for pid in state.get("projects") or ():
+                _add("projects", pid)
+                _add("top_projects", pid)
+            _add("roots", state.get("root_task_id"))
+            info["top_root"] = str(state.get("root_task_id") or "").strip()
+            _add("sessions", state.get("session_id"))
+            info["top_session"] = str(state.get("session_id") or "").strip()
+            _add("campaigns", state.get("campaign_id"))
+            _add("top_campaigns", state.get("campaign_id"))
+            for ent in state.get("entries") or ():
+                if not isinstance(ent, dict):
+                    continue
+                info["entries"].append(dict(ent))
+                _add("projects", ent.get("project_id"))
+                _add("sessions", ent.get("session_id"))
+                _add("roots", ent.get("root_task_id"))
+                _add("campaigns", ent.get("campaign_id"))
+    except Exception:  # noqa: BLE001 - authorization fails closed in callers
+        pass
+    return info
+
+
+def usage_entry_owned(entry: Mapping[str, Any], *, session_id: str = "",
+                      root_ids: Any = ()) -> bool:
+    """True when a durable entry belongs to the authorized session/tree."""
+    sid = str(session_id or "").strip()
+    roots = {str(r).strip() for r in (root_ids or ()) if str(r or "").strip()}
+    if sid and sid in {
+        str(entry.get("session_id") or ""),
+        str(entry.get("child_id") or ""),
+        str(entry.get("root_task_id") or ""),
+    }:
+        return True
+    if roots:
+        for key in ("root_task_id", "child_id", "parent_task_id", "retry_of"):
+            if str(entry.get(key) or "") in roots:
+                return True
+    return False
+
+
+def scrub_usage_payload(value: Any) -> Any:
+    """Recursively scrub secret/private-path content from keys and values.
+
+    Defense in depth for machine/CLI outputs: rollup maps can carry
+    provider/upstream strings as dictionary keys, which the backend
+    value-only redactor cannot scrub.
+    """
+    from . import export as export_mod
+    from . import usage_reporting as ur
+
+    def _scrub(item: Any) -> Any:
+        if isinstance(item, str):
+            return ur._scrub_text(export_mod.scrub(item))
+        if isinstance(item, list):
+            return [_scrub(v) for v in item]
+        if isinstance(item, tuple):
+            return [_scrub(v) for v in item]
+        if isinstance(item, dict):
+            out: dict[Any, Any] = {}
+            for key, val in item.items():
+                new_key = _scrub(str(key)) if isinstance(key, str) else key
+                out[new_key] = _scrub(val)
+            return out
+        return item
+
+    return _scrub(value)
 
 
 _CURRENT_SESSION: contextvars.ContextVar[SessionContext | None] = (

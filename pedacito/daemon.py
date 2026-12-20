@@ -2456,11 +2456,19 @@ class DaemonServer:
         """Authorized read-only usage report for one daemon session.
 
         The route is already behind the daemon bearer token and resolves the
-        session by id; no caller-supplied filesystem path is accepted and all
-        rows are filtered to the authorized project/session scope.
+        session by id; caller-supplied filesystem paths are rejected on GET
+        and POST, every response is the redacted allowlisted projection, and
+        all scopes are constrained to this session/tree ownership.
         """
+        from . import session_ctx as _sctx
         from . import usage_reporting as ur
         q = query or {}
+        # WP-9619 F08: reject arbitrary path parameters on GET and POST
+        # before any whitelist filtering could silently drop them.
+        for key in ("ledger_path", "path", "receipt_path"):
+            if key in q or (isinstance(body, dict) and key in body):
+                return 403, {"ok": False,
+                             "error": f"arbitrary {key} is not authorized"}
         src: dict[str, Any] = {}
         for key in ("scope", "timezone", "day", "campaign_id", "root_task_id",
                     "tree", "project_id", "session_id", "breakdowns",
@@ -2470,10 +2478,6 @@ class DaemonServer:
                 src[key] = vals[0]
         if isinstance(body, dict):
             src.update({k: v for k, v in body.items() if v is not None})
-        for key in ("ledger_path", "path", "receipt_path"):
-            if str(src.get(key) or "").strip():
-                return 403, {"ok": False,
-                             "error": f"arbitrary {key} is not authorized"}
         req_sid = str(src.get("session_id") or "").strip()
         if req_sid and req_sid != ws.session_id:
             return 403, {"ok": False,
@@ -2490,42 +2494,91 @@ class DaemonServer:
         root = Path(ws.ctx.root or ws.project_root or "").expanduser().resolve()
         if not root.is_dir():
             return 400, {"ok": False, "error": "authorized project root not found"}
-        auth_billing = (self._usage_billing_dir(root))
+        try:
+            auth_billing = self._usage_billing_dir(root)
+        except ur.UsageAuthorizationError as exc:
+            return 403, {"ok": False, "error": str(exc)}
         ledger = None
         if ws.usage_ledger_path:
             try:
                 cand = Path(ws.usage_ledger_path).resolve()
                 if cand.is_relative_to(auth_billing) and cand.is_file():
-                    from .session_ctx import read_only_ledger
-                    ledger = read_only_ledger(cand)
-            except OSError:
+                    ledger = _sctx.read_only_ledger(cand)
+            except (OSError, ur.UsageReportError):
                 ledger = None
         if ledger is None:
             try:
-                from .session_ctx import resolve_read_only_ledger
                 if ws.usage_root_task_id:
-                    ledger = resolve_read_only_ledger(
+                    ledger = _sctx.resolve_read_only_ledger(
                         root, root_task_id=ws.usage_root_task_id)
                 else:
-                    ledger = resolve_read_only_ledger(
+                    ledger = _sctx.resolve_read_only_ledger(
                         root, root_task_id=ws.session_id)
             except ur.UsageAuthorizationError:
                 ledger = None
         if ledger is None:
             return 404, {"ok": False,
                          "error": "no authorized usage ledger for this session"}
-        # Reject foreign project/campaign selection not belonging to this
-        # session's ledger; session scope is pinned to this authorized session.
+        authorized_sid = str(ws.session_id or "")
+        info = _sctx.usage_ledger_authorization_info(ledger)
+        cfg = getattr(ws.ctx, "cfg", None)
+        lineage = _sctx.usage_lineage_identity(cfg)
+        authorized_roots = {authorized_sid}
+        for value in (ws.usage_root_task_id, ws.budget_root_task_id,
+                      getattr(cfg, "_root_task_id", "") if cfg else "",
+                      lineage.get("root_task_id", "")):
+            text = str(value or "").strip()
+            if text:
+                authorized_roots.add(text)
+        authorized_projects: set[str] = set()
+        authorized_campaigns: set[str] = set()
+        for value in (lineage.get("campaign_id", ""),
+                      getattr(cfg, "_campaign_id", "") if cfg else ""):
+            text = str(value or "").strip()
+            if text:
+                authorized_campaigns.add(text)
+        if (info["top_root"] in authorized_roots
+                or info["top_session"] == authorized_sid):
+            authorized_projects |= info["top_projects"]
+            authorized_campaigns |= info["top_campaigns"]
+        owned_entries = [
+            e for e in info["entries"]
+            if _sctx.usage_entry_owned(
+                e, session_id=authorized_sid, root_ids=authorized_roots)
+        ]
+        for ent in owned_entries:
+            ptext = str(ent.get("project_id") or "").strip()
+            if ptext:
+                authorized_projects.add(ptext)
+            ctext = str(ent.get("campaign_id") or "").strip()
+            if ctext:
+                authorized_campaigns.add(ctext)
+            rtext = str(ent.get("root_task_id") or "").strip()
+            if rtext:
+                authorized_roots.add(rtext)
+        # Reject foreign project/campaign/tree selection not belonging to
+        # this session's authorized ledger identity.
         project_id = str(src.get("project_id") or "").strip()
-        if project_id:
-            try:
-                from .session_ctx import resolve_read_only_ledger
-                ledger = resolve_read_only_ledger(root, project_id=project_id)
-            except ur.UsageAuthorizationError as exc:
-                return 403, {"ok": False, "error": str(exc)}
+        if project_id and project_id not in authorized_projects:
+            return 403, {"ok": False,
+                         "error": "requested project is not authorized for "
+                                  "this session"}
         campaign_id = str(src.get("campaign_id") or "").strip()
+        if campaign_id and campaign_id not in authorized_campaigns:
+            return 403, {"ok": False,
+                         "error": "requested campaign is not authorized for "
+                                  "this session"}
         root_task_id = str(src.get("root_task_id")
                            or src.get("tree") or "").strip()
+        if not root_task_id and scope == "tree":
+            root_task_id = (str(ws.usage_root_task_id or "").strip()
+                            or authorized_sid)
+        if root_task_id:
+            allowed_tree_roots = authorized_roots | authorized_campaigns
+            if root_task_id not in allowed_tree_roots:
+                return 403, {"ok": False,
+                             "error": "requested tree/root is not authorized "
+                                      "for this session"}
         day = str(src.get("day") or "").strip() or None
         raw_bd = src.get("breakdowns") or src.get("breakdown") or []
         if isinstance(raw_bd, str):
@@ -2548,14 +2601,31 @@ class DaemonServer:
             report = ur.project_usage(ledger, query_obj)
         except ur.UsageReportError as exc:
             return 400, {"ok": False, "error": str(exc)}
-        out = dict(report)
+        # Enforce session/tree ownership for scopes that could otherwise
+        # summarize rows written by sibling sessions in a shared ledger.
+        if scope not in ("session", "tree"):
+            allowed_roots = authorized_roots | authorized_campaigns
+            rows = (report.get("detail") or {}).get("attempts") or []
+            for row in rows:
+                if not _sctx.usage_entry_owned(
+                        row, session_id=authorized_sid,
+                        root_ids=allowed_roots):
+                    return 403, {
+                        "ok": False,
+                        "error": "usage scope includes rows not authorized "
+                                 "for this session",
+                    }
+        # Redacted allowlisted projection only (never raw ledger data).
+        safe_report = json.loads(ur.export_usage_json(report, indent=None))
+        safe_report = _sctx.scrub_usage_payload(safe_report)
+        out = dict(safe_report)
         out["ok"] = True
         return 200, out
 
     @staticmethod
     def _usage_billing_dir(root: Path) -> Path:
-        from . import instance_paths
-        return (instance_paths.project_state_dir(root) / "billing").resolve()
+        from . import session_ctx
+        return session_ctx.authorized_billing_dir(root)
 
     def _steer(self, ws: WorkspaceSession,
                body: dict[str, Any]) -> tuple[int, Any]:
