@@ -89,10 +89,17 @@ def test_campaign_execute_inherits_persisted_profile(tmp_path, monkeypatch,
     time before the worker config is built (F-06)."""
     import pedacito.campaign as campaign_mod
 
+    test_command = (
+        "python -c \"import pathlib; p = pathlib.Path('out.txt'); "
+        "raise SystemExit(0 if p.is_file() and "
+        "p.read_text(encoding='utf-8').strip() == 'applied' else 1)\"")
     plan = CampaignPlan("camp_test", "goal", project_root=str(tmp_path))
     plan.metadata["profile"] = "qwopus"
     plan.approved = True
-    plan.work_packages = [WorkPackage("WP-1", title="wire it")]
+    plan.work_packages = [WorkPackage(
+        "WP-1", title="wire it", target_files=["out.txt"],
+        test_command=test_command,
+        micro_facts={"_test_command_explicit": True})]
     journal = CampaignJournal(tmp_path, "camp_test", plan=plan)
     journal.save()
 
@@ -134,6 +141,8 @@ def test_campaign_execute_inherits_persisted_profile(tmp_path, monkeypatch,
     code = cmd_campaign._campaign_execute(args, journal, resume=False)
     assert code == 0
     assert seen["profile"] == "qwopus"
+    assert journal.status == "completed"
+    assert journal.wp_records["WP-1"]["status"] == "applied"
 
     # An explicit --profile override always wins over the persisted one.
     seen.clear()

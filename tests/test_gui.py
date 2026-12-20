@@ -144,27 +144,19 @@ def _clear_thread_store(tmp_path):
 
 
 def _reset_gui_state(tmp_path, *, teardown=False):
-    """Stop workers and replace STATE; on teardown also leave it empty."""
+    """Stop workers and replace STATE; teardown leaves a fresh active thread."""
     _stop_gui_job()
     try:
         core.STATE.bus.close()
     except Exception:
         pass
     _clear_thread_store(tmp_path)
-    core.STATE.__init__()          # fresh bus, transcript, review and job slot
     if teardown:
         from pedacito import lsp, mcp
         mcp.close_all()
         lsp.close_all()
-        with core.STATE.lock:
-            core.STATE.job = None
-            core.STATE.review = None
-            core.STATE.messages = []
-            core.STATE._mid = 0
-            core.STATE.threads = {}
-            core.STATE.thread_id = ""
-        core.STATE.bus.close()
-        _clear_thread_store(tmp_path)
+    # A fresh State always owns one active thread (never threads={}/thread_id="").
+    core.STATE.__init__()
 
 
 @pytest.fixture

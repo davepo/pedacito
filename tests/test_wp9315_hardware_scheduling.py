@@ -45,7 +45,7 @@ def _wait_until(pred, timeout: float = 5.0) -> bool:
 
 
 def _fake_derive(mapping: dict[str, dict]):
-    def _derive(cfg, profile):
+    def _derive(cfg, profile, *, _policy_res=None):
         body = mapping.get(profile)
         if body is None:
             return None

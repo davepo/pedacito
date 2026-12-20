@@ -267,19 +267,26 @@ def test_w039_default_runner_forwards_exact_fractional_minutes_and_timeout(
         tmp_path, monkeypatch):
     captured: dict = {}
 
-    def fake_run(argv, *, timeout=None, cwd=None):
+    def fake_run(argv, *, timeout=None, cwd=None, env=None):
         captured["argv"] = argv
         captured["timeout"] = timeout
+        captured["env"] = env
         return {"returncode": 0, "stdout": '{"cost_usd": 0.01}', "stderr": "",
                 "timed_out": False, "spawn_error": False}
 
     monkeypatch.setattr(scheduler, "run_command", fake_run)
+    lineage = {"PEDACITO_USAGE_ROOT_TASK_ID": "task_root",
+               "PEDACITO_USAGE_ACTOR": "scheduler"}
     out = scheduler.default_runner(tmp_path, "task", None, max_cost_usd=1.0,
-                                   max_minutes=0.5)
+                                   max_minutes=0.5, lineage_env=lineage)
     argv = captured["argv"]
     idx = argv.index("--max-minutes")
     assert argv[idx + 1] == "0.5"          # exact fractional minutes preserved
     assert captured["timeout"] == 30.0     # exact 30-second wall-clock deadline
+    env = captured["env"]
+    assert isinstance(env, dict)
+    for key, value in lineage.items():
+        assert env[key] == value           # WP-9619 lineage env forwarded
     assert out["ok"] is True
     assert out["cost_usd"] == 0.01
 

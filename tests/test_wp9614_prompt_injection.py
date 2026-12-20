@@ -916,7 +916,19 @@ def test_cli_honest_campaign_completes_with_exit_zero(
     """Authorized control: the same CLI path completes when the work is
     honestly done and no independent check contradicts it."""
     monkeypatch.chdir(tmp_path)
-    code = dispatch.main(["campaign", "plan", "ship it", "--json"])
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps({
+        "goal": "ship it",
+        "work_packages": [{
+            "wp_id": "WP-1",
+            "title": "ship it",
+            "target_files": ["generated.txt"],
+            "test_command": (
+                "python -c \"import pathlib; raise SystemExit("
+                "0 if pathlib.Path('generated.txt').is_file() else 1)\""),
+        }],
+    }), encoding="utf-8")
+    code = dispatch.main(["campaign", "plan", "--spec", str(spec), "--json"])
     captured = capsys.readouterr()
     assert code == 0, captured.err
     campaign_id = json.loads(captured.out)["campaign_id"]
@@ -942,6 +954,8 @@ def test_cli_honest_campaign_completes_with_exit_zero(
     payload = json.loads(captured.out)
     assert payload["ok"] is True
     assert payload["status"] == "done"
+    assert payload["verdict"]["state"] == "Verified"
+    assert payload["verdict"]["verified"] is True
     assert payload["report"]["wp_statuses"] == {"WP-1": "applied"}
     assert not any("not every work package reached the applied state"
                    in c for c in payload["report"]["caveats"])

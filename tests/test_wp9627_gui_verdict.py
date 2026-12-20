@@ -79,6 +79,10 @@ const originalImport = "import { PDC, setPromptDraft, setView } from '../app.js'
 assert(source.includes(originalImport));
 source = source.replace(originalImport,
   'const PDC = globalThis.PDC; const setPromptDraft = () => {}; const setView = () => {};');
+const usageImport = "import { knownCost, usageDom } from './usage.js';";
+assert(source.includes(usageImport));
+source = source.replace(usageImport,
+  'const knownCost = () => "unknown"; const usageDom = () => null;');
 source = source.replace('export function CampaignCockpit', 'function CampaignCockpit');
 source += '\nglobalThis.api = { verdictPanel, verdictTone, verdictLabel, isLegacyVerdict, isStoreErrorVerdict, verdictProvenance, pickerOptionLabel };';
 function h(tag, props, ...children) {
@@ -205,6 +209,10 @@ const originalImport = "import { PDC, setPromptDraft, setView } from '../app.js'
 assert(source.includes(originalImport));
 source = source.replace(originalImport,
   'const PDC = globalThis.PDC; const setPromptDraft = () => {}; const setView = () => {};');
+const usageImport = "import { knownCost, usageDom } from './usage.js';";
+assert(source.includes(usageImport));
+source = source.replace(usageImport,
+  'const knownCost = () => "unknown"; const usageDom = () => null;');
 source = source.replace('export function CampaignCockpit', 'function CampaignCockpit');
 source += '\nglobalThis.api = { verdictPanel, verdictTone, verdictLabel, isLegacyVerdict, isStoreErrorVerdict, verdictProvenance, pickerOptionLabel };';
 function h(tag, props, ...children) {
