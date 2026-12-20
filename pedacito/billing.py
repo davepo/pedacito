@@ -71,6 +71,31 @@ PRICE_STATUS_KNOWN = "known"
 PRICE_STATUS_EXPLICIT_ZERO = "explicit_zero"
 PRICE_STATUS_UNKNOWN = "unknown"
 
+# WP-9619 shared accounting/receipt projection contract (frozen schemas).
+USAGE_EVIDENCE_SCHEMA = "wp9619.usage-evidence.v1"
+MONEY_EVIDENCE_SCHEMA = "wp9619.money-evidence.v1"
+RECEIPT_CORRECTION_SCHEMA = "wp9619.receipt-correction.v1"
+
+# Usage-evidence component names.
+EVIDENCE_COMPONENTS = (
+    "fresh_input",
+    "cached_input",
+    "cache_write",
+    "output",
+    "reasoning",
+    "provider_total",
+)
+# Usage-evidence provenance labels.
+PROVENANCE_PROVIDER_REPORTED = "provider_reported"
+PROVENANCE_LOCAL_ESTIMATE = "local_estimate"
+PROVENANCE_UNKNOWN = "unknown"
+# Usage-evidence inclusion relationships.
+INCLUSION_SUBSET_OF_PROMPT = "subset_of_prompt"
+INCLUSION_SUBSET_OF_OUTPUT = "subset_of_output"
+INCLUSION_ADDITIVE = "additive"
+INCLUSION_TOTAL = "total"
+INCLUSION_STANDALONE = "standalone"
+
 _FLAT_RATE_MODES = frozenset({"token_plan", "flat_rate_quota", "subscription"})
 _PRICE_KEYS = (
     "price_input_per_mtok",
@@ -254,6 +279,13 @@ class Quote:
     scheduled_task_id: str = ""
     retry_of: str = ""
     attempt_index: int = 1
+    # WP-9619 durable attempt identity (defaults preserve legacy quotes).
+    upstream: str = ""
+    session_id: str = ""
+    parent_task_id: str = ""
+    campaign_id: str = ""
+    actor: str = ""
+    model_version: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -292,6 +324,9 @@ class AttemptCost:
     missing_usage_components: tuple[str, ...] = ()
     prompt_tokens_estimated: bool = False
     completion_tokens_estimated: bool = False
+    # WP-9619 normalized evidence (None keeps legacy AttemptCost semantics).
+    provider_total_tokens: int | None = None
+    usage_evidence: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -2090,6 +2125,13 @@ def quote_attempt(
     proven_input_bound: int | None = None,
     input_token_bound: int | None = None,
     proven_input_tokens: int | None = None,
+    # WP-9619 durable attempt identity (all optional, legacy-compatible).
+    upstream: str = "",
+    session_id: str = "",
+    parent_task_id: str = "",
+    campaign_id: str = "",
+    actor: str = "",
+    model_version: str = "",
 ) -> Quote:
     """Create an immutable per-attempt :class:`Quote` from the complete rendered payload.
 
@@ -2260,6 +2302,12 @@ def quote_attempt(
         scheduled_task_id=str(scheduled_task_id or ""),
         retry_of=str(retry_of or ""),
         attempt_index=int(attempt_index or 1),
+        upstream=str(upstream or ""),
+        session_id=str(session_id or ""),
+        parent_task_id=str(parent_task_id or ""),
+        campaign_id=str(campaign_id or ""),
+        actor=str(actor or ""),
+        model_version=str(model_version or ""),
     )
 
 
@@ -2302,6 +2350,539 @@ def usage_component_field(
             return True, None
         return True, n if n >= 0 else None
     return False, None
+
+
+# ------------------------------------------------- WP-9619 normalized evidence
+
+_USAGE_ALIAS_GROUPS: dict[str, tuple[str, ...]] = {
+    # OpenAI-compatible: prompt_tokens includes cached_tokens (subset);
+    # completion_tokens includes reasoning tokens (subset).
+    "prompt": ("prompt_tokens", "input_tokens"),
+    "completion": ("completion_tokens", "output_tokens"),
+    "cached": (
+        "cached_tokens",
+        "prompt_cache_hit_tokens",
+        "cache_read_input_tokens",
+    ),
+    "cache_write": ("cache_creation_input_tokens", "cache_write_tokens"),
+    "reasoning": ("reasoning_tokens",),
+    "total": ("total_tokens", "totalTokenCount"),
+}
+
+_GEMINI_USAGE_KEYS: dict[str, str] = {
+    "prompt": "promptTokenCount",
+    "completion": "candidatesTokenCount",
+    "cached": "cachedContentTokenCount",
+    "total": "totalTokenCount",
+    "reasoning": "thoughtsTokenCount",
+}
+
+
+def _provider_family(provider: Any, endpoint: Any = "") -> str:
+    """Classify provider semantics for usage normalization (hint only)."""
+    text = f"{provider or ''} {endpoint or ''}".lower()
+    if "anthropic" in text or "claude" in text:
+        return "anthropic"
+    if "gemini" in text or "generativelanguage" in text:
+        return "gemini"
+    return "openai"
+
+
+def _detect_usage_shape(
+    usage: Mapping[str, Any] | None, *, provider: Any = "", endpoint: Any = ""
+) -> str:
+    """Decide normalization semantics from the keys actually present.
+
+    The billing layer receives transport-normalized usage: ``prompt_tokens``
+    style keys always mean the OpenAI-compatible subset shape (cached and
+    cache-write tokens are subsets of prompt), even when the provider label
+    says anthropic/gemini. Native Anthropic/Gemini key sets are only used
+    when no normalized keys are present.
+    """
+    if isinstance(usage, Mapping):
+        if any(k in usage for k in (
+            "prompt_tokens", "completion_tokens", "cached_tokens",
+            "cache_write_tokens",
+        )):
+            return "openai"
+        if any(k in usage for k in (
+            "promptTokenCount", "candidatesTokenCount", "totalTokenCount",
+            "cachedContentTokenCount",
+        )):
+            return "gemini"
+        if any(k in usage for k in (
+            "input_tokens", "output_tokens", "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        )):
+            return "anthropic"
+    return _provider_family(provider, endpoint)
+
+
+def _evidence_field(
+    usage: Mapping[str, Any],
+    keys: tuple[str, ...],
+    *,
+    inclusion: str,
+    nested: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """One component record: nullable value, presence, provenance, validity."""
+    record: dict[str, Any] = {
+        "value": None,
+        "present": False,
+        "valid": False,
+        "provenance": PROVENANCE_UNKNOWN,
+        "unit": "tokens",
+        "inclusion": inclusion,
+        "aliases": list(keys),
+        "conflict": False,
+    }
+    sources: list[Mapping[str, Any]] = []
+    if isinstance(usage, Mapping):
+        sources.append(usage)
+    if isinstance(nested, Mapping):
+        sources.append(nested)
+    values: list[int | None] = []
+    present = False
+    for src in sources:
+        for key in keys:
+            if key not in src:
+                continue
+            present = True
+            _p, val = usage_component_field(src, key)
+            values.append(val)
+    record["present"] = present
+    valid_values = [v for v in values if v is not None]
+    invalid_present = present and len(valid_values) != len(values)
+    distinct = set(valid_values)
+    if present and not invalid_present and len(distinct) <= 1:
+        record["value"] = valid_values[0] if valid_values else None
+        record["valid"] = True
+        record["provenance"] = PROVENANCE_PROVIDER_REPORTED
+    elif len(distinct) > 1:
+        # Conflicting aliases with different valid values: reject the
+        # component rather than silently picking one.
+        record["valid"] = False
+        record["conflict"] = True
+        record["provenance"] = PROVENANCE_UNKNOWN
+    else:
+        # Present but malformed/negative/fractional/nonfinite/None.
+        record["valid"] = False
+        record["provenance"] = PROVENANCE_UNKNOWN
+    return record
+
+
+def normalize_usage_evidence(
+    usage: dict[str, Any] | None,
+    *,
+    provider: Any = "",
+    endpoint: Any = "",
+) -> dict[str, Any]:
+    """Normalize provider usage into WP-9619 field-level evidence.
+
+    Preserves each field's nullable value, presence, provenance, validity,
+    unit and inclusion relationship. Provider-native semantics:
+
+    - cached prompt and reasoning-in-output are subsets of prompt/completion;
+    - Anthropic ``input_tokens`` is additive with separately reported
+      ``cache_read_input_tokens``/``cache_creation_input_tokens``;
+    - Gemini candidate/thought components normalize once (thoughts are a
+      subset of candidates; cached content a subset of prompt);
+    - a total-only response establishes a total, never its components;
+    - impossible overlaps, conflicting aliases, malformed, negative,
+      fractional and nonfinite counts are rejected; explicit zero is valid.
+    """
+    usage = usage if isinstance(usage, dict) else {}
+    family = _detect_usage_shape(
+        usage, provider=provider, endpoint=endpoint)
+    components: dict[str, dict[str, Any]] = {}
+
+    if family == "gemini":
+        prompt_rec = _evidence_field(
+            usage, (_GEMINI_USAGE_KEYS["prompt"],),
+            inclusion=INCLUSION_STANDALONE)
+        completion_rec = _evidence_field(
+            usage, (_GEMINI_USAGE_KEYS["completion"],),
+            inclusion=INCLUSION_STANDALONE)
+        cached_rec = _evidence_field(
+            usage, (_GEMINI_USAGE_KEYS["cached"],),
+            inclusion=INCLUSION_SUBSET_OF_PROMPT)
+        reasoning_rec = _evidence_field(
+            usage, (_GEMINI_USAGE_KEYS["reasoning"],),
+            inclusion=INCLUSION_SUBSET_OF_OUTPUT)
+        total_rec = _evidence_field(
+            usage, (_GEMINI_USAGE_KEYS["total"],), inclusion=INCLUSION_TOTAL)
+        write_rec = {
+            "value": None, "present": False, "valid": False,
+            "provenance": PROVENANCE_UNKNOWN, "unit": "tokens",
+            "inclusion": INCLUSION_ADDITIVE,
+            "aliases": ["cache_write_tokens"], "conflict": False,
+        }
+    elif family == "anthropic":
+        prompt_rec = _evidence_field(
+            usage, ("input_tokens",), inclusion=INCLUSION_STANDALONE)
+        completion_rec = _evidence_field(
+            usage, ("output_tokens", "completion_tokens"),
+            inclusion=INCLUSION_STANDALONE)
+        cached_rec = _evidence_field(
+            usage, ("cache_read_input_tokens",),
+            inclusion=INCLUSION_ADDITIVE)
+        write_rec = _evidence_field(
+            usage, ("cache_creation_input_tokens",),
+            inclusion=INCLUSION_ADDITIVE)
+        total_rec = _evidence_field(usage, (), inclusion=INCLUSION_TOTAL)
+        reasoning_rec = _evidence_field(
+            usage, ("reasoning_tokens",), inclusion=INCLUSION_SUBSET_OF_OUTPUT)
+    else:
+        prompt_rec = _evidence_field(
+            usage, _USAGE_ALIAS_GROUPS["prompt"],
+            inclusion=INCLUSION_STANDALONE)
+        completion_rec = _evidence_field(
+            usage, _USAGE_ALIAS_GROUPS["completion"],
+            inclusion=INCLUSION_STANDALONE)
+        _nested_details = usage.get("prompt_tokens_details")
+        cached_rec = _evidence_field(
+            usage, _USAGE_ALIAS_GROUPS["cached"],
+            inclusion=INCLUSION_SUBSET_OF_PROMPT,
+            nested=_nested_details if isinstance(_nested_details, dict) else None)
+        write_rec = _evidence_field(
+            usage, _USAGE_ALIAS_GROUPS["cache_write"],
+            inclusion=INCLUSION_SUBSET_OF_PROMPT,
+            nested=_nested_details if isinstance(_nested_details, dict) else None)
+        total_rec = _evidence_field(
+            usage, _USAGE_ALIAS_GROUPS["total"], inclusion=INCLUSION_TOTAL)
+        details = usage.get("completion_tokens_details")
+        reasoning_rec = _evidence_field(
+            usage, _USAGE_ALIAS_GROUPS["reasoning"],
+            inclusion=INCLUSION_SUBSET_OF_OUTPUT,
+            nested=details if isinstance(details, dict) else None)
+
+    components["fresh_input"] = prompt_rec if family == "anthropic" else {
+        **prompt_rec, "inclusion": INCLUSION_STANDALONE}
+    components["cached_input"] = cached_rec
+    components["cache_write"] = write_rec
+    components["output"] = completion_rec
+    components["reasoning"] = reasoning_rec
+    if family == "gemini":
+        # Gemini candidate/thought components normalize once with the same
+        # additive semantics as the accepted transport normalization:
+        # completion = candidatesTokenCount + thoughtsTokenCount, with
+        # thoughts recorded as reasoning. Never double-counted afterwards.
+        components["reasoning"]["inclusion"] = INCLUSION_ADDITIVE
+    components["provider_total"] = total_rec
+
+    # Resolve fresh input for subset-style providers: prompt includes cached
+    # and cache-write tokens, so fresh = prompt - cached - write when all
+    # three are valid; otherwise fresh input stays unknown (never derived
+    # from a total).
+    checks: dict[str, Any] = {
+        "impossible_overlap": False,
+        "total_consistent": None,
+        "conflicting_aliases": [],
+        "rejected_components": [],
+        "cache_write_unreported": False,
+    }
+    prompt_val = prompt_rec["value"] if prompt_rec["valid"] else None
+    if family == "anthropic":
+        # Anthropic input_tokens excludes cache fields: additive.
+        fresh_val = prompt_val
+    else:
+        cached_val = cached_rec["value"] if cached_rec["valid"] else None
+        write_val = write_rec["value"] if write_rec["valid"] else None
+        if prompt_val is not None:
+            if cached_val is not None:
+                # Cached prompt is a subset; unreported cache writes count
+                # as zero for arithmetic (conservative fresh upper bound)
+                # while the evidence records the gap.
+                write_use = write_val if write_val is not None else 0
+                sub = cached_val + write_use
+                if sub > prompt_val:
+                    checks["impossible_overlap"] = True
+                    fresh_val = None
+                else:
+                    fresh_val = prompt_val - sub
+                if write_val is None:
+                    checks["cache_write_unreported"] = True
+            else:
+                # The cached subset is missing: fresh input stays unknown.
+                fresh_val = None
+        else:
+            fresh_val = None
+    components["fresh_input"]["value"] = fresh_val
+    if fresh_val is None and prompt_rec["present"] and prompt_rec["valid"]:
+        components["fresh_input"]["provenance"] = PROVENANCE_UNKNOWN
+        components["fresh_input"]["valid"] = False
+
+    # Gemini: fold thoughts into the output component exactly once
+    # (additive, matching the transport contract) before overlap checks.
+    out_val = completion_rec["value"] if completion_rec["valid"] else None
+    if family == "gemini" and out_val is not None:
+        thought_val = reasoning_rec["value"] if reasoning_rec["valid"] else None
+        components["output"]["value"] = out_val + (thought_val or 0)
+        out_val = components["output"]["value"]
+
+    # Reasoning must be a subset of output when both are valid (subset-style
+    # providers only; Gemini thoughts are additive and already folded in).
+    reason_val = reasoning_rec["value"] if reasoning_rec["valid"] else None
+    if (family != "gemini" and out_val is not None
+            and reason_val is not None and reason_val > out_val):
+        checks["impossible_overlap"] = True
+        components["reasoning"]["valid"] = False
+        components["reasoning"]["value"] = None
+        checks["rejected_components"].append("reasoning")
+
+    # Total consistency: a reported total is checked against components but
+    # never used to derive them.
+    total_val = total_rec["value"] if total_rec["valid"] else None
+    if total_val is not None and family == "anthropic":
+        parts = [prompt_val, cached_rec["value"] if cached_rec["valid"] else None,
+                 write_rec["value"] if write_rec["valid"] else None, out_val]
+        if all(p is not None for p in parts):
+            checks["total_consistent"] = total_val == sum(parts)  # type: ignore[arg-type]
+    elif total_val is not None and prompt_val is not None and out_val is not None:
+        checks["total_consistent"] = total_val == prompt_val + out_val
+    if total_val is not None and (prompt_val is None or out_val is None):
+        # Total-only usage establishes the total, never its components.
+        checks["total_only"] = True
+    else:
+        checks["total_only"] = False
+
+    for name, rec in components.items():
+        if rec.get("conflict"):
+            checks["conflicting_aliases"].append(name)
+        if rec["present"] and not rec["valid"] and name not in checks["rejected_components"]:
+            checks["rejected_components"].append(name)
+
+    reported = [
+        name for name, rec in components.items()
+        if rec["valid"] and rec["value"] is not None
+    ]
+    status = "complete"
+    if not reported:
+        status = "missing"
+    elif len(reported) < len(components) and any(
+        rec["present"] for rec in components.values()
+    ):
+        status = "partial"
+    return {
+        "schema": USAGE_EVIDENCE_SCHEMA,
+        "provider_family": family,
+        "components": components,
+        "checks": checks,
+        "status": status,
+        "reported_components": reported,
+    }
+
+
+class UsageStreamTracker:
+    """Cumulative snapshots vs deltas vs duplicate finals vs provisional.
+
+    Provisional stream observations are never settled as confirmed: only a
+    final observation (or the last cumulative snapshot when no final ever
+    arrives, explicitly marked unconfirmed) can produce a settled view.
+    """
+
+    def __init__(self, *, provider: Any = "", endpoint: Any = "") -> None:
+        self._provider = provider
+        self._endpoint = endpoint
+        self.observations: list[dict[str, Any]] = []
+        self._last_snapshot: dict[str, Any] | None = None
+        self._delta_sum: dict[str, Any] | None = None
+        self._final: dict[str, Any] | None = None
+        self._final_fingerprints: set[str] = set()
+        self.duplicate_finals = 0
+        self.provisional_observations = 0
+
+    @staticmethod
+    def _fingerprint(usage: dict[str, Any]) -> str:
+        return hashlib.sha256(
+            json.dumps(usage, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+
+    def observe(
+        self,
+        usage: dict[str, Any] | None,
+        *,
+        provisional: bool = False,
+        final: bool = False,
+        delta: bool = False,
+    ) -> dict[str, Any]:
+        usage = usage if isinstance(usage, dict) else {}
+        evidence = normalize_usage_evidence(
+            usage, provider=self._provider, endpoint=self._endpoint)
+        rec: dict[str, Any] = {
+            "usage": dict(usage),
+            "evidence_status": evidence["status"],
+            "provisional": bool(provisional),
+            "final": bool(final),
+            "delta": bool(delta),
+            "fingerprint": self._fingerprint(usage),
+        }
+        self.observations.append(rec)
+        if provisional:
+            self.provisional_observations += 1
+            return rec
+        if final:
+            if rec["fingerprint"] in self._final_fingerprints:
+                self.duplicate_finals += 1
+                rec["duplicate"] = True
+                return rec
+            self._final_fingerprints.add(rec["fingerprint"])
+            self._final = rec
+            return rec
+        if delta:
+            if self._delta_sum is None:
+                self._delta_sum = {"prompt": 0, "completion": 0}
+            _pp, pv = usage_component_field(
+                usage, "prompt_tokens", "input_tokens", "promptTokenCount")
+            _cp, cv = usage_component_field(
+                usage, "completion_tokens", "output_tokens",
+                "candidatesTokenCount")
+            self._delta_sum["prompt"] += int(pv or 0)
+            self._delta_sum["completion"] += int(cv or 0)
+            return rec
+        self._last_snapshot = rec
+        return rec
+
+    def settled_view(self) -> dict[str, Any]:
+        """Return the confirmed settled view, or an explicitly unconfirmed one.
+
+        ``settled`` is True only when a non-provisional final observation or
+        a cumulative snapshot confirmed the totals. Provisional-only streams
+        remain unsettled and must never be booked as confirmed.
+        """
+        if self._final is not None:
+            return {
+                "settled": True,
+                "basis": "final_observation",
+                "usage": dict(self._final["usage"]),
+                "evidence": normalize_usage_evidence(
+                    self._final["usage"],
+                    provider=self._provider, endpoint=self._endpoint),
+                "duplicate_finals": self.duplicate_finals,
+                "provisional_observations": self.provisional_observations,
+            }
+        if self._delta_sum is not None:
+            return {
+                "settled": False,
+                "basis": "delta_sum_unconfirmed",
+                "usage": {
+                    "prompt_tokens": self._delta_sum["prompt"],
+                    "completion_tokens": self._delta_sum["completion"],
+                },
+                "evidence": normalize_usage_evidence(
+                    {"prompt_tokens": self._delta_sum["prompt"],
+                     "completion_tokens": self._delta_sum["completion"]},
+                    provider=self._provider, endpoint=self._endpoint),
+                "duplicate_finals": self.duplicate_finals,
+                "provisional_observations": self.provisional_observations,
+            }
+        if self._last_snapshot is not None:
+            return {
+                "settled": True,
+                "basis": "last_cumulative_snapshot",
+                "usage": dict(self._last_snapshot["usage"]),
+                "evidence": normalize_usage_evidence(
+                    self._last_snapshot["usage"],
+                    provider=self._provider, endpoint=self._endpoint),
+                "duplicate_finals": self.duplicate_finals,
+                "provisional_observations": self.provisional_observations,
+            }
+        return {
+            "settled": False,
+            "basis": "no_observations",
+            "usage": {},
+            "evidence": normalize_usage_evidence(
+                {}, provider=self._provider, endpoint=self._endpoint),
+            "duplicate_finals": 0,
+            "provisional_observations": self.provisional_observations,
+        }
+
+
+def _decimal_str(value: Any, places: int = 9) -> str | None:
+    """Canonical decimal string at declared precision, or None when unknown."""
+    if value is None:
+        return None
+    try:
+        d = _dec(value)
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if not d.is_finite():
+        return None
+    return str(d.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP))
+
+
+def _money_evidence(
+    q: dict[str, Any], cost: AttemptCost, entry: dict[str, Any]
+) -> dict[str, Any]:
+    """Persist dated effective rates, quantities, prices and arithmetic (WP-9619).
+
+    Amounts are classified distinctly: provider-reported, calculated from
+    reported usage at dated rates, usage-estimated, pending, or (only via
+    statement comparison) invoice-matched. Missing prices remain unknown;
+    nothing here derives rule counters from floats or formatted labels.
+    """
+    def _price(key: str) -> str | None:
+        return _decimal_str(q.get(key), places=6)
+
+    quantities = {
+        "fresh_input_tokens": int(cost.fresh_input_tokens or 0),
+        "cached_tokens": int(cost.cached_tokens or 0),
+        "cache_write_tokens": int(cost.cache_write_tokens or 0),
+        "output_tokens": int(cost.completion_tokens or 0),
+        "reasoning_tokens": int(cost.reasoning_tokens or 0),
+        "provider_total_tokens": cost.provider_total_tokens,
+    }
+    prices = {
+        "input_per_mtok": _price("input_per_mtok"),
+        "output_per_mtok": _price("output_per_mtok"),
+        "cached_per_mtok": _price("cached_per_mtok"),
+        "cache_write_per_mtok": _price("cache_write_per_mtok"),
+        "provider_tool_usd": _decimal_str(q.get("provider_tool_usd"), places=9),
+        "cache_storage_usd": _decimal_str(q.get("cache_storage_usd"), places=9),
+    }
+    if cost.usage_reported and cost.actual_usd is not None:
+        amount_source = "calculated_from_reported_usage"
+    elif cost.is_estimated:
+        amount_source = "usage_estimated"
+    else:
+        amount_source = "pending"
+    arithmetic = {
+        "formula": (
+            "fresh*input_per_mtok/1e6 + cached*cached_per_mtok/1e6 + "
+            "write*cache_write_per_mtok/1e6 + output*output_per_mtok/1e6 + "
+            "provider_tools + storage"
+        ),
+        "components_usd": {
+            "input_cost_usd": _decimal_str(cost.input_cost_usd),
+            "output_cost_usd": _decimal_str(cost.output_cost_usd),
+            "cached_cost_usd": _decimal_str(cost.cached_cost_usd),
+            "cache_write_cost_usd": _decimal_str(cost.cache_write_cost_usd),
+            "reasoning_cost_usd": _decimal_str(cost.reasoning_cost_usd),
+            "provider_tool_usd": _decimal_str(cost.provider_tool_usd),
+        },
+        "total_usd": _decimal_str(entry.get("actual_usd")),
+        "total_micro_usd": entry.get("actual_micro_usd"),
+        "reasoning_informational": True,
+    }
+    return {
+        "schema": MONEY_EVIDENCE_SCHEMA,
+        "currency": str(q.get("currency") or "USD"),
+        "rate_version": str(q.get("rate_version") or RATE_VERSION),
+        "context_tier": str(q.get("context_tier") or "standard"),
+        "rates_effective_at": q.get("quoted_at"),
+        "prices": prices,
+        "quantities": quantities,
+        "arithmetic": arithmetic,
+        "amount_source": amount_source,
+        "usage_evidence": cost.usage_evidence,
+        "storage": {
+            "bound_usd": _decimal_str(q.get("cache_storage_usd"), places=9),
+            "evidenced": bool(q.get("cache_storage_usd")),
+        },
+        "tools": {
+            "provider_tool_usd": _decimal_str(q.get("provider_tool_usd"), places=9),
+        },
+    }
 
 
 def _usage_int(usage: dict[str, Any], *keys: str) -> int:
@@ -2382,32 +2963,45 @@ def compute_actual_cost(
     pt_estimated = pt_reported is None
     ct_estimated = ct_reported is None
 
-    details = usage.get("completion_tokens_details")
-    reasoning = 0
-    if isinstance(details, dict):
-        _r_present, _r_val = usage_component_field(
-            details, "reasoning_tokens"
-        )
-        if _r_val is not None:
-            reasoning = _r_val
-    if not reasoning:
-        _r_present, _r_val = usage_component_field(
-            usage, "reasoning_tokens"
-        )
-        if _r_val is not None:
-            reasoning = _r_val
-    cached = _usage_int(
-        usage, "cached_tokens", "prompt_cache_hit_tokens", "cache_read_input_tokens"
-    )
-    if not cached and isinstance(timings, dict):
+    # WP-9619: normalized field-level evidence with presence/provenance/
+    # validity/inclusion. Explicit zeros stay exact; malformed/negative/
+    # fractional/nonfinite values and conflicting aliases are rejected (the
+    # numeric fallback below preserves legacy zero-collapse behavior only
+    # for arithmetic, while the evidence records the truth).
+    evidence = normalize_usage_evidence(
+        usage, provider=quote.provider, endpoint=quote.endpoint)
+    comps = evidence["components"]
+
+    def _ev_val(name: str) -> int | None:
+        rec = comps.get(name) or {}
+        return rec.get("value") if rec.get("valid") else None
+
+    reasoning = _ev_val("reasoning") or 0
+    cached = _ev_val("cached_input")
+    written = _ev_val("cache_write")
+    if cached is None and isinstance(timings, dict):
         try:
-            cached = max(0, int(timings.get("cache_n") or 0))
+            n = max(0, int(timings.get("cache_n") or 0))
         except (TypeError, ValueError):
-            cached = 0
-    written = _usage_int(
-        usage, "cache_creation_input_tokens", "cache_write_tokens"
-    )
-    fresh = max(0, pt - cached - written)
+            n = 0
+        if n > 0:
+            cached = n
+            comps["cached_input"] = {
+                **comps["cached_input"],
+                "value": n,
+                "valid": True,
+                "provenance": PROVENANCE_LOCAL_ESTIMATE,
+            }
+    if cached is None:
+        cached = 0
+    if written is None:
+        written = 0
+    fresh_ev = _ev_val("fresh_input")
+    if fresh_ev is not None:
+        fresh = max(0, fresh_ev)
+    else:
+        fresh = max(0, pt - cached - written)
+    provider_total = _ev_val("provider_total")
 
     if quote.billing_mode != BILLING_METERED_API:
         return AttemptCost(
@@ -2431,6 +3025,8 @@ def compute_actual_cost(
             missing_usage_components=tuple(missing_components),
             prompt_tokens_estimated=pt_estimated,
             completion_tokens_estimated=ct_estimated,
+            provider_total_tokens=provider_total,
+            usage_evidence=evidence,
         )
 
     if (
@@ -2459,6 +3055,8 @@ def compute_actual_cost(
             missing_usage_components=tuple(missing_components),
             prompt_tokens_estimated=pt_estimated,
             completion_tokens_estimated=ct_estimated,
+            provider_total_tokens=provider_total,
+            usage_evidence=evidence,
         )
 
     p_in = to_decimal(quote.input_per_mtok) or Decimal("0")
@@ -2516,6 +3114,8 @@ def compute_actual_cost(
             missing_usage_components=tuple(missing_components),
             prompt_tokens_estimated=pt_estimated,
             completion_tokens_estimated=ct_estimated,
+            provider_total_tokens=provider_total,
+            usage_evidence=evidence,
             **cost_fields,
         )
 
@@ -2541,6 +3141,8 @@ def compute_actual_cost(
         missing_usage_components=tuple(missing_components),
         prompt_tokens_estimated=pt_estimated,
         completion_tokens_estimated=ct_estimated,
+        provider_total_tokens=provider_total,
+        usage_evidence=evidence,
         **cost_fields,
     )
 
@@ -3024,6 +3626,8 @@ class BillingLedger:
             "poison_reason": "",
             "created_at": now,
             "updated_at": now,
+            "revision": 0,
+            "adjustments": [],
             "active_reservations": {},
             "entries": [],
         }
@@ -3122,8 +3726,11 @@ class BillingLedger:
                 state.setdefault("max_reservation_usd", MAX_LIABILITY_RESERVATION_USD)
                 state.setdefault("daily_limit_usd", 0.0)
                 state.setdefault("project_limits_usd", {})
+                state.setdefault("adjustments", [])
+                state.setdefault("revision", 0)
                 yield state
                 if mutate or created:
+                    state["revision"] = int(state.get("revision") or 0) + 1
                     state["updated_at"] = self._now(None)
                     _atomic_write_json(self.ledger_path, state)
 
@@ -3384,6 +3991,7 @@ class BillingLedger:
             self._check_state_strict(state, now=self._now(now))
 
     def _entry_context(self, state: dict[str, Any], res: dict[str, Any], q: dict[str, Any]) -> dict[str, Any]:
+        dispatched_at = res.get("dispatched_at")
         return {
             "root_task_id": res.get("root_task_id") or state["root_task_id"],
             "child_id": str(res.get("child_id") or ""),
@@ -3406,6 +4014,17 @@ class BillingLedger:
             "context_tier": str(q.get("context_tier") or "standard"),
             "count_confidence": str(q.get("count_confidence") or COUNT_ADVISORY_ESTIMATE),
             "unknown_components": list(q.get("unknown_components") or []),
+            # WP-9619 durable attempt identity + dispatch/effective times.
+            "upstream": str(q.get("upstream") or res.get("upstream") or ""),
+            "session_id": str(q.get("session_id") or res.get("session_id") or ""),
+            "parent_task_id": str(
+                q.get("parent_task_id") or res.get("parent_task_id") or ""),
+            "campaign_id": str(q.get("campaign_id") or res.get("campaign_id") or ""),
+            "actor": str(q.get("actor") or res.get("actor") or ""),
+            "model_version": str(q.get("model_version") or res.get("model_version") or ""),
+            "dispatched": bool(res.get("dispatched")),
+            "dispatched_at": float(dispatched_at) if dispatched_at is not None else None,
+            "received_at": None,
         }
 
     def reserve(self, quote: Quote, *, now: float | None = None) -> str:
@@ -3593,17 +4212,39 @@ class BillingLedger:
                     "wire_posts": 0,
                     "quote": quote.to_dict(),
                 }
+                # WP-9619: persist the assembled request's exact input bound
+                # so rule counters can expose it separately from cumulative
+                # session tokens (never derived from floats/labels).
+                state["last_quote_summary"] = {
+                    "attempt_id": quote.attempt_id,
+                    "request_id": quote.request_id,
+                    "reservation_id": res_id,
+                    "model": quote.model,
+                    "provider": quote.provider,
+                    "context_tier": quote.context_tier,
+                    "bound_input_tokens": int(quote.bound_input_tokens or 0),
+                    "estimated_input_tokens": int(quote.estimated_input_tokens or 0),
+                    "bound_output_tokens": int(quote.bound_output_tokens or 0),
+                    "count_confidence": quote.count_confidence,
+                    "unknown_components": list(quote.unknown_components),
+                    "quoted_at": quote.quoted_at,
+                }
                 return res_id
         # Raise only AFTER the locked state has been atomically persisted.
         assert refusal is not None
         raise StrictBudgetRefusal(refusal[1], reason_code=refusal[0])
 
     def mark_dispatched(self, reservation_id: str, *, now: float | None = None) -> None:
-        """Persist that request bytes are leaving the process."""
+        """Persist that request bytes are leaving the process.
+
+        Every real dispatch is recorded regardless of outcome; pre-dispatch
+        refusals never reach this point and stay excluded from coverage.
+        """
         with self._locked_state(mutate=True) as state:
             res = state["active_reservations"].get(str(reservation_id))
             if isinstance(res, dict):
                 res["state"] = "dispatched"
+                res["dispatched"] = True
                 res["dispatched_at"] = self._now(now)
 
     def record_wire_post(self, reservation_id: str) -> int:
@@ -3803,6 +4444,185 @@ class BillingLedger:
                     return True
             return False
 
+    def ledger_revision(self) -> int:
+        """Monotonic persisted revision of this ledger's effective state."""
+        with self._locked_state(mutate=False) as state:
+            return int(state.get("revision") or 0)
+
+    def apply_receipt_correction(
+        self, correction: dict[str, Any], *, now: float | None = None
+    ) -> dict[str, Any]:
+        """Apply a versioned receipt correction under the file lock (WP-9619).
+
+        ``correction`` carries a stable ``source_id``, ``sequence``,
+        ``version`` and a content fingerprint computed over its payload.
+        Immutable adjustment records are appended and the effective attempt
+        view is replaced atomically:
+
+        - duplicate (source, sequence, fingerprint) updates are no-ops;
+        - stale (older sequence/version from the same source) updates are
+          rejected;
+        - conflicting updates (different content for the same target from a
+          different source) are flagged and rejected, retaining the
+          unresolved liability until valid reconciliation;
+        - a covered hold is never summed with its charge: the reservation
+          bound stays a record while totals count only the effective amount.
+        """
+        if not isinstance(correction, dict):
+            raise BillingError("correction must be a dict")
+        source_id = str(correction.get("source_id") or "").strip()
+        if not source_id:
+            raise BillingError("correction requires a stable source_id")
+        try:
+            sequence = int(correction.get("sequence") or 0)
+            version = int(correction.get("version") or 0)
+        except (TypeError, ValueError):
+            raise BillingError("correction sequence/version must be integers")
+        payload = {
+            k: v for k, v in correction.items()
+            if k not in ("source_id", "sequence", "version", "received_at")
+        }
+        fingerprint = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        ts = self._now(now)
+        rid = str(correction.get("reservation_id") or "")
+        eid = str(correction.get("entry_id") or "")
+        with self._locked_state(mutate=True) as state:
+            adjustments = state.setdefault("adjustments", [])
+            max_version = 0
+            for adj in adjustments:
+                if not isinstance(adj, dict) or adj.get("source_id") != source_id:
+                    continue
+                adj_seq = int(adj.get("sequence") or 0)
+                max_version = max(max_version, int(adj.get("version") or 0))
+                if adj_seq == sequence:
+                    if adj.get("fingerprint") != fingerprint:
+                        return {
+                            "status": "conflict",
+                            "applied": False,
+                            "reason": "same source/sequence with a different "
+                                      "content fingerprint",
+                        }
+                    return {
+                        "status": "duplicate",
+                        "applied": False,
+                        "adjustment_id": str(adj.get("adjustment_id") or ""),
+                    }
+            if max_version and version < max_version:
+                return {
+                    "status": "stale",
+                    "applied": False,
+                    "reason": f"version {version} older than applied version "
+                              f"{max_version} for source {source_id}",
+                    "latest_version": max_version,
+                }
+            target: dict[str, Any] | None = None
+            for ent in state.get("entries") or []:
+                if not isinstance(ent, dict):
+                    continue
+                if eid and ent.get("entry_id") == eid:
+                    target = ent
+                    break
+                if (
+                    rid
+                    and ent.get("reservation_id") == rid
+                    and ent.get("status") in ("settled", "ambiguous_retained")
+                ):
+                    target = ent
+                    break
+            if target is None:
+                return {"status": "unknown_target", "applied": False}
+            target_eid = str(target.get("entry_id") or "")
+            for adj in adjustments:
+                if (
+                    isinstance(adj, dict)
+                    and adj.get("target_entry_id") == target_eid
+                    and adj.get("source_id") != source_id
+                ):
+                    return {
+                        "status": "conflict",
+                        "applied": False,
+                        "reason": "a conflicting correction is already applied "
+                                  "to this attempt; unresolved liability retained",
+                        "conflicting_source": str(adj.get("source_id") or ""),
+                    }
+            # Compute the new effective amount (exact micro-USD when given).
+            new_d: Decimal | None = None
+            if correction.get("actual_micro_usd") is not None:
+                try:
+                    micro = int(correction.get("actual_micro_usd"))
+                except (TypeError, ValueError):
+                    raise BillingError("actual_micro_usd must be an integer")
+                if micro < 0:
+                    raise BillingError("actual_micro_usd must not be negative")
+                new_d = _round_nano_usd(Decimal(micro) * MICRO_USD)
+            elif correction.get("actual_usd") is not None:
+                new_d = _round_nano_usd(
+                    max(Decimal("0"), _dec(correction.get("actual_usd"))))
+            else:
+                raise BillingError(
+                    "correction requires actual_usd or actual_micro_usd")
+            before = {
+                "actual_usd": target.get("actual_usd"),
+                "actual_micro_usd": target.get("actual_micro_usd"),
+                "status": target.get("status"),
+                "retained_liability_usd": target.get("retained_liability_usd"),
+                "retained_liability_micro_usd":
+                    target.get("retained_liability_micro_usd"),
+                "usage_reported": target.get("usage_reported"),
+            }
+            # Replace the effective view atomically. Never sum the hold with
+            # the covered charge: reserved_usd stays a historical record and
+            # totals count only the effective settled amount.
+            target["actual_usd"] = float(new_d)
+            target["actual_micro_usd"] = usd_to_micro(new_d, rounding="half_up") or 0
+            if target.get("status") == "ambiguous_retained":
+                target["status"] = "settled"
+            target["retained_liability_usd"] = 0.0
+            target["retained_liability_micro_usd"] = 0
+            target["usage_reported"] = True
+            target["is_estimated"] = False
+            target["usage_count_confidence"] = COUNT_EXACT
+            target["corrected_at"] = ts
+            sources = list(target.get("correction_sources") or [])
+            sources.append(source_id)
+            target["correction_sources"] = sources
+            if correction.get("note"):
+                target["reason"] = str(correction.get("note"))
+            adjustment = {
+                "adjustment_id": f"adj_{uuid.uuid4().hex[:16]}",
+                "schema": RECEIPT_CORRECTION_SCHEMA,
+                "source_id": source_id,
+                "sequence": sequence,
+                "version": version,
+                "fingerprint": fingerprint,
+                "target_entry_id": target_eid,
+                "reservation_id": str(target.get("reservation_id") or ""),
+                "occurred_at": correction.get("occurred_at"),
+                "received_at": ts,
+                "before": before,
+                "after": {
+                    "actual_usd": target["actual_usd"],
+                    "actual_micro_usd": target["actual_micro_usd"],
+                    "status": target["status"],
+                    "retained_liability_usd": 0.0,
+                    "retained_liability_micro_usd": 0,
+                    "usage_reported": True,
+                },
+                "payload": payload,
+            }
+            adjustments.append(adjustment)
+            # A corrected entry resolves its liability; unrelated poisoned
+            # state is never cleared by resolving one receipt.
+            return {
+                "status": "applied",
+                "applied": True,
+                "adjustment_id": adjustment["adjustment_id"],
+                "target_entry_id": target_eid,
+                "revision": int(state.get("revision") or 0) + 1,
+            }
+
     def settle(
         self,
         reservation_id: str,
@@ -3918,6 +4738,9 @@ class BillingLedger:
                         **ctx,
                     }
                     entry["price_status"] = cost.price_status
+                    entry["effective_at"] = ts
+                    entry["received_at"] = ts
+                    entry["money_evidence"] = _money_evidence(q, cost, entry)
                     state["entries"].append(entry)
                     state["poisoned"] = True
                     if partial_usage:
@@ -4016,6 +4839,10 @@ class BillingLedger:
                     # Cost-mode specific status fields from AttemptCost override.
                     entry["billing_mode"] = cost.billing_mode
                     entry["price_status"] = cost.price_status
+                    # WP-9619: effective/received times + exact money evidence.
+                    entry["effective_at"] = ts
+                    entry["received_at"] = ts
+                    entry["money_evidence"] = _money_evidence(q, cost, entry)
                     state["entries"].append(entry)
                     return entry
         # Raise only AFTER the locked state has been atomically persisted.
@@ -4843,14 +5670,18 @@ __all__ = [
     "COUNT_UPPER_BOUND",
     "MAX_LIABILITY_RESERVATION_USD",
     "MICRO_USD",
+    "MONEY_EVIDENCE_SCHEMA",
     "PRICE_STATUS_EXPLICIT_ZERO",
     "PRICE_STATUS_KNOWN",
     "PRICE_STATUS_UNKNOWN",
     "Quote",
     "RATE_VERSION",
+    "RECEIPT_CORRECTION_SCHEMA",
     "ResolvedRates",
     "SCHEMA_VERSION",
     "StrictBudgetRefusal",
+    "USAGE_EVIDENCE_SCHEMA",
+    "UsageStreamTracker",
     "aggregate_ledgers",
     "bind_ledger",
     "compute_actual_cost",
@@ -4861,6 +5692,7 @@ __all__ = [
     "estimate_payload_tokens",
     "export_receipt",
     "micro_to_usd",
+    "normalize_usage_evidence",
     "outside_control_summary",
     "quote_attempt",
     "reconcile_receipts",

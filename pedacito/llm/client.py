@@ -323,6 +323,7 @@ class LLMClient(
         self.stats = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
                       "total_tokens": 0, "reasoning_tokens": 0,
                       "cached_tokens": 0, "cache_write_tokens": 0,
+                      "provider_total_tokens": 0,
                       "seconds": 0.0, "cost": 0.0, "by_site": {},
                       "usage_complete_calls": 0, "usage_partial_calls": 0,
                       "usage_missing_calls": 0,
@@ -3518,6 +3519,10 @@ class LLMClient(
             self.stats["reasoning_tokens"] += reasoning
             self.stats["cached_tokens"] += cached
             self.stats["cache_write_tokens"] += written
+            # WP-9619: provider-reported totals stay distinct from derived
+            # component sums; a total-only response never fills components.
+            self.stats["provider_total_tokens"] += (
+                int(getattr(attempt_cost, "provider_total_tokens", 0) or 0))
             self.stats["seconds"] += seconds
             self.stats["cost"] += cost
             if usage_status == "complete":
@@ -3590,6 +3595,13 @@ class LLMClient(
                   "missing_usage_components": missing_usage_components,
                   "prompt_tokens_estimated": prompt_tokens_estimated,
                   "completion_tokens_estimated": completion_tokens_estimated,
+                  # WP-9619 evidence tracing: provider totals and the
+                  # normalized-evidence status stay visible on every record.
+                  "provider_total_tokens": (
+                      getattr(attempt_cost, "provider_total_tokens", None)),
+                  "usage_evidence_status": (
+                      (getattr(attempt_cost, "usage_evidence", None) or {})
+                      .get("status", "")),
                   "root_task_id": quote.root_task_id,
                   "child_id": quote.child_id,
                   "attempt_id": quote.attempt_id,
