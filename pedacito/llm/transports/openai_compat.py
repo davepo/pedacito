@@ -104,6 +104,7 @@ class _OpenAICompatMixin:
         # then let the cache-first ladder choose effort/tier/thinking. Any
         # failure falls back to the existing behavior unchanged.
         cost_decision = None
+        from ... import model_policy as _mp
         try:
             prompt_est = estimate_messages(messages, self.estimate_tokens)
             cliff_result = self.context_manager.maybe_context_cliff_compact(
@@ -116,11 +117,18 @@ class _OpenAICompatMixin:
                 prompt_tokens=prompt_est,
                 is_reasoning_turn=not bool(
                     getattr(self.cfg, "disable_thinking", False)),
-                cache_status=self.cache_ttl_status())
+                cache_status=self.cache_ttl_status(),
+                spent_usd=float(getattr(self, "stats", {}).get("cost", 0.0)
+                                or 0.0))
             self.last_cost_route = cost_decision
             if cost_decision.disable_thinking is not None \
                     and disable_thinking is None:
                 disable_thinking = cost_decision.disable_thinking
+        except _mp.ModelPolicyError:
+            # WP-9618 Repair 1: a policy denial is a dispatch decision, not a
+            # routing hiccup -- it must reach the caller and stop the request
+            # BEFORE any HTTP dispatch, never fall back to an unrouted call.
+            raise
         except Exception:
             cost_decision = None
         # Native provider transports: OpenAI /v1/responses, Anthropic

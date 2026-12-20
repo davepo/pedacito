@@ -305,9 +305,16 @@ def _cmd_models_show(args) -> int:
             store = mp._cfg_store(cfg, None)
             card = (store.card_for(res.route.endpoint, res.route.model)
                     if store is not None and res.route is not None else None)
+            # WP-9618 Repair 1: pass the route's bound price/model versions so
+            # a stale card mismatch reports stale instead of a populated
+            # recommendation built on superseded evidence.
             rec = mp.recommend_settings(
                 card, "implementation",
-                mode=decision.mode if decision else "balanced")
+                mode=decision.mode if decision else "balanced",
+                price_version=(res.route.price_version
+                               if res.route is not None else ""),
+                model_version=(res.route.model_version
+                               if res.route is not None else ""))
             policy_view["recommendation"] = rec.to_dict()
     except Exception as exc:
         policy_view = {"error": str(exc)}

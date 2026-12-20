@@ -673,23 +673,22 @@ def _child_context(
         # explicitly (so the child runs on the resident model, not the parent).
         client = client_override
     elif spec.role == "verifier":
-        try:
-            from . import roles
-            profile = str(getattr(spec, "profile", "") or "").strip()
-            verifier_client = client
-            if profile:
-                derived = roles.derive_config(cfg, profile)
-                if derived is not None:
-                    from .llm import LLMClient
-                    verifier_client = LLMClient(derived)
-                else:
-                    verifier_client = roles.client_for(cfg, "verifier", client)
+        # WP-9618 Repair 1: policy denials and derive failures must block the
+        # verifier child here -- never swallow them back to cfg/parent.
+        from . import roles
+        profile = str(getattr(spec, "profile", "") or "").strip()
+        verifier_client = client
+        if profile:
+            derived = roles.derive_config(cfg, profile)
+            if derived is not None:
+                from .llm import LLMClient
+                verifier_client = LLMClient(derived)
             else:
                 verifier_client = roles.client_for(cfg, "verifier", client)
-            if verifier_client is not None:
-                client = verifier_client
-        except Exception:
-            client = getattr(parent_ctx, "client", None)
+        else:
+            verifier_client = roles.client_for(cfg, "verifier", client)
+        if verifier_client is not None:
+            client = verifier_client
 
     child = session_ctx.SessionContext(
         root=run_root,
@@ -843,12 +842,23 @@ def _spec_target(parent_ctx: session_ctx.SessionContext,
     profile = str(getattr(spec, "profile", "") or "").strip()
     child_cfg = cfg
     if profile and cfg is not None:
-        try:
-            derived = roles.derive_config(cfg, profile)
-            if derived is not None:
-                child_cfg = derived
-        except Exception:
-            child_cfg = cfg
+        # WP-9618 Repair 1: run the SAME policy resolver as dispatch before
+        # building the child target. Denials (e.g. hybrid consent false on a
+        # hosted-only config) block the child here, and derive failures
+        # propagate -- they are never swallowed back to the parent cfg.
+        from . import model_policy as mp
+        if mp.cfg_policy_mode(cfg):
+            policy_res = mp.resolve_cfg_route(cfg, profile_ref=profile)
+            if policy_res.configured and (policy_res.decision is None
+                                          or not policy_res.decision.allowed):
+                reasons = (", ".join(policy_res.decision.reasons)
+                           if policy_res.decision else "denied")
+                raise mp.ModelPolicyError(
+                    f"model policy denied subagent target {profile!r}: "
+                    f"{reasons}")
+        derived = roles.derive_config(cfg, profile)
+        if derived is not None:
+            child_cfg = derived
     base_url = str(getattr(child_cfg, "base_url", "") or "").strip() \
         if child_cfg is not None else ""
     model = str(getattr(child_cfg, "model", "") or "").strip() \

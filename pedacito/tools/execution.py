@@ -2577,9 +2577,21 @@ def _prepare_child_plan_item(
     allow_hosted = bool(getattr(cfg, "auto_route_allow_hosted", False)) and not local_only
     avail = getattr(cfg, "_available_profiles", None)
 
-    parent_prof, _ = delegation_plan.resolve_profile_ref(
+    parent_prof, parent_issues = delegation_plan.resolve_profile_ref(
         cfg, "", available_profiles=avail,
     )
+    # WP-9618 Repair 1: never synthesize a parent ProfileResolution that
+    # ignores policy issues/denials from resolve_profile_ref. A policy denial
+    # (hybrid consent missing, spend cap, custom rule, ...) blocks BEFORE any
+    # child is planned or spawned -- not after it was already allowed through.
+    if parent_prof is None and parent_issues:
+        msg = "; ".join(i.message for i in parent_issues) \
+            or "model policy denied delegation"
+        return None, f"ERROR: {msg}"
+    blocking_parent = [i for i in parent_issues if i.blocking]
+    if blocking_parent:
+        msg = "; ".join(i.message for i in blocking_parent)
+        return None, f"ERROR: {msg}"
     if parent_prof is None:
         parent_prof = delegation_plan.ProfileResolution(
             requested_ref="",

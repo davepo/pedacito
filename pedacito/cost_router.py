@@ -284,6 +284,8 @@ def select_cost_route(
     semantic_specialty: str = "",
     semantic_complexity: str = "",
     semantic_telemetry: dict | None = None,
+    spent_usd: float = 0.0,
+    deadline_s: float | None = None,
 ) -> CostRoutingDecision:
     """Choose the cheapest safe model/effort/tier for one hosted request.
 
@@ -316,7 +318,9 @@ def select_cost_route(
                 cfg, role=role,
                 expected_input_tokens=prompt_tokens or None,
                 expected_output_tokens=None,
-                endpoint_scope=str(getattr(cfg, "base_url", "") or ""))
+                endpoint_scope=str(getattr(cfg, "base_url", "") or ""),
+                spent_usd=float(spent_usd or 0.0),
+                deadline_s=deadline_s)
             decision = policy_res.decision
             if decision is None or not decision.allowed:
                 reasons = ", ".join(decision.reasons) if decision else "denied"

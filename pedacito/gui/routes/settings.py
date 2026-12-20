@@ -1384,6 +1384,28 @@ def _settings_policy_get(q, body=None):
     return 200, {"ok": True, **_model_policy_payload(cfg)}
 
 
+def _strict_policy_bool(value, key: str) -> bool:
+    """Parse a strict boolean for policy flags (WP-9618 Repair 1).
+
+    ``bool("false")`` is ``True`` -- the old coercion persisted
+    ``hybrid_consent=True`` from the string ``"false"``/``"0"``, which allowed
+    hosted hybrid dispatch against an explicit refusal. Accept only real
+    booleans, 0/1 and their string spellings; anything else is a ConfigError.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "1", "yes", "on"):
+            return True
+        if text in ("false", "0", "no", "off"):
+            return False
+    raise ConfigError(
+        f"{key} must be a boolean (true/false or 1/0), got {value!r}")
+
+
 @post("/api/settings/policy")
 def _settings_policy_post(q, body):
     """Persist the user's model policy selection (mode/pin/override/rules/
@@ -1416,7 +1438,7 @@ def _settings_policy_post(q, body):
                             "each model policy rule needs a 'when' mapping")
                 changes[key] = value
             elif key in ("hybrid_consent", "hybrid_consent_revoked"):
-                changes[key] = bool(value)
+                changes[key] = _strict_policy_bool(value, key)
             else:
                 changes[key] = str(value or "")
         if not changes and not removes:
@@ -1430,6 +1452,10 @@ def _settings_policy_post(q, body):
         return 400, {"ok": False, "detail": str(e)}
     # apply_changes persists to the user config; mirror the policy fields onto
     # the open session's config so the very next dispatch sees the new choice.
+    # WP-9618 Repair 1: bump the policy revision, invalidate cached role/
+    # scout/specialist client snapshots and refresh the session client, so a
+    # fixed_model pin change re-points endpoint/model instead of dispatching
+    # on a stale hosted endpoint/model.
     with STATE.lock:
         if STATE.cfg is not None:
             defaults = {"model_policy_mode": "", "model_policy_pin": "",
@@ -1441,7 +1467,21 @@ def _settings_policy_post(q, body):
                 setattr(STATE.cfg, key, value)
             for key in removes:
                 setattr(STATE.cfg, key, defaults.get(key))
+            STATE.cfg._policy_revision = (
+                int(getattr(STATE.cfg, "_policy_revision", 0) or 0) + 1)
+            try:
+                stale_cache = STATE.cfg.__dict__.get("_role_clients")
+                if isinstance(stale_cache, dict):
+                    stale_cache.clear()
+            except Exception:
+                pass
         cfg = STATE.cfg
+        session_client = getattr(STATE, "client", None)
+    if session_client is not None:
+        try:
+            session_client.refresh_policy()
+        except Exception:
+            pass
     if cfg is None:
         try:
             cfg = STATE.global_config()

@@ -370,6 +370,24 @@ def _coerce(name: str, value, path: Path | None = None):
                        else '["a", "b"]')
             raise ConfigError(f"{where}{name} must be a list, e.g. {example}")
         return tuple(str(v) for v in value)
+    if name == "model_policy_rules":
+        # WP-9618 Repair 1: custom policy rules are a list[dict]; validate the
+        # shape here (the same shape the GUI settings route enforces) instead
+        # of letting arbitrary junk reach the policy resolver.
+        if value is None:
+            return []
+        if not isinstance(value, list):
+            raise ConfigError(
+                f"{where}{name} must be a list of rule mappings, e.g. "
+                '[{ when = { ... }, profile = "name" }]')
+        for item in value:
+            if not isinstance(item, dict):
+                raise ConfigError(
+                    f"{where}{name} entries must be mappings")
+            if not isinstance(item.get("when"), dict):
+                raise ConfigError(
+                    f"{where}{name} rules need a 'when' mapping")
+        return value
     if name in _TABLE_FIELDS:
         if not isinstance(value, dict):
             raise ConfigError(

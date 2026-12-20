@@ -787,6 +787,33 @@ def resolve_profile_ref(
         if policy_route is None or res is None:
             return res
         is_hosted_route = not bool(policy_route.local)
+        if is_hosted_route:
+            # WP-9618 Repair 1: hosted credentials must come from the TARGET
+            # profile/route, never inherited from the parent (a local profile
+            # has_credentials=True must not survive a hosted policy switch).
+            target_name = ""
+            try:
+                target_name = str(policy_res.selected_profile or "")
+            except Exception:
+                target_name = ""
+            body: Mapping[str, Any] = {}
+            if target_name and isinstance(profiles.get(target_name), Mapping):
+                body = profiles.get(target_name)
+            else:
+                for pname, pbody in profiles.items():
+                    if not isinstance(pbody, Mapping):
+                        continue
+                    if (str(pbody.get("base_url") or "").rstrip("/")
+                            == str(policy_route.endpoint or "").rstrip("/")
+                            and str(pbody.get("model") or "")
+                            == str(policy_route.model or "")):
+                        body = pbody
+                        break
+            creds = bool(str(policy_route.credential_id or "").strip()) \
+                or _profile_has_credentials(cfg, body, is_hosted=True,
+                                            env=env)
+        else:
+            creds = True
         return replace(
             res,
             model_id=policy_route.model or res.model_id,
@@ -803,7 +830,7 @@ def resolve_profile_ref(
                 policy_route.price_output_per_mtok
                 if policy_route.price_output_per_mtok is not None
                 else res.price_output_per_mtok),
-            has_credentials=(res.has_credentials or is_hosted_route is False),
+            has_credentials=creds,
         )
 
     profiles_raw = getattr(cfg, "profiles", None) or {}

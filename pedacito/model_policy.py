@@ -1342,6 +1342,11 @@ def resolve_route(
                          float | None]] = []
     for idx, r in enumerate(eligible):
         card = store.card_for(r.endpoint, r.model) if store is not None else None
+        # WP-9618 Repair 1: invalidated cards and routes flagged stale never
+        # feed pricing/ranking -- stale/missing fields stay unknown instead of
+        # falling back to superseded card values.
+        if card is not None and (card.invalidated or r.capability_stale):
+            card = None
         cost = r.ranking_cost(expected_input_tokens, expected_output_tokens)
         if cost is None and card is not None:
             pin = card.value("price_input_per_mtok")
@@ -1801,16 +1806,21 @@ def route_for_profile(cfg: Any, name: str, body: Mapping[str, Any] | None,
     same_ep = (str(base_url).rstrip("/")
                == str(getattr(cfg, "base_url", "") or "").rstrip("/"))
     pin, pout = _profile_prices(body, cfg, same_ep)
+    # ARCH-09 / WP-9618 Repair 1: physical endpoint evidence is classified
+    # BEFORE any inherited ``cfg.active_tier`` -- a hosted session tier must
+    # never leak onto a loopback/local profile (that would deny local_only /
+    # hybrid / economy routing to the local server).
     local = None
-    tier = _norm(body.get("tier") or getattr(cfg, "active_tier", ""))
-    if tier == "hosted":
-        local = False
-    elif _endpoint_is_local(base_url):
+    if _endpoint_is_local(base_url):
         local = True
-    elif _norm(body.get("provider") or getattr(cfg, "provider", "")) in (
-            "strata", "avalon", "local-moe", "local_moe", "localmoe",
-            "lmstudio", "lm-studio", "ollama", "llamacpp", "lemonade"):
-        local = True
+    else:
+        tier = _norm(body.get("tier") or getattr(cfg, "active_tier", ""))
+        if tier == "hosted":
+            local = False
+        elif _norm(body.get("provider") or getattr(cfg, "provider", "")) in (
+                "strata", "avalon", "local-moe", "local_moe", "localmoe",
+                "lmstudio", "lm-studio", "ollama", "llamacpp", "lemonade"):
+            local = True
     route = Route(
         provider=provider, endpoint=base_url, model=model, local=local,
         price_input_per_mtok=pin, price_output_per_mtok=pout,
@@ -1889,9 +1899,12 @@ def routes_from_cfg(cfg: Any, *, store: CapabilityStore | None = None,
         # Automatic adaptive modes never route from a LOCAL active endpoint to
         # a non-active hosted profile unless the operator explicitly allowed
         # hosted routing. An explicit pin/override is an operator choice; a
-        # hosted active endpoint is already an explicit operator choice.
+        # hosted active endpoint is already an explicit operator choice. The
+        # explicit reference may name the profile OR its ``endpoint|model``
+        # route key, so both spellings keep the pinned route available.
         if (active_is_local and not route.local and str(name) != active
                 and str(name) not in explicit_refs
+                and route.key not in explicit_refs
                 and not bool(getattr(cfg, "auto_route_allow_hosted", False))
                 and cfg_policy_mode(cfg) != "hybrid"):
             route = Route(**{**route.__dict__, "available": False})
@@ -1937,8 +1950,28 @@ def _find_route(ref: str, cfg: Any, routes: Sequence[Route],
     if "|" in ref:
         endpoint, _, model = ref.partition("|")
         if endpoint and model:
-            return Route(provider="", endpoint=endpoint, model=model,
-                         local=None), ""
+            # WP-9618 Repair 1: an ``endpoint|model`` pin may only resolve
+            # against a CONFIGURED profile with that exact endpoint+model.
+            # Arbitrary unconfigured endpoints are refused (no phantom
+            # routes), while legitimate configured endpoint|model pins work.
+            endpoint = endpoint.rstrip("/")
+            for pname, body in ((profiles.items()
+                                 if isinstance(profiles, Mapping) else ())):
+                if not isinstance(body, Mapping):
+                    continue
+                b_ep = str(body.get("base_url")
+                           or getattr(cfg, "base_url", "") or "").rstrip("/")
+                b_model = str(body.get("model")
+                              or getattr(cfg, "model", "") or "")
+                if b_ep != endpoint or b_model != model:
+                    continue
+                for r in routes:
+                    if r.key == f"{endpoint}|{model}":
+                        return r, str(pname)
+                route, _ = route_for_profile(
+                    cfg, str(pname), body,
+                    store=_cfg_store(cfg, None))
+                return route, str(pname)
     # Unknown pin/override references are refused instead of synthesizing a
     # route that does not exist in the configured profiles.
     return None, ""
@@ -2030,11 +2063,12 @@ def resolve_cfg_route(
             f"unknown policy mode {mode!r}; expected one of {POLICY_MODES}")
     store = _cfg_store(cfg, store)
     routes, profile_for_key, stale = routes_from_cfg(cfg, store=store)
-    if endpoint_scope:
-        scoped = [r for r in routes
-                  if str(r.endpoint).rstrip("/") == str(endpoint_scope).rstrip("/")]
-        if scoped:
-            routes = scoped
+    # WP-9618 Repair 1: ``endpoint_scope`` is advisory only. Filtering the
+    # configured route table down to ``cfg.base_url`` BEFORE pin/override/
+    # custom/hybrid resolution dropped every pinned/overridden/custom route
+    # that lives on another configured endpoint (and every hybrid local-first
+    # fallback), producing bogus denials. Unconfigured endpoints stay blocked
+    # by ``routes_from_cfg``/``_find_route`` instead -- never by scoping.
     active = str(getattr(cfg, "active_profile", "") or "")
     current_route, _ = _find_route(profile_ref or active, cfg, routes,
                                    profile_for_key)
@@ -2122,6 +2156,25 @@ def apply_route_to_cfg(cfg: Any, route: Route, *, selected_profile: str = "",
             else getattr(cfg, "active_tier", ""))
     except Exception:
         pass
+    # WP-9618 Repair 1 (credential hygiene): switching endpoint/profile must
+    # never carry the previous endpoint's secret across. Clear every inherited
+    # credential field first, then apply only the target's own fields (and the
+    # resolved route's credential_id). A provider-A key is never sent to
+    # provider-B or to a local server.
+    endpoint_switched = (str(route.endpoint or "").rstrip("/")
+                         != str(getattr(cfg, "base_url", "") or "").rstrip("/"))
+    if selected_profile or endpoint_switched:
+        for key in ("api_key", "api_key_env", "api_key_keyring",
+                    "credential_id"):
+            try:
+                setattr(new, key, "")
+            except Exception:
+                pass
+    if route.credential_id:
+        try:
+            new.credential_id = route.credential_id
+        except Exception:
+            pass
     if selected_profile and isinstance(getattr(cfg, "profiles", None), Mapping):
         body = cfg.profiles.get(selected_profile) or {}
         if isinstance(body, Mapping):

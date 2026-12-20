@@ -236,37 +236,41 @@ class LLMClient(
         # its endpoint/model/headers. A denial blocks construction (well before
         # any request); fixed pins/overrides select the exact route, and the
         # selected profile's credential fields are applied when it has its own.
-        try:
-            from .. import model_policy as _mp
-            policy_res = _mp.resolve_cfg_route(
-                cfg, profile_ref=str(getattr(cfg, "active_profile", "") or ""))
-            if policy_res.configured:
-                decision = policy_res.decision
-                if decision is None or not decision.allowed:
-                    reasons = ", ".join(decision.reasons) if decision else "denied"
-                    raise _mp.ModelPolicyError(
-                        "model policy denied dispatch: " + reasons)
-                if policy_res.selected_profile \
-                        and policy_res.selected_profile != str(
-                            getattr(cfg, "active_profile", "") or "") \
-                        and policy_res.selected_profile in (
-                            getattr(cfg, "profiles", None) or {}):
-                    from .. import roles as _roles
-                    derived = _roles.derive_config(
-                        cfg, policy_res.selected_profile)
-                    if derived is not None:
-                        cfg = derived
-                elif policy_res.route is not None and (
-                        policy_res.route.model != str(getattr(cfg, "model", "") or "")
-                        or str(policy_res.route.endpoint).rstrip("/")
-                        != str(getattr(cfg, "base_url", "") or "").rstrip("/")):
-                    cfg = _mp.apply_route_to_cfg(
-                        cfg, policy_res.route,
-                        selected_profile=policy_res.selected_profile)
-        except Exception as exc:
-            from .. import model_policy as _mp
-            if isinstance(exc, _mp.ModelPolicyError):
-                raise
+        # WP-9618 Repair 1: NO broad exception swallow here -- policy denials
+        # and derive/policy failures surface instead of silently routing on
+        # the unpoliced config.
+        self._policy_source_cfg = cfg
+        from .. import model_policy as _mp
+        policy_res = _mp.resolve_cfg_route(
+            cfg, profile_ref=str(getattr(cfg, "active_profile", "") or ""))
+        if policy_res.configured:
+            decision = policy_res.decision
+            if decision is None or not decision.allowed:
+                reasons = ", ".join(decision.reasons) if decision else "denied"
+                raise _mp.ModelPolicyError(
+                    "model policy denied dispatch: " + reasons)
+            if policy_res.selected_profile \
+                    and policy_res.selected_profile != str(
+                        getattr(cfg, "active_profile", "") or "") \
+                    and policy_res.selected_profile in (
+                        getattr(cfg, "profiles", None) or {}):
+                from .. import roles as _roles
+                derived = _roles.derive_config(
+                    cfg, policy_res.selected_profile)
+                if derived is not None:
+                    cfg = derived
+            elif policy_res.route is not None and (
+                    policy_res.route.model != str(getattr(cfg, "model", "") or "")
+                    or str(policy_res.route.endpoint).rstrip("/")
+                    != str(getattr(cfg, "base_url", "") or "").rstrip("/")):
+                cfg = _mp.apply_route_to_cfg(
+                    cfg, policy_res.route,
+                    selected_profile=policy_res.selected_profile)
+        # WP-9618 Repair 1: remember the source config + its policy revision/
+        # signature so dispatch can detect in-place policy updates (GUI
+        # settings) and refuse to keep sending on a stale endpoint/model.
+        self._policy_rev = int(getattr(cfg, "_policy_revision", 0) or 0)
+        self._policy_sig = self._policy_signature(self._policy_source_cfg)
         self.cfg = cfg
         self.cli_effort = str(getattr(cfg, "_cli_effort", "") or "")
         clean_model, inline_effort = parse_model_effort(
@@ -571,6 +575,81 @@ class LLMClient(
             return site
         return "worker"
 
+    @staticmethod
+    def _policy_signature(cfg) -> tuple:
+        """Fingerprint of the policy-relevant fields of the source config."""
+        return (str(getattr(cfg, "model_policy_mode", "") or ""),
+                str(getattr(cfg, "model_policy_pin", "") or ""),
+                str(getattr(cfg, "model_policy_override", "") or ""),
+                str(getattr(cfg, "active_profile", "") or ""),
+                str(getattr(cfg, "base_url", "") or ""),
+                str(getattr(cfg, "model", "") or ""))
+
+    def refresh_policy(self) -> bool:
+        """Re-apply the model policy after the SOURCE config changed in place.
+
+        WP-9618 Repair 1: the GUI persists policy updates onto the open
+        session's config object; a client built before the update must not
+        keep dispatching to the old endpoint/model. When the source config's
+        policy revision or signature changed, re-resolve the policy and
+        re-point endpoint/model/credentials (a denial raises and blocks the
+        next dispatch instead of falling back to the stale route).
+        """
+        src = getattr(self, "_policy_source_cfg", None)
+        if src is None:
+            return False
+        rev = int(getattr(src, "_policy_revision", 0) or 0)
+        sig = self._policy_signature(src)
+        if rev == int(getattr(self, "_policy_rev", 0) or 0) \
+                and sig == getattr(self, "_policy_sig", None):
+            return False
+        from .. import model_policy as _mp
+        cfg = src
+        policy_res = _mp.resolve_cfg_route(
+            cfg, profile_ref=str(getattr(cfg, "active_profile", "") or ""))
+        if policy_res.configured:
+            decision = policy_res.decision
+            if decision is None or not decision.allowed:
+                reasons = ", ".join(decision.reasons) if decision else "denied"
+                raise _mp.ModelPolicyError(
+                    "model policy denied dispatch: " + reasons)
+            if policy_res.selected_profile \
+                    and policy_res.selected_profile != str(
+                        getattr(cfg, "active_profile", "") or "") \
+                    and policy_res.selected_profile in (
+                        getattr(cfg, "profiles", None) or {}):
+                from .. import roles as _roles
+                derived = _roles.derive_config(cfg, policy_res.selected_profile)
+                if derived is not None:
+                    cfg = derived
+            elif policy_res.route is not None and (
+                    policy_res.route.model != str(getattr(cfg, "model", "") or "")
+                    or str(policy_res.route.endpoint).rstrip("/")
+                    != str(getattr(cfg, "base_url", "") or "").rstrip("/")):
+                cfg = _mp.apply_route_to_cfg(
+                    cfg, policy_res.route,
+                    selected_profile=policy_res.selected_profile)
+        self.cfg = cfg
+        clean_model, inline_effort = parse_model_effort(
+            str(getattr(cfg, "model", "") or ""))
+        if not inline_effort:
+            from .. import thinking as _thinking_mod
+            clean_model, inline_thinking = _thinking_mod.parse_inline_thinking(
+                str(getattr(cfg, "model", "") or ""))
+            inline_effort = inline_thinking
+        self._wire_model = clean_model
+        self.inline_effort = inline_effort
+        self.url = cfg.base_url.rstrip("/") + "/chat/completions"
+        key = _api_key(cfg)
+        self.headers = {"Content-Type": "application/json"}
+        if key:
+            self.headers["Authorization"] = f"Bearer {key}"
+        # Mark the refresh applied ONLY after success; a denial raised above
+        # leaves the client stale so every later attempt retries (and blocks).
+        self._policy_rev = rev
+        self._policy_sig = sig
+        return True
+
     def _enforce_model_policy(self):
         """Resolve the configured policy before EVERY attempt (including
         retries). Returns the resolution or None when no policy is configured;
@@ -579,11 +658,21 @@ class LLMClient(
             from .. import model_policy as mp
         except Exception:
             return None
+        # WP-9618 Repair 1: pick up in-place policy updates (GUI settings)
+        # BEFORE the attempt so a stale client never dispatches an old
+        # endpoint/model; a denial raises and blocks the dispatch.
+        self.refresh_policy()
         if not mp.cfg_policy_mode(self.cfg):
             return None
+        spent = 0.0
+        try:
+            spent = float(self.stats.get("cost", 0.0) or 0.0)
+        except Exception:
+            spent = 0.0
         res = mp.resolve_cfg_route(
             self.cfg, role=self._cost_role(),
-            expected_input_tokens=None, expected_output_tokens=None)
+            expected_input_tokens=None, expected_output_tokens=None,
+            spent_usd=spent)
         if res.decision is None or not res.decision.allowed:
             reasons = ", ".join(res.decision.reasons) if res.decision else "denied"
             raise mp.ModelPolicyError(
