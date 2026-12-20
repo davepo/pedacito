@@ -53,7 +53,7 @@ source_repo_roots = []
 
 [wheels]
 # Retained baseline wheels (SHA-256 verified against release evidence at
-# freeze). baseline_v092 MUST match the frozen 09d90fe8…b1d2 identity
+# freeze). baseline_v092 MUST match the frozen 09d90fe8…1b2d identity
 # (WP9309-D09); a mismatched/absent wheel keeps the final gate BLOCKED.
 baseline_v092 = "/tmp/opencode/v092-dist/pedacito-0.9.2-py3-none-any.whl"
 baseline_v095_published = "/tmp/opencode/v095-published/pedacito-0.9.5-py3-none-any.whl"

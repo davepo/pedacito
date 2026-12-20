@@ -3,23 +3,25 @@
 # WP-9309 G6c — Local Benchmark Protocol
 
 Status: **implementation + bounded development-calibration windows run +
-WP-9309 REPAIR 2 (readiness findings D01–D16) applied; the full matrix has
-NOT run and full G6c remains explicitly BLOCKED — an offline repair cannot
-certify qualification.** This document describes the local benchmark runner,
-its frozen protocol, and how to read its evidence. **No complete benchmark
-measurement is claimed here.** The runner is implemented and validated offline
-(preflight, freeze, verify, report and **129** offline runner unit tests;
-**263** across the plan §6 nine-file targeted suite = 134 repo + 129 runner).
-Bounded development-calibration windows were run at development-calibration
-commits (§9 Run History); the full matrix (core 2,208 cells; final minimum
-2,928 with one verified external comparator; optional 3,648 with the published
-v0.9.5 baseline) has **not** been run. Every number a bounded or future run
-produces must come from raw receipts, never from this document.
+WP-9309 REPAIR 2 (readiness findings D01–D16) and REPAIR 3 (independent review
+findings R2-F01–R2-F07) applied; the full matrix has NOT run and full G6c
+remains explicitly BLOCKED — an offline repair cannot certify qualification.**
+This document describes the local benchmark runner, its frozen protocol, and how
+to read its evidence. **No complete benchmark measurement is claimed here.** The
+runner is implemented and validated offline (preflight, freeze, verify, report
+and **138** offline runner unit tests; **272** across the plan §6 nine-file
+targeted suite = 134 repo + 138 runner). Bounded development-calibration windows
+were run at development-calibration commits (§9 Run History); the full matrix
+(core 2,208 cells; final minimum 2,928 with one verified external comparator;
+optional 3,648 with the published v0.9.5 baseline) has **not** been run. Every
+number a bounded or future run produces must come from raw receipts, never from
+this document.
 
 Work package: WP-9309 · Gate: G6c · Runner: `bench/wp9309/run.py` (version
 `wp9309-g6c-2`) · Branch: `wp-9309-r2` @ base commit
-`02686081` (v0.9.6-dev), carrying the WP-9309 REPAIR 1 (F01–F10) and REPAIR 2
-(D01–D16) fixes. The accepted pre-repair head was `4c6973ec`.
+`02686081` (v0.9.6-dev), carrying the WP-9309 REPAIR 1 (F01–F10), REPAIR 2
+(D01–D16) and REPAIR 3 (R2-F01–R2-F07) fixes. The accepted pre-repair head was
+`4c6973ec`.
 
 This is bench-only tooling. It does not modify product code, does not make
 hosted or paid calls, and does not download anything.
@@ -95,9 +97,12 @@ Weight hashes are computed only when a local GGUF path is configured; otherwise
 each tier is recorded with `weight_hash_status: "unavailable"` (or
 `"skipped-at-request"`), never fabricated. The **final phase
 (`final-frozen-candidate`) fails closed** on missing/mismatched wheel hashes,
-editable/source candidate imports, skipped weight hashes, missing
+editable/source candidate imports, skipped weight hashes of the **scheduled
+primary tiers** (the optional 35B tier is required only when actually
+scheduled — it is unexecuted by default), missing
 server/model/template/sampling/reasoning/tools/effective-context metadata, and
-`--force`/`--skip-weight-hashes` are refused in that phase (WP9309-D02).
+`--force`/`--skip-weight-hashes` are refused in that phase (WP9309-D02,
+WP9309-R2-F07).
 
 The production runner **never inserts the repository root into `sys.path`**
 (WP9309-D01): `pedacito` resolves only from the interpreter's installed
@@ -548,7 +553,19 @@ arm env schema, harness labels/physical state/schedule counts, remaining-window
 caps + phase events + periodic VRAM sampling + per-attempt profile dirs, exact
 endpoint allowlist + redirect refusal + comparator env denylist, corrected
 docs/config, tooling/final gate separation + human-review import) with offline
-tests. **No live matrix has been run since those fixes**; the next bounded
-window must be re-authorized by the coordinator. None of these windows
-constitute a G6c qualification pass, and Repair 2 itself certifies nothing —
-independent review follows.
+tests. An independent critical re-verification of Repair 2 returned FAIL with
+findings R2-F01–R2-F07; **REPAIR 3** (owner-authorized targeted exception under
+the exhausted repair cap) fixed them: the fork watchdog now carries the child's
+`client.stats`/`tracker.call_times`/`build_log` back to the parent (live tokens/
+calls/first-response/first-useful bounds are no longer discarded), VRAM sampling
+is thread-free and parent-side (no multi-threaded fork), the OpenCode arm builds
+its attempt env through the adapter contract (OPENCODE_CONFIG reaches the child;
+unkillable comparator stops the lane; the sibling adapter loads under
+`python -I`), the remaining-window cap refuses an attempt that crosses the
+deadline instead of failing open to 180s, source-root/import checks use
+path-relative ancestry (no sibling-venv false positives), comparator emergency
+receipts carry `binary_sha256`, and final weight hashing is gated on the
+scheduled primary tiers. **No live matrix has been run since those fixes**; the
+next bounded window must be re-authorized by the coordinator. None of these
+windows constitute a G6c qualification pass, and Repairs 2/3 themselves certify
+nothing — a fresh independent recheck follows.

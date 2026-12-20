@@ -2278,6 +2278,33 @@ def test_candidate_import_isolation_problems():
                for p in runner.candidate_import_isolation_problems(no_wheel))
 
 
+def test_candidate_import_isolation_accepts_sibling_venv(tmp_path):
+    """WP9309-R2-F05: a clean sibling venv whose path merely STARTS WITH the
+    source-root name (pedacito-candidate-venv vs pedacito) must NOT be falsely
+    rejected — the old substring test matched it; the path-relative test does
+    not."""
+    repo = tmp_path / "pedacito"
+    repo.mkdir()
+    sibling_venv = tmp_path / "pedacito-candidate-venv"
+    site_packages = sibling_venv / "lib" / "python3.12" / "site-packages"
+    (site_packages / "pedacito").mkdir(parents=True)
+    identity = {
+        "wheel_sha256": "a" * 64, "editable": False,
+        "resolves_to_repo_tree": False,
+        "import_path": str(site_packages / "pedacito" / "__init__.py"),
+        "sys_prefix": str(sibling_venv),
+        "source_roots": [str(repo)],
+    }
+    # the sibling venv is clean (not under the source root)
+    assert runner.candidate_import_isolation_problems(identity) == []
+    # a TRUE descendant of the source root is still rejected
+    inside = tmp_path / "pedacito" / "pedacito" / "__init__.py"
+    inside.parent.mkdir(parents=True)
+    bad = dict(identity, import_path=str(inside))
+    problems = runner.candidate_import_isolation_problems(bad)
+    assert any("source root" in p for p in problems)
+
+
 def test_final_phase_freeze_refuses_force_and_skip_weight_hashes(tmp_path,
                                                                    monkeypatch):
     """WP9309-D02: --force/--skip-weight-hashes are refused in the final
@@ -2324,9 +2351,12 @@ def test_execute_identity_gate_final_phase(tmp_path):
                           "sys_prefix": "/v", "source_roots": [],
                           "missing_flags": [], "editable": False,
                           "resolves_to_repo_tree": False}
-    # complete final provenance: hashed weights + full server metadata
-    final["models"] = {"4B": {"model_id": "m4b", "gguf_sha256": "g" * 64,
-                              "weight_hash_status": "hashed"}}
+    # complete final provenance: hashed weights (all primary tiers, per
+    # WP9309-R2-F07) + full server metadata
+    final["models"] = {tier: {"model_id": f"m{tier}",
+                              "gguf_sha256": "g" * 64,
+                              "weight_hash_status": "hashed"}
+                       for tier in runner.DEVELOPMENT_TIERS}
     final["server"] = {"endpoint": ENDPOINT, "version": "test",
                        "backend": "b", "args": ["--x"], "template": "t",
                        "sampling": {"temperature": 0.2}, "reasoning": "r",
@@ -2529,6 +2559,40 @@ def test_emergency_receipt_carries_full_schema():
     log.append(rec)
     stamped, _ = log.scan()
     assert _validate_with_binding(stamped[0], manifest, schedule) == []
+
+
+def test_emergency_receipt_comparator_binary_sha256():
+    """WP9309-R2-F06: a comparator emergency receipt carries binary_sha256
+    (comparator arms have a BINARY identity, wheel_sha256 is null) so strict
+    validation accepts it instead of rejecting the artifact."""
+    manifest, schedule, _ = _synthetic_manifest()
+    manifest["artifact_identities"] = {
+        "candidate": {"wheel_sha256": "cafe0001", "version": "0.0.0-test"},
+        "opencode": {"binary_sha256": "b" * 64, "version": "2.5.1",
+                     "verified": True},
+    }
+    base_cell = next(c for c in schedule if c["lane"] == "lh7")
+    opencode_cell = dict(base_cell, arm="opencode", harness="opencode")
+    rec = runner._emergency_receipt(opencode_cell, manifest, 0,
+                                    RuntimeError("boom"))
+    assert rec["artifact"]["arm"] == "opencode"
+    assert rec["artifact"]["binary_sha256"] == "b" * 64
+    assert rec["artifact"]["wheel_sha256"] is None
+    out = Path(tempfile.mkdtemp())
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    log.append(rec)
+    stamped, _ = log.scan()
+    task_digests = {t["task_key"]: t
+                    for c in ("development", "lh7")
+                    for t in manifest["corpora"][c]["tasks"]}
+    problems = runner.validate_receipt(
+        stamped[0], manifest=manifest, task_digests=task_digests,
+        expected_artifact_sha=None,
+        artifact_map=runner.build_artifact_identities(manifest),
+        strict=True)
+    # strict validation accepts the comparator emergency receipt's artifact
+    assert not any("artifact" in p for p in problems)
+    assert "final receipt missing artifact identity" not in problems
 
 
 def test_report_rejects_tampered_manifest(tmp_path):
@@ -2802,6 +2866,112 @@ def test_opencode_adapter_run_attempt_success_timeout_crash(tmp_path):
         command=[str(badrow)], env=env, workdir=workdir, timeout_s=10,
         max_retries=0)
     assert "row-validation" in str(row.get("failure", ""))
+
+
+def test_opencode_arm_sets_isolated_config_in_child_env(tmp_path, monkeypatch):
+    """WP9309-R2-F03: the opencode arm builds its attempt env THROUGH the
+    adapter contract so the child sees OPENCODE_CONFIG pointing at the
+    isolated PER-ATTEMPT config (the old _strict_isolated_env path never set
+    it, so the child saw no config)."""
+    _strip_comparator_env(monkeypatch)
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    attempt_dirs = {}
+    for name in ("home", "config", "state", "data", "cache"):
+        attempt_dirs[name] = workdir / "profile" / name
+        attempt_dirs[name].mkdir(parents=True)
+    env_dump = workdir / "env.txt"
+    cli = _write_fake_cli(
+        tmp_path / "opencode-cli",
+        f'env > {env_dump}\n'
+        'echo \'{"replies": "done", "steps": [], "changed": [], "turns": 1,'
+        ' "timestamps": {"start_epoch": 1.0, "finish_epoch": 2.0},'
+        ' "tokens": {}, "metrics": {}, "failure": null}\'')
+    arm_spec = {"kind": "isolated",
+                "env": {"command": [str(cli)], "binary_sha256": "b" * 64,
+                        "version": "2.5.1", "adapter": "opencode",
+                        "profile": {"base_url": f"{ENDPOINT}/v1",
+                                    "model": "m"}},
+                "artifact": {"arm": "opencode", "binary_sha256": "b" * 64}}
+    meta = {"task_key": "lh7:LH7-01", "endpoint": ENDPOINT, "model_id": "m",
+            "context": 8192, "attempt_dirs": attempt_dirs,
+            "attempt_timeout_s": 30}
+    result = runner._production_run_isolated_arm(
+        arm_spec, "lh7-importer+loop.run_task", {"turns": ["t"]}, "lh7",
+        None, None, workdir, meta)
+    assert not result.get("failure"), result
+    env_text = env_dump.read_text()
+    config_lines = [l for l in env_text.splitlines()
+                    if l.startswith("OPENCODE_CONFIG=")]
+    assert config_lines, "OPENCODE_CONFIG never reached the child env"
+    config_path = config_lines[0].split("=", 1)[1]
+    assert Path(config_path).is_file()
+    # the config lives under the PER-ATTEMPT config dir, not a shared profile
+    assert str(attempt_dirs["config"]) in config_path
+    doc = json.loads(Path(config_path).read_text())
+    assert doc["wp9309"]["harness"] == "opencode"
+    # personal comparator config never leaks into the child env
+    for name in ("OPENCODE_PASSWORD", "OPENCHAMBER_HOST"):
+        assert name not in env_text
+
+
+def test_opencode_arm_unkillable_stops_lane(tmp_path, monkeypatch):
+    """WP9309-R2-F03/D07: an unkillable opencode child raises
+    UnkillableAttemptError so the lane stops (never retries over a live
+    process)."""
+    workdir = tmp_path / "ws"
+    workdir.mkdir()
+    attempt_dirs = {}
+    for name in ("home", "config", "state", "data", "cache"):
+        attempt_dirs[name] = workdir / "profile" / name
+        attempt_dirs[name].mkdir(parents=True)
+    cli = _write_fake_cli(tmp_path / "opencode-cli", 'echo hi')
+    arm_spec = {"kind": "isolated",
+                "env": {"command": [str(cli)], "binary_sha256": "b" * 64,
+                        "version": "2.5.1", "adapter": "opencode",
+                        "profile": {"base_url": f"{ENDPOINT}/v1",
+                                    "model": "m"}},
+                "artifact": {"arm": "opencode", "binary_sha256": "b" * 64}}
+    meta = {"task_key": "lh7:LH7-01", "endpoint": ENDPOINT, "model_id": "m",
+            "context": 8192, "attempt_dirs": attempt_dirs,
+            "attempt_timeout_s": 30}
+    monkeypatch.setattr(opencode_adapter, "run_attempt",
+                        lambda **kw: {"failure": "opencode-unkillable-attempt",
+                                      "attempts_used": 1})
+    with pytest.raises(runner.UnkillableAttemptError):
+        runner._production_run_isolated_arm(
+            arm_spec, "lh7-importer+loop.run_task", {"turns": ["t"]}, "lh7",
+            None, None, workdir, meta)
+
+
+def test_load_opencode_adapter_under_isolated_copy(tmp_path):
+    """WP9309-R2-F03: under `python -I <copy>/run.py` the copy dir is not on
+    sys.path (isolated mode implies -P), so the sibling adapter must load via
+    the file-path fallback instead of returning None."""
+    copy_dir = tmp_path / "runner-copy"
+    copy_dir.mkdir()
+    shutil.copy(HERE / "run.py", copy_dir / "run.py")
+    shutil.copy(HERE / "opencode_adapter.py",
+                copy_dir / "opencode_adapter.py")
+    run_copy = copy_dir / "run.py"
+    snippet = (
+        "import importlib.util, sys\n"
+        "spec = importlib.util.spec_from_file_location("
+        f"'wp9309_run_iso', {str(run_copy)!r})\n"
+        "mod = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['wp9309_run_iso'] = mod\n"
+        "spec.loader.exec_module(mod)\n"
+        "adapter = mod._load_opencode_adapter()\n"
+        "print('ADAPTER_LOADED' if adapter is not None else 'ADAPTER_NONE')\n"
+        "if adapter is not None:\n"
+        "    print('VERSION', getattr(adapter, 'OPENCODE_VERSION', ''))\n"
+    )
+    proc = subprocess.run([sys.executable, "-I", "-c", snippet],
+                          capture_output=True, text=True, timeout=120,
+                          cwd=str(tmp_path))
+    assert proc.returncode == 0, proc.stderr[-600:]
+    assert "ADAPTER_LOADED" in proc.stdout
+    assert "VERSION 2.5.1" in proc.stdout
 
 
 def test_comparator_arm_scheduled_only_when_fully_verified(tmp_path,
@@ -3187,6 +3357,129 @@ def test_attempt_timeout_capped_by_remaining_window(tmp_path):
     assert captured and captured[0] == pytest.approx(0.5)
 
 
+def test_window_cap_refuses_attempt_when_load_crosses_deadline(tmp_path):
+    """WP9309-R2-F04: when the model unload/load crosses the deadline, the
+    remaining-window cap must REFUSE the attempt (window-cap blocked receipt
+    with the arm's actual artifact) — never fail open to the full 180s cap."""
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = next(c for c in schedule if c["lane"] == "development")
+    clock = FakeClock()  # starts at 1000.0
+    deadline = 1010.0    # window ends at 1010.0
+
+    class LoadCrossesDeadline(FakeServer):
+        def load(self, model_id, context=None):
+            clock.advance(20.0)  # 1000 -> 1020, past the deadline
+            self.loaded = [model_id]
+            return {"ok": True, "loaded": model_id}
+
+    deps, calls = _deps(server=LoadCrossesDeadline(),
+                        dev_result={"passed": True}, clock=clock)
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    result = runner.execute_cell(cell, manifest=manifest, deps=deps, log=log,
+                                 events=[], lh7_corpus={"tasks": []},
+                                 config={}, instance=tmp_path / "inst",
+                                 bwrap_enabled=False, deadline=deadline)
+    assert result["status"] == "blocked"
+    assert result.get("reason") == "window-cap"
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    assert len(receipts) == 1
+    assert receipts[0]["receipt_kind"] == "attempt-blocked"
+    assert receipts[0]["blocked_reason"] == "window-cap"
+    # the arm's actual artifact is stamped (candidate wheel), not a fallback
+    cand_sha = (manifest.get("candidate") or {}).get("wheel_sha256")
+    assert receipts[0]["artifact"]["wheel_sha256"] == cand_sha
+    # the harness never ran under the full 180s cap
+    assert calls["dev"] == 0
+
+
+def test_fork_watchdog_preserves_telemetry_end_to_end(tmp_path):
+    """WP9309-R2-F01 (CRITICAL): the PRODUCTION fork watchdog must carry the
+    child's client.stats / tracker.call_times back to the parent so live
+    receipts keep real tokens/calls/first-response/first-useful bounds — the
+    old fork discarded them all (zeroed tokens, null first_response/bounds).
+    End-to-end through run_single_attempt/execute_cell with
+    run_with_timeout=_default_run_with_timeout (not an injected fake)."""
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = next(c for c in schedule if c["lane"] == "development"
+                and c["task_key"].startswith("eval_fixture:"))
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+
+    def harness(item, suite, client, cfg, workdir, meta):
+        # two chat calls: client.stats + tracker.call_times mutate in the CHILD
+        client.chat([{"role": "user", "content": "fix tax"}], 100)
+        client.chat([{"role": "user", "content": "fix tax"},
+                     {"role": "assistant", "content": "reading"},
+                     {"role": "user", "content": "tool output"}], 100)
+        meta.setdefault("build_log", []).append("harness-step")
+        return {"passed": True, "steps": ["1. read app/main.py"],
+                "replies": "done", "changed": ["app/main.py"]}
+
+    deps = runner.ExecuteDeps(
+        server=FakeServer(),
+        make_client=lambda model_id, context: ScriptedClient(),
+        make_cfg=lambda model_id, context: SimpleNamespace(),
+        run_dev_task=harness,
+        run_with_timeout=runner._default_run_with_timeout,  # PRODUCTION fork
+        wall_timeout_s=30,
+        clock=time.monotonic,
+        sampler=None)
+    result = runner.execute_cell(cell, manifest=manifest, deps=deps, log=log,
+                                 events=[], lh7_corpus={"tasks": []},
+                                 config={}, instance=tmp_path / "inst",
+                                 bwrap_enabled=False, deadline=1e9)
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    rec = receipts[0]
+    assert result["status"] == "measured"
+    # tokens/calls survived the fork boundary (zeroed before the fix)
+    assert rec["tokens"]["prompt"] is not None and rec["tokens"]["prompt"] > 0
+    assert rec["generation"]["calls"] is not None and rec["generation"]["calls"] == 2
+    # first response survived
+    assert rec["first_response_epoch"] is not None
+    # first-useful bound observed (changed path) with non-null bounds
+    fu = rec["first_useful_action"]
+    assert fu["observed"] is True
+    assert fu["kind"] == "edit"
+    assert fu["epoch_upper"] is not None
+    # (build_log rides the same IPC state_capture/state_merge mechanism as the
+    # tokens/calls/bounds asserted above; it is attempt-local meta, not a
+    # receipt field, so it is covered by the merge path proven here.)
+
+
+def test_fork_watchdog_preserves_telemetry_on_harness_exception(tmp_path):
+    """WP9309-R2-F01: a harness EXCEPTION in the child still returns the
+    committed telemetry (partial stats before the crash) to the parent."""
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = next(c for c in schedule if c["lane"] == "development")
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+
+    def crash_after_calls(item, suite, client, cfg, workdir, meta):
+        client.chat([{"role": "user", "content": "fix tax"}], 100)
+        raise RuntimeError("harness crashed mid-task")
+
+    deps = runner.ExecuteDeps(
+        server=FakeServer(),
+        make_client=lambda model_id, context: ScriptedClient(),
+        make_cfg=lambda model_id, context: SimpleNamespace(),
+        run_dev_task=crash_after_calls,
+        run_with_timeout=runner._default_run_with_timeout,
+        wall_timeout_s=30, clock=time.monotonic, sampler=None)
+    result = runner.execute_cell(cell, manifest=manifest, deps=deps, log=log,
+                                 events=[], lh7_corpus={"tasks": []},
+                                 config={}, instance=tmp_path / "inst",
+                                 bwrap_enabled=False, deadline=1e9)
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    rec = receipts[0]
+    assert result["status"] == "failed"
+    # the crash is preserved AND the pre-crash call was captured
+    assert "RuntimeError" in rec["grading"]["failure_reason"]
+    assert rec["generation"]["calls"] == 1
+    assert rec["tokens"]["prompt"] == 100
+    assert rec["first_response_epoch"] is not None
+
+
 def test_receipt_phase_events_recorded(tmp_path):
     """WP9309-D12: load/unload/workspace-prep/first-inference/finish phase
     events with epochs/durations are recorded on the receipt."""
@@ -3206,27 +3499,31 @@ def test_receipt_phase_events_recorded(tmp_path):
         assert "epoch" in event
 
 
-def test_periodic_vram_sampler_reads_and_reports(tmp_path):
-    """WP9309-D12: real periodic sampling with an honest interval; null/flags
-    when sysfs is unreadable."""
+def test_periodic_vram_sampler_polls_threadfree(tmp_path):
+    """WP9309-D12/R2-F02: thread-free poll-based sampling — peaks recorded or
+    honestly missing, and NO background thread exists before/around a fork."""
+    import threading
     device = tmp_path / "card1" / "device"
     device.mkdir(parents=True)
     (device / "mem_info_vram_used").write_text("8589934592\n")
-    sampler = runner.PeriodicVramSampler(interval_s=0.05,
+    threads_before = threading.active_count()
+    sampler = runner.PeriodicVramSampler(interval_s=0.0,
                                          device_dir=str(device))
-    sampler.start()
-    time.sleep(0.22)
-    result = sampler.stop()
+    sampler.poll()
+    sampler.poll()
+    sampler.poll()
+    # no thread was ever spawned (the old daemon-thread sampler is gone)
+    assert threading.active_count() == threads_before
+    result = sampler.result()
     assert result["peak_vram_gb"] == pytest.approx(8.0)
-    assert result["sampling_interval_s"] == 0.05
+    assert result["sampling_interval_s"] == 0.0
     assert result["samples"] >= 1
     assert result["missing_flags"] == []
-    # unreadable sysfs -> null interval + explicit flag
-    dead = runner.PeriodicVramSampler(
-        interval_s=0.05, device_dir=str(tmp_path / "nowhere"))
-    dead.start()
-    time.sleep(0.1)
-    result = dead.stop()
+    # unreadable sysfs -> null interval + explicit flag (never fabricated)
+    dead = runner.PeriodicVramSampler(interval_s=0.0,
+                                      device_dir=str(tmp_path / "nowhere"))
+    dead.poll()
+    result = dead.result()
     assert result["peak_vram_gb"] is None
     assert result["sampling_interval_s"] is None
     assert "vram-unreadable" in result["missing_flags"]
@@ -3235,6 +3532,29 @@ def test_periodic_vram_sampler_reads_and_reports(tmp_path):
                                         device_dir=str(device))()
     assert single["sampling_interval_s"] is None
     assert single["peak_vram_gb"] == pytest.approx(8.0)
+
+
+def test_fork_watchdog_samples_parentside_without_thread(tmp_path):
+    """WP9309-R2-F02: the production fork watchdog polls the sampler in the
+    PARENT wait loop; the process is not multi-threaded at fork time."""
+    import threading
+    device = tmp_path / "card1" / "device"
+    device.mkdir(parents=True)
+    (device / "mem_info_vram_used").write_text("6442450944\n")  # 6 GiB
+    sampler = runner.PeriodicVramSampler(interval_s=0.0,
+                                         device_dir=str(device))
+    threads_before = threading.active_count()
+
+    def harness():
+        # a short-lived child; the parent polls the sampler meanwhile
+        time.sleep(0.05)
+        return {"passed": True}
+
+    result = runner._default_run_with_timeout(
+        harness, 10.0, poll_hook=sampler.poll)
+    assert result == {"passed": True}
+    assert threading.active_count() == threads_before  # no thread spawned
+    assert sampler.result()["peak_vram_gb"] == pytest.approx(6.0)
 
 
 def test_per_attempt_profile_dirs_created(tmp_path):

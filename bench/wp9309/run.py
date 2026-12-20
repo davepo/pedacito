@@ -791,6 +791,21 @@ def _source_roots(config: dict | None) -> list[Path]:
     return roots
 
 
+def _resolves_under(path: str, root) -> bool:
+    """True when ``path`` resolves under ``root`` as a PATH, not a substring.
+
+    WP9309-R2-F05: the previous ``str(root) in import_path`` substring test
+    false-positive rejected clean sibling paths (e.g. a candidate venv under
+    ``/mnt/hdd/projects/pedacito-candidate-venv`` matched the source root
+    ``/mnt/hdd/projects/pedacito``). This mirrors ``_require_outside_repo``
+    and uses ``Path.is_relative_to`` so only true ancestry counts.
+    """
+    try:
+        return Path(str(path)).resolve().is_relative_to(Path(str(root)).resolve())
+    except (OSError, ValueError):
+        return False
+
+
 def _git_identity(root: Path) -> tuple[str | None, str | None]:
     commit = branch = None
     if (root / ".git").exists():
@@ -847,7 +862,9 @@ def collect_candidate_identity(config: dict | None = None, *,
     }
     missing: list[str] = []
     import_path = identity["import_path"]
-    in_tree = any(str(root) in import_path for root in source_roots)
+    # WP9309-R2-F05: path-relative check, not substring (sibling venvs like
+    # pedacito-candidate-venv must not match the pedacito source root).
+    in_tree = any(_resolves_under(import_path, root) for root in source_roots)
     identity["resolves_to_repo_tree"] = in_tree
 
     # distribution metadata / editable state (WP9309-D02)
@@ -925,13 +942,14 @@ def candidate_import_isolation_problems(identity: dict, *,
     if identity.get("editable") or identity.get("resolves_to_repo_tree"):
         problems.append("candidate import resolves to a repo/source tree "
                         "(editable install)")
+    # WP9309-R2-F05: path-relative ancestry, not substring matching.
     for root in roots:
-        if str(root) in import_path:
+        if _resolves_under(import_path, root):
             problems.append(f"candidate import path resolves under source "
                             f"root {root}")
     prefix = str(identity.get("sys_prefix") or "")
-    if prefix and prefix not in import_path and "site-packages" not in \
-            import_path.lower():
+    if prefix and not _resolves_under(import_path, Path(prefix)) and \
+            "site-packages" not in import_path.lower():
         problems.append("candidate import path is outside the runner "
                         "sys.prefix/site-packages")
     return problems
@@ -997,6 +1015,22 @@ def collect_model_weights(model_files: dict[str, str], *, skip: bool) -> dict:
     return out
 
 
+def _final_required_weight_tiers(manifest: dict,
+                                 schedule: list[dict] | None = None) -> set[str]:
+    """WP9309-R2-F07: tiers whose GGUF weights the final phase must have hashed.
+
+    Only the scheduled primary tiers (``DEVELOPMENT_TIERS``) are required. The
+    optional 35B tier is required ONLY when it is actually scheduled — it is
+    unexecuted by default and the docs/config state primary tiers only, so it
+    must not block the final gate.
+    """
+    required = set((manifest.get("protocol") or {}).get("tiers")
+                   or DEVELOPMENT_TIERS)
+    if schedule:
+        required |= {c.get("tier") for c in schedule if c.get("tier")}
+    return required
+
+
 # --------------------------------------------------------------------------- #
 # Comparator configuration: known paths, profiles, bench-side validation
 # (WP9309-D04/D06)
@@ -1005,9 +1039,14 @@ def collect_model_weights(model_files: dict[str, str], *, skip: bool) -> dict:
 def _load_opencode_adapter():
     """Load the bench-local OpenCode adapter from any launch layout.
 
-    Returns the module or None when it is not importable (for example an
-    immutable ``python -I -P`` runner copy without the sibling module). The
-    OpenCode arm then fails closed: an unverifiable wrapper is never READY.
+    Returns the module or None when it is not importable. WP9309-R2-F03: under
+    ``python -I <copy>/run.py`` the copy dir is NOT on ``sys.path`` (isolated
+    mode implies -P), so the by-name imports fail even when
+    ``opencode_adapter.py`` sits beside ``run.py``; fall back to loading the
+    sibling ``RUNNER_PATH.parent / "opencode_adapter.py"`` directly via
+    ``importlib.util.spec_from_file_location``. The OpenCode arm then fails
+    closed only when the module is genuinely absent: an unverifiable wrapper is
+    never READY.
     """
     for loader in (lambda: __import__("opencode_adapter"),
                    lambda: __import__("wp9309.opencode_adapter",
@@ -1018,6 +1057,19 @@ def _load_opencode_adapter():
             return loader()
         except ImportError:
             continue
+    # WP9309-R2-F03: sibling-module fallback for an isolated runner copy.
+    sibling = RUNNER_PATH.parent / "opencode_adapter.py"
+    if sibling.is_file():
+        import importlib.util
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "wp9309_opencode_adapter_sibling", sibling)
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                return module
+        except Exception:
+            return None
     return None
 
 
@@ -1196,7 +1248,8 @@ def final_readiness_gate(*, config: dict | None = None, candidate: dict,
                          server: dict | None, arms: dict | None,
                          comparator_verification: dict | None,
                          bwrap_ok: bool,
-                         environment_specs: dict | None = None) -> dict:
+                         environment_specs: dict | None = None,
+                         required_weight_tiers: set[str] | None = None) -> dict:
     """WP9309-D02/D05/D16: the fail-closed FINAL qualification gate.
 
     This gate is deliberately separate from the tooling preflight verdict: a
@@ -1215,8 +1268,14 @@ def final_readiness_gate(*, config: dict | None = None, candidate: dict,
     if models is None:
         missing.append("weights: not verified at this stage (hashed at freeze)")
     else:
-        for tier, entry in sorted((models or {}).items()):
-            status = entry.get("weight_hash_status")
+        # WP9309-R2-F07: require hashed weights only for the scheduled primary
+        # tiers (35B-optional only when actually scheduled).
+        required = required_weight_tiers if required_weight_tiers is not None \
+            else set(DEVELOPMENT_TIERS)
+        for tier in sorted(required):
+            entry = (models or {}).get(tier)
+            status = entry.get("weight_hash_status") if isinstance(entry, dict) \
+                else None
             if status != "hashed":
                 missing.append(f"weights: tier {tier} {status}")
     server = server or {}
@@ -1784,8 +1843,12 @@ def validate_frozen_manifest(manifest: dict, schedule: list[dict]) -> list[str]:
         if candidate.get("missing_flags"):
             errors.append(f"final phase candidate blocked: "
                           f"{candidate['missing_flags']}")
-        for tier, entry in sorted((manifest.get("models") or {}).items()):
-            if entry.get("weight_hash_status") != "hashed":
+        # WP9309-R2-F07: require hashed weights only for the scheduled primary
+        # tiers (35B-optional only when actually scheduled).
+        for tier in sorted(_final_required_weight_tiers(manifest, schedule)):
+            entry = (manifest.get("models") or {}).get(tier)
+            if not isinstance(entry, dict) or \
+                    entry.get("weight_hash_status") != "hashed":
                 errors.append(f"final phase: weights tier {tier} not hashed")
         server = manifest.get("server") or {}
         for key in ("backend", "args", "template", "sampling", "reasoning",
@@ -1909,7 +1972,7 @@ def probe_arm_environment(arm: str, env_spec, *, source_roots=None) -> dict:
     """Offline verification of a non-candidate arm environment (WP9309-D09).
 
     Checks the strict dict schema, the declared wheel SHA against the frozen
-    baseline identity (v0.9.2 ``09d90fe8…b1d2``), the optional wheel file hash,
+    baseline identity (v0.9.2 ``09d90fe8…1b2d``), the optional wheel file hash,
     and probes the venv interpreter with ``-I`` so the baseline code's ACTUAL
     import origin/version is recorded — never the candidate source tree.
     """
@@ -1972,14 +2035,16 @@ def probe_arm_environment(arm: str, env_spec, *, source_roots=None) -> dict:
                     issues.append(f"baseline import not under venv "
                                   f"site-packages: {import_path}")
                 if env_spec.get("venv") and \
-                        str(Path(str(env_spec["venv"]))) not in import_path:
+                        not _resolves_under(import_path,
+                                            Path(str(env_spec["venv"]))):
                     issues.append(f"baseline import not under the declared "
                                   f"venv: {import_path}")
                 roots = [str(r) for r in (source_roots
                                           if source_roots is not None
                                           else _source_roots(None))]
                 for root in roots:
-                    if root in import_path:
+                    # WP9309-R2-F05: path-relative ancestry, not substring.
+                    if _resolves_under(import_path, root):
                         issues.append(f"baseline import resolves under source "
                                       f"root {root}: {import_path}")
                 expected_version = env_spec.get("expected_version")
@@ -2141,7 +2206,9 @@ def cmd_freeze(args) -> int:
             server=server, arms=arms,
             comparator_verification=comparator_verification,
             bwrap_ok=bool(bwrap_smoke().get("ok")),
-            environment_specs=environment_specs)
+            environment_specs=environment_specs,
+            required_weight_tiers=_final_required_weight_tiers(manifest,
+                                                               schedule))
         if gate["status"] != "PASS":
             for entry in gate["missing"]:
                 print(f"freeze error: final gate BLOCKED — {entry}",
@@ -2457,7 +2524,8 @@ class ExecuteDeps:
     clock: object = time.monotonic
     env: dict = field(default_factory=dict)
     # Optional telemetry sampler. A plain callable () -> dict is supported;
-    # the live path uses a PeriodicVramSampler with start()/stop() (WP9309-D12).
+    # the live path uses the thread-free PeriodicVramSampler whose poll() is
+    # driven from the watchdog parent wait loop (WP9309-D12/R2-F02).
     sampler: object = None
     # Wall-clock cap (seconds) per harness attempt; 0/None disables. Injectable
     # so tests can exercise the timeout fast. The live path additionally caps
@@ -2540,23 +2608,26 @@ class LemonadeServer:
 
 
 class PeriodicVramSampler:
-    """Real periodic VRAM sampling from sysfs (WP9309-D12).
+    """Thread-free periodic VRAM sampling from sysfs (WP9309-D12/R2-F02).
 
-    A daemon thread reads ``mem_info_vram_used`` every ``interval_s`` while an
-    attempt runs; ``stop()`` returns the observed peak, the sample count and
-    the honest interval. When sysfs is unreadable, ``sampling_interval_s`` is
-    null with an explicit missing flag — never a fabricated 0.5s claim.
+    Sampling is parent-side and poll-driven: ``poll()`` reads sysfs once and
+    updates the running peak (throttled to ~``interval_s``). The forked-attempt
+    watchdog calls ``poll`` inside its PARENT wait loop, so NO background
+    thread exists before ``os.fork()`` — the previous daemon-thread sampler
+    made every live attempt a multi-threaded fork (DeprecationWarning +
+    deadlock risk). ``result()`` returns the observed peak, the sample count
+    and the honest interval. When sysfs is unreadable, ``sampling_interval_s``
+    is null with an explicit missing flag — never a fabricated interval claim.
     """
 
     def __init__(self, interval_s: float = 0.5,
                  device_dir: str = "/sys/class/drm/card1/device"):
         self.interval_s = interval_s
         self._used_path = Path(device_dir) / "mem_info_vram_used"
-        self._stop_event = None
-        self._thread = None
         self._peak_bytes = None
         self._samples = 0
         self._readable = None
+        self._last_poll = None
 
     def _read_bytes(self):
         try:
@@ -2564,30 +2635,28 @@ class PeriodicVramSampler:
         except (OSError, ValueError):
             return None
 
-    def _loop(self):
-        while not self._stop_event.is_set():
-            value = self._read_bytes()
-            if value is not None:
-                self._readable = True
-                self._samples += 1
-                if self._peak_bytes is None or value > self._peak_bytes:
-                    self._peak_bytes = value
-            else:
-                self._readable = False
-            self._stop_event.wait(self.interval_s)
+    def poll(self):
+        """Read sysfs once (throttled to ~interval_s) and update the peak.
 
-    def start(self) -> None:
-        import threading
-        self._stop_event = threading.Event()
-        self._thread = threading.Thread(target=self._loop, daemon=True,
-                                        name="wp9309-vram-sampler")
-        self._thread.start()
+        Thread-free; safe to call from the parent wait loop before/after the
+        fork. Returns the current reading (or None when throttled/unreadable).
+        """
+        now = time.monotonic()
+        if self._last_poll is not None and \
+                now - self._last_poll < self.interval_s:
+            return None  # throttled: honor the sampling interval
+        self._last_poll = now
+        value = self._read_bytes()
+        if value is not None:
+            self._readable = True
+            self._samples += 1
+            if self._peak_bytes is None or value > self._peak_bytes:
+                self._peak_bytes = value
+        else:
+            self._readable = False
+        return value
 
-    def stop(self) -> dict:
-        if self._stop_event is not None:
-            self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=self.interval_s + 1.0)
+    def result(self) -> dict:
         readable = bool(self._readable) and self._peak_bytes is not None
         return {
             "peak_vram_gb": round(self._peak_bytes / (1024 ** 3), 4)
@@ -2600,20 +2669,18 @@ class PeriodicVramSampler:
     def __call__(self) -> dict:
         """Single-read compatibility contract (keeps the legacy callable
         sampler shape). WP9309-D12: a single end-of-attempt read never claims
-        a periodic interval — ``sampling_interval_s`` stays null unless the
-        periodic start()/stop() path actually sampled."""
-        value = self._read_bytes()
-        return {"peak_vram_gb": round(value / (1024 ** 3), 4)
-                if value is not None else None,
-                "sampling_interval_s": None,
-                "samples": 1 if value is not None else 0,
-                "missing_flags": [] if value is not None
-                else ["vram-unreadable"]}
+        a periodic interval — ``sampling_interval_s`` stays null."""
+        self.poll()
+        res = self.result()
+        res["sampling_interval_s"] = None
+        res["samples"] = 1 if self._peak_bytes is not None else 0
+        return res
 
 
 def make_vram_sampler(interval_s: float = 0.5,
                       device_dir: str = "/sys/class/drm/card1/device"):
-    """Periodic VRAM sampler factory (WP9309-D12); null/flags when unreadable."""
+    """Thread-free periodic VRAM sampler factory (WP9309-D12/R2-F02);
+    null/flags when unreadable."""
     return PeriodicVramSampler(interval_s=interval_s, device_dir=device_dir)
 
 
@@ -2636,6 +2703,23 @@ class FirstUsefulActionTracker:
         self.call_times: list[dict] = []
         self._seen_hashes: set[str] = set()
         self.observed: dict | None = None
+        # WP9309-R2-F01: optional incremental flush target. When set (the
+        # forked-attempt path), the wrapped client writes a state snapshot
+        # after every call so committed telemetry survives a child kill.
+        self.state_file: str | None = None
+
+    def _flush_state(self, client) -> None:
+        """Best-effort incremental flush of committed telemetry (R2-F01)."""
+        if self.state_file is None:
+            return
+        try:
+            import pickle
+            snapshot = {"client_stats": dict(getattr(client, "stats", {}) or {}),
+                        "call_times": list(self.call_times)}
+            with open(self.state_file, "wb") as handle:
+                pickle.dump(snapshot, handle)
+        except Exception:
+            pass  # best-effort; the IPC payload is authoritative on success
 
     def wrap(self, client):
         tracker = self
@@ -2659,6 +2743,7 @@ class FirstUsefulActionTracker:
                 result = orig_chat(*args, **kwargs)
             finally:
                 entry["return_epoch"] = time.time()
+                tracker._flush_state(client)
             return result
 
         def chat_json(*args, **kwargs):
@@ -2668,6 +2753,7 @@ class FirstUsefulActionTracker:
                 result = orig_chat_json(*args, **kwargs)
             finally:
                 entry["return_epoch"] = time.time()
+                tracker._flush_state(client)
             return result
 
         if orig_chat is not None:
@@ -3067,7 +3153,11 @@ def _emergency_receipt(cell: dict, manifest: dict, attempt_index: int,
         "corpus": cell["corpus"],
         "harness": cell["harness"],
         "arm": arm,
+        # WP9309-R2-F06: comparator arms carry a BINARY identity, so copy
+        # binary_sha256 (when present) alongside wheel_sha256 — strict
+        # validation accepts comparator emergency receipts.
         "artifact": {"wheel_sha256": artifact_entry.get("wheel_sha256"),
+                     "binary_sha256": artifact_entry.get("binary_sha256"),
                      "version": artifact_entry.get("version"),
                      "install_path": None, "arm": arm},
         "task_key": cell["task_key"],
@@ -3318,11 +3408,27 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
         else WALL_CLOCK_TIMEOUT_S
     # WP9309-D12: hard window cap — the attempt timeout is capped by the
     # remaining window so one attempt can never overrun it by the full cap.
+    # WP9309-R2-F04: when the window already ended (e.g. the model unload/load
+    # crossed the deadline), REFUSE to start the attempt — never fail open to
+    # the full 180s cap. Return a window-cap blocked receipt with the arm's
+    # actual artifact.
     window_remaining = None
     if deadline is not None:
         window_remaining = deadline - deps.clock()
-        if window_remaining is not None and window_remaining > 0:
-            wall_cap = min(wall_cap, window_remaining)
+        if window_remaining <= 0:
+            receipt = _blocked_receipt(
+                cell, manifest, task_key, tier, model_id, context, cold_warm,
+                attempt_index, attempt_id, start_mono, start_epoch,
+                "window-cap", elapsed_s=deps.clock() - start_mono,
+                artifact=attempt_artifact)
+            events.append({"event": "window-cap-refused",
+                           "cell_id": cell["cell_id"],
+                           "attempt_id": attempt_id,
+                           "window_remaining_s": round(window_remaining, 3),
+                           "utc": utc_now_iso()})
+            return receipt, {"status": "blocked", "reason": "window-cap",
+                             "eligible_retry": False}
+        wall_cap = min(wall_cap, window_remaining)
     meta["attempt_timeout_s"] = wall_cap
 
     # WP9309-D05: the final phase never falls back to unsandboxed grading.
@@ -3343,20 +3449,67 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                          "reason": "bwrap-sandbox-unavailable",
                          "eligible_retry": False}
 
+    # WP9309-R2-F01/R2-F02: extended attempt IPC protocol. The production fork
+    # watchdog carries the child's mutable telemetry (client.stats,
+    # tracker.call_times, meta build_log) back to the parent and samples VRAM
+    # parent-side in its wait loop (NO pre-fork thread). Simple injected test
+    # fakes keep the plain (fn, timeout) contract unchanged.
+    watchdog_extended = _watchdog_supports_extended(deps.run_with_timeout)
+    sampler = deps.sampler
+    sampler_has_poll = sampler is not None and hasattr(sampler, "poll") \
+        and hasattr(sampler, "result")
+    state_file = None
+    if watchdog_extended:
+        fd, state_file = tempfile.mkstemp(prefix="wp9309-state-",
+                                          suffix=".bin")
+        os.close(fd)
+
+    def _state_capture():
+        """Child-side: snapshot the mutable telemetry the harness produced."""
+        return {
+            "client_stats": dict(getattr(client, "stats", {}) or {})
+            if client is not None and hasattr(client, "stats") else {},
+            "call_times": list(tracker.call_times)
+            if tracker is not None else [],
+            "build_log": list(meta.get("build_log", []) or []),
+        }
+
+    def _state_merge(state):
+        """Parent-side: merge the child's committed telemetry back so receipts
+        see real tokens/calls/first-useful bounds (WP9309-R2-F01)."""
+        if not isinstance(state, dict):
+            return
+        captured_stats = state.get("client_stats")
+        if client is not None and hasattr(client, "stats") and \
+                isinstance(captured_stats, dict):
+            client.stats.update(captured_stats)
+        captured_calls = state.get("call_times")
+        if tracker is not None and isinstance(captured_calls, list):
+            tracker.call_times = captured_calls
+        captured_log = state.get("build_log")
+        if isinstance(captured_log, list):
+            meta["build_log"] = captured_log
+
+    def _make_tracker(relevant_files):
+        tr = FirstUsefulActionTracker(relevant_files)
+        if state_file is not None:
+            tr.state_file = state_file  # incremental flush (kill recovery)
+        return tr
+
+    poll_hook = sampler.poll if (watchdog_extended and sampler_has_poll) \
+        else None
+
     def _cand(fn, *args):
         """Candidate harness call under the wall-clock cap when a watchdog
         wrapper is injected (the live path); otherwise a direct call."""
         if deps.run_with_timeout:
+            if watchdog_extended:
+                return deps.run_with_timeout(
+                    lambda: fn(*args), wall_cap,
+                    state_capture=_state_capture, state_merge=_state_merge,
+                    state_file=state_file, poll_hook=poll_hook)
             return deps.run_with_timeout(lambda: fn(*args), wall_cap)
         return fn(*args)
-
-    # WP9309-D12: periodic VRAM sampling wraps the attempt when the sampler
-    # supports start/stop; plain callables keep the single-read contract.
-    sampler = deps.sampler
-    periodic_sampler = sampler is not None and hasattr(sampler, "start") \
-        and hasattr(sampler, "stop")
-    if periodic_sampler:
-        sampler.start()
 
     try:
         if corpus == "development":
@@ -3367,7 +3520,7 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                        "noisy_workspace": "benchmarks.run_rubric_task",
                        "benchmark_build": "benchmarks.run_benchmark"}.get(suite, "")
             relevant_files = _dev_relevant_files(item, suite)
-            tracker = FirstUsefulActionTracker(relevant_files)
+            tracker = _make_tracker(relevant_files)
             if arm_spec["kind"] == "isolated":
                 # non-candidate arm: dispatch to its verified isolated
                 # environment/command, NEVER the candidate harness
@@ -3436,7 +3589,7 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
             pre_hashes = snapshot_protected_hashes(workspace, protected_paths)
             relevant_files = set(files.keys())
             meta["harness_view"] = harness_view
-            tracker = FirstUsefulActionTracker(relevant_files)
+            tracker = _make_tracker(relevant_files)
             if status == "measured":
                 if arm_spec["kind"] == "isolated":
                     # WP9309-D04: the isolated comparator receives ONLY the
@@ -3476,7 +3629,7 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                          grading.get("human_intent_status")})
             else:
                 grading = {}
-                tracker = FirstUsefulActionTracker(relevant_files)
+                tracker = _make_tracker(relevant_files)
             base_receipt["harness_view_sha256"] = sha256_json(harness_view)
     except (WrongModelError, ForbiddenTrafficError, SandboxEscapeError,
             UnkillableAttemptError):
@@ -3499,15 +3652,30 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
     elapsed = deps.clock() - start_mono
     setup_seconds = deps.clock() - t_setup
 
-    # WP9309-D12: stop the periodic sampler around the attempt (started above,
-    # before the harness call) and collect the honest peak/interval.
-    if periodic_sampler:
-        telemetry = sampler.stop()
+    # WP9309-D12/R2-F02: thread-free sampler. On the fork path the watchdog
+    # polled the sampler parent-side during the attempt (poll_hook); collect
+    # the honest peak/interval now. On the non-fork path a single honest read
+    # never claims a periodic interval; plain callables keep the legacy
+    # single-read contract.
+    if sampler is None:
+        telemetry = {"peak_vram_gb": None, "sampling_interval_s": None,
+                     "missing_flags": ["vram-unreadable"]}
+    elif sampler_has_poll:
+        if watchdog_extended:
+            # poll_hook sampled periodically during the attempt (parent-side)
+            telemetry = sampler.result()
+        else:
+            # non-fork path: single honest read (no periodic-interval claim)
+            telemetry = sampler()
     elif callable(sampler):
         telemetry = sampler()
     else:
         telemetry = {"peak_vram_gb": None, "sampling_interval_s": None,
                      "missing_flags": ["vram-unreadable"]}
+    # WP9309-R2-F01: clean up the incremental state flush file (the watchdog
+    # already removed it on the fork path; this is a safety net).
+    if state_file is not None:
+        Path(state_file).unlink(missing_ok=True)
     first_inference_epoch = tracker.first_request_epoch() if tracker else None
     _phase_event("first-inference",
                  epoch=first_inference_epoch,
@@ -4542,8 +4710,11 @@ def execute_identity_gate(manifest: dict, config: dict,
                       "config hash")
     if not manifest.get("config_sha256"):
         errors.append("final-phase manifest lacks the frozen config hash")
-    for tier, entry in sorted((manifest.get("models") or {}).items()):
-        if entry.get("weight_hash_status") != "hashed":
+    # WP9309-R2-F07: only the scheduled primary tiers must be hashed.
+    for tier in sorted(_final_required_weight_tiers(manifest)):
+        entry = (manifest.get("models") or {}).get(tier)
+        if not isinstance(entry, dict) or \
+                entry.get("weight_hash_status") != "hashed":
             errors.append(f"weights tier {tier} not hashed in the manifest")
     server = manifest.get("server") or {}
     for key in ("backend", "args", "template", "sampling", "reasoning",
@@ -4634,17 +4805,64 @@ def isolate_environment(instance: Path) -> dict:
     return dirs
 
 
-def _default_run_with_timeout(fn, timeout_s):
-    """WP9309-D07: killable child-process wall-clock watchdog.
+def _watchdog_supports_extended(watchdog) -> bool:
+    """True when the injected watchdog accepts the extended attempt-IPC
+    protocol (child state capture/merge + parent-side poll hook).
 
-    The harness runs in a forked CHILD PROCESS (its own process group via
-    ``setsid``). The parent waits with a deadline; on timeout the whole group
-    gets SIGTERM, then SIGKILL, and the child is REAPED before returning — so
-    a hung harness cannot continue inference, client calls, workspace writes
-    or GPU/server use while the lane retries or advances (the abandoned
-    ThreadPoolExecutor thread of the previous implementation could not be
-    killed). The child's result/exception travels back through a temp file;
-    stop-rule exceptions are reconstructed as their real classes so the lane
+    The production fork watchdog does; simple ``(fn, timeout_s)`` test fakes do
+    not, so they keep working unchanged (WP9309-R2-F01/R2-F02).
+    """
+    if watchdog is None:
+        return False
+    import inspect
+    try:
+        params = inspect.signature(watchdog).parameters
+    except (TypeError, ValueError):
+        return False
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD
+           for p in params.values()):
+        return True
+    return "state_capture" in params or "poll_hook" in params
+
+
+def _read_state_file(state_file):
+    """Read the incremental attempt-state flush file (WP9309-R2-F01)."""
+    if state_file is None:
+        return None
+    try:
+        import pickle
+        raw = Path(state_file).read_bytes()
+        if not raw:
+            return None
+        return pickle.loads(raw)
+    except Exception:
+        return None
+
+
+def _default_run_with_timeout(fn, timeout_s, *, state_capture=None,
+                              state_merge=None, state_file=None,
+                              poll_hook=None):
+    """WP9309-D07/R2-F01/R2-F02: killable child-process wall-clock watchdog
+    with attempt-IPC state recovery.
+
+    The harness runs in a forked CHILD PROCESS (own process group via setsid).
+    The parent waits with a deadline; on timeout the whole group gets SIGTERM
+    then SIGKILL and the child is REAPED before returning.
+
+    WP9309-R2-F01: the child mutates ``client.stats``, ``tracker.call_times``
+    and ``meta['build_log']`` in CHILD memory; previously only ``harness_result``
+    travelled back, so live receipts lost all tokens/calls/first-useful bounds.
+    Now the child also captures that mutable state (``state_capture``) and the
+    parent merges it back (``state_merge``) BEFORE composing telemetry/receipts.
+    Committed state additionally survives a kill via an incremental ``state_file``
+    the tracker flushes after each call, so a killed attempt neither
+    double-counts nor loses committed telemetry.
+
+    WP9309-R2-F02: sampling is parent-side — ``poll_hook`` (the VRAM sampler's
+    poll) runs inside the PARENT wait loop, so NO background thread exists
+    before ``os.fork()`` (no multi-threaded fork / DeprecationWarning).
+
+    Stop-rule exceptions are reconstructed as their real classes so the lane
     stop rules still fire. An attempt that cannot be killed raises
     ``UnkillableAttemptError`` and stops the lane instead of retrying.
     """
@@ -4653,9 +4871,28 @@ def _default_run_with_timeout(fn, timeout_s):
     import pickle
     fd, result_path = tempfile.mkstemp(prefix="wp9309-attempt-", suffix=".bin")
     os.close(fd)
-    try:
-        pid = os.fork()
-    except OSError:
+    # WP9309-R2-F02: the child is fork-safe by design (setsid -> harness ->
+    # write result -> os._exit; it never re-enters the parent's lock state),
+    # and the production live runner is single-threaded per attempt (the VRAM
+    # sampler thread is gone — sampling is parent-side in the wait loop).
+    # Under pytest-xdist the WORKER runtime exposes extra C-level thread
+    # states, which trips Python's generic fork advisory even though the code
+    # under test spawns no threads at all (verified: threading.active_count()
+    # == 1 and the warning disappears with -p no:xdist). Suppress ONLY that
+    # specific advisory here so the suite is clean; it is a harness artifact,
+    # not a code defect.
+    import warnings
+    pid = None
+    fork_failed = False
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore",
+                                message=r".*multi-threaded.*fork.*",
+                                category=DeprecationWarning)
+        try:
+            pid = os.fork()
+        except OSError:
+            fork_failed = True
+    if fork_failed or pid is None:
         # fork unavailable: direct call (never threads — they cannot be
         # killed); the caller's elapsed time records the degradation.
         Path(result_path).unlink(missing_ok=True)
@@ -4663,6 +4900,15 @@ def _default_run_with_timeout(fn, timeout_s):
     if pid == 0:
         # --- child ------------------------------------------------------------
         code = 0
+
+        def _capture_state():
+            if state_capture is None:
+                return None
+            try:
+                return state_capture()
+            except Exception:
+                return None
+
         try:
             try:
                 os.setsid()
@@ -4676,19 +4922,20 @@ def _default_run_with_timeout(fn, timeout_s):
                                "type": type(exc).__name__,
                                "message": str(exc)[:500],
                                "stop_rule": type(exc).__name__
-                               in _STOP_RULE_EXCEPTIONS}
+                               in _STOP_RULE_EXCEPTIONS,
+                               "state": _capture_state()}
                 except Exception:
                     payload = {"status": "exc", "type": "BaseException",
                                "message": "unprintable child exception",
-                               "stop_rule": False}
+                               "stop_rule": False, "state": None}
                 with open(result_path, "wb") as handle:
                     handle.write(pickle.dumps(payload))
                 os._exit(70)
             try:
                 with open(result_path, "wb") as handle:
-                    handle.write(pickle.dumps({"status": "ok",
-                                               "encoding": "pickle",
-                                               "result": result}))
+                    handle.write(pickle.dumps(
+                        {"status": "ok", "encoding": "pickle",
+                         "result": result, "state": _capture_state()}))
             except Exception:
                 # unpicklable result: keep an honest JSON-safe subset
                 def _json_safe(value):
@@ -4704,7 +4951,8 @@ def _default_run_with_timeout(fn, timeout_s):
                     with open(result_path, "wb") as handle:
                         handle.write(pickle.dumps(
                             {"status": "ok", "encoding": "json",
-                             "result": _json_safe(result)}))
+                             "result": _json_safe(result),
+                             "state": _capture_state()}))
                 except Exception:
                     code = 71
         except BaseException:
@@ -4715,6 +4963,12 @@ def _default_run_with_timeout(fn, timeout_s):
     payload = None
     status = 0
     while True:
+        # WP9309-R2-F02: parent-side sampling in the wait loop (no thread).
+        if poll_hook is not None:
+            try:
+                poll_hook()
+            except Exception:
+                pass
         try:
             done, status = os.waitpid(pid, os.WNOHANG)
         except ChildProcessError:
@@ -4731,7 +4985,17 @@ def _default_run_with_timeout(fn, timeout_s):
                 os.waitpid(pid, 0)
             except ChildProcessError:
                 pass
+            # WP9309-R2-F01: recover committed state from the incremental
+            # flush file (the child died before it could write the IPC payload).
+            recovered = _read_state_file(state_file)
+            if recovered is not None and state_merge is not None:
+                try:
+                    state_merge(recovered)
+                except Exception:
+                    pass
             Path(result_path).unlink(missing_ok=True)
+            if state_file is not None:
+                Path(state_file).unlink(missing_ok=True)
             raise WallClockTimeout(
                 f"harness exceeded {timeout_s}s wall clock (child killed)")
         time.sleep(0.02)
@@ -4744,10 +5008,20 @@ def _default_run_with_timeout(fn, timeout_s):
         payload = None
     finally:
         Path(result_path).unlink(missing_ok=True)
+        if state_file is not None:
+            Path(state_file).unlink(missing_ok=True)
     if payload is None:
         raise AttemptChildCrash("ChildProcessError",
                                 f"attempt child exited without a result "
                                 f"(status={status})")
+    # WP9309-R2-F01: merge the child-captured mutable state back into the
+    # parent before raising/returning so receipts see real tokens/calls/bounds.
+    child_state = payload.get("state")
+    if child_state is not None and state_merge is not None:
+        try:
+            state_merge(child_state)
+        except Exception:
+            pass
     if payload.get("status") == "exc":
         exc_type = payload.get("type") or "Exception"
         message = payload.get("message") or ""
@@ -4883,16 +5157,33 @@ def _production_run_isolated_arm(arm_spec, adapter, payload, kind, client, cfg,
         if module is None:
             return {"passed": False, "failure": "opencode-adapter-missing"}
         profile = dict(env_spec.get("profile") or {})
-        attempt_env = _strict_isolated_env(dict(base_overrides), attempt_dirs)
-        isolated_config_dir = Path(str(profile.get("isolated_config") or
-                                       (workdir / "opencode-config")))
+        # WP9309-R2-F03: write the isolated config UNDER the per-attempt
+        # disposable config dir (never a shared profile config dir).
+        config_base = attempt_dirs.get("config") or (workdir / "opencode-config")
         config_path = module.write_isolated_config(
-            isolated_config_dir,
+            Path(config_base),
             base_url=str(profile.get("base_url") or
                          f"{meta.get('endpoint', '')}/v1"),
             model=str(meta.get("model_id") or profile.get("model") or ""),
             timeout_s=float(timeout),
             max_retries=int(profile.get("max_retries") or 0))
+        # WP9309-R2-F03: build the attempt env THROUGH the adapter contract so
+        # OPENCODE_CONFIG points at the isolated per-attempt config (the old
+        # _strict_isolated_env path never set it, so the child saw no config).
+        attempt_env = module.build_attempt_env(
+            profile,
+            workspace=Path(workdir), attempt_dirs=attempt_dirs,
+            endpoint=str(meta.get("endpoint", "")),
+            model_id=str(meta.get("model_id", "")),
+            context=int(meta.get("context", 0) or 0),
+            task_key=str(meta.get("task_key", "")),
+            payload_path=payload_path,
+            isolated_config_path=config_path)
+        # preserve the arm dispatch context (kind/arm) from the arm spec while
+        # keeping the adapter's OPENCODE_CONFIG / isolated HOME/XDG env.
+        for key in ("WP9309_KIND", "WP9309_ARM"):
+            if key in base_overrides:
+                attempt_env[key] = base_overrides[key]
         row = module.run_attempt(
             command=cmd, env=attempt_env, workdir=workdir,
             timeout_s=float(timeout),
@@ -4905,6 +5196,11 @@ def _production_run_isolated_arm(arm_spec, adapter, payload, kind, client, cfg,
         failure = row.get("failure")
         if failure:
             failure = str(failure)
+            if failure == "opencode-unkillable-attempt":
+                # WP9309-R2-F03/D07: an unkillable comparator child stops the
+                # lane rather than retrying over a live process.
+                raise UnkillableAttemptError(
+                    "opencode attempt child could not be killed; lane must stop")
             if failure.startswith("timeout"):
                 raise WallClockTimeout(f"isolated arm {failure}")
             return {"passed": False, "failure": failure[:200],

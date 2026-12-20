@@ -3,25 +3,27 @@
 # WP-9309 G6c — Protocolo de benchmark local
 
 Estado: **implementación + ventanas acotadas de calibración de desarrollo
-ejecutadas + WP-9309 REPAIR 2 (hallazgos de diagnóstico D01–D16) aplicado; la
-matriz completa NO se ha ejecutado y G6c completo sigue explícitamente
-BLOCKED — una reparación offline no puede certificar la cualificación.** Este
-documento describe el ejecutor de benchmark local, su protocolo congelado y cómo
-leer su evidencia. **No se reclama aquí ninguna medición de benchmark
-completa.** El ejecutor está implementado y validado sin conexión (preflight,
-freeze, verify, report y **129** pruebas unitarias offline del ejecutor;
-**263** en la suite dirigida de nueve archivos de la §6 del plan = 134 del repo
-+ 129 del ejecutor). Se ejecutaron ventanas acotadas de calibración de
-desarrollo en los commits de calibración de desarrollo (§9 Historial de
-ejecuciones); la matriz completa (núcleo 2,208 celdas; mínimo final 2,928 con
-un comparador externo verificado; opcional 3,648 con la base publicada v0.9.5)
-**no** se ha ejecutado. Cada número que produzca una ejecución acotada o futura
-debe provenir de recibos en crudo, nunca de este documento.
+ejecutadas + WP-9309 REPAIR 2 (hallazgos de diagnóstico D01–D16) y REPAIR 3
+(hallazgos de revisión independiente R2-F01–R2-F07) aplicados; la matriz
+completa NO se ha ejecutado y G6c completo sigue explícitamente BLOCKED — una
+reparación offline no puede certificar la cualificación.** Este documento
+describe el ejecutor de benchmark local, su protocolo congelado y cómo leer su
+evidencia. **No se reclama aquí ninguna medición de benchmark completa.** El
+ejecutor está implementado y validado sin conexión (preflight, freeze, verify,
+report y **138** pruebas unitarias offline del ejecutor; **272** en la suite
+dirigida de nueve archivos de la §6 del plan = 134 del repo + 138 del ejecutor).
+Se ejecutaron ventanas acotadas de calibración de desarrollo en los commits de
+calibración de desarrollo (§9 Historial de ejecuciones); la matriz completa
+(núcleo 2,208 celdas; mínimo final 2,928 con un comparador externo verificado;
+opcional 3,648 con la base publicada v0.9.5) **no** se ha ejecutado. Cada número
+que produzca una ejecución acotada o futura debe provenir de recibos en crudo,
+nunca de este documento.
 
 Paquete de trabajo: WP-9309 · Puerta: G6c · Ejecutor: `bench/wp9309/run.py`
 (versión `wp9309-g6c-2`) · Rama: `wp-9309-r2` en el commit base `02686081`
-(v0.9.6-dev), con las correcciones WP-9309 REPAIR 1 (F01–F10) y REPAIR 2
-(D01–D16). La cabeza aceptada pre-reparación fue `4c6973ec`.
+(v0.9.6-dev), con las correcciones WP-9309 REPAIR 1 (F01–F10), REPAIR 2
+(D01–D16) y REPAIR 3 (R2-F01–R2-F07). La cabeza aceptada pre-reparación fue
+`4c6973ec`.
 
 Esto es herramienta solo de bench. No modifica código de producto, no hace
 llamadas alojadas ni de pago y no descarga nada.
@@ -109,10 +111,12 @@ de lo contrario cada nivel se registra con
 `weight_hash_status: "unavailable"` (o `"skipped-at-request"`), nunca
 fabricado. La **fase final (`final-frozen-candidate`) falla cerrada** ante
 hashes de wheel faltantes/no coincidentes, imports candidate editables/de fuente
-o no verificados, hashes de pesos omitidos, metadatos de
+o no verificados, hashes de pesos omitidos de los **niveles primarios
+programados** (el nivel opcional 35B solo se requiere cuando realmente se
+programa — no se ejecuta por defecto), metadatos de
 servidor/modelo/plantilla/muestreo/razonamiento/herramientas/contexto-efectivo
 faltantes, y se rechazan `--force`/`--skip-weight-hashes` en esa fase
-(WP9309-D02).
+(WP9309-D02, WP9309-R2-F07).
 
 El ejecutor de producción **nunca inserta la raíz del repositorio en
 `sys.path`** (WP9309-D01): `pedacito` se resuelve solo desde el
@@ -435,7 +439,7 @@ Reglas impuestas por el ejecutor y afirmadas por pruebas:
   `report --human-review <archivo>` importa **evidencia de revisión de intención
   humana independientemente validada** (firmada/anotada por tarea/raíz con un
   digest de evidencia de 64-hex, revisor independiente declarado, celdas
-  desconocidas rechazadas, resoluciones conflicting rechazadas, **nunca
+  desconocidas rechazadas, resoluciones contradictorias rechazadas, **nunca
   auto-aprobada**); una raíz pendiente se verifica **solo** con tal evidencia.
   Sin ella, pendiente sigue pendiente y las métricas LH7 verificadas siguen
   bloqueadas (WP9309-D16);
@@ -555,7 +559,7 @@ y se reportan para WPs de producto separados (WP9309-D05/D08):
    producto separado o aislamiento externo confiable.
 
 Ambos huecos mantienen G6c completo explícitamente **BLOCKED**; una reparación
-de bench offline no puede certificarlos Away.
+de bench offline no puede certificarlos ni resolverlos.
 
 ---
 
@@ -610,11 +614,25 @@ artefacto-por-brazo, cableado de adaptador/perfil OpenCode, sanitización de
 payload/entorno aislado, calificación fail-closed con bwrap, watchdog de proceso
 hijo matable, esquema estricto de entorno de brazo, etiquetas de arnés/estado
 físico/conteos de programación, tope de ventana restante + eventos de fase +
-Muestreo periódica de VRAM + directorios de perfil por intento, allowlist exacta
+Muestreo periódico de VRAM + directorios de perfil por intento, allowlist exacta
 de endpoint + rechazo de redirecciones + denylist de entorno de comparador,
 docs/config corregidos, separación de puerta herramienta/final + importación de
-revisión humana) con pruebas offline. **No se ha ejecutado ninguna matriz en vivo
-desde esas correcciones**; la siguiente ventana acotada debe ser re-autorizada
-por el coordinador. Ninguna de estas ventanas constituye una pasada de
-cualificación de G6c, y Repair 2 mismo no certifica nada — sigue la revisión
-independiente.
+revisión humana) con pruebas offline. Una re-verificación crítica independiente
+de Repair 2 devolvió FAIL con los hallazgos R2-F01–R2-F07; **REPAIR 3**
+(excepción objetivo autorizada por el propietario bajo el tope de reparaciones
+agotado) los corrigió: el watchdog de fork ahora devuelve al padre el
+`client.stats`/`tracker.call_times`/`build_log` del hijo (los tokens/llamadas/
+primera-respuesta/cotas de primera-acción-útil en vivo ya no se descartan), el
+muestreo de VRAM es libre de hilos y del lado del padre (sin fork
+multihilo), el brazo OpenCode construye su entorno de intento a través del
+contrato del adaptador (OPENCODE_CONFIG llega al hijo; un comparador inmatable
+detiene el carril; el adaptador hermano se carga bajo `python -I`), el tope de
+ventana restante rechaza un intento que cruza el plazo en lugar de fallar abierto
+a 180 s, las comprobaciones de raíz de fuente/import usan ascendencia relativa
+de ruta (sin falsos positivos de venvs hermanos), los recibos de emergencia del
+comparador llevan `binary_sha256`, y el hashing de pesos final se limita a los
+niveles primarios programados. **No se ha ejecutado ninguna matriz en vivo desde
+esas correcciones**; la siguiente ventana acotada debe ser re-autorizada por el
+coordinador. Ninguna de estas ventanas constituye una pasada de cualificación de
+G6c, y Repairs 2/3 mismos no certifican nada — sigue una re-verificación
+independiente fresca.
