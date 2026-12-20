@@ -1246,14 +1246,30 @@ def _parse_token_bound(value: Any) -> tuple[int | None, bool]:
         return None, False
     if isinstance(value, bool):
         return None, True
-    if isinstance(value, float):
-        if not math.isfinite(value) or not value.is_integer():
+    if isinstance(value, int):
+        try:
+            n = value if type(value) is int else int.__int__(value)
+        except (TypeError, ValueError):
             return None, True
-        value = int(value)
-    try:
-        n = int(value)
-    except (TypeError, ValueError):
-        return None, True
+    elif isinstance(value, float):
+        try:
+            f = value if type(value) is float else float.__float__(value)
+        except (TypeError, ValueError):
+            return None, True
+        if not math.isfinite(f) or not f.is_integer():
+            return None, True
+        n = int(f)
+    elif isinstance(value, str):
+        try:
+            s = value if type(value) is str else str.__str__(value)
+            n = int(s)
+        except (TypeError, ValueError):
+            return None, True
+    else:
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            return None, True
     if n < 0:
         return None, True
     return n, False
@@ -1429,31 +1445,82 @@ def _payload_cache_ttl_hours(payload: dict[str, Any]) -> tuple[bool, float]:
     return has_cache, ttl_hours
 
 
+class _BillingCanonicalLimitExceeded(Exception):
+    pass
+
+
+def _exact_str(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value if type(value) is str else str.__str__(value)
+    return str(value)
+
+
 def _canonicalize_billing_containers(
-    value: Any, *, max_depth: int = 64,
+    value: Any,
+    *,
+    max_depth: int = 64,
+    max_nodes: int = 262_144,
+    max_shared_nodes: int = 32_768,
+    max_shared_chars: int = 16 * 1024 * 1024,
 ) -> tuple[Any, bool]:
     """Normalize containers to plain JSON types and flag non-canonical input.
 
     Defense-in-depth for direct billing callers: cycles, non-JSON values,
-    non-string/duplicate keys, over-deep nesting, and non-finite floats are
-    flagged so strict quoting fails closed instead of silently undercounting.
+    non-string/duplicate keys, over-deep nesting, node ceilings,
+    shared-reference expansion, and non-finite floats are flagged so strict
+    quoting fails closed instead of silently undercounting.
     """
     active: set[int] = set()
+    seen_containers: dict[int, Any] = {}
+    seen_large_strings: dict[int, Any] = {}
+    nodes = 0
+    shared_nodes = 0
+    shared_chars = 0
     invalid = False
 
-    def _walk(val: Any, depth: int) -> Any:
+    def _count_node(in_shared: bool) -> None:
+        nonlocal nodes, shared_nodes
+        nodes += 1
+        if nodes > max_nodes:
+            raise _BillingCanonicalLimitExceeded()
+        if in_shared:
+            shared_nodes += 1
+            if shared_nodes > max_shared_nodes:
+                raise _BillingCanonicalLimitExceeded()
+
+    def _account_str(raw_obj: Any, s: str, in_shared: bool) -> None:
+        nonlocal shared_chars
+        if len(s) >= 1024:
+            if in_shared or id(raw_obj) in seen_large_strings:
+                shared_chars += len(s)
+                if shared_chars > max_shared_chars:
+                    raise _BillingCanonicalLimitExceeded()
+            else:
+                seen_large_strings[id(raw_obj)] = raw_obj
+        elif in_shared:
+            shared_chars += len(s)
+            if shared_chars > max_shared_chars:
+                raise _BillingCanonicalLimitExceeded()
+
+    def _walk(val: Any, depth: int, in_shared: bool) -> Any:
         nonlocal invalid
         if val is None:
+            _count_node(in_shared)
             return None
         if isinstance(val, bool):
+            _count_node(in_shared)
             return bool(val)
         if isinstance(val, int):
+            _count_node(in_shared)
             try:
                 return val if type(val) is int else int.__int__(val)
             except Exception:
                 invalid = True
                 return 0
         if isinstance(val, float):
+            _count_node(in_shared)
             try:
                 f = val if type(val) is float else float.__float__(val)
             except Exception:
@@ -1467,8 +1534,11 @@ def _canonicalize_billing_containers(
             try:
                 s = val if type(val) is str else str.__str__(val)
             except Exception:
+                _count_node(in_shared)
                 invalid = True
                 return ""
+            _account_str(val, s, in_shared)
+            _count_node(in_shared)
             try:
                 s.encode("utf-8")
             except UnicodeEncodeError:
@@ -1476,32 +1546,42 @@ def _canonicalize_billing_containers(
             return s
         if isinstance(val, Mapping):
             if depth >= max_depth:
+                _count_node(in_shared)
                 invalid = True
                 return {}
             oid = id(val)
             if oid in active:
+                _count_node(in_shared)
                 invalid = True
                 return {}
+            child_shared = in_shared or (oid in seen_containers)
+            seen_containers.setdefault(oid, val)
+            _count_node(child_shared)
             active.add(oid)
             try:
                 out: dict[str, Any] = {}
                 for k, v in val.items():
                     if not isinstance(k, str):
+                        _count_node(child_shared)
                         invalid = True
                         continue
                     try:
                         ks = k if type(k) is str else str.__str__(k)
                     except Exception:
+                        _count_node(child_shared)
                         invalid = True
                         continue
                     try:
                         ks.encode("utf-8")
                     except UnicodeEncodeError:
                         invalid = True
+                    _account_str(k, ks, child_shared)
                     if ks in out:
                         invalid = True
-                    out[ks] = _walk(v, depth + 1)
+                    out[ks] = _walk(v, depth + 1, child_shared)
                 return out
+            except _BillingCanonicalLimitExceeded:
+                raise
             except Exception:
                 invalid = True
                 return {}
@@ -1509,29 +1589,65 @@ def _canonicalize_billing_containers(
                 active.remove(oid)
         if isinstance(val, (list, tuple)):
             if depth >= max_depth:
+                _count_node(in_shared)
                 invalid = True
                 return []
             oid = id(val)
             if oid in active:
+                _count_node(in_shared)
                 invalid = True
                 return []
+            child_shared = in_shared or (oid in seen_containers)
+            seen_containers.setdefault(oid, val)
+            _count_node(child_shared)
             active.add(oid)
             try:
-                return [_walk(item, depth + 1) for item in val]
+                return [
+                    _walk(item, depth + 1, child_shared) for item in val
+                ]
+            except _BillingCanonicalLimitExceeded:
+                raise
             except Exception:
                 invalid = True
                 return []
             finally:
                 active.remove(oid)
+        _count_node(in_shared)
         invalid = True
         return None
 
     try:
-        canonical = _walk(value, 0)
-    except RecursionError:
+        canonical = _walk(value, 0, False)
+    except (_BillingCanonicalLimitExceeded, RecursionError):
         invalid = True
-        canonical = {}
+        canonical = [] if isinstance(value, (list, tuple)) else {}
     return canonical, invalid
+
+
+def _prepare_billing_inputs(
+    payload: Any, messages: Any,
+) -> tuple[dict[str, Any], list[Any] | None, list[str], bool]:
+    unknown: list[str] = []
+    payload_is_dict = isinstance(payload, dict)
+    if payload is not None and not payload_is_dict:
+        unknown.append("payload:non_dict")
+        canon_payload: dict[str, Any] = {}
+    elif payload_is_dict:
+        canon_payload, bad = _canonicalize_billing_containers(payload)
+        if bad:
+            unknown.append("payload:non_canonical")
+    else:
+        canon_payload = {}
+    canon_messages: list[Any] | None = None
+    if messages is not None:
+        if isinstance(messages, (list, tuple)):
+            canon_messages, mbad = _canonicalize_billing_containers(messages)
+            if mbad:
+                unknown.append("messages:non_canonical")
+        else:
+            canon_messages = None
+            unknown.append("messages:non_canonical")
+    return canon_payload, canon_messages, unknown, payload_is_dict
 
 
 def estimate_payload_tokens(
@@ -1552,6 +1668,33 @@ def estimate_payload_tokens(
     bytes, conservative framing, proven attachment dimensions); ``None`` when
     any component is unknown. Strict limits must only use the proven bound.
     """
+    canon_payload, canon_messages, initial_unknown, _payload_is_dict = (
+        _prepare_billing_inputs(payload, messages))
+    return _estimate_canonical_payload_tokens(
+        canon_payload,
+        messages=canon_messages,
+        initial_unknown=initial_unknown,
+        max_tokens=max_tokens,
+        estimate_fn=estimate_fn,
+        effort=_exact_str(effort),
+        proven_input_bound=proven_input_bound,
+        input_token_bound=input_token_bound,
+        proven_input_tokens=proven_input_tokens,
+    )
+
+
+def _estimate_canonical_payload_tokens(
+    payload: dict[str, Any],
+    *,
+    messages: list[Any] | None = None,
+    initial_unknown: tuple[str, ...] | list[str] = (),
+    max_tokens: int = 0,
+    estimate_fn=None,
+    effort: str = "",
+    proven_input_bound: int | None = None,
+    input_token_bound: int | None = None,
+    proven_input_tokens: int | None = None,
+) -> dict[str, Any]:
     est = estimate_fn or _default_estimate_tokens
 
     msg_tokens = 0
@@ -1564,22 +1707,7 @@ def estimate_payload_tokens(
     bound_images = 0
     bound_tools = 0
     bound_schemas = 0
-    unknown_components: list[str] = []
-    if payload is not None and not isinstance(payload, dict):
-        unknown_components.append("payload:non_dict")
-    payload = payload if isinstance(payload, dict) else {}
-    if isinstance(payload, dict):
-        payload, payload_non_canonical = _canonicalize_billing_containers(payload)
-        if payload_non_canonical:
-            unknown_components.append("payload:non_canonical")
-    if messages is not None:
-        if isinstance(messages, (list, tuple)):
-            messages, messages_non_canonical = (
-                _canonicalize_billing_containers(messages))
-            if messages_non_canonical:
-                unknown_components.append("messages:non_canonical")
-        else:
-            unknown_components.append("messages:non_canonical")
+    unknown_components: list[str] = list(initial_unknown)
 
     explicit_bound_val: int | None = None
     explicit_bound_bad = False
@@ -1771,12 +1899,25 @@ def estimate_payload_tokens(
                 out_cap = max(out_cap, n)
     if isinstance(max_tokens, bool):
         out_invalid = True
-    elif max_tokens:
-        n, bad = _parse_token_bound(max_tokens)
-        if bad:
+    else:
+        mt = max_tokens
+        if isinstance(max_tokens, int):
+            try:
+                mt = (max_tokens if type(max_tokens) is int
+                      else int.__int__(max_tokens))
+            except Exception:
+                mt = max_tokens
+        try:
+            mt_truthy = bool(mt)
+        except Exception:
+            mt_truthy = False
             out_invalid = True
-        elif n is not None and out_cap <= 0:
-            out_cap = n
+        if mt_truthy:
+            n, bad = _parse_token_bound(mt)
+            if bad:
+                out_invalid = True
+            elif n is not None and out_cap <= 0:
+                out_cap = n
 
     # Completion multiplicity priced by every provider field that requests N
     # completions; invalid/zero counts make the output bound unknown.
@@ -1873,7 +2014,7 @@ def estimate_payload_tokens(
         u for u in unknown_components
         if u.startswith((
             "attachment:", "messages:", "tools:", "schemas:", "continuation:",
-            "cache_ref:", "input:",
+            "cache_ref:", "input:", "payload:",
         ))
     ]
     input_confidence = (
@@ -1958,23 +2099,29 @@ def quote_attempt(
     ``count_confidence='unknown'`` so strict mode refuses before dispatch.
     """
     now = time.time()
-    est = estimate_payload_tokens(
-        payload,
-        messages=messages,
+    canon_payload, canon_messages, initial_unknown, payload_is_dict = (
+        _prepare_billing_inputs(payload, messages))
+    wire_model_clean = _exact_str(wire_model).strip()
+    effort_clean = _exact_str(effort)
+    service_tier_clean = _exact_str(service_tier)
+    cfg_model_clean = _exact_str(getattr(cfg, "model", "") or "").strip()
+    est = _estimate_canonical_payload_tokens(
+        canon_payload,
+        messages=canon_messages,
+        initial_unknown=initial_unknown,
         max_tokens=max_tokens,
         estimate_fn=estimate_fn,
-        effort=effort,
+        effort=effort_clean,
         proven_input_bound=proven_input_bound,
         input_token_bound=input_token_bound,
         proven_input_tokens=proven_input_tokens,
     )
-    payload_model = payload.get("model") if isinstance(payload, dict) else None
-    model = str(
-        wire_model
-        or payload_model
-        or getattr(cfg, "model", "")
-        or ""
-    ).strip()
+    payload_has_model = payload_is_dict and "model" in canon_payload
+    payload_model = canon_payload.get("model") if payload_has_model else None
+    payload_model_text = (
+        payload_model.strip() if isinstance(payload_model, str) else ""
+    )
+    model = wire_model_clean or payload_model_text or cfg_model_clean
 
     input_upper = est["upper_bound_input_tokens"]
     proven_input_tokens = int(input_upper) if input_upper is not None else int(est["fallback_upper_bound_input_tokens"])
@@ -2017,16 +2164,12 @@ def quote_attempt(
     unknown_components = list(est["unknown_components"])
     if storage_unknown:
         unknown_components.append("storage:unknown")
-    wire_model_text = str(wire_model or "").strip()
-    payload_model_text = (
-        str(payload_model).strip()
-        if isinstance(payload_model, str) else "")
-    if (isinstance(payload, dict) and "model" in payload
-            and not isinstance(payload["model"], str)):
+    if payload_has_model and not isinstance(payload_model, str):
         unknown_components.append("model:wire_mismatch")
-    elif (wire_model_text and payload_model_text
-          and payload_model_text.lower() != wire_model_text.lower()):
+    elif (wire_model_clean and payload_model_text
+          and payload_model_text.lower() != wire_model_clean.lower()):
         unknown_components.append("model:wire_mismatch")
+    unknown_components = list(dict.fromkeys(unknown_components))
 
     upper_bound: float | None
     defensible_upper: float | None = None
@@ -2076,10 +2219,12 @@ def quote_attempt(
         endpoint=rates.endpoint,
         provider=rates.provider,
         billing_mode=rates.billing_mode,
-        effort=str(effort or ""),
-        service_tier=str(
-            service_tier
-            or (payload.get("service_tier") if isinstance(payload, dict) else "")
+        effort=effort_clean,
+        service_tier=(
+            service_tier_clean
+            or (_exact_str(
+                canon_payload.get("service_tier")
+                if payload_is_dict else "") or "")
             or "standard"
         ),
         context_tier=rates.context_tier,

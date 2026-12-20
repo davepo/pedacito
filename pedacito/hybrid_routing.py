@@ -571,7 +571,14 @@ def _payload_contains_blocked_text(
 
 def _sanitize_extra(extra: Any, segments: Iterable[Any]) -> dict:
     """Strip reserved/leaky keys from caller extra payload fields."""
-    source = dict(extra) if isinstance(extra, Mapping) else {}
+    if extra is None:
+        return {}
+    if not isinstance(extra, Mapping):
+        raise RescueDenied(("invalid_payload_structure",))
+    # Canonicalize the original mapping directly so duplicate-key evidence from
+    # custom Mapping.items() and str-subclass key collisions are preserved
+    # before reserved-field filtering.
+    source = _canonicalize_json_value(extra)
     clean: dict[str, Any] = {}
     for key, value in source.items():
         if key == "messages":
@@ -580,7 +587,7 @@ def _sanitize_extra(extra: Any, segments: Iterable[Any]) -> dict:
         if key == "files":
             reduced = _filter_files_payload(value, segments)
             if reduced not in (None, {}, []):
-                clean["files"] = reduced
+                clean["files"] = _canonicalize_json_value(reduced)
             continue
         clean[key] = value
     return clean
@@ -601,34 +608,68 @@ def _reject_json_constant(const: str) -> Any:
 
 def _canonicalize_json_value(
     value: Any, *, max_depth: int = 128, max_nodes: int = 1_000_000,
+    max_shared_nodes: int = 65_536,
+    max_shared_chars: int = 16 * 1024 * 1024,
 ) -> Any:
     """Recursively normalize any Python value into a plain JSON value.
 
     Ancestor-container cycle detection allows valid shared-reference DAGs while
-    rejecting true cycles. All containers become exact built-in ``dict``/``list``
-    so serialization, wire inspection, and billing consume identical structures.
+    rejecting true cycles. Shared-reference expansion is bounded so diamond
+    DAGs and repeated large strings cannot amplify serialization work. All
+    containers become exact built-in ``dict``/``list`` so serialization, wire
+    inspection, and billing consume identical structures.
     """
     active: set[int] = set()
+    seen_containers: dict[int, Any] = {}
+    seen_large_strings: dict[int, Any] = {}
     nodes = 0
+    shared_nodes = 0
+    shared_chars = 0
 
-    def _walk(val: Any, depth: int) -> Any:
-        nonlocal nodes
+    def _count_node(in_shared: bool) -> None:
+        nonlocal nodes, shared_nodes
         nodes += 1
         if nodes > max_nodes:
             raise RescueDenied(("invalid_payload_structure",))
+        if in_shared:
+            shared_nodes += 1
+            if shared_nodes > max_shared_nodes:
+                raise RescueDenied(("invalid_payload_structure",))
+
+    def _account_str(raw_obj: Any, s: str, in_shared: bool) -> None:
+        nonlocal shared_chars
+        if len(s) >= 1024:
+            if in_shared or id(raw_obj) in seen_large_strings:
+                shared_chars += len(s)
+                if shared_chars > max_shared_chars:
+                    raise RescueDenied(("invalid_payload_structure",))
+            else:
+                seen_large_strings[id(raw_obj)] = raw_obj
+        elif in_shared:
+            shared_chars += len(s)
+            if shared_chars > max_shared_chars:
+                raise RescueDenied(("invalid_payload_structure",))
+
+    def _walk(val: Any, depth: int, in_shared: bool) -> Any:
         if val is None:
+            _count_node(in_shared)
             return None
         if isinstance(val, bool):
+            _count_node(in_shared)
             return bool(val)
         if isinstance(val, int):
+            _count_node(in_shared)
             return val if type(val) is int else int.__int__(val)
         if isinstance(val, float):
+            _count_node(in_shared)
             f = val if type(val) is float else float.__float__(val)
             if not math.isfinite(f):
                 raise RescueDenied(("invalid_payload_json",))
             return f
         if isinstance(val, str):
             s = val if type(val) is str else str.__str__(val)
+            _account_str(val, s, in_shared)
+            _count_node(in_shared)
             try:
                 s.encode("utf-8")
             except UnicodeEncodeError as exc:
@@ -640,6 +681,9 @@ def _canonicalize_json_value(
             oid = id(val)
             if oid in active:
                 raise RescueDenied(("invalid_payload_structure",))
+            child_shared = in_shared or (oid in seen_containers)
+            seen_containers.setdefault(oid, val)
+            _count_node(child_shared)
             active.add(oid)
             try:
                 out: dict[str, Any] = {}
@@ -652,9 +696,10 @@ def _canonicalize_json_value(
                     except UnicodeEncodeError as exc:
                         raise RescueDenied(
                             ("invalid_payload_encoding",)) from exc
+                    _account_str(k, ks, child_shared)
                     if ks in out:
                         raise RescueDenied(("duplicate_payload_json_key",))
-                    out[ks] = _walk(v, depth + 1)
+                    out[ks] = _walk(v, depth + 1, child_shared)
                 return out
             finally:
                 active.remove(oid)
@@ -664,15 +709,18 @@ def _canonicalize_json_value(
             oid = id(val)
             if oid in active:
                 raise RescueDenied(("invalid_payload_structure",))
+            child_shared = in_shared or (oid in seen_containers)
+            seen_containers.setdefault(oid, val)
+            _count_node(child_shared)
             active.add(oid)
             try:
-                return [_walk(item, depth + 1) for item in val]
+                return [_walk(item, depth + 1, child_shared) for item in val]
             finally:
                 active.remove(oid)
         raise RescueDenied(("invalid_payload_structure",))
 
     try:
-        return _walk(value, 0)
+        return _walk(value, 0, False)
     except RecursionError as exc:
         raise RescueDenied(("invalid_payload_structure",)) from exc
 
@@ -2337,9 +2385,8 @@ class ScopedRescueSession:
             if not decision.allowed:
                 self._record("preview_denied", reasons=list(decision.reasons))
                 raise RescueDenied(decision.reasons)
-        safe_extra = _sanitize_extra(extra, segments)
         try:
-            safe_extra = _coerce_json_object_payload(safe_extra)
+            safe_extra = _sanitize_extra(extra, segments)
         except RescueDenied as exc:
             self._record("preview_denied", reasons=list(exc.reasons),
                          provider=destination.provider)
@@ -4112,8 +4159,12 @@ def rescue_workflow_action(cfg: Any, root: str | Path, action: str,
         raw_extra = params.get("extra")
         if raw_extra is not None and not isinstance(raw_extra, Mapping):
             raise RescueDenied(("invalid_extra",))
-        extra = dict(raw_extra or {})
-        extra.update(extra_files or {})
+        extra = (
+            _canonicalize_json_value(raw_extra)
+            if raw_extra is not None else {}
+        )
+        if extra_files:
+            extra.update(extra_files)
         disk_paths: list[str] = []
         inline_files: dict[str, str] = {}
         raw_snapshots = params.get("snapshot_paths")
