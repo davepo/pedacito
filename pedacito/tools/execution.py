@@ -2527,6 +2527,26 @@ def _build_child_cfg(
     from .. import session_ctx
     from ..loop.types import detach_task_context
     child = session_ctx.clone_config(base_cfg)
+    # WP-9630: descendants share the root action recorder and carry their
+    # own role/child scope tags; a child's actions aggregate into the root
+    # log without duplicating entries.
+    _rec = (getattr(parent_cfg, "_action_recorder", None)
+            or getattr(base_cfg, "_action_recorder", None))
+    if _rec is not None:
+        try:
+            child._action_recorder = _rec
+        except Exception:
+            pass
+    try:
+        child._action_source = "subagent"
+        child._action_source_override = ""
+        child._action_role = str(role or "subagent")
+        child._action_parent_action_id = (
+            getattr(parent_cfg, "_action_parent_action_id", None)
+            if getattr(parent_cfg, "_action_parent_action_id", None) is not None
+            else getattr(base_cfg, "_action_parent_action_id", None))
+    except Exception:
+        pass
     # WP-9306 §3: the child shares the root economy execution state through
     # the usage lineage -- the same root allowances, never a fresh budget
     # (opt-in; inert without cfg._economy_execution_state).
@@ -3058,6 +3078,16 @@ def _run_prepared_child(
         root=child_root,
         parent_cfg=parent_cfg,
     )
+    try:
+        child_cfg._action_role = str(role or "subagent")
+        child_cfg._action_child_id = str(sid)
+        child_cfg._action_source = "subagent"
+        child_cfg._action_source_override = ""
+        if getattr(parent_cfg, "_action_parent_action_id", None) is not None:
+            child_cfg._action_parent_action_id = getattr(
+                parent_cfg, "_action_parent_action_id", None)
+    except Exception:
+        pass
     use_interleaved = _child_uses_interleaved(child_cfg, item_client)
     t0 = time.monotonic()
 
@@ -3660,13 +3690,17 @@ def tool_task_dispatch(
 
     def _build_parent_ctx():
         if cur_sess is not None:
-            if cur_sess.client is None and client is not None:
+            _needs_action_cfg = (
+                getattr(cfg, "_action_recorder", None) is not None
+                and getattr(cur_sess, "cfg", None) is not cfg
+            )
+            if (cur_sess.client is None and client is not None)                     or _needs_action_cfg:
                 return session_ctx.SessionContext(
                     session_id=cur_sess.session_id,
                     root=root_path or cur_sess.root,
                     cfg=cfg,
                     idx=index,
-                    client=client,
+                    client=client if client is not None else cur_sess.client,
                     event_bus=cur_sess.event_bus,
                     permission_broker=cur_sess.permission_broker,
                     cancel_event=cur_sess.cancel_event,

@@ -8,6 +8,7 @@ import sys
 import time
 from pathlib import Path
 
+from .. import action_log as action_log_mod
 from .. import config as config_mod
 from .. import events as events_mod
 from .. import fileio
@@ -68,6 +69,32 @@ def _fast_git_head(root) -> str:
         return head_txt[:12]
     except Exception:
         return ""
+
+
+def _record_edit_results(agent, results, start_e: float, start_m: float,
+                         *, dry_run: bool = False) -> None:
+    cfg = getattr(agent, "cfg", None)
+    if action_log_mod.recorder_for(cfg) is None:
+        return
+    end_e, end_m = time.time(), time.monotonic()
+    for r in results or ():
+        try:
+            ok = bool(getattr(r, "ok", False))
+            rel = getattr(r, "file", "") or None
+            meta = {
+                "dry_run": bool(dry_run),
+                "fuzzy": bool(getattr(r, "fuzzy", False)),
+                "deleted": bool(getattr(r, "deleted", False)),
+            }
+            if dry_run:
+                meta["dry_run"] = True
+            action_log_mod.record(
+                cfg, phase="apply",
+                action="edit", ok=ok, target=rel,
+                start_epoch=start_e, start_mono=start_m,
+                end_epoch=end_e, end_mono=end_m, meta=meta)
+        except Exception:
+            continue
 
 
 class Agent:
@@ -877,10 +904,48 @@ class Agent:
                system: str | None = None, max_tokens: int | None = None,
                include_edit_format: bool = True,
                images: list[dict] | None = None) -> str:
-        return _answer_mod.run_answer(
-            self, task, gathered, stream=stream, system=system,
-            max_tokens=max_tokens, include_edit_format=include_edit_format,
-            images=images)
+        rec = action_log_mod.recorder_for(self.cfg)
+        pending = None
+        if rec is not None:
+            rec.mark_task_start()
+            pending = action_log_mod.begin(
+                self.cfg, phase="answer", action="reply",
+                meta={"streamed": bool(stream)})
+        try:
+            reply = _answer_mod.run_answer(
+                self, task, gathered, stream=stream, system=system,
+                max_tokens=max_tokens, include_edit_format=include_edit_format,
+                images=images)
+        except BaseException:
+            if pending is not None:
+                pending.finish(
+                    ok=False, end_epoch=time.time(), end_mono=time.monotonic(),
+                    meta={"streamed": bool(stream)})
+            raise
+        if rec is not None and pending is not None:
+            end_e, end_m = time.time(), time.monotonic()
+            rec.note_reply(reply)
+            scope = action_log_mod._scope_for(self.cfg, rec)
+            kind = scope.get("task_kind") or ""
+            source = scope.get("source") or ""
+            if kind == "question" or source == "explain":
+                citation = bool(str(reply or "").strip())
+            else:
+                citation = action_log_mod.reply_has_citation(reply)
+            trunc = bool(getattr(self.client, "stream_truncated", False))
+            retries = 0
+            for _attr in ("last_attempts", "last_attempt_count",
+                          "attempt_count"):
+                _val = getattr(self.client, _attr, None)
+                if isinstance(_val, int) and not isinstance(_val, bool) \
+                        and _val > 1:
+                    retries = max(retries, _val - 1)
+            pending.finish(
+                ok=True, citation=citation,
+                end_epoch=end_e, end_mono=end_m,
+                meta={"streamed": bool(stream), "truncated": trunc,
+                      "retries": retries})
+        return reply
 
     def _structured_mode(self) -> bool:
         return _answer_mod.structured_mode(self)
@@ -960,19 +1025,35 @@ class Agent:
         if not self._attempt_is_current():
             return ([_EditResult(False, "", "blocked by stale or cancelled attempt fence")],
                     "", [])
-        intent_files = [str(i.get("file") or "") for i in (intents or ()) if isinstance(i, dict)]
-        stale = self._stale_preimage_files(intent_files)
-        if stale:
-            self.invalidate_files(*stale, reason="stale_preimage")
-            return ([_EditResult(False, f, f"stale preimage: {f} changed on disk since it was read; re-read before editing")
-                     for f in stale], "", [])
-        results, reply, findings = _answer_mod.apply_edit_intents(
-            self, task, gathered, intents, backup_dir=backup_dir,
-            verbose=verbose, _followup=_followup)
-        for r in results or ():
-            if getattr(r, "ok", False) and getattr(r, "file", ""):
-                self.invalidate_files(r.file, reason="edit_applied")
-        return results, reply, findings
+        depth = int(getattr(self.cfg, "_action_apply_depth", 0) or 0)
+        if depth == 0:
+            start_e, start_m = time.time(), time.monotonic()
+        try:
+            self.cfg._action_apply_depth = depth + 1
+        except Exception:
+            pass
+        try:
+            intent_files = [str(i.get("file") or "") for i in (intents or ()) if isinstance(i, dict)]
+            stale = self._stale_preimage_files(intent_files)
+            if stale:
+                self.invalidate_files(*stale, reason="stale_preimage")
+                return ([_EditResult(False, f, f"stale preimage: {f} changed on disk since it was read; re-read before editing")
+                         for f in stale], "", [])
+            results, reply, findings = _answer_mod.apply_edit_intents(
+                self, task, gathered, intents, backup_dir=backup_dir,
+                verbose=verbose, _followup=_followup)
+            for r in results or ():
+                if getattr(r, "ok", False) and getattr(r, "file", ""):
+                    self.invalidate_files(r.file, reason="edit_applied")
+            if depth == 0:
+                _record_edit_results(self, results, start_e, start_m,
+                                     dry_run=False)
+            return results, reply, findings
+        finally:
+            try:
+                self.cfg._action_apply_depth = depth
+            except Exception:
+                pass
 
     def _coverage_pass(self, task: str, gathered: str, results: list,
                        reply: str, findings: list, backup_dir=None,
@@ -1063,9 +1144,26 @@ class Agent:
         if not dry_run and not self._attempt_is_current():
             return ([_EditResult(False, "", "blocked by stale or cancelled attempt fence")],
                     reply)
-        return _answer_mod.run_apply(
-            self, reply, dry_run, repair_rounds=repair_rounds, task=task,
-            gathered=gathered, backup_dir=backup_dir)
+        depth = int(getattr(self.cfg, "_action_apply_depth", 0) or 0)
+        if depth == 0:
+            start_e, start_m = time.time(), time.monotonic()
+        try:
+            self.cfg._action_apply_depth = depth + 1
+        except Exception:
+            pass
+        try:
+            results, out = _answer_mod.run_apply(
+                self, reply, dry_run, repair_rounds=repair_rounds, task=task,
+                gathered=gathered, backup_dir=backup_dir)
+            if depth == 0:
+                _record_edit_results(self, results, start_e, start_m,
+                                     dry_run=dry_run)
+            return results, out
+        finally:
+            try:
+                self.cfg._action_apply_depth = depth
+            except Exception:
+                pass
 
     @staticmethod
     def _trim_dangling_block(reply: str) -> str:

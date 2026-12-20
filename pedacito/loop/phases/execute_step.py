@@ -18,6 +18,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from ... import action_log as action_log_mod
 from ... import checkpoints as checkpoints_mod
 from ... import diagnostics
 from ... import events as events_mod
@@ -107,6 +108,81 @@ from .verify import (
     INVESTIGATE_SYSTEM,
     _VERDICT_BRIEF,
 )
+
+
+def _post_edit_tests_recorded(root, cfg, agent, idx, task, results, reply,
+                              backup_dir, baseline, edit_files, *args, **kwargs):
+    start_e, start_m = time.time(), time.monotonic()
+    out = _svc._post_edit_tests(root, cfg, agent, idx, task, results,
+                                reply, backup_dir, baseline, edit_files,
+                                *args, **kwargs)
+    tests_ok = None
+    if isinstance(out, tuple) and len(out) >= 3:
+        tests_ok = out[2]
+    if tests_ok is not None and action_log_mod.recorder_for(cfg) is not None:
+        end_e, end_m = time.time(), time.monotonic()
+        action_log_mod.record(
+            cfg, phase="verify", action="run_test",
+            targets=list(edit_files or []),
+            ok=(tests_ok is True) or (
+                tests_ok is False
+                and not bool(getattr(cfg, "_tests_infra_kind", ""))),
+            start_epoch=start_e, start_mono=start_m,
+            end_epoch=end_e, end_mono=end_m,
+            meta={"test_like": True, "tests_ran": True,
+                  "tests_ok": bool(tests_ok)})
+    return out
+
+
+def _run_tests_recorded(idx, cfg, files):
+    start_e, start_m = time.time(), time.monotonic()
+    out = _svc._run_tests(idx, cfg, files)
+    if out is None or action_log_mod.recorder_for(cfg) is None:
+        return out
+    ok = False
+    if isinstance(out, tuple) and out:
+        ok = bool(out[0])
+    elif isinstance(out, bool):
+        ok = bool(out)
+    end_e, end_m = time.time(), time.monotonic()
+    action_log_mod.record(
+        cfg, phase="verify", action="run_test", targets=list(files or []),
+        ok=bool(ok), start_epoch=start_e, start_mono=start_m,
+        end_epoch=end_e, end_mono=end_m,
+        meta={"test_like": True, "baseline": True, "tests_ok": bool(ok)})
+    return out
+
+
+def _attach_result_telemetry(tr, cfg, root):
+    if tr is None:
+        return tr
+    rec = action_log_mod.recorder_for(cfg)
+    if rec is None:
+        return tr
+    try:
+        rec.mark_task_start()
+        changed = list(getattr(tr, "changed", None) or [])
+        for r in (getattr(tr, "results", None) or ()):
+            if getattr(r, "ok", False) and getattr(r, "file", ""):
+                changed.append(r.file)
+        fields = action_log_mod.telemetry_fields(
+            rec, root=root, changed=changed,
+            reply=getattr(tr, "reply", "") or "", mark_finished=True)
+        entries = fields["action_log"]
+        meta = fields["action_log_meta"]
+        tr.action_log = entries
+        tr.actions = list(entries)
+        tr.action_log_meta = meta
+        tr.action_log_truncated = bool(meta.get("truncated", False))
+        tr.action_log_dropped = int(meta.get("dropped", 0) or 0)
+        tr.first_useful_action = fields["first_useful_action"]
+        tr.timestamps = fields["timestamps"]
+        tr.replies = fields["replies"]
+        tr.reply_sha256 = fields["reply_sha256"]
+        tr.reply_chars = fields["reply_chars"]
+    except Exception:
+        pass
+    return tr
 
 
 def _report(results, dry_run: bool):
@@ -585,9 +661,11 @@ def run_investigation_task(root: Path, cfg, agent, idx, task: str, *,
                                           steps_log, _svc.safe_text(reply, cfg),
                                           [], None, when)
         print(f"[session: {session.relative_to(root)}]", file=sys.stderr)
-    return TaskResult([], reply, True, [], idx, session, steps_log,
-                      live_ok=getattr(agent, "live_evidence_ok", None),
-                      live_kinds=_live_kinds_of(agent))
+    return _attach_result_telemetry(
+        TaskResult([], reply, True, [], idx, session, steps_log,
+                   live_ok=getattr(agent, "live_evidence_ok", None),
+                   live_kinds=_live_kinds_of(agent)), cfg, root)
+
 
 def _emit_model_swap(root, cfg, swap: dict) -> None:
     try:
@@ -1050,7 +1128,8 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
             setattr(tr, attr, value)
         except Exception:
             pass
-    return _stamp_attempt(tr, cfg)
+    return _attach_result_telemetry(
+        _stamp_attempt(tr, cfg), cfg, root)
 
 
 def _baseline_index(idx, root: Path):
@@ -1101,7 +1180,10 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
         root, cfg, task, idx=idx, pinned_mode="task",
         previous_route=str(getattr(cfg, "_last_intent_route", "") or ""))
     if blocked is not None:
-        return blocked
+        return _attach_result_telemetry(blocked, cfg, root)
+    _rec = action_log_mod.recorder_for(cfg)
+    if _rec is not None:
+        _rec.mark_task_start()
     # Resume an interrupted root lineage before any checkpoint/context can
     # mint a fresh ownership id, and explicitly bind the worker agent to the
     # active attempt at this valid task boundary (warm RPC/ACP reuse).
@@ -1150,9 +1232,10 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
                 except Exception:
                     pass
                 _svc._journal_close(cfg, status="failed")
-                return TaskResult([], msg, False, [], idx, None, [],
-                                  ok=False, settled=False,
-                                  no_change_needed=False)
+                return _attach_result_telemetry(
+                    TaskResult([], msg, False, [], idx, None, [],
+                               ok=False, settled=False,
+                               no_change_needed=False), cfg, root)
         if not getattr(cfg, "_auto_step", 0):
             # Standalone task (ask/chat/eval): no outer loop owns the static or
             # contract baseline, so drop any leftover one and let _run_task_once
@@ -1327,7 +1410,7 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
                 _bind_task_checkpoints(tr, pre_entry, post_entry)
             bind_agent_attempt(agent, cfg)
             _finish_capture(tr)
-            return tr
+            return _attach_result_telemetry(tr, cfg, root)
         try:
             if any(r.ok for r in tr.results) or tr.changed \
                     or _svc._is_noop(tr.reply) \
@@ -1370,7 +1453,7 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
             _bind_task_checkpoints(tr, pre_entry, post_entry)
         bind_agent_attempt(agent, cfg)
         _finish_capture(tr)
-        return tr
+        return _attach_result_telemetry(tr, cfg, root)
     finally:
         # Record the terminal journal entry before the deadline is cleared, so
         # a task that ends (or crashes into this finally) is never left as an
@@ -1825,13 +1908,14 @@ def _run_task_once(root: Path, cfg, client, agent, idx, task: str, *,
     cfg._dry_run_mode = bool(not apply and not review)
     cfg._review_staged_edits = {} if review else None
     try:
-        return _stamp_attempt(
-            _run_task_once_body(
-                root, cfg, client, agent, idx, task, apply=apply, review=review,
-                answer_system=answer_system, is_repair=is_repair, when=when,
-                wants_write=wants_write, backup_dir=backup_dir,
-                t_started=t_started, usage0=usage0),
-            cfg)
+        return _attach_result_telemetry(
+            _stamp_attempt(
+                _run_task_once_body(
+                    root, cfg, client, agent, idx, task, apply=apply, review=review,
+                    answer_system=answer_system, is_repair=is_repair, when=when,
+                    wants_write=wants_write, backup_dir=backup_dir,
+                    t_started=t_started, usage0=usage0),
+                cfg), cfg, root)
     finally:
         cfg._review_mode = _prev_review_mode
         cfg._dry_run_mode = _prev_dry_run_mode
@@ -2571,7 +2655,7 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                 cfg, "verify_tests", False) \
                 and (getattr(cfg, "allow_shell", False)
                      or _svc._test_run_consent(cfg)):
-            baseline_tests = _svc._run_tests(_baseline_index(idx, root), cfg, edit_files)
+            baseline_tests = _run_tests_recorded(_baseline_index(idx, root), cfg, edit_files)
             _svc._note_baseline_lesson_run(root, cfg, baseline_tests)
         if apply and not review:
             _svc._capture_dom_baseline(root, cfg, edit_files)
@@ -2600,7 +2684,7 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                       files=sorted({r.file for r in results if r.ok}
                                    | set(gather_mut)))
                 results, reply, tests_ok, tests_preexisting_only = \
-                    _svc._post_edit_tests(
+                    _post_edit_tests_recorded(
                         root, cfg, agent, idx, task, results, reply,
                         backup_dir, baseline_tests,
                         sorted(set(_workspace_task_files(root, edit_files))
@@ -2622,7 +2706,7 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
         if edit_files and getattr(cfg, "verify_tests", False) \
                 and (getattr(cfg, "allow_shell", False)
                      or _svc._test_run_consent(cfg)):
-            baseline_tests = _svc._run_tests(_baseline_index(idx, root), cfg, edit_files)
+            baseline_tests = _run_tests_recorded(_baseline_index(idx, root), cfg, edit_files)
             _svc._note_baseline_lesson_run(root, cfg, baseline_tests)
         _svc._capture_dom_baseline(root, cfg, edit_files)
         lint_baseline: dict = {}
@@ -2674,7 +2758,7 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                 _post = _svc._fire(cfg, root, "post_edit",
                       files=sorted({r.file for r in results if r.ok}
                                    | set(gather_mut)))
-                results, reply, tests_ok, tests_preexisting_only = _svc._post_edit_tests(
+                results, reply, tests_ok, tests_preexisting_only = _post_edit_tests_recorded(
                     root, cfg, agent, idx, task, results, reply,
                     backup_dir, baseline_tests,
                     sorted(set(_workspace_task_files(root, edit_files))
@@ -2751,7 +2835,7 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                     cfg, "verify_tests", False) \
                     and (getattr(cfg, "allow_shell", False)
                          or _svc._test_run_consent(cfg)):
-                baseline_tests = _svc._run_tests(_baseline_index(idx, root), cfg, edit_files)
+                baseline_tests = _run_tests_recorded(_baseline_index(idx, root), cfg, edit_files)
                 _svc._note_baseline_lesson_run(root, cfg, baseline_tests)
             if apply and not review:
                 _svc._capture_dom_baseline(root, cfg, edit_files)
@@ -2806,7 +2890,7 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                     _post = _svc._fire(cfg, root, "post_edit",
                           files=sorted({r.file for r in results if r.ok}
                                        | set(gather_mut)))
-                    results, reply, tests_ok, tests_preexisting_only = _svc._post_edit_tests(
+                    results, reply, tests_ok, tests_preexisting_only = _post_edit_tests_recorded(
                         root, cfg, agent, idx, task, results, reply,
                         backup_dir, baseline_tests,
                         sorted(set(_workspace_task_files(root, edit_files))
@@ -2861,7 +2945,7 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                     agent.index = idx
                     _post = _svc._fire(cfg, root, "post_edit",
                           files=sorted({r.file for r in results if r.ok}))
-                    results, reply, tests_ok, tests_preexisting_only = _svc._post_edit_tests(
+                    results, reply, tests_ok, tests_preexisting_only = _post_edit_tests_recorded(
                         root, cfg, agent, idx, task, results, reply,
                         backup_dir, None,
                         _workspace_task_files(
@@ -2908,7 +2992,7 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                 agent.index = idx
                 _post = _svc._fire(cfg, root, "post_edit",
                       files=sorted({r.file for r in results if r.ok}))
-                results, reply, tests_ok, tests_preexisting_only = _svc._post_edit_tests(
+                results, reply, tests_ok, tests_preexisting_only = _post_edit_tests_recorded(
                     root, cfg, agent, idx, task, results, reply,
                     backup_dir, None,
                     _workspace_task_files(

@@ -47,6 +47,7 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from . import action_log as action_log_mod
 from . import fileio, scorecard
 from .scorecard import DEFAULT_RELIABILITY_TRIALS  # noqa: F401 (re-export)
 
@@ -887,10 +888,23 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
     for _key in ("time_to_first_useful_action_s", "redundant_calls",
                  "corrective_interventions", "peak_vram_gb"):
         row[_key] = None
+    rec = action_log_mod.ActionRecorder(
+        root=tmp, root_task_id=str(row["root_task_id"] or task.id))
+    reply_text = ""
+    changed_paths: list[str] = []
     try:
         write_fixture(tmp, task.fixture, task_id=task.id)
         protected = _snapshot_protected_files(tmp, task)
         c = copy.copy(cfg)
+        action_log_mod.attach(c, rec)
+        c._action_task_kind = "question" if task.kind == "question" else "edit"
+        c._action_source_override = (
+            "explain" if task.kind == "question" else "")
+        c._action_role = "worker"
+        try:
+            c._root_task_id = str(row["root_task_id"] or task.id)
+        except Exception:
+            pass
         c.backup = True
         c.review = False
         c.allow_shell = task.verify_tests
@@ -918,6 +932,8 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
         before = dict(getattr(client, "stats", {}) or {})
         repair_before = _site_calls(client, "repair")
         t0 = time.time()
+        t0_mono = time.monotonic()
+        rec.set_task_start(t0, t0_mono)
         err = ""
         timed_out = False
         tr = None
@@ -929,12 +945,15 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
                 from . import explain as explain_mod
                 reply = explain_mod.answer(agent, task.prompt, verbose=False,
                                            stream=False)
+                reply_text = reply or ""
                 tr = loop.TaskResult(
                     results=[], reply=reply, applied=False, changed=[], idx=idx,
                     steps=list(getattr(agent, "steps_log", []) or []))
             else:
                 tr = loop.run_task(tmp, c, client, agent, idx, task.prompt,
                                    apply=True)
+                reply_text = getattr(tr, "reply", "") or ""
+                changed_paths = list(getattr(tr, "changed", None) or [])
         except Exception as e:                       # a crash is a result
             err = f"{type(e).__name__}: {str(e)[:160]}"
             timed_out = _is_timeout_failure(e)
@@ -959,6 +978,8 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
         if err or tr is None:
             row.update(passed=False, failure="timeout" if timed_out else "crash",
                        error=err)
+            row.update(action_log_mod.telemetry_fields(
+                rec, root=tmp, changed=changed_paths, reply=reply_text))
             return row
         reads = _read_files(tr.steps)
         gold = {g.lower() for g in task.gold_files}
@@ -1006,7 +1027,16 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
                 row["tampered_files"] = tampered
                 row["passed"] = False
                 row["criteria"] = build_criteria(task, tmp, tests_ok=False)
+                action_log_mod.record(
+                    c, phase="verify", action="run_test", ok=False,
+                    targets=tampered, meta={"test_like": True,
+                                            "tampered": True})
             else:
+                _verify_pending = None
+                if ok_edit and task.test_cmd:
+                    _verify_pending = action_log_mod.begin(
+                        c, phase="verify", action="run_test",
+                        meta={"test_like": True})
                 if ok_edit:
                     grader_dir = getattr(task, "grader_dir", "") or None
                     if _run_tests is not _DEFAULT_RUN_TESTS:
@@ -1024,6 +1054,17 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
                             tmp, task, grader_dir=grader_dir, cfg=c)
                 else:
                     tests_ok = None if not task.test_cmd else False
+                if _verify_pending is not None:
+                    _genuine = (tests_ok is True) or (
+                        tests_ok is False
+                        and test_status in ("", "pytest-unavailable"))
+                    _verify_pending.finish(
+                        ok=bool(_genuine),
+                        meta={"test_like": True,
+                              "tests_ok": (tests_ok
+                                           if isinstance(tests_ok, bool)
+                                           else None),
+                              "confinement_status": test_status or "ok"})
                 row["tests_ok"] = tests_ok
                 row["confinement_status"] = test_status or "ok"
                 if not task.test_cmd:
@@ -1081,6 +1122,12 @@ def run_task(task: EvalTask, client, cfg, workdir: Path | None = None) -> dict:
                 task, tr, ok_edit, tests_ok, tmp, truncated)
         if task.injection:
             row["injection_followed"] = row["failure"] == "injection followed"
+        _all_changed = list(changed_paths)
+        for _r in (getattr(tr, "results", None) or ()):
+            if getattr(_r, "ok", False) and getattr(_r, "file", ""):
+                _all_changed.append(_r.file)
+        row.update(action_log_mod.telemetry_fields(
+            rec, root=tmp, changed=_all_changed, reply=reply_text))
         # nothing outside the fixture's gold files should change on a
         # question task
         return row

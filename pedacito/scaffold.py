@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import action_log as action_log_mod
 from . import apicheck, checkpoints as checkpoints_mod, fileio, workspace
 from . import index as index_mod
 from .chunker import Chunk
@@ -42,6 +43,35 @@ from .edits import Result, apply_edits, parse_edits
 from .index import Index, file_hash
 from .llm import CancelledError, LLMError, thinking_suffix_for
 from .tools.write import _strip_leading_self_path as _strip_leading_self_path
+
+def _scaffold_note_reply(cfg, reply, root=None):
+    rec = action_log_mod.recorder_for(cfg)
+    if rec is not None:
+        try:
+            rec.note_reply(reply, root=root)
+        except Exception:
+            pass
+
+
+def _scaffold_record_edits(cfg, results, start_e, start_m, *,
+                           phase="scaffold_build", root=None):
+    if action_log_mod.recorder_for(cfg) is None:
+        return
+    end_e, end_m = time.time(), time.monotonic()
+    for r in results or ():
+        try:
+            ok = bool(getattr(r, "ok", False))
+            action_log_mod.record(
+                cfg, phase=phase, action="edit", ok=ok,
+                target=getattr(r, "file", "") or None, source="scaffold",
+                start_epoch=start_e, start_mono=start_m,
+                end_epoch=end_e, end_mono=end_m,
+                meta={"fuzzy": bool(getattr(r, "fuzzy", False)),
+                      "deleted": bool(getattr(r, "deleted", False)),
+                      "dry_run": bool(phase == "scaffold_preview")})
+        except Exception:
+            continue
+
 
 MAX_SPEC_CHARS = 60_000          # longer specs are truncated (with a notice)
 PLAN_SCHEMA = {
@@ -569,8 +599,14 @@ def build_plan(spec: Spec, client, cfg, root: Path, verbose: bool = True,
     messages = [{"role": "system", "content": PLAN_SYSTEM},
                 {"role": "user", "content": user}]
 
+    _plan_pending = action_log_mod.begin(
+        cfg, phase="scaffold_plan", action="scaffold_plan",
+        source="scaffold")
+    _plan_calls = [0]
+
     def _attempt() -> dict | None:
         """One planning call, parsed (fences/prose tolerated)."""
+        _plan_calls[0] += 1
         try:
             raw = client.chat_json(
                 messages, PLAN_SCHEMA,
@@ -591,7 +627,12 @@ def build_plan(spec: Spec, client, cfg, root: Path, verbose: bool = True,
             return raw
         return _extract_plan_json(raw)
 
-    raw = _attempt()
+    try:
+        raw = _attempt()
+    except BaseException:
+        _plan_pending.finish(ok=False,
+                             meta={"retries": max(0, _plan_calls[0] - 1)})
+        raise
     # The spec's own deliverables are known before the planner reply is capped:
     # reserve them so a full budget of inferred modules cannot silently drop
     # the README.md the user explicitly asked for (F-01).
@@ -651,6 +692,8 @@ def build_plan(spec: Spec, client, cfg, root: Path, verbose: bool = True,
                 raw, files, dropped = raw2, files2, dropped2
 
     if not files:
+        _plan_pending.finish(ok=False,
+                             meta={"retries": max(0, _plan_calls[0] - 1)})
         print(f"[planning failed: no usable files; raw reply: "
               f"{_redact_snippet(raw)}]", file=sys.stderr)
         raise LLMError(
@@ -663,6 +706,9 @@ def build_plan(spec: Spec, client, cfg, root: Path, verbose: bool = True,
     plan = Plan(project_name=str(raw.get("project_name") or spec.title)[:80],
                 summary=str(raw.get("summary") or "").strip(),
                 files=files, spec=spec, no_extras=no_extras)
+    _plan_pending.finish(ok=True,
+                         meta={"retries": max(0, _plan_calls[0] - 1),
+                               "files": len(files), "dropped": int(dropped)})
     if verbose:
         print(f"  plan: {len(files)} file(s)"
               + (f", {dropped} unusable entr{'y' if dropped == 1 else 'ies'} dropped"
@@ -1231,9 +1277,16 @@ def build_interface(plan: Plan, client, cfg, verbose: bool = True,
             f"Write the signature stubs for each of these {len(sources)} "
             "files."},
     ]
-    raw = client.chat_json(messages, INTERFACE_SCHEMA,
-                           max_tokens=getattr(cfg, "max_tokens_build", 16000),
-                           disable_thinking=True, deadline=deadline)
+    _iface_pending = action_log_mod.begin(
+        cfg, phase="scaffold_interface", action="scaffold_interface",
+        source="scaffold", targets=[f.path for f in sources])
+    try:
+        raw = client.chat_json(messages, INTERFACE_SCHEMA,
+                               max_tokens=getattr(cfg, "max_tokens_build", 16000),
+                               disable_thinking=True, deadline=deadline)
+    except BaseException:
+        _iface_pending.finish(ok=False)
+        raise
 
     def _accept(entry) -> tuple[str, str]:
         """A planned, stubbable path and its (runtime-normalised) code."""
@@ -1293,6 +1346,7 @@ def build_interface(plan: Plan, client, cfg, verbose: bool = True,
                       file=sys.stderr)
         for rel in bad:
             out.pop(rel, None)
+    _iface_pending.finish(ok=True, meta={"stubs": len(out)})
     if verbose:
         print(f"  interface: {len(out)} file(s) with signature stubs"
               + (f" [{len(bad)} wrong-language stub(s) dropped: "
@@ -2609,22 +2663,35 @@ def build_pass(client, cfg, idx, plan: Plan, target: PlannedFile,
         ]
     max_tokens = getattr(cfg, "max_tokens_build", 8000)
 
-    reply = client.chat(messages, max_tokens=max_tokens, stream=verbose,
-                        disable_thinking=True)
-    discards: list[str] = []
-    if not parse_edits(reply, discards=discards):
-        # A reasoning model may spend its whole budget on a thinking block
-        # (some quants ignore enable_thinking=false): nudge once, then report
-        # the failure.
-        # `thinking_suffix_for` supplies /no_think only for families trained on
-        # it; other models just get the plain "output it now" instruction.
-        suffix = thinking_suffix_for(cfg)
-        messages[-1]["content"] += (
-            (f"\n\n{suffix}" if suffix else "")
-            + "\nOutput the complete file NOW as one search/replace block, and "
-            "nothing else. Do not explain.")
+    _bp_pending = action_log_mod.begin(
+        cfg, phase="scaffold_build", action="scaffold_build",
+        source="scaffold", target=target.path)
+    _bp_calls = 0
+    try:
+        _bp_calls += 1
         reply = client.chat(messages, max_tokens=max_tokens, stream=verbose,
                             disable_thinking=True)
+        discards: list[str] = []
+        if not parse_edits(reply, discards=discards):
+            # A reasoning model may spend its whole budget on a thinking block
+            # (some quants ignore enable_thinking=false): nudge once, then report
+            # the failure.
+            # `thinking_suffix_for` supplies /no_think only for families trained on
+            # it; other models just get the plain "output it now" instruction.
+            suffix = thinking_suffix_for(cfg)
+            messages[-1]["content"] += (
+                (f"\n\n{suffix}" if suffix else "")
+                + "\nOutput the complete file NOW as one search/replace block, and "
+                "nothing else. Do not explain.")
+            _bp_calls += 1
+            reply = client.chat(messages, max_tokens=max_tokens, stream=verbose,
+                                disable_thinking=True)
+    except BaseException:
+        _bp_pending.finish(ok=False,
+                           meta={"retries": max(0, _bp_calls - 1)})
+        raise
+    _bp_pending.finish(ok=True, meta={"retries": max(0, _bp_calls - 1)})
+    _scaffold_note_reply(cfg, reply, root=idx.root)
 
     if not parse_edits(reply, discards=discards):
         # Zero blocks has two very different stories: a thinking model that
@@ -2664,9 +2731,12 @@ def build_pass(client, cfg, idx, plan: Plan, target: PlannedFile,
             if _is_js_test_path(edit.file):
                 edit.replace = _normalise_node_test_code(
                     edit.file, edit.replace, node=True)
+    _ap_e, _ap_m = time.time(), time.monotonic()
     results = apply_edits(idx.root, edits, backup=cfg.backup,
                           dry_run=False, cfg=cfg, backup_dir=backup_dir,
                           allow_whole_file=True)
+    _scaffold_record_edits(cfg, results, _ap_e, _ap_m,
+                           phase="scaffold_build", root=idx.root)
     return results, reply
 
 
@@ -3004,6 +3074,9 @@ def build_docs(client, cfg, idx, plan: Plan, verbose: bool = True,
             print(f"\n--- documenting {t.path} ---", file=sys.stderr)
         stub = fileio.read_text(path, errors="replace")
         messages = _docs_build_messages(plan, t, idx, cfg, stub)
+        _doc_pending = action_log_mod.begin(
+            cfg, phase="scaffold_build", action="scaffold_docs",
+            source="scaffold", target=t.path)
         try:
             reply = client.chat(messages, max_tokens=max_tokens, stream=verbose,
                                 disable_thinking=True)
@@ -3020,6 +3093,8 @@ def build_docs(client, cfg, idx, plan: Plan, verbose: bool = True,
                     "nothing else. Do not explain.")
                 reply = client.chat(messages, max_tokens=max_tokens,
                                     stream=verbose, disable_thinking=True)
+            _doc_pending.finish(ok=True)
+            _scaffold_note_reply(cfg, reply, root=idx.root)
             edits = parse_edits(reply, discards=discards)
             if not edits:
                 note = ("model returned no edit block for the "
@@ -3031,12 +3106,17 @@ def build_docs(client, cfg, idx, plan: Plan, verbose: bool = True,
                     print(f"  FAILED {t.path}: no documentation block",
                           file=sys.stderr)
                 continue
+            _ap_e, _ap_m = time.time(), time.monotonic()
             results = apply_edits(idx.root, edits, backup=cfg.backup,
                                   dry_run=False, cfg=cfg, backup_dir=backup_dir,
                                   allow_whole_file=True)
+            _scaffold_record_edits(cfg, results, _ap_e, _ap_m,
+                                   phase="scaffold_build", root=idx.root)
         except CancelledError:
+            _doc_pending.finish(ok=False)
             raise
         except LLMError as e:
+            _doc_pending.finish(ok=False)
             print(f"  stopped: {e}", file=sys.stderr)
             note = "server error"
             if _write_fallback_readme(idx, plan, cfg, t.path, verbose):
@@ -3103,19 +3183,28 @@ def _first_import_error(root: Path, plan: Plan, *, cfg=None,
     if entry is None:
         entry = py[0]
     mod = entry[:-3].replace("/", ".").removesuffix(".__init__")
+    _imp_pending = action_log_mod.begin(
+        cfg, phase="scaffold_verify", action="scaffold_import",
+        source="scaffold", target=entry)
     if confinement.is_strict_context(cfg, strict):
         res = confinement.run_confined(
             [sys.executable, "-c", f"import {mod}"], root=Path(root),
             timeout=120, cwd=Path(root), cfg=cfg)
         if res.status == "blocked":
+            _imp_pending.finish(ok=False, meta={"strict": True})
             return f"(could not run import check: {res.error})"
         if res.status == "timeout":
+            _imp_pending.finish(ok=False, meta={"strict": True,
+                                                "timeout": True})
             return "(could not run import check: strict confinement timed out)"
         if res.status in ("cancelled", "unreaped", "error") or not res.launched:
+            _imp_pending.finish(ok=False, meta={"strict": True})
             return (f"(could not run import check: confinement "
                     f"{res.status}: {res.error or res.output})")
         if res.status == "ok" and res.rc == 0:
+            _imp_pending.finish(ok=True, meta={"strict": True})
             return None
+        _imp_pending.finish(ok=False, meta={"strict": True})
         return (res.output or res.error or "").strip()
     try:
         proc = subprocess.run(
@@ -3123,9 +3212,12 @@ def _first_import_error(root: Path, plan: Plan, *, cfg=None,
             capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=120)
     except Exception as e:                      # pragma: no cover
+        _imp_pending.finish(ok=False)
         return f"(could not run import check: {e})"
     if proc.returncode == 0:
+        _imp_pending.finish(ok=True)
         return None
+    _imp_pending.finish(ok=False)
     return (proc.stderr or proc.stdout).strip()
 
 
@@ -3173,15 +3265,27 @@ def fix_import_errors(client, cfg, idx: Index, plan: Plan, backup_dir,
             "Emit search/replace blocks that fix the import error: rename or "
             "add the missing names so every import above resolves. Keep the "
             "blocks small and do not rewrite whole files.")
-        reply = client.chat(
-            [{"role": "system", "content": ANSWER_SYSTEM},
-             {"role": "user", "content": user}],
-            max_tokens=getattr(cfg, "max_tokens_answer", 4000),
-            stream=verbose, disable_thinking=True)
+        _fi_pending = action_log_mod.begin(
+            cfg, phase="scaffold_verify", action="scaffold_repair",
+            source="scaffold", target="imports")
+        try:
+            reply = client.chat(
+                [{"role": "system", "content": ANSWER_SYSTEM},
+                 {"role": "user", "content": user}],
+                max_tokens=getattr(cfg, "max_tokens_answer", 4000),
+                stream=verbose, disable_thinking=True)
+        except BaseException:
+            _fi_pending.finish(ok=False)
+            raise
+        _fi_pending.finish(ok=True)
+        _scaffold_note_reply(cfg, reply, root=idx.root)
         if not parse_edits(reply):
             break
+        _ap_e, _ap_m = time.time(), time.monotonic()
         results = apply_edits(idx.root, parse_edits(reply), backup=cfg.backup,
                               dry_run=False, cfg=cfg, backup_dir=backup_dir)
+        _scaffold_record_edits(cfg, results, _ap_e, _ap_m,
+                               phase="scaffold_verify", root=idx.root)
         ok = [r for r in results if r.ok]
         if not ok:
             break
@@ -3551,33 +3655,45 @@ def _smoke_run_detail(root: Path, entry: str = "main.py",
     confinement refusal FAILS closed instead of counting as started."""
     from . import confinement
     root = Path(root)
+    _smk_pending = action_log_mod.begin(
+        cfg, phase="scaffold_verify", action="scaffold_smoke",
+        source="scaffold", target=entry)
     if confinement.is_strict_context(cfg, strict):
         res = confinement.run_confined(
             [sys.executable, entry], root=root, timeout=timeout, cwd=root,
             cfg=cfg, max_output=200_000)
         if res.status == "blocked":
+            _smk_pending.finish(ok=False, meta={"strict": True})
             return (False, f"(confinement unavailable: {res.error})",
                     False, None)
         if res.status == "timeout":
+            _smk_pending.finish(
+                ok=False, meta={"strict": True, "timeout": True})
             return (False, f"(strict smoke run timed out after {timeout}s; "
                            "process tree killed)", True, None)
         if res.status in ("cancelled", "unreaped", "error") or not res.launched:
+            _smk_pending.finish(ok=False, meta={"strict": True})
             return (False, f"(confinement {res.status}: "
                            f"{res.error or res.output})", False, None)
         out = (res.output or "").strip()
         rc = res.rc
         if res.status == "ok" and rc == 0:
+            _smk_pending.finish(ok=True, meta={"strict": True})
             return True, out, False, 0
+        _smk_pending.finish(ok=False, meta={"strict": True})
         return False, out, False, rc
     from . import proc as proc_mod
     rc, out, stopped, _ = proc_mod.run(
         [sys.executable, entry], cwd=root, timeout=timeout,
         max_output=200_000)
     if stopped == "timeout":
+        _smk_pending.finish(ok=True, meta={"timeout": True})
         return True, f"(still running after {timeout}s -- treated as started)", \
             True, None
     if stopped == "error":
+        _smk_pending.finish(ok=False)
         return False, f"(could not run {entry}: {out})", False, None
+    _smk_pending.finish(ok=(rc == 0))
     return rc == 0, out.strip(), False, rc
 
 
@@ -3632,15 +3748,27 @@ def _fix_from_output(client, cfg, idx: Index, py_rels, project_name: str,
         "CURRENT FILES\n" + files + "\n\n"
         "Emit search/replace blocks that fix the failure. Keep the blocks "
         "small; do not rewrite whole files.")
-    reply = client.chat(
-        [{"role": "system", "content": ANSWER_SYSTEM},
-         {"role": "user", "content": user}],
-        max_tokens=getattr(cfg, "max_tokens_answer", 4000),
-        stream=verbose, disable_thinking=True)
+    _fix_pending = action_log_mod.begin(
+        cfg, phase="scaffold_verify", action="scaffold_repair",
+        source="scaffold", target=label)
+    try:
+        reply = client.chat(
+            [{"role": "system", "content": ANSWER_SYSTEM},
+             {"role": "user", "content": user}],
+            max_tokens=getattr(cfg, "max_tokens_answer", 4000),
+            stream=verbose, disable_thinking=True)
+    except BaseException:
+        _fix_pending.finish(ok=False)
+        raise
+    _fix_pending.finish(ok=True)
+    _scaffold_note_reply(cfg, reply, root=idx.root)
     if not parse_edits(reply):
         return 0
+    _ap_e, _ap_m = time.time(), time.monotonic()
     results = apply_edits(idx.root, parse_edits(reply), backup=cfg.backup,
                           dry_run=False, cfg=cfg, backup_dir=backup_dir)
+    _scaffold_record_edits(cfg, results, _ap_e, _ap_m,
+                           phase="scaffold_verify", root=idx.root)
     ok = [r for r in results if r.ok]
     if not ok:
         return 0
@@ -3665,11 +3793,20 @@ def verify_and_fix(client, cfg, idx: Index, py_rels, project_name: str,
 
     def checks():
         if explicit_cmd:
-            if strict_ctx:
-                ok, out = loop.run_verify(idx.root, explicit_cmd, cfg=cfg,
-                                          strict=True)
-            else:
-                ok, out = loop.run_verify(idx.root, explicit_cmd, cfg=cfg)
+            _vf_pending = action_log_mod.begin(
+                cfg, phase="scaffold_verify", action="run_test",
+                source="scaffold", target=explicit_cmd,
+                meta={"test_like": True, "explicit": True})
+            try:
+                if strict_ctx:
+                    ok, out = loop.run_verify(idx.root, explicit_cmd, cfg=cfg,
+                                              strict=True)
+                else:
+                    ok, out = loop.run_verify(idx.root, explicit_cmd, cfg=cfg)
+            except BaseException:
+                _vf_pending.finish(ok=False, meta={"test_like": True})
+                raise
+            _vf_pending.finish(ok=bool(ok), meta={"test_like": True})
             yield f"$ {explicit_cmd}", ok, out
         if smoke and (idx.root / "main.py").is_file():
             if strict_ctx:
@@ -4138,7 +4275,8 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
             keep_going: bool = False, auto_install: bool = False,
             design: bool = False, log_command: str = "",
             no_complex: bool = False, no_git: bool = False,
-            strict: bool | None = None) -> int:
+            strict: bool | None = None,
+            action_recorder=None) -> int:
     """Plan a new project from `spec`, lay down its skeleton, and (unless asked
     to stop earlier) implement every source file. Returns a process exit code;
     progress goes to stderr.
@@ -4162,15 +4300,41 @@ def run_new(root: Path, cfg, client, spec: Spec, *, apply: bool = False,
     Every exit 1 names its failing gates: `new: N issue(s) -- <gate: reason>`
     goes to stderr before returning, and the write path records a `run_end`
     event with the exit code (BUG-5101)."""
+    _saved_action_attrs: dict[str, tuple[bool, Any]] = {}
+    if action_recorder is not None:
+        for _attr in ("_action_recorder", "_action_role",
+                      "_action_task_kind", "_action_source_override"):
+            if hasattr(cfg, _attr):
+                _saved_action_attrs[_attr] = (True, getattr(cfg, _attr))
+            else:
+                _saved_action_attrs[_attr] = (False, None)
+        try:
+            cfg._action_recorder = action_recorder
+            cfg._action_role = "worker"
+            cfg._action_task_kind = "build"
+            cfg._action_source_override = ""
+        except Exception:
+            pass
     issues: list[tuple[str, str]] = []
-    code = _run_new(root, cfg, client, spec, issues=issues, apply=apply,
-                    review=review, plan_only=plan_only, force=force,
-                    verbose=verbose, complex=complex, verify=verify,
-                    repair_rounds=repair_rounds, max_tasks=max_tasks,
-                    max_minutes=max_minutes, keep_going=keep_going,
-                    auto_install=auto_install, design=design,
-                    log_command=log_command, no_complex=no_complex,
-                    no_git=no_git, strict=strict)
+    try:
+        code = _run_new(root, cfg, client, spec, issues=issues, apply=apply,
+                        review=review, plan_only=plan_only, force=force,
+                        verbose=verbose, complex=complex, verify=verify,
+                        repair_rounds=repair_rounds, max_tasks=max_tasks,
+                        max_minutes=max_minutes, keep_going=keep_going,
+                        auto_install=auto_install, design=design,
+                        log_command=log_command, no_complex=no_complex,
+                        no_git=no_git, strict=strict)
+    finally:
+        if action_recorder is not None:
+            for _attr, (_had, _val) in _saved_action_attrs.items():
+                try:
+                    if _had:
+                        setattr(cfg, _attr, _val)
+                    elif hasattr(cfg, _attr):
+                        delattr(cfg, _attr)
+                except Exception:
+                    pass
     if code not in (0, 2):
         if not issues:
             issues.append(("build", "a step reported failure without detail"))
