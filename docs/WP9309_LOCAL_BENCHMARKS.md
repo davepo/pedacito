@@ -7,13 +7,14 @@ WP-9309 REPAIR 2 (readiness findings D01–D16), REPAIR 3 (independent review
 findings R2-F01–R2-F07), the post-REPAIR-3 follow-up (R3-F01–R3-F03), the
 WP-9309 action-log consumer update for the WP-9630 product action telemetry
 and the G6c-prep offline bench repair (comparator `--version` probe +
-final-gate residuals) applied; the full matrix has NOT run and full G6c
+final-gate residuals + isolated-config provider policy) applied; the full
+matrix has NOT run and full G6c
 remains explicitly BLOCKED — an offline repair cannot certify qualification.**
 This document describes the local benchmark runner, its frozen protocol, and how
 to read its evidence. **No complete benchmark measurement is claimed here.** The
 runner is implemented and validated offline (preflight, freeze, verify, report
-and **172** offline runner unit tests; **306** across the plan §6 nine-file
-targeted suite = 134 repo + 172 runner). Bounded development-calibration windows
+and **173** offline runner unit tests; **307** across the plan §6 nine-file
+targeted suite = 134 repo + 173 runner). Bounded development-calibration windows
 were run at development-calibration commits (§9 Run History); the full matrix
 (core 2,208 cells; final minimum 2,928 with one verified external comparator;
 optional 3,648 with the published v0.9.5 baseline) has **not** been run. Every
@@ -724,7 +725,14 @@ they are now returned as explicit non-blocking residuals (`gate['residuals']`,
 preflight `final_qualification`, freeze inventory `final_gate_residuals`)
 while the gate still fails closed on the real inputs (candidate wheel identity,
 hashed weights, server metadata, verified baseline environments, verified
-comparator, bwrap proof). Four regression tests were added (172 runner / 306
-targeted). No live benchmark was run and no model was loaded; full G6c remains
-**BLOCKED** until the real evidence exists. An independent critical review
-follows; nothing here is self-certification.
+comparator, bwrap proof). A follow-up offline probe with the real CLI against
+a deterministic fake loopback server also fixed the generated isolated config:
+it emitted BOTH `enabled_providers=[provider]` AND `disabled_providers=["*"]`,
+which real OpenCode v2.5.1 rejected with `Model unavailable` /
+`provider.no-route`; `disabled_providers` is now omitted — external providers
+stay disabled via `enabled_providers` only, which v2.5.1 resolves to deny `*`
+then allow the provider — and a real `--standalone` run against the fake
+server works (2 turns -> 2 requests, row captured). Five regression tests were
+added in total (173 runner / 307 targeted). No live benchmark was run and no
+model was loaded; full G6c remains **BLOCKED** until the real evidence exists.
+An independent critical review follows; nothing here is self-certification.

@@ -140,7 +140,21 @@ def isolated_config_document(*, base_url: str, model: str,
                              budget_usd: float = 0.0) -> dict:
     """The isolated OpenCode config contract: one loopback OpenAI-compatible
     provider, external providers disabled, no hosted fallback, workspace-only
-    permissions, bounded timeout/retry/budget (WP9309-D04/D06)."""
+    permissions, bounded timeout/retry/budget (WP9309-D04/D06).
+
+    Provider policy: external providers are disabled via ``enabled_providers``
+    ONLY — this document deliberately does NOT emit a wildcard
+    ``disabled_providers`` key. WP-9309 G6c-prep follow-up: emitting BOTH
+    ``enabled_providers=[provider]`` AND ``disabled_providers=["*"]`` made the
+    real OpenCode v2.5.1 reject the generated config with
+    ``Model unavailable`` / ``provider.no-route``. An offline probe with the
+    real CLI against a deterministic fake loopback server proved that
+    removing ``disabled_providers`` yields the expected v2.5.1 config
+    resolution (provider policies: deny ``*`` then allow ``provider_name``)
+    and a working ``opencode-cli run --standalone --format json
+    --model provider/model --auto --session ...`` attempt (2 turns -> 2
+    requests, row captured). No wildcard deny is added back.
+    """
     return {
         "wp9309": {
             "schema_version": 1,
@@ -161,8 +175,13 @@ def isolated_config_document(*, base_url: str, model: str,
         },
         "model": f"{provider_name}/{model}",
         "small_model": f"{provider_name}/{model}",
+        # External providers stay disabled through enabled_providers ONLY:
+        # v2.5.1 resolves this to "deny * then allow <provider>" (verified by
+        # offline probe with the real CLI against a deterministic fake
+        # loopback server). The former disabled_providers=["*"] emitted
+        # alongside it broke routing (Model unavailable / provider.no-route);
+        # do NOT reintroduce a wildcard disabled_providers key here.
         "enabled_providers": [provider_name],
-        "disabled_providers": ["*"],
         "hosted_fallback": "disabled",
         "permissions": {
             "edit": "workspace-only",

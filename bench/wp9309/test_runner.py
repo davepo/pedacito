@@ -2900,6 +2900,41 @@ def test_opencode_adapter_probe_fails_closed(tmp_path):
     assert time.monotonic() - started < 10
 
 
+def test_opencode_adapter_isolated_config_provider_policy():
+    """WP-9309 G6c-prep follow-up: the generated isolated config keeps
+    external providers disabled via ``enabled_providers`` ONLY — it must NOT
+    emit the wildcard ``disabled_providers`` key that the real OpenCode
+    v2.5.1 rejected with Model unavailable / provider.no-route. An offline
+    probe with the real CLI against a deterministic fake loopback server
+    verified the resulting resolution (policies deny * then allow the
+    provider) and a working --standalone run; no wildcard deny is added
+    back. validate_profile semantics are unchanged by this contract."""
+    model = "Qwen3.5-4B-3D-Coder-Q8_0"
+    doc = opencode_adapter.isolated_config_document(
+        base_url=f"{ENDPOINT}/v1", model=model)
+    # exactly one local provider bound to the exact loopback baseURL/model
+    assert list(doc["provider"]) == ["lemonade-local"]
+    provider = doc["provider"]["lemonade-local"]
+    assert provider["npm"] == "@ai-sdk/openai-compatible"
+    assert provider["options"]["baseURL"] == f"{ENDPOINT}/v1"
+    assert list(provider["models"]) == [model]
+    assert doc["model"] == f"lemonade-local/{model}"
+    assert doc["small_model"] == f"lemonade-local/{model}"
+    # external providers disabled via enabled_providers ONLY; no wildcard
+    assert doc["enabled_providers"] == ["lemonade-local"]
+    assert "disabled_providers" not in doc
+    assert doc["hosted_fallback"] == "disabled"
+    assert doc["autoupdate"] is False
+    assert doc["model_catalog_fetch"] is False
+    # a custom provider name flows through the same shape
+    doc2 = opencode_adapter.isolated_config_document(
+        base_url="http://127.0.0.1:9/v1", model="m", provider_name="other")
+    assert list(doc2["provider"]) == ["other"]
+    assert doc2["enabled_providers"] == ["other"]
+    assert "disabled_providers" not in doc2
+    assert doc2["model"] == "other/m"
+
+
 def test_opencode_adapter_row_validation_and_accounting():
     """WP9309-D04: the JSON row contract accepts valid rows and rejects
     incomplete/mistyped ones; run_attempt accounts attempts/elapsed."""

@@ -8,14 +8,15 @@ ejecutadas + WP-9309 REPAIR 2 (hallazgos de diagnóstico D01–D16), REPAIR 3
 a REPAIR 3 (R3-F01–R3-F03), la actualización consumidora del registro de
 acciones de WP-9309 para la telemetría de acciones de producto de WP-9630 y la
 reparación offline de bench de G6c-prep (sonda `--version` del comparador +
-residuales de la puerta final) aplicados; la matriz
+residuales de la puerta final + política de proveedores de la configuración
+aislada) aplicados; la matriz
 completa NO se ha ejecutado y G6c completo sigue explícitamente BLOCKED — una
 reparación offline no puede certificar la cualificación.** Este documento
 describe el ejecutor de benchmark local, su protocolo congelado y cómo leer su
 evidencia. **No se reclama aquí ninguna medición de benchmark completa.** El
 ejecutor está implementado y validado sin conexión (preflight, freeze, verify,
-report y **172** pruebas unitarias offline del ejecutor; **306** en la suite
-dirigida de nueve archivos de la §6 del plan = 134 del repo + 172 del ejecutor).
+report y **173** pruebas unitarias offline del ejecutor; **307** en la suite
+dirigida de nueve archivos de la §6 del plan = 134 del repo + 173 del ejecutor).
 Se ejecutaron ventanas acotadas de calibración de desarrollo en los commits de
 calibración de desarrollo (§9 Historial de ejecuciones); la matriz completa
 (núcleo 2,208 celdas; mínimo final 2,928 con un comparador externo verificado;
@@ -811,8 +812,16 @@ residuales no bloqueantes explícitos (`gate['residuals']`,
 `final_qualification` del preflight, `final_gate_residuals` del inventario de
 congelación), mientras la puerta sigue fallando cerrada ante las entradas reales
 (identidad de la wheel candidate, pesos hasheados, metadatos del servidor,
-entornos de base verificados, comparador verificado, prueba de bwrap). Se
-añadieron cuatro pruebas de regresión (172 ejecutor / 306 dirigidas). No se
-ejecutó ningún benchmark en vivo ni se cargó ningún modelo; G6c completo sigue
-**BLOCKED** hasta que exista la evidencia real. Sigue una revisión crítica
-independiente; nada aquí es autocertificación.
+entornos de base verificados, comparador verificado, prueba de bwrap). Una
+sonda posterior offline con el CLI real contra un servidor loopback falso
+determinista también corrigió la configuración aislada generada: emitía TANTO
+`enabled_providers=[proveedor]` COMO `disabled_providers=["*"]`, que el
+OpenCode v2.5.1 real rechazaba con `Model unavailable` / `provider.no-route`;
+ahora se omite `disabled_providers` — los proveedores externos siguen
+deshabilitados solo vía `enabled_providers`, que v2.5.1 resuelve como denegar
+`*` y luego permitir el proveedor — y una ejecución real `--standalone` contra
+el servidor falso funciona (2 turnos -> 2 solicitudes, fila capturada). Se
+añadieron cinco pruebas de regresión en total (173 ejecutor / 307 dirigidas).
+No se ejecutó ningún benchmark en vivo ni se cargó ningún modelo; G6c completo
+sigue **BLOCKED** hasta que exista la evidencia real. Sigue una revisión
+crítica independiente; nada aquí es autocertificación.
