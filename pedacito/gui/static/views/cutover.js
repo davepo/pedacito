@@ -253,20 +253,24 @@ function openCutover(sessionId) {
   function fail(payload) {
     lines(cutoverErrorLines(payload || {}), true);
   }
-  async function request(action, data, refresh) {
+  async function request(action, data, refresh, periodic) {
+    const backgroundPoll = action === 'status' && periodic === true;
     if (state.closed || state.busy) return null;
-    setBusy(true);
+    if (!backgroundPoll) setBusy(true);
     const path = '/api/sessions/' + encodeURIComponent(sid) + '/cutover'
       + (action === 'status' && refresh ? '?refresh=1' : '');
+    const preserveDraft = () => backgroundPoll && (state.draft || state.mode === 'edit');
     try {
       const payload = await PDC.api(path, action === 'status' ? undefined : data, action === 'status' ? 'GET' : 'POST');
       if (!payload) return null;
       if (payload._status >= 400 || payload.code) {
-        fail(payload);
+        if (!preserveDraft()) fail(payload);
         return payload;
       }
-      if (action === 'status') showStatus(payload.status);
-      else if (action === 'preview' || action === 'save' || action === 'edit' || action === 'disable') showPreview(payload);
+      if (action === 'status') {
+        if (preserveDraft()) state.status = payload.status || null;
+        else showStatus(payload.status);
+      } else if (action === 'preview' || action === 'save' || action === 'edit' || action === 'disable') showPreview(payload);
       else if (action === 'cancel') {
         state.draft = null;
         state.mode = 'save';
@@ -302,10 +306,12 @@ function openCutover(sessionId) {
       }
       return payload;
     } catch (error) {
-      fail({ code: 'connection_failed', message: String(error && error.message || error) });
+      if (!preserveDraft()) {
+        fail({ code: 'connection_failed', message: String(error && error.message || error) });
+      }
       return null;
     } finally {
-      if (!state.closed) setBusy(false);
+      if (!backgroundPoll && !state.closed) setBusy(false);
     }
   }
   function revisionBody(action) {
@@ -357,7 +363,7 @@ function openCutover(sessionId) {
     if (active === state) active = null;
   } });
   request('status', undefined, false);
-  state.timer = setInterval(() => request('status', undefined, false), POLL_MS);
+  state.timer = setInterval(() => request('status', undefined, false, true), POLL_MS);
   return state;
 }
 
