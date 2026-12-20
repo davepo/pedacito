@@ -307,13 +307,6 @@ def build_handoff(
         item["trust"] = "untrusted_evidence"
         item["untrusted"] = True
         evidence.append(item)
-    if isinstance(exported.get("evidence"), list):
-        for ev in exported["evidence"]:
-            if isinstance(ev, Mapping):
-                item = _scrub(dict(ev))
-                item["trust"] = "untrusted_evidence"
-                item["untrusted"] = True
-                evidence.append(item)
     failed_attempts = []
     for key in ("underlying_failures", "stop_reasons"):
         for item in (verdict.get(key) or []):

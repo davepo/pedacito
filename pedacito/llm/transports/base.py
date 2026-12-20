@@ -12,6 +12,13 @@ from ..streaming import _STREAM_LIVE_BUFFER
 from ..tokens import CHARS_PER_TOKEN, _content_plain_text
 
 
+def _reset_cutover_request_local(local) -> None:
+    """Clear per-request/per-attempt cutover bookkeeping (WP-9621 F01/F03)."""
+    local.cutover_tried = set()
+    local.cutover_prepared = None
+    local.cutover_dispatch_consumed = False
+
+
 def request_scope(fn):
     """Keep route changes private to this call, including reentrant calls."""
     @wraps(fn)
@@ -21,6 +28,9 @@ def request_scope(fn):
         if outer is None:
             with self._binding_lock:
                 local.binding = vars(self).copy()
+            # A new top-level request starts with clean cutover bookkeeping;
+            # any route retargeting/replay state belongs only to this call.
+            _reset_cutover_request_local(local)
         else:
             local.binding = outer.copy()
             local.binding.pop("dispatch", None)
@@ -33,6 +43,8 @@ def request_scope(fn):
             local.binding = outer
             self.last_cost_route = finished.get("last_cost_route")
             self.last_policy_resolution = finished.get("last_policy_resolution")
+            if outer is None:
+                _reset_cutover_request_local(local)
     return scoped
 
 

@@ -346,9 +346,13 @@ class _HttpTransportMixin:
         upper-bound liability; any further billable attempt then goes through
         a fresh authorized quote/reservation.
         """
-        if getattr(self, "_active_cutover_permit", None):
+        if getattr(self, "_active_cutover_permit", None) or getattr(
+                getattr(self, "_request_local", None),
+                "cutover_dispatch_consumed", False):
             # Single-use dispatch permit consumed at the wire boundary: a
             # pooled-connection replay would bypass durable dispatch identity.
+            # The request-local flag remains set after the permit is consumed
+            # so a pre-connect error can never trigger a replay either.
             return False
         if not self._billing_boundary_active():
             return True

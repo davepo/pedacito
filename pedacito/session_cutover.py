@@ -355,12 +355,14 @@ def _route_entry(cfg: Any, ref: str, *, require_ready: bool = False) -> tuple[di
         raise CutoverValidationError(
             f"destination route {ref!r} is not an approved configured route",
             reasons=["destination_not_configured"], details={"route": ref})
+    mode = str(getattr(cfg, "model_policy_mode", "") or "").strip().lower()
     if getattr(route, "local", False) is False and bool(
-            getattr(cfg, "local_only", False) or getattr(cfg, "offline", False)):
+            getattr(cfg, "local_only", False)
+            or getattr(cfg, "offline", False)
+            or mode == "local_only"):
         raise CutoverValidationError(
             f"route {ref!r} is hosted but session is local-only/offline",
             reasons=["local_only_boundary"], details={"route": ref})
-    mode = str(getattr(cfg, "model_policy_mode", "") or "").strip().lower()
     if mode == "fixed_model":
         raise CutoverValidationError(
             "fixed model remains pinned; cutover chains are not allowed",
@@ -807,6 +809,25 @@ def save_policy(
         raise CutoverValidationError("expected_revision must be an integer",
                                      reasons=["invalid_expected_revision"])
     ts = float(time.time() if now is None else now)
+    # Pre-check the compare-and-swap BEFORE any consolidation/import so a
+    # stale request performs zero canonical ledger mutations (WP-9621 F07).
+    ledger_path = getattr(ledger, "ledger_path", None)
+    try:
+        ledger_exists = bool(ledger_path is not None and Path(ledger_path).exists())
+    except Exception:
+        ledger_exists = True
+    if not ledger_exists:
+        pre_current_rev = 0
+    else:
+        with ledger._locked_state(mutate=False) as pre_state:
+            pre_routing = _routing_state(dict(pre_state))
+            pre_current_rev = int(pre_routing.get("policy_revision") or 0)
+    if expected_revision != pre_current_rev:
+        raise CutoverStaleError(
+            f"stale policy revision: expected {expected_revision}, "
+            f"current {pre_current_rev}",
+            details={"expected_revision": expected_revision,
+                     "current_revision": pre_current_rev})
     if source_ledgers:
         cons = consolidate_ledgers(
             ledger, source_ledgers,
@@ -1005,6 +1026,7 @@ def _counters_from_state(
     *,
     integrity: str = "ok",
     policy: Mapping[str, Any] | None = None,
+    active_stage: int | None = None,
 ) -> dict[str, Any]:
     """Exact counters from one locked snapshot; never rounded display values."""
     totals = billing.BillingLedger._compute_totals(dict(state))
@@ -1072,15 +1094,33 @@ def _counters_from_state(
                 prospective_micro = billing.usd_to_micro(ub, rounding="ceil")
             except Exception:
                 prospective_micro = None
-        # Preventive evaluation must reprice the candidate destination(s):
-        # conservative maximum across approved destinations using this exact
-        # assembled input bound and output/reasoning reserve.
+        # Preventive evaluation reprices the ACTIVE stage's route and later
+        # selectable destinations, never already-passed stages.  During
+        # monotonic rebuild the caller passes the newly selected stage.
         if isinstance(policy, Mapping) and prospective_micro is not None:
+            if active_stage is None:
+                routing = _routing_state(state)
+                active_stage = int(routing.get("stage") or 0)
+            active_stage = int(active_stage or 0)
+            n_rules = len(policy.get("rules") or [])
+            eligible_routes: list[str] = []
+            for st in range(max(0, active_stage), n_rules + 1):
+                try:
+                    ref = _stage_route(policy, st)
+                except Exception:
+                    continue
+                if ref and ref not in eligible_routes:
+                    eligible_routes.append(ref)
+            if not eligible_routes:
+                ref = str(policy.get("initial_route") or "")
+                if ref:
+                    eligible_routes.append(ref)
             inp = int(getattr(quote, "bound_input_tokens", 0) or 0)
             outp = int(getattr(quote, "max_output_tokens", 0) or 0)
             if outp <= 0:
                 outp = int(getattr(quote, "bound_output_tokens", 0) or 0)
-            for entry in (policy.get("destinations") or {}).values():
+            for route_ref in eligible_routes:
+                entry = (policy.get("destinations") or {}).get(route_ref)
                 if not isinstance(entry, Mapping):
                     continue
                 prices = entry.get("prices") or {}
@@ -1211,14 +1251,17 @@ def _evaluate_decision(
 ) -> dict[str, Any]:
     stage = int(routing.get("stage") or 0)
     rules = list(policy.get("rules") or [])
+    active_stage = stage
     counters = _counters_from_state(state, quote, integrity=integrity,
-                                    policy=policy)
+                                    policy=policy, active_stage=active_stage)
     satisfied: list[tuple[int, Mapping[str, Any], int, str]] = []
+    satisfied_stages: set[int] = set()
     blocking: list[str] = []
-    # Evaluate ALL later rules from the same snapshot.
+    # Evaluate ALL later rules from the same snapshot, advancing monotonically
+    # and repricing the selected destination before evaluating later rules.
     for idx in range(len(rules)):
         stage_for_rule = idx + 1
-        if stage_for_rule <= stage:
+        if stage_for_rule <= active_stage:
             continue
         rule = rules[idx]
         val, ev, reasons = _metric_value(
@@ -1229,6 +1272,11 @@ def _evaluate_decision(
         if val is not None and _compare(int(val), str(rule["operator"]),
                                         int(rule["threshold"])):
             satisfied.append((stage_for_rule, rule, int(val), ev))
+            satisfied_stages.add(stage_for_rule)
+            active_stage = stage_for_rule
+            counters = _counters_from_state(
+                state, quote, integrity=integrity, policy=policy,
+                active_stage=active_stage)
     if blocking:
         pause = {
             "reason_code": blocking[0],
@@ -1263,7 +1311,7 @@ def _evaluate_decision(
         selected_stage, winner, value, evidence = max(
             satisfied, key=lambda item: item[0])
         skipped = [i + 1 for i in range(stage, selected_stage - 1)
-                   if (i + 1) not in [s[0] for s in satisfied]]
+                   if (i + 1) not in satisfied_stages]
         trigger = {
             "rule_id": winner["id"], "metric": winner["metric"],
             "operator": winner["operator"],
@@ -1308,6 +1356,38 @@ def _evaluate_decision(
     }
 
 
+def _payload_capabilities(
+    payload: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Extract tool/vision capability facts from a rendered payload."""
+    if not isinstance(payload, Mapping):
+        return None
+    has_tools = bool(payload.get("tools"))
+    msgs = payload.get("messages")
+    has_image = isinstance(msgs, list) and any(
+        isinstance(m, Mapping) and isinstance(m.get("content"), list)
+        and any(isinstance(p, Mapping)
+                and str(p.get("type") or "").lower() in
+                ("image_url", "image", "input_image", "document")
+                for p in m.get("content") or [])
+        for m in msgs)
+    return {"checked": True, "has_tools": bool(has_tools),
+            "has_vision": bool(has_image)}
+
+
+def _quote_capabilities(quote: Any) -> dict[str, Any] | None:
+    """Infer tool/vision presence from an already-issued quote as fallback."""
+    if quote is None or not hasattr(quote, "tool_tokens"):
+        return None
+    try:
+        has_tools = int(getattr(quote, "tool_tokens", 0) or 0) > 0
+        has_vision = int(getattr(quote, "image_tokens", 0) or 0) > 0
+    except Exception:
+        return None
+    return {"checked": True, "has_tools": has_tools,
+            "has_vision": has_vision}
+
+
 def _capacity_pause(
     cfg: Any,
     policy: Mapping[str, Any],
@@ -1317,6 +1397,8 @@ def _capacity_pause(
     payload: Mapping[str, Any] | None,
     *,
     counters: Mapping[str, Any] | None = None,
+    has_tools: bool | None = None,
+    has_vision: bool | None = None,
 ) -> dict[str, Any] | None:
     """Check destination context/capability; pause instead of truncating."""
     route, profile = resolve_route_ref(cfg, route_ref)
@@ -1335,26 +1417,23 @@ def _capacity_pause(
     # Incompatible tool/vision capabilities (explicit profile facts only;
     # unknown capabilities are not fabricated).
     body = _profile_body(cfg, profile)
-    has_tools = bool(isinstance(payload, Mapping) and payload.get("tools"))
+    if has_tools is None or has_vision is None:
+        facts = _payload_capabilities(payload)
+        if facts is not None:
+            if has_tools is None:
+                has_tools = bool(facts.get("has_tools"))
+            if has_vision is None:
+                has_vision = bool(facts.get("has_vision"))
     if has_tools:
         for key in ("supports_tools", "tool_calling", "native_tools"):
             if key in body and body.get(key) is False:
                 reasons.append("incompatible_tools")
                 break
-    if isinstance(payload, Mapping):
-        msgs = payload.get("messages")
-        has_image = isinstance(msgs, list) and any(
-            isinstance(m, Mapping) and isinstance(m.get("content"), list)
-            and any(isinstance(p, Mapping)
-                    and str(p.get("type") or "").lower() in
-                    ("image_url", "image", "input_image", "document")
-                    for p in m.get("content") or [])
-            for m in msgs)
-        if has_image:
-            for key in ("supports_vision", "vision"):
-                if key in body and body.get(key) is False:
-                    reasons.append("incompatible_vision")
-                    break
+    if has_vision:
+        for key in ("supports_vision", "vision"):
+            if key in body and body.get(key) is False:
+                reasons.append("incompatible_vision")
+                break
     if not reasons:
         return None
     return {
@@ -1394,7 +1473,10 @@ def _resolve_live_route(
         reasons.append("route_unavailable")
     if not entry.get("credential_ready"):
         reasons.append("credential_unavailable")
-    if bool(getattr(cfg, "local_only", False) or getattr(cfg, "offline", False)) and not getattr(route, "local", False):
+    mode = str(getattr(cfg, "model_policy_mode", "") or "").strip().lower()
+    if bool(getattr(cfg, "local_only", False)
+            or getattr(cfg, "offline", False)
+            or mode == "local_only") and not getattr(route, "local", False):
         reasons.append("local_only_boundary")
     return entry, route, profile, list(dict.fromkeys(reasons)), not reasons
 
@@ -1522,6 +1604,10 @@ def prepare_attempt(
         },
         "route_changed": route_changed,
         "quote_model": quote_model,
+        "payload_capabilities": (
+            _payload_capabilities(payload)
+            or _quote_capabilities(quote)
+            or {"checked": False, "has_tools": False, "has_vision": False}),
         "decision": dict(ev["decision"]),
         "counters": ev["counters"],
         "permit": {
@@ -1597,6 +1683,7 @@ def commit_attempt(
     prepared: Mapping[str, Any],
     *,
     payload_digest_value: str,
+    payload: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Atomically revalidate the prepared decision and commit stage+reservation.
@@ -1723,10 +1810,22 @@ def commit_attempt(
                 "rendered payload endpoint does not match selected destination",
                 reasons=["route_rebuild_required"])
             return {"allowed": False}
+        cap_facts = _payload_capabilities(payload)
+        if cap_facts is None:
+            stored_cap = prepared.get("payload_capabilities")
+            if isinstance(stored_cap, Mapping) and stored_cap.get("checked"):
+                cap_facts = stored_cap
+        if cap_facts is None:
+            cap_facts = _quote_capabilities(quote)
         cap_pause = _capacity_pause(
             cfg, policy, selected_ref, quote,
-            int(getattr(quote, "max_output_tokens", 0) or 0), None,
-            counters=ev["counters"])
+            int(getattr(quote, "max_output_tokens", 0) or 0),
+            payload if isinstance(payload, Mapping) else None,
+            counters=ev["counters"],
+            has_tools=(None if cap_facts is None
+                       else bool(cap_facts.get("has_tools"))),
+            has_vision=(None if cap_facts is None
+                        else bool(cap_facts.get("has_vision"))))
         if cap_pause is not None:
             cap_pause = {**cap_pause, "schema": "wp9621.pause.v1",
                          "stage": int(routing.get("stage") or 0),
@@ -2049,6 +2148,9 @@ def resume_cutover(
     auth = _require_owner(authority=authority, owner=owner, actor=actor,
                           read_only=read_only, delegated=delegated,
                           project_controlled=project_controlled)
+    if getattr(ledger, "_read_only", False):
+        raise CutoverAuthorizationError(
+            "read_only", "read-only ledger handle cannot resume cutover")
     ts = float(time.time() if now is None else now)
     stale: CutoverError | None = None
     out: dict[str, Any] = {}

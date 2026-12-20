@@ -2288,6 +2288,11 @@ class LLMClient(
         self._await_shared_cooldown(cancel_event=cancel_event)
         while True:
             attempt += 1
+            # Each retry attempt is a fresh cutover decision/dispatch: clear
+            # request-local retarget/prepared/dispatch bookkeeping (WP-9621).
+            self._request_local.cutover_tried = set()
+            self._request_local.cutover_prepared = None
+            self._request_local.cutover_dispatch_consumed = False
             # Policy/consent routing is bound inside _chat_once with the real
             # prompt/output token estimates before every attempt (including
             # retries); a token-less pre-check here could falsely deny valid
@@ -3142,6 +3147,10 @@ class LLMClient(
 
     def _cutover_validate_dispatch(self, payload, *, url: str = "") -> None:
         permit = self._active_cutover_permit
+        if isinstance(permit, dict) and permit.get("permit_id"):
+            # Remember for the rest of this attempt that a cutover dispatch
+            # was engaged, even after the single-use permit is consumed below.
+            self._request_local.cutover_dispatch_consumed = True
         if not isinstance(permit, dict) or not permit.get("permit_id"):
             if self._cutover_is_active():
                 err = CutoverDispatchMissing(
@@ -3241,20 +3250,58 @@ class LLMClient(
                     raise sc.CutoverStaleError(
                         "rendered payload changed after cutover prepare",
                         reasons=["payload_changed"])
+                # Reserve strict RunBudget BEFORE committing the cutover
+                # stage/permit so a RunBudget refusal leaves routing
+                # untouched with zero egress (WP-9621 F05).
+                budget = self._run_budget()
+                budget_token = None
+                if budget is not None and budget.strict:
+                    from ..session_ctx import RunBudgetError
+
+                    prices = {
+                        "input": quote.input_per_mtok,
+                        "output": quote.output_per_mtok,
+                        "cached": quote.cached_per_mtok,
+                        "cache_write": quote.cache_write_per_mtok,
+                    }
+                    try:
+                        budget_token = budget.reserve_call(
+                            int(quote.estimated_input_tokens),
+                            int(quote.max_output_tokens),
+                            prices,
+                        )
+                    except RunBudgetError as e:
+                        raise self._budget_refusal(
+                            str(e), "strict_cost") from e
+                def _refund_budget() -> None:
+                    if budget_token is not None:
+                        try:
+                            budget.settle_call(budget_token, 0.0)
+                        except Exception:
+                            pass
+
                 live_cfg = self.cfg
                 try:
                     committed = sc.commit_attempt(
                         ledger, live_cfg, quote, cp["prepared"],
-                        payload_digest_value=str(cp.get("digest") or ""))
+                        payload_digest_value=str(cp.get("digest") or ""),
+                        payload=payload)
                 except sc.CutoverPaused:
+                    _refund_budget()
                     raise
                 except sc.CutoverRefused as e:
+                    _refund_budget()
                     raise self._budget_refusal(str(e), e.code) from e
                 except sc.CutoverError:
+                    _refund_budget()
+                    raise
+                except Exception:
+                    _refund_budget()
                     raise
                 self._active_ledger_reservation = str(committed["reservation_id"])
                 self._active_cutover_permit = dict(committed["permit"])
                 self._last_cutover_commit = committed
+                self._active_reservation = budget_token
             elif self._cutover_is_active():
                 from .. import session_cutover as sc
                 raise sc.CutoverError(
@@ -3267,38 +3314,39 @@ class LLMClient(
                     raise self._budget_refusal(str(e), e.reason_code) from e
                 self._active_ledger_reservation = res_id
 
-        # 2. Session RunBudget reservation (if bound and strict).
-        budget = self._run_budget()
-        if budget is not None and budget.strict:
-            from ..session_ctx import RunBudgetError
+        # 2. Session RunBudget reservation (if bound and strict; legacy path).
+        if self._active_reservation is None:
+            budget = self._run_budget()
+            if budget is not None and budget.strict:
+                from ..session_ctx import RunBudgetError
 
-            prices = {
-                "input": quote.input_per_mtok,
-                "output": quote.output_per_mtok,
-                "cached": quote.cached_per_mtok,
-                "cache_write": quote.cache_write_per_mtok,
-            }
-            try:
-                token = budget.reserve_call(
-                    int(quote.estimated_input_tokens),
-                    int(quote.max_output_tokens),
-                    prices,
-                )
-            except RunBudgetError as e:
-                # Roll back durable ledger reservation if RunBudget refused
-                # before anything was sent.
-                if ledger is not None and self._active_ledger_reservation:
-                    try:
-                        ledger.release_unbilled(
-                            self._active_ledger_reservation,
-                            reason="run_budget_refused",
-                        )
-                    except Exception:
-                        pass
-                    self._active_ledger_reservation = None
-                    self._active_cutover_permit = None
-                raise self._budget_refusal(str(e), "strict_cost") from e
-            self._active_reservation = token
+                prices = {
+                    "input": quote.input_per_mtok,
+                    "output": quote.output_per_mtok,
+                    "cached": quote.cached_per_mtok,
+                    "cache_write": quote.cache_write_per_mtok,
+                }
+                try:
+                    token = budget.reserve_call(
+                        int(quote.estimated_input_tokens),
+                        int(quote.max_output_tokens),
+                        prices,
+                    )
+                except RunBudgetError as e:
+                    # Roll back durable ledger reservation if RunBudget refused
+                    # before anything was sent.
+                    if ledger is not None and self._active_ledger_reservation:
+                        try:
+                            ledger.release_unbilled(
+                                self._active_ledger_reservation,
+                                reason="run_budget_refused",
+                            )
+                        except Exception:
+                            pass
+                        self._active_ledger_reservation = None
+                        self._active_cutover_permit = None
+                    raise self._budget_refusal(str(e), "strict_cost") from e
+                self._active_reservation = token
         return quote
 
     def _mark_attempt_dispatched(self) -> None:
