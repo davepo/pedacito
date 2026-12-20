@@ -3340,6 +3340,11 @@ class CommandsMixin:
                 root_task_id=ident,
                 refresh=True,
             )
+        # Keep an explicit /cost report as the footer evidence when the TUI
+        # has no active session/root binding of its own.  A failed lookup
+        # clears the prior report so the footer fails closed to unknown.
+        self._usage_opened_report = report if isinstance(report, dict) else None
+        self._usage_opened_report_root = str(getattr(self, "root", "") or "")
         self._append_usage_text(self._usage_report_text(report, detail=True))
 
     def status_report(self, *, route_prompt: str = "") -> str:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -136,7 +137,7 @@ def test_real_billing_summary_drilldown_telemetry_and_no_model_calls(
         assert "dispatched=2 complete=1 partial=1" in tree
         assert "1,000 in / 200 out / 1,200 total" in tree
         assert "400 cached" in tree and "80 reasoning" in tree
-        assert "Known cost: at least $0.003000 [calculated]" in tree
+        assert "Known cost: $0.003000 [calculated] [at least]" in tree
         assert "Pending maximum liability" in tree and "[pending]" in tree
         assert "Attempt detail" in tree and "by_model_version:" in tree
         assert "by_provider:" in tree and "by_role:" in tree
@@ -262,7 +263,8 @@ def test_uncapped_scope_binds_lineage_and_completion_preserves_receipt(
         completion = "\n".join(text for _kind, text in session.transcript)
         assert "uncapped" in completion.lower()
         assert "Known cost: $0.000000 [confirmed zero]" in completion
-        assert "Cumulative tokens: 0 in / 0 out / 0 total" in completion
+        assert ("Cumulative tokens: 0 in / 0 out / 0 cached / "
+                "0 cache-write [confirmed]") in completion
         assert "cost receipt:" in completion.lower()
         assert ledger.ledger_revision() == revision
         assert ledger.ledger_path.read_bytes() == ledger_bytes
@@ -283,7 +285,7 @@ def test_partial_usage_is_at_least_not_confirmed_zero(tmp_path, monkeypatch):
         report = session._usage_report(
             scope="tree", root_task_id="task_missing", refresh=True)
         text = session._usage_report_text(report, detail=True)
-        assert "Known cost: at least $0.000000 [calculated]" in text
+        assert "Known cost: $0.000000 [calculated] [at least]" in text
         assert "Known cost: unknown" not in text
         assert "confirmed zero" not in text
         assert "Pending maximum liability" in text and "[pending]" in text
@@ -399,6 +401,156 @@ def test_real_uncapped_worker_then_report_only_refresh_has_zero_extra_calls(
             assert ledger.ledger_path.read_bytes() == ledger_bytes
         finally:
             session.close()
+
+
+def test_tui_usage_redacts_canary_actor_and_dynamic_fields(tmp_path, monkeypatch):
+    root = tmp_path / "proj"
+    root.mkdir()
+    cfg = _cfg()
+    raw_canary = "sk-g6a-canary-not-a-real-credential-000000"
+    ledger = _ledger(root, cfg, "task_privacy", "ses_privacy")
+    session_ctx.bind_usage_ledger(
+        cfg, ledger, root_task_id="task_privacy",
+        session_id="ses_privacy", actor=f"worker-zero {raw_canary}")
+    _settle(ledger, cfg, dict(R7_USAGE))
+    report = json.loads(json.dumps(ur.project_usage(
+        ledger, ur.UsageQuery(scope="tree", root_task_id="task_privacy"))))
+    row = report["detail"]["attempts"][0]
+    assert raw_canary in row["actor"]
+    row["model"] = f"mock-model {raw_canary}"
+    row["provider"] = f"mock-provider {raw_canary}"
+    row["upstream"] = f"loopback {raw_canary}"
+    row["corrections"] = [f"provider {raw_canary}"]
+    report["warnings"].append(f"warning {raw_canary} /private/secret/path")
+    report["detail"]["adjustments"].append({
+        "adjustment_id": f"adj {raw_canary}",
+        "source_id": f"src {raw_canary}",
+        "sequence": 1,
+        "version": 1,
+        "target_entry_id": row["entry_id"],
+    })
+    session = _session(root, cfg)
+    session._hardware_perf_line = lambda _t, _w: ""
+    _forbid_model(monkeypatch)
+    revision = ledger.ledger_revision()
+    ledger_bytes = ledger.ledger_path.read_bytes()
+    try:
+        text = session._usage_report_text(report, detail=True)
+        assert raw_canary not in text
+        assert "worker-zero [redacted]" in text
+        assert "private/secret/path" not in text
+        assert "[redacted-path]" in text
+        fetched = session._usage_report(
+            scope="tree", root_task_id="task_privacy", refresh=True)
+        assert fetched is not None
+        assert raw_canary not in json.dumps(fetched)
+        assert "worker-zero [redacted]" in json.dumps(fetched)
+        session._append_usage_text(text)
+        session._redraw(force=True)
+        output = session.stdout.getvalue()
+        assert raw_canary not in output
+        assert "worker-zero [redacted]" in output
+        # JSON/CSV export redaction remains unchanged.
+        exported_json = ur.export_usage_json(report)
+        exported_csv = ur.export_usage_csv(report)
+        assert raw_canary not in exported_json and raw_canary not in exported_csv
+        assert "worker-zero [redacted]" in exported_json
+        assert "worker-zero [redacted]" in exported_csv
+        assert ledger.ledger_revision() == revision
+        assert ledger.ledger_path.read_bytes() == ledger_bytes
+    finally:
+        session.close()
+
+
+def test_tui_unbound_multi_ledger_footer_fails_closed_and_follows_opened_cost(
+        tmp_path, monkeypatch):
+    root = tmp_path / "proj"
+    root.mkdir()
+    cfg = _cfg()
+    for attr in ("_usage_session_id", "_session_id",
+                 "_root_task_id", "_usage_lineage"):
+        if hasattr(cfg, attr):
+            setattr(cfg, attr, "" if attr != "_usage_lineage" else {})
+
+    def _settle_unbound(root_id, session_id, usage, *, project_id,
+                        campaign_id, actor, child_id=""):
+        ledger = billing.create_task_ledger(
+            root_id, workspace_root=root, strict=False, max_cost_usd=0.0,
+            project_id=project_id)
+        quote = billing.quote_attempt(
+            cfg,
+            payload={"model": cfg.model,
+                     "messages": [{"role": "user", "content": "hi"}]},
+            max_tokens=200, wire_model=cfg.model,
+            root_task_id=root_id, child_id=child_id,
+            session_id=session_id, project_id=project_id,
+            campaign_id=campaign_id, actor=actor)
+        reservation = ledger.reserve(quote)
+        ledger.mark_dispatched(reservation)
+        cost = billing.compute_actual_cost(quote, usage)
+        ledger.settle(reservation, cost, seconds=0.1, site="tui")
+        return ledger
+
+    main = _settle_unbound(
+        "camp_main", "ses_main", dict(R7_USAGE),
+        project_id="proj_main", campaign_id="camp_main",
+        actor="coordinator")
+    _settle_unbound(
+        "camp_main", "ses_worker", {
+            "prompt_tokens": 500, "completion_tokens": 100,
+            "cached_tokens": 0, "total_tokens": 600},
+        project_id="proj_main", campaign_id="camp_main",
+        actor="worker", child_id="child_worker")
+    sibling = _settle_unbound(
+        "root_sibling", "ses_sibling", {
+            "prompt_tokens": 800, "completion_tokens": 100,
+            "cached_tokens": 0, "total_tokens": 900},
+        project_id="proj_sibling", campaign_id="camp_sibling",
+        actor="sibling-worker")
+    # Make the sibling strictly newer so the old latest-ledger heuristic
+    # would have selected it for an unbound footer.
+    now = main.ledger_path.stat().st_mtime
+    os.utime(main.ledger_path, (now, now))
+    os.utime(sibling.ledger_path, (now + 30, now + 30))
+
+    session = _session(root, cfg, width=140)
+    session._hardware_perf_line = lambda _t, _w: ""
+    _forbid_model(monkeypatch)
+    try:
+        assert session._usage_report() is None
+        footer = "\n".join(session.telemetry_lines(140))
+        assert "$0.002400" not in footer
+        assert "unknown" in footer
+
+        session.handle_line("/cost session ses_main")
+        shown = _usage_text(session)
+        assert "scope=session" in shown
+        assert "Known cost: $0.003000 [calculated]" in shown
+        footer = "\n".join(session.telemetry_lines(140))
+        assert "$0.003000" in footer
+        assert "$0.002400" not in footer
+        assert "ses_sibling" not in footer
+
+        session.transcript.clear()
+        session.handle_line("/cost tree camp_main")
+        shown = _usage_text(session)
+        assert "scope=tree" in shown
+        assert "Known cost: $0.004800 [calculated]" in shown
+        footer = "\n".join(session.telemetry_lines(140))
+        assert "$0.004800" in footer
+        assert "$0.003000" not in footer  # footer follows the opened tree report
+        assert "$0.002400" not in footer
+        assert "ses_sibling" not in footer
+
+        # A genuinely bound active session still drives the footer.
+        session._usage_session_id = "ses_main"
+        session._usage_root_task_id = "camp_main"
+        session._usage_report_cache = {}
+        footer = "\n".join(session.telemetry_lines(140))
+        assert "$0.003000" in footer
+        assert "$0.002400" not in footer
+    finally:
+        session.close()
 
 
 def test_no_arg_cost_preserves_legacy_status_behavior(tmp_path, monkeypatch):

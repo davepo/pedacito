@@ -183,6 +183,35 @@ def _scrub_text(text: str) -> str:
     return out
 
 
+def scrub_usage_text(value: Any) -> str:
+    """Public defense-in-depth scrub for human-rendered usage evidence.
+
+    Uses the same secret/path patterns as the JSON/CSV export projection so
+    every surface redacts dynamic report strings consistently.
+    """
+    return _scrub_text("" if value is None else str(value))
+
+
+def scrub_usage_report(obj: Any) -> Any:
+    """Return a copy of ``obj`` with every string (and key) scrubbed.
+
+    Export allowlisting is unchanged; this helper is for consumers that
+    render a UsageReport directly in text (for example the TUI).
+    """
+    if isinstance(obj, Mapping):
+        return {
+            _scrub_text(str(key)): scrub_usage_report(value)
+            for key, value in obj.items()
+        }
+    if isinstance(obj, list):
+        return [scrub_usage_report(value) for value in obj]
+    if isinstance(obj, tuple):
+        return tuple(scrub_usage_report(value) for value in obj)
+    if isinstance(obj, str):
+        return _scrub_text(obj)
+    return obj
+
+
 def _redact(obj: Any, *, allowed_keys: frozenset[str] | None = None) -> Any:
     """Allowlist-filter + scrub a projection for export.
 
@@ -1950,4 +1979,6 @@ __all__ = [
     "project_usage",
     "resolve_project_ledger",
     "rule_counters",
+    "scrub_usage_report",
+    "scrub_usage_text",
 ]

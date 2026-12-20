@@ -627,6 +627,9 @@ class RenderMixin:
         root = getattr(self, "root", None)
         if root is None:
             raise ur.UsageAuthorizationError("usage ledger unavailable")
+        if not root_task_id and not session_id:
+            raise ur.UsageAuthorizationError(
+                "no active session or root binding for usage report")
         if root_task_id:
             return [session_ctx.resolve_read_only_ledger(
                 root, root_task_id=root_task_id)]
@@ -668,6 +671,11 @@ class RenderMixin:
         candidates.sort(key=lambda item: (item[0], str(item[1])))
         return [session_ctx.read_only_ledger(path) for _mtime, path in candidates]
 
+    def _usage_sanitize(self, value):
+        """Scrub dynamic UsageReport strings with the shared export rules."""
+        from .. import usage_reporting as ur
+        return ur.scrub_usage_report(value)
+
     def _usage_report(self, *, scope: str = "session",
                       session_id: str | None = None,
                       root_task_id: str | None = None,
@@ -677,13 +685,18 @@ class RenderMixin:
         No client, config loader, index or model is constructed here. Session
         drill-down selects the latest authorized ledger containing that session,
         matching the CLI, so all displayed totals share one coherent revision.
+        Unbound default reports never select an arbitrary latest/sibling
+        ledger: they reuse the explicitly opened /cost report or fail closed.
         """
+        from .. import instance_paths
         from .. import usage_reporting as ur
 
         scope = str(scope or "session").strip().lower()
         if scope not in ("session", "tree"):
             self._usage_last_error = f"unsupported usage scope: {scope}"
             return None
+        explicit_session = session_id is not None
+        explicit_root = root_task_id is not None
         actual_session = (
             self._usage_current_session_id() if session_id is None
             else str(session_id or "").strip())
@@ -704,6 +717,37 @@ class RenderMixin:
         if not isinstance(cache, dict):
             cache = {}
             self._usage_report_cache = cache
+        unbound = not actual_session and not actual_root
+        if unbound:
+            # No active session/root binding: never silently choose one ledger
+            # (for example the newest sibling).  A default report may reuse the
+            # explicit /cost report the user just opened; otherwise fail closed.
+            default_call = not explicit_session and not explicit_root
+            opened = getattr(self, "_usage_opened_report", None)
+            opened_root = str(getattr(self, "_usage_opened_report_root", "") or "")
+            if (default_call and isinstance(opened, dict)
+                    and opened_root == root_name):
+                self._usage_last_error = ""
+                self._usage_unbound_fail_closed = False
+                return self._usage_sanitize(opened)
+            ledger_present = False
+            root_obj = getattr(self, "root", None)
+            if root_obj is not None:
+                try:
+                    billing_dir = (
+                        instance_paths.project_state_dir(Path(root_obj))
+                        / "billing")
+                    ledger_present = (
+                        billing_dir.is_dir() and bool(list(billing_dir.glob("*.json"))))
+                except Exception:
+                    ledger_present = False
+            error = ("no active session or root binding for usage report"
+                     if ledger_present else "no authorized billing ledger found")
+            cache[cache_key] = (now, None, error)
+            self._usage_last_error = error
+            self._usage_unbound_fail_closed = ledger_present
+            return None
+        self._usage_unbound_fail_closed = False
         cached = cache.get(cache_key)
         if not refresh and isinstance(cached, tuple) and len(cached) == 3:
             fetched, report, error = cached
@@ -724,49 +768,47 @@ class RenderMixin:
             # Keep one publication revision and one authoritative summary.
             # This mirrors the CLI's latest-authorized-ledger session lookup;
             # never combine a primary summary with rows from other ledgers.
-            report = ur.project_usage(ledgers[-1], query)
+            report = self._usage_sanitize(ur.project_usage(ledgers[-1], query))
         except Exception as exc:  # visible uncertainty, never a zero report
-            error = str(exc) or type(exc).__name__
+            error = ur.scrub_usage_text(str(exc) or type(exc).__name__)
         cache[cache_key] = (now, report, error)
         self._usage_last_error = error
         return report
 
     def _usage_cost_text(self, report: dict) -> str:
+        """Evidence-aware known-cost text aligned with the CLI human format."""
         summary = report.get("summary") if isinstance(report, dict) else None
         summary = summary if isinstance(summary, dict) else {}
         known = summary.get("known_cost")
         known = known if isinstance(known, dict) else {}
         coverage = report.get("coverage")
         coverage = coverage if isinstance(coverage, dict) else {}
+        unknown = self._usage_label("unknown")
         micro = known.get("amount_micro_usd")
         if micro is None:
-            return self._usage_label("unknown")
+            return f"{unknown} [{unknown}]"
         try:
             amount = int(micro)
             settled = int(known.get("settled_attempts") or 0)
-            complete = int(coverage.get("complete") or 0)
             missing = int(coverage.get("missing") or 0)
             partial = int(coverage.get("partial") or 0)
-            summary_missing = int(summary.get("missing_receipts") or 0)
         except (TypeError, ValueError, OverflowError):
-            return self._usage_label("unknown")
-        if min(settled, complete, missing, partial, summary_missing) < 0:
-            return self._usage_label("unknown")
+            return f"{unknown} [{unknown}]"
+        if min(settled, missing, partial) < 0:
+            return f"{unknown} [{unknown}]"
         source = str(known.get("amount_source")
                      or known.get("source") or "unknown")
         source_label = self._usage_label(source)
-        incomplete = missing > 0 or partial > 0 or summary_missing > 0
+        incomplete = missing > 0 or partial > 0
         if incomplete:
-            if amount == 0 and settled == 0:
-                return self._usage_label("unknown")
-            return (f"{self._usage_label('at_least')} "
-                    f"{self._usage_money(amount)} [{source_label}]")
+            if settled == 0 and amount == 0:
+                return (f"{unknown} (no settled attempts; incomplete coverage; "
+                        f"pending exposure below)")
+            return (f"{self._usage_money(amount)} [{source_label}] "
+                    f"[{self._usage_label('at_least')}]")
+        if amount == 0 and settled == 0:
+            return f"{unknown} [{unknown}]"
         if amount == 0:
-            if settled == 0:
-                return self._usage_label("unknown")
-            if complete == 0:
-                return (f"{self._usage_label('at_least')} "
-                        f"{self._usage_money(0)} [{source_label}]")
             return f"{self._usage_money(0)} [{self._usage_label('confirmed_zero')}]"
         return f"{self._usage_money(amount)} [{source_label}]"
 
@@ -784,6 +826,7 @@ class RenderMixin:
                 "summary": {},
                 "headroom": {},
             }
+        report = self._usage_sanitize(report)
         identity = report.get("identity") or {}
         summary = report.get("summary") or {}
         coverage = report.get("coverage") or {}
@@ -1083,6 +1126,8 @@ class RenderMixin:
             "usage_headroom": evidence.get("headroom") or {},
             "usage_status": evidence.get("usage_status", "unavailable"),
             "usage_error": evidence.get("error", ""),
+            "usage_fail_closed": bool(
+                getattr(self, "_usage_unbound_fail_closed", False)),
             "cost_evidence": evidence.get("cost_evidence", "unknown"),
             "token_evidence": evidence.get("token_evidence", "unknown"),
         })
@@ -1199,11 +1244,13 @@ class RenderMixin:
         if not isinstance(report, dict):
             error = str(getattr(self, "_usage_last_error", "") or
                         self._usage_label("unknown"))
+            error = self._usage_sanitize(error)
             message = self._usage_text(
                 "error", "Usage evidence unavailable: {error}", error=error)
             return (f"{self._usage_text('title', 'Usage report')}: "
                     f"{self._usage_label('unknown')} [{self._usage_label('unknown')}]\n"
                     f"{message}")
+        report = self._usage_sanitize(report)
         identity = report.get("identity") or {}
         query = identity.get("query") or {}
         revision = identity.get("ledger_revision")
@@ -1252,17 +1299,15 @@ class RenderMixin:
                      f"{occupancy_text}; capacity={capacity_text}; "
                      f"source={context.get('source') or self._usage_label('unknown')}")
         cumulative = summary.get("cumulative") or {}
-        cumulative_tokens = {
-            "prompt": cumulative.get("prompt_tokens"),
-            "completion": cumulative.get("completion_tokens"),
-            "total": cumulative.get("total_tokens"),
-            "cached": cumulative.get("cached_tokens"),
-            "cache_write": cumulative.get("cache_write_tokens"),
-            "reasoning": cumulative.get("reasoning_tokens"),
-        }
-        lines.append(f"{self._usage_text('cumulative', 'Cumulative tokens')}: "
-                     + self._usage_token_text(
-                         cumulative_tokens, str(cumulative.get("evidence") or "unknown")))
+        cumulative_evidence = self._usage_label(
+            str(cumulative.get("evidence") or "unknown"))
+        lines.append(
+            f"{self._usage_text('cumulative', 'Cumulative tokens')}: "
+            f"{self._usage_number(cumulative.get('prompt_tokens'))} in / "
+            f"{self._usage_number(cumulative.get('completion_tokens'))} out / "
+            f"{self._usage_number(cumulative.get('cached_tokens'))} cached / "
+            f"{self._usage_number(cumulative.get('cache_write_tokens'))} cache-write "
+            f"[{cumulative_evidence}]")
         lines.append(f"{self._usage_text('cost', 'Known cost')}: "
                      f"{self._usage_cost_text(report)}")
         lines.append(f"{self._usage_text('pending', 'Pending maximum liability')}: "
@@ -1322,10 +1367,16 @@ class RenderMixin:
         headroom = report.get("headroom") or {}
         hr_status = str(headroom.get("status") or self._usage_label("unknown"))
         hr_amount = headroom.get("amount_micro_usd")
-        hr_text = (f"{self._usage_money(hr_amount)} "
-                   f"[{self._usage_label('calculated')}]"
-                   if hr_amount is not None else
-                   f"{self._usage_label('unknown')} [{self._usage_label('unknown')}]")
+        if hr_amount is not None:
+            if "guarantee" in headroom:
+                hr_label = self._usage_label(
+                    "confirmed" if bool(headroom.get("guarantee")) else "estimated")
+            else:
+                hr_label = self._usage_label("unknown")
+            hr_text = f"{self._usage_money(hr_amount)} [{hr_label}]"
+        else:
+            hr_text = (f"{self._usage_label('unknown')} "
+                       f"[{self._usage_label('unknown')}]")
         lines.append(
             f"{self._usage_text('headroom', 'Headroom')}: {hr_status} {hr_text}; "
             f"enforcement={headroom.get('enforcement') or self._usage_label('unknown')}; "
@@ -1399,6 +1450,7 @@ class RenderMixin:
         return self._usage_label("unknown")
 
     def _usage_detail_lines(self, report: dict) -> list[str]:
+        report = self._usage_sanitize(report)
         detail = report.get("detail") or {}
         lines = [self._usage_text("detail", "Detail")]
         attempts = detail.get("attempts")
@@ -1591,6 +1643,8 @@ class RenderMixin:
         report = telemetry.get("usage_report")
         if isinstance(report, dict):
             return self._usage_cost_text(report)
+        if telemetry.get("usage_fail_closed"):
+            return self._usage_label("unknown")
         stats = telemetry.get("stats")
         stats = stats if isinstance(stats, dict) else {}
         cost = _as_float(telemetry.get("cost"))

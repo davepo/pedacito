@@ -237,6 +237,106 @@ def test_authorized_detail_export_revision_and_foreign_refusal(
     assert "unauthorized" in payload["detail"]
 
 
+def test_anonymous_refused_row_allowed_for_session_tree_and_exports_but_foreign_refused(
+        tmp_path, monkeypatch):
+    root = tmp_path / "proj"
+    root.mkdir()
+    cfg = _cfg()
+    with SessionStore(root) as store:
+        sid = store.create_session(title="usage", mode="gui").session_id
+        other = store.create_session(title="other", mode="gui").session_id
+    ledger = billing.create_task_ledger(sid, workspace_root=root)
+    session_ctx.bind_usage_ledger(
+        cfg, ledger, root_task_id=sid, session_id=sid,
+        campaign_id="camp_same", actor="coordinator")
+    _settle(ledger, cfg, dict(R7_USAGE))
+    with ledger._locked_state(mutate=True) as raw:
+        raw["project_id"] = "proj_same"
+        raw["campaign_id"] = "camp_same"
+        for entry in raw["entries"]:
+            entry["root_task_id"] = sid
+            entry["project_id"] = "proj_same"
+            entry["campaign_id"] = "camp_same"
+        # Anonymous/root-owned pre-dispatch refusal: no session/child id.
+        raw["entries"].append({
+            "entry_id": "ent_anon_refused",
+            "reservation_id": "",
+            "attempt_id": "",
+            "session_id": None,
+            "child_id": "",
+            "root_task_id": sid,
+            "project_id": "proj_same",
+            "campaign_id": "camp_same",
+            "status": "refused",
+            "actor": None,
+            "dispatched": False,
+            "wire_posts": 0,
+        })
+    revision = ledger.ledger_revision()
+    state = core.STATE
+    with state.lock:
+        state.root = root
+        state.threads[state.thread_id]["session_store_id"] = sid
+    monkeypatch.setattr(session_routes, "_project_root", lambda: root, raising=False)
+    monkeypatch.setattr(session_routes, "STATE", state)
+
+    code, session_payload = session_routes._sessions_usage(
+        sid, {"scope": ["session"], "timezone": ["UTC"]})
+    assert code == 200, session_payload
+    session_report = session_payload["report"]
+    assert session_report["summary"]["known_cost"]["amount_micro_usd"] == 3000
+    assert session_report["coverage"]["dispatched_attempts"] == 1
+    assert session_report["coverage"]["pre_dispatch_refusals_excluded"] == 1
+    assert all(row.get("entry_id") != "ent_anon_refused"
+               for row in session_report["detail"]["attempts"])
+    assert "private prompt" not in json.dumps(session_payload)
+
+    code, tree_payload = session_routes._sessions_usage(
+        sid, {"scope": ["tree"], "tree": [sid], "timezone": ["UTC"]})
+    assert code == 200, tree_payload
+    tree_report = tree_payload["report"]
+    assert tree_report["summary"]["known_cost"]["amount_micro_usd"] == 3000
+    assert tree_report["coverage"]["dispatched_attempts"] == 1
+    assert all(row.get("entry_id") != "ent_anon_refused"
+               for row in tree_report["detail"]["attempts"])
+
+    for query in (
+        {"scope": ["session"], "format": ["json"]},
+        {"scope": ["tree"], "tree": [sid], "format": ["json"]},
+        {"scope": ["session"], "format": ["csv"]},
+        {"scope": ["tree"], "tree": [sid], "format": ["csv"]},
+    ):
+        code, exported = session_routes._sessions_route(
+            "GET", f"/api/sessions/{sid}/usage/export", query, None)
+        assert code == 200, (query, exported)
+        content = exported["content"]
+        if query["format"][0] == "json":
+            assert json.loads(content)["summary"]["known_cost"]["amount_micro_usd"] == 3000
+        else:
+            assert content.startswith("entry_id,reservation_id")
+            assert "3000" in content
+        assert "private prompt" not in content
+        assert "ent_anon_refused" not in content
+    assert ledger.ledger_revision() == revision
+
+    # Foreign shared-session rows still fail closed for both scopes.
+    other_cfg = _cfg()
+    session_ctx.bind_usage_ledger(
+        other_cfg, ledger, root_task_id=sid, session_id=other,
+        campaign_id="camp_same", actor="gui")
+    _settle(ledger, other_cfg, dict(R7_USAGE))
+    with ledger._locked_state(mutate=True) as raw:
+        raw["entries"][-1]["root_task_id"] = sid
+        raw["entries"][-1]["project_id"] = "proj_same"
+        raw["entries"][-1]["campaign_id"] = "camp_same"
+        raw["entries"][-1]["session_id"] = other
+        raw["entries"][-1]["child_id"] = other
+    for query in ({"scope": ["session"]}, {"scope": ["tree"], "tree": [sid]}):
+        code, payload = session_routes._sessions_usage(sid, query)
+        assert code == 403, (query, payload)
+        assert "unauthorized" in payload["detail"]
+
+
 def test_real_javascript_projection_labels_detail_and_keyboard_controls():
     source = (ROOT / "pedacito/gui/static/views/usage.js").read_text(encoding="utf-8")
     source = source.replace(

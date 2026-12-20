@@ -971,8 +971,15 @@ def _usage_local_report(sid: str, query) -> tuple[int, dict]:
                             or parent in lineage_roots
                             or retry in lineage_roots
                         ))
+                        # Pre-dispatch refusals and other anonymous/root-owned
+                        # rows carry no direct session/child identifier, so
+                        # they cannot expose another session's totals.  They
+                        # belong to the same root/project/campaign and are
+                        # allowed for both session and tree scopes.  Rows with
+                        # direct foreign ids or foreign store sessions are
+                        # still refused by direct_ok/descendant_ok above.
                         anonymous_ok = (
-                            scope == "tree" and not direct and scope_ok
+                            not direct and scope_ok
                             and entry_root in (root_id, sid)
                             and entry_root in (lineage_nodes | lineage_roots)
                         )
