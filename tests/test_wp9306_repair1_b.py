@@ -16,6 +16,10 @@ One regression per benchmark/subagent/CLI-owned finding:
 * WP9306-F08 (Medium): a fan-out refusal must never consume a child budget
   slot (``children_spawned`` unchanged); a refused child admission releases
   the fan-out slot it acquired.
+* WP9306 Repair 1 follow-up (F08 family, authorized): the same admission
+  ordering in ``pedacito/tools/execution.py`` -- both the parallel runner
+  path and the direct single-child dispatch path acquire fan-out admission
+  BEFORE child admission, and every refused spawn releases acquired slots.
 * WP9306-F10 (Medium): ``models show --offline`` reports economy settings
   from BOTH ``cfg.economy_settings`` and the profile-level
   ``[profiles.NAME.economy]`` table, handling validation errors safely.
@@ -26,14 +30,18 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pedacito import economy_benchmark as eb
+from pedacito import index as index_mod
+from pedacito import subagent
 from pedacito.config import Config
 from pedacito.session_ctx import (EconomyExecutionLimits,
                                   EconomyExecutionState)
+from pedacito.tools import execution as exec_tools
 from pedacito.tools import navigation as nav
 
 CALIBRATED = {"revision": "v1", "samples": 10}
@@ -442,3 +450,171 @@ def test_f10_offline_view_no_settings_absent():
     view = _economy_offline_view(cfg)
     assert view["economy_settings_present"] is False
     assert not any("failed validation" in n for n in view["notes"])
+
+# ---------------------------------------------------------------------------
+# WP9306 Repair 1 follow-up (F08 family): execution.py dispatch paths must
+# acquire fan-out admission BEFORE child admission; a refused spawn releases
+# acquired slots and never changes children_spawned.
+# ---------------------------------------------------------------------------
+
+class _ExploreClient:
+    """Scripted two-phase double: every gather step is 'done'."""
+    site = ""
+
+    def __init__(self):
+        self.stats = {"calls": 0, "prompt_tokens": 0,
+                      "completion_tokens": 0}
+
+    def chat_json(self, messages, schema, max_tokens, **kw):
+        return {"reasoning": "r", "action": "done"}
+
+    def chat(self, messages, max_tokens, stream=False, **kw):
+        return "alpha returns x + 1"
+
+
+def _runner_fixture(cfg, *, max_children=2, max_concurrent_fan_out=2):
+    """One hand-prepared child item plus the parallel-path runner. The
+    refusals happen before any heavy child machinery, so a SimpleNamespace
+    profile is enough."""
+    cfg._economy_execution_state = EconomyExecutionState(
+        limits=EconomyExecutionLimits(
+            max_children=max_children,
+            max_concurrent_fan_out=max_concurrent_fan_out))
+    prof = SimpleNamespace(profile_name="p1", model_id="m1", is_hosted=False,
+                           base_url="", thinking_effort=None)
+    prep = {
+        "role": "explore",
+        "brief": "look at pricing.py",
+        "profile_ref": "",
+        "effective_profile": "",
+        "evidence_scope": (),
+        "profile": prof,
+        "parent_profile": prof,
+        "client": None,
+        "needs_client": False,
+        "base_cfg": cfg,
+        "narrowed_policy": None,
+        "history_text": "",
+        "independent_verification": False,
+        "session_id": "ses_f08_runner",
+        "is_followup": False,
+    }
+    runner = exec_tools.make_subagent_runner(
+        [prep], parent_cfg=cfg, parent_client=None, parent_root=None)
+    child_ctx = SimpleNamespace(session_id="ses_f08_runner", policy=None,
+                                client=None, root=None, idx=None)
+    spec = subagent.SubagentSpec(role="explore", brief="look at pricing.py",
+                                 evidence_scope=(), profile="", child_id="1")
+    return runner, child_ctx, spec
+
+
+def test_r1b_runner_fan_out_refusal_leaves_children_spawned_unchanged():
+    # Parallel runner path: the fan-out slot is acquired first, so a
+    # fan-out refusal never reaches the child admission.
+    cfg = Config()
+    runner, child_ctx, spec = _runner_fixture(
+        cfg, max_children=2, max_concurrent_fan_out=1)
+    state = cfg._economy_execution_state
+    _s, ok = nav.economy_fan_out_gate(cfg)   # occupy the only slot
+    assert ok
+    out = runner(child_ctx, spec)
+    assert out.ok is False
+    assert "fan-out" in (out.error or "")
+    assert state.children_spawned == 0       # nothing consumed
+    assert state.fan_out_active == 1
+
+
+def test_r1b_runner_child_refusal_releases_fan_out_slot():
+    # Parallel runner path: fan-out acquired, child admission then refused
+    # -> the acquired slot is released (no leak) and children_spawned is
+    # unchanged.
+    cfg = Config()
+    runner, child_ctx, spec = _runner_fixture(
+        cfg, max_children=0, max_concurrent_fan_out=2)
+    state = cfg._economy_execution_state
+    out = runner(child_ctx, spec)
+    assert out.ok is False
+    assert "child budget" in (out.error or "")
+    assert state.children_spawned == 0       # refusal consumed nothing
+    assert state.fan_out_active == 0         # acquired slot released
+
+
+def _task_proj(tmp_path, **cfg_attrs):
+    root = tmp_path / "proj"
+    (root / "src").mkdir(parents=True, exist_ok=True)
+    (root / "src" / "a.py").write_text(
+        "def alpha(x):\n    return x + 1\n", encoding="utf-8")
+    (root / "conftest.py").write_text("", encoding="utf-8")
+    cfg = Config()
+    cfg.backup = False
+    cfg.log_events = False
+    cfg.log_sessions = False
+    cfg.sources = {}
+    cfg.active_profile = "qwen27_local"
+    cfg.base_url = "http://127.0.0.1:8080/v1"
+    cfg.model = "Qwen3-27B"
+    cfg.profiles = {"qwen27_local": {
+        "model": "Qwen3-27B",
+        "base_url": "http://127.0.0.1:8080/v1",
+        "provider": "openai",
+    }}
+    for k, v in cfg_attrs.items():
+        setattr(cfg, k, v)
+    cfg._root = str(root)
+    idx = index_mod.build([str(root)], cfg, client=None, summarise=False,
+                          root=root, verbose=False)
+    return root, idx, cfg
+
+
+def _direct_dispatch(cfg, idx, client):
+    return exec_tools.tool_task_dispatch(
+        idx, cfg, client,
+        {"role": "explore", "content": "inspect src/a.py"})
+
+
+def test_r1b_direct_path_fan_out_refusal_leaves_children_spawned_unchanged(
+        tmp_path):
+    # Direct single-child dispatch path: fan-out admission precedes the
+    # child admission inside _run_prepared_child; a refusal consumes
+    # nothing.
+    _root, idx, cfg = _task_proj(tmp_path, allow_subagents=True)
+    cfg._economy_execution_state = EconomyExecutionState(
+        limits=EconomyExecutionLimits(max_children=2,
+                                      max_concurrent_fan_out=1))
+    state = cfg._economy_execution_state
+    _s, ok = nav.economy_fan_out_gate(cfg)   # occupy the only slot
+    assert ok
+    obs = _direct_dispatch(cfg, idx, _ExploreClient())
+    assert obs.startswith("ERROR: economy execution bound reached")
+    assert "fan-out" in obs
+    assert state.children_spawned == 0       # nothing consumed
+    assert state.fan_out_active == 1
+
+
+def test_r1b_direct_path_child_refusal_releases_fan_out_slot(tmp_path):
+    # Direct path: fan-out acquired, child admission then refused -> slot
+    # released, children_spawned unchanged.
+    _root, idx, cfg = _task_proj(tmp_path, allow_subagents=True)
+    cfg._economy_execution_state = EconomyExecutionState(
+        limits=EconomyExecutionLimits(max_children=0,
+                                      max_concurrent_fan_out=2))
+    state = cfg._economy_execution_state
+    obs = _direct_dispatch(cfg, idx, _ExploreClient())
+    assert obs.startswith("ERROR: economy execution bound reached")
+    assert "child budget" in obs
+    assert state.children_spawned == 0       # refusal consumed nothing
+    assert state.fan_out_active == 0         # acquired slot released
+
+
+def test_r1b_direct_path_spawn_admitted_and_slot_released(tmp_path):
+    # Sanity: with free bounds the child is admitted exactly once and the
+    # fan-out slot is released when the child finishes.
+    _root, idx, cfg = _task_proj(tmp_path, allow_subagents=True)
+    cfg._economy_execution_state = EconomyExecutionState(
+        limits=EconomyExecutionLimits(max_children=2,
+                                      max_concurrent_fan_out=2))
+    state = cfg._economy_execution_state
+    obs = _direct_dispatch(cfg, idx, _ExploreClient())
+    assert state.children_spawned == 1       # exactly one child admitted
+    assert state.fan_out_active == 0         # slot released afterwards
+    assert obs.startswith(("HELPER RESULT", "ERROR"))

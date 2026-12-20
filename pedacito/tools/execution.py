@@ -3717,18 +3717,36 @@ def tool_task_dispatch(
             return err if err.startswith("ERROR") else f"ERROR: {err}"
         return f"SUBAGENT RESULT (role={prep['role']}, session_id={out.session_id}):\n{out.digest}"
 
-    res = _run_prepared_child(
-        prep,
-        parent_cfg=cfg,
-        child_root=root_path,
-        child_idx=index,
-        child_session_id=prep["session_id"],
-        parent_agent=parent,
-        parent_bus=getattr(cur_sess, "event_bus", None) if cur_sess is not None else None,
-        ws=ws,
-        cancel_event=cancel_ev,
-        parent_session_id=parent_sid,
-    )
+    # WP-9306 Repair 1 follow-up (F08 family): this direct dispatch path
+    # acquires the concurrent fan-out admission BEFORE the child admission
+    # inside _run_prepared_child -- the same order as the parallel runner
+    # path above. A refused spawn never consumes child budget
+    # (children_spawned stays unchanged), and the acquired slot is always
+    # released here (opt-in; inert without cfg._economy_execution_state).
+    _eco_fan, _fan_ok = economy_fan_out_gate(cfg)
+    if not _fan_ok:
+        return ("ERROR: economy execution bound reached: the concurrent "
+                "fan-out limit for this root task is exhausted. Do the "
+                "work yourself with the existing tools.")
+    try:
+        res = _run_prepared_child(
+            prep,
+            parent_cfg=cfg,
+            child_root=root_path,
+            child_idx=index,
+            child_session_id=prep["session_id"],
+            parent_agent=parent,
+            parent_bus=getattr(cur_sess, "event_bus", None) if cur_sess is not None else None,
+            ws=ws,
+            cancel_event=cancel_ev,
+            parent_session_id=parent_sid,
+        )
+    finally:
+        if _eco_fan is not None:
+            try:
+                _eco_fan.release_fan_out()
+            except Exception:
+                pass
     return _format_single_outcome(res, parent_agent=parent)
 
 
