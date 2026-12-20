@@ -3,6 +3,7 @@
 // come from the theme variables, so High-Contrast mode applies unchanged.
 // Every server string reaches the page as a text node, never as HTML.
 import { PDC, setPromptDraft, setView } from '../app.js';
+import { knownCost, usageDom } from './usage.js';
 
 const tt = (key, vars, fallback) => PDC.t('gui.campaign.' + key, vars || null, fallback);
 const POLL_MS = 3000;
@@ -454,6 +455,9 @@ export function CampaignCockpit(container) {
   function detailNodes(d) {
     const c = d.campaign;
     const b = d.budget;
+    const usage = c.usage || b.usage || null;
+    const campaignCost = usage && usage.money_evidence
+      ? usage.money_evidence.known_cost : null;
     const wps = d.work_packages || [];
     if (st.takeover && st.takeover.campaign_id !== c.campaign_id) st.takeover = null;
     const out = [];
@@ -518,11 +522,22 @@ export function CampaignCockpit(container) {
       PDC.h('div', { class: 'campaign-burn' },
         meter(tt('elapsed', null, 'Elapsed'), b.elapsed_seconds, (b.max_minutes || 0) * 60,
           secs(b.elapsed_seconds), b.max_minutes ? (num(b.max_minutes).toFixed(1) + 'm') : tt('unbounded', null, 'unbounded')),
-        meter(tt('cost', null, 'Cost'), b.cost_usd, b.max_cost || 0,
-          money(b.cost_usd), b.max_cost != null ? money(b.max_cost) : tt('unbounded', null, 'unbounded')),
+        (campaignCost && campaignCost.amount_micro_usd == null)
+          || (!usage && b.cost_usd == null)
+          ? PDC.h('div', { class: 'muted small-text', text: tt('cost', null, 'Cost') + ': unknown' })
+          : meter(tt('cost', null, 'Cost'),
+            campaignCost ? Number(campaignCost.amount_micro_usd) / 1000000 : b.cost_usd,
+            b.max_cost || 0,
+            usage ? knownCost(usage) : money(b.cost_usd) + ' [provisional]',
+            b.max_cost != null ? money(b.max_cost) : tt('unbounded', null, 'unbounded')),
         PDC.h('div', { class: 'muted small-text', text: tt('tokens', null, 'Tokens in / out') + ': ' +
           PDC.fmtInt(b.tokens_in) + ' / ' + PDC.fmtInt(b.tokens_out) + (b.cached_tokens ? ' \u00B7 ' + tt('cached', null, 'cached') + ' ' + PDC.fmtInt(b.cached_tokens) : '') }),
         b.exceeded ? PDC.h('div', { class: 'note-box err', text: tt('over_budget', null, 'Budget reached: the campaign pauses at the cap.') }) : null)));
+
+    out.push(tagNode('usage', JSON.stringify(usage), usage
+      ? usageDom(usage, { compact: true })
+      : PDC.h('div', { class: 'usage-evidence compact', role: 'status',
+        text: tt('usage_empty', null, 'No usage evidence yet') })));
 
     out.push(tagNode('wp-title', '1', PDC.h('div', { class: 'campaign-section-title', text: tt('wp_title', null, 'Work packages') })));
     if (!wps.length) out.push(tagNode('no-wp', '1', PDC.h('div', { class: 'tip', text: tt('no_wp', null, 'This campaign has no work packages.') })));

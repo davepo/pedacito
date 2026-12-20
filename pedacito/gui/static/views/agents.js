@@ -5,6 +5,7 @@
 import { html, render, useEffect } from '../vendor.js';
 import { PDC, S, clear, emit, h, stop } from '../app.js';
 import { RunControls } from './controls.js';
+import { usageDom } from './usage.js';
 
 function _gb(n) { return Number(n || 0).toFixed(1); }
 
@@ -379,6 +380,18 @@ function childStatusTagClass(st) {
   return 'tag agent-' + s;
 }
 
+function inspectUsageDialog(a) {
+  const cid = String((a && (a.child_id || a.session_id)) || '');
+  if (!cid) return;
+  PDC.api('/api/sessions/' + encodeURIComponent(cid) + '/usage?scope=session&refresh=1')
+    .then((j) => {
+      if (!j || !j.ok || !j.report) throw new Error((j && j.detail) || 'Usage evidence unavailable');
+      PDC.modal(PDC.t('gui.usage.title', { id: cid }, 'Usage evidence'),
+        usageDom(j.report, { detail: true }), [{ label: 'Close' }], { wide: true });
+    }).catch((e) => PDC.toast(String(e && e.message || e), true));
+}
+
+
 function inspectChildDialog(a, onRefresh) {
   const cid = String((a && (a.child_id || a.session_id)) || '');
   if (!cid) return;
@@ -396,7 +409,8 @@ function inspectChildDialog(a, onRefresh) {
     const checks = Array.isArray(ag.checks) ? ag.checks : [];
     const steps = Array.isArray(ag.steps) ? ag.steps : [];
     const tok = (ag.tokens && ag.tokens.total) || ((ag.tokens_in || 0) + (ag.tokens_out || 0));
-    const cost = Number(ag.cost_usd || 0);
+    const costText = ag.cost_display || (ag.cost_usd != null
+      ? '$' + Number(ag.cost_usd).toFixed(6) + ' [provisional]' : 'unknown');
     const body = h('div', { class: 'child-inspect-body' },
       h('div', { class: 'row', style: 'gap:6px;margin-bottom:8px;flex-wrap:wrap' },
         h('span', { class: 'mono', text: cid }),
@@ -413,10 +427,11 @@ function inspectChildDialog(a, onRefresh) {
           ? (es ? 'Verificacion independiente entre familias.' : 'Independent cross-family verification.')
           : (es ? 'No es verificacion independiente (misma familia o respaldo del padre).' : 'Not independent verification (same family or parent fallback).') }) : null,
       h('div', { class: 'muted small-text', style: 'margin-bottom:8px',
-        text: (es ? 'Coste: $' : 'Cost: $') + cost.toFixed(4)
+        text: (es ? 'Coste: ' : 'Cost: ') + costText
           + ' \u00b7 ' + PDC.fmtInt(tok) + ' tokens'
           + (ag.duration_s ? ' \u00b7 ' + Number(ag.duration_s).toFixed(1) + 's' : '')
           + (ag.worktree_branch ? ' \u00b7 branch ' + ag.worktree_branch : '') }),
+      ag.usage_evidence || ag.usage_report ? usageDom(ag.usage_evidence || ag.usage_report, { compact: true }) : null,
       ag.swap ? h('div', { class: 'note-box small-text', style: 'margin-bottom:8px',
         text: (es ? 'Cambio de modelo: ' : 'Model swap: ')
           + (ag.swap.from_state || '?') + ' -> ' + (ag.swap.to_state || '?')
@@ -710,7 +725,8 @@ function PopoutAgents() {
           const cTerm = CHILD_TERMINAL.indexOf(st) >= 0;
           const files = a.files_touched || a.changed_files || [];
           const checks = Array.isArray(a.checks) ? a.checks : [];
-          const cost = Number(a.cost_usd || 0);
+          const costText = a.cost_display || (a.cost_usd != null
+            ? '$' + Number(a.cost_usd).toFixed(6) + ' [provisional]' : 'unknown');
           return html`
             <div key=${cid} class="note-box agent-card child-agent-card" data-child-id=${cid} data-status=${st}>
               <div class="row">
@@ -724,7 +740,7 @@ function PopoutAgents() {
                 <span class="mono">${cid}</span>
                 ${a.profile ? ' \u00b7 ' + a.profile : ''}
                 ${' \u00b7 ' + (a.is_hosted ? (es ? 'alojado' : 'hosted') : 'local')}
-                ${' \u00b7 $' + cost.toFixed(4)}
+                ${' \u00b7 ' + costText}
                 ${checks.length ? ' \u00b7 ' + checks.filter((c) => c && c.ok).length + '/' + checks.length + (es ? ' pruebas' : ' checks') : ''}
               </div>
               ${a.error ? html`<div class="note-box err">${a.error}</div>` : null}
@@ -732,6 +748,7 @@ function PopoutAgents() {
               ${files.length ? html`<ul class="agent-files">${files.slice(0, 12).map((f) => html`<li key=${f}>${f}</li>`)}</ul>` : null}
               <div class="agent-actions">
                 <button class="small" onClick=${() => inspectChildDialog(a)}>${es ? 'Inspeccionar' : 'Inspect'}</button>
+                <button class="small" onClick=${() => inspectUsageDialog(a)}>${PDC.t('gui.usage.title', null, 'Usage evidence')}</button>
                 <button class="small danger" disabled=${!cActive} onClick=${() => act(cid, 'cancel', {}, es ? 'Hijo cancelado.' : 'Child cancelled.')}>${es ? 'Cancelar' : 'Cancel'}</button>
                 <button class="small" disabled=${!cRetry} onClick=${() => act(cid, 'retry', {}, es ? 'Reintentando hijo.' : 'Retrying child.')}>${es ? 'Reintentar' : 'Retry'}</button>
                 <button class="small" disabled=${!cTerm} onClick=${() => PDC.prompt(es ? 'Seguimiento para ' + cid : 'Follow-up for ' + cid, '', es ? 'Enviar' : 'Send', '').then((msg) => { if (msg) act(cid, 'followup', { message: msg }, es ? 'Seguimiento enviado.' : 'Follow-up started.'); })}>${es ? 'Continuar' : 'Follow-up'}</button>
@@ -742,7 +759,8 @@ function PopoutAgents() {
         const prog = a.progress || {};
         const progText = prog.max_steps ? (prog.step || 0) + ' / ' + prog.max_steps : (prog.phase || '');
         const tokens = (a.tokens && a.tokens.total) || 0;
-        const cost = Number(a.cost_usd || 0);
+        const costText = a.cost_display || (a.cost_usd != null
+          ? '$' + Number(a.cost_usd).toFixed(6) + ' [provisional]' : 'unknown');
         const files = a.changed_files || [];
         const tagClass = 'tag agent-' + st + (st === 'running' ? ' act' : st === 'waiting_permission' ? ' warn' : '');
         return html`
@@ -756,7 +774,7 @@ function PopoutAgents() {
             <div class="muted small-text">
               <span class="mono">${a.session_id || ''}</span>${progText ? ' \u00b7 ' + progText : ''}
               ${' \u00b7 ' + PDC.t('gui.agents.tokens', { count: PDC.fmtInt(tokens) }, PDC.fmtInt(tokens) + ' tokens')}
-              ${' \u00b7 $' + cost.toFixed(4)}
+              ${' \u00b7 ' + costText}
             </div>
             ${a.error ? html`<div class="note-box err">${a.error}</div>` : null}
             ${files.length ? html`<ul class="agent-files">${files.slice(0, 20).map((f) => html`<li key=${f}>${f}</li>`)}</ul>` : null}
@@ -764,6 +782,7 @@ function PopoutAgents() {
               <button class="small" onClick=${() => act(a.session_id, 'attach', {}, PDC.t('gui.agents.attach_ok', { id: a.session_id }, 'Attached to ' + a.session_id + '.'))}>${PDC.t('gui.agents.attach', null, 'Attach')}</button>
               <${RunControls} agent=${a.session_id} />
               <button class="small" onClick=${() => showDiff(a)}>${PDC.t('gui.agents.diff', null, 'Diff')}</button>
+              <button class="small" onClick=${() => inspectUsageDialog(a)}>${PDC.t('gui.usage.title', null, 'Usage evidence')}</button>
             </div>
           </div>`;
       })}
@@ -842,7 +861,8 @@ function agentsDialog() {
     const terminal = CHILD_TERMINAL.indexOf(st) >= 0;
     const files = a.files_touched || a.changed_files || [];
     const checks = Array.isArray(a.checks) ? a.checks : [];
-    const cost = Number(a.cost_usd || 0);
+    const costText = a.cost_display || (a.cost_usd != null
+      ? '$' + Number(a.cost_usd).toFixed(6) + ' [provisional]' : 'unknown');
     const tokens = (a.tokens && a.tokens.total) || ((a.tokens_in || 0) + (a.tokens_out || 0));
     const title = a.brief || a.task || PDC.t('gui.agents.no_task', null, '(no task yet)');
     return h('div', { class: 'note-box agent-card child-agent-card', 'data-child-id': cid, 'data-status': st },
@@ -857,7 +877,7 @@ function agentsDialog() {
         a.profile ? ' \u00b7 ' + a.profile : '',
         ' \u00b7 ' + (a.is_hosted ? (es ? 'alojado' : 'hosted') : 'local'),
         ' \u00b7 ' + PDC.t('gui.agents.tokens', { count: PDC.fmtInt(tokens) }, PDC.fmtInt(tokens) + ' tokens'),
-        ' \u00b7 $' + cost.toFixed(4),
+        ' \u00b7 ' + costText,
         a.duration_s ? ' \u00b7 ' + Number(a.duration_s).toFixed(1) + 's' : ''),
       a.swap ? h('div', { class: 'muted small-text', style: 'margin-top:3px',
         text: (es ? 'Swap: ' : 'Swap: ') + (a.swap.from_state || '?') + ' -> ' + (a.swap.to_state || '?')
@@ -902,7 +922,8 @@ function agentsDialog() {
     const prog = a.progress || {};
     const progText = prog.max_steps ? (prog.step || 0) + ' / ' + prog.max_steps : (prog.phase || '');
     const tokens = (a.tokens && a.tokens.total) || 0;
-    const cost = Number(a.cost_usd || 0);
+    const costText = a.cost_display || (a.cost_usd != null
+      ? '$' + Number(a.cost_usd).toFixed(6) + ' [provisional]' : 'unknown');
     const files = a.changed_files || [];
     const attached = (a.attached_clients || []).indexOf('gui') >= 0;
     const title = a.task || PDC.t('gui.agents.no_task', null, '(no task yet)');
@@ -918,7 +939,7 @@ function agentsDialog() {
         h('span', { class: 'mono', text: a.session_id || '' }),
         progText ? ' \u00b7 ' + progText : '',
         ' \u00b7 ' + PDC.t('gui.agents.tokens', { count: PDC.fmtInt(tokens) }, PDC.fmtInt(tokens) + ' tokens'),
-        ' \u00b7 $' + cost.toFixed(4)),
+        ' \u00b7 ' + costText),
       a.error ? h('div', { class: 'note-box err', text: a.error }) : null,
       files.length ? h('div', { class: 'muted small-text', style: 'margin-top:4px',
         text: PDC.t('gui.agents.changed', { count: files.length }, 'Changed files (' + files.length + ')') }) : null,

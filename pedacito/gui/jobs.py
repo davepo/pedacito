@@ -117,20 +117,26 @@ class _JobBudgetScope:
         self._closed = False
         self._refused = False
         self._exported = None
+        self.usage_report = None
+        self.usage_error = ""
+        self.session_id = ""
 
     def __enter__(self):
         from .. import billing
         self.billing = billing
         self.strict, self.max_cost, self.mode = _budget_settings(self.cfg)
+        # ``active`` describes enforcement, not capture.  Uncapped GUI runs
+        # also need a durable ledger so their later evidence report is real.
         self.active = bool(self.strict or self.max_cost > 0.0)
-        if not self.active:
-            return self
         try:
+            from .. import instance_paths
             self.ledger = billing.create_task_ledger(
                 None,
                 strict=self.strict,
                 max_cost_usd=self.max_cost,
                 workspace_root=self.root,
+                budget_dir=(instance_paths.user_state_dir() / "billing"
+                            if self.root is None else None),
             )
         except OSError:
             if self.strict:
@@ -141,12 +147,21 @@ class _JobBudgetScope:
             self._ctx.__enter__()
             self.root_task_id = str(
                 getattr(self.ledger, "root_task_id", "") or "")
+            self.session_id = self._usage_session_id()
+            session_ctx.bind_usage_ledger(
+                self.cfg, self.ledger,
+                root_task_id=self.root_task_id,
+                session_id=self.session_id,
+                parent_task_id=str(getattr(self.cfg, "_parent_task_id", "") or ""),
+                campaign_id=str(getattr(self.cfg, "_campaign_id", "") or ""),
+                actor="gui", role="coordinator", site="gui")
             if self.root is not None and self.root_task_id:
                 from .. import instance_paths
                 self.receipt_path = (
                     instance_paths.project_state_dir(self.root) / "receipts"
                     / f"{self.root_task_id}.json")
             self.preflight_error = self._preflight_strict_unknown_pricing()
+            self.refresh_usage_report()
         if self.job is not None:
             try:
                 self.job._budget_scope = self
@@ -158,6 +173,69 @@ class _JobBudgetScope:
             except (AttributeError, TypeError, ValueError):
                 pass
         return self
+
+    def _usage_session_id(self) -> str:
+        """Durable GUI thread identity, falling back to the tab identity."""
+        stored = str(getattr(self.cfg, "_usage_session_id", "")
+                     or getattr(self.cfg, "_session_id", "") or "")
+        if stored:
+            return stored
+        state = getattr(self.job, "_state", None) if self.job is not None else None
+        if state is not None:
+            try:
+                with state.lock:
+                    rec = state.threads.get(state.thread_id) or {}
+                    return str(rec.get("session_store_id") or state.session_id or "")
+            except (AttributeError, TypeError, RuntimeError):
+                pass
+        sess = session_ctx.current_session()
+        return str(getattr(sess, "session_id", "") or "")
+
+    def refresh_usage_report(self) -> dict | None:
+        """Refresh the cached shared projection outside state-poll paths."""
+        if self.ledger is None:
+            return None
+        from .. import usage_reporting as ur
+        from .core import usage_summary_projection
+        # Tree scope keeps own/inclusive attempt rows aligned with the
+        # ledger-backed summary; session-only drilldown is an explicit route.
+        query = ur.UsageQuery(root_task_id=self.root_task_id, scope="tree")
+        try:
+            report = ur.project_usage(self.ledger, query)
+            self.usage_report = report
+            self.usage_error = ""
+        except Exception as exc:  # noqa: BLE001 - visible uncertainty, never zero
+            self.usage_report = None
+            self.usage_error = f"{type(exc).__name__}: {exc}"
+            report = None
+        projected = usage_summary_projection(report)
+        try:
+            self.cfg._wp9619_usage_report = projected
+        except Exception:
+            pass
+        if self.job is not None:
+            try:
+                self.job._usage_report = projected
+                self.job._usage_report_error = self.usage_error
+                self.job._usage_session_id = self.session_id
+                self.job._usage_root = str(self.root) if self.root else ""
+                self.job._usage_root_task_id = self.root_task_id
+                client = getattr(self.job, "client", None)
+                if client is not None:
+                    client._wp9619_usage_report = projected
+                state = getattr(self.job, "_state", None)
+                # A detached older worker must never overwrite a newer tab's
+                # cache.  Job-local evidence remains available to its own card.
+                if state is not None and _owns_state(state, self.job):
+                    with state.lock:
+                        state._usage_report = projected
+                        state._usage_report_error = self.usage_error
+                        state._usage_report_session_id = self.session_id
+                        state._usage_report_root = str(self.root) if self.root else ""
+                        state._usage_report_root_task_id = self.root_task_id
+            except (AttributeError, TypeError, RuntimeError):
+                pass
+        return report
 
     def _preflight_strict_unknown_pricing(self) -> str:
         billing = self.billing
@@ -301,6 +379,7 @@ class _JobBudgetScope:
         self._closed = True
         try:
             self.export()
+            self.refresh_usage_report()
         finally:
             if self._ctx is not None:
                 try:
@@ -4536,15 +4615,72 @@ def _note_plan_dir(root: Path, since: float) -> None:
 
 
 def _usage_stats(client) -> dict:
-    s = client.stats
-    out = {"calls": s["calls"], "tokens_out": s["completion_tokens"],
-           "tokens_in": s.get("prompt_tokens", 0),
-           "cost": s.get("cost", 0.0), "seconds": s.get("seconds", 0.0)}
-    # While a run is open, its aggregate (this job's calls only, with
-    # provider/model and generation speed) rides along on the result card.
+    """Result-card statistics plus the frozen WP-9619 evidence projection.
+
+    This completion path may refresh the current ledger once.  Routine state
+    polls only read the compact cached object installed here and by the scope.
+    """
+    stats_lock = getattr(client, "_stats_lock", None) or threading.RLock()
+    with stats_lock:
+        s = dict(getattr(client, "stats", None) or {}) if client is not None else {}
+    out = {"calls": int(s.get("calls") or 0),
+           "tokens_out": int(s.get("completion_tokens") or 0),
+           "tokens_in": int(s.get("prompt_tokens") or 0),
+           "cost": float(s.get("cost") or 0.0),
+           "seconds": float(s.get("seconds") or 0.0)}
     run = events_mod.current_run()
     if run is not None and run.calls:
         out.update(run.summary())
+    report = getattr(client, "_wp9619_usage_report", None) if client is not None else None
+    root_id = ""
+    sid = ""
+    try:
+        from .. import billing, usage_reporting as ur
+        sess = session_ctx.current_session()
+        cfg = (getattr(client, "cfg", None) if client is not None else None) \
+            or getattr(sess, "cfg", None)
+        ledger = billing.current_ledger(cfg) if cfg is not None else None
+        if ledger is not None:
+            ident = session_ctx.usage_lineage_identity(cfg)
+            sid = str(ident.get("session_id") or "")
+            root_id = str(ident.get("root_task_id") or "")
+            report = ur.project_usage(
+                ledger, ur.UsageQuery(root_task_id=root_id, scope="tree"))
+    except Exception as exc:  # noqa: BLE001 - retain visible uncertainty
+        if client is not None:
+            client._wp9619_usage_error = f"{type(exc).__name__}: {exc}"
+    from .core import _legacy_cost_display, usage_summary_projection
+    projected = usage_summary_projection(report)
+    if client is not None:
+        client._wp9619_usage_report = projected
+    out["usage_evidence"] = projected
+    out["usage_evidence_error"] = str(
+        getattr(client, "_wp9619_usage_error", "") or "")
+    out["usage_session_id"] = sid
+    out["usage_root_task_id"] = root_id
+    out["usage_ledger_revision"] = ((projected or {}).get("identity") or {}).get(
+        "ledger_revision")
+    known = ((report or {}).get("summary") or {}).get("known_cost") or {}
+    out["cost_micro_usd"] = known.get("amount_micro_usd")
+    coverage = (report or {}).get("coverage") or {}
+    incomplete = bool(coverage.get("missing") or coverage.get("partial"))
+    settled = int(known.get("settled_attempts") or 0)
+    complete = int(coverage.get("complete") or 0)
+    if isinstance(known, dict) and known.get("amount_micro_usd") is not None:
+        micro = int(known.get("amount_micro_usd") or 0)
+        if micro == 0 and settled > 0 and complete > 0 and not incomplete:
+            out["cost_display"] = "$0.000000 [confirmed zero]"
+        elif micro == 0 and settled == 0:
+            out["cost_display"] = "unknown"
+        else:
+            source = str(known.get("source") or "calculated")
+            label = "calculated" if "calculated" in source else "reported"
+            out["cost_display"] = (
+                f"{'at least ' if incomplete or not complete else ''}"
+                f"${micro / 1_000_000:.6f} [{label}]")
+    else:
+        out["cost_display"] = _legacy_cost_display(
+            float(out.get("cost") or 0.0), s)
     return out
 
 
@@ -5163,7 +5299,12 @@ def run_new(job: Job, opts: dict) -> None:
         STATE.apply_index(idx)
     spec = scaffold.load_spec(prompt=spec_text, max_chars=cfg.max_spec_chars)
     p = SimpleNamespace(cfg=cfg, client=client, root=target)
-    with session(p, job, interactive=False, lock=False) as feed:
+    # Preview uses the per-user capture directory; a real build uses its new
+    # project.  Neither path may fall back to the process CWD.
+    budget_root = None if mode == "preview" else target
+    with session(p, job, interactive=False, lock=False) as feed, \
+            _JobBudgetScope(job, cfg, budget_root) as budget:
+        budget.guard()
         client = p.client          # per-job client installed by session()
         client.warmup()
         if images:

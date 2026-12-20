@@ -218,27 +218,148 @@ def _budget_mode_for_cfg(cfg) -> str:
     return "advisory" if cap > 0.0 else "uncapped"
 
 
-def cost_state_fields(client) -> dict:
-    """Pure in-memory cache-TTL and dollar telemetry for ``/api/state``.
+def usage_summary_projection(report: Any) -> dict | None:
+    """Build a bounded, redacted compact report on a worker/refresh path.
 
-    Never reads disk and never calls a model: the GUI polls this once a second
-    and the data comes from the client's own state counters (WP-8006).
+    Once built, state polls only deep-copy the ``compact`` object.  Attempt
+    rows and immutable adjustments always require the authorized detail route.
     """
-    if client is None:
+    if not isinstance(report, dict):
+        return None
+    if report.get("compact") is True:
+        return copy.deepcopy(report)
+    # Apply the frozen public allowlist/scrubber before caching anything.
+    from .. import usage_reporting as ur
+    public = json.loads(ur.export_usage_json(report))
+    detail = public.get("detail") if isinstance(public.get("detail"), dict) else {}
+    rollups = {}
+    for name, buckets in (detail.get("rollups") or {}).items():
+        if not isinstance(buckets, dict):
+            continue
+        rollups[name] = {key: copy.deepcopy(value)
+                         for key, value in sorted(buckets.items())[:50]}
+    lineage = copy.deepcopy(detail.get("lineage") or {})
+    for key, value in list(lineage.items()):
+        if isinstance(value, list):
+            lineage[key] = value[:100]
+    comparison = public.get("statement_comparison")
+    comparison_summary = None
+    if isinstance(comparison, dict):
+        comparison_summary = {
+            key: len(comparison.get(key) or [])
+            for key in ("matched", "differing", "unmatched_ledger", "account_only")
+        }
+        comparison_summary["totals_micro_usd"] = copy.deepcopy(
+            comparison.get("totals_micro_usd") or {})
+    corrections = detail.get("corrections")
+    if not isinstance(corrections, int):
+        corrections = len(detail.get("adjustments") or [])
+    return {
+        "compact": True,
+        "contract": public.get("contract"),
+        "schema_version": public.get("schema_version"),
+        "identity": copy.deepcopy(public.get("identity") or {}),
+        "coverage": copy.deepcopy(public.get("coverage") or {}),
+        "summary": copy.deepcopy(public.get("summary") or {}),
+        "detail": {
+            "corrections": corrections,
+            "unique_attempt_rows": len(detail.get("attempts") or []),
+            "own": copy.deepcopy(detail.get("own") or {}),
+            "inclusive": copy.deepcopy(detail.get("inclusive") or {}),
+            "unattributed": copy.deepcopy((detail.get("unattributed") or [])[:100]),
+            "rollups": rollups,
+            "lineage": lineage,
+        },
+        "rule_counters": copy.deepcopy(public.get("rule_counters") or {}),
+        "headroom": copy.deepcopy(public.get("headroom") or {}),
+        "statement_comparison": comparison_summary,
+        "warnings": list(public.get("warnings") or [])[:50],
+        "evidence_source": report.get("evidence_source"),
+        "legacy_incomplete": report.get("legacy_incomplete"),
+        "complete": report.get("complete"),
+    }
+
+
+def _legacy_cost_display(amount: float, stats: dict) -> str:
+    """Evidence-aware fallback for legacy in-memory numeric statistics."""
+    missing = int(stats.get("usage_missing_calls") or 0)
+    partial = int(stats.get("usage_partial_calls") or 0)
+    complete = int(stats.get("usage_complete_calls") or 0)
+    calls = int(stats.get("calls") or 0)
+    value = f"${max(0.0, float(amount or 0.0)):.6f}"
+    if missing and not complete and not partial and amount <= 0:
+        return "unknown"
+    if missing or partial:
+        return f"at least {value} [provisional]"
+    if complete and amount == 0:
+        return "$0.000000 [confirmed zero]"
+    if amount > 0 and complete:
+        return f"{value} [calculated]"
+    if amount > 0:
+        return f"{value} [provisional]"
+    return "unknown" if not calls else "$0.000000 [provisional]"
+
+
+def cost_state_fields(client, *, cached_report: Any = None) -> dict:
+    """Pure in-memory cache-TTL and evidence telemetry for ``/api/state``.
+
+    Never reads disk and never calls a model: the GUI polls this once a second.
+    WP-9619 reports are supplied by the job's completion/refresh path; this
+    function only reads the already cached object (WP-8006/WP-9619).
+    """
+    if client is None and cached_report is None:
         return {"cache_ttl": None, "session_cost_usd": 0.0,
-                "subagent_cost_usd": 0.0}
+                "subagent_cost_usd": 0.0, "session_cost_display": "unknown",
+                "subagent_cost_display": "unknown", "usage_evidence": None}
     try:
-        tel = client.telemetry()
+        tel = client.telemetry() if client is not None else {}
     except (AttributeError, TypeError, ValueError, RuntimeError) as exc:
         logger.debug("Could not read client telemetry: %s", exc)
         tel = {}
+    if not isinstance(tel, dict):
+        tel = {}
+    stats = tel.get("stats") if isinstance(tel.get("stats"), dict) else {}
+    if not stats and client is not None:
+        candidate = getattr(client, "stats", None)
+        stats = dict(candidate) if isinstance(candidate, dict) else {}
     ttl = tel.get("cache_ttl")
+    session_cost = float(tel.get("session_cost_usd", stats.get("cost", 0.0))
+                         or 0.0)
+    subagent_cost = float(tel.get("subagent_cost_usd", 0.0) or 0.0)
+    report = cached_report
+    if report is None and client is not None:
+        report = getattr(client, "_wp9619_usage_report", None)
+    projected = usage_summary_projection(report)
+    known = ((report or {}).get("summary") or {}).get("known_cost") or {}
+    session_display = _legacy_cost_display(session_cost, stats)
+    if isinstance(known, dict) and known.get("amount_micro_usd") is not None:
+        micro = int(known.get("amount_micro_usd") or 0)
+        coverage = (report or {}).get("coverage") or {}
+        incomplete = bool(coverage.get("missing") or coverage.get("partial"))
+        settled = int(known.get("settled_attempts") or 0)
+        complete = int(coverage.get("complete") or 0)
+        if micro == 0 and settled > 0 and complete > 0 and not incomplete:
+            session_display = "$0.000000 [confirmed zero]"
+        elif micro == 0 and settled == 0:
+            session_display = "unknown"
+        else:
+            source = str(known.get("source") or "calculated")
+            label = "calculated" if "calculated" in source else "reported"
+            prefix = "at least " if incomplete or not complete else ""
+            session_display = f"{prefix}${micro / 1_000_000:.6f} [{label}]"
     return {
         "cache_ttl": dict(ttl) if isinstance(ttl, dict) else None,
-        "session_cost_usd": round(float(tel.get("session_cost_usd", 0.0)
-                                        or 0.0), 6),
-        "subagent_cost_usd": round(float(tel.get("subagent_cost_usd", 0.0)
-                                         or 0.0), 6),
+        # Legacy numeric fields remain for older consumers; new views use the
+        # explicit display/evidence fields and never infer confirmed zero.
+        "session_cost_usd": round(session_cost, 6),
+        "subagent_cost_usd": round(subagent_cost, 6),
+        "session_cost_display": session_display,
+        "subagent_cost_display": _legacy_cost_display(subagent_cost, {
+            **stats, "calls": int((stats.get("by_site") or {}).get(
+                "subagent", {}).get("calls", 0) or 0)
+            if isinstance(stats.get("by_site"), dict) else 0,
+        }),
+        "usage_evidence": projected,
     }
 
 
@@ -1674,6 +1795,13 @@ class State:
         # WP-9208-B2: last active run's billing mode + exported receipt path.
         self.last_budget_mode = ""
         self.last_receipt_path = ""
+        # WP-9619: job/refresh paths replace this cached projection.  State
+        # polls only copy it; they never open or scan a billing ledger.
+        self._usage_report = None
+        self._usage_report_error = ""
+        self._usage_report_session_id = ""
+        self._usage_report_root = ""
+        self._usage_report_root_task_id = ""
         # Active rate-limit countdown metadata (WP-9105 5C): the single source
         # of truth the page hydrates RateLimitCard from on reload/tab switch.
         # None while no hosted call is parked; set by `gui.jobs` when a call
@@ -1948,6 +2076,11 @@ class State:
             self._detect_test = ("", "", "", 0.0)
             self._detect_test_stale = False
             self._scrub_cache.clear()
+            self._usage_report = None
+            self._usage_report_error = ""
+            self._usage_report_session_id = ""
+            self._usage_report_root = ""
+            self._usage_report_root_task_id = ""
             # A project switch must not leak session/run grants -- especially
             # external-read/write directory grants -- into the newly opened folder.
             self.session_allow.clear()
@@ -2669,6 +2802,13 @@ class State:
 
     def _attach_thread(self, rec: dict) -> None:
         """Point the live transcript at a thread record. Caller holds `self.lock`."""
+        store_sid = str(rec.get("session_store_id") or "")
+        if store_sid != self._usage_report_session_id:
+            self._usage_report = None
+            self._usage_report_error = ""
+            self._usage_report_session_id = store_sid
+            self._usage_report_root = ""
+            self._usage_report_root_task_id = ""
         self.thread_id = rec["id"]
         self.messages = rec["messages"]
         self.review_queue = rec.get("_review_queue") or _GuiReviewQueue(self)
@@ -3293,6 +3433,16 @@ class State:
                 self.last_budget_mode = job_budget_mode
                 self.last_receipt_path = str(
                     getattr(job, "receipt_path", "") or "")
+            if getattr(job, "_usage_report", None) is not None:
+                self._usage_report = usage_summary_projection(job._usage_report)
+                self._usage_report_error = str(
+                    getattr(job, "_usage_report_error", "") or "")
+                self._usage_report_session_id = str(
+                    getattr(job, "_usage_session_id", "") or "")
+                self._usage_report_root = str(
+                    getattr(job, "_usage_root", "") or "")
+                self._usage_report_root_task_id = str(
+                    getattr(job, "_usage_root_task_id", "") or "")
             self.updated_at = time.time()
             if job.kind in RUN_KINDS:
                 self.phase = "waiting_review" if pending else "done"
@@ -3367,6 +3517,16 @@ class State:
                 self.last_budget_mode = job_budget_mode
                 self.last_receipt_path = str(
                     getattr(job, "receipt_path", "") or "")
+            if getattr(job, "_usage_report", None) is not None:
+                self._usage_report = usage_summary_projection(job._usage_report)
+                self._usage_report_error = str(
+                    getattr(job, "_usage_report_error", "") or "")
+                self._usage_report_session_id = str(
+                    getattr(job, "_usage_session_id", "") or "")
+                self._usage_report_root = str(
+                    getattr(job, "_usage_root", "") or "")
+                self._usage_report_root_task_id = str(
+                    getattr(job, "_usage_root_task_id", "") or "")
             self.updated_at = time.time()
             if job.kind in RUN_KINDS:
                 self.phase = "done"
@@ -5664,7 +5824,20 @@ class State:
                     except (AttributeError, TypeError, ValueError) as exc:
                         logger.debug("Could not merge telemetry status: %s", exc)
                         pass
-            cost_fields = cost_state_fields(client)
+            cached_usage_report = self._usage_report
+            active_rec = self.threads.get(self.thread_id) or {}
+            expected_sid = str(active_rec.get("session_store_id")
+                               or self.session_id or "")
+            if cached_usage_report is not None and (
+                    self._usage_report_session_id != expected_sid
+                    or self._usage_report_root != (str(self.root) if self.root else "")):
+                cached_usage_report = None
+            if cached_usage_report is not None and self._usage_report_root_task_id:
+                query = ((cached_usage_report.get("identity") or {}).get("query") or {})
+                if str(query.get("root_task_id") or "") != self._usage_report_root_task_id:
+                    cached_usage_report = None
+            cost_fields = cost_state_fields(
+                client, cached_report=cached_usage_report)
             profile_models = {}
             if cfg:
                 for name, body in (cfg.profiles or {}).items():
@@ -5908,6 +6081,13 @@ class State:
                 "cache_ttl": cost_fields["cache_ttl"],
                 "session_cost_usd": cost_fields["session_cost_usd"],
                 "subagent_cost_usd": cost_fields["subagent_cost_usd"],
+                "session_cost_display": cost_fields["session_cost_display"],
+                "subagent_cost_display": cost_fields["subagent_cost_display"],
+                # Cached WP-9619 projection: no ledger I/O occurs on this poll.
+                # Full attempt rows/adjustments require the authorized detail
+                # or export endpoint (optionally ?refresh=1).
+                "usage_evidence": cost_fields["usage_evidence"],
+                "usage_evidence_error": str(self._usage_report_error or ""),
                 "folds": self.folds,
                 "planner_profile": (str((getattr(cfg, "roles", None) or {})
                                         .get("planner") or "")
