@@ -38,6 +38,7 @@ No live hosted call is made by this module or its tests.
 from __future__ import annotations
 
 import base64
+import contextlib
 import copy
 import hashlib
 import http.client
@@ -1897,40 +1898,52 @@ class CommittedEffectLedger:
         :class:`EffectUncertainError` instead of risking a duplicate write.
         """
         now = time.time()
+        if self.path is not None:
+            from . import billing as _billing
+            lock_cm = _billing._exclusive_file_lock(
+                self.path.with_suffix(self.path.suffix + ".lock"))
+        else:
+            lock_cm = contextlib.nullcontext()
         with self._lock:
-            existing = self._entries.get(effect_key)
-            if existing is not None:
-                if fingerprint and existing.fingerprint and \
-                        existing.fingerprint != fingerprint:
-                    raise EffectConflictError(
-                        f"effect conflict for {effect_key}: same key, different action")
-                if existing.state == "committed":
-                    return replace(existing, duplicate=True)
-                raise EffectUncertainError(
-                    f"effect {effect_key} is {existing.state}; reconcile before retrying")
-            pending = EffectReceipt(
-                effect_key=effect_key,
-                fingerprint=fingerprint,
-                state="pending",
-                metadata=dict(metadata or {}),
-                created_at=now,
-                updated_at=now,
-            )
-            self._entries[effect_key] = pending
-            self._persist()
-            try:
-                result = fn()
-            except BaseException as exc:
-                pending.state = "uncertain"
-                pending.error = f"{type(exc).__name__}: {exc}"
+            with lock_cm:
+                # Cross-process exclusion: reload durable state under the
+                # exclusive file lock before deciding whether to execute, so
+                # two processes cannot both execute the same effect key.
+                if self.path is not None:
+                    self._load()
+                existing = self._entries.get(effect_key)
+                if existing is not None:
+                    if fingerprint and existing.fingerprint and \
+                            existing.fingerprint != fingerprint:
+                        raise EffectConflictError(
+                            f"effect conflict for {effect_key}: same key, different action")
+                    if existing.state == "committed":
+                        return replace(existing, duplicate=True)
+                    raise EffectUncertainError(
+                        f"effect {effect_key} is {existing.state}; reconcile before retrying")
+                pending = EffectReceipt(
+                    effect_key=effect_key,
+                    fingerprint=fingerprint,
+                    state="pending",
+                    metadata=dict(metadata or {}),
+                    created_at=now,
+                    updated_at=now,
+                )
+                self._entries[effect_key] = pending
+                self._persist()
+                try:
+                    result = fn()
+                except BaseException as exc:
+                    pending.state = "uncertain"
+                    pending.error = f"{type(exc).__name__}: {exc}"
+                    pending.updated_at = time.time()
+                    self._persist()
+                    raise
+                pending.state = "committed"
+                pending.result = _json_safe_result(result)
                 pending.updated_at = time.time()
                 self._persist()
-                raise
-            pending.state = "committed"
-            pending.result = _json_safe_result(result)
-            pending.updated_at = time.time()
-            self._persist()
-            return replace(pending)
+                return replace(pending)
 
 
 def apply_tool_effects(parsed: ParsedStream, *, request_key: str,

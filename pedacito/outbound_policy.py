@@ -2405,6 +2405,12 @@ class SendGate:
             session.trust_env = False
         except Exception:
             pass
+        # WP-9625 follow-up: a pooled requests.Session carrying .auth would
+        # inject or override credentials on another destination's request.
+        try:
+            session.auth = None
+        except Exception:
+            pass
         sess_headers = getattr(session, "headers", None)
         if sess_headers is not None:
             try:
@@ -2488,7 +2494,7 @@ class SendGate:
             reasons.append("quote_sensitivity_no_longer_allowed")
         return reasons
 
-    def send(
+    def _prepare_outbound(
         self,
         quote: OutboundQuote,
         payload: Any,
@@ -2497,11 +2503,17 @@ class SendGate:
         url: str | None = None,
         headers: Mapping[str, Any] | None = None,
         method: str = "POST",
-        timeout: float = 10.0,
         consent: ConsentGrant | str | None = None,
         actual_upstream: str | None = None,
         now: float | None = None,
-    ) -> SendResult:
+    ) -> dict[str, Any]:
+        """Shared final authorization + preparation boundary (stream-safe).
+
+        Performs every policy/quote/route/content/upstream/header/consent check
+        and returns the exact prepared request without sending or buffering.
+        Both buffered ``send`` and streaming ``send_stream`` use this single
+        boundary so they cannot bypass or double-send.
+        """
         now = self._now(now)
         req = request if request is not None else quote._request
         if not isinstance(req, OutboundRequest):
@@ -2637,6 +2649,38 @@ class SendGate:
                 "blocked", req, decision, reasons=[consent_reason])
             raise ConsentRequiredError((consent_reason,), decision=decision)
 
+        return {
+            "req": req, "decision": decision, "quote": quote,
+            "canonical_target": canonical_target, "data": data,
+            "prepared_headers": prepared_headers, "method": method_clean,
+            "session": session, "quote_obj": quote,
+        }
+
+    def send(
+        self,
+        quote: OutboundQuote,
+        payload: Any,
+        *,
+        request: OutboundRequest | None = None,
+        url: str | None = None,
+        headers: Mapping[str, Any] | None = None,
+        method: str = "POST",
+        timeout: float = 10.0,
+        consent: ConsentGrant | str | None = None,
+        actual_upstream: str | None = None,
+        now: float | None = None,
+    ) -> SendResult:
+        prep = self._prepare_outbound(
+            quote, payload, request=request, url=url, headers=headers,
+            method=method, consent=consent, actual_upstream=actual_upstream,
+            now=now)
+        req = prep["req"]
+        decision = prep["decision"]
+        canonical_target = prep["canonical_target"]
+        data = prep["data"]
+        prepared_headers = prep["prepared_headers"]
+        method_clean = prep["method"]
+        session = prep["session"]
         try:
             response = session.request(
                 method_clean, canonical_target, data=data,
@@ -2649,7 +2693,6 @@ class SendGate:
             raise OutboundPolicyError(
                 ("send_failed:" + type(exc).__name__,), decision=decision
             ) from None
-
         status = int(getattr(response, "status_code", 0) or 0)
         if 300 <= status < 400:
             location = ""
@@ -2663,7 +2706,6 @@ class SendGate:
                 location_auth_stripped=True)
             raise DestinationChangedError(
                 ("redirect_destination_changed",), decision=decision)
-
         body = b""
         try:
             content = getattr(response, "content", b"")
@@ -2682,6 +2724,75 @@ class SendGate:
         return SendResult(
             status_code=status, bytes_sent=len(data), quote=quote,
             response=response, body=body)
+
+    def send_stream(
+        self,
+        quote: OutboundQuote,
+        payload: Any,
+        *,
+        request: OutboundRequest | None = None,
+        url: str | None = None,
+        headers: Mapping[str, Any] | None = None,
+        method: str = "POST",
+        timeout: float = 10.0,
+        consent: ConsentGrant | str | None = None,
+        actual_upstream: str | None = None,
+        now: float | None = None,
+    ) -> SendResult:
+        """Streaming-compatible send: one authorization boundary, no buffering.
+
+        The caller owns iterating/parsing ``result.response`` and closing it;
+        redirects are still blocked before returning any bytes.
+        """
+        prep = self._prepare_outbound(
+            quote, payload, request=request, url=url, headers=headers,
+            method=method, consent=consent, actual_upstream=actual_upstream,
+            now=now)
+        req = prep["req"]
+        decision = prep["decision"]
+        canonical_target = prep["canonical_target"]
+        data = prep["data"]
+        prepared_headers = prep["prepared_headers"]
+        method_clean = prep["method"]
+        session = prep["session"]
+        try:
+            response = session.request(
+                method_clean, canonical_target, data=data,
+                headers=prepared_headers, timeout=timeout,
+                allow_redirects=False, stream=True)
+        except Exception as exc:
+            self._audit_decision(
+                "send_error", req, decision, error_type=type(exc).__name__,
+                bytes_attempted=len(data))
+            raise OutboundPolicyError(
+                ("send_failed:" + type(exc).__name__,), decision=decision
+            ) from None
+        status = int(getattr(response, "status_code", 0) or 0)
+        if 300 <= status < 400:
+            location = ""
+            try:
+                location = str(response.headers.get("Location") or "")
+            except Exception:
+                location = ""
+            try:
+                response.close()
+            except Exception:
+                pass
+            self._audit_decision(
+                "redirect_blocked", req, decision, status_code=status,
+                location_host=endpoint_host(location),
+                location_auth_stripped=True)
+            raise DestinationChangedError(
+                ("redirect_destination_changed",), decision=decision)
+        self._audit_decision(
+            "sent", req, decision, status_code=status,
+            bytes_sent=len(data), content_hash=quote.content_hash,
+            route_hash=quote.route_hash,
+            endpoint=_endpoint_display(canonical_target),
+            credential_id=req.credential_id)
+        return SendResult(
+            status_code=status, bytes_sent=len(data), quote=quote,
+            response=response, body=b"")
 
     # -- policy-aware cache operations -------------------------------------
 

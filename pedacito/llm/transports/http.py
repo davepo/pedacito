@@ -72,6 +72,10 @@ _SOFT_RATE_CODES = frozenset({
 })
 
 
+class CutoverDispatchMissing(RuntimeError):
+    """Fail-closed cutover dispatch identity/wire recording error."""
+
+
 def _classify_error(err: LLMError, *, status_code: int | None = None,
                     retryable: bool = False, hard_quota: bool = False,
                     retry_after_s: float | None = None,
@@ -252,7 +256,16 @@ class _HttpTransportMixin:
     def _dispatch_post(self, url: str, **kw):
         """All completion sends, including pooled-connection replays."""
         self._validate_dispatch(kw["json"])
-        return self._http_post(url, **kw)
+        # WP-9621: consume the single-use dispatch permit / revalidate
+        # revocation, destination and payload digest immediately before egress.
+        validate_cutover = getattr(self, "_cutover_validate_dispatch", None)
+        if callable(validate_cutover):
+            validate_cutover(kw["json"], url=url)
+        self._request_local.cutover_wire_guard = True
+        try:
+            return self._http_post(url, **kw)
+        finally:
+            self._request_local.cutover_wire_guard = False
 
     def _http_post(self, url: str, **kw):
         """`requests.post` through this client's pooled session (a fresh TCP/TLS
@@ -333,6 +346,10 @@ class _HttpTransportMixin:
         upper-bound liability; any further billable attempt then goes through
         a fresh authorized quote/reservation.
         """
+        if getattr(self, "_active_cutover_permit", None):
+            # Single-use dispatch permit consumed at the wire boundary: a
+            # pooled-connection replay would bypass durable dispatch identity.
+            return False
         if not self._billing_boundary_active():
             return True
         return _is_pre_connect_error(exc)
@@ -356,8 +373,15 @@ class _HttpTransportMixin:
             return
         try:
             ledger.record_wire_post(res_id)
-        except Exception:
-            pass
+        except Exception as exc:
+            if getattr(getattr(self, "_request_local", None),
+                       "cutover_wire_guard", False):
+                # WP-9621: fail closed when durable dispatch identity/wire
+                # recording cannot be established before bytes leave.
+                err = CutoverDispatchMissing(
+                    f"cutover durable wire dispatch recording failed: {exc}")
+                err.unbilled = True
+                raise err from exc
 
     def _effective_timeout(self) -> float:
         """The per-request timeout, clamped to the task's and the run's

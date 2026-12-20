@@ -216,6 +216,10 @@ class _ThreadLocalSession:
                 pass
 
 
+class CutoverDispatchMissing(RuntimeError):
+    """Fail-closed cutover egres boundary missing durable dispatch identity."""
+
+
 class _RouteField:
     """Session default outside a call; private snapshot during dispatch."""
 
@@ -546,6 +550,14 @@ class LLMClient(
         self._reservation_local.ledger_res_id = value
 
     @property
+    def _active_cutover_permit(self):
+        return getattr(self._reservation_local, "cutover_permit", None)
+
+    @_active_cutover_permit.setter
+    def _active_cutover_permit(self, value) -> None:
+        self._reservation_local.cutover_permit = value
+
+    @property
     def context_tokens(self) -> int:
         """The configured prompt window this client's model runs with."""
         base = int(getattr(self.cfg, "context_tokens", 0) or 0)
@@ -870,6 +882,14 @@ class LLMClient(
             expected_output_tokens=expected_output_tokens,
             spent_usd=spent)
         base_cfg, prof_ref = self._policy_base_cfg()
+        # WP-9621 authoritative cutover policy owns destination selection while
+        # active; fixed-model pins still fail closed and never get overridden.
+        if self._cutover_is_active():
+            if mp.cfg_policy_mode(base_cfg) == "fixed_model":
+                raise mp.ModelPolicyError(
+                    "fixed model remains pinned; cutover chain cannot override")
+            self.last_policy_resolution = None
+            return None
         if not mp.cfg_policy_mode(base_cfg):
             if self._cfg_binding_key(self.cfg, _api_key(self.cfg)) != self._bound_key:
                 self._rebind_cfg(self.cfg)
@@ -2928,6 +2948,228 @@ class LLMClient(
                 "continue.",
                 "max_cost")
 
+    # ---- WP-9621 authoritative session cutover dispatch boundary ----------
+    def _cutover_ledger(self):
+        try:
+            return self._billing_ledger()
+        except Exception:
+            return None
+
+    def _cutover_is_active(self) -> bool:
+        ledger = self._cutover_ledger()
+        if ledger is None:
+            return False
+        try:
+            if not ledger.ledger_path.exists():
+                return False
+        except Exception:
+            pass
+        try:
+            with ledger._locked_state(mutate=False) as st:
+                routing = st.get("routing") if isinstance(st, dict) else None
+                policy = routing.get("policy") if isinstance(routing, dict) else None
+                return bool(isinstance(policy, dict)
+                            and policy.get("enabled", False))
+        except Exception:
+            return False
+
+    def _cutover_build_quote(self, *, payload, messages, max_tokens, endpoint,
+                             cost_decision, effort):
+        from .. import billing
+        wire_model = ""
+        if isinstance(payload, dict) and payload.get("model"):
+            wire_model = str(payload["model"])
+        elif cost_decision is not None:
+            wire_model = str(self._routed_wire_model(cost_decision) or "")
+        if not wire_model:
+            wire_model = str(getattr(self.cfg, "model", "") or "")
+        service_tier = ""
+        if isinstance(payload, dict) and payload.get("service_tier"):
+            service_tier = str(payload["service_tier"])
+        ledger = self._cutover_ledger()
+        root_task_id = (
+            getattr(ledger, "root_task_id", "")
+            or str(getattr(self.cfg, "_root_task_id", "") or ""))
+        child_id = str(getattr(self.cfg, "_child_task_id", "") or "")
+        return ledger, billing.quote_attempt(
+            self.cfg,
+            payload=payload,
+            messages=messages,
+            max_tokens=int(max_tokens or 0),
+            wire_model=wire_model,
+            endpoint=endpoint or str(getattr(self.cfg, "base_url", "") or ""),
+            effort=str(effort or ""),
+            service_tier=service_tier,
+            root_task_id=root_task_id,
+            child_id=child_id,
+            estimate_fn=self.estimate_tokens,
+        )
+
+    def _cutover_apply_route(self, selected_ref: str) -> bool:
+        """Rebind transport config/credentials to an approved route profile."""
+        from .. import model_policy as mp
+        base_cfg, _prof = self._policy_base_cfg()
+        from .. import session_cutover as sc
+        route, profile = sc.resolve_route_ref(base_cfg, selected_ref)
+        if route is None:
+            raise sc.CutoverValidationError(
+                f"approved route {selected_ref!r} is no longer configured",
+                reasons=["destination_not_configured"])
+        if not bool(getattr(route, "available", True)):
+            raise sc.CutoverValidationError(
+                f"approved route {selected_ref!r} is unavailable",
+                reasons=["route_unavailable"])
+        new_cfg = mp.apply_route_to_cfg(
+            base_cfg, route, selected_profile=profile or "")
+        try:
+            from .. import roles as _roles
+            _roles._refresh_hosted_flags(new_cfg)
+        except Exception:
+            pass
+        # apply_route_to_cfg clears inherited credentials on profile change
+        # and applies only the target profile's own credential fields.
+        new_cfg._cutover_selected_route = selected_ref
+        old_key = self._bound_key
+        new_key = self._cfg_binding_key(new_cfg, _api_key(new_cfg))
+        if new_key != old_key or str(self.cfg.base_url) != str(new_cfg.base_url):
+            self._rebind_cfg(new_cfg)
+        else:
+            self.cfg = new_cfg
+            self._bound_cfg = new_cfg
+        return True
+
+    def _cutover_prepare_payload(self, *, payload, messages, max_tokens, endpoint,
+                                 cost_decision, effort):
+        """Decide the destination for the CURRENT fully rendered payload.
+
+        Returns ``(action, prepared)`` where action is one of:
+        ``"none"`` (no active chain / legacy path),
+        ``"ready"`` (same route; reservation will commit atomically),
+        ``"retarget"`` (caller must re-render against the rebound destination).
+        """
+        from .. import session_cutover as sc
+        ledger = self._cutover_ledger()
+        if ledger is None:
+            return "none", None
+        if not isinstance(payload, dict):
+            # Legacy reservation without rendered payload cannot bind a
+            # dispatch permit; fail closed only when a chain is active.
+            if self._cutover_is_active():
+                raise sc.CutoverError(
+                    "cutover_active_without_rendered_payload",
+                    "cutover dispatch requires a fully rendered payload")
+            return "none", None
+        # Snapshot policy state first to avoid building quotes needlessly.
+        try:
+            if not ledger.ledger_path.exists():
+                return "none", None
+            with ledger._locked_state(mutate=False) as st:
+                routing = st.get("routing") if isinstance(st, dict) else None
+                policy = routing.get("policy") if isinstance(routing, dict) else None
+            if not isinstance(policy, dict) or not policy.get("enabled", False):
+                return "none", None
+        except Exception:
+            return "none", None
+        _led_obj, quote = self._cutover_build_quote(
+            payload=payload, messages=messages, max_tokens=max_tokens,
+            endpoint=endpoint, cost_decision=cost_decision, effort=effort)
+        digest = sc.payload_digest(payload)
+        base_cfg, _prof = self._policy_base_cfg()
+        prepared = sc.prepare_attempt(
+            ledger, base_cfg, quote,
+            payload_digest_value=digest, payload=payload,
+            max_tokens=int(max_tokens or 0))
+        status = prepared.get("status")
+        if status == "disabled":
+            return "none", None
+        if status == "paused":
+            pause = prepared.get("pause") or {}
+            try:
+                sc.record_pause(
+                    ledger, pause,
+                    expected_policy_revision=int(prepared.get("policy_revision") or 0),
+                    payload_digest_value=digest)
+            except Exception:
+                pass
+            raise sc.CutoverPaused(
+                str(pause.get("message") or "cutover paused"),
+                pause=pause, code=str(pause.get("reason_code") or "cutover_paused"),
+                reasons=pause.get("blocking_reasons") or [])
+        detail = prepared.get("selected_route_detail") or {}
+        selected_ep = str(detail.get("endpoint") or "").rstrip("/")
+        selected_model = str(detail.get("model") or "")
+        selected_profile = str(detail.get("profile") or prepared.get("selected_route") or "")
+        current_url = str(getattr(self.cfg, "base_url", "") or "").rstrip("/")
+        quote_model = str(getattr(quote, "model", "") or "")
+        # Compare against the actually rendered payload route, not merely cfg.
+        needs_rebind = bool(
+            quote_model != selected_model
+            or (selected_model and str(payload.get("model") or "") != selected_model)
+            or (selected_ep and current_url and current_url != selected_ep)
+        )
+        if needs_rebind:
+            tried = getattr(self._request_local, "cutover_tried", None)
+            if not isinstance(tried, set):
+                tried = set()
+                self._request_local.cutover_tried = tried
+            token = (selected_profile, int(prepared.get("selected_stage")
+                                           or prepared.get("stage") or 0),
+                     selected_model, selected_ep)
+            if token in tried:
+                raise sc.CutoverStaleError(
+                    "cutover retarget loop detected",
+                    reasons=["retarget_loop"])
+            if len(tried) >= 8:
+                raise sc.CutoverStaleError(
+                    "cutover retarget bound exceeded",
+                    reasons=["retarget_bound"])
+            tried.add(token)
+            self._cutover_apply_route(selected_profile or str(prepared.get('selected_route') or ''))
+            return "retarget", prepared
+        self._request_local.cutover_prepared = {
+            "prepared": prepared, "quote": quote, "digest": digest,
+        }
+        return "ready", prepared
+
+    def _cutover_prepare_for_transport(self, *, payload, messages, max_tokens,
+                                       endpoint, cost_decision=None,
+                                       effort="") -> bool:
+        """Return True when the transport must re-render for a new route."""
+        action, _prepared = self._cutover_prepare_payload(
+            payload=payload, messages=messages, max_tokens=max_tokens,
+            endpoint=endpoint, cost_decision=cost_decision, effort=effort)
+        return action == "retarget"
+
+    def _cutover_validate_dispatch(self, payload, *, url: str = "") -> None:
+        permit = self._active_cutover_permit
+        if not isinstance(permit, dict) or not permit.get("permit_id"):
+            if self._cutover_is_active():
+                err = CutoverDispatchMissing(
+                    "cutover active but no single-use dispatch permit exists")
+                err.unbilled = True
+                raise err
+            return
+        from .. import session_cutover as sc
+        ledger = self._cutover_ledger()
+        if ledger is None:
+            err = CutoverDispatchMissing(
+                "cutover active but durable ledger disappeared before egress")
+            err.unbilled = True
+            raise err
+        digest = sc.payload_digest(payload)
+        live_cfg = self.cfg
+        try:
+            sc.validate_dispatch(
+                ledger, live_cfg, permit, url=url,
+                payload_digest_value=digest)
+        except Exception as exc:
+            try:
+                setattr(exc, "unbilled", True)
+            except Exception:
+                pass
+            raise
+        self._active_cutover_permit = None
+
     def _reserve_rendered_attempt(
         self,
         *,
@@ -2986,12 +3228,44 @@ class LLMClient(
         self._active_reservation = None
 
         # 1. Durable cross-process ledger reservation (if bound).
+        self._active_cutover_permit = None
         if ledger is not None:
-            try:
-                res_id = ledger.reserve(quote)
-            except billing.StrictBudgetRefusal as e:
-                raise self._budget_refusal(str(e), e.reason_code) from e
-            self._active_ledger_reservation = res_id
+            cp = getattr(self._request_local, "cutover_prepared", None)
+            self._request_local.cutover_prepared = None
+            if cp and isinstance(cp, dict) and cp.get("prepared"):
+                from .. import session_cutover as sc
+                prep_quote = cp.get("quote")
+                if (prep_quote is not None
+                        and getattr(prep_quote, "bound_input_tokens", None)
+                        != getattr(quote, "bound_input_tokens", None)):
+                    raise sc.CutoverStaleError(
+                        "rendered payload changed after cutover prepare",
+                        reasons=["payload_changed"])
+                live_cfg = self.cfg
+                try:
+                    committed = sc.commit_attempt(
+                        ledger, live_cfg, quote, cp["prepared"],
+                        payload_digest_value=str(cp.get("digest") or ""))
+                except sc.CutoverPaused:
+                    raise
+                except sc.CutoverRefused as e:
+                    raise self._budget_refusal(str(e), e.code) from e
+                except sc.CutoverError:
+                    raise
+                self._active_ledger_reservation = str(committed["reservation_id"])
+                self._active_cutover_permit = dict(committed["permit"])
+                self._last_cutover_commit = committed
+            elif self._cutover_is_active():
+                from .. import session_cutover as sc
+                raise sc.CutoverError(
+                    "cutover_missing_prepared_decision",
+                    "cutover dispatch requires a prepared attempt")
+            else:
+                try:
+                    res_id = ledger.reserve(quote)
+                except billing.StrictBudgetRefusal as e:
+                    raise self._budget_refusal(str(e), e.reason_code) from e
+                self._active_ledger_reservation = res_id
 
         # 2. Session RunBudget reservation (if bound and strict).
         budget = self._run_budget()
@@ -3022,12 +3296,25 @@ class LLMClient(
                     except Exception:
                         pass
                     self._active_ledger_reservation = None
+                    self._active_cutover_permit = None
                 raise self._budget_refusal(str(e), "strict_cost") from e
             self._active_reservation = token
         return quote
 
     def _mark_attempt_dispatched(self) -> None:
-        """Record that the reserved attempt is now leaving the process."""
+        """Record that the reserved attempt is now leaving the process.
+
+        WP-9621: when a cutover dispatch permit is active, durable dispatch
+        commitment happens atomically in ``validate_dispatch`` at the final
+        wire boundary; failure to establish it is fail-closed (not tolerated).
+        """
+        if isinstance(self._active_cutover_permit, dict):
+            if self._cutover_ledger() is None:
+                err = CutoverDispatchMissing(
+                    "cutover active but durable ledger unavailable before dispatch")
+                err.unbilled = True
+                raise err
+            return
         ledger = self._billing_ledger()
         res_id = self._active_ledger_reservation
         if ledger is not None and res_id:
@@ -3043,6 +3330,7 @@ class LLMClient(
         ledger = self._billing_ledger()
         res_id = self._active_ledger_reservation
         self._active_ledger_reservation = None
+        self._active_cutover_permit = None
         if ledger is not None and res_id:
             try:
                 ledger.release_unbilled(
@@ -3068,6 +3356,7 @@ class LLMClient(
         ledger = self._billing_ledger()
         res_id = self._active_ledger_reservation
         self._active_ledger_reservation = None
+        self._active_cutover_permit = None
         quote = self._active_quote
         if ledger is not None and res_id:
             try:
@@ -3648,6 +3937,7 @@ class LLMClient(
         ledger = self._billing_ledger()
         ledger_res_id = self._active_ledger_reservation
         self._active_ledger_reservation = None
+        self._active_cutover_permit = None
         ledger_err: Exception | None = None
         if ledger is not None and ledger_res_id:
             try:

@@ -1919,10 +1919,13 @@ def route_for_profile(cfg: Any, name: str, body: Mapping[str, Any] | None,
     body_provider = str(body.get("provider") or "")
     body_tier = _norm(body.get("tier", ""))
     local = None
-    if _endpoint_is_local(base_url, body_provider):
-        local = True
-    elif body_tier == "hosted":
+    if body_tier == "hosted":
+        # WP-9621: an explicit profile-declared hosted billing class (e.g. a
+        # priced loopback mock gateway) is not overridden by endpoint shape;
+        # config.is_hosted() already honors the active profile's own tier.
         local = False
+    elif _endpoint_is_local(base_url, body_provider):
+        local = True
     elif body_tier in ("local", "self-hosted", "self_hosted", "lan"):
         local = True
     elif same_ep and _endpoint_is_local(base_url, provider):

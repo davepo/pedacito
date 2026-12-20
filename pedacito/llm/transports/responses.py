@@ -138,6 +138,18 @@ class _OpenAIResponsesTransportMixin:
             self._bound_api_key, idempotency_key=self.idempotency_key())
         url = transport_openai.responses_endpoint(self.cfg.base_url)
 
+        if self._cutover_prepare_for_transport(
+                payload=payload, messages=msgs,
+                max_tokens=int(payload.get("max_output_tokens") or max_tokens or 0),
+                endpoint=url, cost_decision=cost_decision,
+                effort=effective_effort):
+            return self._chat_once_openai_responses(
+                messages, max_tokens, schema=schema, stream=stream,
+                disable_thinking=disable_thinking, thinking_level=thinking_level,
+                json_schema=json_schema, cancel_event=cancel_event,
+                on_stream=on_stream, _count_call=_count_call,
+                trip_circuit=trip_circuit, cost_decision=cost_decision,
+                tools=tools, tool_choice=tool_choice)
         # WP-9208: reserve AFTER complete payload rendering.
         self._reserve_rendered_attempt(
             payload=payload,

@@ -2442,6 +2442,45 @@ class SessionStore(SQLiteStore):
             )
             return bool(cur.rowcount)
 
+    # -- WP-9621 durable cutover routing reference -------------------------
+    def save_cutover_ref(self, session_id: str, ref: dict[str, Any]) -> bool:
+        """Persist the authoritative ledger/policy reference for a session.
+
+        The canonical routing state lives in the billing ledger; the session
+        stores only the validated ledger reference and policy/root identity
+        (never credentials).  A fresh session has no reference and therefore
+        never inherits another session's chain.
+        """
+        sid = str(session_id or "").strip()
+        if not sid or not isinstance(ref, dict):
+            return False
+        safe = {
+            "schema": "wp9621.session-ref.v1",
+            "ledger_path": str(ref.get("ledger_path") or ""),
+            "root_task_id": str(ref.get("root_task_id") or ""),
+            "session_id": str(ref.get("session_id") or sid),
+            "policy_revision": int(ref.get("policy_revision") or 0),
+            "source_revision": int(ref.get("source_revision") or 0),
+        }
+        return self.update_session_metadata(sid, {"cutover_ref": safe})
+
+    def load_cutover_ref(self, session_id: str) -> dict[str, Any] | None:
+        sid = str(session_id or "").strip()
+        if not sid or self._missing:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT metadata_json FROM sessions WHERE session_id = ?",
+                (sid,)).fetchone()
+        if row is None:
+            return None
+        try:
+            meta = self._loads(row["metadata_json"])
+        except Exception:
+            return None
+        ref = meta.get("cutover_ref") if isinstance(meta, dict) else None
+        return dict(ref) if isinstance(ref, dict) else None
+
     # -- root-task continuity (WP-9314) -----------------------------------
     def _read_root_task_row(self, session_id: str) -> dict[str, Any] | None:
         sid = str(session_id or "").strip()

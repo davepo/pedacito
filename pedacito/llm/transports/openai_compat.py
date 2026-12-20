@@ -467,6 +467,19 @@ class _OpenAICompatMixin:
                 strip_fields = hosted_provider_strip_fields(self._provider().id)
             payload = strip_unsupported_thinking_fields(
                 payload, allowed_keys=allowed, strip_fields=strip_fields)
+        # WP-9621: re-evaluate the authoritative cutover chain against the
+        # COMPLETE rendered payload; if the destination changes, re-render
+        # for the selected approved route before any reservation/egress.
+        if self._cutover_prepare_for_transport(
+                payload=payload, messages=msgs,
+                max_tokens=int(payload.get("max_tokens") or max_tokens or 0),
+                endpoint=self.url, cost_decision=cost_decision, effort=effort):
+            return self._chat_once(
+                messages, max_tokens, schema, stream, disable_thinking,
+                thinking_level=thinking_level, json_schema=json_schema,
+                cancel_event=cancel_event, on_stream=on_stream,
+                _count_call=_count_call, trip_circuit=trip_circuit,
+                tools=tools, tool_choice=tool_choice)
         # WP-9208: resolve -> render -> reserve -> send -> reconcile.
         # Reserve atomically AFTER compaction, routing, model/effort/tier
         # selection, and complete payload rendering (tools, schemas, images,
@@ -648,6 +661,17 @@ class _OpenAICompatMixin:
                 # mistakenly strip cache_prompt first.
                 self._stream_usage_ok = False
                 payload.pop("stream_options", None)
+                if self._cutover_prepare_for_transport(
+                        payload=payload, messages=msgs,
+                        max_tokens=int(payload.get("max_tokens") or max_tokens or 0),
+                        endpoint=self.url, cost_decision=cost_decision,
+                        effort=effort):
+                    return self._chat_once(
+                        messages, max_tokens, schema, stream, disable_thinking,
+                        thinking_level=thinking_level, json_schema=json_schema,
+                        cancel_event=cancel_event, on_stream=on_stream,
+                        _count_call=_count_call, trip_circuit=trip_circuit,
+                        tools=tools, tool_choice=tool_choice)
                 self._reserve_rendered_attempt(
                     payload=payload,
                     messages=msgs,

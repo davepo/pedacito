@@ -3929,10 +3929,79 @@ class _Loop:
                 "[cancelled before this call ran]" if stop == STOP_CANCELLED
                 else "[skipped: the run already ended this turn]")
 
+        def _effect_ledger():
+            led = getattr(self.cfg, "_effect_ledger", None)
+            if led is not None:
+                return led
+            path = getattr(self.cfg, "_effect_ledger_path", "") or ""
+            if not path:
+                return None
+            from . import provider_execution as _pe
+            led = _pe.CommittedEffectLedger(path)
+            try:
+                setattr(self.cfg, "_effect_ledger", led)
+            except Exception:
+                pass
+            return led
+
         def invoke(call: ToolCall) -> ToolOutcome:
             if call.name == "finish":
                 return self._finish(call)
-            return self.runner.run(call)
+            ledger = _effect_ledger()
+            if ledger is None:
+                return self.runner.run(call)
+            from . import provider_execution as _pe
+            raw_args = json.dumps(call.arguments or {}, sort_keys=True,
+                                  ensure_ascii=False, default=str)
+            call_like = {"id": str(call.id or ""), "name": call.name,
+                         "arguments_json": raw_args}
+            request_key = str(
+                getattr(self.cfg, "_effect_request_key", "") or
+                getattr(self.cfg, "_root_task_id", "") or "interleaved")
+            key = _pe.call_effect_key(request_key, call_like)
+            fp = _pe.call_fingerprint(call_like)
+
+            def _run_and_serialize() -> dict:
+                outcome = self.runner.run(call)
+                if outcome.ok and call.name in (
+                        "edit_file", "write_file", "delete_file", "move"):
+                    try:
+                        self.ws.commit()
+                    except Exception:
+                        pass
+                return {
+                    "text": outcome.text, "ok": outcome.ok,
+                    "staged": outcome.staged,
+                    "gate_errors": list(outcome.gate_errors),
+                    "rolled_back": outcome.rolled_back,
+                    "file": outcome.file, "finish": outcome.finish,
+                    "summary": outcome.summary,
+                }
+
+            try:
+                receipt = ledger.apply_once(
+                    key, _run_and_serialize, fingerprint=fp,
+                    metadata={"request_key": request_key,
+                              "name": call.name,
+                              "logical_effect_identity": key})
+            except _pe.EffectUncertainError as exc:
+                return ToolOutcome(
+                    "ERROR: durable effect is uncertain; automatic replay is "
+                    f"refused ({exc})", ok=False)
+            except _pe.EffectConflictError as exc:
+                return ToolOutcome(
+                    f"ERROR: durable effect conflict ({exc})", ok=False)
+            data = receipt.result if isinstance(receipt.result, dict) else {}
+            return ToolOutcome(
+                text=str(data.get("text") or ""),
+                ok=bool(data.get("ok", True)),
+                staged=bool(data.get("staged", False)),
+                gate_errors=list(data.get("gate_errors") or []),
+                rolled_back=bool(data.get("rolled_back", False)),
+                file=str(data.get("file") or ""),
+                finish=bool(data.get("finish", False)),
+                summary=str(data.get("summary") or ""),
+            )
 
         index = 0
         while index < len(calls):

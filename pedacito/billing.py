@@ -152,6 +152,16 @@ class StrictBudgetRefusal(BillingError):
         self.reason_code = str(reason_code or "strict_cost")
 
 
+class CutoverRoutingRefusal(BillingError):
+    """WP-9621 routing hook refused before dispatch (zero egress)."""
+
+    kind = "budget"
+
+    def __init__(self, message: str, *, reason_code: str = "cutover_refused") -> None:
+        super().__init__(message)
+        self.reason_code = str(reason_code or "cutover_refused")
+
+
 def to_decimal(value: Any) -> Decimal | None:
     """Convert a numeric/string amount to Decimal without binary-float drift."""
     if value is None or isinstance(value, bool):
@@ -4236,11 +4246,28 @@ class BillingLedger:
             "received_at": None,
         }
 
-    def reserve(self, quote: Quote, *, now: float | None = None) -> str:
-        """Atomically reserve ``quote`` maximum liability across processes before sending."""
+    def reserve(
+        self,
+        quote: Quote,
+        *,
+        now: float | None = None,
+        routing_check=None,
+        routing_update=None,
+    ) -> str:
+        """Atomically reserve ``quote`` maximum liability across processes before sending.
+
+        WP-9621: optional ``routing_check(state)`` revalidates a prepared
+        cutover decision under the same lock and ``routing_update(state,
+        reservation_id, quote, decision)`` commits stage/policy routing state
+        in the SAME durable write as this reservation.  A routing refusal
+        returns an opt-out so a visible pause can be persisted atomically;
+        exceptions raised by the check skip persistence (stale rejection).
+        """
         ts = self._now(now)
         res_id = f"res_{uuid.uuid4().hex[:16]}"
         refusal: tuple[str, str] | None = None
+        routing_hook_exc: BaseException | None = None
+        routing_hook_decision = None
         with self._locked_state(mutate=True) as state:
             is_strict = _state_is_strict(state)
             cap_d = _dec(state.get("max_cost_usd"))
@@ -4298,7 +4325,19 @@ class BillingLedger:
                 })
                 refusal = (str(reason_code), str(msg))
 
-            if is_strict:
+            if routing_check is not None:
+                routing_hook_decision = routing_check(state)
+                if isinstance(routing_hook_decision, dict) and not routing_hook_decision.get(
+                        "allowed", True):
+                    _record_refusal(
+                        str(routing_hook_decision.get("reason_code") or "cutover_refused"),
+                        str(routing_hook_decision.get("message") or "cutover routing refused"),
+                    )
+                    # The hook may carry the typed exception to raise after
+                    # the locked state has been persisted (e.g. resumable pause).
+                    routing_hook_exc = routing_hook_decision.get("exception")
+
+            if refusal is None and is_strict:
                 if state.get("poisoned"):
                     reason = str(state.get("poison_reason") or "unknown pricing or usage")
                     _record_refusal(
@@ -4438,9 +4477,17 @@ class BillingLedger:
                     "unknown_components": list(quote.unknown_components),
                     "quoted_at": quote.quoted_at,
                 }
+                if routing_update is not None:
+                    routing_update(state, res_id, quote, routing_hook_decision)
                 return res_id
         # Raise only AFTER the locked state has been atomically persisted.
         assert refusal is not None
+        if routing_hook_exc is None and isinstance(routing_hook_decision, dict):
+            routing_hook_exc = routing_hook_decision.get("exception")
+        if routing_hook_exc is not None:
+            raise routing_hook_exc
+        if isinstance(routing_hook_decision, dict) and routing_hook_decision.get("cutover_refusal"):
+            raise CutoverRoutingRefusal(refusal[1], reason_code=refusal[0])
         raise StrictBudgetRefusal(refusal[1], reason_code=refusal[0])
 
     def mark_dispatched(self, reservation_id: str, *, now: float | None = None) -> None:
