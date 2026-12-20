@@ -926,8 +926,17 @@ def test_settings_probe_server_reports_models_or_the_error(gui):
 
 # --- end to end with the fake server ---------------------------------------------------
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def fake_port():
+    """Fresh fake model server per test.
+
+    The fake server keeps an action cursor in process-global state that only
+    resets on a non-schema request. A schema-only test (e.g. a New-project
+    preview) can therefore leave the cursor advanced for the next GUI test in
+    the same xdist worker, turning its first gather step into ``done`` and
+    suppressing the activity event. Starting a fresh server per test isolates
+    that cursor deterministically.
+    """
     port = _free_port()
     env = dict(os.environ, FAKE_PORT=str(port), FAKE_REPLY=EDIT_REPLY,
                FAKE_READ_FILE="app.py")

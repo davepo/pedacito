@@ -46,6 +46,40 @@ def _isolate_live_probes(monkeypatch, request):
     monkeypatch.setattr(llm_mod.LLMClient, "model_info", lambda self, model=None: None)
 
 
+def _invalidate_incomplete_cli_runtime() -> None:
+    """Drop a lazy ``pedacito.cli`` runtime built from a partial import.
+
+    Importing a handler submodule such as ``pedacito.cli.cmd_campaign`` before
+    the dispatch runtime is loaded can trigger ``_load_runtime`` mid-import:
+    the runtime snapshot then misses names defined later in that module (e.g.
+    ``_cmd_campaign``), poisoning every later dispatch in the same process.
+    Detect such an incomplete snapshot and let the next dispatch rebuild it.
+    """
+    dispatch = sys.modules.get("pedacito.cli.dispatch")
+    if dispatch is None:
+        return
+    runtime = getattr(dispatch, "_RUNTIME", None)
+    if runtime is None:
+        return
+    for module in getattr(dispatch, "_RUNTIME_MODULES", ()) or ():
+        for name in vars(module):
+            if name.startswith("__") and name.endswith("__"):
+                continue
+            if name not in runtime:
+                dispatch._RUNTIME = None
+                dispatch._RUNTIME_DEFAULTS = None
+                dispatch._RUNTIME_MODULES = ()
+                return
+
+
+@pytest.fixture(autouse=True)
+def _isolate_cli_lazy_runtime():
+    """Never let an import-time partial CLI runtime leak across tests."""
+    _invalidate_incomplete_cli_runtime()
+    yield
+    _invalidate_incomplete_cli_runtime()
+
+
 @pytest.fixture(autouse=True)
 def _isolate_gui_active_thread():
     """Never leak an empty-thread GUI State into the next test.
