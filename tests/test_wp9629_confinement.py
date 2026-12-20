@@ -744,6 +744,148 @@ def test_strict_git_init_succeeds_inside_confinement(tmp_path, monkeypatch):
 
 
 @REQUIRES_BWRAP
+def test_real_bwrap_workspace_symlinks_cannot_pull_host_files(tmp_path,
+                                                              workspace):
+    """Regression WP9629-F1: untrusted workspace symlinks (including a fake
+    workspace .venv/bin/python) must never cause external host files to be
+    ro-bind mounted or read, writable or workspace_read_only."""
+    fake_home = tmp_path / "fakehome"
+    (fake_home / ".ssh").mkdir(parents=True)
+    secret = fake_home / ".ssh" / "id_rsa"
+    secret.write_text("HOST_SECRET_SENTINEL", encoding="utf-8")
+    source_ref = tmp_path / "reference" / "canary.txt"
+    source_ref.parent.mkdir()
+    source_ref.write_text("REFERENCE_SECRET", encoding="utf-8")
+
+    venv_bin = workspace / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    ws_python = venv_bin / "python"
+    ws_python.symlink_to(secret)
+    ws_python3 = venv_bin / "python3"
+    ws_python3.symlink_to(secret)
+    evil_argv0 = workspace / "evil-python"
+    evil_argv0.symlink_to(secret)
+    source_link = workspace / "source-link"
+    source_link.symlink_to(source_ref)
+
+    code = """
+import sys
+for p in sys.argv[1:]:
+    try:
+        data = open(p).read()
+        print("LEAK", p, data[:40])
+    except OSError:
+        print("DENIED", p)
+"""
+    targets = [ws_python, ws_python3, evil_argv0, source_link]
+    for read_only in (False, True):
+        res = _run_py(workspace, code, *targets,
+                      workspace_read_only=read_only)
+        assert res.ok, res.output + res.error
+        assert "LEAK" not in res.output
+        assert res.output.count("DENIED") == len(targets)
+        assert "HOST_SECRET_SENTINEL" not in res.output
+        assert "REFERENCE_SECRET" not in res.output
+
+    # Workspace argv[0] symlink to the secret cannot run/mount the host file.
+    for argv0 in (ws_python, evil_argv0):
+        res = confinement.run_confined(
+            [str(argv0), "-c", "print('SHOULD_NOT_RUN')"],
+            root=workspace, timeout=10)
+        assert not res.ok
+        assert "SHOULD_NOT_RUN" not in res.output
+        assert "HOST_SECRET_SENTINEL" not in (res.output + res.error)
+
+
+def test_seatbelt_profile_workspace_read_only_writable_roots_and_guarded(
+        tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    inner = ws / "tests"
+    inner.mkdir()
+    (ws / ".git").mkdir()
+    (ws / ".pedacito").mkdir()
+    (ws / "pedacito.toml").write_text("x = 1\n", encoding="utf-8")
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    outside_ro = tmp_path / "grader"
+    outside_ro.mkdir()
+    private = tmp_path / "private"
+    private.mkdir()
+
+    # workspace_read_only=True excludes workspace from write allows and
+    # explicitly denies writes even if caller passed it in writable_roots.
+    profile_ro = confinement.build_seatbelt_profile(
+        workspace=ws, writable_roots=[ws, extra],
+        read_only_paths=[], private_root=private,
+        runtime_roots=[Path("/usr")], workspace_read_only=True)
+    ws_sp = confinement._seatbelt_canonical(ws)
+    extra_sp = confinement._seatbelt_canonical(extra)
+    private_sp = confinement._seatbelt_canonical(private)
+    assert f'(allow file-read* file-write* (subpath "{ws_sp}"))' not in profile_ro
+    assert f'(allow file-read* file-write* (subpath "{extra_sp}"))' in profile_ro
+    assert f'(allow file-read* file-write* (subpath "{private_sp}"))' in profile_ro
+    assert f'(deny file-write* (subpath "{ws_sp}"))' in profile_ro
+
+    # Respect caller writable_roots exactly (no implicit workspace write).
+    profile_empty = confinement.build_seatbelt_profile(
+        workspace=ws, writable_roots=[], read_only_paths=[],
+        private_root=private, runtime_roots=[Path("/usr")])
+    assert f'(allow file-read* file-write* (subpath "{ws_sp}"))' not in profile_empty
+    assert f'(allow file-read* file-write* (subpath "{private_sp}"))' in profile_empty
+
+    # Inner read-only paths and existing guarded workspace paths get trailing
+    # deny-write rules after the workspace write allow.
+    profile_inner = confinement.build_seatbelt_profile(
+        workspace=ws, writable_roots=[ws, extra],
+        read_only_paths=[inner, outside_ro], private_root=private,
+        runtime_roots=[Path("/usr")])
+    allow_ws_line = f'(allow file-read* file-write* (subpath "{ws_sp}"))'
+    assert allow_ws_line in profile_inner
+    assert f'(allow file-read* (subpath "{confinement._seatbelt_canonical(inner)}"))' in profile_inner
+    for p in (inner, outside_ro, ws / ".git", ws / ".pedacito",
+              ws / "pedacito.toml"):
+        sp = confinement._seatbelt_canonical(Path(os.path.realpath(p)))
+        deny_line = f'(deny file-write* (subpath "{sp}"))'
+        assert deny_line in profile_inner, deny_line
+        assert profile_inner.index(deny_line) > profile_inner.index(
+            allow_ws_line if p != outside_ro else '(deny file-write* (subpath "/"))')
+
+
+def test_fix_import_errors_strict_confinement_failure_does_not_chat(
+        tmp_path, monkeypatch):
+    plan = scaffold.Plan("p", "y", files=[
+        scaffold.PlannedFile("main.py", "")], spec=scaffold.Spec("y"))
+    (tmp_path / "main.py").write_text("x = 1\n", encoding="utf-8")
+    class _Client:
+        def __init__(self):
+            self.calls = 0
+        def chat(self, *a, **k):
+            self.calls += 1
+            return "--- FILE: main.py\n"
+    cfg = Config()
+    setattr(cfg, "strict_confinement", True)
+    idx = types.SimpleNamespace(root=tmp_path)
+    for message in (
+            "(could not run import check: confinement-unavailable: blocked)",
+            "(could not run import check: strict confinement timed out)",
+            "(could not run import check: confinement error: launch failed)"):
+        client = _Client()
+        monkeypatch.setattr(scaffold, "_run_import_check",
+                            lambda *a, _m=message, **k: _m)
+        fixed = scaffold.fix_import_errors(
+            client, cfg, idx, plan, None, verbose=False, rounds=3)
+        assert fixed == 0 and client.calls == 0, message
+
+    # Also through the actual strict _first_import_error -> run_confined path.
+    client = _Client()
+    monkeypatch.setattr(confinement, "run_confined", lambda *a, **k: _blocked())
+    fixed = scaffold.fix_import_errors(
+        client, cfg, idx, plan, None, verbose=False, rounds=3)
+    assert fixed == 0 and client.calls == 0
+
+
+@REQUIRES_BWRAP
 def test_real_bwrap_symlinked_venv_chain_admits_only_narrow_targets(
         tmp_path, workspace):
     """Regression: a venv whose python symlink goes through ~/.local/bin to a

@@ -69,15 +69,6 @@ _CONFINED_ENV_ALLOW = frozenset({
     "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
     "CURL_CA_BUNDLE",
 })
-# Explicit caller-supplied variables that remain useful for grading.
-_ALLOWED_EXPLICIT = frozenset({
-    "PATH", "PYTHONPATH", "PYTHONNOUSERSITE", "PYTHONDONTWRITEBYTECODE",
-    "PEDC_BENCH_PROJECT", "VIRTUAL_ENV", "CONDA_PREFIX",
-    "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
-    "GIT_TERMINAL_PROMPT", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
-    "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
-})
-
 _PROBE_CACHE: dict[tuple[str, str], bool] = {}
 _PROBE_LOCK = threading.Lock()
 
@@ -472,6 +463,32 @@ def _runtime_read_roots() -> list[Path]:
     return roots
 
 
+def _under_roots(path: Path | str, roots) -> bool:
+    """True when the lexical OR resolved path is inside any root variant."""
+    variants: list[Path] = []
+    try:
+        variants.append(Path(os.path.abspath(str(path))))
+    except (OSError, ValueError):
+        variants.append(Path(str(path)))
+    try:
+        variants.append(_real(path))
+    except Exception:
+        pass
+    root_variants: list[Path] = []
+    for r in roots or ():
+        if r is None:
+            continue
+        try:
+            root_variants.append(Path(os.path.abspath(str(r))))
+        except (OSError, ValueError):
+            continue
+        try:
+            root_variants.append(_real(r))
+        except Exception:
+            pass
+    return any(_within(v, rv) for v in variants for rv in root_variants)
+
+
 def _lexical_abs(raw, base: Path) -> Path:
     p = Path(str(raw)).expanduser()
     if not p.is_absolute():
@@ -483,12 +500,13 @@ def _lexical_abs(raw, base: Path) -> Path:
 
 
 def _executable_candidates(target_argv: list[str], cwd: Path,
-                           child_env: dict[str, str],
-                           workspace: Path) -> list[Path]:
-    """Lexical absolute paths of programs the confined command may exec.
+                           child_env: dict[str, str]) -> list[Path]:
+    """Lexical absolute paths of the host-interpreter/argv[0] executables.
 
-    Covers absolute/relative argv[0], PATH-resolved argv[0], the running
-    interpreter, and the project's venv bin dirs (proc.run prepends those).
+    Candidates are later filtered against untrusted workspace/writable roots
+    before any symlink alias or venv root is admitted.  Workspace .venv/bin
+    entries are deliberately NOT scanned here: untrusted workspace symlinks
+    must never pull external host files or directories into the sandbox.
     """
     out: list[Path] = []
 
@@ -505,50 +523,41 @@ def _executable_candidates(target_argv: list[str], cwd: Path,
                 os.altsep and os.altsep in first):
             add(first)
         else:
-            search = []
-            try:
-                search.extend(proc.venv_bin_dirs(workspace))
-            except Exception:
-                pass
             raw_path = child_env.get("PATH", "")
-            search.extend(p for p in raw_path.split(os.pathsep) if p)
-            found = shutil.which(first, path=os.pathsep.join(search)) \
-                if search else shutil.which(first)
+            found = shutil.which(first, path=raw_path) if raw_path \
+                else shutil.which(first)
             add(found)
     try:
         add(sys.executable)
     except Exception:
         pass
-    # Also account for the project's .venv/bin/python if a bare python is
-    # invoked from inside the child shell after proc.run prepends venv dirs.
-    try:
-        for d in proc.venv_bin_dirs(workspace):
-            for name in ("python", "python3", "python.exe"):
-                cand = Path(d) / name
-                if cand.exists() or cand.is_symlink():
-                    add(cand)
-    except Exception:
-        pass
     return out
 
 
-def _venv_roots_for(executables: list[Path], *, forbidden_home: Path | None
-                    ) -> list[Path]:
-    """Python venv prefixes (a dir with pyvenv.cfg) containing executables."""
+def _venv_roots_for(executables: list[Path], *, forbidden_home: Path | None,
+                    untrusted_roots=()) -> list[Path]:
+    """Trusted Python venv prefixes (outside untrusted workspace/writable
+    roots, containing a pyvenv.cfg) containing executables."""
     roots: list[Path] = []
     seen: set[str] = set()
     for exe in executables:
+        if _under_roots(exe, untrusted_roots):
+            continue
         cur = exe.parent
         for _ in range(4):
+            if _under_roots(cur, untrusted_roots):
+                break
             cfg = cur / "pyvenv.cfg"
             try:
-                has_cfg = cfg.is_file()
+                has_cfg = cfg.is_file() and not cfg.is_symlink()
             except OSError:
                 has_cfg = False
             if has_cfg:
                 try:
                     root = _real(cur)
                 except Exception:
+                    break
+                if _under_roots(root, untrusted_roots):
                     break
                 key = os.path.normcase(str(root))
                 if key not in seen and root.exists():
@@ -607,28 +616,42 @@ def _walk_symlinks(path: Path) -> tuple[list[tuple[Path, str]], Path]:
 
 def _exec_mount_args(executables: list[Path], mounted_roots: list[Path]
                      ) -> list[str]:
-    """bwrap args that make symlinked executable chains runnable while
-    admitting only the narrow symlink aliases/final targets outside the
-    mounted runtime/workspace trees."""
+    """bwrap args that make trusted symlinked interpreter/venv chains
+    runnable WITHOUT ever mounting arbitrary external files.
+
+    Only narrow ``--symlink`` aliases are emitted, and only when the final
+    non-symlink target is already inside an admitted mounted root (runtime
+    prefix, trusted venv prefix, workspace, read-only or private tree).
+    Never emits an external ``--ro-bind`` file mount; a chain whose final
+    target is outside admitted roots is left unmounted (fail closed)."""
     compat_aliases = {Path("/bin"), Path("/sbin"), Path("/lib"),
                       Path("/lib64"), Path("/lib32")}
     mounted = [_real(r) for r in mounted_roots if r is not None]
-    # Also treat the lexical mounted destinations as present.
     mounted_lex = [Path(os.path.abspath(str(r))) for r in mounted_roots
                    if r is not None]
     all_mounted = [*mounted, *mounted_lex]
 
     def covered(p: Path) -> bool:
+        """Whether this exact destination path already exists via a mounted
+        root (lexical path only: do NOT follow the symlink's target here)."""
         if p in compat_aliases:
+            return True
+        try:
+            lex = Path(os.path.abspath(str(p)))
+        except (OSError, ValueError):
+            lex = p
+        if any(_within(lex, r) for r in all_mounted):
             return True
         return any(_within(p, r) for r in all_mounted)
 
     link_args: list[str] = []
-    file_args: list[str] = []
     seen_links: set[str] = set()
-    seen_files: set[str] = set()
     for exe in executables:
         links, final = _walk_symlinks(exe)
+        # Ensure the final target is inside an admitted root; otherwise do
+        # not admit any part of this chain.
+        if not covered(final):
+            continue
         for link_path, target in links:
             if covered(link_path):
                 continue
@@ -637,17 +660,7 @@ def _exec_mount_args(executables: list[Path], mounted_roots: list[Path]
                 continue
             seen_links.add(key)
             link_args += ["--symlink", target, str(link_path)]
-        if final.exists() and not covered(final):
-            try:
-                is_file = final.is_file()
-            except OSError:
-                is_file = False
-            if is_file:
-                key = os.path.normcase(str(final))
-                if key not in seen_files:
-                    seen_files.add(key)
-                    file_args += ["--ro-bind", str(final), str(final)]
-    return link_args + file_args
+    return link_args
 
 
 def _validate_writable(path: Path) -> Path:
@@ -809,7 +822,8 @@ def _bwrap_argv(bwrap: str, *, workspace: Path,
                 writable_roots: list[Path], read_only_paths: list[Path],
                 private_root: Path, cwd: Path, argv: list[str],
                 runtime_roots: list[Path],
-                exec_mount_args: list[str] | None = None) -> list[str]:
+                exec_mount_args: list[str] | None = None,
+                workspace_read_only: bool = False) -> list[str]:
     args = [
         bwrap,
         "--die-with-parent",
@@ -831,18 +845,17 @@ def _bwrap_argv(bwrap: str, *, workspace: Path,
     # (narrow: only the symlink chain paths, never their whole parent home).
     args += list(exec_mount_args or ())
     # Writable workspace and explicit writable roots.
-    for p in writable_roots:
+    write_roots = [
+        p for p in writable_roots
+        if not (workspace_read_only and _real(p) == _real(workspace))
+    ]
+    for p in write_roots:
         args += ["--bind", str(p), str(p)]
     # Private HOME/TMP/XDG tree (under /tmp, re-bound after the tmpfs).
     args += ["--bind", str(private_root), str(private_root)]
     # Read-only grader/holdout paths come after writable binds (last wins).
     for p in read_only_paths:
-        if p == workspace or any(_within(p, w) for w in writable_roots):
-            # A read-only path inside a writable root still gets its own
-            # read-only bind so it cannot be mutated.
-            args += ["--ro-bind", str(p), str(p)]
-        else:
-            args += ["--ro-bind", str(p), str(p)]
+        args += ["--ro-bind", str(p), str(p)]
     # Existing guarded workspace state stays read-only; missing paths can be
     # created where the operation explicitly needs them (e.g. git init).
     guarded = (".git", ".pedacito", ".pedacito.toml", "pedacito.toml",
@@ -883,8 +896,14 @@ def build_seatbelt_profile(*, workspace: Path,
                            writable_roots: list[Path],
                            read_only_paths: list[Path],
                            private_root: Path,
-                           runtime_roots: list[Path]) -> str:
-    """Strong Seatbelt profile: explicit read/write allowlists, deny network."""
+                           runtime_roots: list[Path],
+                           workspace_read_only: bool = False) -> str:
+    """Strong Seatbelt profile: explicit read/write allowlists, deny network.
+
+    Write roots are exactly the caller's ``writable_roots`` plus the private
+    tree (never hardcoded workspace); ``workspace_read_only`` removes the
+    workspace from writable roots.  Inner read-only paths and existing guarded
+    workspace paths get trailing write denials (last-match-wins)."""
     lines = [
         "(version 1)",
         "(allow default)",
@@ -894,6 +913,8 @@ def build_seatbelt_profile(*, workspace: Path,
     ]
     read_roots = [*runtime_roots, workspace, *writable_roots,
                   *read_only_paths, private_root]
+    if workspace_read_only:
+        read_roots.append(workspace)
     seen: set[str] = set()
     for p in read_roots:
         sp = _seatbelt_canonical(_real(p))
@@ -901,7 +922,13 @@ def build_seatbelt_profile(*, workspace: Path,
             continue
         seen.add(sp)
         lines.append(f"(allow file-read* (subpath {_seatbelt_quote(sp)}))")
-    write_roots = [workspace, *writable_roots, private_root]
+    write_roots = [*writable_roots, private_root]
+    if workspace_read_only:
+        try:
+            ws_real = _real(workspace)
+            write_roots = [p for p in write_roots if _real(p) != ws_real]
+        except Exception:
+            pass
     wseen: set[str] = set()
     for p in write_roots:
         sp = _seatbelt_canonical(_real(p))
@@ -915,15 +942,34 @@ def build_seatbelt_profile(*, workspace: Path,
         '(allow file-read* file-write* (literal "/dev/null") '
         '(literal "/dev/zero") (literal "/dev/urandom") '
         '(literal "/dev/random"))')
+    # Trailing write denials for read-only paths and guarded workspace state
+    # inside a writable workspace/writable root (last matching rule wins).
+    deny_writes: list[Path] = [*read_only_paths]
+    if workspace_read_only:
+        deny_writes.insert(0, workspace)
+    for name in (".git", ".pedacito", ".pedacito.toml", "pedacito.toml",
+                 ".pedacitoignore"):
+        g = workspace / name
+        try:
+            if g.exists() or g.is_symlink():
+                deny_writes.append(g)
+        except OSError:
+            continue
+    dseen: set[str] = set()
+    for p in deny_writes:
+        if p is None:
+            continue
+        try:
+            sp = _seatbelt_canonical(_real(p))
+        except Exception:
+            continue
+        if sp in dseen:
+            continue
+        dseen.add(sp)
+        lines.append(
+            f"(deny file-write* (subpath {_seatbelt_quote(sp)}))")
     lines.append("(deny network*)")
     return "\n".join(lines)
-
-
-def _read_only_parent(path: Path) -> Path:
-    p = _real(path)
-    if p.is_dir():
-        return p
-    return p.parent
 
 
 def run_confined(
@@ -1054,9 +1100,16 @@ def run_confined(
             _home = _real(Path.home())
         except Exception:
             _home = None
+        _untrusted_roots = [workspace, *rw_paths]
         _executables = _executable_candidates(
-            target_argv, cwd_path, child_env, workspace)
-        for _vroot in _venv_roots_for(_executables, forbidden_home=_home):
+            target_argv, cwd_path, child_env)
+        _trusted_executables = [
+            p for p in _executables
+            if not _under_roots(p, _untrusted_roots)
+        ]
+        for _vroot in _venv_roots_for(
+                _trusted_executables, forbidden_home=_home,
+                untrusted_roots=_untrusted_roots):
             if not any(_within(_vroot, r) for r in runtime_roots):
                 runtime_roots.append(_vroot)
         _mounted_for_exec = [
@@ -1065,48 +1118,23 @@ def run_confined(
             *ro_paths,
             private_root,
         ]
-        _exec_mounts = _exec_mount_args(_executables, _mounted_for_exec)
+        _exec_mounts = _exec_mount_args(
+            _trusted_executables, _mounted_for_exec)
         if caps.backend == "bwrap":
             bwrap = shutil.which("bwrap")
             if not bwrap:
                 return ConfinedResult(
                     status="blocked", stopped="blocked",
                     error="confinement-unavailable: bwrap disappeared")
-            # Only mount writable workspace when not read-only.
-            mounted_writable = list(rw_paths)
             wrapped = _bwrap_argv(
                 bwrap, workspace=workspace,
-                writable_roots=mounted_writable,
+                writable_roots=rw_paths,
                 read_only_paths=ro_paths,
                 private_root=private_root,
                 cwd=cwd_path, argv=target_argv,
                 runtime_roots=runtime_roots,
-                exec_mount_args=_exec_mounts)
-            # If workspace is read-only, remove its writable bind by using a
-            # dedicated wrapper build (handled below).
-            if workspace_read_only:
-                wrapped = [
-                    bwrap, "--die-with-parent", "--new-session",
-                    "--unshare-pid", "--unshare-net", "--unshare-ipc",
-                    "--unshare-uts", "--cap-drop", "ALL",
-                    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
-                    *_bwrap_compat_aliases(),
-                ]
-                for p in runtime_roots:
-                    wrapped += ["--ro-bind", str(p), str(p)]
-                wrapped += list(_exec_mounts)
-                for p in rw_paths:
-                    wrapped += ["--bind", str(p), str(p)]
-                wrapped += ["--bind", str(private_root), str(private_root)]
-                for p in ro_paths:
-                    wrapped += ["--ro-bind", str(p), str(p)]
-                for name in (".git", ".pedacito", ".pedacito.toml",
-                             "pedacito.toml", ".pedacitoignore"):
-                    g = workspace / name
-                    if g.exists() or g.is_symlink():
-                        wrapped += ["--ro-bind", str(g), str(g)]
-                wrapped += ["--remount-ro", "/", "--remount-ro", "/tmp"]
-                wrapped += ["--chdir", str(cwd_path), "--", *target_argv]
+                exec_mount_args=_exec_mounts,
+                workspace_read_only=workspace_read_only)
         elif caps.backend == "seatbelt":
             exe = shutil.which("sandbox-exec")
             if not exe:
@@ -1117,7 +1145,8 @@ def run_confined(
             profile = build_seatbelt_profile(
                 workspace=workspace, writable_roots=rw_paths,
                 read_only_paths=ro_paths, private_root=private_root,
-                runtime_roots=runtime_roots)
+                runtime_roots=runtime_roots,
+                workspace_read_only=workspace_read_only)
             wrapped = [exe, "-p", profile, "--", *target_argv]
         else:
             return ConfinedResult(
@@ -1183,11 +1212,17 @@ def run_confined(
 
 def confinement_blocked_output(output: str) -> bool:
     """True when an output string carries an explicit strict-confinement
-    refusal/block (for callers deciding not to pass or repair)."""
+    refusal/block/timeout/cancelled/unreaped/error (callers stop/repair-fail)."""
     low = (output or "").lower()
     return ("confinement-unavailable" in low
             or "confinement blocked" in low
-            or "strict confinement" in low and "blocked" in low)
+            or "confinement timeout" in low
+            or "confinement timed out" in low
+            or "confinement cancelled" in low
+            or "confinement unreaped" in low
+            or "confinement error" in low
+            or "strict confinement timed out" in low
+            or ("strict confinement" in low and "blocked" in low))
 
 
 __all__ = [

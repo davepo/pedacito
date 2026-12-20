@@ -3141,12 +3141,20 @@ def fix_import_errors(client, cfg, idx: Index, plan: Plan, backup_dir,
     """Repair import errors left by the per-file build: each round imports the
     project and, on failure, sends the model the error plus every .py file.
     Returns the number of fix blocks applied."""
+    from . import confinement as _confinement
     from .agent import ANSWER_SYSTEM
 
     fixed = 0
     for _ in range(rounds):
         err = _run_import_check(idx.root, plan, cfg)
         if err is None:
+            break
+        if _confinement.is_strict_context(cfg) and (
+                _confinement.confinement_blocked_output(err)
+                or "strict confinement timed out" in (err or "").lower()
+                or "confinement timeout" in (err or "").lower()):
+            # Confinement refusal/stop/timeout is an infrastructure boundary
+            # failure, not a code error to ask the model to repair.
             break
         files = {}
         for f in plan.files:
