@@ -55,7 +55,7 @@ import math
 import statistics
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -649,6 +649,7 @@ class Route:
     rate_limit_tpm: float | None = None
     capability_fields: tuple[str, ...] = ()
     capability_stale: tuple[str, ...] = ()
+    card_price_fields: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.local is None:
@@ -1183,12 +1184,25 @@ def resolve_route(
                    else PolicyConstraints())
     now = float(time.time() if now is None else now)
 
+    def _validated_prices(route: Route) -> Route:
+        # Configured prices remain authoritative. A cached card quote must
+        # still have live evidence at selection time, including under a cap.
+        if not route.card_price_fields:
+            return route
+        card = store.card_for(route.endpoint, route.model) if store else None
+        stale = _card_stale_reasons(route, card)
+        prices = {key: card.value(key) if card and not stale else None
+                  for key in route.card_price_fields}
+        return replace(route, capability_stale=stale, **prices)
+
     cand: list[Route] = []
     seen: set[str] = set()
     for r in routes or ():
         if isinstance(r, Route) and r.key not in seen:
             seen.add(r.key)
-            cand.append(r)
+            cand.append(_validated_prices(r))
+    if current is not None:
+        current = _validated_prices(current)
     eligibility: dict[str, tuple[str, ...]] = {}
     for r in cand:
         eligibility[r.key] = _route_eligibility(
@@ -1208,17 +1222,18 @@ def resolve_route(
     def _elig_for(route: Route | None) -> tuple[str, ...]:
         if route is None:
             return ()
-        got = eligibility.get(route.key)
-        if got is not None:
-            return got
-        return _route_eligibility(route, constraints=constraints,
-                                  expected_input_tokens=expected_input_tokens,
-                                  expected_output_tokens=expected_output_tokens)
+        # A pin/rule/override may be a different snapshot of the same key.
+        # Both that snapshot and the candidate must pass the hard constraints.
+        own = _route_eligibility(route, constraints=constraints,
+                                 expected_input_tokens=expected_input_tokens,
+                                 expected_output_tokens=expected_output_tokens)
+        return tuple(dict.fromkeys(eligibility.get(route.key, ()) + own))
 
     # -- manual override: wins over mode ranking, never over constraints ----
     if override_route is not None:
         if not isinstance(override_route, Route):
             raise ModelPolicyError("override_route must be a Route")
+        override_route = _validated_prices(override_route)
         reasons = _elig_for(override_route)
         if reasons:
             return _deny(
@@ -1227,10 +1242,14 @@ def resolve_route(
                              "(local-only, grants, privacy, spend ceiling, "
                              "deadline) are never overridden by a mode or a "
                              "manual choice"))
-        return RouteDecision(
-            mode=mode, route=override_route, allowed=True,
-            reasons=("manual_override",),
-            explanation="manual override applied; hard invariants still enforced")
+        if mode != "hybrid" or override_route.local:
+            return RouteDecision(
+                mode=mode, route=override_route, allowed=True,
+                reasons=("manual_override",),
+                explanation="manual override applied; hard invariants still enforced")
+        # The operator selected a hosted candidate, but must still pass
+        # the same scoped consent and preview as every other hybrid hop.
+        eligible = [override_route]
 
     # -- Fixed model ---------------------------------------------------------
     if mode == "fixed_model":
@@ -1238,7 +1257,7 @@ def resolve_route(
             return _deny(None, ("fixed_model_requires_pin",),
                          explanation=("fixed-model mode requires an explicit "
                                       "model+endpoint pin"))
-        target = pinned.route
+        target = _validated_prices(pinned.route)
         reasons = _elig_for(target)
         hints = _fixed_optimization_hints(pinned, store, task_type)
         if reasons:
@@ -1295,7 +1314,8 @@ def resolve_route(
                          explanation="consent is scoped to another provider")
         return RouteDecision(
             mode=mode, route=target, allowed=True,
-            reasons=("hybrid_consent_active",), needs_consent=True,
+            reasons=(("manual_override", "hybrid_consent_active") if override_route
+                     else ("hybrid_consent_active",)), needs_consent=True,
             preview_required=True,
             explanation=("hosted hop allowed only after a preview of the "
                          "exact context, route and maximum cost; never silent"))
@@ -1341,12 +1361,12 @@ def resolve_route(
             return RouteDecision(
                 mode=mode, route=current, allowed=True, reasons=(label,),
                 explanation="matched rule keeps the current stage")
-        target = winner.route
+        target = _validated_prices(winner.route)
         if target.key not in eligibility:
             return _deny(None, ("rule_target_not_in_routes", label),
                          explanation=("rule targets a route outside the "
                                       "authorized candidate set"))
-        reasons = eligibility[target.key]
+        reasons = _elig_for(target)
         if reasons:
             return _deny(None, reasons + (label,),
                          explanation=("rule matched but hard invariants "
@@ -1926,14 +1946,13 @@ def route_for_profile(cfg: Any, name: str, body: Mapping[str, Any] | None,
     if card is not None and not stale:
         known_fields = tuple(n for n in CARD_FIELD_NAMES if card.known(n))
         # Card prices fill only UNKNOWN route prices; documented config wins.
-        if route.price_input_per_mtok is None:
-            pin = card.value("price_input_per_mtok")
-            if pin is not None:
-                route = Route(**{**route.__dict__, "price_input_per_mtok": pin})
-        if route.price_output_per_mtok is None:
-            pout = card.value("price_output_per_mtok")
-            if pout is not None:
-                route = Route(**{**route.__dict__, "price_output_per_mtok": pout})
+        prices = {key: card.value(key) for key in PRICE_FIELDS
+                  if getattr(route, key) is None and card.known(key)}
+        if prices:
+            route = replace(route, card_price_fields=tuple(prices),
+                            price_version=route.price_version or card.price_version,
+                            model_version=route.model_version or card.model_version,
+                            **prices)
         lat = card.value("latency_p95_s")
         rpm = card.value("rate_limit_rpm")
         tpm = card.value("rate_limit_tpm")
@@ -2249,7 +2268,7 @@ def apply_route_to_cfg(cfg: Any, route: Route, *, selected_profile: str = "",
                          != str(getattr(cfg, "base_url", "") or "").rstrip("/"))
     if selected_profile or endpoint_switched:
         for key in ("api_key", "api_key_env", "api_key_keyring",
-                    "credential_id"):
+                    "api_key_ref", "credential_id"):
             try:
                 setattr(new, key, "")
             except Exception:
@@ -2263,7 +2282,7 @@ def apply_route_to_cfg(cfg: Any, route: Route, *, selected_profile: str = "",
         body = cfg.profiles.get(selected_profile) or {}
         if isinstance(body, Mapping):
             for key in ("api_key", "api_key_env", "api_key_keyring",
-                        "credential_id"):
+                        "api_key_ref", "credential_id"):
                 if key in body:
                     setattr(new, key, body[key])
     return new

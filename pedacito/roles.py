@@ -211,6 +211,12 @@ def _validated_client_cache(cfg, cache_attr: str) -> dict:
     return cache
 
 
+def _clear_inherited_credentials(cfg):
+    for key in ("api_key", "api_key_env", "api_key_keyring", "api_key_ref", "credential_id"):
+        setattr(cfg, key, "")
+        cfg.sources.pop(key, None)
+
+
 def derive_config(cfg, profile: str, *, _policy_res=None):
     """A copy of `cfg` with profile `profile`'s settings (and tier preset)
     applied on top; None when the profile does not exist."""
@@ -252,6 +258,11 @@ def derive_config(cfg, profile: str, *, _policy_res=None):
     new.sampler = dict(cfg.sampler or {})
     new.sources = dict(cfg.sources or {})
     merged, tier = config_mod._apply_preset(profile, body, "role")
+    if (profile != getattr(cfg, "active_profile", "")
+            or str(merged.get("base_url", cfg.base_url)).rstrip("/")
+            != str(cfg.base_url).rstrip("/")):
+        # A role inherits tuning, never another profile's credentials.
+        _clear_inherited_credentials(new)
     for key, value in merged.items():
         if key not in config_mod._FIELDS and key not in config_mod.PROFILE_EXTRA_FIELDS:
             continue
@@ -454,6 +465,8 @@ def resolve_model_config(cfg, provider: str, model: str):
             new.sampler = dict(cfg.sampler or {})
             new.sources = dict(cfg.sources or {})
             new.base_url = provider
+            if provider.rstrip("/") != str(cfg.base_url).rstrip("/"):
+                _clear_inherited_credentials(new)
     if new is None:
         new = copy.copy(cfg)
         new.sampler = dict(cfg.sampler or {})

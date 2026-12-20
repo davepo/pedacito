@@ -5,7 +5,7 @@ import time
 
 from ..diagnostics import _close, _hosted_sampling, _omit_hosted_temp
 from ..errors import LLMError, _Transient
-from ..routing import _api_key, _is_local_server
+from ..routing import _is_local_server
 from ..tokens import estimate_messages
 from .http import _classify_error
 
@@ -135,7 +135,7 @@ class _OpenAIResponsesTransportMixin:
         if service_tier:
             payload["service_tier"] = service_tier
         headers = transport_openai.build_headers(
-            _api_key(self.cfg), idempotency_key=self.idempotency_key())
+            self._bound_api_key, idempotency_key=self.idempotency_key())
         url = transport_openai.responses_endpoint(self.cfg.base_url)
 
         # WP-9208: reserve AFTER complete payload rendering.

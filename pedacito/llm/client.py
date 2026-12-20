@@ -22,6 +22,7 @@ Only dependency is ``requests``.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import random
@@ -32,6 +33,7 @@ import uuid
 from urllib.parse import urlparse
 
 from . import cooldowns as _cooldowns
+from .transports.base import request_scope
 
 from .errors import (
     BudgetExceeded,
@@ -214,6 +216,29 @@ class _ThreadLocalSession:
                 pass
 
 
+class _RouteField:
+    """Session default outside a call; private snapshot during dispatch."""
+
+    def __set_name__(self, owner, name):
+        self.name = name
+
+    def _state(self, client):
+        local = getattr(client, "_request_local", None)
+        binding = getattr(local, "binding", None)
+        return binding if binding is not None else vars(client)
+
+    def __get__(self, client, owner=None):
+        if client is None:
+            return self
+        try:
+            return self._state(client)[self.name]
+        except KeyError:
+            raise AttributeError(self.name) from None
+
+    def __set__(self, client, value):
+        self._state(client)[self.name] = value
+
+
 class LLMClient(
     _HttpTransportMixin,
     _BaseTransportMixin,
@@ -231,7 +256,33 @@ class LLMClient(
     differs per server, so they have no first-class config field.
     """
 
+    cfg = _RouteField()
+    _bound_cfg = _RouteField()
+    _bound_key = _RouteField()
+    _bound_api_key = _RouteField()
+    url = _RouteField()
+    headers = _RouteField()
+    _wire_model = _RouteField()
+    _prov = _RouteField()
+    _caps = _RouteField()
+    cli_effort = _RouteField()
+    inline_effort = _RouteField()
+    context_manager = _RouteField()
+    local_moe = _RouteField()
+    max_concurrency = _RouteField()
+    _policy_rev = _RouteField()
+    _policy_sig = _RouteField()
+    _policy_parent_rev = _RouteField()
+    _policy_parent_sig = _RouteField()
+    _policy_source_cfg = _RouteField()
+    _policy_parent_cfg = _RouteField()
+    _policy_profile_ref = _RouteField()
+    last_cost_route = _RouteField()
+    last_policy_resolution = _RouteField()
+
     def __init__(self, cfg):
+        self._request_local = threading.local()
+        self._binding_lock = threading.RLock()
         # WP-9618: apply the configured model policy before the client captures
         # its endpoint/model/headers. A denial blocks construction (well before
         # any request); fixed pins/overrides select the exact route, and the
@@ -533,7 +584,7 @@ class LLMClient(
         return _mp.policy_signature(cfg)
 
     @staticmethod
-    def _cfg_binding_key(cfg) -> tuple:
+    def _cfg_binding_key(cfg, key) -> tuple:
         """Key identifying the client's bound endpoint, model, credentials and
         local/hosted posture so cross-endpoint switches always trigger rebind."""
         return (
@@ -541,7 +592,7 @@ class LLMClient(
             str(getattr(cfg, "model", "") or ""),
             str(getattr(cfg, "active_profile", "") or ""),
             str(getattr(cfg, "provider", "") or ""),
-            str(_api_key(cfg) or ""),
+            str(key or ""),
             bool(getattr(cfg, "_hosted_server", False)),
             str(getattr(cfg, "active_tier", "") or ""),
         )
@@ -572,26 +623,26 @@ class LLMClient(
                 sel_prof != cur_prof or route_differs):
             from .. import roles as _roles
             derived = _roles.derive_config(cfg, sel_prof, _policy_res=policy_res)
-            if derived is not None:
-                cfg = derived
+            if derived is None:
+                raise _mp.ModelPolicyError(f"unknown target profile {sel_prof!r}")
+            cfg = derived
         if route is not None and (
                 route.model != str(getattr(cfg, "model", "") or "")
                 or str(route.endpoint).rstrip("/")
                 != str(getattr(cfg, "base_url", "") or "").rstrip("/")):
             cfg = _mp.apply_route_to_cfg(
                 cfg, route, selected_profile=sel_prof)
-            try:
-                from .. import roles as _roles
-                _roles._refresh_hosted_flags(cfg)
-            except Exception:
-                pass
+            from .. import roles as _roles
+            _roles._refresh_hosted_flags(cfg)
         return cfg
 
     def _rebind_cfg(self, cfg) -> None:
         """Bind endpoint URL, headers (including Anthropic auth), wire model,
         provider/context manager, and local_moe/concurrency state to ``cfg``."""
+        key = _api_key(cfg)
         self.cfg = cfg
         self._bound_cfg = cfg
+        self._prov = self._caps = None
         self.cli_effort = str(getattr(cfg, "_cli_effort", "") or "")
         clean_model, inline_effort = parse_model_effort(
             str(getattr(cfg, "model", "") or ""))
@@ -622,7 +673,8 @@ class LLMClient(
         self.max_concurrency = int(getattr(cfg, "max_concurrency", 0) or 0)
         base_url = str(getattr(cfg, "base_url", "") or "")
         self.url = base_url.rstrip("/") + "/chat/completions"
-        key = _api_key(cfg)
+        self._bound_api_key = key
+        self._bound_key = self._cfg_binding_key(cfg, key)
         self.headers = {"Content-Type": "application/json"}
         # Local servers need no credential. Sending `Bearer ` with an empty
         # key is rejected by some proxies, so omit the header entirely.
@@ -636,7 +688,7 @@ class LLMClient(
             self.headers["x-api-key"] = key
             self.headers["anthropic-version"] = "2023-06-01"
         role_info = getattr(self, "active_model_role", None)
-        if isinstance(role_info, dict):
+        if isinstance(role_info, dict) and getattr(self._request_local, "binding", None) is None:
             role_info["profile"] = str(getattr(cfg, "active_profile", "") or "")
             role_info["model"] = str(getattr(cfg, "model", "") or "")
 
@@ -685,6 +737,14 @@ class LLMClient(
         rebind endpoint/headers/wire model/provider/context/local_moe state
         (a denial raises and leaves the client stale so later attempts block).
         """
+        # An explicit GUI refresh publishes a new session default. Never
+        # snapshot it halfway through updating url, provider and credentials.
+        if getattr(self._request_local, "binding", None) is None:
+            with self._binding_lock:
+                return self._refresh_binding()
+        return self._refresh_binding()
+
+    def _refresh_binding(self) -> bool:
         self._sync_external_cfg_replacement()
         src = getattr(self, "_policy_source_cfg", None)
         parent = getattr(self, "_policy_parent_cfg", None)
@@ -720,10 +780,11 @@ class LLMClient(
         policy_res = _mp.resolve_cfg_route(base, profile_ref=prof_ref)
         if policy_res.configured:
             cfg = self._cfg_for_policy_resolution(base, policy_res)
-        elif parent_changed and prof_ref and prof_ref in (
-                getattr(base, "profiles", None) or {}):
+        elif parent_changed and prof_ref:
             from .. import roles as _roles
-            cfg = _roles.derive_config(base, prof_ref) or base
+            cfg = _roles.derive_config(base, prof_ref)
+            if cfg is None:
+                raise _mp.ModelPolicyError(f"unknown role profile {prof_ref!r}")
         else:
             cfg = base
         self._rebind_cfg(cfg)
@@ -753,22 +814,17 @@ class LLMClient(
         flags BEFORE dispatch so a target model is never sent to the old
         endpoint with the old API key.
         """
-        try:
-            from .. import model_policy as mp
-        except Exception:
-            return None
+        from .. import model_policy as mp
         # WP-9618 Repair 1 & 2: pick up in-place policy updates (GUI settings
         # or source/parent mutations) BEFORE the attempt so a stale client
         # never dispatches an old endpoint/model; a denial raises and blocks.
         self.refresh_policy()
         base_cfg, prof_ref = self._policy_base_cfg()
         if not mp.cfg_policy_mode(base_cfg):
+            if self._cfg_binding_key(self.cfg, _api_key(self.cfg)) != self._bound_key:
+                self._rebind_cfg(self.cfg)
             return None
-        spent = 0.0
-        try:
-            spent = float(self.stats.get("cost", 0.0) or 0.0)
-        except Exception:
-            spent = 0.0
+        spent = float(self.stats.get("cost", 0.0) or 0.0)
         res = mp.resolve_cfg_route(
             base_cfg, role=self._cost_role(),
             profile_ref=prof_ref,
@@ -780,10 +836,56 @@ class LLMClient(
             raise mp.ModelPolicyError(
                 f"model policy denied dispatch: {reasons}")
         target_cfg = self._cfg_for_policy_resolution(base_cfg, res)
-        if self._cfg_binding_key(target_cfg) != self._cfg_binding_key(self.cfg):
+        if self._cfg_binding_key(target_cfg, _api_key(target_cfg)) != self._bound_key:
             self._rebind_cfg(target_cfg)
         self.last_policy_resolution = res
         return res
+
+    def _bind_request(self, prompt_tokens, max_tokens):
+        """Freeze the selected transport config before constructing a payload."""
+        from .. import model_policy as mp
+        self._sync_external_cfg_replacement()
+        base, profile = self._policy_base_cfg()
+        signature = self._policy_signature(base)
+        res = self._enforce_model_policy(
+            expected_input_tokens=prompt_tokens, expected_output_tokens=max_tokens)
+        if signature != self._policy_signature(base):
+            raise mp.ModelPolicyError("model policy changed during request binding")
+        self.cfg = self._bound_cfg = copy.copy(self.cfg)
+        self.headers = dict(self.headers)
+        self._request_local.binding["dispatch"] = (
+            base, profile, signature, self._bound_key, prompt_tokens, max_tokens, res)
+        return res
+
+    def _validate_dispatch(self, payload):
+        """Reauthorize the original payload; never retarget a replay."""
+        from .. import model_policy as mp
+        binding = getattr(self._request_local, "binding", None)
+        if not binding or "dispatch" not in binding:
+            if mp.cfg_policy_mode(self._policy_base_cfg()[0]):
+                raise mp.ModelPolicyError("missing request policy binding")
+            return
+        base, profile, signature, key, prompt, output, previous = binding["dispatch"]
+        if signature != self._policy_signature(base):
+            raise mp.ModelPolicyError("model policy changed before dispatch")
+        target = self.cfg
+        if previous is not None:
+            # Some adapters raise the wire limit to fit a thinking budget.
+            wire_output = (payload.get("max_output_tokens")
+                           or payload.get("max_completion_tokens")
+                           or payload.get("max_tokens")
+                           or (payload.get("generationConfig") or {}).get("maxOutputTokens"))
+            if wire_output:
+                output = int(wire_output)
+            current = mp.resolve_cfg_route(
+                base, role=self._cost_role(), profile_ref=profile,
+                expected_input_tokens=prompt, expected_output_tokens=output,
+                spent_usd=float(self.stats.get("cost", 0.0) or 0.0))
+            target = self._cfg_for_policy_resolution(base, current)
+            if current.route != previous.route:
+                raise mp.ModelPolicyError("model policy route changed before dispatch")
+        if key != self._cfg_binding_key(target, _api_key(target)) or key != self._bound_key:
+            raise mp.ModelPolicyError("request credentials or endpoint changed before dispatch")
 
     def _routed_wire_model(self, cost_decision) -> str:
         """The model to send for THIS request without changing session identity.
@@ -954,6 +1056,7 @@ class LLMClient(
             chars_per_token=float(self.chars_per_token or 0.0),
         )
 
+    @request_scope
     def complete_once(self, messages: list[dict], max_tokens: int,
                       *, schema: dict | None = None, stream: bool = False,
                       disable_thinking: bool | None = None,
@@ -2057,6 +2160,7 @@ class LLMClient(
         mgr.verify_url(self.cfg.base_url, cfg=self.cfg)
         return last_res
 
+    @request_scope
     def _execute_with_retry(self, fn, *args, **kwargs):
         """Run ``fn(*args, **kwargs)`` (one request attempt) under the SINGLE
         call-level retry pipeline shared by ``chat()`` and ``chat_turn()``:

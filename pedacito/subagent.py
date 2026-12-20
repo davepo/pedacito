@@ -684,6 +684,9 @@ def _child_context(
                 from .llm import LLMClient
                 verifier_client = LLMClient(derived)
             else:
+                from . import model_policy as mp
+                if mp.cfg_policy_mode(cfg):
+                    raise mp.ModelPolicyError(f"unknown subagent profile {profile!r}")
                 verifier_client = roles.client_for(cfg, "verifier", client)
         else:
             verifier_client = roles.client_for(cfg, "verifier", client)
@@ -863,6 +866,9 @@ def _spec_target(parent_ctx: session_ctx.SessionContext,
                     f"{reasons}")
         if profile:
             derived = roles.derive_config(cfg, profile, _policy_res=policy_res)
+            if derived is None and policy_res is not None:
+                raise mp.ModelPolicyError(
+                    f"unknown subagent profile {profile!r}")
             if derived is not None:
                 child_cfg = derived
                 if policy_res is not None and policy_res.selected_profile:

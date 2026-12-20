@@ -31,6 +31,7 @@ from ..diagnostics import (
     thinking_suffix_for,
 )
 from ..errors import LLMError, RunCancelledError
+from .base import request_scope
 from .http import _classify_error
 from ..routing import _is_local_server, _native_transport, cost_route, requests
 from ..streaming import (
@@ -60,6 +61,7 @@ class _OpenAICompatMixin:
     """The buffered/streamed ``/v1/chat/completions`` request path, the
     structured-output ladder, acceleration keys and cache markers."""
 
+    @request_scope
     def _chat_once(self, messages: list[dict], max_tokens: int,
                    schema: dict | None = None, stream: bool = False,
                    disable_thinking: bool | None = None,
@@ -100,56 +102,33 @@ class _OpenAICompatMixin:
             prompt_inspect.note_request(messages, schema)
         except Exception:
             pass
-        # Hosted cost routing (WP-8006): compact before a context price cliff,
-        # then let the cache-first ladder choose effort/tier/thinking. Any
-        # failure falls back to the existing behavior unchanged.
-        cost_decision = None
+        # Estimation, compaction and credential selection are part of the
+        # dispatch decision. Failure must never send on the previous route.
         from ... import model_policy as _mp
-        try:
+        prompt_est = estimate_messages(messages, self.estimate_tokens)
+        cliff_result = self.context_manager.maybe_context_cliff_compact(
+            messages, prompt_est)
+        if cliff_result is not None and cliff_result.compacted:
             prompt_est = estimate_messages(messages, self.estimate_tokens)
-            cliff_result = self.context_manager.maybe_context_cliff_compact(
-                messages, prompt_est)
-            if cliff_result is not None and cliff_result.compacted:
-                prompt_est = estimate_messages(messages, self.estimate_tokens)
-            # WP-9618 Repair 2: enforce + rebind policy WITH real prompt_est
-            # and cumulative spent_usd BEFORE cost_route and BEFORE transport
-            # / payload construction, so cross-endpoint request-time switches
-            # rebind URL/headers/wire model/provider/context/local flags and
-            # never send a target model to the old endpoint with the old key.
-            policy_res = self._enforce_model_policy(
-                expected_input_tokens=prompt_est or None)
-            cost_kw = {
-                "role": self._cost_role(),
-                "background": bool(getattr(self.cfg, "_background_task", False)),
-                "prompt_tokens": prompt_est,
-                "is_reasoning_turn": not bool(
-                    getattr(self.cfg, "disable_thinking", False)),
-                "cache_status": self.cache_ttl_status(),
-                "spent_usd": float(getattr(self, "stats", {}).get("cost", 0.0)
-                                   or 0.0),
-            }
-            if policy_res is not None:
-                cost_kw["policy_res"] = policy_res
-            cost_decision = cost_route(self.cfg, **cost_kw)
-            self.last_cost_route = cost_decision
-            if cost_decision.disable_thinking is not None \
-                    and disable_thinking is None:
-                disable_thinking = cost_decision.disable_thinking
-            if cost_decision is not None and cost_decision.policy_route \
-                    and "|" in cost_decision.policy_route:
-                routed_ep = cost_decision.policy_route.partition("|")[0].rstrip("/")
-                bound_ep = str(getattr(self.cfg, "base_url", "") or "").rstrip("/")
-                if routed_ep and bound_ep and routed_ep != bound_ep:
-                    raise _mp.ModelPolicyError(
-                        f"model policy route endpoint {routed_ep!r} does not "
-                        f"match bound client endpoint {bound_ep!r}")
-        except _mp.ModelPolicyError:
-            # WP-9618 Repair 1 & 2: a policy denial is a dispatch decision, not
-            # a routing hiccup -- it must reach the caller and stop the request
-            # BEFORE any HTTP dispatch, never fall back to an unrouted call.
-            raise
-        except Exception:
-            cost_decision = None
+        policy_res = self._bind_request(prompt_est or None, max_tokens)
+        cost_decision = cost_route(
+            self.cfg, role=self._cost_role(),
+            background=bool(getattr(self.cfg, "_background_task", False)),
+            prompt_tokens=prompt_est, expected_output_tokens=max_tokens,
+            is_reasoning_turn=not bool(getattr(self.cfg, "disable_thinking", False)),
+            cache_status=self.cache_ttl_status(),
+            spent_usd=float(self.stats.get("cost", 0.0) or 0.0),
+            policy_res=policy_res)
+        self.last_cost_route = cost_decision
+        if cost_decision.disable_thinking is not None and disable_thinking is None:
+            disable_thinking = cost_decision.disable_thinking
+        if cost_decision.policy_route and "|" in cost_decision.policy_route:
+            routed_ep = cost_decision.policy_route.partition("|")[0].rstrip("/")
+            bound_ep = str(getattr(self.cfg, "base_url", "") or "").rstrip("/")
+            if routed_ep and bound_ep and routed_ep != bound_ep:
+                raise _mp.ModelPolicyError(
+                    f"model policy route endpoint {routed_ep!r} does not "
+                    f"match bound client endpoint {bound_ep!r}")
         # Native provider transports: OpenAI /v1/responses, Anthropic
         # /v1/messages, and Google Gemini /v1beta generateContent. The outbound
         # secret guard, replay digest, telemetry and cost accounting still run

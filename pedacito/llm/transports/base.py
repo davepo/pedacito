@@ -4,11 +4,36 @@ from __future__ import annotations
 import json
 import sys
 import time
+from functools import wraps
 
 from ..diagnostics import _close
 from ..errors import LLMError, RunCancelledError, _Transient
 from ..streaming import _STREAM_LIVE_BUFFER
 from ..tokens import CHARS_PER_TOKEN, _content_plain_text
+
+
+def request_scope(fn):
+    """Keep route changes private to this call, including reentrant calls."""
+    @wraps(fn)
+    def scoped(self, *args, **kwargs):
+        local = self._request_local
+        outer = getattr(local, "binding", None)
+        if outer is None:
+            with self._binding_lock:
+                local.binding = vars(self).copy()
+        else:
+            local.binding = outer.copy()
+            local.binding.pop("dispatch", None)
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            # Preserve reporting and retry cadence, never publish credentials
+            # or a prompt-dependent route back to the session.
+            finished = local.binding
+            local.binding = outer
+            self.last_cost_route = finished.get("last_cost_route")
+            self.last_policy_resolution = finished.get("last_policy_resolution")
+    return scoped
 
 
 def _normalize_tool_args(args) -> str:

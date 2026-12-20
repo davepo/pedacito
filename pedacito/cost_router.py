@@ -278,6 +278,7 @@ def select_cost_route(
     role: str = "worker",
     background: bool = False,
     prompt_tokens: int = 0,
+    expected_output_tokens: int | None = None,
     is_reasoning_turn: bool = True,
     cache_status: CacheTTLStatus | None = None,
     now_utc: datetime | None = None,
@@ -328,7 +329,7 @@ def select_cost_route(
                 policy_res = mp.resolve_cfg_route(
                     cfg, role=role,
                     expected_input_tokens=prompt_tokens or None,
-                    expected_output_tokens=None,
+                    expected_output_tokens=expected_output_tokens,
                     endpoint_scope=str(getattr(cfg, "base_url", "") or ""),
                     spent_usd=float(spent_usd or 0.0),
                     deadline_s=deadline_s)

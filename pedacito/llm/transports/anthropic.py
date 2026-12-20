@@ -6,7 +6,7 @@ import time
 
 from ..diagnostics import _close, _hosted_sampling, _omit_hosted_temp, _oom_hint
 from ..errors import LLMError, RunCancelledError, _Transient
-from ..routing import _api_key, requests
+from ..routing import requests
 from ..streaming import _STREAM_LIVE_BUFFER
 from ..tokens import CHARS_PER_TOKEN, estimate_messages
 from .http import _classify_error
@@ -101,7 +101,7 @@ class _AnthropicTransportMixin:
             effective_effort=effective_effort,
             thinking_level=thinking_level,
             model=self._routed_wire_model(cost_decision))
-        headers = transport_anthropic.build_headers(_api_key(self.cfg),
+        headers = transport_anthropic.build_headers(self._bound_api_key,
                                                     ttl=cache_ttl,
                                                     idempotency_key=self.idempotency_key())
         endpoint_url = transport_anthropic.messages_endpoint(self.cfg.base_url)

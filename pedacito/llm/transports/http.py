@@ -249,6 +249,11 @@ class _HttpTransportMixin:
     code -> LLMError taxonomy shared by the OpenAI-compatible, Anthropic and
     native-provider POST paths."""
 
+    def _dispatch_post(self, url: str, **kw):
+        """All completion sends, including pooled-connection replays."""
+        self._validate_dispatch(kw["json"])
+        return self._http_post(url, **kw)
+
     def _http_post(self, url: str, **kw):
         """`requests.post` through this client's pooled session (a fresh TCP/TLS
         handshake per call is pure latency on hosted APIs), unless a caller
@@ -405,7 +410,7 @@ class _HttpTransportMixin:
         req_timeout = self._effective_timeout()
         try:
             try:
-                r = self._http_post(
+                r = self._dispatch_post(
                     self.url, headers=self.headers, json=payload,
                     timeout=req_timeout, stream=stream)
             except requests.exceptions.ConnectionError as e:
@@ -426,7 +431,7 @@ class _HttpTransportMixin:
                 if not used or not self._may_replay_after_connection_error(e):
                     raise
                 self._reset_session()
-                r = self._http_post(
+                r = self._dispatch_post(
                     self.url, headers=self.headers, json=payload,
                     timeout=req_timeout, stream=stream)
             with self._session_lock:
@@ -586,7 +591,7 @@ class _HttpTransportMixin:
         req_timeout = self._effective_timeout()
         try:
             try:
-                r = self._http_post(url, headers=headers, json=payload,
+                r = self._dispatch_post(url, headers=headers, json=payload,
                                     timeout=req_timeout, stream=stream)
             except requests.exceptions.ConnectionError as e:
                 if self._cancel_requested():
@@ -603,7 +608,7 @@ class _HttpTransportMixin:
                 if not used or not self._may_replay_after_connection_error(e):
                     raise
                 self._reset_session()
-                r = self._http_post(url, headers=headers, json=payload,
+                r = self._dispatch_post(url, headers=headers, json=payload,
                                     timeout=req_timeout, stream=stream)
             with self._session_lock:
                 self._session_used = True
@@ -723,7 +728,7 @@ class _HttpTransportMixin:
         req_timeout = self._effective_timeout()
         try:
             try:
-                r = self._http_post(url, headers=headers, json=payload,
+                r = self._dispatch_post(url, headers=headers, json=payload,
                                     timeout=req_timeout, stream=stream)
             except requests.exceptions.ConnectionError as e:
                 if self._cancel_requested():
@@ -740,7 +745,7 @@ class _HttpTransportMixin:
                 if not used or not self._may_replay_after_connection_error(e):
                     raise
                 self._reset_session()
-                r = self._http_post(url, headers=headers, json=payload,
+                r = self._dispatch_post(url, headers=headers, json=payload,
                                     timeout=req_timeout, stream=stream)
             with self._session_lock:
                 self._session_used = True
