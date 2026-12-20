@@ -473,6 +473,14 @@ def resolve_model_config(cfg, provider: str, model: str):
         new.sources = dict(cfg.sources or {})
     new.model = model
     new.sources["model"] = f"selected model '{model}'"
+    # WP-9618 Repair 4 (bounded P2): raw-URL / no-provider resolution must
+    # remember the root policy source just like derive_config so in-place
+    # policy/consent updates propagate to an already-built child client.
+    if not getattr(new, "_policy_parent_cfg", None):
+        new._policy_parent_cfg = getattr(cfg, "_policy_parent_cfg", None) or cfg
+    if not getattr(new, "_policy_profile_ref", ""):
+        new._policy_profile_ref = str(
+            provider or getattr(cfg, "active_profile", "") or "")
     from . import model_policy as mp
     policy_res = mp.resolve_cfg_route(cfg, profile_ref=provider)
     if policy_res.configured:

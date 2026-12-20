@@ -726,7 +726,34 @@ class LLMClient(
             return src, str(getattr(src, "active_profile", "") or "")
         return self.cfg, str(getattr(self.cfg, "active_profile", "") or "")
 
-    def refresh_policy(self) -> bool:
+    def invalidate_policy_binding(self) -> None:
+        """Fail closed after a policy refresh denial.
+
+        Scrub the bound endpoint/model/credentials without advancing the
+        applied policy revision/signature, so (a) no stale hosted binding or
+        key survives for a non-chat path to reuse, and (b) the next request
+        still retries policy resolution (and blocks again while denied).
+        """
+        with self._binding_lock:
+            stale = copy.copy(self.cfg)
+            for key in ("api_key", "api_key_env", "api_key_keyring",
+                        "api_key_ref", "credential_id"):
+                try:
+                    setattr(stale, key, "")
+                except Exception:
+                    pass
+            try:
+                stale.base_url = ""
+                stale.model = ""
+                stale.provider = ""
+            except Exception:
+                pass
+            self._rebind_cfg(stale)
+            self.last_policy_resolution = None
+
+    def refresh_policy(self, *, expected_input_tokens: int | None = None,
+                       expected_output_tokens: int | None = None,
+                       spent_usd: float | None = None) -> bool:
         """Re-apply the model policy after the SOURCE (or parent) config changed
         in place.
 
@@ -741,10 +768,18 @@ class LLMClient(
         # snapshot it halfway through updating url, provider and credentials.
         if getattr(self._request_local, "binding", None) is None:
             with self._binding_lock:
-                return self._refresh_binding()
-        return self._refresh_binding()
+                return self._refresh_binding(
+                    expected_input_tokens=expected_input_tokens,
+                    expected_output_tokens=expected_output_tokens,
+                    spent_usd=spent_usd)
+        return self._refresh_binding(
+            expected_input_tokens=expected_input_tokens,
+            expected_output_tokens=expected_output_tokens,
+            spent_usd=spent_usd)
 
-    def _refresh_binding(self) -> bool:
+    def _refresh_binding(self, *, expected_input_tokens: int | None = None,
+                         expected_output_tokens: int | None = None,
+                         spent_usd: float | None = None) -> bool:
         self._sync_external_cfg_replacement()
         src = getattr(self, "_policy_source_cfg", None)
         parent = getattr(self, "_policy_parent_cfg", None)
@@ -777,7 +812,15 @@ class LLMClient(
         else:
             base = src
             prof_ref = str(getattr(src, "active_profile", "") or "")
-        policy_res = _mp.resolve_cfg_route(base, profile_ref=prof_ref)
+        resolve_kwargs = {}
+        if expected_input_tokens is not None:
+            resolve_kwargs["expected_input_tokens"] = expected_input_tokens
+        if expected_output_tokens is not None:
+            resolve_kwargs["expected_output_tokens"] = expected_output_tokens
+        if spent_usd is not None:
+            resolve_kwargs["spent_usd"] = float(spent_usd)
+        policy_res = _mp.resolve_cfg_route(
+            base, profile_ref=prof_ref, **resolve_kwargs)
         if policy_res.configured:
             cfg = self._cfg_for_policy_resolution(base, policy_res)
         elif parent_changed and prof_ref:
@@ -815,16 +858,21 @@ class LLMClient(
         endpoint with the old API key.
         """
         from .. import model_policy as mp
+        spent = float(self.stats.get("cost", 0.0) or 0.0)
         # WP-9618 Repair 1 & 2: pick up in-place policy updates (GUI settings
         # or source/parent mutations) BEFORE the attempt so a stale client
         # never dispatches an old endpoint/model; a denial raises and blocks.
-        self.refresh_policy()
+        # Pass the request's own token estimates so token/cap-dependent custom
+        # rules resolve with real evidence (not the token-less default).
+        self.refresh_policy(
+            expected_input_tokens=expected_input_tokens,
+            expected_output_tokens=expected_output_tokens,
+            spent_usd=spent)
         base_cfg, prof_ref = self._policy_base_cfg()
         if not mp.cfg_policy_mode(base_cfg):
             if self._cfg_binding_key(self.cfg, _api_key(self.cfg)) != self._bound_key:
                 self._rebind_cfg(self.cfg)
             return None
-        spent = float(self.stats.get("cost", 0.0) or 0.0)
         res = mp.resolve_cfg_route(
             base_cfg, role=self._cost_role(),
             profile_ref=prof_ref,
@@ -1069,7 +1117,6 @@ class LLMClient(
         tooling that needs exactly one HTTP call (the speed probe). Returns
         the reply text; timing is available from :meth:`timing_record`.
         """
-        self._enforce_model_policy()
         self._call_thinking_level = thinking_level
         self._call_disable_thinking = disable_thinking
         return self._chat_once(
@@ -2190,13 +2237,13 @@ class LLMClient(
         # Wait out a sibling's active cooldown ONCE, before the first send. A
         # retry after THIS worker's own 429 already slept through its inline
         # wait, so re-joining the shared slot here would double-wait.
-        self._enforce_model_policy()
         self._await_shared_cooldown(cancel_event=cancel_event)
         while True:
             attempt += 1
-            # Re-check on every retry: fixed-model pins/consent are identical
-            # through retries and a denial blocks before the next dispatch.
-            self._enforce_model_policy()
+            # Policy/consent routing is bound inside _chat_once with the real
+            # prompt/output token estimates before every attempt (including
+            # retries); a token-less pre-check here could falsely deny valid
+            # custom-rule/cap situations.
             self.last_tool_calls = []
             if attempt > 1:
                 self._check_run_deadline()

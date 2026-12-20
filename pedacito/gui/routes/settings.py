@@ -1491,7 +1491,20 @@ def _settings_policy_post(q, body):
         try:
             session_client.refresh_policy()
         except Exception:
-            pass
+            # WP-9618 Repair 4: never swallow a failed refresh and leave the
+            # session client bound to the old hosted endpoint/credential.
+            # Scrub the binding fail-closed; the next dispatch still retries
+            # policy resolution and blocks while the policy denies.
+            invalidate = getattr(session_client,
+                                 "invalidate_policy_binding", None)
+            if callable(invalidate):
+                invalidate()
+            else:
+                try:
+                    session_client.headers = {"Content-Type": "application/json"}
+                    session_client.cfg = None
+                except Exception:
+                    pass
     if cfg is None:
         try:
             cfg = STATE.global_config()

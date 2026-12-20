@@ -1857,6 +1857,7 @@ def policy_signature(cfg: Any) -> tuple:
         str(getattr(cfg, "api_key", "") or ""),
         str(getattr(cfg, "api_key_env", "") or ""),
         str(getattr(cfg, "api_key_keyring", "") or ""),
+        str(getattr(cfg, "api_key_ref", "") or ""),
         str(getattr(cfg, "credential_id", "") or ""),
         _canonical_policy_json(getattr(cfg, "model_policy_rules", None)),
         _canonical_policy_json(getattr(cfg, "profiles", None)),

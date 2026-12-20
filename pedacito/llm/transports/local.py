@@ -25,6 +25,7 @@ from ..diagnostics import (
 )
 from ..errors import CancelledError, LLMError
 from ..routing import _api_key, _is_local_server, _server_root, requests
+from .base import request_scope
 from ..tokens import (
     _PROBE_SCHEMA,
     _TOKENIZER_SAMPLE,
@@ -357,20 +358,34 @@ class _LocalTransportMixin:
     """Embeddings, vision, model metadata, warmup, tokenizer calibration and
     the ``config --doctor`` probes (all local /v1 + native endpoints)."""
 
+    @request_scope
     def embed(self, texts: list[str]) -> list[list[float]]:
         """One embedding vector per text via `<base_url>/embeddings`, in input
         order. Used only by optional semantic search (semantic.py); no chat
-        retry/template handling."""
+        retry/template handling.
+
+        WP-9618 Repair 4: embeddings are an outbound request like any other,
+        so they go through the same request-local policy/consent/local_only/
+        credential binding and dispatch validation as chat. A revoked hybrid
+        consent or local_only boundary refuses before any HTTP POST."""
         if isinstance(texts, str):
             texts = [texts]
         if not texts:
             return []
+        payload_texts = list(texts)
+        prompt_tokens = 0
+        for text in payload_texts:
+            try:
+                prompt_tokens += max(0, self.estimate_tokens(str(text)))
+            except Exception:
+                prompt_tokens += max(1, len(str(text)) // 4)
+        self._bind_request(prompt_tokens, 0)
         url = self.cfg.base_url.rstrip("/") + "/embeddings"
         model = getattr(self.cfg, "embedding_model", "") or self.cfg.model
+        payload = {"model": model, "input": payload_texts}
         try:
-            r = self._http_post(url, headers=self.headers,
-                                json={"model": model, "input": list(texts)},
-                                timeout=self.cfg.timeout)
+            r = self._dispatch_post(url, headers=self.headers, json=payload,
+                                    timeout=self.cfg.timeout)
         except requests.exceptions.ConnectionError as e:
             raise LLMError(CONNECT_HELP.format(url=self.cfg.base_url)) from e
         except requests.exceptions.RequestException as e:
@@ -396,6 +411,7 @@ class _LocalTransportMixin:
         finally:
             _close(r)
 
+    @request_scope
     def vision(self, prompt: str, image_path, model: str | None = None,
                max_tokens: int = 400) -> str:
         """Ask a multimodal model to describe one local image (sent as an
@@ -405,6 +421,11 @@ class _LocalTransportMixin:
         mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                 ".webp": "image/webp"}.get(path.suffix.lower(), "image/png")
         b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+        try:
+            prompt_tokens = max(0, self.estimate_tokens(str(prompt)))
+        except Exception:
+            prompt_tokens = max(1, len(str(prompt)) // 4)
+        self._bind_request(prompt_tokens, int(max_tokens or 0))
         payload = {
             "model": model or getattr(self.cfg, "vision_model", "")
             or self.cfg.model,
@@ -917,10 +938,12 @@ class _LocalTransportMixin:
         except Exception:
             return None
 
+    @request_scope
     def loaded_models(self) -> dict[str, str] | None:
         """{model_id: state} from LM Studio's native /api/v0/models (the
         OpenAI /v1/models lists everything downloaded, not what is resident).
         None when the server lacks the endpoint."""
+        self._bind_request(None, 0)
         base = _server_root(self.cfg.base_url)
         try:
             r = requests.get(base + "/api/v0/models", headers=self.headers, timeout=10)
@@ -1368,6 +1391,7 @@ class _LocalTransportMixin:
                     return ctx
         return None
 
+    @request_scope
     def model_info(self, model: str | None = None) -> dict | None:
         """Metadata for a model ID (default `cfg.model`): any of `size_bytes`,
         `context_length`, `max_context_length`, plus `source`; None when nothing
@@ -1383,6 +1407,7 @@ class _LocalTransportMixin:
 
         Every probe is best-effort; failures just yield nothing.
         """
+        self._bind_request(None, 0)
         model = model or self.cfg.model
         root = _server_root(self.cfg.base_url)
         out: dict = {}
@@ -2417,6 +2442,7 @@ class _LocalTransportMixin:
             "verified_live_sig": verified_live_sig,
         }
 
+    @request_scope
     def calibrate_tokenizer(self, *, force: bool = False) -> None:
         """Derive chars-per-token from the server's tokenizer endpoint
         (LM Studio `/api/v0/tokenize`, llama.cpp `/tokenize`). Best-effort:
@@ -2424,6 +2450,7 @@ class _LocalTransportMixin:
         if self._cancel_requested():
             raise CancelledError(
                 "tokenizer calibration cancelled (Stop pressed)")
+        self._bind_request(None, 0)
         endpoint, wire_model, transport_sig = self._readiness_cache_scope()
         cfg_fp = _cfg_identity_tuple(self.cfg)
         cache_key = (endpoint, wire_model.lower(), transport_sig)
@@ -3091,14 +3118,21 @@ class _LocalTransportMixin:
             return "explicit-only"
         return "not observed"
 
+    @request_scope
     def probe_json_modes(self) -> list[tuple[str, bool, str]]:
         """`pedacito config --doctor`: one tiny request per structured-output
         mode. Returns [(mode, ok, detail)] for json_schema (strict grammar),
         json_object, and plain prompting; `ok` means the reply parsed as the
-        expected JSON object. A json_schema verdict is remembered for runs."""
+        expected JSON object. A json_schema verdict is remembered for runs.
+
+        WP-9618 Repair 4: each probe binds the request-local policy first;
+        a policy denial fails closed with zero POSTs and never poisons the
+        7-day server_modes.json cache with schema_supported=false."""
+        from ... import model_policy as _mp
         user = ("Reply with one JSON object only, no prose: "
                 '{"action": "done", "file": "", "reasoning": "probe"}')
         results: list[tuple[str, bool, str]] = []
+        policy_denied = False
         for mode, fmt in (
                 ("json_schema",
                  {"type": "json_schema",
@@ -3106,20 +3140,25 @@ class _LocalTransportMixin:
                                   "schema": _PROBE_SCHEMA}}),
                 ("json_object", {"type": "json_object"}),
                 ("prompt", None)):
-            payload = {
-                "model": self.cfg.model,
-                "messages": [{"role": "user", "content": user}],
-                "max_tokens": 120,
-                "stream": False,
-            }
-            hosted, pinned_temp = _hosted_sampling(self.cfg)
-            if not _omit_hosted_temp(self.cfg, hosted, pinned_temp):
-                payload["temperature"] = (
-                    pinned_temp if pinned_temp is not None
-                    else self.cfg.temperature)
-            if fmt is not None:
-                payload["response_format"] = fmt
             try:
+                try:
+                    prompt_tokens = max(0, self.estimate_tokens(user))
+                except Exception:
+                    prompt_tokens = max(1, len(user) // 4)
+                self._bind_request(prompt_tokens, 120)
+                payload = {
+                    "model": self.cfg.model,
+                    "messages": [{"role": "user", "content": user}],
+                    "max_tokens": 120,
+                    "stream": False,
+                }
+                hosted, pinned_temp = _hosted_sampling(self.cfg)
+                if not _omit_hosted_temp(self.cfg, hosted, pinned_temp):
+                    payload["temperature"] = (
+                        pinned_temp if pinned_temp is not None
+                        else self.cfg.temperature)
+                if fmt is not None:
+                    payload["response_format"] = fmt
                 r = self._post(payload)
                 try:
                     data = r.json()
@@ -3134,23 +3173,29 @@ class _LocalTransportMixin:
                     results.append((mode, False,
                                     f"reply was not the expected object: "
                                     f"{text[:80]!r}"))
+            except _mp.ModelPolicyError as e:
+                policy_denied = True
+                results.append((mode, False,
+                                f"model policy denied: {e}"[:160]))
             except LLMError as e:
                 results.append((mode, False, str(e).split("\n")[0][:160]))
             except Exception as e:
                 results.append((mode, False, f"{type(e).__name__}: {e}"[:160]))
-        if self.cfg.json_mode != "object":
+        if self.cfg.json_mode != "object" and not policy_denied:
             for mode, ok, _detail in results:
                 if mode == "json_schema":
                     self._schema_supported = ok
                     _save_mode_cache(self.cfg.base_url, self.cfg.model, ok)
         return results
 
+    @request_scope
     def check(self, warn: bool = True) -> str:
         """Verify the server is reachable and return its comma-joined model ids;
         with `warn`, print a warning if the configured model is not listed."""
         # A Stop must abort a hung probe immediately, before any network call.
         if self._cancel_requested():
             raise CancelledError("model check cancelled (Stop pressed)")
+        self._bind_request(None, 0)
         from ... import transport_anthropic, transport_gemini, transport_openai
         native_anth = transport_anthropic.is_anthropic_native(self.cfg)
         native_gem = transport_gemini.is_gemini_native(self.cfg)
