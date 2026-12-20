@@ -791,6 +791,19 @@ def clone_config(cfg: Any) -> Any:
                 setattr(cloned, attr, dict(val))
             except Exception:
                 pass
+    # WP-9630: a descendant shares the root's private action recorder (same
+    # thread-safe ledger) and inherits its action scope tags so child actions
+    # aggregate into the root log without duplicating entries.
+    for attr in (
+        "_action_recorder", "_action_role", "_action_child_id",
+        "_action_parent_action_id", "_action_source",
+        "_action_source_override", "_action_task_kind",
+    ):
+        if hasattr(cfg, attr):
+            try:
+                setattr(cloned, attr, getattr(cfg, attr))
+            except Exception:
+                pass
     return cloned
 
 

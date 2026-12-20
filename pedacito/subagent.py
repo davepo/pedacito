@@ -21,6 +21,7 @@ import fnmatch
 import re
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
@@ -233,6 +234,20 @@ def _shared_prefix_eligible(cfg) -> bool:
 def child_config(cfg):
     """A read-only copy of `cfg` for a child agent."""
     child = copy.copy(cfg)
+    # WP-9630: the child shares the root's private action recorder (same
+    # thread-safe ledger) and is tagged with its own role/child/parent scope.
+    try:
+        rec = getattr(cfg, "_action_recorder", None)
+        if rec is not None:
+            child._action_recorder = rec
+        child._action_source = "subagent"
+        child._action_source_override = ""
+        child._action_role = str(getattr(cfg, "_subagent_role", "") or "explore")
+        child._action_child_id = f"child_{uuid.uuid4().hex[:8]}"
+        child._action_parent_action_id = getattr(
+            cfg, "_action_parent_action_id", None)
+    except Exception:
+        pass
     # ARCH-23: `copy.copy(cfg)` aliases the parent's mutable runtime blackboard
     # (`cfg._*` dict/list/set attrs). Give the child a fresh, isolated
     # `TaskRunContext` so it never mutates the parent's in-flight state.
@@ -680,7 +695,20 @@ def _child_context(
     from . import events as events_mod
     from . import security
 
-    cfg = session_ctx.clone_config(getattr(parent_ctx, "cfg", None))
+    parent_cfg_for_actions = getattr(parent_ctx, "cfg", None)
+    cfg = session_ctx.clone_config(parent_cfg_for_actions)
+    try:
+        rec = getattr(parent_cfg_for_actions, "_action_recorder", None)
+        if rec is not None:
+            cfg._action_recorder = rec
+        cfg._action_source = "subagent"
+        cfg._action_source_override = ""
+        cfg._action_role = str(spec.role or "subagent")
+        cfg._action_child_id = str(spec.child_id or "")
+        cfg._action_parent_action_id = getattr(
+            parent_cfg_for_actions, "_action_parent_action_id", None)
+    except Exception:
+        pass
     # ARCH-18: a child is exactly one level deeper and may never spawn another
     # subagent (recursive allow_subagents / fork_subagents are disabled), so a
     # fan-out can never blow past the depth cap.

@@ -39,6 +39,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable
 
+from . import action_log as action_log_mod
 from .config import ConfigError
 
 
@@ -2132,6 +2133,17 @@ class BenchmarkResult:
     first_apply_clean: float = 0.0
     kv_cache_hit_pct: float = 0.0
     peak_vram_gb: float = 0.0
+    # WP-9630 additive action telemetry (bounded/redacted).
+    action_log: list = field(default_factory=list)
+    actions: list = field(default_factory=list)
+    action_log_meta: dict = field(default_factory=dict)
+    reply: str = ""
+    replies: list = field(default_factory=list)
+    reply_sha256: str = ""
+    reply_chars: int = 0
+    changed: list = field(default_factory=list)
+    timestamps: dict = field(default_factory=dict)
+    first_useful_action: dict | None = None
 
     @property
     def score(self) -> str:
@@ -2184,6 +2196,19 @@ class BenchmarkResult:
             "first_apply_clean": round(float(self.first_apply_clean), 6),
             "kv_cache_hit_pct": round(float(self.kv_cache_hit_pct), 6),
             "peak_vram_gb": round(float(self.peak_vram_gb), 6),
+            "action_log": list(self.action_log or []),
+            "actions": list(self.actions or self.action_log or []),
+            "action_log_meta": dict(self.action_log_meta or {}),
+            "reply": str(self.reply or ""),
+            "replies": list(self.replies or []),
+            "reply_sha256": str(self.reply_sha256 or ""),
+            "reply_chars": int(self.reply_chars or 0),
+            "changed": list(self.changed or []),
+            "timestamps": dict(self.timestamps or {}),
+            "first_useful_action": (
+                dict(self.first_useful_action)
+                if isinstance(self.first_useful_action, dict)
+                else self.first_useful_action),
         }
         if include_report:
             data["report"] = self.report_text
@@ -2299,6 +2324,30 @@ def _generate_with_scaffold(project: Path, cfg, client,
     )
 
 
+def _project_file_snapshot(project: Path) -> dict[str, int]:
+    """Small bounded map of relative path -> size for generation diffing."""
+    out: dict[str, int] = {}
+    try:
+        if not project.is_dir():
+            return out
+        for root, dirs, files in os.walk(project):
+            dirs[:] = sorted(d for d in dirs
+                             if d not in (".git", ".pedacito", "__pycache__",
+                                          "node_modules", ".venv", "venv"))
+            for name in sorted(files):
+                p = Path(root) / name
+                try:
+                    rel = p.relative_to(project).as_posix()
+                    out[rel] = int(p.stat().st_size)
+                except OSError:
+                    continue
+                if len(out) >= 400:
+                    return out
+    except OSError:
+        pass
+    return out
+
+
 def run_benchmark(profile: str = "", benchmark_id: str = "",
                   base_dir: Path | str | None = None, *,
                   cfg=None, client=None, config_root: Path | str | None = None,
@@ -2335,7 +2384,27 @@ def run_benchmark(profile: str = "", benchmark_id: str = "",
     project = benchmark_project_dir(benchmark.id, profile_name, base,
                                     stamp=stamp)
     started_wall = time.time()
+    started_mono = time.monotonic()
     started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    rec = action_log_mod.ActionRecorder(root=project,
+                                        root_task_id=str(benchmark.id))
+    rec.set_task_start(started_wall, started_mono)
+    _saved_action_state = {}
+    for _attr in ("_action_recorder", "_action_role", "_action_task_kind",
+                  "_action_source_override", "_root_task_id"):
+        if hasattr(cfg, _attr):
+            _saved_action_state[_attr] = getattr(cfg, _attr)
+        else:
+            _saved_action_state[_attr] = None
+    try:
+        action_log_mod.attach(cfg, rec)
+        cfg._action_role = "worker"
+        cfg._action_task_kind = "build"
+        cfg._action_source_override = ""
+        cfg._root_task_id = str(benchmark.id)
+    except Exception:
+        pass
+    before_files = _project_file_snapshot(project)
 
     def say(line: str) -> None:
         if log is not None:
@@ -2369,7 +2438,9 @@ def run_benchmark(profile: str = "", benchmark_id: str = "",
     except KeyboardInterrupt:
         raise
     except Exception as exc:                     # report the failure, keep grading
-        generation_error = f"{type(exc).__name__}: {exc}"
+        generation_error = (
+            f"{type(exc).__name__}: "
+            f"{action_log_mod.scrub_text(exc, root=project, cap=300)}")
         rc = 1
         say(f"Generation failed: {generation_error}")
     finally:
@@ -2377,6 +2448,7 @@ def run_benchmark(profile: str = "", benchmark_id: str = "",
             tee.flush()
         except Exception:
             pass
+    after_gen_files = _project_file_snapshot(project)
     after = dict(getattr(client, "stats", {}) or {})
     stats = _stats_delta(before, after)
     stats["repair_calls"] = max(stats.get("repair_calls", 0),
@@ -2384,12 +2456,22 @@ def run_benchmark(profile: str = "", benchmark_id: str = "",
     _write_task_file(project, benchmark)
 
     say("Running the model's own tests...")
+    _mt_pending = rec.begin(
+        phase="verify", action="run_test", target="model_tests",
+        meta={"test_like": True})
     model_tests = run_model_tests(project, timeout=model_timeout, cfg=cfg)
+    _mt_pending.finish(ok=bool(getattr(model_tests, "ok", False)),
+                       meta={"test_like": True})
     say(f"Model tests: {model_tests.passed}/{model_tests.total} "
         f"({'passed' if model_tests.ok else 'failed'})")
 
     say("Running the hidden holdout rubric...")
+    _ho_pending = rec.begin(
+        phase="verify", action="run_test", target="holdout",
+        meta={"test_like": True})
     rubric = run_holdout(project, benchmark, timeout=holdout_timeout, cfg=cfg)
+    _ho_pending.finish(ok=bool(getattr(rubric, "ok", False)),
+                       meta={"test_like": True})
     say(f"Holdout rubric: {rubric.passed}/{rubric.total} checks passed")
     _delete_bytecode(project)
 
@@ -2405,6 +2487,28 @@ def run_benchmark(profile: str = "", benchmark_id: str = "",
                                  and not generation_error
                                  and int(stats.get("repair_calls", 0)) == 0)
                          else 0.0)
+    changed_build = []
+    for rel, size in after_gen_files.items():
+        if before_files.get(rel) != size:
+            changed_build.append(rel)
+    try:
+        entries_rec = rec.snapshot()
+        changed_build.extend(action_log_mod.changed_from_entries(
+            entries_rec, root=project))
+    except Exception:
+        pass
+    fields_tel = action_log_mod.telemetry_fields(
+        rec, root=project, changed=changed_build, reply=None,
+        mark_finished=True)
+    for _attr, _val in _saved_action_state.items():
+        try:
+            if _val is None:
+                if hasattr(cfg, _attr):
+                    delattr(cfg, _attr)
+            else:
+                setattr(cfg, _attr, _val)
+        except Exception:
+            pass
     result = BenchmarkResult(
         benchmark_id=benchmark.id, title=benchmark.title,
         category=benchmark.category, profile=profile_name, model=model,
@@ -2415,7 +2519,17 @@ def run_benchmark(profile: str = "", benchmark_id: str = "",
         requirement_ledger=ledger, model_tests=model_tests, rubric=rubric,
         job_id=job_id, first_apply_clean=first_apply_clean,
         kv_cache_hit_pct=kv_cache_hit_pct,
-        peak_vram_gb=float(stats.get("peak_vram_gb", 0.0) or 0.0))
+        peak_vram_gb=float(stats.get("peak_vram_gb", 0.0) or 0.0),
+        action_log=fields_tel["action_log"],
+        actions=list(fields_tel["action_log"]),
+        action_log_meta=fields_tel["action_log_meta"],
+        reply=fields_tel["reply"],
+        replies=fields_tel["replies"],
+        reply_sha256=fields_tel["reply_sha256"],
+        reply_chars=fields_tel["reply_chars"],
+        changed=fields_tel["changed"],
+        timestamps=fields_tel["timestamps"],
+        first_useful_action=fields_tel["first_useful_action"])
     result.report_path, result.report_text = write_report(result, benchmark)
     say(f"Report written: {result.report_path}")
     return result
@@ -2910,6 +3024,11 @@ def run_rubric_task(task, cfg, client, *, files: dict,
            "first_apply_clean": False, "tokens": 0, "seconds": 0.0,
            "kv_cache_hit_pct": 0.0, "repair_calls": 0, "error": ""}
     tmp = Path(tempfile.mkdtemp(prefix="pdc-rubric-", dir=workdir))
+    rec = action_log_mod.ActionRecorder(
+        root=tmp, root_task_id=str(getattr(task, "root_task_id", "") or
+                                   getattr(task, "id", "") or ""))
+    reply_text = ""
+    changed_paths: list[str] = []
     try:
         for rel, text in (files or {}).items():
             p = tmp / rel
@@ -2923,6 +3042,15 @@ def run_rubric_task(task, cfg, client, *, files: dict,
                 triggers=words[:8] or ["task"],
                 body=str(extra_skill_text).strip()[:skills_mod.MAX_SKILL_CHARS])
         c = copy.copy(cfg)
+        action_log_mod.attach(c, rec)
+        c._action_task_kind = "question" if kind == "question" else "edit"
+        c._action_source_override = "explain" if kind == "question" else ""
+        c._action_role = "worker"
+        try:
+            c._root_task_id = str(getattr(task, "root_task_id", "") or
+                                  getattr(task, "id", "") or "")
+        except Exception:
+            pass
         c.backup = True
         c.review = False
         c.allow_shell = bool(test_cmd)
@@ -2950,11 +3078,14 @@ def run_rubric_task(task, cfg, client, *, files: dict,
 
         repair_before = site_calls("repair")
         t0 = time.time()
+        t0_mono = time.monotonic()
+        rec.set_task_start(t0, t0_mono)
         from .evalrun import build_criteria
         if kind == "question":
             from . import explain as explain_mod
             reply = explain_mod.answer(agent, prompt, verbose=False,
                                        stream=False)
+            reply_text = reply or ""
             low = (reply or "").lower()
             row["passed"] = (all(x.lower() in low for x in answer_has)
                              and not any(x.lower() in low for x in answer_lacks))
@@ -2962,12 +3093,18 @@ def run_rubric_task(task, cfg, client, *, files: dict,
             row["criteria"] = build_criteria(task, tmp, reply_low=low)
         else:
             tr = loop.run_task(tmp, c, client, agent, idx, prompt, apply=True)
+            reply_text = getattr(tr, "reply", "") or ""
+            changed_paths = list(getattr(tr, "changed", None) or [])
             blocks_ok = all(r.ok for r in (tr.results or []))
             ok_edit = bool(tr.applied and blocks_ok
                            and _files_ok(tmp, expect, forbid))
             test_status = ""
             tests_ok = None
+            _rub_pending = None
             if ok_edit and test_cmd:
+                _rub_pending = action_log_mod.begin(
+                    c, phase="verify", action="run_test",
+                    meta={"test_like": True})
                 if _rubric_tests_ok is _DEFAULT_RUBRIC_TESTS_OK:
                     tests_ok, test_status = _rubric_tests_status(
                         tmp, test_cmd, cfg=c)
@@ -2977,6 +3114,16 @@ def run_rubric_task(task, cfg, client, *, files: dict,
                     except TypeError:
                         tests_ok = _rubric_tests_ok(tmp, test_cmd)
                     test_status = ""
+                _genuine = (tests_ok is True) or (
+                    tests_ok is False
+                    and test_status in ("", "pytest-unavailable"))
+                _rub_pending.finish(
+                    ok=bool(_genuine),
+                    meta={"test_like": True,
+                          "tests_ok": (tests_ok
+                                       if isinstance(tests_ok, bool)
+                                       else None),
+                          "confinement_status": test_status or "ok"})
             elif not test_cmd:
                 tests_ok = None
             row["tests_ok"] = tests_ok
@@ -3022,9 +3169,23 @@ def run_rubric_task(task, cfg, client, *, files: dict,
         row["cost_usd"] = round(max(0.0, float(after.get("cost", 0) or 0)
                                     - float(before.get("cost", 0) or 0)), 6)
         row["token_buckets"] = scorecard.derive_token_buckets(row)
+        _all_changed = list(changed_paths)
+        try:
+            for _r in (getattr(tr, "results", None) or ()):
+                if getattr(_r, "ok", False) and getattr(_r, "file", ""):
+                    _all_changed.append(_r.file)
+        except Exception:
+            pass
+        row.update(action_log_mod.telemetry_fields(
+            rec, root=tmp, changed=_all_changed, reply=reply_text))
         return row
     except Exception as exc:                     # a crash is a failed row
         row["error"] = f"{type(exc).__name__}: {str(exc)[:160]}"
+        try:
+            row.update(action_log_mod.telemetry_fields(
+                rec, root=tmp, changed=changed_paths, reply=reply_text))
+        except Exception:
+            pass
         return row
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

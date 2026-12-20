@@ -59,6 +59,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import autopsy as autopsy_mod
+from . import action_log as action_log_mod
 from . import events as events_mod
 from . import fileio, safety, security
 from . import tools as tools_mod
@@ -139,6 +140,20 @@ def normalize_finish_reason(raw_reason, *, content: str = "",
     if "error" in raw or "fail" in raw:
         return FINISH_INCOMPLETE_STREAM
     return FINISH_NORMAL
+
+
+def _clock_pair() -> tuple[float, float]:
+    """Wall-clock epoch + monotonic pair, tolerating test doubles of `time`."""
+    try:
+        e = float(time.time())
+    except Exception:
+        e = 0.0
+    fn = getattr(time, "monotonic", None)
+    try:
+        m = float(fn()) if callable(fn) else e
+    except Exception:
+        m = e
+    return e, m
 
 
 def _mark_incomplete_prose(text: str, terminal: str) -> str:
@@ -2958,6 +2973,64 @@ def _assistant_message(turn: ModelTurn, calls: list[ToolCall], mode: str) -> dic
     return {"role": "assistant", "content": json.dumps(body, sort_keys=True)}
 
 
+def _interleaved_action_name(name: str) -> str:
+    key = str(name or "").strip().lower()
+    return {
+        "edit_file": "edit", "edit": "edit",
+        "write_file": "write", "write": "write",
+        "delete_file": "delete", "delete": "delete",
+        "create_file": "create",
+        "move_file": "move", "mv": "move", "rename": "move",
+        "run": "run", "shell": "run", "bash": "run",
+        "run_test": "run_test", "pytest": "run_test",
+        "grep": "grep", "search": "grep",
+        "task": "delegate",
+        "mcp": "mcp_call", "mcp_call": "mcp_call",
+        "finish": "finish",
+    }.get(key, key)
+
+
+def _interleaved_phase(action: str, name: str) -> str:
+    act = _interleaved_action_name(action)
+    if act in ("edit", "write", "delete", "move", "create", "append"):
+        return "apply"
+    if act in ("run_test", "pytest"):
+        return "verify"
+    if act in ("finish", "reply"):
+        return "answer"
+    if act == "run":
+        return "gather"
+    return "gather"
+
+
+def _interleaved_target(call) -> tuple[str | None, list[str]]:
+    args = call.arguments if isinstance(getattr(call, "arguments", None), dict) else {}
+    name = str(getattr(call, "name", "") or "").strip().lower()
+    targets: list[str] = []
+    for key in ("file", "path", "filename", "target", "file_path"):
+        v = args.get(key)
+        if isinstance(v, str) and v.strip():
+            targets.append(v)
+            break
+    if name in ("move", "move_file", "rename", "mv"):
+        for key in ("to", "dest", "destination", "new_path"):
+            v = args.get(key)
+            if isinstance(v, str) and v.strip():
+                targets.append(v)
+                break
+    primary = targets[0] if targets else None
+    if primary is None and name not in ("finish",):
+        for key in ("pattern", "symbol", "query", "command"):
+            v = args.get(key)
+            if isinstance(v, str) and v.strip():
+                primary = v
+                break
+    if name == "task":
+        role = args.get("role")
+        primary = str(role) if role else "delegate"
+    return primary, targets
+
+
 class _Loop:
     def __init__(self, agent, task: str, ws: VirtualWorkspace, *,
                  cancel_event, on_event):
@@ -3015,10 +3088,17 @@ class _Loop:
         from . import context_manager as context_manager_mod
         self.context_manager = context_manager_mod.ContextManager(
             self.cfg, provider_kind=str(getattr(self.cfg, "provider", "") or ""))
+        # WP-9630 per-run action telemetry (opt-in via cfg._action_recorder).
+        self._action_recorder = action_log_mod.recorder_for(self.cfg)
+        self._pending_calls: dict[str, dict] = {}
+        self._action_reply_recorded = False
+        self._turn_window: tuple | None = None
 
     # ----------------------------------------------------------- events
     def emit(self, kind: str, **fields) -> None:
         fields.setdefault("turn", self.result.turns)
+        if kind == "edit_staged" and self._action_recorder is not None:
+            self._finish_staged_edit(fields)
         if self.on_event is not None:
             try:
                 self.on_event(kind, dict(fields))
@@ -3030,6 +3110,98 @@ class _Loop:
                 agent.events.emit(kind, **fields)
         except Exception:
             pass
+
+    # ------------------------------------------------------- telemetry
+    def _finish_staged_edit(self, fields: dict) -> None:
+        rel = str(fields.get("file") or "")
+        now_e, now_m = _clock_pair()
+        for entry in list(self._pending_calls.values()):
+            if entry.get("done"):
+                continue
+            act = entry.get("action")
+            if act not in ("edit", "write", "delete", "move", "create", "append"):
+                continue
+            target = str(entry.get("target") or "")
+            if rel and target and target != rel:
+                continue
+            meta = {
+                "staged": True,
+                "applied": bool(fields.get("applied", self.ws.apply)),
+                "fuzzy": bool(fields.get("fuzzy", False)),
+                "deleted": bool(fields.get("deleted", False)),
+                "gate_errors": 0,
+            }
+            # Preserve numeric additions/removals as bounded scalar metadata.
+            for key in ("added", "removed"):
+                val = fields.get(key)
+                if isinstance(val, int) and not isinstance(val, bool):
+                    meta[key] = int(val)
+            entry["handle"].finish(ok=True, meta=meta,
+                                   end_epoch=now_e, end_mono=now_m)
+            entry["done"] = True
+
+    def _begin_tool_action(self, call: ToolCall) -> None:
+        if self._action_recorder is None:
+            return
+        act = _interleaved_action_name(call.name)
+        target, targets = _interleaved_target(call)
+        meta: dict = {}
+        args = call.arguments if isinstance(call.arguments, dict) else {}
+        cmd = str(args.get("command") or args.get("cmd") or "")
+        if act == "run" and cmd:
+            low = cmd.lower()
+            if any(tok in low for tok in ("pytest", "unittest", "npm test",
+                                          "cargo test", "go test", "vitest",
+                                          "jest", "test_")):
+                meta["test_like"] = True
+        if act == "finish":
+            meta["tool"] = "finish"
+        handle = action_log_mod.begin(
+            self.cfg, phase=_interleaved_phase(call.name, act),
+            action=act, source="interleaved", target=target,
+            targets=targets, meta=meta)
+        self._pending_calls[str(call.id)] = {
+            "handle": handle, "action": act, "target": target,
+            "name": str(call.name or ""), "done": False,
+            "call": call,
+        }
+
+    def _finish_tool_action(self, call: ToolCall, outcome: ToolOutcome,
+                            *, ok: bool | None = None) -> None:
+        entry = self._pending_calls.get(str(call.id))
+        if entry is None or entry.get("done"):
+            if entry is not None and not entry.get("done"):
+                entry["done"] = True
+            return
+        act = entry.get("action")
+        info = entry.get("handle")
+        if info is None:
+            entry["done"] = True
+            return
+        success = bool(outcome.ok) if ok is None else bool(ok)
+        meta: dict = {
+            "gate_errors": len(outcome.gate_errors or ()),
+            "retries": 0,
+            "streamed": False,
+            "truncated": bool(getattr(getattr(self, "agent", None),
+                                      "client", None)
+                              and getattr(self.agent.client,
+                                          "stream_truncated", False)),
+        }
+        if outcome.finish:
+            meta["finish"] = True
+        if act in ("finish", "reply"):
+            summary = str(outcome.summary or "")
+            meta["citation"] = action_log_mod.reply_has_citation(summary)
+            if summary and self._action_recorder is not None:
+                self._action_recorder.note_reply(summary)
+        if act == "run_test":
+            meta["test_like"] = True
+        now_e, now_m = _clock_pair()
+        info.finish(ok=success, meta=meta, end_epoch=now_e, end_mono=now_m)
+        entry["done"] = True
+        if act in ("finish", "reply") and outcome.finish:
+            self._action_reply_recorded = True
 
     # --------------------------------------------------------- messages
     def _base_messages(self) -> list[dict]:
@@ -3151,6 +3323,10 @@ class _Loop:
                         + self.records[folded_end:])
         prefix_before = self.context_manager.prefix_hash(original)
         self.folds += 1
+        if self._action_recorder is not None:
+            action_log_mod.record(
+                self.cfg, phase="answer", action="compaction",
+                source="interleaved", ok=True, meta={"folds": int(self.folds)})
         self._rerender()
         if self.context_manager.prefix_hash(self.messages) != prefix_before:
             raise RuntimeError("interleaved compaction changed the prompt prefix")
@@ -3196,6 +3372,10 @@ class _Loop:
                 break
         if changed:
             self.folds += 1
+            if self._action_recorder is not None:
+                action_log_mod.record(
+                    self.cfg, phase="answer", action="compaction",
+                    source="interleaved", ok=True, meta={"folds": int(self.folds)})
             self._rerender()
             if self._economy is not None:
                 # WP-9306 §3: folded read results may no longer be in
@@ -3381,11 +3561,14 @@ class _Loop:
             self._inject_steering()
             self.model_calls += 1
             res.turns += 1
+            _tw_e0, _tw_m0 = _clock_pair()
             try:
                 turn = self._request(max_tokens)
             except _Stop as exc:
                 stop, res.error = exc.reason, exc.message
                 break
+            _tw_e1, _tw_m1 = _clock_pair()
+            self._turn_window = (_tw_e0, _tw_m0, _tw_e1, _tw_m1)
             self._count_tokens(turn)
             # WP-9306 §3: charge reasoning output against the root bound; an
             # exceeded bound stops the run (opt-in; inert without the state).
@@ -3614,8 +3797,27 @@ class _Loop:
         call = ToolCall("approved_roster_1", "task", args)
         self.emit("tool_call", name=call.name, id=call.id,
                   args=_brief(call.arguments))
-        outcome = self.runner.run(call)
+        self._begin_tool_action(call)
+        old_parent = getattr(self.cfg, "_action_parent_action_id", None)
+        _h = self._pending_calls.get(str(call.id), {}).get("handle")
+        if _h is not None and getattr(_h, "action_id", ""):
+            try:
+                self.cfg._action_parent_action_id = _h.action_id
+            except Exception:
+                pass
+        try:
+            outcome = self.runner.run(call)
+        finally:
+            try:
+                if _h is not None and getattr(_h, "action_id", ""):
+                    if old_parent is None:
+                        delattr(self.cfg, "_action_parent_action_id")
+                    else:
+                        self.cfg._action_parent_action_id = old_parent
+            except Exception:
+                pass
         self.result.tool_calls += 1
+        self._finish_tool_action(call, outcome)
         self.emit("tool_result", name=call.name, id=call.id, ok=outcome.ok,
                   chars=len(outcome.text), preview=outcome.text[:1000],
                   novel=True, gate_errors=len(outcome.gate_errors),
@@ -3934,6 +4136,30 @@ class _Loop:
         self.result.error = f"stopped: generation truncated ({terminal})"
         return STOP_TRUNCATED
 
+    def _run_call_with_parent(self, call: ToolCall) -> ToolOutcome:
+        entry = self._pending_calls.get(str(call.id))
+        handle = entry.get("handle") if entry else None
+        act = entry.get("action") if entry else None
+        old_parent = getattr(self.cfg, "_action_parent_action_id", None)
+        if act == "delegate" and handle is not None \
+                and getattr(handle, "action_id", ""):
+            try:
+                self.cfg._action_parent_action_id = handle.action_id
+            except Exception:
+                pass
+        try:
+            return self.runner.run(call)
+        finally:
+            if act == "delegate" and handle is not None \
+                    and getattr(handle, "action_id", ""):
+                try:
+                    if old_parent is None:
+                        delattr(self.cfg, "_action_parent_action_id")
+                    else:
+                        self.cfg._action_parent_action_id = old_parent
+                except Exception:
+                    pass
+
     def _run_calls(self, turn: ModelTurn, calls: list[ToolCall]) -> str:
         res = self.result
         prose_turns = getattr(self, "_prose_turns", None)
@@ -3967,12 +4193,17 @@ class _Loop:
 
         def emit_call(call: ToolCall) -> None:
             res.tool_calls += 1
+            self._begin_tool_action(call)
             self.emit("tool_call", name=call.name, id=call.id,
                       args=_brief(call.arguments))
 
         def merge_outcome(index: int, call: ToolCall,
                           outcome: ToolOutcome) -> None:
             nonlocal progressed, finished, stop
+            if call.name != "finish" or str(call.id) not in self._pending_calls:
+                self._finish_tool_action(call, outcome)
+            else:
+                self._finish_tool_action(call, outcome)
             adaptive_on = bool(getattr(self.cfg, "adaptive_execution", False))
             sig = (_action_fingerprint(call, self.ws.revision)
                    if adaptive_on else _signature(call, self.ws.revision))
@@ -4181,7 +4412,8 @@ class _Loop:
                         submitted.append((
                             offset,
                             call,
-                            executor.submit(ctx.run, self.runner.run, call),
+                            executor.submit(ctx.run,
+                                            self._run_call_with_parent, call),
                         ))
                     outcomes: list[tuple[int, ToolCall, ToolOutcome]] = []
                     for offset, call, future in submitted:
@@ -4213,14 +4445,46 @@ class _Loop:
             call = calls[index]
             emit_call(call)
             try:
-                outcome = invoke(call)
+                if call.name in ("finish",):
+                    outcome = invoke(call)
+                else:
+                    entry = self._pending_calls.get(str(call.id))
+                    handle = entry.get("handle") if entry else None
+                    act = entry.get("action") if entry else None
+                    old_parent = getattr(self.cfg, "_action_parent_action_id", None)
+                    if act == "delegate" and handle is not None \
+                            and getattr(handle, "action_id", ""):
+                        try:
+                            self.cfg._action_parent_action_id = handle.action_id
+                        except Exception:
+                            pass
+                    try:
+                        outcome = invoke(call)
+                    finally:
+                        if act == "delegate" and handle is not None \
+                                and getattr(handle, "action_id", ""):
+                            try:
+                                if old_parent is None:
+                                    delattr(self.cfg, "_action_parent_action_id")
+                                else:
+                                    self.cfg._action_parent_action_id = old_parent
+                            except Exception:
+                                pass
             except Exception as exc:
                 outcome = ToolOutcome(
                     f"ERROR: `{call.name}` failed unexpectedly "
                     f"({type(exc).__name__}: {str(exc)[:200]}).", ok=False)
+            self._finish_tool_action(call, outcome)
             merge_outcome(index, call, outcome)
             index += 1
 
+        for _entry in list(self._pending_calls.values()):
+            if not _entry.get("done"):
+                try:
+                    _entry["handle"].finish(ok=False)
+                except Exception:
+                    pass
+                _entry["done"] = True
         full_calls = list(calls)
         for extra in turn.tool_calls[MAX_CALLS_PER_TURN:]:
             full_calls.append(extra)
@@ -4379,6 +4643,23 @@ class _Loop:
             # explanation surface). Counters are observations, never savings.
             self.emit("economy_counters",
                       **self._economy.snapshot_counters())
+        if self._action_recorder is not None and res.summary:
+            self._action_recorder.note_reply(res.summary)
+            if not self._action_reply_recorded:
+                tw = self._turn_window or (None, None, None, None)
+                h = action_log_mod.begin(
+                    self.cfg, phase="answer", action="reply",
+                    source="interleaved",
+                    start_epoch=tw[0], start_mono=tw[1],
+                    meta={"streamed": False,
+                          "truncated": bool(res.incomplete)})
+                if h.recorder is not None:
+                    h.finish(
+                        ok=bool(res.ok),
+                        citation=action_log_mod.reply_has_citation(res.summary),
+                        end_epoch=tw[2], end_mono=tw[3],
+                        meta={"streamed": False,
+                              "truncated": bool(res.incomplete)})
         self.emit("finish", ok=res.ok, stop_reason=res.stop_reason,
                   summary=res.summary[:1000], changed_files=res.changed_files,
                   turns=res.turns, tool_calls=res.tool_calls,
