@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -378,6 +379,67 @@ def _contained_relative(root: str | Path, raw: Any) -> str:
         raise RescueDenied(("path_outside_workspace",)) from exc
 
 
+def _validate_state_dir(
+    workspace_root: str | Path, state_dir: Path,
+) -> Path:
+    """Validate durable state directory containment and reject symlinks."""
+    base = _workspace_root(workspace_root)
+    state_dir_p = Path(state_dir)
+    if not state_dir_p.is_absolute():
+        state_dir_p = base / state_dir_p
+    try:
+        rel = state_dir_p.relative_to(base)
+    except ValueError as exc:
+        raise RescueDenied(("state_path_outside_workspace",)) from exc
+    if not rel.parts or any(part == ".." for part in rel.parts):
+        raise RescueDenied(("state_path_outside_workspace",))
+    cur = base
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise RescueDenied(("state_path_symlink_not_allowed",
+                                "state_path_outside_workspace"))
+        if cur.exists() and not cur.is_dir():
+            raise RescueDenied(("invalid_state_dir",))
+    try:
+        resolved = state_dir_p.resolve(strict=False)
+    except OSError as exc:
+        raise RescueDenied(("invalid_state_dir",)) from exc
+    if resolved == base or base not in resolved.parents:
+        raise RescueDenied(("state_path_outside_workspace",))
+    return state_dir_p
+
+
+def _validate_state_file(
+    workspace_root: str | Path, state_dir: Path, target: Path,
+) -> Path:
+    """Validate a durable state/lock file under a contained state dir."""
+    base = _workspace_root(workspace_root)
+    state_dir_p = _validate_state_dir(workspace_root, state_dir)
+    target_p = Path(target)
+    if not target_p.is_absolute():
+        target_p = state_dir_p / target_p
+    try:
+        rel = target_p.relative_to(state_dir_p)
+    except ValueError as exc:
+        raise RescueDenied(("state_path_outside_workspace",)) from exc
+    if not rel.parts or any(part == ".." for part in rel.parts):
+        raise RescueDenied(("state_path_outside_workspace",))
+    cur = state_dir_p
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise RescueDenied(("state_path_symlink_not_allowed",
+                                "state_path_outside_workspace"))
+    try:
+        resolved = target_p.resolve(strict=False)
+    except OSError as exc:
+        raise RescueDenied(("invalid_state_path",)) from exc
+    if state_dir_p not in resolved.parents or base not in resolved.parents:
+        raise RescueDenied(("state_path_outside_workspace",))
+    return target_p
+
+
 def _filter_files_payload(files: Any, segments: Iterable[Any]) -> Any:
     """Reduce an extra ``files`` payload to the surviving segment content."""
     segs = list(segments or ())
@@ -511,6 +573,168 @@ def _sanitize_extra(extra: Any, segments: Iterable[Any]) -> dict:
             continue
         clean[key] = value
     return clean
+
+
+def _normalize_wire_payload(
+    payload_obj: Any, dest: Any, *, max_output_tokens: int,
+) -> tuple[Any, int]:
+    """Bind payload model/token/multiplicity fields to the priced destination."""
+    effective_max_tokens = int(max_output_tokens or 0)
+    if not isinstance(payload_obj, dict):
+        return payload_obj, effective_max_tokens
+    payload_obj = dict(payload_obj)
+
+    dest_model = str(getattr(dest, "model", "") or "").strip()
+    if "model" in payload_obj and payload_obj["model"] is not None:
+        raw_model = payload_obj["model"]
+        if not isinstance(raw_model, str):
+            raise RescueDenied(("invalid_payload_model",))
+        req_model = raw_model.strip()
+        if dest_model:
+            if req_model != dest_model:
+                raise RescueDenied(("payload_model_mismatch",))
+        elif req_model:
+            raise RescueDenied(("payload_model_mismatch",))
+    if dest_model:
+        payload_obj["model"] = dest_model
+
+    count_values: list[tuple[str, Any]] = []
+    for key in ("n", "best_of", "num_completions", "num_generations"):
+        if key in payload_obj and payload_obj[key] is not None:
+            count_values.append((key, payload_obj[key]))
+    gen_cfg_raw = payload_obj.get("generationConfig")
+    if isinstance(gen_cfg_raw, dict):
+        gen_cfg = dict(gen_cfg_raw)
+        payload_obj["generationConfig"] = gen_cfg
+        if gen_cfg.get("candidateCount") is not None:
+            count_values.append(("generationConfig.candidateCount",
+                                 gen_cfg.get("candidateCount")))
+    else:
+        gen_cfg = None
+    for _label, raw_count in count_values:
+        if (isinstance(raw_count, bool)
+                or not isinstance(raw_count, int)
+                or raw_count <= 0):
+            raise RescueDenied(("invalid_completion_count",))
+        if raw_count > 1:
+            raise RescueDenied(("unsupported_multiple_completions",))
+
+    policy_max_tokens = int(max_output_tokens or 0)
+    present_top_keys: list[str] = []
+    for tok_key in ("max_tokens", "max_completion_tokens",
+                    "max_output_tokens"):
+        if tok_key in payload_obj and payload_obj[tok_key] is not None:
+            present_top_keys.append(tok_key)
+            raw_tok = payload_obj[tok_key]
+            if isinstance(raw_tok, bool):
+                raise RescueDenied(("invalid_max_tokens",))
+            try:
+                req_tok = int(raw_tok)
+            except (TypeError, ValueError) as exc:
+                raise RescueDenied(("invalid_max_tokens",)) from exc
+            if req_tok <= 0:
+                raise RescueDenied(("invalid_max_tokens",))
+            if req_tok > policy_max_tokens:
+                raise RescueDenied(("max_tokens_exceeds_policy",))
+            effective_max_tokens = min(effective_max_tokens, req_tok)
+    gen_max_present = False
+    if isinstance(gen_cfg, dict) and gen_cfg.get("maxOutputTokens") is not None:
+        gen_max_present = True
+        raw_tok = gen_cfg.get("maxOutputTokens")
+        if isinstance(raw_tok, bool):
+            raise RescueDenied(("invalid_max_tokens",))
+        try:
+            req_tok = int(raw_tok)
+        except (TypeError, ValueError) as exc:
+            raise RescueDenied(("invalid_max_tokens",)) from exc
+        if req_tok <= 0:
+            raise RescueDenied(("invalid_max_tokens",))
+        if req_tok > policy_max_tokens:
+            raise RescueDenied(("max_tokens_exceeds_policy",))
+        effective_max_tokens = min(effective_max_tokens, req_tok)
+    for tok_key in present_top_keys:
+        payload_obj[tok_key] = effective_max_tokens
+    if gen_max_present and isinstance(gen_cfg, dict):
+        gen_cfg["maxOutputTokens"] = effective_max_tokens
+    payload_obj["max_tokens"] = effective_max_tokens
+    return payload_obj, effective_max_tokens
+
+
+def _extract_content_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value if value.strip() else ""
+    if isinstance(value, list):
+        parts: list[str] = []
+        for item in value:
+            text = ""
+            if isinstance(item, str):
+                text = item if item.strip() else ""
+            elif isinstance(item, Mapping):
+                raw_text = item.get("text")
+                if isinstance(raw_text, str):
+                    text = raw_text if raw_text.strip() else ""
+                elif isinstance(raw_text, Mapping):
+                    raw_val = raw_text.get("value")
+                    if isinstance(raw_val, str) and raw_val.strip():
+                        text = raw_val
+                if not text:
+                    raw_content = item.get("content")
+                    if isinstance(raw_content, str) and raw_content.strip():
+                        text = raw_content
+            if text:
+                parts.append(text)
+        return "\n".join(parts)
+    return ""
+
+
+def _extract_advice_from_mapping(data: Mapping[str, Any]) -> str:
+    for key in ("advice", "text", "output_text"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    content = _extract_content_text(data.get("content"))
+    if content:
+        return content
+    choices = data.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            if not isinstance(choice, Mapping):
+                continue
+            message = choice.get("message")
+            if isinstance(message, Mapping):
+                text = _extract_content_text(message.get("content"))
+                if text:
+                    return text
+            delta = choice.get("delta")
+            if isinstance(delta, Mapping):
+                text = _extract_content_text(delta.get("content"))
+                if text:
+                    return text
+            text = _extract_content_text(choice.get("text"))
+            if text:
+                return text
+    output = data.get("output")
+    if isinstance(output, list):
+        for item in output:
+            if not isinstance(item, Mapping):
+                continue
+            text = _extract_content_text(item.get("content"))
+            if text:
+                return text
+            text = _extract_content_text(item.get("text"))
+            if text:
+                return text
+    candidates = data.get("candidates")
+    if isinstance(candidates, list):
+        for cand in candidates:
+            if not isinstance(cand, Mapping):
+                continue
+            cand_content = cand.get("content")
+            if isinstance(cand_content, Mapping):
+                text = _extract_content_text(cand_content.get("parts"))
+                if text:
+                    return text
+    return ""
 
 
 def _cost_decimal(value: Any) -> Decimal:
@@ -708,31 +932,49 @@ def _normalize_file_sources(
     if isinstance(files, Mapping):
         hashes: dict[str, str] = {}
         disk_paths: list[str] = []
-        for key, value in files.items():
-            name = str(key)
+        disk_set: set[str] = set()
+        items = [(str(key), value) for key, value in files.items()]
+        # Pass 1: disk-backed entries are canonicalized and always win.
+        for name, value in items:
+            if value is not None:
+                continue
+            if root is not None:
+                rel = _contained_relative(root, name)
+                disk_snap = snapshot_files((rel,), root=root)
+                hashes[rel] = disk_snap[rel]
+            else:
+                rel = name
+                disk_snap = snapshot_files((name,), root=None)
+                hashes[rel] = disk_snap[name]
+            if rel not in disk_set:
+                disk_set.add(rel)
+                disk_paths.append(rel)
+        # Pass 2: inline entries cannot overwrite a disk-backed canonical path.
+        for name, value in items:
             if value is None:
-                if root is not None:
-                    rel = _contained_relative(root, name)
-                    disk_snap = snapshot_files((rel,), root=root)
-                    hashes[rel] = disk_snap[rel]
-                    disk_paths.append(rel)
-                else:
-                    disk_snap = snapshot_files((name,), root=None)
-                    hashes[name] = disk_snap[name]
-                    disk_paths.append(name)
                 continue
             if root is not None and name:
-                _contained_path(root, name)
+                rel = _contained_relative(root, name)
+            else:
+                rel = name
+            if rel in disk_set:
+                continue
             if isinstance(value, (bytes, bytearray)):
                 data = bytes(value)
             else:
                 data = str(value).encode("utf-8")
-            hashes[name] = _sha256_bytes(data)
+            hashes[rel] = _sha256_bytes(data)
         return hashes, tuple(disk_paths)
     paths = tuple(str(p) for p in files)
     if root is not None:
+        canonical: list[str] = []
+        seen: set[str] = set()
         for p in paths:
-            _contained_path(root, p)
+            rel = _contained_relative(root, p)
+            if rel not in seen:
+                seen.add(rel)
+                canonical.append(rel)
+        paths = tuple(canonical)
     return snapshot_files(paths, root=root), paths
 
 
@@ -1158,7 +1400,44 @@ class ScopedRescueSession:
         self.egress_bytes = 0
         self.egress_cost_usd = 0.0
         if self.state_path is not None:
+            self._validate_session_state_paths()
             self._load_state()
+
+    def _validate_session_state_paths(self) -> None:
+        if self.state_path is None:
+            return
+        target = Path(self.state_path)
+        lock = target.with_name(target.name + ".lock")
+        root = self.workspace_root
+        if root is None:
+            for path in (target, lock):
+                if path.is_symlink():
+                    raise RescueDenied((
+                        "state_path_symlink_not_allowed",))
+            return
+        base = _workspace_root(root)
+        for path in (target, lock):
+            path_p = path if path.is_absolute() else (base / path)
+            try:
+                rel = path_p.relative_to(base)
+            except ValueError as exc:
+                raise RescueDenied((
+                    "state_path_outside_workspace",)) from exc
+            if not rel.parts or any(part == ".." for part in rel.parts):
+                raise RescueDenied(("state_path_outside_workspace",))
+            cur = base
+            for part in rel.parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise RescueDenied((
+                        "state_path_symlink_not_allowed",
+                        "state_path_outside_workspace"))
+            try:
+                resolved = path_p.resolve(strict=False)
+            except OSError as exc:
+                raise RescueDenied(("invalid_state_path",)) from exc
+            if resolved == base or base not in resolved.parents:
+                raise RescueDenied(("state_path_outside_workspace",))
 
     # -- durable state across restarts -------------------------------------
     @contextlib.contextmanager
@@ -1166,9 +1445,20 @@ class ScopedRescueSession:
         lock_path = None
         fd = None
         if self.state_path is not None:
+            self._validate_session_state_paths()
             lock_path = self.state_path.with_name(self.state_path.name + ".lock")
             lock_path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            self._validate_session_state_paths()
+            try:
+                fd = os.open(
+                    str(lock_path),
+                    os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                    0o600)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise RescueDenied((
+                        "state_path_symlink_not_allowed",)) from exc
+                raise
             try:
                 os.chmod(lock_path, 0o600)
             except OSError:
@@ -1328,11 +1618,28 @@ class ScopedRescueSession:
             self._reload_state()
 
     def _reload_state(self) -> None:
-        if self.state_path is None or not self.state_path.exists():
+        if self.state_path is None:
+            return
+        self._validate_session_state_paths()
+        if not self.state_path.exists():
             return
         try:
-            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            fd = os.open(
+                str(self.state_path),
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise RescueDenied((
+                    "state_path_symlink_not_allowed",)) from exc
+            raise RescueConsentError(("rescue_state_corrupt",)) from exc
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                text_data = fh.read()
+        except OSError as exc:
+            raise RescueConsentError(("rescue_state_corrupt",)) from exc
+        try:
+            raw = json.loads(text_data)
+        except ValueError as exc:
             raise RescueConsentError(("rescue_state_corrupt",)) from exc
         if not isinstance(raw, Mapping):
             raise RescueConsentError(("rescue_state_corrupt",))
@@ -1400,6 +1707,7 @@ class ScopedRescueSession:
     def _save_state(self) -> None:
         if self.state_path is None:
             return
+        self._validate_session_state_paths()
         payload = {
             "version": 1,
             "previews": [self._preview_state(p) for p in self._previews.values()],
@@ -1412,6 +1720,7 @@ class ScopedRescueSession:
         }
         data = json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n"
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        self._validate_session_state_paths()
         tmp = ""
         try:
             fd, tmp = tempfile.mkstemp(
@@ -1579,23 +1888,13 @@ class ScopedRescueSession:
         cfg = self.billing_cfg
         if cfg is None:
             return None, 0.0
+        payload_obj, eff_max_tokens = _normalize_wire_payload(
+            payload_obj, dest,
+            max_output_tokens=int(self.max_output_tokens or 0))
         messages = None
         if isinstance(payload_obj, Mapping) and isinstance(
                 payload_obj.get("messages"), list):
             messages = list(payload_obj.get("messages"))
-        eff_max_tokens = int(self.max_output_tokens or 0)
-        if isinstance(payload_obj, Mapping):
-            raw_tok = payload_obj.get("max_tokens")
-            if raw_tok is not None and not isinstance(raw_tok, bool):
-                try:
-                    parsed_tok = int(raw_tok)
-                except (TypeError, ValueError) as exc:
-                    raise RescueDenied(("invalid_max_tokens",)) from exc
-                if parsed_tok <= 0:
-                    raise RescueDenied(("invalid_max_tokens",))
-                if parsed_tok > eff_max_tokens:
-                    raise RescueDenied(("max_tokens_exceeds_policy",))
-                eff_max_tokens = parsed_tok
         billing_cfg = self._destination_billing_cfg(cfg, dest)
         wire_model = str(getattr(dest, "model", "") or "").strip()
         quote = billing.quote_attempt(
@@ -1860,36 +2159,16 @@ class ScopedRescueSession:
             payload_obj = payload_override
         else:
             payload_obj = op.messages_from_segments(segments, extra=safe_extra)
-        # Include the effective output bound on the wire payload that was
-        # priced, so the estimate and bytes-on-wire cannot diverge; refuse
-        # caller extra max_tokens overrides above policy instead of clamping.
-        effective_max_tokens = int(self.max_output_tokens or 0)
-        if isinstance(payload_obj, dict):
-            payload_obj = dict(payload_obj)
-            for tok_key in ("max_tokens", "max_completion_tokens",
-                            "max_output_tokens"):
-                if tok_key in payload_obj and payload_obj[tok_key] is not None:
-                    raw_tok = payload_obj[tok_key]
-                    if isinstance(raw_tok, bool):
-                        self._record("preview_denied",
-                                     reasons=["invalid_max_tokens"])
-                        raise RescueDenied(("invalid_max_tokens",))
-                    try:
-                        req_tok = int(raw_tok)
-                    except (TypeError, ValueError) as exc:
-                        self._record("preview_denied",
-                                     reasons=["invalid_max_tokens"])
-                        raise RescueDenied(("invalid_max_tokens",)) from exc
-                    if req_tok <= 0:
-                        self._record("preview_denied",
-                                     reasons=["invalid_max_tokens"])
-                        raise RescueDenied(("invalid_max_tokens",))
-                    if req_tok > effective_max_tokens:
-                        self._record("preview_denied",
-                                     reasons=["max_tokens_exceeds_policy"])
-                        raise RescueDenied(("max_tokens_exceeds_policy",))
-                    effective_max_tokens = min(effective_max_tokens, req_tok)
-            payload_obj["max_tokens"] = effective_max_tokens
+        # Bind wire model, token caps and completion multiplicity to the
+        # priced destination/policy before quoting and before serialization.
+        try:
+            payload_obj, _effective_max_tokens = _normalize_wire_payload(
+                payload_obj, destination,
+                max_output_tokens=int(self.max_output_tokens or 0))
+        except RescueDenied as exc:
+            self._record("preview_denied", reasons=list(exc.reasons),
+                         provider=destination.provider)
+            raise
         try:
             quote = self.gate.quote(
                 request, payload_obj, excluded_texts=blocked_texts, now=now)
@@ -2421,6 +2700,14 @@ class ScopedRescueSession:
                     hosted_egress_attempted=False,
                 )
             try:
+                payload_obj, _eff_max_tokens = _normalize_wire_payload(
+                    payload_obj, dest,
+                    max_output_tokens=int(self.max_output_tokens or 0))
+            except RescueDenied as exc:
+                self._record("dispatch_denied", nonce=cv.nonce,
+                             reasons=list(exc.reasons))
+                raise
+            try:
                 quote = self.gate.quote(route_request, payload_obj, now=now)
             except Exception as exc:
                 reasons = tuple(getattr(exc, "reasons", ()) or (
@@ -2560,23 +2847,48 @@ class ScopedRescueSession:
                 hosted_egress_attempted=True,
             )
         result: dict = {}
+        advice_text = ""
+        raw_cost: Any = 0.0
         if isinstance(raw, Mapping):
             result = dict(raw)
-            if "body" in result and "advice" not in result and \
-                    "text" not in result:
+            if "body" in result:
                 body = result.get("body")
                 if isinstance(body, (bytes, bytearray)):
                     text_body = bytes(body).decode("utf-8", "replace")
                 else:
                     text_body = str(body or "")
-                try:
-                    parsed = json.loads(text_body) if text_body else {}
-                except ValueError:
-                    parsed = {"advice": text_body}
-                if isinstance(parsed, Mapping):
+                marker = object()
+                parsed: Any = marker
+                if text_body:
+                    try:
+                        parsed = json.loads(text_body)
+                    except ValueError:
+                        parsed = marker
+                if parsed is marker:
+                    advice_text = text_body if text_body.strip() else ""
+                elif isinstance(parsed, Mapping):
+                    outer_status = result.get("status_code")
+                    outer_bytes = result.get("bytes_sent")
+                    outer_advice = {
+                        key: result[key]
+                        for key in ("advice", "text", "output_text")
+                        if isinstance(result.get(key), str)
+                        and result[key].strip()
+                    }
                     result.update(dict(parsed))
+                    if outer_status is not None:
+                        result["status_code"] = outer_status
+                    if outer_bytes is not None:
+                        result["bytes_sent"] = outer_bytes
+                    for key, value in outer_advice.items():
+                        result[key] = value
+                    advice_text = _extract_advice_from_mapping(result)
+                elif isinstance(parsed, str):
+                    advice_text = parsed if parsed.strip() else ""
                 else:
-                    result.setdefault("advice", text_body)
+                    advice_text = ""
+            else:
+                advice_text = _extract_advice_from_mapping(result)
             status_code = int(result.get("status_code") or 0)
             if status_code and status_code >= 400:
                 self._record("consultation_failed", nonce=cv.nonce,
@@ -2611,15 +2923,13 @@ class ScopedRescueSession:
                     preview_id=preview.preview_id,
                     hosted_egress_attempted=True,
                 )
-            advice_text = str(result.get(
-                "advice", result.get("text", result.get("content", ""))))
             raw_cost = result.get(
                 "cost_usd", result.get("cost", result.get("usage_cost", 0.0)))
         elif isinstance(raw, str):
-            advice_text = raw
+            advice_text = raw if raw.strip() else ""
             raw_cost = 0.0
         else:
-            advice_text = str(raw or "")
+            advice_text = ""
             raw_cost = 0.0
         try:
             cost_usd = float(_cost_decimal(raw_cost or 0.0))
@@ -2642,6 +2952,24 @@ class ScopedRescueSession:
                 cost_usd=cost_usd,
                 max_cost_usd=cv.max_cost_usd,
                 reason="reported_cost_exceeds_max_bound",
+                nonce=cv.nonce,
+                preview_id=preview.preview_id,
+                hosted_egress_attempted=True,
+            )
+        if not str(advice_text or "").strip():
+            self._record("consultation_failed", nonce=cv.nonce,
+                         preview_id=preview.preview_id,
+                         reason="empty_advice",
+                         bytes_transferred=bytes_sent)
+            return ScopedRescueOutcome(
+                status="consultation_failed",
+                provider=dest.provider,
+                endpoint=dest.endpoint,
+                bytes_transferred=bytes_sent,
+                cost_usd=cost_usd,
+                max_cost_usd=cv.max_cost_usd,
+                advice=None,
+                reason="empty_advice",
                 nonce=cv.nonce,
                 preview_id=preview.preview_id,
                 hosted_egress_attempted=True,
@@ -2726,6 +3054,15 @@ class ScopedRescueSession:
         if stored is None or stored.nonce != advice.nonce or \
                 stored.payload_hash != advice.payload_hash:
             raise RescueError(("unknown_advice",))
+        if (not str(advice.text or "").strip()
+                or not str(stored.text or "").strip()
+                or stored.text != advice.text):
+            self._record("apply_refused",
+                         consultation_id=advice.consultation_id,
+                         reasons=["empty_advice"])
+            return LocalApplicationResult(
+                status="refused", applied=False, verified=False,
+                success=False, reason="empty_advice")
         try:
             files_ok = self._check_files(
                 advice.file_hashes, advice.file_paths, current_files)
@@ -2766,6 +3103,37 @@ class ScopedRescueSession:
                 status="apply_failed", applied=False, verified=False,
                 success=False, reason="local_apply_returned_false",
                 apply_result=apply_result)
+        if isinstance(apply_result, Mapping) and \
+                apply_result.get("applied_path"):
+            artifact_path = Path(str(apply_result.get("applied_path")))
+            if (not artifact_path.is_absolute()
+                    and self.workspace_root is not None):
+                artifact_path = self.workspace_root / artifact_path
+            artifact_ok = False
+            try:
+                if (not artifact_path.is_symlink()
+                        and artifact_path.exists()
+                        and artifact_path.is_file()
+                        and artifact_path.stat().st_size > 0):
+                    if self.workspace_root is not None:
+                        base = _workspace_root(self.workspace_root)
+                        resolved = artifact_path.resolve(strict=False)
+                        artifact_ok = (
+                            resolved != base and base in resolved.parents)
+                    else:
+                        artifact_ok = True
+            except OSError:
+                artifact_ok = False
+            if not artifact_ok:
+                self._record(
+                    "apply_failed",
+                    consultation_id=advice.consultation_id,
+                    reason="empty_or_missing_applied_artifact")
+                return LocalApplicationResult(
+                    status="apply_failed", applied=False, verified=False,
+                    success=False,
+                    reason="empty_or_missing_applied_artifact",
+                    apply_result=apply_result)
         self._record("local_applied", consultation_id=advice.consultation_id,
                      baseline_revision=advice.baseline_revision)
         verified = False
@@ -3191,7 +3559,7 @@ def check_cfg_rescue_consent(cfg: Any, provider: str = "") -> None:
 
 def rescue_state_dir(cfg: Any, root: str | Path | None = None) -> Path:
     base = _workspace_root(root if root is not None else Path.cwd())
-    return base / ".pedacito" / "rescue"
+    return _validate_state_dir(base, base / ".pedacito" / "rescue")
 
 
 def rescue_session_from_cfg(cfg: Any, root: str | Path | None = None, *,
@@ -3221,25 +3589,46 @@ def rescue_session_from_cfg(cfg: Any, root: str | Path | None = None, *,
         if sp.is_absolute():
             raise RescueDenied(("state_path_outside_workspace",
                                 "absolute_path_not_allowed"))
-        try:
-            pinned_state = (state_dir / sp).resolve(strict=False)
-        except OSError as exc:
-            raise RescueDenied(("invalid_state_path",)) from exc
-        if pinned_state == state_dir or state_dir not in pinned_state.parents:
-            raise RescueDenied(("state_path_outside_workspace",))
+        pinned_state = state_dir / sp
+    pinned_state = _validate_state_file(
+        workspace_root, state_dir, pinned_state)
+    pinned_lock = pinned_state.with_name(pinned_state.name + ".lock")
+    durable_files = [
+        state_dir / "state.json",
+        state_dir / "state.json.lock",
+        state_dir / "outbound_consent.json",
+        state_dir / "outbound_consent.json.lock",
+        state_dir / "audit.jsonl",
+        state_dir / "billing_ledger.json",
+        state_dir / "billing_ledger.json.lock",
+        pinned_state,
+        pinned_lock,
+    ]
+    seen_files: set[Path] = set()
+    for durable_file in durable_files:
+        if durable_file in seen_files:
+            continue
+        seen_files.add(durable_file)
+        _validate_state_file(workspace_root, state_dir, durable_file)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    _validate_state_dir(workspace_root, state_dir)
     try:
-        state_dir.mkdir(parents=True, exist_ok=True)
         for lock_name in ("state.json.lock", "outbound_consent.json.lock",
                           "billing_ledger.json.lock"):
             lpath = state_dir / lock_name
-            lfd = os.open(str(lpath), os.O_CREAT | os.O_RDWR, 0o600)
+            lfd = os.open(
+                str(lpath),
+                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                0o600)
             os.close(lfd)
             try:
                 os.chmod(lpath, 0o600)
             except OSError:
                 pass
-    except OSError:
-        pass
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise RescueDenied((
+                "state_path_symlink_not_allowed",)) from exc
     if consent_store is None:
         consent_store = op.ConsentStore(state_dir / "outbound_consent.json")
     if audit is None:
@@ -3367,27 +3756,63 @@ def rescue_local_apply(root: Path, cfg: Any, apply_path: str = ""):
     if apply_path:
         # Validate now so caller-supplied escapes fail before any local write.
         _contained_path(root_p, apply_path)
+    def _reject_symlinked_target(raw_target: Path) -> None:
+        candidate = raw_target
+        if not candidate.is_absolute():
+            candidate = root_p / candidate
+        try:
+            rel = candidate.relative_to(root_p)
+        except ValueError:
+            return
+        cur = root_p
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise RescueDenied((
+                    "state_path_symlink_not_allowed",
+                    "path_outside_workspace"))
     def _apply(advice: RescueAdvice) -> dict:
+        if not str(advice.text or "").strip():
+            raise RescueDenied(("empty_advice",))
         if apply_path:
+            _reject_symlinked_target(Path(apply_path))
             target = _contained_path(root_p, apply_path)
         else:
-            target = (root_p / ".pedacito" / "rescue" / "applied"
-                      / f"{advice.consultation_id}.txt")
+            for rel_dir in (".pedacito", ".pedacito/rescue",
+                            ".pedacito/rescue/applied"):
+                dir_path = root_p / rel_dir
+                if dir_path.is_symlink():
+                    raise RescueDenied((
+                        "state_path_symlink_not_allowed",
+                        "state_path_outside_workspace"))
+            raw_target = (root_p / ".pedacito" / "rescue" / "applied"
+                          / f"{advice.consultation_id}.txt")
+            _reject_symlinked_target(raw_target)
             target = _contained_path(
-                root_p, target.relative_to(root_p).as_posix())
+                root_p, raw_target.relative_to(root_p).as_posix())
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             # Re-check after mkdir in case a parent symlink changed.
+            _reject_symlinked_target(target)
+            if target.is_symlink():
+                raise RescueDenied((
+                    "state_path_symlink_not_allowed",
+                    "path_outside_workspace"))
             resolved = target.resolve(strict=False)
             if resolved != root_p and root_p not in resolved.parents:
                 raise RescueDenied(("path_outside_workspace",))
             target.write_text(str(advice.text), encoding="utf-8")
+            if not target.is_file() or target.is_symlink():
+                raise RescueDenied(("apply_write_failed",))
+            size = target.stat().st_size
+            if size <= 0:
+                raise RescueDenied(("empty_applied_artifact",))
         except RescueError:
             raise
         except OSError as exc:
             raise RescueDenied(("apply_write_failed",)) from exc
         return {"applied_path": str(target), "consultation_id":
-                advice.consultation_id}
+                advice.consultation_id, "bytes_written": size}
     return _apply
 
 
@@ -3471,36 +3896,44 @@ def rescue_workflow_action(cfg: Any, root: str | Path, action: str,
             raise RescueDenied(("invalid_extra",))
         extra = dict(raw_extra or {})
         extra.update(extra_files or {})
-        files_arg = None
-        if params.get("snapshot_paths"):
-            # Revision binding tracks disk paths so changed files are detected
-            # at dispatch/apply even across process restarts.
-            files_arg = _snapshot_paths()
-        elif params.get("files"):
-            raw_files = params["files"]
+        disk_paths: list[str] = []
+        inline_files: dict[str, str] = {}
+        raw_snapshots = params.get("snapshot_paths")
+        if raw_snapshots is not None:
+            if not isinstance(raw_snapshots, (list, tuple)):
+                raise RescueDenied(("invalid_snapshot_paths",))
+            for p in raw_snapshots:
+                rel = _contained_relative(root_path, p)
+                if rel not in disk_paths:
+                    disk_paths.append(rel)
+        raw_files = params.get("files")
+        if raw_files is not None:
             if not isinstance(raw_files, (list, tuple)):
                 raise RescueDenied(("invalid_files",))
-            if all(not isinstance(f, Mapping) for f in raw_files):
-                files_arg = [_contained_relative(root_path, p)
-                             for p in raw_files]
-            else:
-                files_arg = {}
-                for f in raw_files:
-                    if isinstance(f, Mapping):
-                        path_key = str(f.get("path") or f.get("name") or "")
-                        inline_text = (
-                            f.get("text") if f.get("text") is not None
-                            else f.get("content"))
-                        if inline_text is None:
-                            rel = _contained_relative(root_path, path_key)
-                            files_arg[rel] = None
-                        else:
-                            if path_key:
-                                _contained_path(root_path, path_key)
-                            files_arg[path_key] = str(inline_text)
+            for f in raw_files:
+                if isinstance(f, Mapping):
+                    path_key = str(f.get("path") or f.get("name") or "")
+                    inline_text = (
+                        f.get("text") if f.get("text") is not None
+                        else f.get("content"))
+                    if inline_text is None:
+                        rel = _contained_relative(root_path, path_key)
+                        if rel not in disk_paths:
+                            disk_paths.append(rel)
                     else:
-                        rel = _contained_relative(root_path, f)
-                        files_arg[rel] = None
+                        if path_key:
+                            rel = _contained_relative(root_path, path_key)
+                        else:
+                            rel = path_key
+                        inline_files[rel] = str(inline_text)
+                else:
+                    rel = _contained_relative(root_path, f)
+                    if rel not in disk_paths:
+                        disk_paths.append(rel)
+        merged_files = dict(inline_files)
+        for rel in disk_paths:
+            merged_files[rel] = None
+        files_arg = merged_files or None
         pv = session.preview(
             blocker, destination=dest, segments=segs,
             extra=extra, files=files_arg,
@@ -3539,8 +3972,16 @@ def rescue_workflow_action(cfg: Any, root: str | Path, action: str,
                 "consent": consent.to_dict()}
     if op_name == "dispatch":
         current_files = params.get("current_files")
-        if current_files is None and params.get("snapshot_paths"):
+        raw_snapshots = params.get("snapshot_paths")
+        if raw_snapshots is not None and not isinstance(
+                raw_snapshots, (list, tuple)):
+            raise RescueDenied(("invalid_snapshot_paths",))
+        if current_files is None and raw_snapshots:
             current_files = _snapshot_paths()
+        elif isinstance(current_files, Mapping) and raw_snapshots:
+            current_files = dict(current_files)
+            for rel in _snapshot_paths():
+                current_files[rel] = None
         outcome = session.dispatch(
             str(params.get("nonce") or params.get("consent") or ""),
             current_files=current_files,
@@ -3570,8 +4011,16 @@ def rescue_workflow_action(cfg: Any, root: str | Path, action: str,
         else:
             raise RescueError(("consultation_id_required",))
         current_files = params.get("current_files")
-        if current_files is None and params.get("snapshot_paths"):
+        raw_snapshots = params.get("snapshot_paths")
+        if raw_snapshots is not None and not isinstance(
+                raw_snapshots, (list, tuple)):
+            raise RescueDenied(("invalid_snapshot_paths",))
+        if current_files is None and raw_snapshots:
             current_files = _snapshot_paths()
+        elif isinstance(current_files, Mapping) and raw_snapshots:
+            current_files = dict(current_files)
+            for rel in _snapshot_paths():
+                current_files[rel] = None
         apply_path = str(params.get("apply_path") or "")
         if apply_path:
             _contained_path(root_path, apply_path)

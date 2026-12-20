@@ -1636,6 +1636,24 @@ def estimate_payload_tokens(
         elif n is not None and out_cap <= 0:
             out_cap = n
 
+    # Completion multiplicity priced by every provider field that requests N
+    # completions; invalid/zero counts make the output bound unknown.
+    valid_counts: list[int] = []
+    for key in ("n", "best_of", "num_completions", "num_generations"):
+        if key in payload and payload[key] is not None:
+            count, bad = _parse_token_bound(payload[key])
+            if bad or count is None or count <= 0:
+                out_invalid = True
+            else:
+                valid_counts.append(count)
+    if isinstance(gen_cfg, dict) and gen_cfg.get("candidateCount") is not None:
+        count, bad = _parse_token_bound(gen_cfg.get("candidateCount"))
+        if bad or count is None or count <= 0:
+            out_invalid = True
+        else:
+            valid_counts.append(count)
+    completion_multiplier = max([1, *valid_counts])
+
     reasoning_budget, reasoning_requested, reasoning_invalid = _extract_reasoning_config(
         payload, effort=effort
     )
@@ -1648,8 +1666,10 @@ def estimate_payload_tokens(
         bound_output = 0
     else:
         # Conservative: reasoning budget is ADDED to the output cap in case a
-        # provider bills it outside max_tokens (prevents under-reservation).
-        bound_output = out_cap + max(0, reasoning_budget)
+        # provider bills it outside max_tokens (prevents under-reservation),
+        # then multiplied by every requested completion.
+        bound_output = (
+            out_cap + max(0, reasoning_budget)) * completion_multiplier
     reasoning_bound = reasoning_budget if reasoning_budget > 0 else (bound_output if reasoning_requested else 0)
 
     # Gemini thinkingBudget compatibility for legacy max_output_tokens display.
@@ -1661,6 +1681,7 @@ def estimate_payload_tokens(
             if not tb_bad and tb_val is not None:
                 if tb_val > 0 and legacy_out_cap > 0 and tb_val > legacy_out_cap:
                     legacy_out_cap = tb_val
+    legacy_out_cap = legacy_out_cap * completion_multiplier
 
     has_cache_markers, cache_ttl_hours, cache_ttl_unknown = _payload_cache_ttl_info(payload)
     storage_requested = bool(payload.get("store") is True or payload.get("storage"))
@@ -1734,6 +1755,7 @@ def estimate_payload_tokens(
         "bound_image_tokens": bound_images,
         "bound_schema_tokens": bound_schemas,
         "bound_output_tokens": bound_output,
+        "completion_multiplier": completion_multiplier,
         "reasoning_bound_tokens": reasoning_bound,
         "reasoning_requested": reasoning_requested,
         "output_cap_tokens": out_cap,
@@ -1798,9 +1820,10 @@ def quote_attempt(
         input_token_bound=input_token_bound,
         proven_input_tokens=proven_input_tokens,
     )
+    payload_model = payload.get("model") if isinstance(payload, dict) else None
     model = str(
         wire_model
-        or (payload.get("model") if isinstance(payload, dict) else "")
+        or payload_model
         or getattr(cfg, "model", "")
         or ""
     ).strip()
@@ -1846,6 +1869,15 @@ def quote_attempt(
     unknown_components = list(est["unknown_components"])
     if storage_unknown:
         unknown_components.append("storage:unknown")
+    wire_model_text = str(wire_model or "").strip()
+    payload_model_text = (
+        str(payload_model).strip()
+        if isinstance(payload_model, str) else "")
+    if payload_model is not None and not isinstance(payload_model, str):
+        unknown_components.append("model:wire_mismatch")
+    elif (wire_model_text and payload_model_text
+          and payload_model_text.lower() != wire_model_text.lower()):
+        unknown_components.append("model:wire_mismatch")
 
     upper_bound: float | None
     defensible_upper: float | None = None

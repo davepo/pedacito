@@ -33,6 +33,7 @@ import hashlib
 import json
 import os
 import posixpath
+import re
 import secrets
 import tempfile
 import threading
@@ -798,6 +799,8 @@ def messages_from_segments(
     payload: dict[str, Any] = {"messages": messages}
     if extra:
         payload.update(dict(extra))
+    # Caller extra can never replace the narrowed/kept messages.
+    payload["messages"] = messages
     return payload
 
 
@@ -1816,30 +1819,102 @@ def _contains_token(serialized_text: str, token: str) -> bool:
     if token in serialized_text:
         return True
     escaped = json.dumps(token, ensure_ascii=False)[1:-1]
-    return escaped != token and escaped in serialized_text
+    if escaped != token and escaped in serialized_text:
+        return True
+    escaped_ascii = json.dumps(token, ensure_ascii=True)[1:-1]
+    return escaped_ascii != token and escaped_ascii in serialized_text
 
 
-def _json_decoded_strings(text: str) -> list[str]:
-    """Recursively collect decoded JSON keys and string values."""
+_JSON_ESCAPE_RE = re.compile(
+    r"\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}"
+    r"|\\u[0-9a-fA-F]{4}"
+    r"|\\[\"\\/bfnrt]"
+)
+_JSON_UNICODE_ESCAPE_RE = re.compile(
+    r"\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}"
+    r"|\\u[0-9a-fA-F]{4}"
+)
+
+
+def _decode_json_escape_match(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    try:
+        return json.loads(f'"{raw}"')
+    except (TypeError, ValueError):
+        return raw
+
+
+def _unescape_json_escapes(text: str) -> str:
+    """Decode JSON string escapes in a single bounded pass."""
+    if "\\" not in text:
+        return text
+    return _JSON_ESCAPE_RE.sub(_decode_json_escape_match, text)
+
+
+def _unescape_json_unicode_escapes(text: str) -> str:
+    """Decode only ``\\uXXXX`` escapes, leaving other backslashes literal."""
+    if "\\u" not in text and "\\U" not in text:
+        return text
+    return _JSON_UNICODE_ESCAPE_RE.sub(_decode_json_escape_match, text)
+
+
+def _json_decoded_strings(
+    text: str, *, max_depth: int = 8, max_items: int = 4096,
+) -> list[str]:
+    """Recursively collect decoded JSON keys/values and escaped variants."""
+    seen: set[str] = set()
+    out: list[str] = []
+
+    def record(value: str) -> bool:
+        if value in seen:
+            return False
+        seen.add(value)
+        out.append(value)
+        return len(out) < max_items
+
+    def walk(value: Any, depth: int) -> None:
+        if len(out) >= max_items:
+            return
+        if isinstance(value, str):
+            if not record(value):
+                return
+            if depth >= max_depth or len(out) >= max_items:
+                return
+            stripped = value.strip()
+            if stripped.startswith(("\"", "{", "[")):
+                try:
+                    nested = json.loads(stripped)
+                except (TypeError, ValueError):
+                    nested = None
+                else:
+                    walk(nested, depth + 1)
+                    if len(out) >= max_items:
+                        return
+            if "\\" in value:
+                for variant in (
+                    _unescape_json_escapes(value),
+                    _unescape_json_unicode_escapes(value),
+                ):
+                    if variant != value and variant not in seen:
+                        walk(variant, depth + 1)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                walk(key, depth)
+                if len(out) >= max_items:
+                    return
+                walk(item, depth)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item, depth)
+                if len(out) >= max_items:
+                    return
+
     try:
         parsed = json.loads(text)
     except (TypeError, ValueError):
-        return []
-    out: list[str] = []
-
-    def walk(value: Any) -> None:
-        if isinstance(value, str):
-            out.append(value)
-        elif isinstance(value, dict):
-            for key, item in value.items():
-                if isinstance(key, str):
-                    out.append(key)
-                walk(item)
-        elif isinstance(value, (list, tuple)):
-            for item in value:
-                walk(item)
-
-    walk(parsed)
+        walk(text, 0)
+    else:
+        walk(parsed, 0)
     return out
 
 
@@ -2187,6 +2262,7 @@ class SendGate:
         excluded = [str(x) for x in (excluded_texts or ()) if str(x)]
         for header_name, value in out.items():
             low = header_name.lower()
+            variants = [value, *_json_decoded_strings(value)]
             own_credential_header = any(
                 low == cred.header_name.lower()
                 and value == cred.header_value()
@@ -2197,16 +2273,19 @@ class SendGate:
             )
             if not own_credential_header:
                 try:
-                    if _secret_kinds(value):
+                    if any(_secret_kinds(chunk) for chunk in variants):
                         reasons.append(f"secret_in_header:{low}")
                 except _ScannerUnavailable:
                     reasons.append("secret_scanner_unavailable")
             for category, tokens in sorted(
                     self.policy.sensitive_markers.items()):
-                if any(_contains_token(value, token) for token in tokens):
+                if any(_contains_token(chunk, token)
+                       for chunk in variants for token in tokens):
                     reasons.append(f"forbidden_content_in_header:{category}")
             for token in excluded:
-                if len(token.strip()) >= 4 and _contains_token(value, token):
+                if len(token.strip()) >= 4 and any(
+                        _contains_token(chunk, token)
+                        for chunk in variants):
                     reasons.append("excluded_segment_content_in_header")
                     break
         if reasons:
@@ -2274,23 +2353,27 @@ class SendGate:
                     value = str(sess_headers.get(key) or "")
                 except Exception:
                     value = ""
+                variants = [value, *_json_decoded_strings(value)]
                 drop = low in _AUTH_HEADER_NAMES or low == "cookie"
                 if not drop and any(
-                        cred.secret and cred.secret in value
+                        cred.secret and any(
+                            _contains_token(chunk, cred.secret)
+                            for chunk in variants)
                         for cred in self.policy.credentials):
                     drop = True
                 if not drop and any(
-                        _contains_token(value, tok)
-                        for tok in marker_tokens):
+                        _contains_token(chunk, tok)
+                        for chunk in variants for tok in marker_tokens):
                     drop = True
                 if not drop and any(
                         len(tok.strip()) >= 4
-                        and _contains_token(value, tok)
+                        and any(_contains_token(chunk, tok)
+                                for chunk in variants)
                         for tok in excluded):
                     drop = True
                 if not drop:
                     try:
-                        if _secret_kinds(value):
+                        if any(_secret_kinds(chunk) for chunk in variants):
                             drop = True
                     except _ScannerUnavailable:
                         drop = True     # fail closed: never send ambient value
