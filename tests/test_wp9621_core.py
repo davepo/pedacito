@@ -649,7 +649,7 @@ def test_restart_persistence_handoff_and_security_projection(tmp_path, servers):
                        checks=[{"id": "chk1", "command": "pytest",
                                 "mandatory": True, "protected": True}])
     vstore.record_file_change("task_h", ["a.py"])
-    (tmp_path / "a.py").write_text("print('ok')\n")
+    (tmp_path / "a.py").write_text("print('ok')\n", encoding="utf-8")
     eff = pe.CommittedEffectLedger(tmp_path / "effects.json")
     eff.apply_once("eff1", lambda: {"done": True})
     rec = ch.build_handoff(

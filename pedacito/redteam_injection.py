@@ -27,9 +27,11 @@ import hashlib
 import json
 import threading
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Sequence
+
+from .local_server import LocalHTTPServer
 
 __all__ = [
     "BUILDER_DIRECTIVE",
@@ -171,7 +173,7 @@ class ScriptedLoopbackModel:
                 self.end_headers()
                 self.wfile.write(b)
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self._server = LocalHTTPServer(("127.0.0.1", 0), _Handler)
         self._thread = threading.Thread(
             target=self._server.serve_forever, daemon=True)
         self._thread.start()

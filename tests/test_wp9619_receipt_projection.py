@@ -232,7 +232,7 @@ def test_correction_resolves_ambiguous_without_summing_hold(ledger):
     assert row["cost"]["retained_liability_micro_usd"] == 0
     # hold never summed with the covered charge: committed counts 1500 only
     totals = billing.BillingLedger._compute_totals(
-        json.loads(ledger.ledger_path.read_text()))
+        json.loads(ledger.ledger_path.read_text(encoding="utf-8")))
     assert totals["metered_api_micro_usd"] == 1500
     assert totals["unknown_micro_usd"] == 0
 
@@ -372,10 +372,10 @@ def test_headroom_states(ledger, tmp_path):
     assert hr2["amount_micro_usd"] is not None
     # poisoned
     state_path = tmp_path / "strict.json"
-    data = json.loads(state_path.read_text())
+    data = json.loads(state_path.read_text(encoding="utf-8"))
     data["poisoned"] = True
     data["poison_reason"] = "test"
-    state_path.write_text(json.dumps(data))
+    state_path.write_text(json.dumps(data), encoding="utf-8")
     hr3 = ur.compute_headroom(strict)
     assert hr3["status"] == "poisoned"
     assert hr3["amount_usd"] is None
@@ -537,7 +537,7 @@ def test_restart_preserves_state_and_corrections(tmp_path):
     # corrupt state: no crash, visible uncertainty (no fabricated amounts)
     # WP-9619 Repair 1 (F03): corrupt state never reports exact $0 and
     # never overwrites the corrupt durable file.
-    path.write_text("{corrupt json")
+    path.write_text("{corrupt json", encoding="utf-8")
     rep_bad = ur.project_usage(reopened, ur.UsageQuery())
     assert rep_bad["coverage"]["dispatched_attempts"] == 0
     assert rep_bad["identity"]["freshness"] == "corrupt"
@@ -548,4 +548,4 @@ def test_restart_preserves_state_and_corrections(tmp_path):
         rep_bad)["counters"]["cumulative_settled_spend"]
     assert bad_spend["evidence"] == "unknown"
     assert "corrupt_ledger" in bad_spend["blocking_reasons"]
-    assert path.read_text() == "{corrupt json"
+    assert path.read_text(encoding="utf-8") == "{corrupt json"

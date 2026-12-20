@@ -177,7 +177,7 @@ try {{
 """
     proc = subprocess.run(
         ["node", "--input-type=module", "-e", script],
-        capture_output=True, text=True, timeout=30)
+        capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert proc.returncode == 0, proc.stderr
     data = json.loads(proc.stdout.strip().splitlines()[-1])
     assert data == {"contract": ur.CONTRACT, "schema": 1, "timezone": "UTC"}

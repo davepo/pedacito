@@ -26,6 +26,7 @@ T = TypeVar("T")
 
 __all__ = [
     "BudgetLedger",
+    "EconomyReceipt",
     "ContextThreadPoolExecutor",
     "RunBudget",
     "RunBudgetError",

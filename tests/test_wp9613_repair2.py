@@ -5,7 +5,7 @@ import hashlib
 import json
 import threading
 from dataclasses import dataclass
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +21,7 @@ from pedacito.outbound_policy import (
     evaluate_policy,
     make_segment,
 )
+from pedacito.local_server import LocalHTTPServer
 
 FILE_CANARY = "CANARY-FILE-9613-r2"
 ML_LINE_1 = 'error: "quoted" \\path\\to\\file\tCANARY-ML-LINE1-9613'
@@ -62,7 +63,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 class _Server:
     def __init__(self):
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.httpd = LocalHTTPServer(("127.0.0.1", 0), _Handler)
         self.httpd.captures = []
         self.thread = threading.Thread(
             target=self.httpd.serve_forever, daemon=True)

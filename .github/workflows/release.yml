@@ -201,7 +201,7 @@ jobs:
             --dist dist
 
       - name: Upload verified release bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-bundle-${{ github.ref_name }}
           path: dist/
@@ -338,7 +338,7 @@ jobs:
           echo "build run ${RUN_ID} provenance matches ${TAG} @ ${EXPECTED_COMMIT}"
 
       - name: Download verified prebuilt bundle (no rebuild)
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-bundle-${{ inputs.promote_tag }}
           path: dist

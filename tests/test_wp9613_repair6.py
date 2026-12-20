@@ -6,7 +6,7 @@ import json
 import threading
 import time
 from collections import UserDict
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import pytest
@@ -19,6 +19,7 @@ from pedacito.outbound_policy import (
     Destination,
     make_segment,
 )
+from pedacito.local_server import LocalHTTPServer
 
 
 FILE_CANARY = "CANARY-FILE-9613-r6"
@@ -48,7 +49,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 class _Server:
     def __init__(self):
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.httpd = LocalHTTPServer(("127.0.0.1", 0), _Handler)
         self.httpd.captures = []
         self.httpd.response_obj = {
             "advice": "local patch suggestion",

@@ -740,10 +740,10 @@ def test_persistence_symlink_safety_corruption_fail_closed_and_concurrency(tmp_p
 
     # Valid JSON with wrong schema fails closed.
     wrong = tmp_path / "wrong.json"
-    wrong.write_text(json.dumps({"schema": "other", "schema_version": 1, "tasks": {}}))
+    wrong.write_text(json.dumps({"schema": "other", "schema_version": 1, "tasks": {}}), encoding="utf-8")
     with pytest.raises(StoreCorruptError):
         CompletionVerdictStore(wrong, root=root)
-    assert json.loads(wrong.read_text())["schema"] == "other"
+    assert json.loads(wrong.read_text(encoding="utf-8"))["schema"] == "other"
 
     # Corruption after open fails closed on the next operation without reset.
     store_path.write_text("{{corrupt", encoding="utf-8")

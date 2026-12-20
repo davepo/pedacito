@@ -352,7 +352,7 @@ console.log('usage JS projection OK');
         runner.write_text(script, encoding="utf-8")
         result = subprocess.run(
             ["node", str(runner), str(module), str(payload)],
-            text=True, capture_output=True, timeout=20, check=False)
+            text=True, encoding="utf-8", capture_output=True, timeout=20, check=False)
     assert result.returncode == 0, result.stderr + result.stdout
     assert "usage JS projection OK" in result.stdout
     assert "innerHTML" not in source

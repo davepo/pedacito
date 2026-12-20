@@ -570,6 +570,7 @@ pathlib.Path(payload["result_path"]).write_text(out, encoding="utf-8")
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
         ))
         result_paths.append(result)
     deadline = time.time() + 30.0

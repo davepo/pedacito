@@ -1942,14 +1942,6 @@ def _extract_decoded_strings(
     return out, truncated
 
 
-def _json_decoded_strings(
-    text: str, *, max_depth: int = 16, max_items: int = 65536,
-) -> list[str]:
-    """Backward-compatible wrapper returning decoded strings only."""
-    return _extract_decoded_strings(
-        text, max_depth=max_depth, max_items=max_items)[0]
-
-
 def _scan_secret_kinds_batched(chunks: Iterable[str]) -> set[str]:
     """Scan many strings in bounded batches, preserving scanner failures."""
     kinds: set[str] = set()

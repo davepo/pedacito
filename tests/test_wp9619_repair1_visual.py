@@ -300,6 +300,6 @@ console.log('canonical EN/ES usage JS rendering OK');
             ["node", str(script), str(module),
              str(ROOT / "pedacito/locales/en.json"),
              str(ROOT / "pedacito/locales/es.json")],
-            text=True, capture_output=True, timeout=20, check=False)
+            text=True, encoding="utf-8", capture_output=True, timeout=20, check=False)
     assert result.returncode == 0, result.stderr + result.stdout
     assert "canonical EN/ES usage JS rendering OK" in result.stdout

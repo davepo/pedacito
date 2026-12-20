@@ -568,6 +568,8 @@ def test_workflows_use_node24_native_github_actions():
         "actions/setup-python": 6,
         "actions/cache": 5,
         "actions/attest-build-provenance": 4,
+        "actions/upload-artifact": 7,
+        "actions/download-artifact": 8,
     }
     found = set()
     for wf in workflows:

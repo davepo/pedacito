@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import pytest
 
@@ -24,6 +24,7 @@ from pedacito.outbound_policy import (
     make_segment,
     serialize_payload,
 )
+from pedacito.local_server import LocalHTTPServer
 
 FILE_CANARY = "CANARY-FILE-9613-a1b2"
 LOG_CANARY = "CANARY-LOG-9613-c3d4"
@@ -55,7 +56,7 @@ class _CaptureHandler(BaseHTTPRequestHandler):
 
 class _LoopbackServer:
     def __init__(self):
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _CaptureHandler)
+        self.httpd = LocalHTTPServer(("127.0.0.1", 0), _CaptureHandler)
         self.httpd.captures = []
         self.httpd.response_body = {
             "advice": "local patch suggestion",
@@ -678,5 +679,5 @@ def test_cold_import_stays_light_and_does_not_import_outbound_policy():
         "assert 'pedacito.outbound_policy' not in sys.modules"
     )
     proc = subprocess.run([sys.executable, "-c", code], cwd=root,
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, encoding="utf-8")
     assert proc.returncode == 0, proc.stderr

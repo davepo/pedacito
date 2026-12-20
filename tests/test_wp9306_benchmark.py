@@ -446,7 +446,7 @@ def test_readiness_end_to_end(tmp_path):
     assert Path(result["exports"]["json"]).is_file()
     assert Path(result["exports"]["readable"]).is_file()
     assert Path(result["exports"]["manifest"]).is_file()
-    payload = json.loads(Path(result["exports"]["json"]).read_text())
+    payload = json.loads(Path(result["exports"]["json"]).read_text(encoding="utf-8"))
     assert payload["manifest"]["candidate_sha"] == "sha-x"
     assert payload["report"]["adoption"]["adoption_eligible"] is False
 

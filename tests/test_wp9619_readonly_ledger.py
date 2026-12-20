@@ -208,7 +208,7 @@ def test_strict_mode_semantics_preserved(tmp_path):
     # Strict cap refusal still enforced on the writer handle (WP-9611).
     with pytest.raises(billing.StrictBudgetRefusal):
         strict_led.reserve(_quote(cfg, max_tokens=100000))
-    assert json.loads(path.read_text())["budget_mode"] == "strict"
+    assert json.loads(path.read_text(encoding="utf-8"))["budget_mode"] == "strict"
 
     bytes0 = path.read_bytes()
     rev0 = _revision(path)
@@ -229,7 +229,7 @@ def test_strict_mode_semantics_preserved(tmp_path):
     a_rev0 = _revision(advisory_path)
     ro_a = billing.BillingLedger.open_read_only(advisory_path, strict=True)
     assert ro_a.strict is True
-    assert json.loads(advisory_path.read_text())["budget_mode"] == "advisory"
+    assert json.loads(advisory_path.read_text(encoding="utf-8"))["budget_mode"] == "advisory"
     assert advisory_path.read_bytes() == a_bytes0
     assert _revision(advisory_path) == a_rev0
     assert path.read_bytes() == bytes0

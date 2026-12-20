@@ -62,6 +62,15 @@ LIVE_MODEL_COMPARISON_STATUS = (
 
 EDIT_METHODS = ("mechanical", "symbol", "exact_anchor", "search_replace")
 
+__all__ = [
+    "ReliabilityError", "file_revision", "ParsedReply",
+    "parse_reply_with_recovery", "ExactAnchor", "SymbolEdit",
+    "mechanical_rename_identifier", "mechanical_replace_exact",
+    "syntax_support", "StagedFile", "StagedBatch", "StageOutcome",
+    "stage_edits", "UndoReport", "selective_undo",
+    "EditMethodStats", "MethodDecision", "select_edit_method",
+]
+
 
 class ReliabilityError(ValueError):
     """A malformed reply, stale anchor, ambiguous symbol or unsafe operation."""

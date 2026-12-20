@@ -67,18 +67,20 @@ def test_completed_campaign_restore_resets_downstream_and_later_wps(tmp_path):
     alpha.write_text("ALPHA = 1\n", encoding="utf-8")
     beta.write_text("BETA = 1\n", encoding="utf-8")
 
+    test_cmd = f'"{sys.executable}" -c "raise SystemExit(0)"'
     cid = cockpit.plan_campaign_action(
         root,
         "three wp dag",
         [
             {"wp_id": "WP-1", "title": "set alpha 2",
              "target_files": ["alpha.py"], "dependencies": [],
-             "mutex_groups": ["m1"]},
+             "mutex_groups": ["m1"], "test_command": test_cmd},
             {"wp_id": "WP-2", "title": "set beta 2",
              "target_files": ["beta.py"], "dependencies": ["WP-1"],
-             "mutex_groups": ["m1"]},
+             "mutex_groups": ["m1"], "test_command": test_cmd},
             {"wp_id": "WP-3", "title": "set alpha 3",
-             "target_files": ["alpha.py"], "dependencies": []},
+             "target_files": ["alpha.py"], "dependencies": [],
+             "test_command": test_cmd},
         ],
     )["campaign_id"]
     cockpit.approve_campaign(root, cid)

@@ -246,12 +246,6 @@ def compute_profile_key(
     }
 
 
-def profile_key_digest(key: dict | None) -> str:
-    if not isinstance(key, dict):
-        return ""
-    return _norm_str(key.get("digest"))
-
-
 def validate_profile_key(
     saved: dict | None,
     cfg: Any = None,
@@ -944,11 +938,6 @@ def _evidence_identity(path: Any, source: Any, identity: Any) -> tuple:
     location = (_norm_evidence_location(path)
                 or _norm_evidence_location(source))
     return (location, _norm_str(identity))
-
-
-def _seen_key(entry: dict) -> tuple:
-    return entry.get("identity") or _evidence_identity(
-        entry.get("path"), entry.get("source"), entry.get("content_sha"))
 
 
 # ---------------------------------------------------------------------------

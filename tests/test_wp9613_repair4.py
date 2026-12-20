@@ -5,7 +5,7 @@ import base64
 import hashlib
 import json
 import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import pytest
@@ -25,6 +25,7 @@ from pedacito.outbound_policy import (
     make_segment,
     serialize_payload,
 )
+from pedacito.local_server import LocalHTTPServer
 
 FILE_CANARY = "CANARY-FILE-9613-r4"
 C1_BODY = 'é "CANARY-A" \\logs\tβ\r\n☃ CANARY-B "data"\n'
@@ -55,7 +56,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 class _Server:
     def __init__(self):
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.httpd = LocalHTTPServer(("127.0.0.1", 0), _Handler)
         self.httpd.captures = []
         self.httpd.response_obj = {
             "advice": "local patch suggestion",

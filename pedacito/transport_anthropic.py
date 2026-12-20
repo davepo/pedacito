@@ -58,15 +58,6 @@ class StreamError(Exception):
         self.err_type = err_type or ""
 
 
-def _pos(value) -> int:
-    """First positive int for a usage field, else 0."""
-    try:
-        n = int(value)
-    except (TypeError, ValueError):
-        return 0
-    return n if n > 0 else 0
-
-
 def _usage_field(usage: dict, key: str) -> tuple[bool, int | None]:
     """Preserve provider field presence; explicit zero is valid."""
     if not isinstance(usage, dict) or key not in usage:

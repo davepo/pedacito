@@ -3848,7 +3848,21 @@ def rescue_session_from_cfg(cfg: Any, root: str | Path | None = None, *,
         root if root is not None else Path.cwd())
     state_dir = rescue_state_dir(cfg, workspace_root)
     if state_path is None:
+        configured_state = str(
+            getattr(cfg, "hybrid_rescue_state_path", "") or "").strip()
         pinned_state = state_dir / "state.json"
+        if configured_state and "\x00" not in configured_state:
+            configured_path = Path(configured_state)
+            # A relative path inside .pedacito/rescue may relocate the state
+            # file; absolute/traversal/symlink values stay ignored so this
+            # config key can never escape the contained rescue directory.
+            if not configured_path.is_absolute():
+                try:
+                    pinned_state = _validate_state_file(
+                        workspace_root, state_dir,
+                        state_dir / configured_path)
+                except (RescueDenied, OSError, ValueError):
+                    pinned_state = state_dir / "state.json"
     else:
         raw_state = str(state_path)
         if not raw_state.strip() or "\x00" in raw_state:

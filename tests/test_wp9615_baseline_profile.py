@@ -260,15 +260,15 @@ def test_write_outputs_creates_json_and_md(harness, tmp_path):
     args = SimpleNamespace(out_dir=str(tmp_path / "out"), bench_dir="")
     written = harness.write_outputs(report, args)
     assert len(written) == 2
-    data = json.loads((tmp_path / "out" / "wp9615_baseline.json").read_text())
+    data = json.loads((tmp_path / "out" / "wp9615_baseline.json").read_text(encoding="utf-8"))
     assert data["work_package"] == "WP-9615"
-    md = (tmp_path / "out" / "wp9615_baseline.md").read_text()
+    md = (tmp_path / "out" / "wp9615_baseline.md").read_text(encoding="utf-8")
     assert md.startswith("# WP-9615")
 
 
 def test_cli_help_exits_zero():
     proc = subprocess.run([sys.executable, str(SCRIPT), "--help"],
-                          capture_output=True, text=True, timeout=60)
+                          capture_output=True, text=True, encoding="utf-8", timeout=60)
     assert proc.returncode == 0
     assert "baseline" in proc.stdout.lower()
 
@@ -288,7 +288,7 @@ def test_worker_subprocess_smoke(tmp_path):
          "--session-turns", "10",
          "--worker-out", str(out)],
         cwd=str(REPO_ROOT), env=env,
-        capture_output=True, text=True, timeout=600)
+        capture_output=True, text=True, encoding="utf-8", timeout=600)
     assert proc.returncode == 0, proc.stderr[-2000:]
     data = json.loads(out.read_text(encoding="utf-8"))
     assert data["network_attempts"] == []

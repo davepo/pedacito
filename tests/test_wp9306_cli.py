@@ -106,7 +106,7 @@ def test_bench_economy_writes_exports(monkeypatch, tmp_path, capsys):
     assert (out_dir / "wp9306_economy_report.txt").is_file()
     assert (out_dir / "wp9306_economy_manifest.json").is_file()
     payload = json.loads(
-        (out_dir / "wp9306_economy_report.json").read_text())
+        (out_dir / "wp9306_economy_report.json").read_text(encoding="utf-8"))
     assert payload["report"]["schema"] == eb.REPORT_SCHEMA
     # Full precision survives the JSON export.
     capsys.readouterr()

@@ -2004,14 +2004,6 @@ def commit_attempt(
     return result
 
 
-def _resolve_live_route_from_cfg(
-    cfg: Any,
-    policy: Mapping[str, Any],
-    route_ref: str,
-) -> tuple[dict[str, Any] | None, Any | None, str, list[str], bool]:
-    return _resolve_live_route(cfg, policy, route_ref)
-
-
 def validate_dispatch(
     ledger: Any,
     cfg: Any,

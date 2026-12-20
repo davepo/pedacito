@@ -192,6 +192,7 @@ def test_verdict_rendering_logic_is_deterministic_and_fail_closed():
         [shutil.which("node"), "-e", NODE_RENDER_TEST, str(VIEW)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=20,
         check=False,
     )
@@ -405,6 +406,7 @@ def test_real_cockpit_payloads_verified_legacy_corrupt_render_in_campaign_js(
          str(VIEW), str(fixture_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=20,
         check=False,
     )

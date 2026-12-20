@@ -444,7 +444,8 @@ def test_cross_process_mutations_do_not_lose_updates(tmp_path):
         subprocess.Popen(
             [sys.executable, "-c", script, str(store_path), f"w{n}"],
             cwd=str(REPO_ROOT), env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            encoding="utf-8")
         for n in range(2)
     ]
     for proc in procs:

@@ -1094,12 +1094,6 @@ def _image_upper_bound_tokens(dimensions: tuple[int, int] | None, part: dict[str
     return max(_DEFAULT_IMAGE_TOKENS, tiles + 64)
 
 
-def _count_content_tokens(content: Any, est_fn) -> tuple[int, int]:
-    """Return ``(text_tokens, image_tokens)`` advisory counts (legacy API)."""
-    b = _count_content_bounds(content, est_fn)
-    return int(b["advisory_text"]), int(b["advisory_images"])
-
-
 def _count_content_bounds(content: Any, est_fn) -> dict[str, Any]:
     """Return advisory and proven-upper bounds for one content field."""
     out: dict[str, Any] = {
@@ -1479,12 +1473,6 @@ def _payload_cache_ttl_info(payload: dict[str, Any]) -> tuple[bool, float, bool]
                 if skl in ("ttl", "storage_ttl", "store_ttl", "hours", "storage_hours"):
                     _record_ttl(sv, "ttl_hours" if skl.endswith("hours") or skl == "hours" else "storage_ttl")
     return has_cache, ttl_hours, ttl_unknown
-
-
-def _payload_cache_ttl_hours(payload: dict[str, Any]) -> tuple[bool, float]:
-    """Backward-compatible view returning ``(has_cache, ttl_hours)``."""
-    has_cache, ttl_hours, _unknown = _payload_cache_ttl_info(payload)
-    return has_cache, ttl_hours
 
 
 class _BillingCanonicalLimitExceeded(Exception):
@@ -2929,31 +2917,6 @@ def _money_evidence(
             "provider_tool_usd": _decimal_str(q.get("provider_tool_usd"), places=9),
         },
     }
-
-
-def _usage_int(usage: dict[str, Any], *keys: str) -> int:
-    for k in keys:
-        v = usage.get(k)
-        if v is not None:
-            try:
-                n = int(v)
-                if n > 0:
-                    return n
-            except (TypeError, ValueError):
-                pass
-    for nested_key in ("prompt_tokens_details", "input_tokens_details"):
-        nested = usage.get(nested_key)
-        if isinstance(nested, dict):
-            for k in keys:
-                v = nested.get(k)
-                if v is not None:
-                    try:
-                        n = int(v)
-                        if n > 0:
-                            return n
-                    except (TypeError, ValueError):
-                        pass
-    return 0
 
 
 def compute_actual_cost(

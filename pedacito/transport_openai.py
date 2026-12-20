@@ -32,14 +32,6 @@ class StreamError(Exception):
         self.err_type = err_type or ""
 
 
-def _pos(value) -> int:
-    try:
-        n = int(value)
-    except (TypeError, ValueError):
-        return 0
-    return n if n > 0 else 0
-
-
 def _usage_field(usage: dict, key: str) -> tuple[bool, int | None]:
     """Preserve provider field presence; explicit zero is valid."""
     if not isinstance(usage, dict) or key not in usage:
@@ -65,14 +57,6 @@ def _usage_field(usage: dict, key: str) -> tuple[bool, int | None]:
     if n < 0:
         return True, None
     return True, n
-
-
-def _first_usage_field(usage: dict, *keys: str) -> tuple[bool, int | None]:
-    for key in keys:
-        present, value = _usage_field(usage, key)
-        if present:
-            return True, value
-    return False, None
 
 
 def _first_field_raw(usage: dict, *keys: str) -> tuple[bool, Any]:

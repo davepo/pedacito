@@ -183,16 +183,6 @@ def _scrub_text(text: str) -> str:
     return out
 
 
-def _scrub_value(value: Any) -> Any:
-    if isinstance(value, str):
-        return _scrub_text(value)
-    if isinstance(value, list):
-        return [_scrub_value(v) for v in value]
-    if isinstance(value, dict):
-        return {k: _scrub_value(v) for k, v in value.items()}
-    return value
-
-
 def _redact(obj: Any, *, allowed_keys: frozenset[str] | None = None) -> Any:
     """Allowlist-filter + scrub a projection for export.
 
@@ -334,14 +324,6 @@ def _attempt_row(ent: Mapping[str, Any]) -> dict[str, Any]:
         "usage_status": str(ent.get("usage_status") or ""),
         "missing_usage_components": list(ent.get("missing_usage_components") or []),
     }
-
-
-def _is_dispatched(ent: Mapping[str, Any]) -> bool:
-    if str(ent.get("status") or "") == "refused":
-        return False
-    if str(ent.get("status") or "") in _DISPATCH_STATUSES:
-        return True
-    return bool(ent.get("dispatched")) or int(ent.get("wire_posts") or 0) > 0
 
 
 def _coverage_class(row: Mapping[str, Any]) -> str:

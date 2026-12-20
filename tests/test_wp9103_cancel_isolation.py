@@ -332,6 +332,8 @@ class _ProbeClient(local_transport._LocalTransportMixin):
     def __init__(self, cfg, cancel_event=None):
         self.cfg = cfg
         self.cancel_event = cancel_event
+        self._request_local = threading.local()
+        self._binding_lock = threading.RLock()
         self._cancel = threading.Event()
         self._active_response = None
         self._active_response_lock = threading.Lock()

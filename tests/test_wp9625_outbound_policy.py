@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import threading
 from dataclasses import replace
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 
 import pytest
 import requests
@@ -47,6 +47,7 @@ from pedacito.outbound_policy import (
     through_summary,
     through_tool_output,
 )
+from pedacito.local_server import LocalHTTPServer
 
 FILE_CANARY = "CANARY-FILE-7f3a91c2"
 HISTORY_CANARY = "CANARY-HIST-42b8d0e1"
@@ -95,7 +96,7 @@ class _CaptureHandler(BaseHTTPRequestHandler):
 
 class _LoopbackServer:
     def __init__(self):
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _CaptureHandler)
+        self.httpd = LocalHTTPServer(("127.0.0.1", 0), _CaptureHandler)
         self.httpd.captures = []
         self.httpd.redirect_to = None
         self.thread = threading.Thread(

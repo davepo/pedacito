@@ -284,10 +284,10 @@ def test_campaign_report_cli_json_includes_journal_status(
     capsys.readouterr()
 
     journal = cjournal.load_campaign_journal(tmp_path, campaign_id)
-    journal.status = "completed"
+    journal.status = "paused"
     journal.save()
 
     code = dispatch.main(["campaign", "report", campaign_id, "--json"])
     assert code == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["status"] == "completed"
+    assert payload["status"] == "paused"

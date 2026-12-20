@@ -147,7 +147,7 @@ def test_f01_strict_settle_poisons_and_refuses_impossible_usage(tmp_path):
                 "cached_tokens": 1500})
     with pytest.raises(billing.StrictBudgetRefusal):
         led.settle(rid, cost)
-    state = json.loads((tmp_path / "strict.json").read_text())
+    state = json.loads((tmp_path / "strict.json").read_text(encoding="utf-8"))
     assert state["poisoned"] is True
     ent = state["entries"][-1]
     assert ent["status"] == "ambiguous_retained"
@@ -950,7 +950,7 @@ def test_f08_symlinked_billing_dir_refused(tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "project_victim.json").write_text(json.dumps({
-        "root_task_id": "victim", "entries": []}))
+        "root_task_id": "victim", "entries": []}), encoding="utf-8")
     os.symlink(outside, billing_dir)
     with pytest.raises(ur.UsageAuthorizationError):
         ur.resolve_project_ledger(root, project_id="victim")

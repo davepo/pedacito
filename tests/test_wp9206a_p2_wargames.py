@@ -459,7 +459,7 @@ def test_w039_max_minutes_zero_is_no_limit_in_scheduler_and_runner(
 
     captured: dict = {}
 
-    def fake_run(argv, *, timeout=None, cwd=None):
+    def fake_run(argv, *, timeout=None, cwd=None, env=None):
         captured.update(argv=list(argv), timeout=timeout)
         return {"returncode": 0, "stdout": "{}", "stderr": "",
                 "timed_out": False, "spawn_error": False}

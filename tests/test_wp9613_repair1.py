@@ -5,7 +5,7 @@ import json
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +21,7 @@ from pedacito.outbound_policy import (
     evaluate_policy,
     make_segment,
 )
+from pedacito.local_server import LocalHTTPServer
 
 FILE_CANARY = "CANARY-FILE-9613-r1"
 LOG_CANARY = "CANARY-LOG-9613-r1"
@@ -60,7 +61,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 class _Server:
     def __init__(self):
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.httpd = LocalHTTPServer(("127.0.0.1", 0), _Handler)
         self.httpd.captures = []
         self.httpd.status_code = 200
         self.httpd.body = None

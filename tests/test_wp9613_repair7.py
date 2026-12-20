@@ -10,7 +10,7 @@ import time
 import weakref
 from collections import UserDict
 from collections.abc import Mapping
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 import pytest
@@ -20,6 +20,7 @@ from pedacito import hybrid_routing as rescue
 from pedacito.config import Config
 from pedacito.config.loader import load
 from pedacito.outbound_policy import Destination, make_segment
+from pedacito.local_server import LocalHTTPServer
 
 
 FILE_CANARY = "CANARY-FILE-9613-r7"
@@ -51,7 +52,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 class _Server:
     def __init__(self):
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.httpd = LocalHTTPServer(("127.0.0.1", 0), _Handler)
         self.httpd.captures = []
         self.httpd.response_obj = {
             "advice": "local patch suggestion",

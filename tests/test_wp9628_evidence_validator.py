@@ -189,7 +189,7 @@ def _approval(dist: dict) -> dict:
 def _run_cli(*args: str, timeout: int = 120) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, str(VALIDATOR), *args],
-        capture_output=True, text=True, timeout=timeout, cwd=str(REPO))
+        capture_output=True, text=True, encoding="utf-8", timeout=timeout, cwd=str(REPO))
 
 
 # ---------------------------------------------------------------------------
@@ -857,7 +857,7 @@ def test_verify_rejects_untracked_dist_files(tmp_path):
     assert clean["verdict"] == ev.VERDICT_PASS
 
     # The manifest file itself is an allowed extra...
-    (dist["dir"] / "artifact-manifest.json").write_text("{}")
+    (dist["dir"] / "artifact-manifest.json").write_text("{}", encoding="utf-8")
     with_manifest = ev.verify_manifest(manifest, dist["dir"])
     assert with_manifest["verdict"] == ev.VERDICT_PASS
 
