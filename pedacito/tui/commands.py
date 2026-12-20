@@ -66,6 +66,8 @@ Pedacito TUI commands
   /help                     this list and the keyboard shortcuts
   /keys                     detailed keybindings and mouse modes
   /status  /telemetry       full telemetry table and per-call-site tokens
+  /cost                     usage/cost evidence with the full status report
+  /cost session|tree [ID]   read-only session or task-tree usage drill-down
   /new DIR PROMPT           scaffold a brand-new project in DIR and switch
                             this session into it before the build starts
                             (Complex scaffolding auto-detected from PROMPT)
@@ -296,6 +298,8 @@ Comandos de Pedacito TUI
   /help                     esta lista y los atajos de teclado
   /keys                     atajos de teclado y modos de ratón detallados
   /status  /telemetry       tabla de telemetría y tokens por etapa
+  /cost                     evidencia de uso/coste con el estado completo
+  /cost session|tree [ID]   detalle de uso de sesión o árbol (solo lectura)
   /new DIR PROMPT           crear un proyecto nuevo en DIR y cambiar a él
   /auto OBJETIVO            planificar OBJETIVO y ejecutar cada tarea en vivo
   /auto! OBJETIVO           forzar el ciclo multi-paso Auto sin sugerencia
@@ -2635,7 +2639,11 @@ class CommandsMixin:
             self._theme(arg)
             return
         if cmd == "cost":
-            self._append(self.status_report(), "system")
+            if not arg:
+                # Preserve the historical no-argument /cost behavior.
+                self._append(self.status_report(), "system")
+            else:
+                self._cost_command(arg)
             return
         if cmd == "steps":
             try:
@@ -2876,6 +2884,37 @@ class CommandsMixin:
         """Compatibility alias for callers that drive the session directly."""
         return self.handle_line(line)
 
+    def _cost_command(self, arg: str) -> None:
+        """Read-only `/cost session [ID]` and `/cost tree [ID]` reports."""
+        parts = str(arg or "").strip().split()
+        action = parts[0].lower() if parts else ""
+        aliases = {
+            "sesion": "session", "sesión": "session",
+            "arbol": "tree", "árbol": "tree",
+        }
+        action = aliases.get(action, action)
+        if action not in ("session", "tree") or len(parts) > 2:
+            self._append(self._usage_text(
+                "usage", "Usage: /cost session [ID] | /cost tree [ID]"),
+                "error")
+            return
+        ident = parts[1] if len(parts) == 2 else None
+        if action == "session":
+            report = self._usage_report(
+                scope="session",
+                session_id=ident,
+                root_task_id="" if ident is not None else None,
+                refresh=True,
+            )
+        else:
+            report = self._usage_report(
+                scope="tree",
+                session_id="",
+                root_task_id=ident,
+                refresh=True,
+            )
+        self._append_usage_text(self._usage_report_text(report, detail=True))
+
     def status_report(self, *, route_prompt: str = "") -> str:
         if self._control_remote and not route_prompt:
             return self._control_report(self._control_snapshot or {})
@@ -3006,6 +3045,10 @@ class CommandsMixin:
             if (state["pending_approvals"] or state["blockers"] or state["paused"]
                     or state["pending"] or state["queued"]):
                 lines.extend(self._control_lines(state))
+        # Explicit status/cost refreshes use an authorized read-only ledger
+        # view. The summary stays separate from the live legacy telemetry.
+        report = self._usage_report(refresh=True)
+        lines.extend(["", self._usage_report_text(report, detail=False)])
         return "\n".join(lines)
 
     def _router_status_lines(self, tr, *, decision=None) -> list[str]:

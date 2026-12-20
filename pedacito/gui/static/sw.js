@@ -54,6 +54,7 @@ const SHELL = [
   '/views/themes.js',
   '/views/trace.js',
   '/views/workspace.js',
+  '/views/usage.js',
   '/static/views/agents.js',
   '/static/views/artifacts.js',
   '/static/views/benchmarks.js',
@@ -78,6 +79,7 @@ const SHELL = [
   '/static/views/themes.js',
   '/static/views/trace.js',
   '/static/views/workspace.js',
+  '/static/views/usage.js',
 ];
 
 // Populate the shell cache incrementally (two attempts per entry) so one

@@ -196,6 +196,10 @@ class _TuiBudgetScope:
         self.mode = "uncapped"
         self.receipt_path: Path | None = None
         self.root_task_id = ""
+        self.session_id = ""
+        self.actor = "tui"
+        self.role = "coordinator"
+        self.site = "tui"
         self.preflight_error = ""
         self._ctx = None
         self._closed = False
@@ -217,11 +221,13 @@ class _TuiBudgetScope:
         else:
             self.mode = "uncapped"
         self.active = bool(self.strict or self.max_cost > 0.0)
-        if not self.active:
-            return self
+        # Uncapped is an enforcement state, not a reason to skip durable
+        # capture. Every worker run gets a ledger before any model work.
+        env_root = str(os.environ.get(
+            "PEDACITO_USAGE_ROOT_TASK_ID", "") or "").strip()
         try:
             self.ledger = billing.create_task_ledger(
-                None,
+                env_root or None,
                 strict=self.strict,
                 max_cost_usd=self.max_cost,
                 workspace_root=self.root,
@@ -231,10 +237,84 @@ class _TuiBudgetScope:
                 raise
             self.ledger = None
         if self.ledger is not None:
+            # Reopening an explicitly named durable root must never weaken its
+            # persisted strict mode or cap to match a looser current config.
+            ledger_strict = bool(getattr(self.ledger, "strict", False))
+            try:
+                ledger_cap = max(0.0, float(
+                    getattr(self.ledger, "max_cost_usd", 0.0) or 0.0))
+            except (TypeError, ValueError):
+                ledger_cap = 0.0
+            if ledger_strict:
+                self.strict = True
+                self.mode = billing.BUDGET_MODE_STRICT
+            elif ledger_cap > 0.0 and self.mode == "uncapped":
+                self.mode = billing.BUDGET_MODE_ADVISORY
+            if ledger_cap > 0.0:
+                self.max_cost = ledger_cap
+            self.active = bool(self.strict or self.max_cost > 0.0)
             self._ctx = billing.use_ledger(self.ledger, self.cfg)
             self._ctx.__enter__()
             self.root_task_id = str(
-                getattr(self.ledger, "root_task_id", "") or "")
+                getattr(self.ledger, "root_task_id", "") or env_root)
+            cfg = self.cfg
+            stored = getattr(cfg, "_usage_lineage", None)
+            stored = stored if isinstance(stored, dict) else {}
+            active_sid = str(getattr(
+                self.session, "_active_session_id", "") or "").strip()
+            self.session_id = str(
+                os.environ.get("PEDACITO_USAGE_SESSION_ID", "")
+                or getattr(self.session, "_store_sid", "")
+                or getattr(cfg, "_usage_session_id", "")
+                or getattr(cfg, "_session_id", "")
+                or stored.get("session_id", "")
+                or getattr(self.session, "_usage_session_id", "")
+                or (active_sid if active_sid != "tui-current" else "")
+                or self.root_task_id)
+            self.actor = str(
+                os.environ.get("PEDACITO_USAGE_ACTOR", "")
+                or getattr(cfg, "_usage_actor", "") or "tui")
+            self.role = str(
+                os.environ.get("PEDACITO_USAGE_ROLE", "")
+                or getattr(cfg, "_usage_role", "") or "coordinator")
+            self.site = str(
+                os.environ.get("PEDACITO_USAGE_SITE", "")
+                or getattr(cfg, "_usage_site", "") or "tui")
+            try:
+                attempt_index = max(1, int(getattr(cfg, "_attempt_id", 1) or 1))
+            except (TypeError, ValueError):
+                attempt_index = 1
+            try:
+                from .. import session_ctx
+                session_ctx.bind_usage_ledger(
+                    cfg, self.ledger,
+                    root_task_id=self.root_task_id,
+                    session_id=self.session_id,
+                    parent_task_id=str(getattr(cfg, "_parent_task_id", "") or ""),
+                    campaign_id=str(
+                        os.environ.get("PEDACITO_USAGE_CAMPAIGN_ID", "")
+                        or getattr(cfg, "_campaign_id", "") or ""),
+                    actor=self.actor,
+                    role=self.role,
+                    site=self.site,
+                    scheduled_task_id=str(
+                        getattr(cfg, "_scheduled_task_id", "") or ""),
+                    retry_of=str(getattr(cfg, "_retry_of", "") or ""),
+                    attempt_index=attempt_index,
+                    model_version=str(getattr(cfg, "model_version", "") or ""),
+                    upstream=str(getattr(cfg, "_upstream", "") or ""),
+                )
+            except Exception:
+                # Legacy ledgers remain usable if optional lineage cannot be
+                # attached; strict enforcement itself is never disabled here.
+                pass
+            try:
+                self.session._usage_session_id = self.session_id
+                self.session._usage_root_task_id = self.root_task_id
+                self.session._usage_ledger_path = str(self.ledger.ledger_path)
+                self.session._usage_report_cache = {}
+            except Exception:
+                pass
             if self.root is not None and self.root_task_id:
                 from .. import instance_paths
                 self.receipt_path = (
@@ -374,10 +454,56 @@ class _TuiBudgetScope:
             "receipt_path": (str(self.receipt_path)
                              if self.receipt_path else ""),
             "root_task_id": self.root_task_id,
+            "session_id": self.session_id,
+            "actor": self.actor,
+            "role": self.role,
+            "site": self.site,
+            "usage_ledger_path": (str(self.ledger.ledger_path)
+                                  if self.ledger is not None else ""),
             "refused": refused,
             "preflight_error": self.preflight_error,
             "totals": dict(totals),
         }
+        report = None
+        usage_error = ""
+        if self.ledger is not None and self.root_task_id:
+            try:
+                projector = getattr(self.session, "_usage_report", None)
+                if callable(projector):
+                    report = projector(
+                        scope="tree", session_id=self.session_id,
+                        root_task_id=self.root_task_id, refresh=True)
+                    usage_error = str(getattr(
+                        self.session, "_usage_last_error", "") or "")
+                else:
+                    from .. import session_ctx
+                    from .. import usage_reporting as ur
+                    if self.root is not None:
+                        read_ledger = session_ctx.resolve_read_only_ledger(
+                            self.root, root_task_id=self.root_task_id)
+                    else:
+                        read_ledger = session_ctx.read_only_ledger(
+                            self.ledger.ledger_path)
+                    report = ur.project_usage(read_ledger, ur.UsageQuery(
+                        scope="tree", root_task_id=self.root_task_id,
+                        session_id=self.session_id))
+            except Exception as exc:
+                usage_error = str(exc) or type(exc).__name__
+        if isinstance(report, dict):
+            info["usage_report"] = report
+        info["usage_error"] = usage_error
+        evidence_factory = getattr(
+            self.session, "_usage_evidence_fields", None)
+        if callable(evidence_factory):
+            info["usage_evidence"] = evidence_factory(report, usage_error)
+        else:
+            info["usage_evidence"] = {
+                "available": isinstance(report, dict),
+                "error": usage_error,
+                "cost_evidence": "unknown",
+                "token_evidence": "unknown",
+                "usage_status": "complete" if report else "unavailable",
+            }
         self.holder["budget"] = info
         try:
             self.session.last_budget = dict(info)
@@ -547,6 +673,15 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
         self._prompt_queue: list[dict] = []
         self.last_telemetry: dict = {}
         self.last_budget: dict = {}
+        # WP-9619 current-run identity and short-TTL read-only projections.
+        self._usage_session_id = str(
+            getattr(self.cfg, "_usage_session_id", "")
+            or getattr(self.cfg, "_session_id", "") or "")
+        self._usage_root_task_id = str(
+            getattr(self.cfg, "_root_task_id", "") or "")
+        self._usage_ledger_path = ""
+        self._usage_report_cache: dict = {}
+        self._usage_last_error = ""
         self._event_prompt = 0
         self._event_completion = 0
         self._event_speed = 0.0
@@ -1160,6 +1295,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self._store_title = ""
             self._store_branch = ""
             self._active_session_id = TUI_DEFAULT_SESSION_ID
+            self._usage_session_id = ""
+            self._usage_root_task_id = ""
+            self._usage_ledger_path = ""
+            self._usage_report_cache = {}
+            self._usage_last_error = ""
             self.resume_context = ""
             self._resume_ctx_from_store = False
         if self.cfg is not None:
@@ -1766,7 +1906,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                    snapshot["cache_hit_pct"],
                    snapshot["session_prompt_tokens"],
                    snapshot["session_completion_tokens"],
-                   snapshot["folds"])
+                   snapshot["folds"], self._usage_telemetry_key(snapshot))
             if key != before:
                 self.last_telemetry = snapshot
                 self._last_telemetry_key = key
@@ -3327,7 +3467,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             snapshot["cache_hit_pct"],
             snapshot["session_prompt_tokens"],
             snapshot["session_completion_tokens"],
-            snapshot["folds"])
+            snapshot["folds"], self._usage_telemetry_key(snapshot))
         self._dirty = True
 
     def _report_run_telemetry(self, holder: dict) -> None:
@@ -3378,6 +3518,21 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             self._append(
                 i18n.t("cli.budget.receipt", lang=self.lang, path=receipt),
                 "receipt")
+        # WP-9619 completion evidence: current context stays distinct from
+        # cumulative usage, and missing receipts never collapse to zero.
+        report = info.get("usage_report")
+        if not isinstance(report, dict) and info.get("root_task_id"):
+            report = self._usage_report(
+                scope="tree",
+                session_id=str(info.get("session_id") or ""),
+                root_task_id=str(info.get("root_task_id") or ""),
+                refresh=True,
+            )
+        if not isinstance(report, dict):
+            self._usage_last_error = str(
+                info.get("usage_error") or self._usage_last_error
+                or "billing ledger unavailable")
+        self._append_usage_text(self._usage_report_text(report, detail=False))
 
     # --- prompt queue (WP-5403) --------------------------------------------
     def _queue_new_id(self) -> str:
@@ -3699,7 +3854,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                snapshot["cache_hit_pct"],
                snapshot["session_prompt_tokens"],
                snapshot["session_completion_tokens"],
-               snapshot["folds"])
+               snapshot["folds"], self._usage_telemetry_key(snapshot))
         if key != self._last_telemetry_key:
             self.last_telemetry = snapshot
             self._last_telemetry_key = key
@@ -3797,6 +3952,11 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
                     self.cfg._conversation_ctx_meta = {}
                 except Exception:
                     pass
+        self._usage_session_id = self._store_sid
+        self._usage_root_task_id = ""
+        self._usage_ledger_path = ""
+        self._usage_report_cache = {}
+        self._usage_last_error = ""
         self._append(f"switched to session: {title}", "system")
         self._restore_session_ui(sid)
         self._dirty = True

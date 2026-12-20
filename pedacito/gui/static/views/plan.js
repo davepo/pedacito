@@ -4,6 +4,7 @@
 
 import { html, useEffect, useMemo, useState } from '../vendor.js';
 import { LiveStreamDrawer, PDC, RT, S, callSettings, consolidateSession, emit, job, resolveTerminalStatus, stop, stopButtonLabel, stopButtonTitle, useForceStopReady } from '../app.js';
+import { UsageEvidence, usageCostText, usageFooterCostText } from './usage.js';
 
 const planEdit = { current: null };
 let planDiff = '';
@@ -370,7 +371,8 @@ function TelemetryBar({ children }) {
   const fmt1 = (n) => Number(n || 0).toFixed(1);
   const vramText = mem ? `${fmt1(vram.used_gb)} / ${fmt1(vram.total_gb)} GB` : '\u2014';
   const ramText = mem ? `${fmt1(ram.used_gb)} / ${fmt1(ram.total_gb)} GB` : '\u2014';
-  const spend = Number(s.session_cost_usd || u.cost || 0).toFixed(4);
+  const spend = usageCostText(s);
+  const footerSpend = usageFooterCostText(s);
   const remaining = t.context_tokens ? Math.max(0, 100 - pct).toFixed(1) + '%' : '—';
   const drawer = html`
     <div class="tele-drawer" id="teleDrawer" hidden=${!open} tabIndex="0">
@@ -390,13 +392,16 @@ function TelemetryBar({ children }) {
         <div><span class="muted">${PDC.t('gui.tele.kv_cache', null, 'KV cache hit / write')}</span><b>${fmt1(t.cache_hit_pct)}% \u00B7 ${PDC.fmtTokens(cacheWrite)} write</b></div>
         <div><span class="muted">${PDC.t('gui.tele.vram_ram', null, 'GPU VRAM / System RAM')}</span><b>${vramText} \u00B7 ${ramText}</b></div>
         <div><span class="muted">${PDC.t('gui.tele.folds', null, 'Context folds')}</span><b>${s.folds || 0}</b></div>
-        <div><span class="muted">${PDC.t('gui.tele.cost', null, 'Cost')}</span><b>$${spend}</b></div>
+        <div><span class="muted">${PDC.t('gui.tele.cost', null, 'Cost')}</span><b>${spend}</b></div>
         <div><span class="muted">${PDC.t('gui.tele.provider', null, 'Provider')}</span><b>${t.provider || '\u2014'}</b></div>
         <div><span class="muted">${PDC.t('gui.tele.active_model', null, 'Active model')}</span><b>${activeName} (${activeTag})</b></div>
         <div><span class="muted">${PDC.t('gui.tele.orchestrator', null, 'Orchestrator')}</span><b>${s.planner_profile || '\u2014'}</b></div>
         ${s.scout_profile ? html`<div><span class="muted">${PDC.t('gui.tele.scout', null, 'Scout')}</span><b>${s.scout_profile}</b></div>` : null}
         ${multiResident ? html`<div><span class="muted">${PDC.t('gui.tele.resident', null, 'Resident models')}</span><b>${residents.join(', ')}</b></div>` : null}
       </div>
+      <${UsageEvidence} report=${s.usage_evidence} compact=${true}
+        sessionId=${s.active_thread_store_id || s.session_id}
+        rootTaskId=${(s.usage_evidence?.identity?.query || {}).root_task_id || ''} />
     </div>`;
   return html`
     <footer id="telemetryBar" class=${open ? 'open' : ''}>
@@ -408,7 +413,7 @@ function TelemetryBar({ children }) {
         <span class="tele-item"><span class="tele-label">${PDC.t('gui.tele.context', null, 'Context')} </span><b>${remaining}</b> ${PDC.t('gui.tele.left', null, 'left')}</span>
         <span class="tele-item tele-profile" title=${profile}>${profile}</span>
         <span class="tele-item tele-state" title=${phase}>${phase}</span>
-        <span class="tele-item">$${spend}</span>
+        <span class="tele-item tele-cost" title=${spend}>${footerSpend}</span>
         <i class="tele-caret">${open ? '▾' : '▴'}</i>
       </button>
       ${drawer}
