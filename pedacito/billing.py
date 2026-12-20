@@ -1266,10 +1266,7 @@ def _parse_token_bound(value: Any) -> tuple[int | None, bool]:
         except (TypeError, ValueError):
             return None, True
     else:
-        try:
-            n = int(value)
-        except (TypeError, ValueError):
-            return None, True
+        return None, True
     if n < 0:
         return None, True
     return n, False
@@ -1474,7 +1471,7 @@ def _canonicalize_billing_containers(
     """
     active: set[int] = set()
     seen_containers: dict[int, Any] = {}
-    seen_large_strings: dict[int, Any] = {}
+    seen_strings: dict[int, Any] = {}
     nodes = 0
     shared_nodes = 0
     shared_chars = 0
@@ -1492,14 +1489,13 @@ def _canonicalize_billing_containers(
 
     def _account_str(raw_obj: Any, s: str, in_shared: bool) -> None:
         nonlocal shared_chars
-        if len(s) >= 1024:
-            if in_shared or id(raw_obj) in seen_large_strings:
-                shared_chars += len(s)
-                if shared_chars > max_shared_chars:
-                    raise _BillingCanonicalLimitExceeded()
-            else:
-                seen_large_strings[id(raw_obj)] = raw_obj
-        elif in_shared:
+        if not s:
+            return
+        oid = id(raw_obj)
+        previously_seen = oid in seen_strings
+        if not previously_seen:
+            seen_strings[oid] = raw_obj
+        if in_shared or previously_seen:
             shared_chars += len(s)
             if shared_chars > max_shared_chars:
                 raise _BillingCanonicalLimitExceeded()
@@ -1571,11 +1567,11 @@ def _canonicalize_billing_containers(
                         _count_node(child_shared)
                         invalid = True
                         continue
+                    _account_str(k, ks, child_shared)
                     try:
                         ks.encode("utf-8")
                     except UnicodeEncodeError:
                         invalid = True
-                    _account_str(k, ks, child_shared)
                     if ks in out:
                         invalid = True
                     out[ks] = _walk(v, depth + 1, child_shared)
@@ -1617,10 +1613,14 @@ def _canonicalize_billing_containers(
         return None
 
     try:
-        canonical = _walk(value, 0, False)
-    except (_BillingCanonicalLimitExceeded, RecursionError):
-        invalid = True
-        canonical = [] if isinstance(value, (list, tuple)) else {}
+        try:
+            canonical = _walk(value, 0, False)
+        except (_BillingCanonicalLimitExceeded, RecursionError):
+            invalid = True
+            canonical = [] if isinstance(value, (list, tuple)) else {}
+    finally:
+        seen_containers.clear()
+        seen_strings.clear()
     return canonical, invalid
 
 
@@ -1707,7 +1707,7 @@ def _estimate_canonical_payload_tokens(
     bound_images = 0
     bound_tools = 0
     bound_schemas = 0
-    unknown_components: list[str] = list(initial_unknown)
+    unknown_components: list[str] = []
 
     explicit_bound_val: int | None = None
     explicit_bound_bad = False
@@ -1900,20 +1900,17 @@ def _estimate_canonical_payload_tokens(
     if isinstance(max_tokens, bool):
         out_invalid = True
     else:
-        mt = max_tokens
-        if isinstance(max_tokens, int):
+        skip_absent_empty_kwarg = False
+        if isinstance(max_tokens, str):
             try:
-                mt = (max_tokens if type(max_tokens) is int
-                      else int.__int__(max_tokens))
+                mt_str = (max_tokens if type(max_tokens) is str
+                          else str.__str__(max_tokens))
             except Exception:
-                mt = max_tokens
-        try:
-            mt_truthy = bool(mt)
-        except Exception:
-            mt_truthy = False
-            out_invalid = True
-        if mt_truthy:
-            n, bad = _parse_token_bound(mt)
+                mt_str = None
+            if mt_str == "":
+                skip_absent_empty_kwarg = True
+        if not skip_absent_empty_kwarg:
+            n, bad = _parse_token_bound(max_tokens)
             if bad:
                 out_invalid = True
             elif n is not None and out_cap <= 0:
@@ -2008,6 +2005,9 @@ def _estimate_canonical_payload_tokens(
                 "tools:", "schemas:", "input:",
             ))
         ]
+    # Structural canonicalization failures are never resolvable by an
+    # explicit input bound; prepend them after explicit-bound filtering.
+    unknown_components = [*initial_unknown, *unknown_components]
     # Deduplicate unknown component labels deterministically.
     unknown_components = list(dict.fromkeys(unknown_components))
     input_token_unknown = [

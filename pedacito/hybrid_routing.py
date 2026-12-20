@@ -621,7 +621,7 @@ def _canonicalize_json_value(
     """
     active: set[int] = set()
     seen_containers: dict[int, Any] = {}
-    seen_large_strings: dict[int, Any] = {}
+    seen_strings: dict[int, Any] = {}
     nodes = 0
     shared_nodes = 0
     shared_chars = 0
@@ -638,14 +638,13 @@ def _canonicalize_json_value(
 
     def _account_str(raw_obj: Any, s: str, in_shared: bool) -> None:
         nonlocal shared_chars
-        if len(s) >= 1024:
-            if in_shared or id(raw_obj) in seen_large_strings:
-                shared_chars += len(s)
-                if shared_chars > max_shared_chars:
-                    raise RescueDenied(("invalid_payload_structure",))
-            else:
-                seen_large_strings[id(raw_obj)] = raw_obj
-        elif in_shared:
+        if not s:
+            return
+        oid = id(raw_obj)
+        previously_seen = oid in seen_strings
+        if not previously_seen:
+            seen_strings[oid] = raw_obj
+        if in_shared or previously_seen:
             shared_chars += len(s)
             if shared_chars > max_shared_chars:
                 raise RescueDenied(("invalid_payload_structure",))
@@ -691,12 +690,12 @@ def _canonicalize_json_value(
                     if not isinstance(k, str):
                         raise RescueDenied(("invalid_payload_structure",))
                     ks = k if type(k) is str else str.__str__(k)
+                    _account_str(k, ks, child_shared)
                     try:
                         ks.encode("utf-8")
                     except UnicodeEncodeError as exc:
                         raise RescueDenied(
                             ("invalid_payload_encoding",)) from exc
-                    _account_str(k, ks, child_shared)
                     if ks in out:
                         raise RescueDenied(("duplicate_payload_json_key",))
                     out[ks] = _walk(v, depth + 1, child_shared)
@@ -720,9 +719,13 @@ def _canonicalize_json_value(
         raise RescueDenied(("invalid_payload_structure",))
 
     try:
-        return _walk(value, 0, False)
-    except RecursionError as exc:
-        raise RescueDenied(("invalid_payload_structure",)) from exc
+        try:
+            return _walk(value, 0, False)
+        except RecursionError as exc:
+            raise RescueDenied(("invalid_payload_structure",)) from exc
+    finally:
+        seen_containers.clear()
+        seen_strings.clear()
 
 
 def _coerce_json_object_payload(payload_obj: Any) -> dict[str, Any]:
