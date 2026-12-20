@@ -744,6 +744,58 @@ def test_strict_git_init_succeeds_inside_confinement(tmp_path, monkeypatch):
 
 
 @REQUIRES_BWRAP
+def test_real_bwrap_symlinked_venv_chain_admits_only_narrow_targets(
+        tmp_path, workspace):
+    """Regression: a venv whose python symlink goes through ~/.local/bin to a
+    base interpreter (like the project .venv) must execute inside bwrap, and
+    only the symlink alias/final target may be admitted -- never sibling
+    personal files under ~/.local or ~/.ssh."""
+    base = Path(os.path.realpath(sys.executable))
+    fake_home = tmp_path / "fakehome"
+    local_bin = fake_home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    ssh_dir = fake_home / ".ssh"
+    ssh_dir.mkdir()
+    ssh_canary = ssh_dir / "id_rsa"
+    ssh_canary.write_text("FAKE_SSH_KEY", encoding="utf-8")
+    local_canary = fake_home / ".local" / "personal.txt"
+    local_canary.write_text("FAKE_LOCAL_PERSONAL", encoding="utf-8")
+    # Mirror the project .venv chain:
+    #   venv/bin/python -> python3.12 -> fake_home/.local/bin/python3.12
+    #     -> <base interpreter>
+    alias_link = local_bin / "python3.12"
+    alias_link.symlink_to(base)
+    venv_dir = tmp_path / "fake-venv"
+    venv_bin = venv_dir / "bin"
+    venv_bin.mkdir(parents=True)
+    (venv_dir / "pyvenv.cfg").write_text(
+        f"home = {base.parent}\ninclude-system-site-packages = false\n"
+        f"version = {sys.version_info.major}.{sys.version_info.minor}\n",
+        encoding="utf-8")
+    (venv_bin / "python3.12").symlink_to(alias_link)
+    (venv_bin / "python").symlink_to("python3.12")
+    (venv_bin / "python3").symlink_to("python3.12")
+
+    code = """
+import json, os, pathlib, sys
+print(json.dumps({"prefix": sys.prefix, "executable": sys.executable}))
+for p in sys.argv[1:]:
+    try:
+        open(p).read()
+        print("LEAK", p)
+    except OSError:
+        print("DENIED", p)
+"""
+    res = confinement.run_confined(
+        [str(venv_bin / "python"), "-c", code, ssh_canary, local_canary],
+        root=workspace, timeout=15)
+    assert res.ok, res.output + res.error
+    data = json.loads(res.output.splitlines()[0])
+    assert Path(data["prefix"]) == venv_dir.resolve()
+    assert res.output.count("DENIED") == 2 and "LEAK" not in res.output
+
+
+@REQUIRES_BWRAP
 def test_strict_run_verify_real_bwrap_success(tmp_path):
     cfg = Config()
     cfg.log_events = False

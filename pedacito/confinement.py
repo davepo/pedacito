@@ -472,6 +472,184 @@ def _runtime_read_roots() -> list[Path]:
     return roots
 
 
+def _lexical_abs(raw, base: Path) -> Path:
+    p = Path(str(raw)).expanduser()
+    if not p.is_absolute():
+        p = base / p
+    try:
+        return Path(os.path.abspath(str(p)))
+    except (OSError, ValueError):
+        return p
+
+
+def _executable_candidates(target_argv: list[str], cwd: Path,
+                           child_env: dict[str, str],
+                           workspace: Path) -> list[Path]:
+    """Lexical absolute paths of programs the confined command may exec.
+
+    Covers absolute/relative argv[0], PATH-resolved argv[0], the running
+    interpreter, and the project's venv bin dirs (proc.run prepends those).
+    """
+    out: list[Path] = []
+
+    def add(raw) -> None:
+        if not raw:
+            return
+        p = _lexical_abs(raw, cwd)
+        if p not in out:
+            out.append(p)
+
+    if target_argv:
+        first = str(target_argv[0])
+        if os.path.isabs(first) or os.sep in first or (
+                os.altsep and os.altsep in first):
+            add(first)
+        else:
+            search = []
+            try:
+                search.extend(proc.venv_bin_dirs(workspace))
+            except Exception:
+                pass
+            raw_path = child_env.get("PATH", "")
+            search.extend(p for p in raw_path.split(os.pathsep) if p)
+            found = shutil.which(first, path=os.pathsep.join(search)) \
+                if search else shutil.which(first)
+            add(found)
+    try:
+        add(sys.executable)
+    except Exception:
+        pass
+    # Also account for the project's .venv/bin/python if a bare python is
+    # invoked from inside the child shell after proc.run prepends venv dirs.
+    try:
+        for d in proc.venv_bin_dirs(workspace):
+            for name in ("python", "python3", "python.exe"):
+                cand = Path(d) / name
+                if cand.exists() or cand.is_symlink():
+                    add(cand)
+    except Exception:
+        pass
+    return out
+
+
+def _venv_roots_for(executables: list[Path], *, forbidden_home: Path | None
+                    ) -> list[Path]:
+    """Python venv prefixes (a dir with pyvenv.cfg) containing executables."""
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for exe in executables:
+        cur = exe.parent
+        for _ in range(4):
+            cfg = cur / "pyvenv.cfg"
+            try:
+                has_cfg = cfg.is_file()
+            except OSError:
+                has_cfg = False
+            if has_cfg:
+                try:
+                    root = _real(cur)
+                except Exception:
+                    break
+                key = os.path.normcase(str(root))
+                if key not in seen and root.exists():
+                    if forbidden_home is not None and root == forbidden_home:
+                        break
+                    seen.add(key)
+                    roots.append(root)
+                break
+            if cur == cur.parent:
+                break
+            cur = cur.parent
+    return roots
+
+
+def _walk_symlinks(path: Path) -> tuple[list[tuple[Path, str]], Path]:
+    """Follow a lexical absolute path component-by-component, recording
+    every symlink (path, raw target) encountered and returning the final
+    non-symlink target path.  Bounded against loops."""
+    links: list[tuple[Path, str]] = []
+    parts = list(path.parts)
+    if not parts:
+        return links, path
+    cur = Path(parts[0] if parts[0] == os.sep else os.sep)
+    pending = parts[1:] if parts[0] == os.sep else parts
+    steps = 0
+    while pending and steps < 128:
+        steps += 1
+        comp = pending.pop(0)
+        if comp in ("", "."):
+            continue
+        if comp == "..":
+            cur = cur.parent
+            continue
+        nxt = cur / comp
+        try:
+            is_link = nxt.is_symlink()
+        except OSError:
+            is_link = False
+        if is_link:
+            try:
+                target = os.readlink(nxt)
+            except OSError:
+                cur = nxt
+                continue
+            links.append((nxt, target))
+            tpath = Path(target)
+            if tpath.is_absolute():
+                cur = Path(os.sep)
+                pending = list(tpath.parts[1:]) + pending
+            else:
+                pending = list(tpath.parts) + pending
+        else:
+            cur = nxt
+    return links, cur
+
+
+def _exec_mount_args(executables: list[Path], mounted_roots: list[Path]
+                     ) -> list[str]:
+    """bwrap args that make symlinked executable chains runnable while
+    admitting only the narrow symlink aliases/final targets outside the
+    mounted runtime/workspace trees."""
+    compat_aliases = {Path("/bin"), Path("/sbin"), Path("/lib"),
+                      Path("/lib64"), Path("/lib32")}
+    mounted = [_real(r) for r in mounted_roots if r is not None]
+    # Also treat the lexical mounted destinations as present.
+    mounted_lex = [Path(os.path.abspath(str(r))) for r in mounted_roots
+                   if r is not None]
+    all_mounted = [*mounted, *mounted_lex]
+
+    def covered(p: Path) -> bool:
+        if p in compat_aliases:
+            return True
+        return any(_within(p, r) for r in all_mounted)
+
+    link_args: list[str] = []
+    file_args: list[str] = []
+    seen_links: set[str] = set()
+    seen_files: set[str] = set()
+    for exe in executables:
+        links, final = _walk_symlinks(exe)
+        for link_path, target in links:
+            if covered(link_path):
+                continue
+            key = os.path.normcase(str(link_path))
+            if key in seen_links:
+                continue
+            seen_links.add(key)
+            link_args += ["--symlink", target, str(link_path)]
+        if final.exists() and not covered(final):
+            try:
+                is_file = final.is_file()
+            except OSError:
+                is_file = False
+            if is_file:
+                key = os.path.normcase(str(final))
+                if key not in seen_files:
+                    seen_files.add(key)
+                    file_args += ["--ro-bind", str(final), str(final)]
+    return link_args + file_args
+
+
 def _validate_writable(path: Path) -> Path:
     p = _real(path)
     forbidden = {
@@ -630,7 +808,8 @@ def _bwrap_compat_aliases() -> list[str]:
 def _bwrap_argv(bwrap: str, *, workspace: Path,
                 writable_roots: list[Path], read_only_paths: list[Path],
                 private_root: Path, cwd: Path, argv: list[str],
-                runtime_roots: list[Path]) -> list[str]:
+                runtime_roots: list[Path],
+                exec_mount_args: list[str] | None = None) -> list[str]:
     args = [
         bwrap,
         "--die-with-parent",
@@ -648,6 +827,9 @@ def _bwrap_argv(bwrap: str, *, workspace: Path,
     # Minimal read-only runtime allowlist: never `--ro-bind / /`.
     for p in runtime_roots:
         args += ["--ro-bind", str(p), str(p)]
+    # Symlink aliases / final executable targets outside the runtime roots
+    # (narrow: only the symlink chain paths, never their whole parent home).
+    args += list(exec_mount_args or ())
     # Writable workspace and explicit writable roots.
     for p in writable_roots:
         args += ["--bind", str(p), str(p)]
@@ -868,6 +1050,22 @@ def run_confined(
         child_env = _build_child_env(private_root, home, tmp_dir,
                                      env if isinstance(env, dict) else None)
         runtime_roots = _runtime_read_roots()
+        try:
+            _home = _real(Path.home())
+        except Exception:
+            _home = None
+        _executables = _executable_candidates(
+            target_argv, cwd_path, child_env, workspace)
+        for _vroot in _venv_roots_for(_executables, forbidden_home=_home):
+            if not any(_within(_vroot, r) for r in runtime_roots):
+                runtime_roots.append(_vroot)
+        _mounted_for_exec = [
+            *runtime_roots,
+            *rw_paths,
+            *ro_paths,
+            private_root,
+        ]
+        _exec_mounts = _exec_mount_args(_executables, _mounted_for_exec)
         if caps.backend == "bwrap":
             bwrap = shutil.which("bwrap")
             if not bwrap:
@@ -882,7 +1080,8 @@ def run_confined(
                 read_only_paths=ro_paths,
                 private_root=private_root,
                 cwd=cwd_path, argv=target_argv,
-                runtime_roots=runtime_roots)
+                runtime_roots=runtime_roots,
+                exec_mount_args=_exec_mounts)
             # If workspace is read-only, remove its writable bind by using a
             # dedicated wrapper build (handled below).
             if workspace_read_only:
@@ -895,6 +1094,7 @@ def run_confined(
                 ]
                 for p in runtime_roots:
                     wrapped += ["--ro-bind", str(p), str(p)]
+                wrapped += list(_exec_mounts)
                 for p in rw_paths:
                     wrapped += ["--bind", str(p), str(p)]
                 wrapped += ["--bind", str(private_root), str(private_root)]
