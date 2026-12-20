@@ -60,6 +60,9 @@ Primero inicia un servidor de modelos (LM Studio, Ollama, Lemonade o llama.cpp) 
 Ejecuta `pdc --help` para ver todos los comandos, o `pdc how "tu pregunta"` para la ayuda integrada.
 Gestiona instancias de ejecución aisladas del SO con `pedacito instance` y las
 banderas `--isolated` / `--protect-config`.
+La evidencia de uso y coste de solo lectura vive en `pedacito usage`, y la
+cadena de traspaso de sesión WP-9621 solo del propietario se gestiona con
+`pedacito cutover`.
 
 ## Novedades en 0.9.5
 

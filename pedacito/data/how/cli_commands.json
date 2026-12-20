@@ -5598,5 +5598,173 @@
       "The default proposer and evaluator are offline and deterministic; supply a model-backed propose_fn/evaluate_fn for real evolution"
     ],
     "common": false
+  },
+  {
+    "name": "usage",
+    "usage": "pedacito usage [PROJECT] [--scope session|tree|project|campaign|day] [--session ID] [--tree ID] [--project ID] [--campaign ID] [--day YYYY-MM-DD] [--timezone IANA] [--breakdown NAME ...] [--refresh] [--json] [--csv] [--output PATH] [--legacy-receipt PATH]",
+    "summary": "Read-only usage and cost evidence report over the durable billing ledger (no config, model or index needed): scope it to one session, task tree, project, campaign or calendar day, roll up by session, root, project, campaign, day, model, provider, upstream, role or attempt, and print a human summary, the redacted versioned JSON report (--json) or injection-safe CSV (--csv). --refresh re-reads the ledger snapshot; nothing in this command ever calls a model.",
+    "keywords": [
+      "usage",
+      "usage report",
+      "cost evidence",
+      "billing ledger",
+      "spend report",
+      "token usage",
+      "campaign spend",
+      "daily usage",
+      "usage json",
+      "usage csv",
+      "cost per session"
+    ],
+    "examples": [
+      "pedacito usage",
+      "pedacito usage ~/code/your-project --scope day --day 2026-12-20",
+      "pedacito usage --scope campaign --campaign wp-9319 --breakdown all --json",
+      "pedacito usage --scope session --session ses_123 --csv --output usage.csv",
+      "pedacito usage --refresh --json"
+    ],
+    "flags": [
+      {
+        "flag": "PATH...",
+        "help": "the project directory (default: current directory)"
+      },
+      {
+        "flag": "--root PATH",
+        "help": "project root"
+      },
+      {
+        "flag": "--scope session|tree|project|campaign|day",
+        "help": "report scope: session, tree, project, campaign or day"
+      },
+      {
+        "flag": "--session ID",
+        "help": "session id for the usage scope"
+      },
+      {
+        "flag": "--tree / --root-task ID",
+        "help": "root task/tree id for the usage scope"
+      },
+      {
+        "flag": "--project / --project-id ID",
+        "help": "project ledger id for the usage scope"
+      },
+      {
+        "flag": "--campaign ID",
+        "help": "campaign id for the usage scope"
+      },
+      {
+        "flag": "--day YYYY-MM-DD",
+        "help": "attribute attempts to this calendar day"
+      },
+      {
+        "flag": "--timezone IANA",
+        "help": "IANA reporting timezone (default: UTC; enforcement stays UTC)"
+      },
+      {
+        "flag": "--breakdown NAME",
+        "help": "rollup breakdown: session, root, project, campaign, day, model, provider, upstream, role, attempt, or all (repeatable)"
+      },
+      {
+        "flag": "--refresh",
+        "help": "re-read the durable ledger snapshot (read-only; never calls a model)"
+      },
+      {
+        "flag": "--json",
+        "help": "print the redacted versioned JSON usage report"
+      },
+      {
+        "flag": "--csv",
+        "help": "print attempt rows as injection-safe CSV"
+      },
+      {
+        "flag": "--output PATH",
+        "help": "write JSON/CSV/human output to PATH instead of stdout"
+      },
+      {
+        "flag": "--legacy-receipt PATH",
+        "help": "read a pre-WP-9619 receipt under the project's receipts/ directory conservatively"
+      }
+    ],
+    "common": false
+  },
+  {
+    "name": "cutover",
+    "usage": "pedacito cutover [status|preview|save|confirm|cancel|edit|disable|resume] [--policy SOURCE] [--expected-revision N] [--stage N] [--resume-stage N] [--expected-stage-revision N] [--session ID] [--yes] [--json] [--actor ID]",
+    "summary": "Owner-only session cutover chain controls (WP-9621) on the canonical routed-session billing ledger: status (default), preview, save, confirm, cancel, edit, disable and resume. Every action except status is owner-only and uses an expected-revision compare-and-swap; viewing and refreshing never call a model (zero inference). When no chain is enabled the legacy dispatch path is preserved, and delegated, read-only or project-controlled identities are rejected.",
+    "keywords": [
+      "cutover",
+      "session cutover",
+      "cutover chain",
+      "WP-9621",
+      "route cutover",
+      "cutover policy",
+      "billing ledger policy",
+      "cutover preview",
+      "cutover confirm",
+      "resume stage",
+      "disable cutover"
+    ],
+    "examples": [
+      "pedacito cutover status",
+      "pedacito cutover preview --policy ./cutover-policy.json",
+      "pedacito cutover save --policy ./cutover-policy.json --expected-revision 3 --yes",
+      "pedacito cutover resume --session ses_123 --resume-stage 2 --expected-stage-revision 5",
+      "pedacito cutover disable --expected-revision 4 --json"
+    ],
+    "flags": [
+      {
+        "flag": "status / preview / save / confirm / cancel / edit / disable / resume",
+        "help": "the action; status is the default and the only non-owner action"
+      },
+      {
+        "flag": "--policy SOURCE",
+        "help": "policy JSON document: a file path or inline JSON"
+      },
+      {
+        "flag": "--expected-revision N",
+        "help": "expected current policy revision (compare-and-swap)"
+      },
+      {
+        "flag": "--stage N",
+        "help": "explicit resulting stage for save/edit (0..len(rules))"
+      },
+      {
+        "flag": "--resume-stage N",
+        "help": "monotonic resume stage for resume (may only advance)"
+      },
+      {
+        "flag": "--expected-stage-revision N",
+        "help": "expected stage revision for resume"
+      },
+      {
+        "flag": "--session ID",
+        "help": "session whose canonical cutover ledger to operate on"
+      },
+      {
+        "flag": "--yes / -y",
+        "help": "confirm the shown consequences without prompting"
+      },
+      {
+        "flag": "--json",
+        "help": "print the versioned JSON payload (zero inference)"
+      },
+      {
+        "flag": "--actor ID",
+        "help": "authenticated actor id recorded on owner mutations"
+      },
+      {
+        "flag": "--delegated",
+        "help": "present a delegated worker identity (rejected: owner-only)"
+      },
+      {
+        "flag": "--read-only",
+        "help": "present a read-only handle identity (rejected)"
+      },
+      {
+        "flag": "--project-controlled",
+        "help": "present a project-controlled identity (rejected)"
+      }
+    ],
+    "common": false
   }
 ]
