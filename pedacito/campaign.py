@@ -2817,6 +2817,10 @@ class CampaignRunner:
         self._started_monotonic = time.monotonic()
         self._spent_usd = 0.0
         self._usage_ledger = None
+        # WP-9319/F06a: per-WP execution attempt counter kept as runner state.
+        # It must never land in ``wp.micro_facts``: that dict is user-visible
+        # data copied whole into handoffs and published payloads.
+        self._exec_attempts: dict[str, int] = {}
 
     def rescue_action(self, action: str, params: Any = None, *,
                       transport: Any = None) -> dict[str, Any]:
@@ -4017,8 +4021,11 @@ class CampaignRunner:
             from . import session_ctx as _sctx
             if not isinstance(wp.micro_facts, dict):
                 wp.micro_facts = {}
-            attempt = int(wp.micro_facts.get("_exec_attempt", 0) or 0) + 1
-            wp.micro_facts["_exec_attempt"] = attempt
+            # WP-9319/F06a: the retry counter lives in runner state, not in
+            # ``micro_facts`` -- handoffs and publish payloads copy user facts
+            # whole, so an internal marker there would leak into them.
+            attempt = self._exec_attempts.get(wp.wp_id, 0) + 1
+            self._exec_attempts[wp.wp_id] = attempt
             _sctx.apply_usage_lineage(
                 self.cfg,
                 root_task_id=str(self.plan.campaign_id),

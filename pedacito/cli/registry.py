@@ -27,6 +27,9 @@ INLINE = None
 # command -> (defining module, handler function name or INLINE)
 COMMAND_HANDLERS = {
     # --- early dispatch: no config, model or index needed -----------------
+    # WP-9619: read-only usage reports are dispatched by the dedicated early
+    # branch in dispatch._dispatch_main (never loads config, model or index).
+    "usage": ("cmd_state", "_cmd_usage"),
     "recover": ("cmd_state", "_cmd_recover"),
     "import": ("cmd_tools", "_cmd_import"),
     "daemon": ("cmd_ops", "_cmd_daemon"),

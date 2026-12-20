@@ -351,9 +351,6 @@ def _resolve_handler(cmd):
     synced runtime namespace at call time, so monkeypatch overrides applied
     to ``pedacito.cli`` behave exactly as they did with the old inline
     dispatch tables."""
-    if cmd == "usage" and cmd not in _registry.COMMAND_HANDLERS:
-        from .cmd_state import _cmd_usage
-        return _cmd_usage if globals().get("_cmd_usage") is None else globals()["_cmd_usage"]
     if cmd == "cutover" and cmd not in _registry.COMMAND_HANDLERS:
         # WP-9621 B: owner-only cutover chain controls live in cmd_state so
         # they resolve through the same synced runtime namespace as usage.
