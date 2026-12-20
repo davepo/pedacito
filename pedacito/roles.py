@@ -203,6 +203,26 @@ def derive_config(cfg, profile: str):
             inline_thinking = maybe_level
     if body is None:
         return None
+    # WP-9618: when a model policy is configured, every profile derivation goes
+    # through the single resolver. A denial (e.g. hybrid consent missing) raises
+    # BEFORE any client/dispatch is constructed; fixed-model pins and manual
+    # overrides select the one resolved profile/route.
+    from . import model_policy as mp
+    policy_res = mp.resolve_cfg_route(cfg, profile_ref=profile)
+    policy_route = None
+    if policy_res.configured:
+        decision = policy_res.decision
+        if decision is None or not decision.allowed:
+            reasons = ", ".join(decision.reasons) if decision else "denied"
+            raise mp.ModelPolicyError(
+                "model policy denied dispatch: " + reasons
+                + (f" ({decision.explanation})" if decision else ""))
+        policy_route = policy_res.route
+        if policy_res.selected_profile \
+                and policy_res.selected_profile in (cfg.profiles or {}):
+            profile = policy_res.selected_profile
+            body = cfg.profiles[profile]
+            inline_thinking = ""
     new = copy.copy(cfg)
     new.sampler = dict(cfg.sampler or {})
     new.sources = dict(cfg.sources or {})
@@ -218,6 +238,10 @@ def derive_config(cfg, profile: str):
         new.sources["thinking_level"] = f"role profile '{profile}:{inline_thinking}'"
     new.active_profile = profile
     new.active_tier = tier or cfg.active_tier
+    if policy_route is not None:
+        new = mp.apply_route_to_cfg(
+            new, policy_route,
+            selected_profile=policy_res.selected_profile or profile)
     # A different server/model re-derives hosted-ness from its OWN endpoint
     # before the local-MoE floors and auto-tune run, so the worker's hosted
     # flag/tier never leaks onto a local scout (ARCH-09).
@@ -254,8 +278,15 @@ def derive_config(cfg, profile: str):
 def client_for(cfg, role: str, default):
     """The client for `role`: a dedicated one when `cfg.roles[role]` names a
     profile, else `default`. Clients are cached on the config."""
+    from . import model_policy as mp
+    # Fixed-model pin / manual override / hybrid consent resolution owns route
+    # selection: role profiles and second-opinion routing cannot reroute.
+    policy_mode = mp.cfg_policy_mode(cfg)
+    policy_override = str(
+        getattr(cfg, "model_policy_override", "") or "").strip()
     name = (getattr(cfg, "roles", None) or {}).get(role)
-    if role in SECOND_OPINION_ROLES and name:
+    if (role in SECOND_OPINION_ROLES and name and not policy_mode
+            and not policy_override):
         # Cross-family ensembling: a verifier/repair/escalate role prefers a
         # profile whose architecture family differs from the worker's, so the
         # second opinion is not a same-family model sharing its failure modes.
@@ -286,6 +317,13 @@ def client_for(cfg, role: str, default):
         client.check(warn=False)
         client.warmup()
     except LLMError as e:
+        if policy_mode == "fixed_model" or str(
+                getattr(cfg, "model_policy_override", "") or "").strip():
+            # A fixed-model pin (or manual override) is never rerouted to a
+            # cheaper/unapproved fallback because a role client is down.
+            raise mp.ModelPolicyError(
+                f"fixed/override model policy cannot fall back for role "
+                f"{role!r}: {str(e).splitlines()[0][:160]}") from e
         print(f"[roles] role '{role}' ({name}) is unavailable "
               f"({str(e).splitlines()[0][:100]}); using the worker model",
               file=sys.stderr)
@@ -306,6 +344,10 @@ def scout_client(cfg, default):
     -- the worker client -- when no scout is configured, the name matches the
     active profile, the profile does not exist, or its server is unreachable
     (one warning, verdict cached on the config so it is asked once)."""
+    from . import model_policy as mp
+    if mp.cfg_policy_mode(cfg) in ("fixed_model",) or str(
+            getattr(cfg, "model_policy_override", "") or "").strip():
+        return default
     name = str(getattr(cfg, "scout_profile", "") or "").strip()
     if not name or default is None or name == getattr(cfg, "active_profile", ""):
         return default
@@ -386,6 +428,18 @@ def resolve_model_config(cfg, provider: str, model: str):
         new.sources = dict(cfg.sources or {})
     new.model = model
     new.sources["model"] = f"selected model '{model}'"
+    from . import model_policy as mp
+    policy_res = mp.resolve_cfg_route(cfg, profile_ref=provider)
+    if policy_res.configured:
+        if policy_res.decision is None or not policy_res.decision.allowed:
+            reasons = (", ".join(policy_res.decision.reasons)
+                       if policy_res.decision else "denied")
+            raise mp.ModelPolicyError(
+                "model policy denied explicit model selection: " + reasons)
+        if policy_res.route is not None:
+            new = mp.apply_route_to_cfg(
+                new, policy_res.route,
+                selected_profile=policy_res.selected_profile)
     # A different endpoint/model re-derives hosted-ness and its budgets from
     # the endpoint alone -- never from the worker's leaked flags (ARCH-09).
     _refresh_hosted_flags(new)
@@ -647,6 +701,10 @@ def select_specialist_profile(task: str, idx, cfg, explicit_tag: str = "",
     from .config import SPECIALTIES, normalize_specialty
     if not getattr(cfg, "auto_route_specialties", False):
         return "", ""
+    from . import model_policy as mp
+    if mp.cfg_policy_mode(cfg) == "fixed_model" or str(
+            getattr(cfg, "model_policy_override", "") or "").strip():
+        return "", ""
     profiles = getattr(cfg, "profiles", None) or {}
     if len(profiles) < 2:
         return "", ""
@@ -765,6 +823,10 @@ def select_coding_fallback(cfg, exclude=()) -> str:
     Ties go to the higher composite coding skill (edit format, overall,
     tier). Returns "" when routing is off or no candidate qualifies."""
     if not getattr(cfg, "auto_route_specialties", False):
+        return ""
+    from . import model_policy as mp
+    if mp.cfg_policy_mode(cfg) == "fixed_model" or str(
+            getattr(cfg, "model_policy_override", "") or "").strip():
         return ""
     profiles = getattr(cfg, "profiles", None) or {}
     exclude = {str(n) for n in (exclude or ()) if n}

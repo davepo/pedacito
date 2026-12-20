@@ -282,10 +282,60 @@ def _cmd_models_show(args) -> int:
     if getattr(args, "model", None):
         cfg.model = str(args.model)
     report = profiler.build_report(cfg, fetch_metadata=True)
+    policy_view = None
+    try:
+        from .. import model_policy as mp
+        if mp.cfg_policy_mode(cfg):
+            res = mp.resolve_cfg_route(
+                cfg, expected_input_tokens=0,
+                expected_output_tokens=getattr(cfg, "max_tokens_answer", None))
+            decision = res.decision
+            policy_view = {
+                "mode": decision.mode if decision else "",
+                "allowed": bool(decision and decision.allowed),
+                "route": decision.route.key if decision and decision.route else None,
+                "profile": res.selected_profile,
+                "reasons": list(decision.reasons) if decision else [],
+                "explanation": decision.explanation if decision else "",
+                "optimization_hints": (list(decision.optimization_hints)
+                                       if decision else []),
+                "stale_cards": list(res.stale_cards),
+                "modes": list(mp.POLICY_MODES),
+            }
+            store = mp._cfg_store(cfg, None)
+            card = (store.card_for(res.route.endpoint, res.route.model)
+                    if store is not None and res.route is not None else None)
+            rec = mp.recommend_settings(
+                card, "implementation",
+                mode=decision.mode if decision else "balanced")
+            policy_view["recommendation"] = rec.to_dict()
+    except Exception as exc:
+        policy_view = {"error": str(exc)}
+    if policy_view is not None:
+        report["model_policy"] = policy_view
     if getattr(args, "json", False):
         print(json.dumps(report, indent=1, default=str))
         return 0
     print(profiler.format_profile_report(report))
+    if policy_view is not None:
+        print("\nModel policy")
+        if "error" in policy_view:
+            print(f"  error: {policy_view['error']}")
+        else:
+            print(f"  mode: {policy_view['mode']}  allowed: "
+                  f"{policy_view['allowed']}  route: "
+                  f"{policy_view['route'] or '-'}")
+            if policy_view.get("explanation"):
+                print(f"  {policy_view['explanation']}")
+            if policy_view.get("optimization_hints"):
+                print("  optimizations: "
+                      + ", ".join(policy_view["optimization_hints"]))
+            if policy_view.get("stale_cards"):
+                print("  stale cards: " + "; ".join(policy_view["stale_cards"]))
+            rec = policy_view.get("recommendation") or {}
+            if rec:
+                print(f"  recommendation confidence: {rec.get('confidence')} "
+                      f"(stale={rec.get('stale')})")
     if cfg.profiles:
         print("\nProfiles")
         for name in sorted(cfg.profiles):

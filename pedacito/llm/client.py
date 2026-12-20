@@ -232,6 +232,41 @@ class LLMClient(
     """
 
     def __init__(self, cfg):
+        # WP-9618: apply the configured model policy before the client captures
+        # its endpoint/model/headers. A denial blocks construction (well before
+        # any request); fixed pins/overrides select the exact route, and the
+        # selected profile's credential fields are applied when it has its own.
+        try:
+            from .. import model_policy as _mp
+            policy_res = _mp.resolve_cfg_route(
+                cfg, profile_ref=str(getattr(cfg, "active_profile", "") or ""))
+            if policy_res.configured:
+                decision = policy_res.decision
+                if decision is None or not decision.allowed:
+                    reasons = ", ".join(decision.reasons) if decision else "denied"
+                    raise _mp.ModelPolicyError(
+                        "model policy denied dispatch: " + reasons)
+                if policy_res.selected_profile \
+                        and policy_res.selected_profile != str(
+                            getattr(cfg, "active_profile", "") or "") \
+                        and policy_res.selected_profile in (
+                            getattr(cfg, "profiles", None) or {}):
+                    from .. import roles as _roles
+                    derived = _roles.derive_config(
+                        cfg, policy_res.selected_profile)
+                    if derived is not None:
+                        cfg = derived
+                elif policy_res.route is not None and (
+                        policy_res.route.model != str(getattr(cfg, "model", "") or "")
+                        or str(policy_res.route.endpoint).rstrip("/")
+                        != str(getattr(cfg, "base_url", "") or "").rstrip("/")):
+                    cfg = _mp.apply_route_to_cfg(
+                        cfg, policy_res.route,
+                        selected_profile=policy_res.selected_profile)
+        except Exception as exc:
+            from .. import model_policy as _mp
+            if isinstance(exc, _mp.ModelPolicyError):
+                raise
         self.cfg = cfg
         self.cli_effort = str(getattr(cfg, "_cli_effort", "") or "")
         clean_model, inline_effort = parse_model_effort(
@@ -450,6 +485,7 @@ class LLMClient(
         # Both are in-memory only, so /api/state never touches disk for them.
         self.last_cache_hit_at = 0.0
         self.last_cost_route = None
+        self.last_policy_resolution = None
         self.active_model_role = {
             "profile": str(getattr(cfg, "active_profile", "") or ""),
             "model": str(cfg.model or ""),
@@ -534,6 +570,26 @@ class LLMClient(
         if site in ("subagent", "scout", "summarizer", "eval", "audit"):
             return site
         return "worker"
+
+    def _enforce_model_policy(self):
+        """Resolve the configured policy before EVERY attempt (including
+        retries). Returns the resolution or None when no policy is configured;
+        raises ModelPolicyError when consent/constraints deny the hop."""
+        try:
+            from .. import model_policy as mp
+        except Exception:
+            return None
+        if not mp.cfg_policy_mode(self.cfg):
+            return None
+        res = mp.resolve_cfg_route(
+            self.cfg, role=self._cost_role(),
+            expected_input_tokens=None, expected_output_tokens=None)
+        if res.decision is None or not res.decision.allowed:
+            reasons = ", ".join(res.decision.reasons) if res.decision else "denied"
+            raise mp.ModelPolicyError(
+                f"model policy denied dispatch: {reasons}")
+        self.last_policy_resolution = res
+        return res
 
     def _routed_wire_model(self, cost_decision) -> str:
         """The model to send for THIS request without changing session identity.
@@ -716,6 +772,7 @@ class LLMClient(
         tooling that needs exactly one HTTP call (the speed probe). Returns
         the reply text; timing is available from :meth:`timing_record`.
         """
+        self._enforce_model_policy()
         self._call_thinking_level = thinking_level
         self._call_disable_thinking = disable_thinking
         return self._chat_once(
@@ -1835,9 +1892,13 @@ class LLMClient(
         # Wait out a sibling's active cooldown ONCE, before the first send. A
         # retry after THIS worker's own 429 already slept through its inline
         # wait, so re-joining the shared slot here would double-wait.
+        self._enforce_model_policy()
         self._await_shared_cooldown(cancel_event=cancel_event)
         while True:
             attempt += 1
+            # Re-check on every retry: fixed-model pins/consent are identical
+            # through retries and a denial blocks before the next dispatch.
+            self._enforce_model_policy()
             self.last_tool_calls = []
             if attempt > 1:
                 self._check_run_deadline()
@@ -1919,6 +1980,18 @@ class LLMClient(
                     # The raw (unclamped) server delay drives the pause-vs-inline
                     # decision; RetryPolicy only caps the synthetic backoff.
                     retry_after_s = policy.retry_delay(rate_waits, raw, rng=random)
+                    # Rate-card retry decision: when the measured/documented
+                    # card gives requests-per-minute, never retry faster than
+                    # that cadence (bounded to the inline wait ceiling).
+                    try:
+                        rpm = float(getattr(self.last_cost_route,
+                                            "rate_limit_rpm", 0) or 0)
+                        if rpm > 0:
+                            retry_after_s = max(
+                                retry_after_s,
+                                min(60.0, 60.0 / rpm))
+                    except Exception:
+                        pass
                     reset_at = time.time() + retry_after_s
                     hard_quota = bool(getattr(e, "hard_quota", False))
                     is_429 = getattr(e, "status_code", None) == 429

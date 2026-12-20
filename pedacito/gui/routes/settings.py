@@ -1333,3 +1333,121 @@ def _credentials_test(q, body):
         return 200, settings_api.test_credential(body or {})
     except ConfigError as e:
         return 400, {"ok": False, "detail": str(e)}
+
+
+def _model_policy_payload(cfg) -> dict:
+    from pedacito import model_policy as mp
+    out = {
+        "mode": str(getattr(cfg, "model_policy_mode", "") or ""),
+        "pin": str(getattr(cfg, "model_policy_pin", "") or ""),
+        "override": str(getattr(cfg, "model_policy_override", "") or ""),
+        "rules": list(getattr(cfg, "model_policy_rules", []) or []),
+        "hybrid_consent": bool(getattr(cfg, "hybrid_consent", False)),
+        "hybrid_consent_revoked": bool(
+            getattr(cfg, "hybrid_consent_revoked", False)),
+        "hybrid_consent_provider": str(
+            getattr(cfg, "hybrid_consent_provider", "") or ""),
+        "modes": mp.mode_matrix(),
+        "policy_modes": list(mp.POLICY_MODES),
+        "resolved": None,
+    }
+    try:
+        if out["mode"]:
+            res = mp.resolve_cfg_route(cfg)
+            decision = res.decision
+            out["resolved"] = {
+                "allowed": bool(decision and decision.allowed),
+                "decision": decision.to_dict() if decision else None,
+                "profile": res.selected_profile,
+                "stale_cards": list(res.stale_cards),
+            }
+    except Exception as exc:
+        out["resolved"] = {"allowed": False, "error": str(exc)}
+    return out
+
+
+@get("/api/settings/policy")
+def _settings_policy_get(q, body=None):
+    """Active WP-9618 model policy, six-mode matrix and resolved route.
+
+    Read-only: never runs inference/calibration or network probes."""
+    with STATE.lock:
+        cfg = STATE.cfg
+    if cfg is None:
+        try:
+            cfg = STATE.global_config()
+        except Exception:
+            cfg = None
+    if cfg is None:
+        from pedacito.config import Config
+        cfg = Config()
+    return 200, {"ok": True, **_model_policy_payload(cfg)}
+
+
+@post("/api/settings/policy")
+def _settings_policy_post(q, body):
+    """Persist the user's model policy selection (mode/pin/override/rules/
+    hybrid consent). Validation only; no model calls or probes."""
+    body = dict(body or {})
+    allowed = {"model_policy_mode", "model_policy_pin", "model_policy_override",
+               "model_policy_rules", "hybrid_consent",
+               "hybrid_consent_revoked", "hybrid_consent_provider"}
+    removes = [k for k in (body.pop("remove", None) or []) if k in allowed]
+    changes = {}
+    try:
+        from pedacito import model_policy as mp
+        for key, value in body.items():
+            if key not in allowed:
+                continue
+            if key == "model_policy_mode":
+                mode = str(value or "").strip().lower()
+                if mode:
+                    mp.explain_mode(mode)
+                changes[key] = mode
+            elif key == "model_policy_rules":
+                if value is None:
+                    value = []
+                if not isinstance(value, list):
+                    raise ConfigError("model_policy_rules must be a list")
+                for rule in value:
+                    if not isinstance(rule, dict) or not isinstance(
+                            rule.get("when"), dict):
+                        raise ConfigError(
+                            "each model policy rule needs a 'when' mapping")
+                changes[key] = value
+            elif key in ("hybrid_consent", "hybrid_consent_revoked"):
+                changes[key] = bool(value)
+            else:
+                changes[key] = str(value or "")
+        if not changes and not removes:
+            with STATE.lock:
+                cfg = STATE.cfg or STATE.global_config()
+            return 200, {"ok": True, **_model_policy_payload(cfg)}
+        settings_api.apply_changes("user", None, changes, removes)
+    except ConfigError as e:
+        return 400, {"ok": False, "detail": str(e)}
+    except Exception as e:
+        return 400, {"ok": False, "detail": str(e)}
+    # apply_changes persists to the user config; mirror the policy fields onto
+    # the open session's config so the very next dispatch sees the new choice.
+    with STATE.lock:
+        if STATE.cfg is not None:
+            defaults = {"model_policy_mode": "", "model_policy_pin": "",
+                        "model_policy_override": "", "model_policy_rules": [],
+                        "hybrid_consent": False,
+                        "hybrid_consent_revoked": False,
+                        "hybrid_consent_provider": ""}
+            for key, value in changes.items():
+                setattr(STATE.cfg, key, value)
+            for key in removes:
+                setattr(STATE.cfg, key, defaults.get(key))
+        cfg = STATE.cfg
+    if cfg is None:
+        try:
+            cfg = STATE.global_config()
+        except Exception:
+            cfg = None
+    if cfg is None:
+        from pedacito.config import Config
+        cfg = Config()
+    return 200, {"ok": True, **_model_policy_payload(cfg)}

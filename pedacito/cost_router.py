@@ -68,6 +68,17 @@ class CostRoutingDecision:
     router_confidence: float = 1.0
     router_latency_ms: float = 0.0
     router_fallback_reason: str = ""
+    # --- WP-9618 model policy resolution (empty when no policy configured) ---
+    policy_mode: str = ""
+    policy_reasons: tuple[str, ...] = ()
+    policy_route: str = ""
+    policy_explanation: str = ""
+    policy_uncertainty: tuple[str, ...] = ()
+    optimization_hints: tuple[str, ...] = ()
+    rate_limit_rpm: float | None = None
+    rate_limit_tpm: float | None = None
+    capability_fields: tuple[str, ...] = ()
+    capability_stale: tuple[str, ...] = ()
 
 
 def _as_utc(now_utc: datetime | None) -> datetime:
@@ -293,6 +304,28 @@ def select_cost_route(
     onto the returned decision for telemetry and NEVER change the cost routing.
     """
     telemetry = dict(semantic_telemetry or {})
+    # WP-9618: the one explicit policy resolver runs before any dispatch. No
+    # policy configured (empty model_policy_mode) -> legacy behavior untouched.
+    policy_res = None
+    policy_mode = str(getattr(cfg, "model_policy_mode", "") or "").strip().lower()
+    try:
+        from . import model_policy as mp
+        policy_mode = mp.cfg_policy_mode(cfg)
+        if policy_mode:
+            policy_res = mp.resolve_cfg_route(
+                cfg, role=role,
+                expected_input_tokens=prompt_tokens or None,
+                expected_output_tokens=None,
+                endpoint_scope=str(getattr(cfg, "base_url", "") or ""))
+            decision = policy_res.decision
+            if decision is None or not decision.allowed:
+                reasons = ", ".join(decision.reasons) if decision else "denied"
+                raise mp.ModelPolicyError(
+                    f"model policy denied dispatch: {reasons}")
+    except Exception:
+        if policy_mode:
+            raise
+        policy_res = None
 
     def _f(value, default: float) -> float:
         try:
@@ -320,22 +353,49 @@ def select_cost_route(
     flat_rate = plan in ("glm-coding-plan", "flat-rate")
     current_model = str(getattr(cfg, "model", "") or "")
     selected_model = current_model
+    policy_route = (policy_res.route if policy_res is not None
+                    and policy_res.route is not None else None)
+    policy_locked = policy_route is not None
+    if policy_locked:
+        selected_model = policy_route.model
     selected_effort = _current_effort(cfg)
     service_tier = "standard"
     disable_thinking: bool | None = None
     reasons: list[str] = []
+    policy_kw = {}
+    if policy_res is not None and policy_res.decision is not None:
+        decision = policy_res.decision
+        policy_kw = {
+            "policy_mode": decision.mode,
+            "policy_reasons": tuple(decision.reasons),
+            "policy_route": (decision.route.key if decision.route else ""),
+            "policy_explanation": decision.explanation,
+            "policy_uncertainty": tuple(decision.uncertainty),
+            "optimization_hints": tuple(decision.optimization_hints),
+            "rate_limit_rpm": (policy_route.rate_limit_rpm
+                               if policy_route is not None else None),
+            "rate_limit_tpm": (policy_route.rate_limit_tpm
+                               if policy_route is not None else None),
+            "capability_fields": (policy_route.capability_fields
+                                  if policy_route is not None else ()),
+            "capability_stale": (policy_route.capability_stale
+                                 if policy_route is not None else ()),
+        }
 
     if not _is_hosted(cfg):
         return CostRoutingDecision(
-            selected_model=current_model, selected_effort=selected_effort,
+            selected_model=selected_model, selected_effort=selected_effort,
             service_tier="standard", disable_thinking=None,
             use_explicit_cache=False, cache_ttl="5m", off_peak_active=False,
             flat_rate_plan=False, context_cliff_warning="",
-            reason="local endpoint: hosted cost routing is disabled",
+            reason=("local endpoint: hosted cost routing is disabled"
+                    + ("; model policy " + policy_mode + " route "
+                       + policy_route.key if policy_route is not None else "")),
             specialty=specialty, complexity=complexity,
             router_backend=router_backend, router_confidence=router_confidence,
             router_latency_ms=router_latency_ms,
-            router_fallback_reason=router_fallback_reason)
+            router_fallback_reason=router_fallback_reason,
+            **policy_kw)
 
     off_peak_active = bool(
         provider_id == "deepseek" and is_deepseek_off_peak(now_utc))
@@ -348,14 +408,15 @@ def select_cost_route(
     else:
         # 1. Cheap helpers first: zero parent-cache loss. The candidate must
         # be explicitly configured or verified real (ARCH-15) -- never a
-        # hardcoded unvalidated id.
-        if role in _CHEAP_ROLES:
+        # hardcoded unvalidated id. A policy-selected route (especially the
+        # fixed-model pin) is NEVER swapped for a cheaper helper.
+        if not policy_locked and role in _CHEAP_ROLES:
             helper = _cheap_helper_model(cfg, provider, econ)
             if helper:
                 selected_model = helper
                 reasons.append(f"{role}: cheap helper model")
         # Kimi's 2x highspeed variants are pointless on background work.
-        if background and econ.avoid_background_suffixes:
+        if not policy_locked and background and econ.avoid_background_suffixes:
             stripped = _strip_background_suffixes(
                 selected_model, econ.avoid_background_suffixes)
             if stripped != selected_model:
@@ -438,6 +499,11 @@ def select_cost_route(
     want_ttl = str(getattr(cfg, "prompt_cache_ttl", "5m") or "5m")
     if want_ttl == "1h" and (not provider.ttls or "1h" in provider.ttls):
         cache_ttl = "1h"
+    if policy_locked:
+        # The resolver's route is authoritative at wire time; no ladder step
+        # may switch to another model behind the user's selected policy.
+        selected_model = policy_route.model
+        reasons.append(f"model policy {policy_mode}: route {policy_route.key}")
     if not reasons:
         reasons.append("no cheaper safe route for this request")
     return CostRoutingDecision(
@@ -457,4 +523,5 @@ def select_cost_route(
         router_confidence=router_confidence,
         router_latency_ms=router_latency_ms,
         router_fallback_reason=router_fallback_reason,
+        **policy_kw,
     )

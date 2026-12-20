@@ -632,6 +632,14 @@ class Route:
     latency_p95_s: float | None = None
     allowed_categories: frozenset[str] = frozenset()
     credential_id: str = ""
+    # Capability/rate-card evidence attached by the config route builder.
+    # Unknown fields stay None / empty -- never fabricated.
+    price_version: str = ""
+    model_version: str = ""
+    rate_limit_rpm: float | None = None
+    rate_limit_tpm: float | None = None
+    capability_fields: tuple[str, ...] = ()
+    capability_stale: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.local is None:
@@ -1712,6 +1720,418 @@ class ModelPolicy:
         return mode_matrix() if not mode else explain_mode(mode)
 
 
+# --------------------------------------------------------------------------
+# Application integration: config/profile -> one explicit resolver path
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ConfigPolicyResolution:
+    """Result of resolving the configured policy against real config profiles.
+
+    ``configured`` is False when ``cfg.model_policy_mode`` is empty: every
+    caller then keeps its legacy behavior untouched (local-only defaults,
+    no silent hosted routing). When True, ``decision`` is the single resolved
+    route and ``selected_profile`` names the winning ``[profiles.*]`` entry
+    when the route came from one.
+    """
+
+    configured: bool
+    decision: RouteDecision | None = None
+    selected_profile: str = ""
+    route: Route | None = None
+    profile_for_key: Mapping[str, str] = field(default_factory=dict)
+    stale_cards: tuple[str, ...] = ()
+
+
+def cfg_policy_mode(cfg: Any) -> str:
+    """The configured policy mode verbatim ('' = legacy, no policy active)."""
+    mode = _norm(getattr(cfg, "model_policy_mode", "") if cfg is not None else "")
+    if mode and mode not in POLICY_MODES:
+        raise ModelPolicyError(
+            f"unknown policy mode {mode!r}; expected one of {POLICY_MODES}")
+    return mode
+
+
+def _cfg_store(cfg: Any, store: CapabilityStore | None) -> CapabilityStore | None:
+    if store is not None:
+        return store
+    candidate = getattr(cfg, "_model_policy_store", None) if cfg is not None else None
+    if isinstance(candidate, CapabilityStore):
+        return candidate
+    try:
+        return CapabilityStore()
+    except Exception:
+        return None
+
+
+def _profile_prices(body: Mapping[str, Any], cfg: Any, same_endpoint: bool,
+                    ) -> tuple[float | None, float | None]:
+    def _num(value: Any) -> float | None:
+        n = _finite_or_none(value)
+        return n if n is not None and n >= 0 else None
+
+    pin = _num(body.get("price_input_per_mtok"))
+    pout = _num(body.get("price_output_per_mtok"))
+    sources = getattr(cfg, "sources", {}) or {}
+    if same_endpoint:
+        if pin is None:
+            raw = _num(getattr(cfg, "price_input_per_mtok", None))
+            if raw is not None and (
+                    raw > 0 or sources.get("price_input_per_mtok",
+                                           "default") != "default"):
+                pin = raw
+        if pout is None:
+            raw = _num(getattr(cfg, "price_output_per_mtok", None))
+            if raw is not None and (
+                    raw > 0 or sources.get("price_output_per_mtok",
+                                           "default") != "default"):
+                pout = raw
+    return pin, pout
+
+
+def route_for_profile(cfg: Any, name: str, body: Mapping[str, Any] | None,
+                      *, store: CapabilityStore | None = None,
+                      ) -> tuple[Route, tuple[str, ...]]:
+    """Build one :class:`Route` (+ stale-card reasons) from a profile body."""
+    body = body if isinstance(body, Mapping) else {}
+    base_url = str(body.get("base_url") or getattr(cfg, "base_url", "") or "")
+    model = str(body.get("model") or getattr(cfg, "model", "") or "")
+    provider = str(body.get("provider") or getattr(cfg, "provider", "") or "")
+    same_ep = (str(base_url).rstrip("/")
+               == str(getattr(cfg, "base_url", "") or "").rstrip("/"))
+    pin, pout = _profile_prices(body, cfg, same_ep)
+    local = None
+    tier = _norm(body.get("tier") or getattr(cfg, "active_tier", ""))
+    if tier == "hosted":
+        local = False
+    elif _endpoint_is_local(base_url):
+        local = True
+    elif _norm(body.get("provider") or getattr(cfg, "provider", "")) in (
+            "strata", "avalon", "local-moe", "local_moe", "localmoe",
+            "lmstudio", "lm-studio", "ollama", "llamacpp", "lemonade"):
+        local = True
+    route = Route(
+        provider=provider, endpoint=base_url, model=model, local=local,
+        price_input_per_mtok=pin, price_output_per_mtok=pout,
+        price_version=str(body.get("price_version")
+                          or getattr(cfg, "price_version", "") or ""),
+        model_version=str(body.get("model_version")
+                          or getattr(cfg, "model_version", "") or ""),
+        credential_id=str(body.get("credential_id") or ""),
+    )
+    stale: list[str] = []
+    card = store.card_for(base_url, model) if store is not None else None
+    if card is not None:
+        if card.invalidated:
+            stale.append(f"capability card invalidated: {card.invalidated}")
+        if route.price_version and card.price_version \
+                and route.price_version != card.price_version:
+            stale.append("capability card price_version_changed")
+        if route.model_version and card.model_version \
+                and route.model_version != card.model_version:
+            stale.append("capability card model_version_changed")
+    if card is not None and not stale:
+        known_fields = tuple(n for n in CARD_FIELD_NAMES if card.known(n))
+        # Card prices fill only UNKNOWN route prices; documented config wins.
+        if route.price_input_per_mtok is None:
+            pin = card.value("price_input_per_mtok")
+            if pin is not None:
+                route = Route(**{**route.__dict__, "price_input_per_mtok": pin})
+        if route.price_output_per_mtok is None:
+            pout = card.value("price_output_per_mtok")
+            if pout is not None:
+                route = Route(**{**route.__dict__, "price_output_per_mtok": pout})
+        lat = card.value("latency_p95_s")
+        rpm = card.value("rate_limit_rpm")
+        tpm = card.value("rate_limit_tpm")
+        route = Route(**{
+            **route.__dict__,
+            "latency_p95_s": (lat if lat is not None else route.latency_p95_s),
+            "rate_limit_rpm": rpm, "rate_limit_tpm": tpm,
+            "capability_fields": known_fields,
+            "capability_stale": tuple(stale),
+        })
+    elif stale:
+        route = Route(**{**route.__dict__,
+                         "capability_stale": tuple(stale)})
+    return route, tuple(stale)
+
+
+def routes_from_cfg(cfg: Any, *, store: CapabilityStore | None = None,
+                    ) -> tuple[list[Route], dict[str, str], list[str]]:
+    """Explicitly derive candidate routes from the active config + profiles."""
+    store = _cfg_store(cfg, store)
+    routes: list[Route] = []
+    profile_for_key: dict[str, str] = {}
+    stale: list[str] = []
+    profiles = getattr(cfg, "profiles", None) or {}
+    active = str(getattr(cfg, "active_profile", "") or "")
+    pin_ref = str(getattr(cfg, "model_policy_pin", "") or "").strip()
+    override_ref = str(getattr(cfg, "model_policy_override", "") or "").strip()
+    explicit_refs = {r for r in (pin_ref, override_ref) if r}
+    active_body = (profiles.get(active) if isinstance(profiles, Mapping)
+                   else None)
+    active_is_local = True
+    if isinstance(active_body, Mapping) or isinstance(profiles, Mapping):
+        active_route, _ = route_for_profile(
+            cfg, active or "active", active_body, store=store)
+        active_is_local = bool(active_route.local)
+    if isinstance(profiles, Mapping):
+        ordered = list(profiles.items())
+    else:
+        ordered = []
+    for name, body in ordered:
+        route, why = route_for_profile(cfg, str(name), body, store=store)
+        key = route.key
+        if any(r.key == key for r in routes):
+            continue
+        # Automatic adaptive modes never route from a LOCAL active endpoint to
+        # a non-active hosted profile unless the operator explicitly allowed
+        # hosted routing. An explicit pin/override is an operator choice; a
+        # hosted active endpoint is already an explicit operator choice.
+        if (active_is_local and not route.local and str(name) != active
+                and str(name) not in explicit_refs
+                and not bool(getattr(cfg, "auto_route_allow_hosted", False))
+                and cfg_policy_mode(cfg) != "hybrid"):
+            route = Route(**{**route.__dict__, "available": False})
+        routes.append(route)
+        profile_for_key[key] = str(name)
+        stale.extend(why)
+    active_key = None
+    if active and isinstance(profiles, Mapping) and active in profiles:
+        for r in routes:
+            if profile_for_key.get(r.key) == active:
+                active_key = r.key
+                break
+    if not routes or active_key is None:
+        route, why = route_for_profile(cfg, active or "active", {
+            "base_url": getattr(cfg, "base_url", ""),
+            "model": getattr(cfg, "model", ""),
+            "provider": getattr(cfg, "provider", ""),
+        }, store=store)
+        if not any(r.key == route.key for r in routes):
+            routes.append(route)
+            profile_for_key.setdefault(route.key, active or "")
+        stale.extend(why)
+    return routes, profile_for_key, list(dict.fromkeys(stale))
+
+
+def _find_route(ref: str, cfg: Any, routes: Sequence[Route],
+                profile_for_key: Mapping[str, str],
+                ) -> tuple[Route | None, str]:
+    ref = str(ref or "").strip()
+    if not ref:
+        return None, ""
+    profiles = getattr(cfg, "profiles", None) or {}
+    if isinstance(profiles, Mapping) and ref in profiles:
+        for r in routes:
+            if profile_for_key.get(r.key) == ref:
+                return r, ref
+    for r in routes:
+        if r.key == ref:
+            return r, profile_for_key.get(r.key, "")
+    matches = [r for r in routes if r.model == ref]
+    if len(matches) == 1:
+        return matches[0], profile_for_key.get(matches[0].key, "")
+    if "|" in ref:
+        endpoint, _, model = ref.partition("|")
+        if endpoint and model:
+            return Route(provider="", endpoint=endpoint, model=model,
+                         local=None), ""
+    # Unknown pin/override references are refused instead of synthesizing a
+    # route that does not exist in the configured profiles.
+    return None, ""
+
+
+def _constraints_from_cfg(cfg: Any, *, spent_usd: float = 0.0,
+                          deadline_s: float | None = None) -> PolicyConstraints:
+    local_only = bool(getattr(cfg, "local_only", False)
+                      or getattr(cfg, "offline", False))
+    cap = _finite_or_none(getattr(cfg, "max_cost", 0.0))
+    spend_cap = cap if cap is not None and cap > 0 else None
+    # A mode may never widen the existing local-only boundary. auto_route_
+    # allow_hosted=False is enforced by marking non-active hosted profiles
+    # unavailable in routes_from_cfg.
+    return PolicyConstraints(local_only=local_only, spend_cap_usd=spend_cap,
+                             spent_usd=spent_usd, deadline_s=deadline_s)
+
+
+def _custom_rules_from_cfg(cfg: Any, routes: Sequence[Route],
+                           profile_for_key: Mapping[str, str],
+                           ) -> list[CustomRule]:
+    raw = getattr(cfg, "model_policy_rules", None) or ()
+    out: list[CustomRule] = []
+    if isinstance(raw, (str, Mapping)):
+        raw = [raw]
+    for item in raw:
+        if isinstance(item, CustomRule):
+            out.append(item)
+            continue
+        if not isinstance(item, Mapping):
+            raise ModelPolicyError("model_policy_rules entries must be mappings")
+        when = item.get("when")
+        if not isinstance(when, Mapping):
+            raise ModelPolicyError("custom rule 'when' must be a mapping")
+        target: Route | None = None
+        if item.get("profile"):
+            route, _ = _find_route(str(item["profile"]), cfg, routes,
+                                   profile_for_key)
+            if route is None:
+                raise ModelPolicyError(
+                    f"custom rule profile {item['profile']!r} is not configured")
+            target = route
+        elif item.get("route") is not None:
+            raw_route = item["route"]
+            target = raw_route if isinstance(raw_route, Route) else None
+            if target is None:
+                route, _ = _find_route(str(raw_route), cfg, routes,
+                                       profile_for_key)
+                target = route
+            if target is None:
+                raise ModelPolicyError(
+                    f"custom rule route {raw_route!r} is not configured")
+        out.append(CustomRule(when=dict(when), route=target,
+                              name=str(item.get("name") or "")))
+    return out
+
+
+def resolve_cfg_route(
+    cfg: Any,
+    *,
+    mode: str | None = None,
+    role: str = "worker",
+    task_type: str = "",
+    profile_ref: str = "",
+    store: CapabilityStore | None = None,
+    expected_input_tokens: int | None = None,
+    expected_output_tokens: int | None = None,
+    endpoint_scope: str = "",
+    spent_usd: float = 0.0,
+    deadline_s: float | None = None,
+    now: float | None = None,
+) -> ConfigPolicyResolution:
+    """THE single application resolver: config/profiles/card store -> route.
+
+    Safe defaults: when ``model_policy_mode`` is unset this returns
+    ``configured=False`` and callers keep their legacy behavior. When set,
+    every mode (all six) passes through :func:`resolve_route` with the hard
+    invariants (local_only, grants, privacy, deadline, spend cap) enforced
+    independently of the mode. ``local_only`` configs can never select hosted
+    routes; hybrid hosted hops require explicit consent and preview; fixed
+    model pins never fall back; manual override wins over mode ranking but is
+    still refused by hard invariants.
+    """
+    mode = _norm(mode) if mode is not None else cfg_policy_mode(cfg)
+    if not mode:
+        return ConfigPolicyResolution(configured=False)
+    if mode not in POLICY_MODES:
+        raise ModelPolicyError(
+            f"unknown policy mode {mode!r}; expected one of {POLICY_MODES}")
+    store = _cfg_store(cfg, store)
+    routes, profile_for_key, stale = routes_from_cfg(cfg, store=store)
+    if endpoint_scope:
+        scoped = [r for r in routes
+                  if str(r.endpoint).rstrip("/") == str(endpoint_scope).rstrip("/")]
+        if scoped:
+            routes = scoped
+    active = str(getattr(cfg, "active_profile", "") or "")
+    current_route, _ = _find_route(profile_ref or active, cfg, routes,
+                                   profile_for_key)
+    pinned = None
+    pin_ref = str(getattr(cfg, "model_policy_pin", "") or "").strip()
+    if pin_ref:
+        pin_route, pin_profile = _find_route(pin_ref, cfg, routes,
+                                             profile_for_key)
+        if pin_route is not None:
+            pinned = FixedModelPin(route=pin_route,
+                                   credential_id=pin_route.credential_id)
+    override_route = None
+    override_ref = str(getattr(cfg, "model_policy_override", "") or "").strip()
+    if override_ref:
+        override_route, _ = _find_route(override_ref, cfg, routes,
+                                        profile_for_key)
+        if override_route is None:
+            return ConfigPolicyResolution(
+                configured=True, decision=RouteDecision(
+                    mode=mode, route=None, allowed=False,
+                    reasons=("override_route_not_found",),
+                    explanation=(f"manual override {override_ref!r} does not "
+                                 "match any configured profile/route")),
+                profile_for_key=profile_for_key, stale_cards=tuple(stale))
+    if expected_output_tokens is None:
+        try:
+            expected_output_tokens = int(
+                getattr(cfg, "max_tokens_answer", 0) or 0) or None
+        except (TypeError, ValueError):
+            expected_output_tokens = None
+    constraints = _constraints_from_cfg(cfg, spent_usd=spent_usd,
+                                        deadline_s=deadline_s)
+    custom_rules = (_custom_rules_from_cfg(cfg, routes, profile_for_key)
+                    if mode == "custom" else ())
+    decision = resolve_route(
+        mode, routes=routes, constraints=constraints, pinned=pinned,
+        consent=consent_from_cfg(cfg), custom_rules=custom_rules,
+        current=current_route, task_type=task_type,
+        expected_input_tokens=expected_input_tokens,
+        expected_output_tokens=expected_output_tokens,
+        override_route=override_route, store=store, now=now)
+    selected = ""
+    if decision.allowed and decision.route is not None:
+        selected = profile_for_key.get(decision.route.key, "")
+    return ConfigPolicyResolution(
+        configured=True, decision=decision, selected_profile=selected,
+        route=decision.route if decision.allowed else None,
+        profile_for_key=profile_for_key, stale_cards=tuple(stale))
+
+
+def apply_route_to_cfg(cfg: Any, route: Route, *, selected_profile: str = "",
+                       ) -> Any:
+    """Return a copy of ``cfg`` pointing at ``route`` (endpoint+model+prices).
+
+    Never mutates the caller's config. Used by client/delegation dispatch so
+    the actual wire model and endpoint match the one resolved route.
+    """
+    import copy
+
+    new = copy.copy(cfg)
+    new.sampler = dict(getattr(cfg, "sampler", {}) or {})
+    new.sources = dict(getattr(cfg, "sources", {}) or {})
+    if selected_profile:
+        new.active_profile = selected_profile
+    new.model = route.model
+    new.sources["model"] = "model policy route"
+    if route.endpoint:
+        new.base_url = route.endpoint
+        new.sources["base_url"] = "model policy route"
+    if route.provider:
+        new.provider = route.provider
+    if route.local:
+        for key in ("price_input_per_mtok", "price_output_per_mtok",
+                    "price_cached_per_mtok", "price_cache_write_per_mtok"):
+            setattr(new, key, 0.0)
+    else:
+        if route.price_input_per_mtok is not None:
+            new.price_input_per_mtok = float(route.price_input_per_mtok)
+        if route.price_output_per_mtok is not None:
+            new.price_output_per_mtok = float(route.price_output_per_mtok)
+    try:
+        new._hosted_server = not bool(route.local)
+        new.active_tier = "hosted" if not route.local else (
+            "" if _norm(getattr(cfg, "active_tier", "")) == "hosted"
+            else getattr(cfg, "active_tier", ""))
+    except Exception:
+        pass
+    if selected_profile and isinstance(getattr(cfg, "profiles", None), Mapping):
+        body = cfg.profiles.get(selected_profile) or {}
+        if isinstance(body, Mapping):
+            for key in ("api_key", "api_key_env", "api_key_keyring",
+                        "credential_id"):
+                if key in body:
+                    setattr(new, key, body[key])
+    return new
+
+
 __all__ = [
     "VERSION",
     "ModelPolicyError",
@@ -1745,4 +2165,10 @@ __all__ = [
     "recommend_settings",
     "recommendation_current",
     "ModelPolicy",
+    "ConfigPolicyResolution",
+    "cfg_policy_mode",
+    "route_for_profile",
+    "routes_from_cfg",
+    "resolve_cfg_route",
+    "apply_route_to_cfg",
 ]

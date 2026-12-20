@@ -2067,7 +2067,10 @@ def _resolve_wp_worker_cfg(cfg: Any, wp: WorkPackage) -> Any:
         from . import roles as roles_mod
         derived = roles_mod.derive_config(cfg, target_profile)
         return derived if derived is not None else cfg
-    except Exception:
+    except Exception as exc:
+        from . import model_policy as mp
+        if isinstance(exc, mp.ModelPolicyError):
+            raise
         return cfg
 
 

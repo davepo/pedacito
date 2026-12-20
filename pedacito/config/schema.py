@@ -992,6 +992,25 @@ class Config:
     # routing ladder only when it is safe, "aggressive" also steps reasoning
     # effort down under budget pressure, "off" disables every hosted saving.
     cost_optimization: str = "auto"
+    # WP-9618 model policy (one explicit resolver in `model_policy.py`):
+    # "" preserves legacy routing. Otherwise one of economy, balanced,
+    # performance, fixed_model, hybrid, custom. Every mode still obeys
+    # local_only, grants, privacy, deadlines and spend ceilings.
+    model_policy_mode: str = ""
+    # Fixed-model pin or profile reference (`fixed_model` requires it). Pins
+    # model AND endpoint through retries, delegation and compaction.
+    model_policy_pin: str = ""
+    # Manual override profile/model reference: wins over mode ranking, never
+    # over the hard invariants.
+    model_policy_override: str = ""
+    # Ordered custom-mode rules (WP-9621 hook): [{"when": {...}, "profile":
+    # "name", "name": "label"}]; the last satisfied rule wins.
+    model_policy_rules: list[dict] = field(default_factory=list)
+    # WP-9613 hybrid-assistance consent flags consumed by the policy resolver.
+    # Absence/false is NOT consent and hosted rescue is never silent.
+    hybrid_consent: bool = False
+    hybrid_consent_revoked: bool = False
+    hybrid_consent_provider: str = ""
     # Provider service tier preference: "auto" lets the cost router pick
     # flex/batch for latency-tolerant work; an explicit value pins it.
     service_tier: str = "auto"
@@ -1703,12 +1722,15 @@ _ENUM_FIELDS = {
                             "deepseek", "ddg"),
     "voice_backend": ("auto", "faster-whisper", "whisper-cpp", "off"),
     "cost_optimization": ("auto", "aggressive", "off"),
+    "model_policy_mode": ("", "economy", "balanced", "performance",
+                          "fixed_model", "hybrid", "custom"),
     "service_tier": ("auto", "standard", "flex", "batch"),
     "billing_mode": ("payg", "token_plan", "coding_plan", "free"),
 }
 
 
-_ENUM_EMPTY_OK = ("prompt_pack", "answer_mode", "modality")
+_ENUM_EMPTY_OK = ("prompt_pack", "answer_mode", "modality",
+                  "model_policy_mode")
 
 
 class ConfigError(RuntimeError):
