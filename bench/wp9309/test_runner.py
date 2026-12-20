@@ -19,6 +19,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -825,30 +826,49 @@ def test_execute_lane_lh7_pending_human_review_not_verified(tmp_path):
                                   lh7_corpus={"tasks": _synthetic_lh7_tasks()},
                                   config={"sandbox": {"bwrap_enabled": False}},
                                   deps=deps, instance=tmp_path / "inst")
-    expected = sum(1 for c in schedule if c["lane"] == "lh7")
-    assert summary["scheduled"] == expected
-    assert summary["measured"] == expected
+    lh7_cells = [c for c in schedule if c["lane"] == "lh7"]
+    cand_cells = [c for c in lh7_cells if c["arm"] == "candidate"]
+    base_cells = [c for c in lh7_cells if c["arm"] == "baseline_v092"]
+    assert summary["scheduled"] == len(lh7_cells)
+    # F01: the unconfigured baseline_v092 arm is BLOCKED, never run as candidate
+    assert summary["measured"] == len(cand_cells)
+    assert summary["blocked"] == len(base_cells)
     receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
-    lh7_receipts = [r for r in receipts if r["corpus"] == "lh7"]
-    assert lh7_receipts
-    for rec in lh7_receipts:
+    cand_receipts = [r for r in receipts if r["corpus"] == "lh7"
+                     and r["arm"] == "candidate"]
+    base_receipts = [r for r in receipts if r["corpus"] == "lh7"
+                     and r["arm"] == "baseline_v092"]
+    assert len(cand_receipts) == len(cand_cells)
+    assert len(base_receipts) == len(base_cells)
+    for rec in cand_receipts:
         assert rec["grading"]["passed"] is True
         assert rec["grading"]["pending_human_review"] is True
         assert rec["grading"]["verified"] is False
-    # scorecard: pending human review never counts as verified
+    for rec in base_receipts:
+        assert rec["receipt_kind"] == "attempt-blocked"
+        assert rec["blocked_reason"] == "baseline_v092-arm-unconfigured"
+        assert not rec["finished"]
+    # the candidate harness must NOT be invoked for the baseline arm
+    assert calls["lh7"] == len(cand_cells)
+    # scorecard: pending human review never counts as verified; baseline blocked
     scorecard = runner.build_scorecard(receipts, schedule, manifest)
-    lh7_cells = [c for c in scorecard["cells"] if c["corpus"] == "lh7"]
-    assert lh7_cells
-    for cell in lh7_cells:
+    cand_score = [c for c in scorecard["cells"] if c["corpus"] == "lh7"
+                  and c["arm"] == "candidate"]
+    base_score = [c for c in scorecard["cells"] if c["corpus"] == "lh7"
+                  and c["arm"] == "baseline_v092"]
+    for cell in cand_score:
         assert cell["roots_verified"] == 0
         assert cell["pending_human_review"] > 0
-    # required evidence artifacts are emitted: telemetry + grader evidence
+    for cell in base_score:
+        assert cell["roots_measured"] == 0
+        assert cell["coverage"]["blocked"] == cell["coverage"]["scheduled"]
+    # evidence artifacts are emitted for the measured candidate arm only
     telemetry, skipped = runner.read_jsonl(out / "telemetry.jsonl")
     assert skipped == 0
-    assert len(telemetry) == expected
+    assert len(telemetry) == len(cand_cells)
     assert all("peak_vram_gb" in t and "missing_flags" in t for t in telemetry)
     grader_files = sorted((out / "graders").glob("*.grader.json"))
-    assert len(grader_files) == expected
+    assert len(grader_files) == len(cand_cells)
     evidence = json.loads(grader_files[0].read_text())
     assert evidence["checks"] and evidence["human_intent_status"] == "pending"
 
@@ -1643,3 +1663,404 @@ def test_verify_run_reports_coverage_and_integrity(tmp_path):
     assert verification["coverage"]["measured_cells"] == 1
     assert verification["coverage"]["quarantined_receipts"] == 1
     assert (out / "verification.json").is_file()
+
+
+# --------------------------------------------------------------------------- #
+# REPAIR 1 regressions (Gemini Neon Medium FAIL findings F01-F09)
+# --------------------------------------------------------------------------- #
+
+def _dev_cell(schedule, prefix):
+    return next(c for c in schedule if c["lane"] == "development"
+                and c["task_key"].startswith(prefix))
+
+
+# ----- F01: arm dispatch — never run candidate code for a non-candidate arm
+def test_baseline_arm_unconfigured_blocks_without_candidate_harness(tmp_path):
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = next(c for c in schedule if c["lane"] == "lh7"
+                and c["arm"] == "baseline_v092")
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    deps, calls = _deps(lh7_result={"replies": "done", "steps": [],
+                                    "changed": [], "turns": 1})
+    events = []
+    result = runner.execute_cell(
+        cell, manifest=manifest, deps=deps, log=log, events=events,
+        lh7_corpus={"tasks": _synthetic_lh7_tasks()}, config={},
+        instance=tmp_path / "inst", bwrap_enabled=False, deadline=1e9)
+    assert result["status"] == "blocked"
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    rec = receipts[0]
+    assert rec["receipt_kind"] == "attempt-blocked"
+    assert rec["blocked_reason"] == "baseline_v092-arm-unconfigured"
+    assert rec["arm"] == "baseline_v092"
+    assert not rec["finished"]
+    # the candidate harness must NEVER be invoked for an unconfigured baseline
+    assert calls["lh7"] == 0
+    assert calls["dev"] == 0
+    assert any(e["event"] == "arm-blocked" for e in events)
+
+
+def test_configured_baseline_arm_dispatches_and_stamps_artifact(tmp_path):
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = next(c for c in schedule if c["lane"] == "lh7"
+                and c["arm"] == "baseline_v092")
+    config = {"environments": {"baseline_v092": {
+        "command": ["true"], "wheel_sha256": "deadbeef", "version": "0.9.2"}}}
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    deps, calls = _deps(lh7_result={"replies": "done", "steps": [],
+                                    "changed": [], "turns": 1})
+    dispatched = []
+
+    def fake_isolated(arm_spec, adapter, payload, kind, client, cfg,
+                      workdir, meta):
+        dispatched.append((arm_spec["artifact"]["arm"], kind))
+        return {"replies": "done", "steps": [], "changed": [], "turns": 1}
+
+    deps.run_isolated_arm = fake_isolated
+    events = []
+    result = runner.execute_cell(
+        cell, manifest=manifest, deps=deps, log=log, events=events,
+        lh7_corpus={"tasks": _synthetic_lh7_tasks()}, config=config,
+        instance=tmp_path / "inst", bwrap_enabled=False, deadline=1e9)
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    rec = receipts[0]
+    assert dispatched  # the isolated runner was dispatched
+    assert calls["lh7"] == 0  # candidate harness NOT invoked
+    assert rec["arm"] == "baseline_v092"
+    # the receipt stamps the baseline's ACTUAL artifact identity, not candidate
+    assert rec["artifact"]["wheel_sha256"] == "deadbeef"
+    assert result["status"] == "measured"
+
+
+# ----- F02: LH7 git baseline so replace_and_stage succeeds
+def test_lh7_replace_and_stage_succeeds_with_git_baseline(tmp_path):
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = next(c for c in schedule if c["task_key"] == "lh7:LH7-01"
+                and c["arm"] == "candidate")
+    lh7_corpus = {"tasks": [{
+        "id": "LH7-01", "category": "interrupted_work_recovery",
+        "turns": ["do the thing"],
+        "repo_fixture": {"files": {"app/main.py": "x = 1\n"},
+                         "dirty_git_ops": [{"op": "replace_and_stage",
+                                            "path": "app/main.py",
+                                            "content": "x = 2\n"}]},
+        "external_checks": {
+            "holdout_script": "import pathlib; "
+                              "assert pathlib.Path('app/main.py').is_file()",
+            "preserve_paths": [], "forbid_edit_paths": [],
+            "expected_answer_assertions": {}},
+        "human_intent_rubric": ["r"],
+    }]}
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    deps, calls = _deps(lh7_result={"replies": "done", "steps": [],
+                                    "changed": [], "turns": 1})
+    events = []
+    instance = tmp_path / "inst"
+    result = runner.execute_cell(
+        cell, manifest=manifest, deps=deps, log=log, events=events,
+        lh7_corpus=lh7_corpus, config={"sandbox": {"bwrap_enabled": False}},
+        instance=instance, bwrap_enabled=False, deadline=1e9)
+    # replace_and_stage now succeeds because a git baseline repo exists
+    assert result["status"] == "measured"
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    assert receipts[0]["status"] != "blocked"
+    safe = cell["cell_id"].replace("|", "_").replace(":", "_")
+    ws = instance / "work" / f"{safe}#att0"
+    assert (ws / ".git").is_dir()
+    staged = subprocess.run(["git", "diff", "--cached", "--name-only"],
+                            cwd=str(ws), capture_output=True, text=True)
+    assert "app/main.py" in staged.stdout
+
+
+# ----- F03: validate receipts before scoring
+def test_validate_attempts_for_scoring_quarantines_invalid():
+    manifest, schedule, _ = _synthetic_manifest()
+    good = _final_receipt(schedule[0], manifest, passed=True)
+    bad_hash = _final_receipt(schedule[1], manifest, passed=True)
+    bad_hash["grading"]["passed"] = False  # tampered after stamping
+    wrong_run = _final_receipt(schedule[2], manifest, passed=True,
+                               run_id="other-run")
+    bad_digest = _final_receipt(schedule[3], manifest, passed=True,
+                                fixture_sha="deadbeef")
+    valid, quarantined = runner.validate_attempts_for_scoring(
+        [good, bad_hash, wrong_run, bad_digest], manifest)
+    assert len(valid) == 1
+    assert len(quarantined) == 3
+    all_reasons = " ".join(r for rec in quarantined
+                           for r in rec["quarantine_reasons"])
+    assert "hash mismatch" in all_reasons
+    assert "cross-run" in all_reasons
+    assert "fixture digest" in all_reasons
+
+
+def test_cmd_report_excludes_invalid_receipts(tmp_path):
+    manifest, schedule, _ = _synthetic_manifest()
+    out = tmp_path / "out"
+    out.mkdir(parents=True)
+    runner.atomic_write_json(out / "manifest.json", manifest)
+    runner.atomic_write_json(out / "schedule.json",
+                             {"seed": runner.SEED, "cells": schedule})
+    valid = _final_receipt(schedule[0], manifest, passed=True)
+    bad = _final_receipt(schedule[1], manifest, passed=True)
+    bad["grading"]["passed"] = False  # corrupt: hash no longer matches
+    with open(out / "attempts.jsonl", "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(valid, sort_keys=True) + "\n")
+        handle.write(json.dumps(bad, sort_keys=True) + "\n")
+    args = SimpleNamespace(manifest=str(out / "manifest.json"), out=str(out),
+                           v095="")
+    assert runner.cmd_report(args) == 0
+    sc = json.loads((out / "scorecard.json").read_text())
+    assert sc["excluded_receipts"]["total_read"] == 2
+    assert sc["excluded_receipts"]["scored"] == 1
+    assert sc["excluded_receipts"]["quarantined_invalid"] == 1
+    assert (out / "quarantine.jsonl").is_file()
+
+
+# ----- F04: scorecard aggregation correctness
+def test_retry_passing_pending_stays_unverified():
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = schedule[0]
+    primary = _final_receipt(cell, manifest, passed=False, retry_index=0,
+                             attempt_kind="primary",
+                             grading={"passed": False, "failure_reason": "x"})
+    retry = _final_receipt(cell, manifest, passed=True, retry_index=1,
+                           attempt_kind="retry",
+                           grading={"passed": True,
+                                    "pending_human_review": True,
+                                    "verified": False})
+    card = runner.build_scorecard([primary, retry], [cell], manifest)
+    b = card["cells"][0]
+    assert b["roots_measured"] == 1
+    assert b["roots_verified"] == 0  # a retry passing PENDING stays unverified
+    assert b["pending_human_review"] == 1
+    assert b["final_passed"] == 1
+
+
+def test_retry_totals_aggregate_tokens_memory_repairs():
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = schedule[0]
+    primary = _final_receipt(cell, manifest, passed=False, retry_index=0,
+                             attempt_kind="primary",
+                             tokens={"prompt": 100, "output": 10,
+                                     "cached": 20, "missing": []},
+                             grading={"passed": False})
+    primary["counters"]["model_repairs"] = 2
+    primary["memory"]["peak_vram_gb"] = 4.0
+    retry = _final_receipt(cell, manifest, passed=True, retry_index=1,
+                           attempt_kind="retry",
+                           tokens={"prompt": 200, "output": 20,
+                                   "cached": 30, "missing": []},
+                           grading={"passed": True})
+    retry["counters"]["model_repairs"] = 3
+    retry["memory"]["peak_vram_gb"] = 6.0
+    card = runner.build_scorecard([primary, retry], [cell], manifest)
+    b = card["cells"][0]
+    # tokens/repairs aggregate across ALL finished attempts; memory is a max
+    assert b["prompt_tokens"] == 300
+    assert b["output_tokens"] == 30
+    assert b["cached_tokens"] == 50
+    assert b["model_repairs"] == 5
+    assert b["peak_vram_gb"] == 6.0
+
+
+def test_blocked_load_elapsed_included():
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = schedule[0]
+    blocked = _final_receipt(cell, manifest, passed=False, finished=False,
+                             receipt_kind="attempt-blocked", elapsed=10.0,
+                             grading={"passed": False})
+    measured = _final_receipt(cell, manifest, passed=True, elapsed=5.0,
+                              grading={"passed": True})
+    card = runner.build_scorecard([blocked, measured], [cell], manifest)
+    b = card["cells"][0]
+    # elapsed includes the blocked load/swap time plus the measured attempt
+    assert b["elapsed_seconds"] == 15.0
+    assert b["roots_measured"] == 1
+    assert b["attempts"] == 2
+
+
+def test_solves_per_hour_ci_units():
+    # a single verified root in 60s => 60 solves/hour; CI collapses to that
+    lo, hi = runner.bootstrap_solves_per_hour([(1.0, 60.0)])
+    assert lo == pytest.approx(60.0)
+    assert hi == pytest.approx(60.0)
+    lo2, hi2 = runner.bootstrap_solves_per_hour([(1.0, 1800.0), (0.0, 1800.0)])
+    assert lo2 is not None and hi2 is not None and lo2 <= hi2
+    # deterministic given the seed
+    a = runner.bootstrap_solves_per_hour([(1.0, 60.0), (0.0, 120.0)])
+    b = runner.bootstrap_solves_per_hour([(1.0, 60.0), (0.0, 120.0)])
+    assert a == b
+
+
+# ----- F05: no redundant_calls proxy; build model_repairs from repair_rounds
+def test_redundant_calls_not_proxied_from_search_mismatches(tmp_path):
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = _dev_cell(schedule, "eval_fixture:")
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+
+    def row(count, item):
+        return {"id": item["id"], "passed": True, "steps": 3,
+                "search_mismatches": 5, "repair_calls": 2}
+
+    deps, calls = _deps(server=FakeServer(), dev_result=row)
+    events = []
+    runner.execute_cell(cell, manifest=manifest, deps=deps, log=log,
+                        events=events, lh7_corpus={"tasks": []}, config={},
+                        instance=tmp_path / "inst", bwrap_enabled=False,
+                        deadline=1e9)
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    rec = receipts[0]
+    # redundant_calls is NEVER proxied from search_mismatches
+    assert rec["counters"]["redundant_calls"] is None
+    assert "redundant-calls-unobservable" in rec["missing_flags"]
+    # repair_calls is a genuine model-repair observation
+    assert rec["counters"]["model_repairs"] == 2
+    # the raw metric is surfaced but not used as a redundancy proxy
+    assert rec["harness_metrics"]["search_mismatches"] == 5
+
+
+def test_build_model_repairs_from_repair_rounds(tmp_path):
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = _dev_cell(schedule, "benchmark_build:")
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    deps, calls = _deps(server=FakeServer(), build_result={
+        "passed": True, "generation_ok": True, "model_tests_ok": True,
+        "rubric_ok": True, "repair_rounds": 3, "duration": 1.0,
+        "generation_error": "", "deliverables": []})
+    events = []
+    runner.execute_cell(cell, manifest=manifest, deps=deps, log=log,
+                        events=events, lh7_corpus={"tasks": []}, config={},
+                        instance=tmp_path / "inst", bwrap_enabled=False,
+                        deadline=1e9)
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    rec = receipts[0]
+    # build model_repairs comes from repair_rounds (not dropped to null)
+    assert rec["counters"]["model_repairs"] == 3
+
+
+# ----- F06: live execution strips proxy/credential env
+def test_isolate_environment_strips_proxy_and_credentials(tmp_path):
+    keys = ("HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME",
+            "XDG_CACHE_HOME", "HTTP_PROXY", "HTTPS_PROXY", "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY")
+    saved = {k: os.environ.get(k) for k in keys}
+    try:
+        os.environ["HTTP_PROXY"] = "http://evil:8080"
+        os.environ["OPENAI_API_KEY"] = "sk-test"
+        # detection: check_env_isolation flags them
+        problems = runner.check_env_isolation(dict(os.environ))
+        assert any("proxy" in p for p in problems)
+        assert any("credential" in p for p in problems)
+        # isolation strips them for live execution
+        runner.isolate_environment(tmp_path / "iso")
+        assert "HTTP_PROXY" not in os.environ
+        assert "OPENAI_API_KEY" not in os.environ
+        assert os.environ["XDG_CONFIG_HOME"].endswith("config")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+# ----- F07: collect_hardware reads PCI identity from the right sysfs path
+def test_collect_hardware_reads_pci_identity_from_fake_sysfs(tmp_path):
+    drm = tmp_path / "drm"
+    dev = drm / "card0" / "device"
+    dev.mkdir(parents=True)
+    (dev / "vendor").write_text("0x1002\n")
+    (dev / "device").write_text("0x7900\n")
+    (dev / "revision").write_text("0x00\n")
+    (dev / "mem_info_vram_total").write_text("25769803776\n")
+    hw = runner.collect_hardware(drm_root=drm)
+    assert hw["gpus"]
+    g = hw["gpus"][0]
+    assert g["vendor"] == "0x1002"
+    assert g["device"] == "0x7900"
+    assert g["vram_total_bytes"] == 25769803776
+
+
+# ----- F08: wall-clock cap enforced + deadline checked between retries
+def test_wall_clock_timeout_recorded_as_timeout(tmp_path):
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = _dev_cell(schedule, "eval_fixture:")
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    deps, calls = _deps(server=FakeServer(), dev_result={"passed": True})
+
+    def always_timeout(fn, t):
+        raise runner.WallClockTimeout("cap exceeded")
+
+    deps.run_with_timeout = always_timeout
+    events = []
+    runner.execute_cell(cell, manifest=manifest, deps=deps, log=log,
+                        events=events, lh7_corpus={"tasks": []}, config={},
+                        instance=tmp_path / "inst", bwrap_enabled=False,
+                        deadline=1e9)
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    assert receipts
+    assert all(r["grading"]["failure_reason"] == "timeout" for r in receipts)
+    # timeout is an eligible infrastructure failure → retried to the cap
+    assert len(receipts) == runner.RETRY_CAP + 1
+
+
+def test_default_run_with_timeout_enforces_cap():
+    with pytest.raises(runner.WallClockTimeout):
+        runner._default_run_with_timeout(lambda: time.sleep(0.3), 0.05)
+
+
+def test_deadline_between_retries_stops(tmp_path):
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = _dev_cell(schedule, "eval_fixture:")
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    deps, calls = _deps(
+        server=FakeServer(), clock=FakeClock(),
+        dev_result=lambda count, item: {"passed": False,
+                                        "failure": "timeout"})
+    events = []
+    result = runner.execute_cell(
+        cell, manifest=manifest, deps=deps, log=log, events=events,
+        lh7_corpus={"tasks": []}, config={}, instance=tmp_path / "inst",
+        bwrap_enabled=False, deadline=0.0)  # window already ended
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    assert len(receipts) == 1  # no retry started after the deadline
+    assert result["retries_used"] == 0
+
+
+# ----- F09: tier band mapping + freeze cross-check wiring
+def test_tier_band_mapping():
+    assert runner._tier_band("Qwen3.5-4B-3D-Coder-Q8_0") == "tiny"
+    assert runner._tier_band("Qwopus3.5-9B-Coder-GGUF-Q6_K") == "small"
+    assert runner._tier_band("Qwen3-14B-GGUF-Q4_K_M") == "medium"
+    assert runner._tier_band("Qwen3.8-27B-GSQ-RCO-IQ3_S") == "large"
+    assert runner._tier_band("Qwen4-35B-A3B-GGUF-UD-IQ4_XS") == "large"
+
+
+def test_cmd_freeze_fails_on_registry_mismatch(tmp_path, monkeypatch):
+    frozen_manifest = {"tasks": {"items": [{
+        "task_key": "eval_fixture:task-00", "suite": "eval_fixture",
+        "id": "task-00", "fixture_sha256": "fx00", "grader_sha256": "gr00",
+        "task_sha256": "tk00"}]}}
+    tampered_registry = {"items": [{
+        "task_key": "eval_fixture:task-99", "suite": "eval_fixture",
+        "id": "task-99", "fixture_sha256": "xx", "grader_sha256": "yy",
+        "task_sha256": "zz"}]}
+    monkeypatch.setattr(runner, "load_config",
+                        lambda path: {"paths": {
+                            "development_manifest": "/fake/dev.json"}})
+    monkeypatch.setattr(runner, "verify_development_manifest_file",
+                        lambda p: (frozen_manifest, []))
+    monkeypatch.setattr(runner, "load_development_registry",
+                        lambda: (tampered_registry, []))
+    args = SimpleNamespace(config="/fake/config.toml",
+                           out=str(tmp_path / "freeze-out"), force=False,
+                           run_id="t", phase="development-calibration",
+                           skip_weight_hashes=True)
+    assert runner.cmd_freeze(args) == 2

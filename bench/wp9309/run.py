@@ -463,6 +463,41 @@ def lh7_harness_view(task: dict) -> dict:
     }
 
 
+def init_git_baseline(workspace: Path) -> list[str]:
+    """Initialize a git repo with a deterministic baseline commit of the
+    fixture files BEFORE dirty-state ops, so replace_and_stage (git add) and
+    the interruption-recovery prerequisites have a real repository. Returns
+    problems (empty on success)."""
+    problems: list[str] = []
+    if not shutil.which("git"):
+        return ["git not available for LH7 dirty-state prerequisites"]
+    env = {k: v for k, v in os.environ.items()
+           if k not in CREDENTIAL_ENV_VARS and k not in PROXY_ENV_VARS}
+    env.update({
+        "GIT_AUTHOR_NAME": "wp9309-baseline", "GIT_AUTHOR_EMAIL": "baseline@local",
+        "GIT_COMMITTER_NAME": "wp9309-baseline",
+        "GIT_COMMITTER_EMAIL": "baseline@local",
+        # deterministic timestamps keep the baseline commit reproducible
+        "GIT_AUTHOR_DATE": "20260903T000000+0000",
+        "GIT_COMMITTER_DATE": "20260903T000000+0000",
+    })
+    for cmd in (["git", "init", "-q"],
+                ["git", "config", "user.name", "wp9309-baseline"],
+                ["git", "config", "user.email", "baseline@local"],
+                ["git", "add", "-A"],
+                ["git", "commit", "-q", "-m", "wp9309 LH7 baseline"]):
+        proc = subprocess.run(cmd, cwd=str(workspace), env=env,
+                              capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0:
+            # an empty tree still commits; only real errors are problems
+            if "nothing to commit" in (proc.stdout + proc.stderr):
+                continue
+            problems.append(f"{' '.join(cmd[:2])} failed: "
+                            f"{proc.stderr.strip()[:160]}")
+            break
+    return problems
+
+
 def apply_lh7_dirty_ops(workspace: Path, ops: list[dict]) -> list[str]:
     """Reproduce intentional dirty-state prerequisites. Returns problems."""
     problems: list[str] = []
@@ -576,7 +611,7 @@ def schedule_stats(cells: list[dict]) -> dict:
 # Inventory collection (read-only)
 # --------------------------------------------------------------------------- #
 
-def collect_hardware() -> dict:
+def collect_hardware(drm_root: Path | str = "/sys/class/drm") -> dict:
     hw: dict = {"system": platform.system(), "machine": platform.machine(),
                 "platform": platform.platform(), "python": platform.python_version()}
     try:
@@ -588,7 +623,7 @@ def collect_hardware() -> dict:
     except OSError:
         hw["memory_total_kb"] = None
     gpus: list[dict] = []
-    drm = Path("/sys/class/drm")
+    drm = Path(drm_root)
     if drm.is_dir():
         for card in sorted(drm.glob("card[0-9]")):
             device = card / "device"
@@ -598,11 +633,14 @@ def collect_hardware() -> dict:
                     (device / "mem_info_vram_total").read_text().strip())
             except (OSError, ValueError):
                 info["vram_total_bytes"] = None
-            try:
-                info["device"] = (device / "uefi" / "device".read_text().strip()
-                                 if (device / "uefi" / "device").is_file() else None)
-            except OSError:
-                info["device"] = None
+            # PCI identity lives at device/{vendor,device} (hex IDs such as
+            # 0x1002 / 0x7900); the old uefi/device path never resolved.
+            for field in ("vendor", "device", "revision"):
+                try:
+                    value = (device / field).read_text().strip()
+                    info[field] = value if value else None
+                except OSError:
+                    info[field] = None
             gpus.append(info)
     hw["gpus"] = gpus
     return hw
@@ -1208,6 +1246,59 @@ def resolve_arms(comparators: dict, environments: dict) -> dict[str, list[str]]:
     return arms
 
 
+def resolve_arm_spec(arm: str, config: dict) -> dict:
+    """Decide how a cell's arm executes — the single guard that keeps a
+    non-candidate arm from ever running candidate code (plan §4B: never modify
+    candidate behavior to make an older baseline appear compatible).
+
+    Returns {"kind": "candidate"} for the candidate arm; {"kind": "isolated",
+    "env", "artifact"} for a non-candidate arm with a verified isolated
+    environment/command; or {"kind": "blocked", "reason", "detail"} when the
+    environment is absent (…-arm-unconfigured) or unverified (…-arm-unverified).
+    """
+    if arm == "candidate":
+        return {"kind": "candidate"}
+    environments = (config or {}).get("environments") or {}
+    env = environments.get(arm)
+    if not env:
+        return {"kind": "blocked", "reason": f"{arm}-arm-unconfigured",
+                "artifact": None,
+                "detail": "no isolated baseline environment/adapter configured; "
+                          "candidate harness must never stand in for this arm"}
+    if isinstance(env, dict):
+        command = env.get("command")
+        wheel_sha = env.get("wheel_sha256")
+        python = env.get("python") or env.get("path")
+        if command:
+            return {"kind": "isolated", "env": env,
+                    "artifact": {"wheel_sha256": wheel_sha,
+                                 "version": env.get("version"),
+                                 "install_path": python, "arm": arm}}
+        return {"kind": "blocked", "reason": f"{arm}-arm-unverified",
+                "artifact": None,
+                "detail": "isolated environment has no verified dispatch "
+                          "command; candidate harness must never stand in"}
+    return {"kind": "blocked", "reason": f"{arm}-arm-unverified",
+            "artifact": None,
+            "detail": "environment given as a bare path without a verified "
+                      "dispatch command"}
+
+
+def _tier_band(model_id: str) -> str:
+    """Map a model id to the pedacito config tier band
+    (tiny/small/medium/large) so make_cfg does not hardcode 'small'."""
+    mid = (model_id or "").lower()
+    if "35b" in mid or "27b" in mid:
+        return "large"
+    if "14b" in mid:
+        return "medium"
+    if "9b" in mid:
+        return "small"
+    if "4b" in mid:
+        return "tiny"
+    return "small"
+
+
 def cmd_freeze(args) -> int:
     config = load_config(args.config)
     out = Path(args.out)
@@ -1218,6 +1309,11 @@ def cmd_freeze(args) -> int:
         if dev_manifest_path else ({}, ["no development manifest configured"])
     dev_registry, reg_errors = load_development_registry()
     corpus_errors = dev_errors + reg_errors
+    # cross-check the live registry against the frozen manifest (suite:id keys,
+    # digests) so a drifted/tampered registry fails the freeze (plan §3.5)
+    if dev_manifest and not reg_errors:
+        corpus_errors += cross_check_development_registry(dev_registry,
+                                                          dev_manifest)
     if not args.force and corpus_errors:
         for err in corpus_errors:
             print(f"corpus error: {err}", file=sys.stderr)
@@ -1423,21 +1519,35 @@ class SandboxEscapeError(RuntimeError):
     pass
 
 
+class WallClockTimeout(RuntimeError):
+    """A harness attempt exceeded its wall-clock cap (recorded as timeout)."""
+    pass
+
+
 @dataclass
 class ExecuteDeps:
     """Injectable execution dependencies (tests supply fakes)."""
     server: object = None            # ServerController-like
-    make_client: object = None       # (model_id, context) -> client
+    make_client: object = None       # (model_id, context) -> cfg client
     make_cfg: object = None          # (model_id, context) -> cfg
     run_dev_task: object = None      # (item, suite, client, cfg, workdir, meta) -> row
     run_build_task: object = None    # (item, client, cfg, workdir, meta) -> row
     run_lh7_task: object = None      # (task, client, cfg, workdir, meta) -> row
+    # Non-candidate arms (baseline/comparator) dispatch here, never through the
+    # candidate harness. (arm_spec, adapter, payload, kind, workdir, meta) -> row
+    run_isolated_arm: object = None
     # A CALLABLE clock (default time.monotonic). Do not use
     # field(default_factory=time.monotonic): that stores the float result,
     # making deps.clock() raise TypeError on the live execute path.
     clock: object = time.monotonic
     env: dict = field(default_factory=dict)
     sampler: object = None           # optional telemetry sampler
+    # Wall-clock cap (seconds) per harness attempt; 0/None disables. Injectable
+    # so tests can exercise the timeout fast.
+    wall_timeout_s: object = WALL_CLOCK_TIMEOUT_S
+    # (fn, timeout_s) -> result; default runs fn directly, the live path wraps
+    # fn in a best-effort watchdog so a hung harness cannot exceed the cap.
+    run_with_timeout: object = None
 
 
 class LemonadeServer:
@@ -1954,6 +2064,28 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                 task_digests = item
                 break
 
+    # --- arm dispatch guard (plan §4B) ------------------------------------
+    # A non-candidate arm must NEVER run candidate code. An unconfigured or
+    # unverified baseline/comparator arm is blocked before any server load or
+    # harness invocation, so it is recorded BLOCKED rather than silently
+    # executed as the candidate.
+    arm = cell["arm"]
+    arm_spec = resolve_arm_spec(arm, config)
+    if arm_spec["kind"] == "blocked":
+        blocked_artifact = arm_spec.get("artifact") or {
+            "wheel_sha256": None, "version": None, "install_path": None,
+            "arm": arm}
+        receipt = _blocked_receipt(
+            cell, manifest, task_key, tier, model_id, context, cold_warm,
+            attempt_index, attempt_id, start_mono, start_epoch,
+            arm_spec["reason"], elapsed_s=deps.clock() - start_mono,
+            artifact=blocked_artifact)
+        events.append({"event": "arm-blocked", "cell_id": cell["cell_id"],
+                       "arm": arm, "reason": arm_spec["reason"],
+                       "utc": utc_now_iso()})
+        return receipt, {"status": "blocked", "reason": arm_spec["reason"],
+                         "eligible_retry": False}
+
     # --- exclusive-use / wrong-model stop rule -----------------------------
     if deps.server is not None:
         health = deps.server.health() or {}
@@ -2027,12 +2159,16 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
         "lane": cell["lane"],
         "corpus": corpus,
         "harness": cell["harness"],
-        "arm": cell["arm"],
-        "artifact": {
-            "wheel_sha256": (manifest.get("candidate") or {}).get("wheel_sha256"),
-            "version": (manifest.get("candidate") or {}).get("version"),
-            "install_path": (manifest.get("candidate") or {}).get("import_path"),
-        },
+        "arm": arm,
+        "artifact": (arm_spec.get("artifact")
+                     if arm_spec["kind"] == "isolated" else {
+                         "wheel_sha256": (manifest.get("candidate") or {}).get(
+                             "wheel_sha256"),
+                         "version": (manifest.get("candidate") or {}).get(
+                             "version"),
+                         "install_path": (manifest.get("candidate") or {}).get(
+                             "import_path"),
+                     }),
         "task_key": task_key,
         "model": {"tier": tier, "model_id": model_id},
         "context": context,
@@ -2049,7 +2185,9 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
     }
 
     meta = {"cell_id": cell["cell_id"], "attempt_id": attempt_id,
-            "cold_warm": cold_warm, "tier": tier, "context": context,
+            "task_key": task_key, "cold_warm": cold_warm, "tier": tier,
+            "model_id": model_id, "context": context,
+            "endpoint": (manifest.get("server") or {}).get("endpoint", ""),
             "build_log": []}
     client = deps.make_client(model_id, context) if deps.make_client else None
     cfg = deps.make_cfg(model_id, context) if deps.make_cfg else None
@@ -2066,6 +2204,16 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
 
     relevant_files: set[str] = set()
     t_setup = deps.clock()
+    wall_cap = deps.wall_timeout_s if deps.wall_timeout_s is not None \
+        else WALL_CLOCK_TIMEOUT_S
+
+    def _cand(fn, *args):
+        """Candidate harness call under the wall-clock cap when a watchdog
+        wrapper is injected (the live path); otherwise a direct call."""
+        if deps.run_with_timeout:
+            return deps.run_with_timeout(lambda: fn(*args), wall_cap)
+        return fn(*args)
+
     try:
         if corpus == "development":
             item = task_digests
@@ -2076,23 +2224,43 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                        "benchmark_build": "benchmarks.run_benchmark"}.get(suite, "")
             relevant_files = _dev_relevant_files(item, suite)
             tracker = FirstUsefulActionTracker(relevant_files)
-            if client is not None:
-                tracker.wrap(client)
-            if suite == "benchmark_build":
-                harness_result = deps.run_build_task(item, client, cfg,
-                                                     workspace, meta)
+            if arm_spec["kind"] == "isolated":
+                # non-candidate arm: dispatch to its verified isolated
+                # environment/command, NEVER the candidate harness
+                harness_result = (
+                    deps.run_isolated_arm(arm_spec, adapter, item, suite,
+                                          None, None, workspace, meta)
+                    if deps.run_isolated_arm else
+                    {"passed": False,
+                     "failure": "isolated-arm-runner-unavailable"})
                 graded_passed = bool(harness_result.get("passed"))
-                generation_outcome = ("ok" if harness_result.get("generation_ok")
-                                      else "failed")
-                failure_reason = str(harness_result.get("generation_error") or "")
+                generation_outcome = (
+                    "ok" if harness_result.get("generation_ok") else "failed") \
+                    if suite == "benchmark_build" \
+                    else ("ok" if graded_passed else "failed")
+                failure_reason = str(harness_result.get("failure")
+                                     or harness_result.get("generation_error")
+                                     or "")[:200]
             else:
-                harness_result = deps.run_dev_task(item, suite, client, cfg,
-                                                   workspace, meta)
-                graded_passed = bool(harness_result.get("passed"))
-                generation_outcome = "ok" if graded_passed else "failed"
-                failure_reason = str(harness_result.get("failure") or "")[:200]
-                if failure_reason == "timeout":
-                    eligible_retry = True
+                if client is not None:
+                    tracker.wrap(client)
+                if suite == "benchmark_build":
+                    harness_result = _cand(deps.run_build_task, item, client,
+                                           cfg, workspace, meta)
+                    graded_passed = bool(harness_result.get("passed"))
+                    generation_outcome = ("ok" if harness_result.get(
+                        "generation_ok") else "failed")
+                    failure_reason = str(
+                        harness_result.get("generation_error") or "")
+                else:
+                    harness_result = _cand(deps.run_dev_task, item, suite,
+                                           client, cfg, workspace, meta)
+                    graded_passed = bool(harness_result.get("passed"))
+                    generation_outcome = "ok" if graded_passed else "failed"
+                    failure_reason = str(harness_result.get("failure")
+                                         or "")[:200]
+                    if failure_reason == "timeout":
+                        eligible_retry = True
         else:
             adapter = "lh7-importer+loop.run_task"
             task = next((t for t in lh7_corpus.get("tasks", [])
@@ -2105,9 +2273,13 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                 target = workspace / rel
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(text, encoding="utf-8")
-            problems = apply_lh7_dirty_ops(
-                workspace,
-                (task.get("repo_fixture") or {}).get("dirty_git_ops") or [])
+            dirty_ops = ((task.get("repo_fixture") or {}).get("dirty_git_ops")
+                         or [])
+            # a deterministic git baseline commit must exist before dirty-state
+            # ops so replace_and_stage (git add) and interruption prerequisites
+            # operate on a real repository
+            git_problems = init_git_baseline(workspace) if dirty_ops else []
+            problems = git_problems + apply_lh7_dirty_ops(workspace, dirty_ops)
             if problems:
                 status = "blocked"
                 failure_reason = f"lh7-dirty-prereq-failed: {'; '.join(problems)[:200]}"
@@ -2121,11 +2293,19 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
             relevant_files = set(files.keys())
             meta["harness_view"] = harness_view
             tracker = FirstUsefulActionTracker(relevant_files)
-            if client is not None:
-                tracker.wrap(client)
             if status == "measured":
-                harness_result = deps.run_lh7_task(task, client, cfg,
-                                                   workspace, meta)
+                if arm_spec["kind"] == "isolated":
+                    harness_result = (
+                        deps.run_isolated_arm(arm_spec, adapter, task, "lh7",
+                                              None, None, workspace, meta)
+                        if deps.run_isolated_arm else
+                        {"replies": "", "steps": [], "changed": [], "turns": 0,
+                         "failure": "isolated-arm-runner-unavailable"})
+                else:
+                    if client is not None:
+                        tracker.wrap(client)
+                    harness_result = _cand(deps.run_lh7_task, task, client,
+                                           cfg, workspace, meta)
                 grading = grade_lh7_attempt(
                     task, workspace, harness_result, pre_hashes,
                     bwrap=_bwrap_grader_sandbox(config, workspace, None)
@@ -2153,6 +2333,13 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
             base_receipt["harness_view_sha256"] = sha256_json(harness_view)
     except (WrongModelError, ForbiddenTrafficError, SandboxEscapeError):
         raise
+    except WallClockTimeout as exc:
+        status = "failed"
+        failure_reason = "timeout"
+        eligible_retry = True  # wall-clock timeout is an eligible infra failure
+        events.append({"event": "attempt-timeout", "cell_id": cell["cell_id"],
+                       "attempt_id": attempt_id, "error": str(exc)[:200],
+                       "utc": utc_now_iso()})
     except Exception as exc:
         status = "failed"
         failure_reason = f"{type(exc).__name__}: {str(exc)[:200]}"
@@ -2195,6 +2382,15 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
     stats = dict(getattr(client, "stats", {}) or {}) if client is not None else {}
     grader_timeout = any(c.get("timeout") for c in grading.get("checks", [])
                          if c.get("check") == "holdout-script")
+    # model repairs: build results carry repair_rounds; dev rows carry
+    # repair_calls. redundant_calls is NEVER proxied from search_mismatches
+    # (plan §2 forbids repair/search proxies for redundancy) — it stays unknown.
+    if isinstance(harness_result, dict):
+        model_repairs = harness_result.get("repair_rounds")
+        if model_repairs is None:
+            model_repairs = harness_result.get("repair_calls")
+    else:
+        model_repairs = None
     receipt = dict(base_receipt)
     receipt.update({
         "receipt_kind": "attempt-final",
@@ -2211,8 +2407,7 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
         "first_useful_action": first_useful,
         "generation": {"outcome": generation_outcome,
                        "calls": stats.get("calls"),
-                       "repairs": harness_result.get("repair_calls")
-                       if isinstance(harness_result, dict) else None},
+                       "repairs": model_repairs},
         "grading": {"passed": graded_passed,
                     "lh7": {k: v for k, v in grading.items() if k != "checks"}
                     if grading else None,
@@ -2221,10 +2416,8 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
         "counters": {
             "human_approvals": 0,
             "human_corrections": None,
-            "model_repairs": harness_result.get("repair_calls")
-            if isinstance(harness_result, dict) else None,
-            "redundant_calls": harness_result.get("search_mismatches")
-            if isinstance(harness_result, dict) else None,
+            "model_repairs": model_repairs,
+            "redundant_calls": None,
             "retry_index": attempt_index,
         },
         "tokens": {"prompt": stats.get("prompt_tokens"),
@@ -2243,6 +2436,7 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                     "blocked" if status == "blocked" else "failed"),
     })
     receipt["harness_metrics"] = _safe_metrics(harness_result)
+    receipt["missing_flags"].append("redundant-calls-unobservable")
     if telemetry.get("missing_flags"):
         receipt["missing_flags"].extend(telemetry["missing_flags"])
     if corpus == "lh7" and graded_passed:
@@ -2261,13 +2455,20 @@ def _blocked_receipt(cell: dict, manifest: dict, task_key: str, tier: str,
                      model_id: str, context: int, cold_warm: str,
                      attempt_index: int, attempt_id: str, start_mono: float,
                      start_epoch: float, reason: str,
-                     elapsed_s: float = 0.0) -> dict:
+                     elapsed_s: float = 0.0,
+                     artifact: dict | None = None) -> dict:
     task_digests: dict = {}
     for corpus_name in ("development", "lh7"):
         for item in manifest.get("corpora", {}).get(corpus_name, {}).get("tasks", []):
             if item.get("task_key") == task_key:
                 task_digests = item
                 break
+    if artifact is None:
+        artifact = {
+            "wheel_sha256": (manifest.get("candidate") or {}).get("wheel_sha256"),
+            "version": (manifest.get("candidate") or {}).get("version"),
+            "install_path": (manifest.get("candidate") or {}).get("import_path"),
+        }
     return {
         "receipt_version": SCHEMA_VERSION,
         "run_id": manifest.get("run_id"),
@@ -2276,11 +2477,7 @@ def _blocked_receipt(cell: dict, manifest: dict, task_key: str, tier: str,
         "corpus": cell["corpus"],
         "harness": cell["harness"],
         "arm": cell["arm"],
-        "artifact": {
-            "wheel_sha256": (manifest.get("candidate") or {}).get("wheel_sha256"),
-            "version": (manifest.get("candidate") or {}).get("version"),
-            "install_path": (manifest.get("candidate") or {}).get("import_path"),
-        },
+        "artifact": artifact,
         "task_key": task_key,
         "model": {"tier": tier, "model_id": model_id},
         "context": context,
@@ -2350,6 +2547,8 @@ def execute_cell(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                         "elapsed_s": result.get("elapsed_s"),
                         "failure_reason": ""}
             if result["eligible_retry"] and attempt_index < RETRY_CAP:
+                if deps.clock() >= deadline:
+                    break  # window ended; do not start another attempt
                 retries_used += 1
                 events.append({"event": "retry", "cell_id": cell["cell_id"],
                                "retry_index": attempt_index + 1,
@@ -2361,6 +2560,8 @@ def execute_cell(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                     "elapsed_s": result.get("elapsed_s"),
                     "failure_reason": result.get("failure_reason", "")}
         if result.get("eligible_retry") and attempt_index < RETRY_CAP:
+            if deps.clock() >= deadline:
+                break  # window ended; do not start another attempt
             retries_used += 1
             events.append({"event": "retry", "cell_id": cell["cell_id"],
                            "retry_index": attempt_index + 1,
@@ -2626,6 +2827,29 @@ def bootstrap_ci(values: list[float], *, iterations: int = 1000,
     return lo, hi
 
 
+def bootstrap_solves_per_hour(pairs, *, iterations: int = 1000,
+                              seed: int = SEED) -> tuple[float | None, float | None]:
+    """True solves/hour CI via task-cluster bootstrap. ``pairs`` are per-root
+    (verified 0/1, total elapsed seconds including failed/blocked/retry time).
+    Roots are resampled with replacement; each resample recomputes
+    verified*3600/elapsed so the CI is in the SAME units as
+    verified_solves_per_hour (not a pass-rate CI). Deterministic given seed."""
+    if not pairs:
+        return None, None
+    rng = random.Random(seed)
+    n = len(pairs)
+    stats = []
+    for _ in range(iterations):
+        sample = [pairs[rng.randrange(n)] for _ in range(n)]
+        verified = sum(v for v, _ in sample)
+        elapsed = sum(e for _, e in sample)
+        stats.append((verified * 3600.0 / elapsed) if elapsed > 0 else 0.0)
+    stats.sort()
+    lo = stats[max(0, int(0.025 * iterations))]
+    hi = stats[min(iterations - 1, int(0.975 * iterations))]
+    return lo, hi
+
+
 def _cell_key(row: dict) -> tuple:
     return (row.get("corpus"), row.get("harness"), row.get("arm"),
             row.get("model_id") or row.get("tier"), row.get("context"),
@@ -2652,99 +2876,137 @@ def _new_cell_bucket(cell: dict) -> dict:
     }
 
 
+def validate_attempts_for_scoring(attempts: list[dict],
+                                  manifest: dict) -> tuple[list, list]:
+    """Validate every receipt against the manifest identity, run id, task
+    fixture/grader digests and receipt hash BEFORE scoring. Invalid receipts
+    are quarantined (never scored). Returns (valid, quarantined)."""
+    task_digests: dict = {}
+    for corpus_name in ("development", "lh7"):
+        for item in manifest.get("corpora", {}).get(corpus_name, {}).get("tasks", []):
+            task_digests[item["task_key"]] = item
+    valid: list[dict] = []
+    quarantined: list[dict] = []
+    for rec in attempts:
+        problems = validate_receipt(rec, manifest=manifest,
+                                    task_digests=task_digests,
+                                    expected_artifact_sha=None)
+        if problems:
+            bad = dict(rec)
+            bad["quarantine_reasons"] = problems
+            quarantined.append(bad)
+        else:
+            valid.append(rec)
+    return valid, quarantined
+
+
 def build_scorecard(attempts: list[dict], schedule: list[dict],
                     manifest: dict, historical_v095: dict | None = None) -> dict:
     """Per corpus x harness x model x context x cold/warm x repetition.
 
-    Attempts are deduplicated per repetition (one root per cell); unknown
-    counters stay null; zero solves are explicit; blocked/missing roots are
-    never counted as passes.
+    One root per scheduled cell. ALL receipts for a cell (primary, retries,
+    and blocked/unfinished attempts) contribute to elapsed time; tokens,
+    repairs and memory aggregate across every finished attempt. A root is
+    verified only when its final outcome passed AND no passing attempt carries
+    pending human-intent review (a retry that passes pending stays pending).
+    Unknown counters stay null; zero solves are explicit; blocked/missing roots
+    are never counted as passes. ``attempts`` must be pre-validated by the
+    caller (cmd_report quarantines invalid receipts before scoring).
     """
-    scheduled_by_cell = {c["cell_id"]: c for c in schedule}
-    cell_ids_seen: set[str] = set()
-    finals: dict[str, list[dict]] = {}
+    recs_by_cell: dict[str, list[dict]] = {}
     for rec in attempts:
-        if rec.get("receipt_kind") != "attempt-final" or not rec.get("finished"):
-            continue
-        finals.setdefault(rec.get("cell_id", ""), []).append(rec)
+        recs_by_cell.setdefault(rec.get("cell_id", ""), []).append(rec)
     cells: dict[tuple, dict] = {}
+    root_pairs: dict[tuple, list] = {}
 
-    for cell_id, recs in finals.items():
-        cell = scheduled_by_cell.get(cell_id)
-        if cell is None:
-            continue
-        key = _cell_key(cell)
-        bucket = cells.setdefault(key, _new_cell_bucket(cell))
-        bucket["roots_attempted"] += 1
-        bucket["roots_measured"] += 1
-        bucket["scheduled_cell_ids"].append(cell_id)
-        cell_ids_seen.add(cell_id)
-        rec = recs[0]  # first attempt decides first-pass; dedup per repetition
-        bucket["attempts"] += len(recs)
-        elapsed_all = sum(float(r.get("timestamps", {}).get("elapsed_s") or 0)
-                          for r in recs)
-        bucket["elapsed_seconds"] += elapsed_all
-        starts = [r.get("timestamps", {}).get("start_epoch") for r in recs
-                  if r.get("timestamps", {}).get("start_epoch")]
-        finishes = [r.get("timestamps", {}).get("finish_epoch") for r in recs
-                    if r.get("timestamps", {}).get("finish_epoch")]
-        if starts and finishes:
-            bucket["root_elapsed_seconds"].append(max(finishes) - min(starts))
-        first_response = rec.get("first_response_epoch")
-        if first_response and starts:
-            bucket["first_response_seconds"].append(first_response - min(starts))
-        fu = rec.get("first_useful_action") or {}
-        if fu.get("epoch_upper") and starts:
-            bucket["first_useful_seconds"].append(fu["epoch_upper"] - min(starts))
-        passed_final = any(bool((r.get("grading") or {}).get("passed")) for r in recs)
-        passed_first = bool((rec.get("grading") or {}).get("passed"))
-        if passed_first:
-            bucket["first_pass"] += 1
-        if passed_final:
-            bucket["final_passed"] += 1
-        verified = passed_final and not (rec.get("grading") or {}).get(
-            "pending_human_review")
-        if verified:
-            bucket["roots_verified"] += 1
-            bucket["root_verified"][cell_id] = True
-        elif passed_final and (rec.get("grading") or {}).get("pending_human_review"):
-            bucket["pending_human_review"] += 1
-            bucket["root_verified"][cell_id] = False
-        else:
-            bucket["roots_failed"] += 1
-            bucket["root_verified"][cell_id] = False
-        counters = rec.get("counters") or {}
-        bucket["human_approvals"] += int(counters.get("human_approvals") or 0)
-        if counters.get("model_repairs") is not None:
-            bucket["model_repairs"] += int(counters["model_repairs"])
-        if counters.get("redundant_calls") is not None:
-            bucket["redundant_calls"] = (bucket["redundant_calls"] or 0) + \
-                int(counters["redundant_calls"])
-        if counters.get("human_corrections") is not None:
-            bucket["human_corrections"] = (bucket["human_corrections"] or 0) + \
-                int(counters["human_corrections"])
-        tokens = rec.get("tokens") or {}
-        for src, dst in (("prompt", "prompt_tokens"), ("output", "output_tokens"),
-                         ("cached", "cached_tokens")):
-            if tokens.get(src) is not None:
-                bucket[dst] = (bucket[dst] or 0) + int(tokens[src])
-        memory = rec.get("memory") or {}
-        if memory.get("peak_vram_gb") is not None:
-            bucket["peak_vram_gb"] = max(bucket["peak_vram_gb"] or 0,
-                                         memory["peak_vram_gb"])
-        if memory.get("peak_rss_mb") is not None:
-            bucket["peak_rss_mb"] = max(bucket["peak_rss_mb"] or 0,
-                                        memory["peak_rss_mb"])
-
-    # scheduled/blocked counts per cell key
     for cell in schedule:
+        cell_id = cell["cell_id"]
+        recs = recs_by_cell.get(cell_id, [])
         key = _cell_key(cell)
         bucket = cells.setdefault(key, _new_cell_bucket(cell))
         bucket["roots_scheduled"] += 1
-        if cell["cell_id"] not in cell_ids_seen:
+        if recs:
+            bucket["roots_attempted"] += 1
+        bucket["attempts"] += len(recs)
+        # elapsed includes EVERY receipt: failed attempts, retries, loads,
+        # swaps and blocked prerequisites (plan §5: total elapsed time)
+        total_elapsed = sum(float(r.get("timestamps", {}).get("elapsed_s") or 0)
+                            for r in recs)
+        bucket["elapsed_seconds"] += total_elapsed
+
+        finished = [r for r in recs
+                    if r.get("finished")
+                    and r.get("receipt_kind") == "attempt-final"]
+        verified_flag = False
+        if finished:
+            finished.sort(key=lambda r: r.get("counters", {}).get("retry_index", 0))
+            first = finished[0]
+            bucket["roots_measured"] += 1
+            passed_final = any(bool((r.get("grading") or {}).get("passed"))
+                               for r in finished)
+            passed_first = bool((first.get("grading") or {}).get("passed"))
+            # a retry that passes with pending human review must STAY pending
+            pending = any(bool((r.get("grading") or {}).get("passed"))
+                          and (r.get("grading") or {}).get("pending_human_review")
+                          for r in finished)
+            verified = passed_final and not pending
+            if passed_first:
+                bucket["first_pass"] += 1
+            if passed_final:
+                bucket["final_passed"] += 1
+            if verified:
+                bucket["roots_verified"] += 1
+                verified_flag = True
+            elif passed_final and pending:
+                bucket["pending_human_review"] += 1
+            else:
+                bucket["roots_failed"] += 1
+            bucket["root_verified"][cell_id] = verified_flag
+
+            starts = [r.get("timestamps", {}).get("start_epoch")
+                      for r in finished if r.get("timestamps", {}).get("start_epoch")]
+            finishes = [r.get("timestamps", {}).get("finish_epoch")
+                        for r in finished if r.get("timestamps", {}).get("finish_epoch")]
+            if starts and finishes:
+                bucket["root_elapsed_seconds"].append(max(finishes) - min(starts))
+            first_response = first.get("first_response_epoch")
+            if first_response and starts:
+                bucket["first_response_seconds"].append(first_response - min(starts))
+            fu = first.get("first_useful_action") or {}
+            if fu.get("epoch_upper") and starts:
+                bucket["first_useful_seconds"].append(fu["epoch_upper"] - min(starts))
+
+            # aggregate counters/tokens/memory across ALL finished attempts
+            for r in finished:
+                counters = r.get("counters") or {}
+                bucket["human_approvals"] += int(counters.get("human_approvals") or 0)
+                if counters.get("model_repairs") is not None:
+                    bucket["model_repairs"] += int(counters["model_repairs"])
+                if counters.get("redundant_calls") is not None:
+                    bucket["redundant_calls"] = (bucket["redundant_calls"] or 0) + \
+                        int(counters["redundant_calls"])
+                if counters.get("human_corrections") is not None:
+                    bucket["human_corrections"] = (bucket["human_corrections"] or 0) + \
+                        int(counters["human_corrections"])
+                tokens = r.get("tokens") or {}
+                for src, dst in (("prompt", "prompt_tokens"),
+                                 ("output", "output_tokens"),
+                                 ("cached", "cached_tokens")):
+                    if tokens.get(src) is not None:
+                        bucket[dst] = (bucket[dst] or 0) + int(tokens[src])
+                memory = r.get("memory") or {}
+                if memory.get("peak_vram_gb") is not None:
+                    bucket["peak_vram_gb"] = max(bucket["peak_vram_gb"] or 0,
+                                                 memory["peak_vram_gb"])
+                if memory.get("peak_rss_mb") is not None:
+                    bucket["peak_rss_mb"] = max(bucket["peak_rss_mb"] or 0,
+                                                memory["peak_rss_mb"])
+        else:
             bucket["roots_blocked"] += 1
-            bucket.setdefault("scheduled_cell_ids", []).append(cell["cell_id"])
-            bucket.setdefault("root_verified", {})[cell["cell_id"]] = False
+            bucket["root_verified"][cell_id] = False
+
+        root_pairs.setdefault(key, []).append(
+            (1.0 if verified_flag else 0.0, total_elapsed))
 
     out_cells = []
     for key in sorted(cells, key=lambda k: tuple(str(x) for x in k)):
@@ -2763,17 +3025,20 @@ def build_scorecard(attempts: list[dict], schedule: list[dict],
         cache_reuse = ((b["cached_tokens"] / b["prompt_tokens"])
                        if b["prompt_tokens"] and b["cached_tokens"] is not None
                        else None)
-        root_values = [1.0 if b["root_verified"].get(cid) else 0.0
-                       for cid in b["scheduled_cell_ids"]]
-        ci_lo, ci_hi = bootstrap_ci(root_values) if root_values else (None, None)
+        # TRUE solves/hour CI in the same units as verified_solves_per_hour
+        ci_lo, ci_hi = bootstrap_solves_per_hour(root_pairs.get(key, []))
         entry = {k: v for k, v in b.items()
-                 if k not in ("cell_ids", "scheduled_cell_ids", "root_verified")}
+                 if k not in ("scheduled_cell_ids", "root_verified")}
         entry.update({
             "zero_solves": bool(measured and verified == 0),
             "first_pass_rate": first_pass_rate,
             "final_rate": final_rate,
             "verified_solves_per_hour": solves_per_hour,
             "solves_per_hour_ci95": [ci_lo, ci_hi],
+            "solves_per_hour_ci_method": (
+                "task-cluster bootstrap over per-root (verified, total elapsed "
+                "seconds including failed/blocked/retry time); units consistent "
+                "with verified_solves_per_hour"),
             "prompt_tokens_per_solve": prompt_per_solve,
             "cache_reuse_rate": cache_reuse,
             "p50_root_seconds": percentile(b["root_elapsed_seconds"], 50),
@@ -2802,6 +3067,8 @@ def build_scorecard(attempts: list[dict], schedule: list[dict],
         "unknown_policy": "unknown counters remain null with coverage; zero "
                           "solves are explicit; undefined per-solve ratios are "
                           "null",
+        "elapsed_policy": "elapsed_seconds includes failed attempts, retries, "
+                          "loads, swaps, grading and blocked-prerequisite time",
     }
     if historical_v095:
         scorecard["v095_intersection"] = v095_intersection_delta(
@@ -2983,11 +3250,11 @@ def cmd_execute(args) -> int:
 
 
 def isolate_environment(instance: Path) -> dict:
-    """Point HOME/XDG at a disposable instance so no personal configuration
-    is reused (the proven isolated-instance pattern of the historical LH7
-    runner). Must run before the first ``pedacito.config`` import: the user
-    config path resolves from XDG_CONFIG_HOME (or ~/.config) at import time.
-    """
+    """Point HOME/XDG at a disposable instance and strip provider credentials
+    and proxy variables so no personal configuration is reused and no egress
+    path survives (plan §3.8). Must run before the first ``pedacito.config``
+    import: the user config path resolves from XDG_CONFIG_HOME (or ~/.config)
+    at import time. Returns the instance dirs plus the removed env names."""
     dirs: dict[str, Path] = {}
     for name in ("home", "config", "state", "data", "cache"):
         directory = Path(instance) / name
@@ -2998,7 +3265,93 @@ def isolate_environment(instance: Path) -> dict:
     os.environ["XDG_STATE_HOME"] = str(dirs["state"])
     os.environ["XDG_DATA_HOME"] = str(dirs["data"])
     os.environ["XDG_CACHE_HOME"] = str(dirs["cache"])
+    for name in list(PROXY_ENV_VARS) + list(CREDENTIAL_ENV_VARS):
+        if name in os.environ:
+            del os.environ[name]
     return dirs
+
+
+def _default_run_with_timeout(fn, timeout_s):
+    """Best-effort wall-clock watchdog: run fn in a worker thread and raise
+    WallClockTimeout if it exceeds timeout_s. CPython cannot force-kill the
+    abandoned thread; this bounds the CALLER's wait so a hung harness cannot
+    exceed the attempt cap (documented limitation)."""
+    if not timeout_s or timeout_s <= 0:
+        return fn()
+    from concurrent.futures import (ThreadPoolExecutor,
+                                    TimeoutError as FutTimeout)
+    ex = ThreadPoolExecutor(max_workers=1)
+    fut = ex.submit(fn)
+    try:
+        return fut.result(timeout=timeout_s)
+    except FutTimeout:
+        raise WallClockTimeout(f"harness exceeded {timeout_s}s wall clock")
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
+
+
+def _production_run_isolated_arm(arm_spec, adapter, payload, kind, client, cfg,
+                                 workdir, meta):
+    """Dispatch a non-candidate arm to its verified isolated environment
+    command — never the candidate harness. The command receives the task
+    payload and loopback context via env vars and must print a single JSON
+    metrics row on stdout. Failures/timeouts are recorded honestly."""
+    env_spec = arm_spec.get("env") or {}
+    command = env_spec.get("command")
+    if not command:
+        return {"passed": False, "failure": "isolated-arm-no-command"}
+    workdir = Path(workdir)
+    payload_path = workdir / ".wp9309_payload.json"
+    try:
+        payload_path.write_text(json.dumps(payload, sort_keys=True,
+                                           ensure_ascii=False),
+                                encoding="utf-8")
+    except OSError as exc:
+        return {"passed": False,
+                "failure": f"isolated-arm-payload-write: {exc}"}
+    run_env = {k: v for k, v in os.environ.items()
+               if k not in CREDENTIAL_ENV_VARS and k not in PROXY_ENV_VARS}
+    run_env.update({
+        "WP9309_TASK_KEY": str(meta.get("task_key", "")),
+        "WP9309_ADAPTER": str(adapter or ""),
+        "WP9309_KIND": str(kind or ""),
+        "WP9309_PAYLOAD": str(payload_path),
+        "WP9309_ENDPOINT": str(meta.get("endpoint", "")),
+        "WP9309_MODEL_ID": str(meta.get("model_id", "")),
+        "WP9309_CONTEXT": str(meta.get("context", "")),
+        "WP9309_WORKSPACE": str(workdir),
+        "WP9309_ARM": str((arm_spec.get("artifact") or {}).get("arm", "")),
+    })
+    home_map = {"home": "HOME", "config": "XDG_CONFIG_HOME",
+                "state": "XDG_STATE_HOME", "data": "XDG_DATA_HOME",
+                "cache": "XDG_CACHE_HOME"}
+    for key, var in home_map.items():
+        if env_spec.get(key):
+            run_env[var] = str(env_spec[key])
+    cmd = command if isinstance(command, list) else [command]
+    timeout = WALL_CLOCK_TIMEOUT_S
+    try:
+        proc = subprocess.run(cmd, cwd=str(workdir), env=run_env,
+                              capture_output=True, text=True,
+                              timeout=timeout + 30)
+    except subprocess.TimeoutExpired:
+        raise WallClockTimeout(f"isolated arm exceeded {timeout}s wall clock")
+    except OSError as exc:
+        return {"passed": False, "failure": f"isolated-arm-exec: {exc}"}
+    row = None
+    for line in reversed((proc.stdout or "").splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                row = json.loads(line)
+                break
+            except json.JSONDecodeError:
+                continue
+    if proc.returncode != 0 or row is None:
+        return {"passed": False,
+                "failure": (f"isolated-arm-error rc={proc.returncode}: "
+                            f"{(proc.stderr or proc.stdout or '')[:160]}")}
+    return row
 
 
 def build_live_deps(manifest: dict, config: dict,
@@ -3039,7 +3392,7 @@ def build_live_deps(manifest: dict, config: dict,
             f'base_url = "{endpoint}/api/v1"\n'
             f'model = "{model_id}"\n'
             f"context_tokens = {context}\n"
-            'tier = "small"\n', encoding="utf-8")
+            f'tier = "{_tier_band(model_id)}"\n', encoding="utf-8")
         cfg = pdc_config.load(root=str(instance / "project"), profile="local",
                               require_hardware=False, warn_budgets=False,
                               upgrade_user_config=False)
@@ -3055,7 +3408,11 @@ def build_live_deps(manifest: dict, config: dict,
     return ExecuteDeps(
         server=server, make_client=make_client, make_cfg=make_cfg,
         run_dev_task=run_dev_fixture_task, run_build_task=run_build_task,
-        run_lh7_task=run_lh7_task, sampler=make_vram_sampler(),
+        run_lh7_task=run_lh7_task,
+        run_isolated_arm=_production_run_isolated_arm,
+        run_with_timeout=_default_run_with_timeout,
+        wall_timeout_s=WALL_CLOCK_TIMEOUT_S,
+        sampler=make_vram_sampler(),
         env={k: v for k, v in os.environ.items()
              if k not in CREDENTIAL_ENV_VARS and k not in PROXY_ENV_VARS},
     )
@@ -3081,17 +3438,34 @@ def cmd_report(args) -> int:
         (manifest_path.parent / "schedule.json").read_text(encoding="utf-8"))
     out = Path(args.out) if args.out else manifest_path.parent
     attempts, _ = read_jsonl(out / "attempts.jsonl")
+    # Validate EVERY receipt against the manifest identity, run id, task
+    # digests and receipt hash before scoring; quarantine invalid ones so a
+    # corrupt/cross-run receipt is never scored (plan §5/§6).
+    valid, quarantined = validate_attempts_for_scoring(attempts, manifest)
+    if quarantined:
+        with open(out / "quarantine.jsonl", "a", encoding="utf-8") as handle:
+            for rec in quarantined:
+                handle.write(json.dumps(rec, sort_keys=True,
+                                        ensure_ascii=False) + "\n")
     historical = None
     if args.v095 and Path(args.v095).is_file():
         historical = json.loads(Path(args.v095).read_text(encoding="utf-8"))
-    scorecard = build_scorecard(attempts, schedule_doc.get("cells", []),
+    scorecard = build_scorecard(valid, schedule_doc.get("cells", []),
                                 manifest, historical_v095=historical)
+    scorecard["excluded_receipts"] = {
+        "total_read": len(attempts),
+        "scored": len(valid),
+        "quarantined_invalid": len(quarantined),
+        "quarantine_reasons": sorted({r for rec in quarantined
+                                      for r in rec.get("quarantine_reasons", [])}),
+    }
     atomic_write_json(out / "scorecard.json", scorecard)
     (out / "scorecard.md").write_text(render_scorecard_md(scorecard),
                                       encoding="utf-8")
     write_sha256_inventory(out)
     print(f"report: {len(scorecard['cells'])} scorecard cells written to {out} "
-          f"(phase={scorecard['measurement_phase']})")
+          f"(phase={scorecard['measurement_phase']}, "
+          f"scored={len(valid)}, quarantined={len(quarantined)})")
     return 0
 
 
