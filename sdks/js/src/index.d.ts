@@ -118,6 +118,10 @@ export interface CutoverOptions {
   projectControlled?: boolean;
   project_controlled?: boolean;
   authority?: Record<string, unknown>;
+  /** WP9621-F08: scope the call to one session's own canonical cutover
+   * ledger/ref; the server never falls back to another session's chain. */
+  sessionId?: string;
+  session_id?: string;
 }
 
 /** A structured WP-9621 `wp9621.error.v1` failure. */

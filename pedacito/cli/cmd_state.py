@@ -1986,9 +1986,20 @@ def _cutover_authority(args, cfg=None) -> dict:
     return _build(params, cfg, ident_name)
 
 
-def _cutover_ledger(root: Path, *, mutate: bool, create: bool = False):
-    from ..rpc import _cutover_open_ledger
-    return _cutover_open_ledger(root, mutate=mutate, create=create)
+def _cutover_ledger(root: Path, *, mutate: bool, create: bool = False,
+                    session_id: str = ""):
+    """Resolve the canonical ledger for this command.
+
+    WP9621-F08: an explicit ``--session`` selects only that session's own
+    ledger/ref (validated SessionStore cutover-ref / lineage matching, the
+    same isolation semantics as GUI/TUI); a fresh session never inherits
+    another session's chain.  WP9621-F10: only ``save`` may create a new
+    ledger - ``edit``/``disable``/``resume`` pass ``create=False`` so they
+    never leave an orphan ledger file behind on a fresh root.
+    """
+    from ..rpc import _cutover_open_session_ledger
+    return _cutover_open_session_ledger(root, session_id, mutate=mutate,
+                                        create=create)
 
 
 def _cutover_money(micro) -> str:
@@ -2166,6 +2177,18 @@ def _cutover_emit(payload: dict, as_json: bool, human: str) -> None:
         print(human)
 
 
+def _cutover_no_ledger_error(session_id: str):
+    """Structured WP9621-F10 refusal for edit/disable/resume when no ledger
+    exists: never create one (no orphan file), fail with ``stale_decision``."""
+    from .. import session_cutover as sc
+    details = {"no_ledger": True}
+    if session_id:
+        details["session_id"] = session_id
+    return sc.CutoverStaleError(
+        "no canonical cutover ledger exists for this session; save a policy "
+        "first", details=details)
+
+
 def _cutover_confirm(args, payload: dict) -> bool:
     """Explicit owner confirmation of shown consequences."""
     if bool(getattr(args, "yes", False)):
@@ -2188,6 +2211,10 @@ def _cmd_cutover(args) -> int:
     from ..config import ConfigError
     action = str(getattr(args, "action", "status") or "status").strip().lower()
     as_json = bool(getattr(args, "json", False))
+    # WP9621-F08: --session scopes every ledger resolution to one session's
+    # own canonical ledger; without it the legacy newest-ledger behavior is
+    # preserved (a fresh session never inherits another session's chain).
+    session = str(getattr(args, "session", None) or "").strip()
     root = _cutover_root(args)
     if not root.is_dir():
         print(_cutover_text("cli.cutover.error.root",
@@ -2202,7 +2229,7 @@ def _cmd_cutover(args) -> int:
     authority = _cutover_authority(args, cfg)
     try:
         if action == "status":
-            ledger = _cutover_ledger(root, mutate=False)
+            ledger = _cutover_ledger(root, mutate=False, session_id=session)
             if ledger is None:
                 payload = {
                     "schema": sc.STATUS_SCHEMA, "policy": None,
@@ -2217,6 +2244,10 @@ def _cmd_cutover(args) -> int:
                 }
             else:
                 payload = sc.get_status(ledger, cfg, authority=authority)
+            if session:
+                # Observability: the client sees which session this status
+                # was resolved for (never another session's chain).
+                payload["session_id"] = session
             _cutover_emit(payload, as_json,
                           _cutover_status_lines(payload, ledger))
             return 0
@@ -2247,7 +2278,8 @@ def _cmd_cutover(args) -> int:
             expected = getattr(args, "expected_revision", None)
             if expected is None:
                 expected = 0
-            ledger = _cutover_ledger(root, mutate=True, create=True)
+            ledger = _cutover_ledger(root, mutate=True, create=True,
+                                     session_id=session)
             payload = sc.save_policy(
                 ledger, cfg, policy, expected_revision=int(expected),
                 explicit_stage=getattr(args, "resulting_stage", None),
@@ -2284,7 +2316,10 @@ def _cmd_cutover(args) -> int:
                 raise sc.CutoverValidationError(
                     "edit requires --expected-revision (compare-and-swap)",
                     reasons=["expected_revision_required"])
-            ledger = _cutover_ledger(root, mutate=True, create=True)
+            ledger = _cutover_ledger(root, mutate=True, create=False,
+                                     session_id=session)
+            if ledger is None:
+                raise _cutover_no_ledger_error(session)
             payload = sc.edit_policy(
                 ledger, cfg, policy, expected_revision=int(expected),
                 resulting_stage=int(stage), authority=authority)
@@ -2303,7 +2338,10 @@ def _cmd_cutover(args) -> int:
                 raise sc.CutoverValidationError(
                     "disable requires --expected-revision (compare-and-swap)",
                     reasons=["expected_revision_required"])
-            ledger = _cutover_ledger(root, mutate=True, create=True)
+            ledger = _cutover_ledger(root, mutate=True, create=False,
+                                     session_id=session)
+            if ledger is None:
+                raise _cutover_no_ledger_error(session)
             payload = sc.disable_policy(
                 ledger, cfg, expected_revision=int(expected),
                 authority=authority)
@@ -2315,7 +2353,10 @@ def _cmd_cutover(args) -> int:
             _cutover_emit(payload, as_json, human)
             return 0
         if action == "resume":
-            ledger = _cutover_ledger(root, mutate=True, create=True)
+            ledger = _cutover_ledger(root, mutate=True, create=False,
+                                     session_id=session)
+            if ledger is None:
+                raise _cutover_no_ledger_error(session)
             payload = sc.resume_cutover(
                 ledger, cfg,
                 expected_revision=getattr(args, "expected_revision", None),

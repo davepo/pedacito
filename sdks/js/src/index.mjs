@@ -432,6 +432,10 @@ export class PedacitoClient extends EventEmitter {
     if (authority && typeof authority === "object") {
       params.authority = { ...authority };
     }
+    // WP9621-F08: scope the call to one session's own canonical cutover
+    // ledger/ref; the server never falls back to another session's chain.
+    const sessionId = options.sessionId ?? options.session_id;
+    if (sessionId) params.session_id = String(sessionId);
     return params;
   }
 

@@ -63,6 +63,7 @@ from __future__ import annotations
 import contextvars
 import json
 import queue
+import re
 import sys
 import threading
 import time
@@ -509,7 +510,12 @@ _METHOD_DOCS: dict[str, dict] = {
         "params": {"actor": "string (authenticated actor id, optional)",
                    "authority": "object (optional caller-declared posture; "
                                 "delegated/read_only/project_controlled flags "
-                                "are honored and never downgraded)"},
+                                "are honored and never downgraded; an "
+                                "explicit owner:false fails closed)",
+                   "session_id": "string (optional; resolve only this "
+                                 "session's own canonical ledger/ref - a "
+                                 "fresh session never inherits another "
+                                 "session's chain)"},
         "result": "versioned wp9621.status.v1 read-only projection (stage, "
                   "policy_revision, stage_revision, active route, exact "
                   "counters with evidence, next trigger, pending pause, "
@@ -526,7 +532,11 @@ _METHOD_DOCS: dict[str, dict] = {
         "params": {"policy": "object (required)",
                    "expected_revision": "int (required; compare-and-swap)",
                    "explicit_stage": "int|null (optional explicit stage)",
-                   "actor": "string", "authority": "object"},
+                   "actor": "string", "authority": "object",
+                   "session_id": "string (optional; the only action allowed "
+                                 "to create a ledger - it creates/opens this "
+                                 "session's own canonical ledger, never "
+                                 "another session's)"},
         "result": "wp9621.status.v1-shaped save receipt; owner-only; invalid "
                   "edits leave the previous policy untouched",
     },
@@ -534,19 +544,28 @@ _METHOD_DOCS: dict[str, dict] = {
         "params": {"policy": "object (required)",
                    "expected_revision": "int (required)",
                    "resulting_stage": "int (required; explicit owner stage)",
-                   "actor": "string", "authority": "object"},
+                   "actor": "string", "authority": "object",
+                   "session_id": "string (optional; session-scoped ledger "
+                                 "resolution; structured stale error when "
+                                 "this session has no ledger)"},
         "result": "wp9621.status.v1-shaped edit receipt with consequences",
     },
     "cutover_disable": {
         "params": {"expected_revision": "int (required)",
-                   "actor": "string", "authority": "object"},
+                   "actor": "string", "authority": "object",
+                   "session_id": "string (optional; session-scoped ledger "
+                                 "resolution; structured stale error when "
+                                 "this session has no ledger)"},
         "result": "disable receipt preserving history, liability and hard caps",
     },
     "cutover_resume": {
         "params": {"expected_revision": "int|null",
                    "expected_stage_revision": "int|null",
                    "resume_stage": "int|null (monotonic; may only advance)",
-                   "actor": "string", "authority": "object"},
+                   "actor": "string", "authority": "object",
+                   "session_id": "string (optional; session-scoped ledger "
+                                 "resolution; structured stale error when "
+                                 "this session has no ledger)"},
         "result": "resume receipt or a structured resumable pause; owner-only",
     },
     "hello": {"params": {}, "result": "protocol_version, capabilities, "
@@ -1025,6 +1044,12 @@ def cutover_authority(params: dict | None = None, cfg=None,
     identity name or ``"owner"``).  Declared non-owner postures and descendant
     lineage always win, so delegated/read-only/project-controlled callers are
     rejected by :mod:`pedacito.session_cutover` instead of being trusted.
+
+    WP9621-F08: an explicit non-owner declaration fails closed.  When the
+    declared ``authority`` object (or the flat params) carries ``owner`` with
+    a false value, the payload reports ``owner: False`` - never an upgrade to
+    owner - so the frozen core refuses the call with a structured
+    ``owner_required`` error.
     """
     params = params if isinstance(params, dict) else {}
     declared = params.get("authority")
@@ -1037,17 +1062,45 @@ def cutover_authority(params: dict | None = None, cfg=None,
     read_only = bool(declared.get("read_only")) or bool(params.get("read_only"))
     project_controlled = (bool(declared.get("project_controlled"))
                           or bool(params.get("project_controlled")))
+    # Fail closed on an explicit owner denial in either the declared authority
+    # object or the flat params (WP9621-F08): ``{"owner": False}`` (or any
+    # present-but-false value) is a non-owner declaration, never ignored.
+    owner_denied = (("owner" in declared and not declared.get("owner"))
+                    or ("owner" in params and not params.get("owner")))
     actor = str(params.get("actor") or declared.get("actor") or "").strip()
     if not actor:
         actor = str(ident_name or "").strip() or "owner"
     return {
-        "owner": not (delegated or read_only or project_controlled),
+        "owner": not (delegated or read_only or project_controlled
+                      or owner_denied),
         "actor": actor,
         "delegated": delegated,
         "project_controlled": project_controlled,
         "read_only": read_only,
         "lineage_reasons": reasons,
     }
+
+
+def _cutover_require_owner(authority: dict) -> None:
+    """Fail closed on every non-owner posture before any ledger work, with
+    the same structured codes the frozen core raises (WP9621-F08)."""
+    from . import session_cutover as sc
+    if authority.get("read_only"):
+        raise sc.CutoverAuthorizationError(
+            "read_only",
+            "read-only handle cannot mutate or inspect cutover state")
+    if authority.get("delegated"):
+        raise sc.CutoverAuthorizationError(
+            "delegated_not_owner",
+            "delegated workers cannot manage cutover policy")
+    if authority.get("project_controlled"):
+        raise sc.CutoverAuthorizationError(
+            "project_controlled_not_owner",
+            "project-controlled mutations cannot manage cutover policy")
+    if (not authority.get("owner")
+            or str(authority.get("actor") or "") == "delegated"):
+        raise sc.CutoverAuthorizationError(
+            "owner_required", "cutover operation is owner-only")
 
 
 def _cutover_error_payload(exc) -> dict:
@@ -1106,6 +1159,173 @@ def _cutover_open_ledger(root: Path, *, mutate: bool,
         # and caps survive; nothing is reset.
         return billing.BillingLedger(path)
     return _sctx_read_only_ledger(path)
+
+
+#: Session ids the machine cutover surface accepts (same shape the GUI/TUI
+#: validate before touching a session-scoped ledger; the 64-char bound keeps
+#: the sanitized ledger filename identical to the id so lineage matching is
+#: exact).
+_CUTOVER_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+def _cutover_session_billing_dir(root: Path):
+    """The authorized billing directory for session-scoped resolution.
+
+    ``None`` when the billing directory does not exist yet (a fresh project:
+    no session can have a chain there).  A directory that resolves outside
+    the authorized project state raises a structured authorization error
+    instead of being trusted.
+    """
+    from . import instance_paths, session_ctx
+    from .usage_reporting import UsageAuthorizationError
+    billing_dir = instance_paths.project_state_dir(root) / "billing"
+    if not billing_dir.is_dir():
+        return None
+    try:
+        return session_ctx.authorized_billing_dir(root)
+    except UsageAuthorizationError as exc:
+        from . import session_cutover as sc
+        raise sc.CutoverAuthorizationError(
+            "owner_required", str(exc),
+            reasons=["billing_dir_unauthorized"]) from exc
+
+
+def _cutover_ledger_identities(data: dict) -> set:
+    """Every session/root identity a ledger JSON claims (top-level and
+    per-entry), used for lineage matching (WP9621-F08)."""
+    identities = {
+        str(data.get("session_id") or ""),
+        str(data.get("root_task_id") or ""),
+    }
+    for entry in data.get("entries") or []:
+        if not isinstance(entry, dict):
+            continue
+        identities.update(str(entry.get(key) or "") for key in (
+            "session_id", "child_id", "root_task_id"))
+    identities.discard("")
+    return identities
+
+
+def _cutover_open_session_ledger(root: Path, session_id: str, *,
+                                 mutate: bool, create: bool = False):
+    """Open only the requested session's own canonical ledger (WP9621-F08).
+
+    Resolution mirrors the GUI/TUI isolation semantics:
+
+    1. the durable ``SessionStore.load_cutover_ref`` reference for this
+       session, validated against the authorized billing directory AND the
+       referenced ledger's own lineage (a ref for another session, a
+       sibling ledger or an unauthorized path is refused with a structured
+       error, never opened);
+    2. a ledger lineage match (top-level ``session_id``/``root_task_id`` or
+       per-entry ``session_id``/``child_id``/``root_task_id`` identities);
+    3. fresh-session behavior: reads see no chain (``None``), and only an
+       authorized ``save`` (``mutate and create``) makes a brand-new ledger
+       named for this session that inherits no other session's chain.
+
+    An empty ``session_id`` keeps the legacy newest-ledger behavior of
+    :func:`_cutover_open_ledger`.  A fresh session therefore never inherits
+    another session's chain, and an explicit session selects only its own
+    ledger/ref.
+    """
+    from . import billing, session_cutover as sc, session_store
+    sid = str(session_id or "").strip()
+    if not sid:
+        return _cutover_open_ledger(root, mutate=mutate, create=create)
+    if not _CUTOVER_SESSION_ID_RE.fullmatch(sid) or ".." in sid:
+        raise sc.CutoverValidationError(
+            "invalid session id", reasons=["invalid_session"])
+    billing_dir = _cutover_session_billing_dir(root)
+
+    def open_real(real: Path):
+        return (billing.BillingLedger(real) if mutate
+                else _sctx_read_only_ledger(real))
+
+    # 1. Validated durable cutover ref (written by the GUI/TUI surfaces).
+    ref = None
+    try:
+        with session_store.SessionStore(root, read_only=True) as store:
+            ref = store.load_cutover_ref(sid)
+    except Exception:
+        ref = None
+    if isinstance(ref, dict):
+        ref_sid = str(ref.get("session_id") or "").strip()
+        if ref_sid and ref_sid != sid:
+            raise sc.CutoverAuthorizationError(
+                "owner_required",
+                "durable cutover reference belongs to another session",
+                reasons=["session_ref_foreign"],
+                details={"session_id": sid})
+        ref_path = str(ref.get("ledger_path") or "").strip()
+        if ref_path:
+            try:
+                real = Path(ref_path).expanduser().resolve()
+            except OSError as exc:
+                raise sc.CutoverAuthorizationError(
+                    "owner_required",
+                    "cutover ledger reference is not authorized",
+                    reasons=["ledger_ref_unauthorized"],
+                    details={"session_id": sid}) from exc
+            if (billing_dir is None
+                    or not real.is_relative_to(billing_dir)
+                    or real.suffix != ".json" or not real.is_file()):
+                raise sc.CutoverAuthorizationError(
+                    "owner_required",
+                    "cutover ledger reference is not authorized",
+                    reasons=["ledger_ref_unauthorized"],
+                    details={"session_id": sid})
+            # Cross-check the reference against the ledger's own lineage:
+            # only this session's ledger (or a GUI/TUI ``cutover_<sid>``
+            # ledger for it) may be opened through the ref.
+            try:
+                data = json.loads(real.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError) as exc:
+                raise sc.CutoverAuthorizationError(
+                    "owner_required",
+                    "cutover ledger reference could not be validated",
+                    reasons=["ledger_ref_unvalidated"],
+                    details={"session_id": sid}) from exc
+            if not isinstance(data, dict):
+                raise sc.CutoverAuthorizationError(
+                    "owner_required",
+                    "cutover ledger reference could not be validated",
+                    reasons=["ledger_ref_unvalidated"],
+                    details={"session_id": sid})
+            if (sid not in _cutover_ledger_identities(data)
+                    and str(data.get("root_task_id") or "") != "cutover_" + sid):
+                raise sc.CutoverAuthorizationError(
+                    "owner_required",
+                    "cutover ledger reference does not belong to this session",
+                    reasons=["ledger_ref_foreign"],
+                    details={"session_id": sid})
+            return open_real(real)
+        # A ref without a ledger path falls through to lineage matching
+        # (same semantics as the GUI/TUI resolution order).
+
+    # 2. Lineage match: never a sibling ledger.
+    candidates: list[tuple[int, Path]] = []
+    if billing_dir is not None and billing_dir.is_dir():
+        for path in billing_dir.glob("*.json"):
+            try:
+                real = path.resolve()
+                if not real.is_relative_to(billing_dir) or not real.is_file():
+                    continue
+                data = json.loads(real.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                if sid in _cutover_ledger_identities(data):
+                    candidates.append((real.stat().st_mtime_ns, real))
+            except (OSError, ValueError, TypeError):
+                continue
+    if candidates:
+        return open_real(sorted(candidates)[-1][1])
+
+    # 3. Fresh-session behavior: nothing to inherit.  Reads stay empty; only
+    # an authorized save creates this session's own canonical ledger.
+    if not (mutate and create):
+        return None
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", sid)[:64] or "session"
+    return billing.create_task_ledger(safe, workspace_root=root)
 
 
 class RpcOut:
@@ -1583,9 +1803,16 @@ class RpcServer:
         except Exception:
             ident_name = ""
         authority = cutover_authority(params, cfg, ident_name)
+        # WP9621-F08: an explicit session_id (or the ``session`` alias) scopes
+        # every ledger resolution to that session's own canonical ledger;
+        # without it the legacy newest-ledger behavior is preserved.
+        session_id = str(params.get("session_id")
+                         or params.get("session") or "").strip()
         try:
+            _cutover_require_owner(authority)
             if method == "cutover_status":
-                ledger = _cutover_open_ledger(root, mutate=False)
+                ledger = _cutover_open_session_ledger(
+                    root, session_id, mutate=False)
                 if ledger is None:
                     # No chain has ever been authorized here: the legacy
                     # dispatch path stays in charge.  Read-only, zero calls.
@@ -1602,6 +1829,10 @@ class RpcServer:
                     }
                 else:
                     result = sc.get_status(ledger, cfg, authority=authority)
+                if session_id:
+                    # Observability: the client sees which session this
+                    # status was resolved for (never another session's chain).
+                    result["session_id"] = session_id
             elif method == "cutover_preview":
                 policy = params.get("policy")
                 if not isinstance(policy, dict):
@@ -1619,12 +1850,16 @@ class RpcServer:
                     return self._frame(
                         req_id, method,
                         error="cutover mutation requires a bound config")
-                ledger = _cutover_open_ledger(
-                    root, mutate=True, create=(method == "cutover_save"))
+                ledger = _cutover_open_session_ledger(
+                    root, session_id, mutate=True,
+                    create=(method == "cutover_save"))
                 if ledger is None:
                     raise sc.CutoverStaleError(
                         "no canonical cutover ledger exists yet; save a "
-                        "policy first", details={"no_ledger": True})
+                        "policy first",
+                        details={"no_ledger": True,
+                                 **({"session_id": session_id}
+                                    if session_id else {})})
                 if method == "cutover_save":
                     policy = params.get("policy")
                     if not isinstance(policy, dict):

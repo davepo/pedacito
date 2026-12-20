@@ -226,6 +226,7 @@ def _cutover_auth_params(*, actor: str | None = None,
                          read_only: bool = False,
                          project_controlled: bool = False,
                          authority: dict[str, Any] | None = None,
+                         session_id: str | None = None,
                          ) -> dict[str, Any]:
     """WP-9621 caller-declared posture params for cutover methods.
 
@@ -236,6 +237,11 @@ def _cutover_auth_params(*, actor: str | None = None,
     honors them and the frozen core refuses every policy write and
     inspection.  Trusted lineage identity still propagates, but never grants
     policy-write rights.
+
+    ``session_id`` (WP9621-F08) scopes the call to one session's own
+    canonical cutover ledger/ref; the server resolves it through the
+    validated session-store reference or ledger lineage matching and never
+    falls back to another session's chain.
     """
     params: dict[str, Any] = {}
     if actor:
@@ -248,6 +254,8 @@ def _cutover_auth_params(*, actor: str | None = None,
         params["project_controlled"] = True
     if authority:
         params["authority"] = dict(authority)
+    if session_id:
+        params["session_id"] = str(session_id)
     return params
 
 
