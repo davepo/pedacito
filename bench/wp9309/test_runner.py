@@ -840,6 +840,15 @@ def test_execute_lane_lh7_pending_human_review_not_verified(tmp_path):
     for cell in lh7_cells:
         assert cell["roots_verified"] == 0
         assert cell["pending_human_review"] > 0
+    # required evidence artifacts are emitted: telemetry + grader evidence
+    telemetry, skipped = runner.read_jsonl(out / "telemetry.jsonl")
+    assert skipped == 0
+    assert len(telemetry) == expected
+    assert all("peak_vram_gb" in t and "missing_flags" in t for t in telemetry)
+    grader_files = sorted((out / "graders").glob("*.grader.json"))
+    assert len(grader_files) == expected
+    evidence = json.loads(grader_files[0].read_text())
+    assert evidence["checks"] and evidence["human_intent_status"] == "pending"
 
 
 # --------------------------------------------------------------------------- #

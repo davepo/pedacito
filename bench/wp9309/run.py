@@ -1833,7 +1833,9 @@ def _dev_relevant_files(item: dict, suite: str) -> set[str]:
 def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                        events: list[dict], lh7_corpus: dict, config: dict,
                        instance: Path, bwrap_enabled: bool,
-                       attempt_index: int) -> tuple[dict, dict]:
+                       attempt_index: int,
+                       telemetry_log: AttemptLog | None = None,
+                       graders_dir: Path | None = None) -> tuple[dict, dict]:
     """One attempt (primary or retry) of a cell. Returns (receipt, result).
 
     Never raises stop-rule errors except WrongModelError /
@@ -2030,6 +2032,20 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                 graded_passed = bool(grading.get("automated_passed"))
                 generation_outcome = ("ok" if harness_result.get("replies")
                                       else "empty")
+                if graders_dir is not None:
+                    graders_dir.mkdir(parents=True, exist_ok=True)
+                    atomic_write_json(
+                        graders_dir / f"{cell['cell_id']}#att{attempt_index}"
+                        ".grader.json",
+                        {"run_id": manifest.get("run_id"),
+                         "cell_id": cell["cell_id"],
+                         "task_key": task_key,
+                         "grader_sha256": task_digests.get("grader_sha256"),
+                         "utc": utc_now_iso(),
+                         "checks": grading.get("checks", []),
+                         "automated_passed": grading.get("automated_passed"),
+                         "human_intent_status":
+                         grading.get("human_intent_status")})
             else:
                 grading = {}
                 tracker = FirstUsefulActionTracker(relevant_files)
@@ -2051,6 +2067,19 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
     telemetry = sampler() if sampler else {"peak_vram_gb": None,
                                            "sampling_interval_s": None,
                                            "missing_flags": ["vram-unreadable"]}
+    if telemetry_log is not None:
+        telemetry_log.append({
+            "receipt_version": SCHEMA_VERSION,
+            "run_id": manifest.get("run_id"),
+            "cell_id": cell["cell_id"],
+            "attempt_id": attempt_id,
+            "tier": tier, "context": context, "cold_warm": cold_warm,
+            "utc": utc_now_iso(),
+            "peak_vram_gb": telemetry.get("peak_vram_gb"),
+            "peak_rss_mb": rss_mb(),
+            "sampling_interval_s": telemetry.get("sampling_interval_s"),
+            "missing_flags": telemetry.get("missing_flags", []),
+        })
     steps = harness_result.get("steps") or []
     reply = harness_result.get("replies") or harness_result.get("reply") or ""
     changed = harness_result.get("changed") or harness_result.get("changed_files") or []
@@ -2174,7 +2203,9 @@ def deps_clock_elapsed(start_mono: float) -> float:
 def execute_cell(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                  log: AttemptLog, events: list[dict], lh7_corpus: dict,
                  config: dict, instance: Path, bwrap_enabled: bool,
-                 deadline: float) -> dict:
+                 deadline: float,
+                 telemetry_log: AttemptLog | None = None,
+                 graders_dir: Path | None = None) -> dict:
     """Run one scheduled cell with declared retry separation.
 
     A retry applies only to eligible infrastructure failures (timeout,
@@ -2188,7 +2219,8 @@ def execute_cell(cell: dict, *, manifest: dict, deps: ExecuteDeps,
         receipt, result = run_single_attempt(
             cell, manifest=manifest, deps=deps, events=events,
             lh7_corpus=lh7_corpus, config=config, instance=instance,
-            bwrap_enabled=bwrap_enabled, attempt_index=attempt_index)
+            bwrap_enabled=bwrap_enabled, attempt_index=attempt_index,
+            telemetry_log=telemetry_log, graders_dir=graders_dir)
         receipt["attempt_kind"] = "primary" if attempt_index == 0 else "retry"
         receipt["retry_index"] = attempt_index
         log.append(receipt)
@@ -2240,6 +2272,7 @@ def execute_lane(*, manifest: dict, schedule: list[dict], lane: str,
     instance.mkdir(parents=True, exist_ok=True)
 
     log = AttemptLog(out / "attempts.jsonl")
+    telemetry_log = AttemptLog(out / "telemetry.jsonl")
     attempts, skipped_lines = log.scan()
     if attempts and not resume:
         raise SystemExit(
@@ -2306,7 +2339,9 @@ def execute_lane(*, manifest: dict, schedule: list[dict], lane: str,
                                   bwrap_enabled=bool(
                                       (config.get("sandbox") or {}).get(
                                           "bwrap_enabled", True)),
-                                  deadline=deadline)
+                                  deadline=deadline,
+                                  telemetry_log=telemetry_log,
+                                  graders_dir=out / "graders")
         except (WrongModelError, ForbiddenTrafficError, SandboxEscapeError) as exc:
             summary["stop_reason"] = f"stop-rule:{type(exc).__name__}"
             events.append({"event": "stop-rule", "cell_id": cell["cell_id"],
