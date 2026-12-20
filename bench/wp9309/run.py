@@ -1860,6 +1860,72 @@ def _dev_relevant_files(item: dict, suite: str) -> set[str]:
     return set()
 
 
+def _safe_iterable(value):
+    """steps/changed: only a list/tuple is iterable; an int or any scalar is
+    treated as empty (never iterated). The product evalrun row carries
+    ``steps`` as an int (len(tr.steps)), which previously raised TypeError."""
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return []
+
+
+def _safe_str(value):
+    """reply: only a str is used; anything else becomes "" (never fabricated)."""
+    return value if isinstance(value, str) else ""
+
+
+def _safe_metrics(harness_result):
+    """Surface scalar harness-row metrics (e.g. the int steps count) into the
+    receipt without crashing. Additive/optional; never alters schema
+    invariants. Only known scalar keys are copied."""
+    if not isinstance(harness_result, dict):
+        return None
+    out: dict = {}
+    for key in ("steps", "calls", "repair_calls", "search_mismatches",
+                "seconds", "tests_ok", "first_apply_clean", "wall_seconds"):
+        if key in harness_result:
+            val = harness_result[key]
+            if val is None or isinstance(val, (int, float, str, bool)):
+                out[key] = val
+    return out or None
+
+
+def _emergency_receipt(cell: dict, manifest: dict, attempt_index: int,
+                       exc: BaseException) -> dict:
+    """Last-resort failed receipt so an attempted cell is never silently lost
+    even if run_single_attempt raises before composing its receipt."""
+    return {
+        "receipt_version": SCHEMA_VERSION,
+        "run_id": manifest.get("run_id"),
+        "cell_id": cell["cell_id"],
+        "lane": cell["lane"],
+        "corpus": cell["corpus"],
+        "harness": cell["harness"],
+        "arm": cell["arm"],
+        "task_key": cell["task_key"],
+        "model": {"tier": cell["tier"], "model_id": cell.get("model_id")},
+        "context": cell["context"],
+        "repetition": cell["repetition"],
+        "seed": SEED,
+        "cold_warm": cell["cold_warm"],
+        "root_id": cell["cell_id"],
+        "attempt_id": f"{cell['cell_id']}#att{attempt_index}",
+        "environment_fingerprint": environment_fingerprint(manifest),
+        "receipt_kind": "attempt-final",
+        "finished": True,
+        "status": "failed",
+        "outcome": "failed",
+        "adapter": "",
+        "timestamps": {"start_epoch": time.time(), "finish_epoch": time.time(),
+                       "elapsed_s": 0.0},
+        "grading": {"passed": False, "lh7": None, "grader_timeout": False,
+                    "failure_reason": (f"attempt-crash: {type(exc).__name__}: "
+                                       f"{str(exc)[:160]}"),
+                    "composition_crash": True},
+        "missing_flags": ["attempt-crash-fallback"],
+    }
+
+
 def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                        events: list[dict], lh7_corpus: dict, config: dict,
                        instance: Path, bwrap_enabled: bool,
@@ -2115,9 +2181,11 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
             "sampling_interval_s": telemetry.get("sampling_interval_s"),
             "missing_flags": telemetry.get("missing_flags", []),
         })
-    steps = harness_result.get("steps") or []
-    reply = harness_result.get("replies") or harness_result.get("reply") or ""
-    changed = harness_result.get("changed") or harness_result.get("changed_files") or []
+    steps = _safe_iterable(harness_result.get("steps"))
+    reply = _safe_str(harness_result.get("replies")) or \
+        _safe_str(harness_result.get("reply"))
+    changed = _safe_iterable(harness_result.get("changed")) or \
+        _safe_iterable(harness_result.get("changed_files"))
     first_useful = tracker.finalize(steps, reply, changed) \
         if status == "measured" and tracker is not None else {
             "kind": None, "detail": "", "observed": False,
@@ -2174,6 +2242,7 @@ def run_single_attempt(cell: dict, *, manifest: dict, deps: ExecuteDeps,
                     "timeout" if failure_reason == "timeout" else
                     "blocked" if status == "blocked" else "failed"),
     })
+    receipt["harness_metrics"] = _safe_metrics(harness_result)
     if telemetry.get("missing_flags"):
         receipt["missing_flags"].extend(telemetry["missing_flags"])
     if corpus == "lh7" and graded_passed:
@@ -2248,11 +2317,28 @@ def execute_cell(cell: dict, *, manifest: dict, deps: ExecuteDeps,
     retries_used = 0
     last_result: dict = {"status": "failed", "failure_reason": "no-attempt"}
     for attempt_index in range(RETRY_CAP + 1):
-        receipt, result = run_single_attempt(
-            cell, manifest=manifest, deps=deps, events=events,
-            lh7_corpus=lh7_corpus, config=config, instance=instance,
-            bwrap_enabled=bwrap_enabled, attempt_index=attempt_index,
-            telemetry_log=telemetry_log, graders_dir=graders_dir)
+        try:
+            receipt, result = run_single_attempt(
+                cell, manifest=manifest, deps=deps, events=events,
+                lh7_corpus=lh7_corpus, config=config, instance=instance,
+                bwrap_enabled=bwrap_enabled, attempt_index=attempt_index,
+                telemetry_log=telemetry_log, graders_dir=graders_dir)
+        except (WrongModelError, ForbiddenTrafficError, SandboxEscapeError):
+            raise  # stop rules propagate to execute_lane, not into a receipt
+        except Exception as exc:
+            # Last resort: never silently lose an attempted cell. Even if
+            # run_single_attempt crashes outside the harness (normalization,
+            # tracker, telemetry, receipt composition), emit a failed receipt.
+            events.append({"event": "attempt-crash-fallback",
+                           "cell_id": cell["cell_id"],
+                           "attempt_index": attempt_index,
+                           "error": f"{type(exc).__name__}: {str(exc)[:200]}",
+                           "utc": utc_now_iso()})
+            receipt = _emergency_receipt(cell, manifest, attempt_index, exc)
+            result = {"status": "failed", "passed": False,
+                      "eligible_retry": False, "elapsed_s": 0.0,
+                      "failure_reason": (f"attempt-crash: {type(exc).__name__}: "
+                                         f"{str(exc)[:160]}")}
         receipt["attempt_kind"] = "primary" if attempt_index == 0 else "retry"
         receipt["retry_index"] = attempt_index
         log.append(receipt)

@@ -1420,6 +1420,125 @@ def test_build_live_deps_make_cfg_discovers_profile_subprocess():
 
 
 # --------------------------------------------------------------------------- #
+# Harness-result normalization + crash-safe receipt emission
+# --------------------------------------------------------------------------- #
+
+def _evalrun_shaped_row(passed: bool, **extra) -> dict:
+    """A result shaped like the product evalrun.run_task metrics row: steps is
+    an INT (len(tr.steps)) and there is no replies/reply/changed key."""
+    row = {"id": "task-00", "fixture": "pyshop", "kind": "edit", "hard": False,
+           "passed": passed, "steps": 3, "seconds": 1.5, "calls": 3,
+           "prompt_tokens": 300, "completion_tokens": 50, "cached_tokens": 0,
+           "repair_calls": 0, "search_mismatches": 0, "tests_ok": True,
+           "failure": "" if passed else "tests_failed"}
+    row.update(extra)
+    return row
+
+
+def _run_dev_cell(tmp_path, dev_result, monkeypatch=None, cell=None):
+    manifest, schedule, _ = _synthetic_manifest()
+    cell = cell or next(c for c in schedule if c["lane"] == "development"
+                        and c["task_key"].startswith("eval_fixture:"))
+    out = tmp_path / "out"
+    log = runner.AttemptLog(out / "attempts.jsonl")
+    deps, calls = _deps(server=FakeServer(), dev_result=dev_result)
+    events: list[dict] = []
+    if monkeypatch is not None:
+        def boom(*args, **kwargs):
+            raise RuntimeError("composition boom")
+        monkeypatch.setattr(runner.FirstUsefulActionTracker, "finalize", boom)
+    result = runner.execute_cell(cell, manifest=manifest, deps=deps, log=log,
+                                 events=events, lh7_corpus={"tasks": []},
+                                 config={}, instance=tmp_path / "inst",
+                                 bwrap_enabled=False, deadline=1e9)
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    return result, receipts, events, manifest, schedule
+
+
+def test_eval_fixture_int_steps_produces_measured_receipt(tmp_path):
+    """Regression: the product evalrun row carries steps as an int and no
+    reply/changed. Normalization must not iterate the int; a measured receipt
+    is written with the int steps surfaced safely, and nothing crashes."""
+    result, receipts, events, _, _ = _run_dev_cell(
+        tmp_path, lambda count, item: _evalrun_shaped_row(True))
+    assert result["status"] == "measured"
+    assert result["passed"] is True
+    assert len(receipts) == 1
+    rec = receipts[0]
+    assert rec["receipt_kind"] == "attempt-final"
+    assert rec["finished"] is True
+    assert rec["grading"]["passed"] is True
+    # the int steps count is surfaced, never iterated
+    assert rec["harness_metrics"]["steps"] == 3
+    # first-useful stays honestly unobservable (no step list) without crashing
+    assert rec["first_useful_action"]["observed"] is False
+    assert not any(e["event"] in ("cell-crash", "attempt-crash-fallback")
+                   for e in events)
+
+
+def test_eval_fixture_int_steps_failed_receipt_no_retry(tmp_path):
+    """A graded failure (not a timeout) with int steps yields one measured
+    failed receipt and is never retried."""
+    result, receipts, events, _, _ = _run_dev_cell(
+        tmp_path, lambda count, item: _evalrun_shaped_row(False))
+    assert result["status"] == "measured"
+    assert result["passed"] is False
+    assert result["retries_used"] == 0
+    assert len(receipts) == 1
+    rec = receipts[0]
+    assert rec["grading"]["passed"] is False
+    assert rec["grading"]["failure_reason"] == "tests_failed"
+    assert not any(e["event"] in ("cell-crash", "attempt-crash-fallback")
+                   for e in events)
+
+
+def test_eval_fixture_int_steps_lane_summary_counts(tmp_path):
+    """Through execute_lane: int-steps rows produce measured receipts and a
+    correct summary, with no cell-crash event."""
+    manifest, schedule, _ = _synthetic_manifest()
+    out = tmp_path / "out"
+    deps, calls = _deps(
+        server=FakeServer(),
+        dev_result=lambda count, item: _evalrun_shaped_row(True))
+    summary = runner.execute_lane(manifest=manifest, schedule=schedule,
+                                  lane="development", window_seconds=100000.0,
+                                  resume=False, out=out,
+                                  lh7_corpus={"tasks": []}, config={},
+                                  deps=deps, instance=tmp_path / "inst")
+    expected = sum(1 for c in schedule if c["lane"] == "development")
+    assert summary["stop_reason"] is None
+    assert summary["measured"] == expected
+    assert summary["passed"] == expected
+    assert summary["failed"] == 0
+    events, _ = runner.read_jsonl(out / "events.jsonl")
+    assert not any(e["event"] == "cell-crash" for e in events)
+    receipts, _ = runner.read_jsonl(out / "attempts.jsonl")
+    assert len(receipts) == expected
+
+
+def test_post_harness_composition_crash_emits_failed_receipt(tmp_path,
+                                                             monkeypatch):
+    """Regression: if anything after the harness try block raises (here the
+    first-useful tracker), execute_cell must still emit a failed receipt via
+    its last-resort guarantee — never zero receipts for an attempted cell."""
+    result, receipts, events, _, _ = _run_dev_cell(
+        tmp_path, lambda count, item: _evalrun_shaped_row(True),
+        monkeypatch=monkeypatch)
+    assert result["status"] == "failed"
+    assert len(receipts) >= 1  # a failed receipt, not zero
+    rec = receipts[0]
+    assert rec["receipt_kind"] == "attempt-final"
+    assert rec["finished"] is True
+    assert rec["status"] == "failed"
+    assert rec["grading"]["passed"] is False
+    assert rec["grading"].get("composition_crash") is True
+    assert "attempt-crash-fallback" in rec.get("missing_flags", [])
+    assert any(e["event"] == "attempt-crash-fallback" for e in events)
+    # no lane-level cell-crash: execute_cell contained the crash
+    assert not any(e["event"] == "cell-crash" for e in events)
+
+
+# --------------------------------------------------------------------------- #
 # Comparator blocked/ready behavior
 # --------------------------------------------------------------------------- #
 
