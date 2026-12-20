@@ -2048,6 +2048,14 @@ def economy_context_from_cfg(cfg: Any, *, routes: Sequence[Route],
         allowance = int(allowance) if allowance is not None else None
     except (TypeError, ValueError):
         allowance = None
+    # WP9306-F04: the configured hard spend cap gates the MULTI-ATTEMPT
+    # expected spend (``spent_usd + expected_spend_usd``), not just a single
+    # request estimate. ``cfg.max_cost > 0`` becomes the exact spend cap of
+    # the frozen economy context; candidates above it are excluded with
+    # ``spend_cap``.
+    max_cost = _finite_or_none(getattr(cfg, "max_cost", 0.0))
+    spend_cap = (Decimal(str(max_cost))
+                 if max_cost is not None and max_cost > 0 else None)
     return _cr.EconomyContext(
         current_route_key=(current_route.key if current_route is not None
                            else ""),
@@ -2055,6 +2063,7 @@ def economy_context_from_cfg(cfg: Any, *, routes: Sequence[Route],
         policy=policy,
         remaining_deadline_s=(_finite_or_none(deadline_s)),
         spent_usd=Decimal(str(max(0.0, float(spent_usd or 0.0)))),
+        spend_cap_usd=spend_cap,
         restriction_ids=settings.restriction_ids,
         attempt_allowance=allowance,
         flat_rate_keys=flat_keys,
@@ -2458,9 +2467,22 @@ def resolve_cfg_route(
     if pin_ref:
         pin_route, pin_profile = _find_route(pin_ref, cfg, routes,
                                              profile_for_key)
-        if pin_route is not None:
-            pinned = FixedModelPin(route=pin_route,
-                                   credential_id=pin_route.credential_id)
+        if pin_route is None:
+            # WP9306-F05: an explicit pin that cannot be resolved fails
+            # closed -- it never silently falls through to economy ranking
+            # (or any other mode's selection), mirroring the manual
+            # override's ``override_route_not_found`` denial.
+            return ConfigPolicyResolution(
+                configured=True, decision=RouteDecision(
+                    mode=mode, route=None, allowed=False,
+                    reasons=("explicit_pin_unavailable",),
+                    explanation=(f"explicit pin {pin_ref!r} does not match "
+                                 "any configured profile/route; refusing "
+                                 "rather than silently selecting another "
+                                 "route")),
+                profile_for_key=profile_for_key, stale_cards=tuple(stale))
+        pinned = FixedModelPin(route=pin_route,
+                               credential_id=pin_route.credential_id)
     override_route = None
     override_ref = str(getattr(cfg, "model_policy_override", "") or "").strip()
     if override_ref:

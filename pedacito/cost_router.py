@@ -1021,6 +1021,30 @@ def _confidence_for(sample_count: int, policy: EconomyPolicy) -> str:
     return "low"
 
 
+def _economy_tier_recommendation(requested_tier: str) -> str:
+    """The tier an economy decision may actually recommend (WP-9306 §4).
+
+    WP9306-F03: delegates to the frozen accounting boundary
+    ``provider_cache_policy.economy_tier_recommendation`` -- batch/async
+    evidence stays ``batch_unavailable`` until a qualified asynchronous
+    adapter is registered, so a synchronous decision never recommends
+    (or claims savings from) batch. Fail closed: when the boundary is
+    unavailable the answer is never ``batch``/``async``.
+    """
+    requested = str(requested_tier or "").strip().lower()
+    try:
+        from . import provider_cache_policy as pcp
+        recommended = str(pcp.economy_tier_recommendation(requested)
+                          or "standard").strip().lower()
+    except Exception:
+        recommended = ""
+    if not recommended:
+        return (WP9306_REASON_BATCH
+                if requested in ("batch", "async", "asynchronous")
+                else "standard")
+    return recommended
+
+
 def rank_completion_routes(
     candidates: Sequence[Any],
     context: EconomyContext | None,
@@ -1199,7 +1223,14 @@ def rank_completion_routes(
             viable, key=lambda t: (t[2]["per_completion"], t[0]))
         if current is not None and current_calc is not None:
             baseline = current_calc["per_completion"]
-            advantage = Decimal(policy.min_switch_advantage)
+            # WP9306-F09: convert through ``_dec`` (exact ``Decimal(str(...))``
+            # round-trip). A raw ``Decimal(float)`` carries binary noise
+            # (0.02 -> 0.020000000000000000416...) and breaks the exact
+            # boundary comparison, wrongly keeping the current route at an
+            # exact 2% advantage.
+            advantage = _dec(policy.min_switch_advantage)
+            if advantage is None:
+                advantage = Decimal(0)
             threshold = baseline * (Decimal(1) - advantage)
             if best_route is current or best_idx == current_idx:
                 selected = current
@@ -1259,7 +1290,18 @@ def rank_completion_routes(
             projected = delta
     tier = "standard"
     if sel_ev is not None and sel_ev.service_tier:
-        tier = str(sel_ev.service_tier)
+        # WP9306-F03: route the tier claim through the frozen WP-9306 §4
+        # accounting boundary. Batch/async evidence never survives without a
+        # qualified async adapter: the decision emits the stable
+        # ``batch_unavailable`` code and uses the authorized synchronous
+        # alternative instead of recommending batch (or claiming synchronous
+        # batch savings).
+        recommended = _economy_tier_recommendation(str(sel_ev.service_tier))
+        if recommended == WP9306_REASON_BATCH:
+            tier = "standard"
+            reasons_out.append(WP9306_REASON_BATCH)
+        else:
+            tier = recommended
     expiry = None
     if sel_ev is not None and sel_ev.last_observed_at is not None:
         expiry = float(sel_ev.last_observed_at) \

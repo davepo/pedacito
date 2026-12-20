@@ -548,9 +548,15 @@ class EconomyExecutionState:
                 self.tool_calls += 1
                 return True
             if kind == ECONOMY_ADMISSION_PLANNER:
-                # Planners share the provider-attempt bound.
-                if self.planner_calls >= limits.max_provider_attempts:
+                # Planners share the provider-attempt bound (WP-9306 §3):
+                # WP9306-F06 -- admission must check the root attempt budget
+                # and consume it atomically together with the planner
+                # counter, so combined provider requests + planner calls can
+                # never exceed max_provider_attempts (no 2x budget) and the
+                # remaining-limit reports stay accurate.
+                if self.attempts_used >= limits.max_provider_attempts:
                     return False
+                self.attempts_used += 1
                 self.planner_calls += 1
                 return True
             if kind == ECONOMY_ADMISSION_ESCALATION:

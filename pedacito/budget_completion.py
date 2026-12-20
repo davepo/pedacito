@@ -1668,34 +1668,13 @@ class BudgetCompletionController:
                     quote=quote,
                 )
 
-            # Journal an intent before calling the billing ledger so a crash
-            # between the two durable writes cannot lose category ownership.
-            nonce = uuid.uuid4().hex
-            grant_id = str(grec.get("grant_id") if grec else "") or ""
-            failure_id = ""
-            if cat == CATEGORY_RECOVERY and grec:
-                failure_id = str(grec.get("recovery_of_failed_verification") or "")
-            state.setdefault("pending_reservations", {})[nonce] = {
-                "category": cat,
-                "caller_id": str(caller_id or ""),
-                "grant_id": grant_id,
-                "failure_id": failure_id,
-                "attempt_id": str(getattr(quote, "attempt_id", "") or ""),
-                "request_id": str(getattr(quote, "request_id", "") or ""),
-                "root_task_id": str(getattr(quote, "root_task_id", "") or ""),
-                "child_id": str(getattr(quote, "child_id", "") or ""),
-                "retry_of": str(getattr(quote, "retry_of", "") or ""),
-                "model": str(getattr(quote, "model", "") or ""),
-                "endpoint": str(getattr(quote, "endpoint", "") or ""),
-                "bound_micro_usd": bound_micro,
-                "created_at": ts,
-            }
-            self._save_state_unlocked(state)
             carry_routing = routing_check is not None \
                 or routing_update is not None
             if carry_routing:
-                # Fail closed BEFORE any reservation exists: the composed
-                # operation must never silently drop a cutover callback.
+                # Fail closed BEFORE any reservation intent is journaled:
+                # the composed operation must never silently drop a cutover
+                # callback, and a refusal must never persist a stale pending
+                # intent on disk (WP9306-F07).
                 try:
                     import inspect as _inspect
                     ledger_params = _inspect.signature(
@@ -1720,6 +1699,29 @@ class BudgetCompletionController:
                         caller_id=caller_id,
                         quote=quote,
                     )
+            # Journal an intent before calling the billing ledger so a crash
+            # between the two durable writes cannot lose category ownership.
+            nonce = uuid.uuid4().hex
+            grant_id = str(grec.get("grant_id") if grec else "") or ""
+            failure_id = ""
+            if cat == CATEGORY_RECOVERY and grec:
+                failure_id = str(grec.get("recovery_of_failed_verification") or "")
+            state.setdefault("pending_reservations", {})[nonce] = {
+                "category": cat,
+                "caller_id": str(caller_id or ""),
+                "grant_id": grant_id,
+                "failure_id": failure_id,
+                "attempt_id": str(getattr(quote, "attempt_id", "") or ""),
+                "request_id": str(getattr(quote, "request_id", "") or ""),
+                "root_task_id": str(getattr(quote, "root_task_id", "") or ""),
+                "child_id": str(getattr(quote, "child_id", "") or ""),
+                "retry_of": str(getattr(quote, "retry_of", "") or ""),
+                "model": str(getattr(quote, "model", "") or ""),
+                "endpoint": str(getattr(quote, "endpoint", "") or ""),
+                "bound_micro_usd": bound_micro,
+                "created_at": ts,
+            }
+            self._save_state_unlocked(state)
             try:
                 if carry_routing:
                     rid = self.ledger.reserve(
@@ -1733,6 +1735,7 @@ class BudgetCompletionController:
                 raise
             active = (self._read_ledger_state().get("active_reservations") or {}).get(rid)
             actual_bound = _active_bound_micro(active) if isinstance(active, dict) else bound_micro
+            grant_charged = False
             try:
                 state.setdefault("reservations", {})[rid] = {
                     "reservation_id": rid,
@@ -1756,24 +1759,36 @@ class BudgetCompletionController:
                 if grec:
                     grec["uses_used"] = int(grec.get("uses_used") or 0) + 1
                     grec["last_used_at"] = ts
+                    grant_charged = True
                     if cat == CATEGORY_RECOVERY:
                         entitlement = (state.get("recovery_entitlements") or {}).get(failure_id)
                         if isinstance(entitlement, dict):
                             entitlement["consumed"] = True
                             entitlement["reservation_id"] = rid
+                # WP9306-F07: the durable controller journal write that takes
+                # ownership of the reservation happens INSIDE this
+                # rollback-protected region. A journal write failure must
+                # reach the rollback below and release the ledger hold
+                # (exactly one reservation or none) instead of leaving an
+                # orphan active hold behind.
+                self._save_state_unlocked(state)
             except Exception:
-                if not carry_routing:
-                    raise
+                state["pending_reservations"].pop(nonce, None)
+                state.setdefault("reservations", {}).pop(rid, None)
+                if grant_charged:
+                    grec["uses_used"] = max(0, int(grec.get("uses_used") or 0) - 1)
                 # Composed WP-9306 operation: the controller journal could
                 # not own the reservation, so roll it back -- exactly one
                 # reservation or none, never an orphan protected hold.
-                state["pending_reservations"].pop(nonce, None)
                 try:
                     self.ledger.release_unbilled(
                         rid, reason="controller_journal_failure")
                 except Exception:
                     pass
-                self._save_state_unlocked(state)
+                try:
+                    self._save_state_unlocked(state)
+                except Exception:
+                    pass
                 raise
             lstate2 = self._read_ledger_state()
             self._reconcile_locked(state, lstate2)
