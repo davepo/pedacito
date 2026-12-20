@@ -1313,6 +1313,83 @@ def test_isolate_environment_sets_home_and_xdg(tmp_path):
         _restore_isolation_env(saved)
 
 
+class FakeTransport:
+    """Records Lemonade requests and returns canned 2026.51.5-style responses.
+
+    Installed as ``LemonadeServer.guarded`` so the load/unload/health request
+    contracts can be asserted offline (no real server, no inference).
+    """
+
+    def __init__(self, *, load_result=None, loaded_model=None):
+        self.calls: list[dict] = []
+        self.load_result = load_result if load_result is not None else {
+            "message": "Model loaded successfully", "status": "success"}
+        self.loaded_model = loaded_model
+
+    def request_json(self, url, *, data=None, timeout=10):
+        self.calls.append({"url": url, "data": data})
+        if url.endswith("/api/v1/load"):
+            self.loaded_model = (data or {}).get("model_name")
+            return dict(self.load_result)
+        if url.endswith("/api/v1/health"):
+            if self.loaded_model:
+                return {"status": "ok", "model_loaded": self.loaded_model,
+                        "all_models_loaded": [self.loaded_model]}
+            return {"status": "ok", "model_loaded": None,
+                    "all_models_loaded": []}
+        if url.endswith("/api/v1/unload"):
+            self.loaded_model = None
+            return {"message": "All models unloaded successfully",
+                    "status": "success"}
+        return {}
+
+
+def test_lemonade_load_sends_model_name_and_parses_success():
+    """Regression for the live load bug: /api/v1/load must send `model_name`
+    (Lemonade 2026.51.5 rejects `model_id` with missing_argument) and a
+    successful load must be parsed from health as ok."""
+    server = runner.LemonadeServer("http://127.0.0.1:11434")
+    fake = FakeTransport()
+    server.guarded = fake
+    result = server.load("Qwen3.5-4B-3D-Coder-Q8_0", context=8192)
+    load_calls = [c for c in fake.calls if c["url"].endswith("/api/v1/load")]
+    assert load_calls, "no load request recorded"
+    payload = load_calls[0]["data"]
+    assert payload.get("model_name") == "Qwen3.5-4B-3D-Coder-Q8_0"
+    assert "model_id" not in payload, "load must not send model_id"
+    assert payload.get("context_length") == 8192
+    assert result["ok"] is True
+    assert result["loaded"] == "Qwen3.5-4B-3D-Coder-Q8_0"
+
+
+def test_lemonade_load_reports_rejected_load_without_polling():
+    """A rejected load (missing_argument) is reported ok=False immediately,
+    without polling health for a model that will never appear."""
+    server = runner.LemonadeServer("http://127.0.0.1:11434")
+    fake = FakeTransport(load_result={
+        "error": {"code": "missing_argument",
+                  "message": "Missing required argument 'model_name'",
+                  "type": "invalid_request_error"}})
+    server.guarded = fake
+    result = server.load("Qwen3.5-4B-3D-Coder-Q8_0", context=8192)
+    assert result["ok"] is False
+    assert "model_name" in result.get("load_error", "")
+    health_calls = [c for c in fake.calls
+                    if c["url"].endswith("/api/v1/health")]
+    assert len(health_calls) == 1  # single error-path health, no polling
+
+
+def test_lemonade_load_omits_context_when_none():
+    server = runner.LemonadeServer("http://127.0.0.1:11434")
+    fake = FakeTransport()
+    server.guarded = fake
+    server.load("Qwopus3.5-9B-Coder-GGUF-Q6_K")
+    payload = [c for c in fake.calls
+               if c["url"].endswith("/api/v1/load")][0]["data"]
+    assert payload.get("model_name") == "Qwopus3.5-9B-Coder-GGUF-Q6_K"
+    assert "context_length" not in payload
+
+
 def test_build_live_deps_make_cfg_discovers_profile_subprocess():
     """Regression for the live config-path bug: pedacito.config freezes
     USER_CONFIG from XDG_CONFIG_HOME at import time, so isolation must precede

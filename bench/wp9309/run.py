@@ -1471,16 +1471,42 @@ class LemonadeServer:
             time.sleep(0.25)
         return {"ok": False, "result": result, "health": self.health()}
 
-    def load(self, model_id: str, *, context: int | None = None) -> dict:
-        payload: dict = {"model_id": model_id}
+    def load(self, model_id: str, *, context: int | None = None,
+             poll_seconds: float = 120.0) -> dict:
+        # Lemonade 2026.51.5 requires `model_name` (not `model_id`) on
+        # /api/v1/load; sending model_id is rejected with
+        # {"error":{"code":"missing_argument","message":"Missing required
+        # argument 'model_name'",...}}. context_length is the optional budget.
+        payload: dict = {"model_name": model_id}
         if context:
             payload["context_length"] = context
         result = self.guarded.request_json(f"{self.endpoint}{self._load}",
                                            data=payload, timeout=120)
+        # Short-circuit an explicitly rejected load rather than polling for a
+        # model that will never appear.
+        if isinstance(result, dict) and (
+                result.get("error") or result.get("http_error")
+                or str(result.get("status", "")).lower() in ("error", "failed")):
+            return {"ok": False, "result": result, "health": self.health(),
+                    "loaded": None, "load_mode": "explicit-load-endpoint",
+                    "load_error": str(result.get("error")
+                                      or result.get("message")
+                                      or result.get("http_error") or "")[:200]}
+        # Loading may be asynchronous; poll health until the model appears
+        # (mirrors unload()). A synchronous load is found on the first poll.
+        deadline = time.monotonic() + poll_seconds
         health = self.health()
+        while True:
+            loaded = health.get("model_loaded") or health.get("all_models_loaded")
+            if loaded and model_id in json.dumps(loaded):
+                return {"ok": True, "result": result, "health": health,
+                        "loaded": loaded, "load_mode": "explicit-load-endpoint"}
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(2.0)
+            health = self.health()
         loaded = health.get("model_loaded") or health.get("all_models_loaded")
-        ok = bool(loaded) and (model_id in json.dumps(loaded))
-        return {"ok": ok, "result": result, "health": health,
+        return {"ok": False, "result": result, "health": health,
                 "loaded": loaded, "load_mode": "explicit-load-endpoint"}
 
 
