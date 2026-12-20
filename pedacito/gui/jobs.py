@@ -968,8 +968,12 @@ def cutover_action(state, sid: str, params: dict) -> dict:
                 "no cutover draft is pending", reasons=["draft_required"])
         kind = str(draft.get("action") or "")
         ledger = _cutover_open_ledger(
-            root, cfg, durable_sid, mutate=True, create=True,
+            root, cfg, durable_sid, mutate=True,
+            create=(kind in ("preview", "save")),
             actor=str(authority.get("actor") or "gui"))
+        if ledger is None:
+            raise sc.CutoverStaleError(
+                "no cutover policy is configured", reasons=["no_chain_enabled"])
         if kind in ("preview", "save", "edit"):
             policy = draft["policy"]
             preview = sc.preview_policy(cfg, policy, authority=authority)
@@ -1002,8 +1006,11 @@ def cutover_action(state, sid: str, params: dict) -> dict:
     if action == "resume":
         status = cutover_status(state, sid, params)
         ledger = _cutover_open_ledger(
-            root, cfg, durable_sid, mutate=True, create=True,
+            root, cfg, durable_sid, mutate=True, create=False,
             actor=str(authority.get("actor") or "gui"))
+        if ledger is None:
+            raise sc.CutoverStaleError(
+                "no cutover policy is configured", reasons=["no_chain_enabled"])
         result = sc.resume_cutover(
             ledger, cfg,
             expected_revision=params.get(

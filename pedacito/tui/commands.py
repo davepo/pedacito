@@ -2837,7 +2837,12 @@ class CommandsMixin:
                         "error")
                     return
                 kind = draft.get("action")
-                ledger = self._cutover_open_ledger(mutate=True, create=True)
+                ledger = self._cutover_open_ledger(
+                    mutate=True, create=(kind in ("preview", "save")))
+                if ledger is None:
+                    raise sc.CutoverStaleError(
+                        "no cutover policy is configured",
+                        reasons=["no_chain_enabled"])
                 if kind in ("preview", "save", "edit"):
                     policy = draft["policy"]
                     preview = sc.preview_policy(
@@ -2889,7 +2894,11 @@ class CommandsMixin:
                 return
             if action == "resume":
                 status = self._cutover_status(authority)
-                ledger = self._cutover_open_ledger(mutate=True, create=True)
+                ledger = self._cutover_open_ledger(mutate=True, create=False)
+                if ledger is None:
+                    raise sc.CutoverStaleError(
+                        "no cutover policy is configured",
+                        reasons=["no_chain_enabled"])
                 payload = sc.resume_cutover(
                     ledger, self.cfg,
                     expected_revision=options.get(
