@@ -2072,6 +2072,17 @@ function showThemeManager(initial) {
       : (marker0 || attr0 || initial.active_theme || 'slate')) : '';
 
   let ui = null;
+  function focusThemePill(name) {
+    if (!ui || !ui.grid || !name) return;
+    const pills = ui.grid.querySelectorAll('.theme-pill');
+    for (let i = 0; i < pills.length; i += 1) {
+      if (pills[i].title === name) {
+        try { pills[i].focus({ preventScroll: true }); }
+        catch (e) { try { pills[i].focus(); } catch (e2) {} }
+        return;
+      }
+    }
+  }
   function renderGrid(gridEl) {
     const grid = gridEl || (ui && ui.grid);
     if (!grid) return;
@@ -2122,6 +2133,7 @@ function showThemeManager(initial) {
       ui.syncInputs(st.draft);
       ui.delBtn.disabled = true;
       renderGrid();
+      focusThemePill(name);
       ui.say('Active: ' + ((CSS_SCHEME_META[name] || {}).label || name), 'ok');
       if (document.documentElement.getAttribute('data-high-contrast') === 'true') {
         const hcSync = loadActiveTheme();
@@ -2156,6 +2168,7 @@ function showThemeManager(initial) {
       ui.updateCommitted();
       ui.syncInputs(st.draft);
       renderGrid();
+      focusThemePill(st.selected);
       ui.delBtn.disabled = st.builtin.has(st.selected);
       ui.say('Active: ' + st.selected + (st.project ? ' (project override)' : ''), 'ok');
     }).catch(() => ui.say('Could not switch theme.', 'err'));

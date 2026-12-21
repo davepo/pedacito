@@ -519,6 +519,25 @@ function snapshotThemeState() {
   };
 }
 
+function snapshotThemeStorage() {
+  const out = {};
+  ['pedacito_theme', 'pedacito_theme_tokens', 'pedacito_theme_css',
+   'pedacito_theme_name'].forEach((key) => {
+    try { out[key] = localStorage.getItem(key); } catch (err) { out[key] = null; }
+  });
+  return out;
+}
+
+function restoreThemeStorage(snap) {
+  if (!snap) return;
+  Object.keys(snap).forEach((key) => {
+    try {
+      if (snap[key] === null || snap[key] === undefined) localStorage.removeItem(key);
+      else localStorage.setItem(key, snap[key]);
+    } catch (err) {}
+  });
+}
+
 function restoreThemeSnapshot(snap) {
   if (!snap) return;
   const root = document.documentElement;
@@ -560,6 +579,8 @@ function buildThemeManagerUI(initial, st, callbacks) {
   });
   const rows = {};
   let committed = snapshotThemeState();
+  const openedSnap = snapshotThemeState();
+  const openedStorage = snapshotThemeStorage();
   st.hasDraft = false;
 
   const valBadge = h('span', { class: 'theme-val-badge ok', id: 'themeValBadge' });
@@ -652,6 +673,42 @@ function buildThemeManagerUI(initial, st, callbacks) {
   const restoreCommitted = () => {
     restoreThemeSnapshot(committed);
     st.hasDraft = false;
+  };
+
+  // Cancel rolls the whole Theme Manager session back to the palette that
+  // was active when it opened, including any preset/theme clicks that were
+  // persisted live while previewing and the DOM/localStorage snapshot.
+  const restoreOpened = () => {
+    st.hasDraft = false;
+    const openedGui = String((initial && initial.gui_theme) || '');
+    const openedActive = String((initial && initial.active_theme) || '');
+    const openedHc = !!(initial && initial.high_contrast);
+    let chain = Promise.resolve();
+    if (openedGui) {
+      chain = chain.then(() => PDC.api('/api/settings/theme', {
+        gui_theme: openedGui,
+      }));
+    }
+    if (openedActive && openedActive !== openedGui) {
+      chain = chain.then(() => PDC.api('/api/themes/select', {
+        name: openedActive,
+      }));
+    }
+    chain = chain.then(() => {
+      const hcNow = document.documentElement.getAttribute('data-high-contrast') === 'true';
+      if (openedHc !== hcNow && callbacks.setHighContrast) {
+        return callbacks.setHighContrast(openedHc);
+      }
+      return null;
+    });
+    return chain.catch(() => {}).then(() => {
+      restoreThemeSnapshot(openedSnap);
+      restoreThemeStorage(openedStorage);
+      if (callbacks.loadActiveTheme) {
+        const p = callbacks.loadActiveTheme();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      }
+    });
   };
 
   const updateCommitted = () => {
@@ -874,7 +931,10 @@ function buildThemeManagerUI(initial, st, callbacks) {
   const cancelLabel = tFn('common.cancel', null, 'Cancel');
   const closeLabel = tFn('common.close', null, 'Close');
   PDC.modal('Theme Manager & Custom Color Editor', content, [
-    { label: cancelLabel, noPersona: true, onclick: () => { restoreCommitted(); } },
+    { label: cancelLabel, noPersona: true, onclick: (close) => {
+      restoreOpened().then(() => { try { close(); } catch (e) {} });
+      return false;
+    } },
     { label: closeLabel, noPersona: true },
   ], {
     wide: true,
