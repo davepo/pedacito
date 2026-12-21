@@ -264,6 +264,25 @@ function handlerFor(tree, label) {
   throw new Error('missing handler for button ' + label);
 }
 
+function handlerForStatic(tree, label) {
+  const stack = [tree];
+  while (stack.length) {
+    const value = stack.pop();
+    if (Array.isArray(value)) { value.forEach((item) => stack.push(item)); continue; }
+    if (!value || typeof value !== 'object') continue;
+    if (Array.isArray(value.strings)) {
+      for (let i = 1; i < value.strings.length; i++) {
+        if (value.strings[i].includes('>' + label + '<')
+            && typeof value.values[i - 1] === 'function') {
+          return value.values[i - 1];
+        }
+      }
+      value.values.forEach((item) => stack.push(item));
+    }
+  }
+  throw new Error('missing static handler for button ' + label);
+}
+
 function expectLine(lines, needle) {
   if (!lines.some((line) => line.includes(needle))) {
     throw new Error('missing summary text ' + JSON.stringify(needle)
@@ -504,12 +523,14 @@ async function main() {
   apiCalls.length = 0;
   responseMode = 'immediate';
   nextResponse = { ok: true, report: populated };
-  const oldReportProps = { report: populated, sessionId: 'ses_A', compact: true };
+  const oldReportA = clone(populated);
+  oldReportA.identity.query = { scope: 'session', root_task_id: 'root_OLD_A' };
+  const oldReportProps = { report: oldReportA, sessionId: 'ses_A', compact: true };
   tree = context.__render(Usage.UsageEvidence, oldReportProps);
   await flush();
   tree = context.__render(Usage.UsageEvidence, oldReportProps);
   nextResponse = { ok: true, report: reportB };
-  const switchedWithOldProp = { report: populated, sessionId: 'ses_B', compact: true };
+  const switchedWithOldProp = { report: oldReportA, sessionId: 'ses_B', compact: true };
   tree = context.__render(Usage.UsageEvidence, switchedWithOldProp);
   if (JSON.stringify(tree).includes('ent_r8_coord_1')
       || JSON.stringify(tree).includes('revision 14')) {
@@ -527,6 +548,25 @@ async function main() {
     + ' · fresh · scope=session · timezone=UTC');
   expectLine(switchedLines, 'Known cost: $0.004000 [calculated]');
   rejectLine(switchedLines, 'revision 14');
+  // Refresh/Export after the reload must not fall back to the stale old root.
+  nextResponse = { ok: true, report: reportB };
+  handlerFor(tree, 'Refresh')();
+  await flush();
+  if (apiCalls.length !== 2
+      || apiCalls[1] !== '/api/sessions/ses_B/usage?scope=session&refresh=1') {
+    throw new Error('refresh after session switch used stale root: '
+      + JSON.stringify(apiCalls));
+  }
+  tree = context.__render(Usage.UsageEvidence, switchedWithOldProp);
+  nextResponse = { ok: true, filename: 'usage-ses_B.json', content: '{}' };
+  handlerForStatic(tree, 'JSON')();
+  await flush();
+  if (apiCalls.length !== 3
+      || apiCalls[2] !== '/api/sessions/ses_B/usage/export?format=json'
+        + '&scope=session&refresh=0') {
+    throw new Error('export after session switch used stale root: '
+      + JSON.stringify(apiCalls));
+  }
 
   // Failed auto-load keeps the actionable error and does not crash.
   context.__resetHooks();

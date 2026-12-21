@@ -560,17 +560,18 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _send(self, code: int, body: bytes, ctype: str,
-              cors_origin: str | None = None) -> None:
+              cors_origin: str | None = None) -> bool:
         try:
             self._headers(code, ctype, len(body), cors_origin=cors_origin)
             self.wfile.write(body)
             self.wfile.flush()
+            return True
         except _CLIENT_DISCONNECT:
-            return
+            return False
 
-    def _json(self, code: int, obj) -> None:
-        self._send(code, json.dumps(obj, default=str).encode(),
-                   "application/json")
+    def _json(self, code: int, obj) -> bool:
+        return self._send(code, json.dumps(obj, default=str).encode(),
+                          "application/json")
 
     def _static(self, name: str) -> None:
         if name in ("", "/"):
@@ -1001,6 +1002,7 @@ class _Handler(BaseHTTPRequestHandler):
                  if sid else contextlib.nullcontext())
         after: list = []
         _AFTER_RESPONSE.callbacks = after
+        delivered = False
         try:
             try:
                 with scope:
@@ -1014,18 +1016,19 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             if isinstance(res, tuple) and len(res) == 3 and isinstance(res[1], (bytes, bytearray)):
                 code, raw, ctype = res
-                self._send(code, bytes(raw), str(ctype))
+                delivered = self._send(code, bytes(raw), str(ctype))
                 return
             code, obj = res
-            self._json(code, obj)
+            delivered = self._json(code, obj)
         finally:
             if getattr(_AFTER_RESPONSE, "callbacks", None) is after:
                 _AFTER_RESPONSE.callbacks = None
-            for callback in after:
-                try:
-                    callback()
-                except Exception:
-                    _LOG.exception("after-response callback failed")
+            if delivered:
+                for callback in after:
+                    try:
+                        callback()
+                    except Exception:
+                        _LOG.exception("after-response callback failed")
 
     def _events(self, query) -> None:
         """Server-Sent Events: everything after `since` (or Last-Event-ID).

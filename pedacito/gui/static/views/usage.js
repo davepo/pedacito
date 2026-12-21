@@ -505,9 +505,9 @@ function UsageEvidence(props) {
   const loadedReport = loaded && loaded.sessionId === sessionId ? loaded.report : null;
   const shown = loadedReport || (propReportUsable ? report : null);
   const shownReport = normalizeUsage(shown);
+  const rootReport = propReportUsable ? report : null;
   const rootId = String(props.rootTaskId
-    || (((report || {}).identity || {}).query || {}).root_task_id
-    || (((loadedReport || {}).identity || {}).query || {}).root_task_id
+    || (((rootReport || {}).identity || {}).query || {}).root_task_id
     || '');
   const scopeQuery = rootId
     ? 'scope=tree&tree=' + encodeURIComponent(rootId)
@@ -577,6 +577,7 @@ function UsageEvidence(props) {
       setLoaded(null);
       setLoading(false);
       setError('');
+      if (propReportUsable) return;
       if (sessionId) load(false, { sessionScope: true });
       else setError(tt('unauthorized', 'Not authorized for this session'));
     }

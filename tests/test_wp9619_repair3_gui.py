@@ -106,3 +106,73 @@ def test_shutdown_server_preserves_native_close_ordering(monkeypatch):
 
     gui_server.shutdown_server()
     assert events == ["bus_close", "close_windows", "server_shutdown"]
+
+
+def test_deferred_callbacks_only_run_for_delivered_successful_responses(monkeypatch):
+    from pedacito.config import ConfigError
+
+    events: list[str] = []
+
+    def ok_route(q, body):
+        gui_server.defer_after_response(lambda: events.append("ok"))
+        return 200, {"ok": True}
+
+    def config_fail_route(q, body):
+        gui_server.defer_after_response(lambda: events.append("config_fail"))
+        raise ConfigError("bad config")
+
+    def error_fail_route(q, body):
+        gui_server.defer_after_response(lambda: events.append("error_fail"))
+        raise RuntimeError("boom")
+
+    routes = {
+        "/api/__test_defer_ok": ok_route,
+        "/api/__test_defer_config": config_fail_route,
+        "/api/__test_defer_error": error_fail_route,
+    }
+    for path, handler in routes.items():
+        monkeypatch.setitem(gui_server.POST_ROUTES, path, handler)
+
+    old_server = gui_server._SERVER
+    srv = gui_server.create_server(0)
+    port = srv.server_address[1]
+    serve_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    serve_thread.start()
+
+    def post(path):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+        try:
+            conn.request("POST", path, body=b"{}",
+                         headers={"Content-Type": "application/json"})
+            response = conn.getresponse()
+            body = json.loads(response.read())
+            return response.status, body
+        finally:
+            conn.close()
+
+    try:
+        status, body = post("/api/__test_defer_config")
+        assert status == 400 and body["ok"] is False
+        assert events == []
+
+        status, body = post("/api/__test_defer_error")
+        assert status == 500 and body["ok"] is False
+        assert events == []
+
+        status, body = post("/api/__test_defer_ok")
+        assert status == 200 and body == {"ok": True}
+        assert events == ["ok"]
+
+        # A later error must not inherit or run the previous request's callback,
+        # and a later success runs only its own callback.
+        status, _body = post("/api/__test_defer_config")
+        assert status == 400
+        assert events == ["ok"]
+        status, body = post("/api/__test_defer_ok")
+        assert status == 200 and body == {"ok": True}
+        assert events == ["ok", "ok"]
+    finally:
+        srv.shutdown()
+        serve_thread.join(timeout=5.0)
+        srv.server_close()
+        gui_server._SERVER = old_server
