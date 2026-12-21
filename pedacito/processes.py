@@ -115,6 +115,10 @@ def _write_record(root: Path, rec: dict) -> None:
 # its parent exits, so the OS reparents and reaps it instead.
 _CHILDREN_LOCK = threading.Lock()
 _CHILDREN: dict[int, subprocess.Popen] = {}
+# Exit codes survive `reap_children`/`_forget_child` so a caller that polls a
+# reaped child (the GUI runner) still sees its real exit status instead of
+# mistaking a missing Popen handle for exit 0.
+_EXIT_CODES: dict[int, int] = {}
 _START_LOCK = threading.Lock()
 # WP-9009: a per-root lock serializing the read-modify-write of
 # `.pedacito/procs/*.json` records, so `list_procs` (mark exited + rewrite),
@@ -182,8 +186,33 @@ def _unregister_dev_server(resource_id: str | None) -> None:
 
 
 def _forget_child(pid: int) -> None:
+    pid = int(pid or 0)
     with _CHILDREN_LOCK:
-        _CHILDREN.pop(int(pid or 0), None)
+        _CHILDREN.pop(pid, None)
+
+
+def _remember_exit_code(pid: int, rc: int | None) -> None:
+    pid = int(pid or 0)
+    if pid <= 0 or rc is None:
+        return
+    with _CHILDREN_LOCK:
+        _EXIT_CODES[pid] = int(rc)
+        if len(_EXIT_CODES) > 4096:
+            for old in list(_EXIT_CODES)[:2048]:
+                _EXIT_CODES.pop(old, None)
+
+
+def _cached_exit_code(pid: int) -> int | None:
+    with _CHILDREN_LOCK:
+        return _EXIT_CODES.get(int(pid or 0))
+
+
+def _forget_child_status(pid: int) -> None:
+    """Forget a child handle and any stale cached status for a newly reused pid."""
+    pid = int(pid or 0)
+    with _CHILDREN_LOCK:
+        _CHILDREN.pop(pid, None)
+        _EXIT_CODES.pop(pid, None)
 
 
 def reap_children() -> list[int]:
@@ -191,7 +220,8 @@ def reap_children() -> list[int]:
 
     Reaps defunct ``[bwrap]``/server zombies owned by this process (a zombie
     stays in the process table until its parent waits). Returns the reaped
-    pids. Safe to call from any thread; never raises.
+    pids. Safe to call from any thread; never raises. The child's exit code is
+    retained so registry lookups keep reporting the real status.
     """
     with _CHILDREN_LOCK:
         items = list(_CHILDREN.items())
@@ -201,7 +231,9 @@ def reap_children() -> list[int]:
         if not callable(poll):
             continue
         try:
-            if poll() is not None:
+            rc = poll()
+            if rc is not None:
+                _remember_exit_code(pid, rc)
                 reaped.append(pid)
         except (OSError, ValueError):
             reaped.append(pid)
@@ -254,7 +286,9 @@ def _alive(pid: int) -> bool:
     child = _get_child(pid)
     if child is not None:
         try:
-            if child.poll() is not None:      # reaps the zombie
+            rc = child.poll()
+            if rc is not None:                # reaps the zombie
+                _remember_exit_code(pid, rc)
                 _forget_child(pid)
                 return False
         except (OSError, ValueError):
@@ -357,6 +391,7 @@ def start(root, command, *, name: str = "", cfg=None,
             p = proc.spawn(argv, cwd=root, env=env,
                            stdout=fh, stderr=subprocess.STDOUT,
                            suspended=(os.name == "nt"))
+        _forget_child_status(p.pid)
         with _CHILDREN_LOCK:
             _CHILDREN[p.pid] = p
         # Windows: the child is frozen, so it cannot spawn anything before it
@@ -384,6 +419,7 @@ def start(root, command, *, name: str = "", cfg=None,
             with log.open("ab") as fh:
                 p = proc.spawn(argv, cwd=root, env=env,
                                stdout=fh, stderr=subprocess.STDOUT)
+            _forget_child_status(p.pid)
             with _CHILDREN_LOCK:
                 _CHILDREN[p.pid] = p
             k = _kernel32()
@@ -504,6 +540,9 @@ def list_procs(root) -> list[dict]:
             if rec.get("status") == "running" and not (
                     _pid_matches_born(pid, born) and _alive(pid)):
                 rec["status"] = "exited"
+                cached_rc = _cached_exit_code(pid)
+                if cached_rc is not None:
+                    rec["returncode"] = cached_rc
                 stale = True
                 # The leader exiting is exactly when orphans may still be members:
                 # release the job handle only once the job is provably empty, so a

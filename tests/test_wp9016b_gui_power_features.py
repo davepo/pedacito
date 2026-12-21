@@ -446,3 +446,33 @@ def test_attention_alerts_and_routes_registered():
         assert path in server.GET_ROUTES, path
     for path in ("/api/runner/start", "/api/runner/stop", "/api/review/request-revision", "/api/mcp/recipes/add"):
         assert path in server.POST_ROUTES, path
+
+
+def test_runner_reports_real_nonzero_exit_after_child_reaped(gui, tmp_path):  # noqa: F811
+    """FUNC-8: a reaped child's exit code must survive list/reap polling so the
+    Runner reports the real code (7) instead of OK · exit 0."""
+    from pedacito import processes
+    proj = tmp_path / "proj_runner_exit7"
+    proj.mkdir()
+    _open_proj(gui, proj)
+    cmd = [sys.executable, "-c",
+           "print('ALPHA_CRASH', flush=True); raise SystemExit(7)"]
+    st, start_res = gui.post("/api/runner/start",
+                             {"command": cmd, "timeout": 15})
+    assert st == 202 and start_res["ok"], (st, start_res)
+    rid = start_res["id"]
+    # Force the reaper path deterministically while the job is finishing.
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        processes.list_procs(proj)
+        st, sres = gui.get(f"/api/runner/stream?id={rid}&offset=0")
+        assert st == 200 and sres["ok"]
+        if not sres["running"]:
+            break
+        time.sleep(0.02)
+    assert not sres["running"]
+    assert sres["exit_code"] == 7, sres
+    # The persisted registry record also keeps the real return code.
+    recs = [r for r in processes.list_procs(proj)
+            if str(r.get("name") or "").startswith("runner-")]
+    assert recs and recs[0].get("returncode") == 7, recs
