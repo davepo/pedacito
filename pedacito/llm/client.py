@@ -2630,6 +2630,25 @@ class LLMClient(
                 # (tokens_committed=True) and hard-quota/auth failures fail
                 # fast with zero retries.
                 if getattr(e, "retryable", False):
+                    # A post-accept ambiguous response (SSE headers accepted,
+                    # then dropped before tokens) is never hidden-replayed
+                    # under a durable billing ledger or strict RunBudget:
+                    # the transport already retained its upper-bound liability,
+                    # so retrying would dispatch a duplicate billable POST.
+                    if getattr(e, "post_accept_ambiguous", False) and (
+                        self._billing_ledger() is not None
+                        or (
+                            self._run_budget() is not None
+                            and self._run_budget().strict
+                        )
+                    ):
+                        if headroom_v2:
+                            self.reconcile_reservation(
+                                reason="lost_response",
+                                unbilled=False,
+                                status_code=getattr(e, "status_code", None),
+                            )
+                        raise
                     if drop_waits >= _MAX_RATE_LIMIT_RETRIES:
                         if headroom_v2:
                             self.reconcile_reservation(

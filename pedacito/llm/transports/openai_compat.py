@@ -1077,6 +1077,8 @@ class _OpenAICompatMixin:
                     retryable=(not committed) and not bool(oom),
                     hard_quota=False,
                     tokens_committed=committed,
+                    unbilled=False,
+                    post_accept_ambiguous=True,
                 ) from dropped
             # Partial answer survives: flag it truncated so the existing
             # continuation machinery asks for the rest instead of losing it.
@@ -1348,6 +1350,8 @@ class _OpenAICompatMixin:
                 retryable=(not committed) and not bool(oom),
                 hard_quota=False,
                 tokens_committed=committed,
+                unbilled=False,
+                post_accept_ambiguous=True,
             ) from e
         finally:
             with self._active_response_lock:
