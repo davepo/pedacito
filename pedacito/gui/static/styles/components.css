@@ -633,7 +633,7 @@ body[data-popout="1"] #shellAlerts { display: none !important; }
 #composerBtns > button { flex: none; max-width: 33%; text-overflow: ellipsis;
   white-space: nowrap; overflow: hidden; }
 .composer-tools { display: flex; align-items: center; gap: inherit; flex: 1; min-width: 0;
-  overflow-x: auto; scrollbar-width: thin; }
+  flex-wrap: wrap; row-gap: 6px; overflow: visible; }
 .composer-tools > * { flex: none; white-space: nowrap; }
 @media (max-width: 540px) {
   .tele-label, .tele-bar { display: none; }
