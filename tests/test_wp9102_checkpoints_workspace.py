@@ -444,3 +444,28 @@ def test_validate_target_rejects_non_checkpoint_rel_on_ca_snapshot(tmp_path):
     }
     ok, reason = checkpoint_gc._validate_target(root, good, {}, 0)
     assert ok is True, reason
+
+
+def test_large_text_file_is_snapshotted_and_restored_exactly(tmp_path):
+    """FUNC-3: large text files (e.g. 120001-line fixtures) belong to the
+    baseline; a restore must restore their exact pre-run bytes."""
+    root = tmp_path / "proj"
+    root.mkdir()
+    big = root / "a.txt"
+    baseline = ("x" * 76 + "\n") * 105_000 + "PRE_EXISTING_DIRT_A\n"
+    assert len(baseline) > checkpoints.MAX_TEXT_BYTES
+    big.write_text(baseline, encoding="utf-8")
+    (root / "README.md").write_text("keep\n", encoding="utf-8")
+
+    cp = checkpoints.create_checkpoint(root, "baseline")
+    manifest = json.loads(
+        checkpoints.snapshot_manifest_path(root, cp["id"]).read_text(
+            encoding="utf-8"))
+    assert "a.txt" in manifest["files"]
+    big.write_text(baseline + "STOP_MARKER\n", encoding="utf-8")
+    (root / "README.md").write_text("changed\n", encoding="utf-8")
+
+    result = checkpoints.restore_checkpoint(root, cp["id"])
+    assert "a.txt" in result["restored"]
+    assert big.read_text(encoding="utf-8") == baseline
+    assert (root / "README.md").read_text(encoding="utf-8") == "keep\n"

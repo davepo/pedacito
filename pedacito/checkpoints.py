@@ -886,7 +886,10 @@ def _trackable(path: Path) -> bool:
     binary = _is_binary(path)
     if binary:
         return size <= MAX_BINARY_BYTES
-    return size <= MAX_TEXT_BYTES
+    # Text files are always tracked: a checkpoint must be able to restore
+    # every source/data file a run may touch, regardless of its line count or
+    # byte size (a large dirty text fixture is still restorable baseline).
+    return True
 
 
 def iter_workspace_files(root) -> list[tuple[str, Path]]:
