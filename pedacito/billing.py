@@ -2700,6 +2700,131 @@ def normalize_usage_evidence(
     }
 
 
+def _stream_usage_numbers(usage: Mapping[str, Any]) -> dict[str, int]:
+    """Extract additive usage counts from one streamed usage frame.
+
+    Only valid non-negative counts are published; malformed values are left
+    out so the caller can fall back to the raw final frame and let normal
+    evidence validation reject them.
+    """
+    aliases = {
+        "prompt": ("prompt_tokens", "input_tokens", "promptTokenCount"),
+        "completion": ("completion_tokens", "output_tokens",
+                       "candidatesTokenCount"),
+        "cached": ("cached_tokens", "prompt_cache_hit_tokens",
+                   "cache_read_input_tokens"),
+        "cache_write": ("cache_creation_input_tokens", "cache_write_tokens"),
+        "reasoning": ("reasoning_tokens",),
+        "total": ("total_tokens", "totalTokenCount"),
+    }
+    nested = {
+        "cached": ("prompt_tokens_details", ("cached_tokens",)),
+        "cache_write": ("prompt_tokens_details",
+                        ("cache_creation_tokens", "cache_write_tokens")),
+        "reasoning": ("completion_tokens_details",
+                      ("reasoning_tokens",)),
+    }
+    out: dict[str, int] = {}
+    for name, keys in aliases.items():
+        present, value = usage_component_field(usage, *keys)
+        if present and value is None:
+            return {}
+        values: list[int] = []
+        if value is not None:
+            values.append(value)
+        if name in nested and isinstance(usage, Mapping):
+            nkey, nkeys = nested[name]
+            details = usage.get(nkey)
+            if isinstance(details, Mapping):
+                npresent, nvalue = usage_component_field(dict(details), *nkeys)
+                if npresent and nvalue is None:
+                    return {}
+                if nvalue is not None:
+                    values.append(nvalue)
+        if values:
+            out[name] = max(values)
+    return out
+
+
+def merge_stream_usage_frames(
+    frames: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+) -> tuple[dict[str, Any], str]:
+    """Combine streamed provider usage frames into one settled usage dict.
+
+    Cumulative snapshots (including duplicate final frames) are monotonically
+    non-decreasing and resolve to the last snapshot. Incremental delta frames
+    (where an earlier component decreases, e.g. prompt counted first and
+    completion later) are summed for additive counts; subset detail counts
+    (cached/reasoning/cache-write) are taken once at their max so a repeated
+    detail copy cannot be double-booked. Returns ``(usage, style)`` where style
+    is ``"none"``, ``"cumulative"`` or ``"delta"``.
+    """
+    clean = [dict(f) for f in (frames or ()) if isinstance(f, Mapping) and f]
+    if not clean:
+        return {}, "none"
+    if len(clean) == 1:
+        return clean[0], "cumulative"
+    numbers = [_stream_usage_numbers(f) for f in clean]
+    delta = False
+    prev: dict[str, int] | None = None
+    for nums in numbers:
+        if not nums:
+            # Malformed/unknown frame: keep the raw last frame so normal
+            # validation decides its status.
+            return clean[-1], "cumulative"
+        if prev is not None:
+            for key in ("prompt", "completion"):
+                if (key in prev and key in nums and nums[key] < prev[key]):
+                    delta = True
+                    break
+        if delta:
+            break
+        prev = nums
+    if not delta:
+        return clean[-1], "cumulative"
+    merged: dict[str, Any] = {}
+    prompt_sum = sum(nums.get("prompt", 0) for nums in numbers)
+    completion_sum = sum(nums.get("completion", 0) for nums in numbers)
+    if any("prompt" in nums for nums in numbers):
+        merged["prompt_tokens"] = prompt_sum
+    if any("completion" in nums for nums in numbers):
+        merged["completion_tokens"] = completion_sum
+    # Sum provider totals only when every frame reported one; otherwise omit
+    # to avoid fabricating a conflicting total.
+    if all("total" in nums for nums in numbers):
+        merged["total_tokens"] = sum(nums["total"] for nums in numbers)
+    for name, top_key, nested_key, nested_field, any_nested_fn in (
+        ("cached", "cached_tokens", "prompt_tokens_details",
+         "cached_tokens",
+         lambda f: isinstance(f.get("prompt_tokens_details"), Mapping)),
+        ("cache_write", "cache_write_tokens", "prompt_tokens_details",
+         "cache_write_tokens",
+         lambda f: isinstance(f.get("prompt_tokens_details"), Mapping)),
+        ("reasoning", "reasoning_tokens", "completion_tokens_details",
+         "reasoning_tokens",
+         lambda f: isinstance(f.get("completion_tokens_details"), Mapping)),
+    ):
+        vals = [nums[name] for nums in numbers if name in nums]
+        if not vals:
+            continue
+        value = max(vals)
+        use_nested = any(any_nested_fn(f) for f in clean) or any(
+            nested_key in f for f in clean if isinstance(f, Mapping))
+        # Direct top-level key was used by the provider frames unless only the
+        # nested details container carried the component.
+        direct_present = any(
+            name in nums and not any_nested_fn(f)
+            for nums, f in zip(numbers, clean)
+        )
+        if use_nested:
+            details = merged.setdefault(nested_key, {})
+            if isinstance(details, dict):
+                details[nested_field] = value
+        if direct_present or not use_nested:
+            merged[top_key] = value
+    return merged, "delta"
+
+
 class UsageStreamTracker:
     """Cumulative snapshots vs deltas vs duplicate finals vs provisional.
 

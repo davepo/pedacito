@@ -608,6 +608,7 @@ class _OpenAICompatMixin:
         guard = _StreamLoopGuard()
         reasoning_chars = 0
         usage: dict = {}
+        usage_frames: list[dict] = []
         # WP-9619 F13: stream observation tracking (provisional frames vs
         # duplicate finals vs deltas). Usage frames seen while the stream
         # is running are provisional observations; the collected final
@@ -825,8 +826,10 @@ class _OpenAICompatMixin:
                             _positive_int(usage.get("completion_tokens")):
                         reported_tokens = int(usage["completion_tokens"])
                     # WP-9619 F13: usage frames observed mid-stream are
-                    # provisional until the stream completes.
+                    # provisional until the stream completes. Keep every
+                    # frame so incremental delta usage can be merged once.
                     if isinstance(usage, dict):
+                        usage_frames.append(dict(usage))
                         usage_tracker.observe(dict(usage), provisional=True)
                 if isinstance(obj, dict) and obj.get("timings"):
                     timings = obj["timings"]
@@ -1031,7 +1034,8 @@ class _OpenAICompatMixin:
         # prompt/completion field here. compute_actual_cost treats partial
         # usage as incomplete/estimated (strict ledgers refuse it) using
         # prompt_est/out_tokens_est only for advisory estimates.
-        usage = dict(usage or {})
+        usage, _usage_style = _billing_stream.merge_stream_usage_frames(
+            usage_frames)
         if cancelled:
             self._retain_ambiguous_attempt(reason="cancelled_mid_stream")
             raise RunCancelledError(
@@ -1149,6 +1153,7 @@ class _OpenAICompatMixin:
         pending_reasoning: list[str] = []
         pending_content: list[str] = []
         usage: dict = {}
+        usage_frames: list[dict] = []
         timings: dict | None = None
         reasoning_chars = 0
         counted_chars = 0
@@ -1237,8 +1242,10 @@ class _OpenAICompatMixin:
                             _positive_int(usage.get("completion_tokens")):
                         reported_tokens = int(usage["completion_tokens"])
                     # WP-9619 F13: usage frames observed mid-stream are
-                    # provisional until the stream completes.
+                    # provisional until the stream completes. Keep every
+                    # frame so incremental delta usage can be merged once.
                     if isinstance(usage, dict):
+                        usage_frames.append(dict(usage))
                         usage_tracker.observe(dict(usage), provisional=True)
                 if isinstance(obj, dict) and obj.get("timings"):
                     timings = obj["timings"]
@@ -1380,7 +1387,8 @@ class _OpenAICompatMixin:
         reasoning_items = ([{"type": "reasoning_content", "text": reasoning_text}]
                            if reasoning_text else [])
         self._record_reasoning(text, "openai", reasoning_items, reasoning_text)
-        usage = dict(usage or {})
+        usage, _usage_style = _billing_stream_fb.merge_stream_usage_frames(
+            usage_frames)
         # Preserve provider field presence; missing components stay partial
         # and are estimated only in advisory billing, never labelled exact.
         # WP-9619 F13: the fallback reader confirms its collected usage as a
