@@ -725,3 +725,18 @@ def test_json_parse_recovery_preserves_alternating_roles(tmp_path):
     for call in client.json_calls:
         roles = [m["role"] for m in call]
         assert all(roles[i] != roles[i + 1] for i in range(len(roles) - 1)), roles
+
+
+def test_preflight_unread_file_blocks_edit_before_apply(tmp_path):
+    """A persistent `unread` error for a never-read file must strip the edit
+    blocks before apply so the mutation cannot land."""
+    unread = _edit("other.py", "VALUE = 1", "VALUE = 2")
+    agent = _verify_agent(tmp_path, Scripted(replies=[unread]))
+    reply, findings = agent.preflight("bump value", unread, "")
+    assert parse_edits(reply) == []
+    assert agent._refused_unread == ["other.py"]
+    assert any(f.kind == "unread" and f.severity == "error"
+               for f in findings)
+    results, _out = agent.apply(reply, dry_run=False, task="bump value")
+    assert not results
+    assert (tmp_path / "other.py").read_text(encoding="utf-8") == "VALUE = 1\n"

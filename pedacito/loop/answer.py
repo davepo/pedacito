@@ -2699,6 +2699,30 @@ def preflight(agent, task: str, reply: str, gathered: str = "",
         if not fixed:
             break
         reply = fixed
+    # A persistent whole-file `unread` error means the edit's SEARCH text
+    # cannot have come from a file this run actually read: refuse those edit
+    # blocks before apply_edits instead of warning and writing anyway.
+    unread_errors = [f for f in findings
+                     if getattr(f, "kind", "") == "unread"
+                     and f.severity == "error"
+                     and getattr(f, "file", "")]
+    if unread_errors:
+        refused_unread = sorted({
+            fileio.normalise_rel(str(f.file)) for f in unread_errors
+            if str(f.file or "").strip()})
+        if refused_unread:
+            stripped = _strip_files_from_reply(reply, refused_unread)
+            if stripped != reply:
+                reply = stripped
+                results = agent._apply_once(
+                    _without_generated_asset_blocks(agent, reply),
+                    dry_run=True)
+            agent._refused_unread = list(refused_unread)
+            if verbose:
+                print(f"\n[preflight: refusing {len(refused_unread)} unread "
+                      f"file(s) ({', '.join(refused_unread)}): their edit "
+                      "target was never read; the edit will NOT be written]",
+                      file=sys.stderr)
     # WP-8522 / BUG-009: a test file that STILL has zero real assertions after
     # the (at most one) repair must be hard-rejected before it reaches
     # apply_edits -- never write a 0-assertion stub to disk, and record the
