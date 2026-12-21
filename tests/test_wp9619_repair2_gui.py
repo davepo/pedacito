@@ -454,6 +454,66 @@ async function main() {
     }
   }
 
+  // Hidden/closed telemetry drawer (active=false) must not issue any usage
+  // request or surface an error, including across repeated state-poll renders.
+  context.__resetHooks();
+  resetApi('immediate');
+  nextResponse = { ok: true, report: session };
+  let drawerTree = null;
+  const hiddenProps = {
+    report: null, sessionId: 'ses_g6a_coord', compact: true, active: false,
+  };
+  drawerTree = context.__render(Usage.UsageEvidence, hiddenProps);
+  await flush();
+  drawerTree = context.__render(Usage.UsageEvidence, hiddenProps);
+  if (apiCalls.length !== 0) {
+    throw new Error('hidden drawer auto-loaded usage: ' + JSON.stringify(apiCalls));
+  }
+  if (collectText(drawerTree).join('\n').includes('Not authorized')) {
+    throw new Error('hidden drawer surfaced an unauthorized error');
+  }
+  for (let i = 0; i < 4; i++) drawerTree = context.__render(Usage.UsageEvidence, hiddenProps);
+  await flush();
+  drawerTree = context.__render(Usage.UsageEvidence, hiddenProps);
+  if (apiCalls.length !== 0) {
+    throw new Error('hidden state-poll re-renders issued requests: '
+      + JSON.stringify(apiCalls));
+  }
+
+  // Opening the drawer (active false->true) paints Loading then issues exactly
+  // one session-scope GET and renders the settled summary without Detail/Refresh.
+  const openDrawerProps = {
+    report: null, sessionId: 'ses_g6a_coord', compact: true, active: true,
+  };
+  drawerTree = context.__render(Usage.UsageEvidence, openDrawerProps);
+  if (!collectLines(drawerTree).some((line) => line.includes('Loading…'))
+      || collectText(drawerTree).join('\n').includes('No usage evidence yet')) {
+    throw new Error('opening drawer did not paint honest loading state:\n'
+      + collectText(drawerTree).join('\n'));
+  }
+  await flush();
+  if (apiCalls.length !== 1
+      || apiCalls[0] !== '/api/sessions/ses_g6a_coord/usage?scope=session&refresh=0') {
+    throw new Error('opening drawer request path: ' + JSON.stringify(apiCalls));
+  }
+  drawerTree = context.__render(Usage.UsageEvidence, openDrawerProps);
+  const drawerLines = collectLines(drawerTree);
+  expectLine(drawerLines, 'Usage evidence: wp9619.usage-report.v1 · revision 14'
+    + ' · fresh · scope=session · timezone=UTC');
+  expectLine(drawerLines, 'Known cost: $0.003000 [calculated]');
+  expectLine(drawerLines, 'Headroom: bounded $0.019230 [confirmed]');
+
+  // Reopening the drawer reuses the loaded report (no duplicate request).
+  drawerTree = context.__render(Usage.UsageEvidence, hiddenProps);
+  await flush();
+  drawerTree = context.__render(Usage.UsageEvidence, openDrawerProps);
+  await flush();
+  drawerTree = context.__render(Usage.UsageEvidence, openDrawerProps);
+  if (apiCalls.length !== 1) {
+    throw new Error('reopening drawer duplicated usage request: ' + JSON.stringify(apiCalls));
+  }
+  expectLine(collectLines(drawerTree), 'Known cost: $0.003000 [calculated]');
+
   // Loading state stays honest while the mount request is pending.
   context.__resetHooks();
   resetApi('defer');
@@ -1083,7 +1143,7 @@ def test_plan_and_chat_pass_explicit_scope_without_promoting_session_roots():
     chat = (ROOT / "pedacito/gui/static/views/chat.js").read_text(encoding="utf-8")
     assert "const usageScope = String(usageQuery.scope || '').toLowerCase() === 'tree'" in plan
     assert "const usageRoot = usageScope === 'tree'" in plan
-    assert "scope=${usageScope} rootTaskId=${usageRoot}" in plan
+    assert "scope=${usageScope} rootTaskId=${usageRoot} active=${open} />" in plan
     assert "rootTaskId=${(s.usage_evidence?.identity?.query || {}).root_task_id || ''}" not in plan
     assert "const usageReportScope = String(usageQuery.scope || '').toLowerCase();" in chat
     assert "const usageScope = usageReportScope === 'tree' ? 'tree' : 'session';" in chat

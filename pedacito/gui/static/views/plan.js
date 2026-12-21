@@ -407,7 +407,7 @@ function TelemetryBar({ children }) {
       </div>
       <${UsageEvidence} report=${usageReport} compact=${true}
         sessionId=${s.active_thread_store_id || s.session_id}
-        scope=${usageScope} rootTaskId=${usageRoot} />
+        scope=${usageScope} rootTaskId=${usageRoot} active=${open} />
     </div>`;
   return html`
     <footer id="telemetryBar" class=${open ? 'open' : ''}>

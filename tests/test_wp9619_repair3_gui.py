@@ -112,17 +112,29 @@ def test_deferred_callbacks_only_run_for_delivered_successful_responses(monkeypa
     from pedacito.config import ConfigError
 
     events: list[str] = []
+    ok_event = threading.Event()
+    config_event = threading.Event()
+    error_event = threading.Event()
 
     def ok_route(q, body):
-        gui_server.defer_after_response(lambda: events.append("ok"))
+        def callback():
+            events.append("ok")
+            ok_event.set()
+        gui_server.defer_after_response(callback)
         return 200, {"ok": True}
 
     def config_fail_route(q, body):
-        gui_server.defer_after_response(lambda: events.append("config_fail"))
+        def callback():
+            events.append("config_fail")
+            config_event.set()
+        gui_server.defer_after_response(callback)
         raise ConfigError("bad config")
 
     def error_fail_route(q, body):
-        gui_server.defer_after_response(lambda: events.append("error_fail"))
+        def callback():
+            events.append("error_fail")
+            error_event.set()
+        gui_server.defer_after_response(callback)
         raise RuntimeError("boom")
 
     routes = {
@@ -153,23 +165,29 @@ def test_deferred_callbacks_only_run_for_delivered_successful_responses(monkeypa
     try:
         status, body = post("/api/__test_defer_config")
         assert status == 400 and body["ok"] is False
+        assert not config_event.wait(0.2)
         assert events == []
 
         status, body = post("/api/__test_defer_error")
         assert status == 500 and body["ok"] is False
+        assert not error_event.wait(0.2)
         assert events == []
 
         status, body = post("/api/__test_defer_ok")
         assert status == 200 and body == {"ok": True}
+        assert ok_event.wait(5.0), "successful response callback did not run"
         assert events == ["ok"]
 
         # A later error must not inherit or run the previous request's callback,
         # and a later success runs only its own callback.
+        ok_event.clear()
         status, _body = post("/api/__test_defer_config")
         assert status == 400
+        assert not config_event.wait(0.2)
         assert events == ["ok"]
         status, body = post("/api/__test_defer_ok")
         assert status == 200 and body == {"ok": True}
+        assert ok_event.wait(5.0), "second successful response callback did not run"
         assert events == ["ok", "ok"]
     finally:
         srv.shutdown()

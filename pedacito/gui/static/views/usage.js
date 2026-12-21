@@ -467,6 +467,7 @@ function resolveScope(propScope, propRootId, reportUsable, report) {
 
 function UsageEvidence(props) {
   const sessionId = String(props.sessionId || '');
+  const active = props.active !== false;
   const report = normalizeUsage(props.report);
   const reportQuery = (((report || {}).identity || {}).query) || {};
   const rawReportScope = String(reportQuery.scope || '').trim().toLowerCase();
@@ -504,13 +505,14 @@ function UsageEvidence(props) {
   const scopeChanged = lifecycle.scopeQuery !== undefined
     && lifecycle.scopeQuery !== scopeQuery;
   lifecycle.scopeQuery = scopeQuery;
-  const willAutoLoad = !propReportUsable && !!sessionId;
+  const willAutoLoad = active && !propReportUsable && !!sessionId;
 
   const [requestState] = useState(() => ({
     seq: 0,
     epoch: 0,
     inFlightKey: '',
     inFlightPromise: null,
+    loadedKey: '',
     currentSessionId: sessionId,
   }));
   if (sessionChanged || scopeChanged) {
@@ -518,6 +520,7 @@ function UsageEvidence(props) {
     requestState.seq += 1;
     requestState.inFlightKey = '';
     requestState.inFlightPromise = null;
+    requestState.loadedKey = '';
   }
   requestState.currentSessionId = sessionId;
 
@@ -544,9 +547,11 @@ function UsageEvidence(props) {
     && loadingState.epoch === requestState.epoch);
   const errorMessage = errorState && errorState.sessionId === sessionId
     && errorState.epoch === requestState.epoch ? errorState.message : '';
-  const pendingSwitchLoad = (sessionChanged || scopeChanged)
+  const pendingSwitchLoad = active && (sessionChanged || scopeChanged)
     && !propReportUsable && !!sessionId;
-  const busy = loading || pendingSwitchLoad;
+  const pendingAutoLoad = active && !propReportUsable && !!sessionId
+    && !loadedReport && !loading && !errorMessage;
+  const busy = loading || pendingSwitchLoad || pendingAutoLoad;
 
   const setUnauthorized = () => {
     setErrorState({
@@ -582,6 +587,7 @@ function UsageEvidence(props) {
         if (!j || !j.ok || !j.report) {
           throw new Error((j && j.detail) || tt('error', 'Usage evidence unavailable'));
         }
+        requestState.loadedKey = reqSession + '|' + reqQuery + '|' + reqEpoch;
         setLoaded({ sessionId: reqSession, epoch: reqEpoch, report: j.report });
         return j.report;
       }).catch((e) => {
@@ -616,20 +622,15 @@ function UsageEvidence(props) {
       || effectState.scopeQuery !== scopeQuery);
     effectState.sessionId = sessionId;
     effectState.scopeQuery = scopeQuery;
-    if (first || changed) {
-      if (changed) {
-        requestState.epoch += 1;
-        requestState.seq += 1;
-        requestState.inFlightKey = '';
-        requestState.inFlightPromise = null;
-        setLoaded(null);
-        setLoadingState(null);
-        setErrorState(null);
-      }
-      if (!propReportUsable) {
-        if (sessionId) load(false);
-        else setUnauthorized();
-      }
+    if (changed) {
+      requestState.epoch += 1;
+      requestState.seq += 1;
+      requestState.inFlightKey = '';
+      requestState.inFlightPromise = null;
+      requestState.loadedKey = '';
+      setLoaded(null);
+      setLoadingState(null);
+      setErrorState(null);
     }
     return () => {
       requestState.epoch += 1;
@@ -640,6 +641,18 @@ function UsageEvidence(props) {
       }
     };
   }, [sessionId, scopeQuery]);
+
+  useEffect(() => {
+    if (!active || propReportUsable) return;
+    if (!sessionId) {
+      setUnauthorized();
+      return;
+    }
+    const autoKey = sessionId + '|' + scopeQuery + '|' + requestState.epoch;
+    if (requestState.loadedKey === autoKey) return;
+    if (requestState.inFlightKey === sessionId + '|' + scopeQuery + '|0') return;
+    load(false);
+  }, [active, sessionId, scopeQuery, propReportUsable]);
 
   const toggle = () => {
     const next = !open;
