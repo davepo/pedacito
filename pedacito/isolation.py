@@ -2499,6 +2499,9 @@ def begin_isolated_cli(argv=None, *, env=None,
         _CLI_CLEANED = False
         atexit.register(finish_cli_isolation)
         return existing
+    env_instance = str(env_map.get(instances.ENV_INSTANCE) or "")
+    if env_instance:
+        instances.validate_instance_name(env_instance)
     if instance_name:
         instances.validate_instance_name(instance_name)
         # Unknown names never silently fall back or get invented in isolated

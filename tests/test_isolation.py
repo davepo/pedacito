@@ -874,3 +874,28 @@ def test_cli_protect_config_owner_upgrade_persists_and_is_owner_only(tmp_path):
     if os.name != "nt":
         assert stat.S_IMODE(cfgdir.stat().st_mode) == 0o700
         assert stat.S_IMODE(cfg.stat().st_mode) == 0o600
+
+
+def test_cli_isolated_refuses_invalid_instance_name_before_setup(tmp_path):
+    """`PEDACITO_INSTANCE` must be validated before isolated setup/inference;
+    an invalid name is refused with exit 2 and creates no private instance."""
+    scratch = tmp_path / "tmp"
+    scratch.mkdir()
+    env = _clean_env({
+        "HOME": str(tmp_path / "home"),
+        "XDG_CONFIG_HOME": str(tmp_path / "home" / ".config"),
+        "TMPDIR": str(scratch),
+        "TMP": str(scratch),
+        "TEMP": str(scratch),
+        "PEDACITO_INSTANCE": "Bad Name",
+    })
+    for argv in (["--isolated", "--version"],
+                 ["--isolated", "instance", "status", "--json"]):
+        done = subprocess.run(
+            [sys.executable, "-m", "pedacito", *argv],
+            env=env, cwd=str(REPO_ROOT), capture_output=True, text=True,
+            encoding="utf-8", timeout=20)
+        assert done.returncode == 2, (argv, done.returncode, done.stderr)
+        assert "invalid instance name" in done.stderr
+        assert done.stdout == ""
+    assert list(scratch.iterdir()) == []

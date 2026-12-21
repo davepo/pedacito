@@ -1163,6 +1163,10 @@ def _dispatch_main(argv=None) -> int:
     try:
         raw_argv, explicit_instance = _instances_mod.extract_instance_flag(
             raw_argv)
+        env_instance = str(os.environ.get(
+            _instances_mod.ENV_INSTANCE, "") or "")
+        if env_instance:
+            _instances_mod.validate_instance_name(env_instance)
         raw_argv, isolated, protect_config = (
             _isolation.extract_isolation_flags(raw_argv))
         env_iso = env_iso_flag(_isolation.ENV_ISOLATED)
