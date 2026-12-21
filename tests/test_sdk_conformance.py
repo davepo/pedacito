@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -268,3 +269,63 @@ def test_external_js_sdk_exposes_the_same_surface():
     assert (js_root / "README.md").is_file()
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
     assert fixture["protocol_version"] == "0.5.2"
+
+
+def test_sync_client_reports_fresh_pid_after_worker_crash(tmp_path):
+    """R09 TRAN-8: after the worker dies, the next request recovers on a new
+    process and `status()` reports that real fresh pid (not None)."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _Models(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+
+        def do_GET(self):
+            body = json.dumps({"object": "list",
+                               "data": [{"id": "fake-model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            body = json.dumps({
+                "choices": [{"message": {"content": "ok"}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Models)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    port = httpd.server_address[1]
+    client = None
+    try:
+        argv = [sys.executable, "-m", "pedacito", "rpc", str(tmp_path),
+                "--url", f"http://127.0.0.1:{port}/v1",
+                "--model", "fake-model"]
+        env = dict(os.environ)
+        env["PYTHONPATH"] = os.pathsep.join(
+            p for p in (str(ROOT), env.get("PYTHONPATH", "")) if p)
+        client = PedacitoClient(tmp_path, argv=argv, timeout_s=20.0,
+                                env=env)
+        client.start()
+        pid1 = client.status()["pid"]
+        assert pid1 == client._proc.pid
+        client._proc.kill()
+        client._proc.wait(timeout=5)
+        pid2 = client.status()["pid"]
+        assert isinstance(pid2, int) and pid2 != pid1
+        assert pid2 == client._proc.pid
+    finally:
+        if client is not None:
+            client.close()
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=2.0)

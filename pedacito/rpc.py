@@ -487,11 +487,12 @@ _METHOD_DOCS: dict[str, dict] = {
         "params": {"profile": "string (required)", "kind": "main|scout"},
         "result": "profile, kind",
     },
-    "status": {"params": {}, "result": "profile, model, tier, scout, steps, "
-                                       "writes, index, session, cache_hit, "
-                                       "context_utilization_pct, budget_mode, "
-                                       "max_cost, busy, protocol_version, "
-                                       "capabilities, instance"},
+    "status": {"params": {}, "result": "pid, profile, model, tier, scout, "
+                                       "steps, writes, index, session, "
+                                       "cache_hit, context_utilization_pct, "
+                                       "budget_mode, max_cost, busy, "
+                                       "protocol_version, capabilities, "
+                                       "instance"},
     "usage": {
         "params": {"scope": "session|tree|project|campaign|day",
                    "session_id": "string (authorized session only)",

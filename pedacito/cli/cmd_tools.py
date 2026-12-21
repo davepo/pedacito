@@ -2951,6 +2951,7 @@ def _cmd_rpc(args, cfg, client, idx, root, locals_ref, run, save_checkpoint,
         s = c.stats or {}
         roles = dict(cur.roles or {})
         out = {
+            "pid": os.getpid(),
             "profile": cur.active_profile or "(none)",
             "model": cur.model,
             "tier": cur.active_tier,
