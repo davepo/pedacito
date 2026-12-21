@@ -583,7 +583,6 @@ def _cli_task_context_preflight(args, cfg, client, task: str) -> tuple[bool, boo
     spending a summary POST first.
     """
     from ..loop.answer import preflight_context_budget
-    from ..llm import LLMError
 
     text = str(task or "").strip()
     if not text:

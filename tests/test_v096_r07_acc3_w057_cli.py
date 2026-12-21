@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import subprocess
 import sys
-from pathlib import Path
 
 from tests._v096_r07_helpers import (  # noqa: E402
     _env,
