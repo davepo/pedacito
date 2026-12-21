@@ -2100,11 +2100,12 @@ class SessionStore(SQLiteStore):
             return text
         from . import safety, security
         try:
-            return security.redact_secrets_in_text(safety.redact(text))
+            return safety.redact_private_paths(
+                security.redact_secrets_in_text(safety.redact(text)))
         except (ImportError, OSError, ValueError, TypeError, RuntimeError) as exc:
             logger.debug("Full session-store redaction failed: %s", exc)
             try:
-                return safety.redact(text)
+                return safety.redact_private_paths(safety.redact(text))
             except (OSError, ValueError, TypeError, RuntimeError) as fallback_exc:
                 logger.debug("Fallback session-store redaction failed: %s", fallback_exc)
                 return text

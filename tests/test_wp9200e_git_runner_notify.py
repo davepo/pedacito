@@ -525,7 +525,9 @@ def test_notification_privacy_default_and_explicit_opt_in(
         project="secret_client_project")
     notify.dispatch(opt_in, note2, gui_sink=seen.append)
     detailed = seen[-1]
-    assert detailed["project"] == "secret_client_project"
+    assert detailed["project"] == ""
     assert detailed["session_id"] == "sess-secret-1234"
-    assert "/tmp/private-app/secret_client_project/app.py" in detailed["body"]
+    assert "Finished editing" in detailed["body"]
+    assert "/tmp/private-app/secret_client_project/app.py" not in detailed["body"]
+    assert "secret_client_project" not in json.dumps(detailed)
     assert CANARY not in json.dumps(detailed)

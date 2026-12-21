@@ -114,7 +114,19 @@ def _clean(text: Any, limit: int) -> str:
     out = _CONTROL.sub(" ", str(text or ""))
     out = safety.redact(out)
     out = security.redact_secrets_in_text(out)
+    # Safety net for short canary-shaped tokens and private filesystem paths
+    # that the general secret scrubbers intentionally do not match.
+    out = _SECRETISH_RE.sub("[REDACTED]", out)
+    out = safety.redact_private_paths(out)
     return " ".join(out.split())[:limit]
+
+
+def _strip_project(text: str, project: str) -> str:
+    """Remove the private project name from notification text."""
+    name = str(project or "").strip()
+    if not name:
+        return text
+    return re.sub(re.escape(name), "[project]", text, flags=re.IGNORECASE)
 
 
 def notifications_detailed(cfg: Any) -> bool:
@@ -160,19 +172,19 @@ def _looks_private(raw: str, cleaned: str, project: str = "") -> bool:
 
 
 def _safe_title(note: Notification, detailed: bool) -> str:
-    cleaned = _clean(note.title, _MAX_TITLE)
+    cleaned = _strip_project(_clean(note.title, _MAX_TITLE), note.project)
     if detailed:
         return cleaned
     fallback = _generic_title(note.event)
     if not cleaned:
         return fallback
-    if _looks_private(str(note.title or ""), cleaned):
+    if _looks_private(str(note.title or ""), cleaned, note.project):
         return fallback
     return cleaned
 
 
 def _safe_body(note: Notification, detailed: bool) -> str:
-    cleaned = _clean(note.body, _MAX_BODY)
+    cleaned = _strip_project(_clean(note.body, _MAX_BODY), note.project)
     if detailed:
         return cleaned
     if not cleaned:
@@ -188,7 +200,8 @@ def _payload(note: Notification, *, detailed: bool = False) -> dict[str, Any]:
         "title": _safe_title(note, detailed),
         "body": _safe_body(note, detailed),
         "session_id": _clean(note.session_id, 80) if detailed else "",
-        "project": _clean(note.project, 120) if detailed else "",
+        # The project name is private even in detailed mode.
+        "project": "",
         "cost_usd": round(float(note.cost_usd or 0.0), 6),
         "timestamp": float(note.timestamp or 0.0),
     }

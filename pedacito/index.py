@@ -2342,7 +2342,8 @@ def _entry(value) -> tuple[str, str]:
 
 def _put(cache: dict, key: str, text: str, model: str) -> None:
     """Write one cache entry, recording which model produced the summary."""
-    cache[key] = {"text": text, "model": model}
+    from . import safety
+    cache[key] = {"text": safety.scrub(str(text or "")), "model": model}
 
 
 def cache_models(cache: dict) -> dict[str, int]:

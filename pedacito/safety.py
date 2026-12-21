@@ -177,22 +177,59 @@ def has_secret(text: str) -> bool:
     return bool(text) and redact(text) != text
 
 
+# Private filesystem paths: home/relative~/Windows/UNC/file:// forms plus
+# absolute POSIX paths that are not well-known system locations. The
+# lookbehind excludes URL paths and path fragments immediately after a
+# `<HOME>`/`<PROJECT>` placeholder.
+_PRIVATE_PATH_RE = re.compile(
+    r"""(?ix)
+    (?:
+        file://[^\s"'<>]+
+      | (?<![\w:/<>])~[/\\][^\s"'<>]*
+      | (?<![A-Za-z0-9_<>])[A-Za-z]:[\\/][^\s"'<>]*
+      | (?<![\w:/<>])\\\\[A-Za-z0-9._$-]+\\[^\s"'<>]*
+      | (?<![\w:/<>])/(?!(?:usr|bin|sbin|lib|lib32|lib64|etc|dev|proc|sys|opt)(?:/|$))
+            (?:[A-Za-z0-9._~-]+)/(?:[^\s"'<>]*)
+      | \$(?:HOME|\{HOME\})/[^\s"'<>]*
+      | %USERPROFILE%[\\/][^\s"'<>]*
+    )
+    """)
+
+
+def redact_private_paths(text: str, replacement: str = _REDACTED) -> str:
+    """Mask private filesystem paths in `text` with `replacement`."""
+    if not text:
+        return text
+    return _PRIVATE_PATH_RE.sub(replacement, str(text))
+
+
+def redact_private_paths_counted(text: str,
+                                 replacement: str = _REDACTED
+                                 ) -> tuple[str, int]:
+    """`(masked_text, count)` for private filesystem paths in `text`."""
+    if not text:
+        return text, 0
+    return _PRIVATE_PATH_RE.subn(replacement, str(text))
+
+
 def scrub(text, *, root=None, redact_acknowledged: bool = False) -> str:
-    """The canonical union secret scrubber (WP-8101).
+    """The canonical union scrubber (WP-8101).
 
     Runs `redact` (provider-shaped tokens, private keys and high-entropy
-    assignments) and then `security.redact_secrets_in_text` (the audit
-    scanner's own rules: PyPI, GitHub, AWS, Google, Slack, GitLab and Hugging
-    Face tokens, JWT, PEM keys). Use this wherever text may persist or be shown
-    to the model; it covers the union of both scanners in one pass.
+    assignments), `security.redact_secrets_in_text` (the audit scanner's own
+    rules: PyPI, GitHub, AWS, Google, Slack, GitLab and Hugging Face tokens,
+    JWT, PEM keys), and masks private absolute/home filesystem paths. Use this
+    wherever text may persist or be shown to the model; it covers the union of
+    both scanners in one pass.
 
     `root`/`redact_acknowledged` pass through to `redact_secrets_in_text` so a
     caller that consults the acknowledgment store can still honour it.
     """
     from . import security
-    return security.redact_secrets_in_text(
+    out = security.redact_secrets_in_text(
         redact(str(text or "")), root=root,
         redact_acknowledged=redact_acknowledged)
+    return redact_private_paths(out)
 
 
 # --------------------------------------------------------------------------

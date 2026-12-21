@@ -37,12 +37,16 @@ class ExportError(Exception):
     """A refused or impossible export; the message is safe to show."""
 
 
-def scrub(text: str, stats: dict | None = None) -> str:
-    """`text` with secret-looking values masked. `stats`, when given, collects
-    `redacted` (a pattern changed the text) and `masked` (a scanner finding)."""
+def scrub(text: str, stats: dict | None = None, *,
+          redact_paths: bool = True) -> str:
+    """`text` with secret-looking values (and private paths) masked. `stats`,
+    when given, collects `redacted` (a pattern changed the text) and `masked`
+    (a scanner finding)."""
     if not text:
         return text or ""
     out = safety.redact(text)
+    if redact_paths:
+        out = safety.redact_private_paths(out)
     if stats is not None and out != text:
         stats["redacted"] = stats.get("redacted", 0) + 1
     for _ in range(_MAX_PASSES):
