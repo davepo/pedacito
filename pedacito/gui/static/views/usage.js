@@ -174,7 +174,7 @@ function headroomText(report) {
   if (Number(headroom.amount_micro_usd) === 0 && headroom.guarantee) {
     return status + ' ' + moneyMicro(0) + ' [' + evidenceLabel('confirmed_zero') + ']';
   }
-  const label = headroom.guarantee ? evidenceLabel('calculated') : evidenceLabel('provisional');
+  const label = headroom.guarantee ? evidenceLabel('confirmed') : evidenceLabel('provisional');
   return status + ' ' + moneyMicro(headroom.amount_micro_usd) + ' [' + label + ']';
 }
 
@@ -422,40 +422,170 @@ function downloadText(filename, content, format) {
   setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
+function hasUsageSummary(report) {
+  return !!(report && typeof report === 'object'
+    && report.summary && typeof report.summary === 'object');
+}
+
+// Minimal Preact-compatible effect hook built on the vendored useState (the
+// production module keeps the existing vendor import line).  It runs pending
+// effects after render via microtask, replaces a pending effect when
+// dependencies change, and cleans up the previous effect before re-running.
+function useUsageEffect(effect, deps) {
+  const [slot] = useState(() => ({
+    deps: null,
+    effect: null,
+    pending: false,
+    scheduled: false,
+    cleanup: null,
+  }));
+  slot.effect = effect;
+  const list = Array.isArray(deps) ? deps : null;
+  const changed = !slot.deps || !list || slot.deps.length !== list.length
+    || list.some((item, index) => !Object.is(item, slot.deps[index]));
+  if (!changed) return;
+  slot.deps = list ? list.slice() : null;
+  slot.pending = true;
+  if (slot.scheduled) return;
+  slot.scheduled = true;
+  Promise.resolve().then(() => {
+    slot.scheduled = false;
+    if (!slot.pending) return;
+    slot.pending = false;
+    if (slot.cleanup) {
+      const cleanup = slot.cleanup;
+      slot.cleanup = null;
+      try { cleanup(); } catch (e) { /* ignore stale cleanup */ }
+    }
+    let out = null;
+    try { out = slot.effect && slot.effect(); } catch (e) { out = null; }
+    slot.cleanup = typeof out === 'function' ? out : null;
+  });
+}
+
 function UsageEvidence(props) {
-  const report = normalizeUsage(props.report);
   const sessionId = String(props.sessionId || '');
-  const rootId = String(props.rootTaskId || (((report || {}).identity || {}).query || {}).root_task_id || '');
+  const report = normalizeUsage(props.report);
+  const [open, setOpen] = useState(false);
+  const [lifecycle] = useState(() => ({
+    sessionId,
+    propReport: props.report,
+    propSessionId: sessionId,
+    effectSession: undefined,
+  }));
+  const sessionChanged = lifecycle.sessionId !== sessionId;
+  if (sessionChanged) {
+    lifecycle.sessionId = sessionId;
+    if (lifecycle.propReport !== props.report) {
+      lifecycle.propReport = props.report;
+      lifecycle.propSessionId = sessionId;
+    } else {
+      lifecycle.propSessionId = '';
+    }
+  } else if (lifecycle.propReport !== props.report) {
+    lifecycle.propReport = props.report;
+    lifecycle.propSessionId = sessionId;
+  }
+  const propReportUsable = hasUsageSummary(report)
+    && lifecycle.propSessionId === sessionId;
+  const [loaded, setLoaded] = useState(() => (
+    report && (report.detail || {}).attempts
+      ? { sessionId, report }
+      : null
+  ));
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const [requestState] = useState(() => ({
+    seq: 0,
+    inFlightKey: '',
+    inFlightPromise: null,
+    currentSessionId: sessionId,
+  }));
+  requestState.currentSessionId = sessionId;
+  const loadedReport = loaded && loaded.sessionId === sessionId ? loaded.report : null;
+  const shown = loadedReport || (propReportUsable ? report : null);
+  const shownReport = normalizeUsage(shown);
+  const rootId = String(props.rootTaskId
+    || (((report || {}).identity || {}).query || {}).root_task_id
+    || (((loadedReport || {}).identity || {}).query || {}).root_task_id
+    || '');
   const scopeQuery = rootId
     ? 'scope=tree&tree=' + encodeURIComponent(rootId)
     : 'scope=session';
-  const [open, setOpen] = useState(false);
-  const [detail, setDetail] = useState(report && (report.detail || {}).attempts ? report : null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
 
-  const load = (refresh) => {
-    if (!sessionId) {
+  const load = (refresh, options) => {
+    const opts = options || {};
+    const reqSession = sessionId;
+    if (!reqSession) {
       setError(tt('unauthorized', 'Not authorized for this session'));
       return Promise.resolve(null);
     }
+    const query = opts.sessionScope ? 'scope=session' : scopeQuery;
+    const refreshFlag = refresh ? '1' : '0';
+    const key = reqSession + '|' + query + '|' + refreshFlag;
+    if (!refresh && requestState.inFlightKey === key
+        && requestState.inFlightPromise) {
+      return requestState.inFlightPromise;
+    }
+    const seq = ++requestState.seq;
+    requestState.inFlightKey = key;
     setLoading(true);
     setError('');
-    return PDC.api('/api/sessions/' + encodeURIComponent(sessionId)
-      + '/usage?' + scopeQuery + '&refresh=' + (refresh ? '1' : '0')).then((j) => {
-        if (!j || !j.ok || !j.report) throw new Error((j && j.detail) || tt('error', 'Usage evidence unavailable'));
-        setDetail(j.report);
+    const promise = PDC.api('/api/sessions/' + encodeURIComponent(reqSession)
+      + '/usage?' + query + '&refresh=' + refreshFlag).then((j) => {
+        if (requestState.currentSessionId !== reqSession
+            || seq !== requestState.seq) return null;
+        if (!j || !j.ok || !j.report) {
+          throw new Error((j && j.detail) || tt('error', 'Usage evidence unavailable'));
+        }
+        setLoaded({ sessionId: reqSession, report: j.report });
         return j.report;
       }).catch((e) => {
+        if (requestState.currentSessionId !== reqSession
+            || seq !== requestState.seq) return null;
         setError(String(e && e.message || e));
         return null;
-      }).finally(() => setLoading(false));
+      }).finally(() => {
+        if (requestState.inFlightKey === key) {
+          requestState.inFlightKey = '';
+          requestState.inFlightPromise = null;
+        }
+        if (requestState.currentSessionId === reqSession
+            && seq === requestState.seq) {
+          setLoading(false);
+        }
+      });
+    requestState.inFlightPromise = promise;
+    return promise;
   };
+
+  useUsageEffect(() => {
+    const first = lifecycle.effectSession === undefined;
+    if (first) {
+      lifecycle.effectSession = sessionId;
+      if (!propReportUsable && requestState.seq === 0) {
+        if (sessionId) load(false, { sessionScope: true });
+        else setError(tt('unauthorized', 'Not authorized for this session'));
+      }
+      return;
+    }
+    if (lifecycle.effectSession !== sessionId) {
+      lifecycle.effectSession = sessionId;
+      requestState.seq += 1;
+      requestState.inFlightKey = '';
+      requestState.inFlightPromise = null;
+      setLoaded(null);
+      setLoading(false);
+      setError('');
+      if (sessionId) load(false, { sessionScope: true });
+      else setError(tt('unauthorized', 'Not authorized for this session'));
+    }
+  }, [sessionId]);
 
   const toggle = () => {
     const next = !open;
     setOpen(next);
-    if (next && !detail && !loading) load(false);
+    if (next && !loadedReport && !loading) load(false);
   };
   const exportReport = (format) => {
     if (!sessionId) {
@@ -472,11 +602,13 @@ function UsageEvidence(props) {
       }).catch((e) => setError(String(e && e.message || e)));
   };
 
-  const shown = detail || report;
-  const shownReport = normalizeUsage(shown);
+  const summaryText = (!hasUsageSummary(shownReport) && loading)
+    ? [PDC.t('common.loading', null, 'Loading…')]
+    : summaryLines(shownReport);
+  const detailReady = !!(shownReport && (shownReport.detail || {}).attempts);
   return html`<section class=${'usage-evidence' + (props.compact ? ' compact' : '')}
     aria-label=${tt('title', 'Usage evidence')} data-contract=${(shownReport || {}).contract || 'unknown'}>
-    <div class="usage-summary">${summaryLines(shownReport).map((line, i) => html`
+    <div class="usage-summary">${summaryText.map((line, i) => html`
       <div key=${i} class=${line.startsWith('warning:') ? 'usage-warning' : 'usage-line'}
         role=${line.startsWith('warning:') ? 'status' : null}>${line}</div>`)}</div>
     <div class="usage-actions" role="group" aria-label=${tt('detail', 'Detail')}>
@@ -494,7 +626,7 @@ function UsageEvidence(props) {
     ${loading ? html`<div class="usage-loading" role="status">${PDC.t('common.loading', null, 'Loading…')}</div>` : null}
     ${open ? html`<div id=${'usage-detail-' + (sessionId || 'campaign')}
       class="usage-detail" tabIndex="0" role="region" aria-label=${tt('detail', 'Detail')}>
-      ${detail ? detailLines(shown).map((line, i) => html`<div key=${i} class="usage-line">${line}</div>`)
+      ${detailReady ? detailLines(shown).map((line, i) => html`<div key=${i} class="usage-line">${line}</div>`)
         : (!loading && !error ? html`<div class="usage-line">${tt('empty', 'No usage evidence yet')}</div>` : null)}
     </div>` : null}
   </section>`;

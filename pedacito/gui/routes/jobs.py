@@ -1510,8 +1510,13 @@ def _term_clear(q, body):
 
 @post("/api/shutdown")
 def _shutdown(q, body):
-    threading.Thread(target=shutdown_server, daemon=True,
-                     name="pedacito-gui-shutdown").start()
+    from pedacito.gui import server as _server_mod
+
+    def _begin_shutdown():
+        threading.Thread(target=_server_mod.shutdown_server, daemon=True,
+                         name="pedacito-gui-shutdown").start()
+
+    _server_mod.defer_after_response(_begin_shutdown)
     return 200, {"ok": True}
 
 

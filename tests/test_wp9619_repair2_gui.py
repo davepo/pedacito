@@ -138,6 +138,8 @@ const fs = require('fs');
 const vm = require('vm');
 const apiCalls = [];
 let nextResponse = null;
+let responseMode = 'immediate';
+let deferredResolve = null;
 const context = {
   console,
   PDC: {
@@ -146,6 +148,9 @@ const context = {
     h: (tag, props, ...children) => ({ tag, props, children }),
     api: (path) => {
       apiCalls.push(path);
+      if (responseMode === 'defer') {
+        return new Promise((resolve) => { deferredResolve = resolve; });
+      }
       return Promise.resolve(nextResponse || { ok: false, detail: 'unexpected' });
     },
   },
@@ -156,6 +161,65 @@ vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), context);
 const Usage = context.Usage;
 const populated = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
 const stale = JSON.parse(fs.readFileSync(process.argv[4], 'utf8'));
+
+function clone(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+function sessionFixture() {
+  const report = clone(populated);
+  report.identity.ledger_revision = 14;
+  report.identity.freshness = 'fresh';
+  report.identity.query = { scope: 'session', root_task_id: 'camp_g6a_nested' };
+  report.coverage = {
+    dispatched_attempts: 1, complete: 1, partial: 0, missing: 0,
+    pre_dispatch_refusals_excluded: 0,
+  };
+  report.summary.context = {
+    occupancy_tokens: 2048, occupancy_evidence: 'confirmed',
+  };
+  report.summary.cumulative = {
+    prompt_tokens: 1000, completion_tokens: 200, cached_tokens: 400,
+    cache_write_tokens: 0, evidence: 'confirmed',
+  };
+  report.summary.known_cost = {
+    amount_micro_usd: 3000, settled_attempts: 1,
+    source: 'calculated_from_reported_usage',
+  };
+  report.summary.pending_maximum_liability = { amount_micro_usd: 0 };
+  report.summary.missing_receipts = 0;
+  report.summary.provisional = { partial_usage_attempts: 0 };
+  report.summary.flat_rate_quota = { calls: 0, tokens: 0 };
+  report.summary.local_usage = { calls: 0, seconds: 0 };
+  report.summary.protected_allocations = {};
+  report.headroom = {
+    status: 'bounded', amount_micro_usd: 19230, enforcement: 'strict',
+    guarantee: true, protected_allocations: {},
+  };
+  report.statement_comparison = null;
+  report.warnings = [
+    'missing receipts: headroom is net of retained maximum liability '
+    + 'but final amounts may still rise',
+  ];
+  return report;
+}
+
+function sessionBReport() {
+  const report = sessionFixture();
+  report.identity.ledger_revision = 22;
+  report.summary.known_cost.amount_micro_usd = 4000;
+  report.summary.cumulative = {
+    prompt_tokens: 2000, completion_tokens: 100, cached_tokens: 0,
+    cache_write_tokens: 0, evidence: 'confirmed',
+  };
+  const attempt = report.detail.attempts[0];
+  attempt.entry_id = 'ent_session_b';
+  attempt.attempt_id = 'att_session_b';
+  attempt.session_id = 'ses_B';
+  attempt.tokens = { prompt: 2000, completion: 100 };
+  attempt.cost.actual_micro_usd = 4000;
+  return report;
+}
 
 function collectLines(tree) {
   const lines = [];
@@ -207,6 +271,13 @@ function expectLine(lines, needle) {
   }
 }
 
+function rejectLine(lines, needle) {
+  if (lines.some((line) => line.includes(needle))) {
+    throw new Error('unexpected text ' + JSON.stringify(needle)
+      + ' in:\n' + lines.join('\n'));
+  }
+}
+
 async function flush() {
   await new Promise((resolve) => setTimeout(resolve, 0));
   await Promise.resolve();
@@ -230,10 +301,50 @@ function assertLoaded(lines, tree) {
 }
 
 async function main() {
-  // Initial null report: toggle (Detail) triggers the unrefreshed load path.
+  // Headroom label parity with CLI/TUI for the session fixture.
+  const session = sessionFixture();
+  let sessionLines = Usage.summaryLines(session);
+  expectLine(sessionLines, 'Headroom: bounded $0.019230 [confirmed]');
+  rejectLine(sessionLines, 'Headroom: bounded $0.019230 [calculated]');
+  expectLine(sessionLines, 'Known cost: $0.003000 [calculated]');
+  expectLine(sessionLines, 'Pending maximum liability: $0.000000 [confirmed zero]');
+  expectLine(sessionLines, 'Cumulative tokens: 1,000 in / 200 out / 400 cached'
+    + ' / 0 cache-write [confirmed]');
+  expectLine(sessionLines, 'Context occupancy: 2,048 [confirmed]');
+  expectLine(sessionLines, 'Invoice-matched: unknown [invoice-matched]');
+
+  const provisional = clone(session);
+  provisional.headroom = {
+    status: 'bounded', amount_micro_usd: 19230,
+    guarantee: false, protected_allocations: {},
+  };
+  expectLine(Usage.summaryLines(provisional),
+    'Headroom: bounded $0.019230 [provisional]');
+  rejectLine(Usage.summaryLines(provisional),
+    'Headroom: bounded $0.019230 [confirmed]');
+  const zeroGuaranteed = clone(session);
+  zeroGuaranteed.headroom = {
+    status: 'bounded', amount_micro_usd: 0,
+    guarantee: true, protected_allocations: {},
+  };
+  expectLine(Usage.summaryLines(zeroGuaranteed),
+    'Headroom: bounded $0.000000 [confirmed zero]');
+  const zeroProvisional = clone(session);
+  zeroProvisional.headroom = {
+    status: 'bounded', amount_micro_usd: 0,
+    guarantee: false, protected_allocations: {},
+  };
+  expectLine(Usage.summaryLines(zeroProvisional),
+    'Headroom: bounded $0.000000 [provisional]');
+  rejectLine(Usage.summaryLines(zeroProvisional),
+    'Headroom: bounded $0.000000 [confirmed zero]');
+
+  // Initial null/{} report with a sessionId auto-loads on mount, without a
+  // Detail or Refresh click, and never issues a duplicate request.
   for (const initialReport of [null, {}]) {
     context.__resetHooks();
     apiCalls.length = 0;
+    responseMode = 'immediate';
     nextResponse = { ok: true, report: populated };
     const props = { report: initialReport, sessionId: 'ses_g6a_coord', compact: true };
     let tree = context.__render(Usage.UsageEvidence, props);
@@ -246,14 +357,22 @@ async function main() {
         throw new Error('initial empty summary regressed:\n' + before.join('\n'));
       }
     }
-    handlerFor(tree, 'Detail')();
     await flush();
-    if (apiCalls[0] !== '/api/sessions/ses_g6a_coord/usage?scope=session&refresh=0') {
-      throw new Error('unexpected toggle load path: ' + apiCalls[0]);
+    if (apiCalls.length !== 1
+        || apiCalls[0] !== '/api/sessions/ses_g6a_coord/usage?scope=session&refresh=0') {
+      throw new Error('unexpected mount auto-load paths: ' + JSON.stringify(apiCalls));
     }
     tree = context.__render(Usage.UsageEvidence, props);
     const lines = collectLines(tree);
     assertLoaded(lines, tree);
+    const callsBeforeDetail = apiCalls.length;
+    handlerFor(tree, 'Detail')();
+    await flush();
+    if (apiCalls.length !== callsBeforeDetail) {
+      throw new Error('Detail duplicated an already-loaded request: '
+        + JSON.stringify(apiCalls));
+    }
+    tree = context.__render(Usage.UsageEvidence, props);
     const text = collectText(tree).join('\n');
     if (!text.includes('ent_r8_coord_1')
         || !text.includes('tokens=1,000/200 [confirmed] cost=$0.003000 [calculated]')) {
@@ -261,11 +380,54 @@ async function main() {
     }
   }
 
+  // Loading state is honest while the mount request is still pending.
+  context.__resetHooks();
+  apiCalls.length = 0;
+  responseMode = 'defer';
+  deferredResolve = null;
+  let tree = context.__render(Usage.UsageEvidence,
+    { report: null, sessionId: 'ses_g6a_coord', compact: true });
+  await flush();
+  if (!deferredResolve) throw new Error('mount auto-load did not call api');
+  tree = context.__render(Usage.UsageEvidence,
+    { report: null, sessionId: 'ses_g6a_coord', compact: true });
+  let loadingTree = collectText(tree).join('\n');
+  if (!loadingTree.includes('Loading…')) {
+    throw new Error('loading state missing while request pending:\n' + loadingTree);
+  }
+  if (collectLines(tree).some((line) => line.includes('No usage evidence yet'))) {
+    throw new Error('loading placeholder showed empty evidence text:\n'
+      + collectLines(tree).join('\n'));
+  }
+  const finishLoading = deferredResolve;
+  deferredResolve = null;
+  responseMode = 'immediate';
+  finishLoading({ ok: true, report: populated });
+  await flush();
+  tree = context.__render(Usage.UsageEvidence,
+    { report: null, sessionId: 'ses_g6a_coord', compact: true });
+  assertLoaded(collectLines(tree), tree);
+
+  // A usable summary already on props must not trigger a duplicate mount load.
+  context.__resetHooks();
+  apiCalls.length = 0;
+  responseMode = 'immediate';
+  nextResponse = { ok: true, report: populated };
+  const populatedProps = { report: populated, sessionId: 'ses_g6a_coord', compact: true };
+  tree = context.__render(Usage.UsageEvidence, populatedProps);
+  await flush();
+  tree = context.__render(Usage.UsageEvidence, populatedProps);
+  if (apiCalls.length !== 0) {
+    throw new Error('mount duplicated a supplied report summary: ' + JSON.stringify(apiCalls));
+  }
+  assertLoaded(collectLines(tree), tree);
+
   // Stale props.report: Refresh replaces summary and contract with loaded report.
   context.__resetHooks();
   apiCalls.length = 0;
+  responseMode = 'immediate';
   const staleProps = { report: stale, sessionId: 'ses_g6a_coord', compact: true };
-  let tree = context.__render(Usage.UsageEvidence, staleProps);
+  tree = context.__render(Usage.UsageEvidence, staleProps);
   const before = collectLines(tree);
   expectLine(before, 'Usage evidence: wp9619.usage-report.v0 · revision 3'
     + ' · stale · scope=session · timezone=UTC');
@@ -276,9 +438,9 @@ async function main() {
   nextResponse = { ok: true, report: populated };
   handlerFor(tree, 'Refresh')();
   await flush();
-  if (apiCalls[0] !== '/api/sessions/ses_g6a_coord/usage'
+  if (apiCalls.length !== 1 || apiCalls[0] !== '/api/sessions/ses_g6a_coord/usage'
       + '?scope=tree&tree=camp_g6a_nested&refresh=1') {
-    throw new Error('unexpected refresh path: ' + apiCalls[0]);
+    throw new Error('unexpected refresh paths: ' + JSON.stringify(apiCalls));
   }
   tree = context.__render(Usage.UsageEvidence, staleProps);
   const after = collectLines(tree);
@@ -288,17 +450,124 @@ async function main() {
     throw new Error('stale props summary survived refresh:\n' + after.join('\n'));
   }
 
-  // Failed load keeps the actionable error and does not crash.
+  // sessionId change resets detail/summary and reloads the new authorized session.
   context.__resetHooks();
   apiCalls.length = 0;
+  responseMode = 'immediate';
+  nextResponse = { ok: true, report: populated };
+  const propsA = { report: null, sessionId: 'ses_A', compact: true };
+  tree = context.__render(Usage.UsageEvidence, propsA);
+  await flush();
+  tree = context.__render(Usage.UsageEvidence, propsA);
+  assertLoaded(collectLines(tree), tree);
+  handlerFor(tree, 'Detail')();
+  await flush();
+  tree = context.__render(Usage.UsageEvidence, propsA);
+  if (!collectText(tree).join('\n').includes('ent_r8_coord_1')) {
+    throw new Error('session A detail missing before switch');
+  }
+  const reportB = sessionBReport();
+  nextResponse = { ok: true, report: reportB };
+  const propsB = { report: null, sessionId: 'ses_B', compact: true };
+  tree = context.__render(Usage.UsageEvidence, propsB);
+  const staleSwitch = JSON.stringify(tree);
+  if (staleSwitch.includes('ent_r8_coord_1')
+      || staleSwitch.includes('revision 14')
+      || staleSwitch.includes('$0.003000')) {
+    throw new Error('stale session A detail/summary rendered for session B: ' + staleSwitch);
+  }
+  await flush();
+  if (apiCalls.length !== 2
+      || apiCalls[1] !== '/api/sessions/ses_B/usage?scope=session&refresh=0') {
+    throw new Error('session switch reload paths: ' + JSON.stringify(apiCalls));
+  }
+  tree = context.__render(Usage.UsageEvidence, propsB);
+  const linesB = collectLines(tree);
+  if (linesB.includes('No usage evidence yet')) {
+    throw new Error('session B summary still empty:\n' + linesB.join('\n'));
+  }
+  expectLine(linesB, 'Usage evidence: wp9619.usage-report.v1 · revision 22'
+    + ' · fresh · scope=session · timezone=UTC');
+  expectLine(linesB, 'Known cost: $0.004000 [calculated]');
+  expectLine(linesB, 'Cumulative tokens: 2,000 in / 100 out / 0 cached'
+    + ' / 0 cache-write [confirmed]');
+  rejectLine(linesB, 'revision 14');
+  rejectLine(linesB, '$0.003000');
+  const textB = collectText(tree).join('\n');
+  if (!textB.includes('ent_session_b') || textB.includes('ent_r8_coord_1')) {
+    throw new Error('session B detail followed stale session:\n' + textB);
+  }
+
+  // sessionId change rejects a stale props.report object from the old session
+  // and reloads the new authorized session.
+  context.__resetHooks();
+  apiCalls.length = 0;
+  responseMode = 'immediate';
+  nextResponse = { ok: true, report: populated };
+  const oldReportProps = { report: populated, sessionId: 'ses_A', compact: true };
+  tree = context.__render(Usage.UsageEvidence, oldReportProps);
+  await flush();
+  tree = context.__render(Usage.UsageEvidence, oldReportProps);
+  nextResponse = { ok: true, report: reportB };
+  const switchedWithOldProp = { report: populated, sessionId: 'ses_B', compact: true };
+  tree = context.__render(Usage.UsageEvidence, switchedWithOldProp);
+  if (JSON.stringify(tree).includes('ent_r8_coord_1')
+      || JSON.stringify(tree).includes('revision 14')) {
+    throw new Error('stale props.report leaked after sessionId change: ' + JSON.stringify(tree));
+  }
+  await flush();
+  if (apiCalls.length !== 1
+      || apiCalls[0] !== '/api/sessions/ses_B/usage?scope=session&refresh=0') {
+    throw new Error('sessionId change with stale props.report paths: '
+      + JSON.stringify(apiCalls));
+  }
+  tree = context.__render(Usage.UsageEvidence, switchedWithOldProp);
+  const switchedLines = collectLines(tree);
+  expectLine(switchedLines, 'Usage evidence: wp9619.usage-report.v1 · revision 22'
+    + ' · fresh · scope=session · timezone=UTC');
+  expectLine(switchedLines, 'Known cost: $0.004000 [calculated]');
+  rejectLine(switchedLines, 'revision 14');
+
+  // Failed auto-load keeps the actionable error and does not crash.
+  context.__resetHooks();
+  apiCalls.length = 0;
+  responseMode = 'immediate';
   nextResponse = { ok: false, detail: 'denied' };
   const errorProps = { report: null, sessionId: 'ses_g6a_coord', compact: true };
   tree = context.__render(Usage.UsageEvidence, errorProps);
+  await flush();
+  tree = context.__render(Usage.UsageEvidence, errorProps);
+  if (!JSON.stringify(tree).includes('denied')) {
+    throw new Error('auto-load error state lost: ' + JSON.stringify(tree));
+  }
+  if (apiCalls.length !== 1) {
+    throw new Error('auto-load error duplicated request: ' + JSON.stringify(apiCalls));
+  }
+  // Refresh path still surfaces the server error too.
   handlerFor(tree, 'Refresh')();
   await flush();
   tree = context.__render(Usage.UsageEvidence, errorProps);
   const errorTree = JSON.stringify(tree);
   if (!errorTree.includes('denied')) throw new Error('error state lost: ' + errorTree);
+  if (apiCalls.length !== 2 || apiCalls[1] !== '/api/sessions/ses_g6a_coord/usage'
+      + '?scope=session&refresh=1') {
+    throw new Error('error refresh path: ' + JSON.stringify(apiCalls));
+  }
+
+  // Empty/unauthorized sessionId fails gracefully without calling the API.
+  context.__resetHooks();
+  apiCalls.length = 0;
+  nextResponse = { ok: true, report: populated };
+  const unauthorizedProps = { report: null, sessionId: '', compact: true };
+  tree = context.__render(Usage.UsageEvidence, unauthorizedProps);
+  await flush();
+  tree = context.__render(Usage.UsageEvidence, unauthorizedProps);
+  if (apiCalls.length !== 0) {
+    throw new Error('empty sessionId issued an API request: ' + JSON.stringify(apiCalls));
+  }
+  if (!collectText(tree).join('\n').includes('Not authorized for this session')) {
+    throw new Error('unauthorized state missing: ' + collectText(tree).join('\n'));
+  }
 
   console.log('usage evidence load regression OK');
 }
@@ -309,30 +578,79 @@ main().catch((err) => {
 });
 """
 
-
 def _harness_source() -> str:
     source = USAGE_JS.read_text(encoding="utf-8")
-    source = source.replace(
-        "import { html, useState } from '../vendor.js';",
-        "const html = (strings, ...values) => ({ strings, values });\n"
-        "const __hookState = [];\n"
-        "let __hookIndex = 0;\n"
-        "const useState = (initial) => {\n"
-        "  const i = __hookIndex++;\n"
-        "  if (!(i in __hookState)) __hookState[i] = initial;\n"
-        "  const set = (value) => {\n"
-        "    __hookState[i] = typeof value === 'function' ? value(__hookState[i]) : value;\n"
-        "  };\n"
-        "  return [__hookState[i], set];\n"
-        "};\n"
-        "const __render = (Component, props) => {\n"
-        "  __hookIndex = 0;\n"
-        "  return Component(props);\n"
-        "};\n"
-        "const __resetHooks = () => {\n"
-        "  __hookState.length = 0;\n"
-        "  __hookIndex = 0;\n"
-        "};")
+    import re
+    hook_prelude = """const html = (strings, ...values) => ({ strings, values });
+const __hookState = [];
+const __effectSlots = [];
+const __effectCleanups = [];
+const __pendingEffects = [];
+let __hookIndex = 0;
+let __effectFlushScheduled = false;
+const useState = (initial) => {
+  const i = __hookIndex++;
+  if (!(i in __hookState)) {
+    __hookState[i] = typeof initial === 'function' ? initial() : initial;
+  }
+  const set = (value) => {
+    __hookState[i] = typeof value === 'function' ? value(__hookState[i]) : value;
+  };
+  return [__hookState[i], set];
+};
+const useEffect = (effect, deps) => {
+  const i = __hookIndex++;
+  const prev = __effectSlots[i];
+  const nextDeps = Array.isArray(deps) ? deps.slice() : null;
+  const changed = !prev || !nextDeps || !prev.deps
+    || prev.deps.length !== nextDeps.length
+    || nextDeps.some((item, j) => !Object.is(item, prev.deps[j]));
+  if (!changed) {
+    prev.effect = effect;
+    return;
+  }
+  __effectSlots[i] = { deps: nextDeps, effect };
+  __pendingEffects.push(i);
+  if (!__effectFlushScheduled) {
+    __effectFlushScheduled = true;
+    Promise.resolve().then(() => {
+      __effectFlushScheduled = false;
+      const pending = __pendingEffects.splice(0);
+      for (const slotIndex of pending) {
+        const slot = __effectSlots[slotIndex];
+        if (!slot) continue;
+        if (typeof __effectCleanups[slotIndex] === 'function') {
+          __effectCleanups[slotIndex]();
+        }
+        const out = slot.effect();
+        __effectCleanups[slotIndex] = typeof out === 'function' ? out : null;
+      }
+    });
+  }
+};
+const __render = (Component, props) => {
+  __hookIndex = 0;
+  return Component(props);
+};
+const __resetHooks = () => {
+  for (const cleanup of __effectCleanups) {
+    if (typeof cleanup === 'function') cleanup();
+  }
+  __hookState.length = 0;
+  __effectSlots.length = 0;
+  __effectCleanups.length = 0;
+  __pendingEffects.length = 0;
+  __effectFlushScheduled = false;
+  __hookIndex = 0;
+};
+"""
+    source, count = re.subn(
+        r"import \{[^}]*\} from '\.\./vendor\.js';",
+        lambda _m: hook_prelude.rstrip("\n"),
+        source,
+        count=1,
+    )
+    assert count == 1, "expected vendor import line"
     source = source.replace(
         "import { PDC } from '../app.js';", "const PDC = globalThis.PDC;")
     source = source.replace("export {", "globalThis.Usage = {")

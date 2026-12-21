@@ -493,6 +493,26 @@ _CLIENT_DISCONNECT = (
     ConnectionResetError,
 )
 
+# Per-request callbacks registered by a route handler to run only after the
+# response has been fully written and flushed to the client.  Keeping this
+# thread-local avoids cross-request bleed on the threaded HTTP server.
+_AFTER_RESPONSE = threading.local()
+
+
+def defer_after_response(callback) -> bool:
+    """Run ``callback`` after the current route response is flushed.
+
+    Returns True when queued for the active HTTP request, False when there is
+    no active request (direct/embedded invocation) and the callback was run
+    immediately to preserve the route's synchronous behavior.
+    """
+    queue = getattr(_AFTER_RESPONSE, "callbacks", None)
+    if queue is None:
+        callback()
+        return False
+    queue.append(callback)
+    return True
+
 
 class _Handler(BaseHTTPRequestHandler):
     server_version = "PedacitoGUI"
@@ -544,6 +564,7 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             self._headers(code, ctype, len(body), cors_origin=cors_origin)
             self.wfile.write(body)
+            self.wfile.flush()
         except _CLIENT_DISCONNECT:
             return
 
@@ -978,22 +999,33 @@ class _Handler(BaseHTTPRequestHandler):
             return
         scope = (session_ctx.use_session(session_ctx.SessionContext(session_id=sid))
                  if sid else contextlib.nullcontext())
+        after: list = []
+        _AFTER_RESPONSE.callbacks = after
         try:
-            with scope:
-                res = route(query, body) if body is not None else route(query)
-        except ConfigError as e:
-            self._json(400, {"ok": False, "detail": str(e)})
-            return
-        except Exception as e:
-            print(f"[gui] {self.path}: {type(e).__name__}: {e}", file=sys.stderr)
-            self._json(500, {"ok": False, "detail": f"{type(e).__name__}: {e}"})
-            return
-        if isinstance(res, tuple) and len(res) == 3 and isinstance(res[1], (bytes, bytearray)):
-            code, raw, ctype = res
-            self._send(code, bytes(raw), str(ctype))
-            return
-        code, obj = res
-        self._json(code, obj)
+            try:
+                with scope:
+                    res = route(query, body) if body is not None else route(query)
+            except ConfigError as e:
+                self._json(400, {"ok": False, "detail": str(e)})
+                return
+            except Exception as e:
+                print(f"[gui] {self.path}: {type(e).__name__}: {e}", file=sys.stderr)
+                self._json(500, {"ok": False, "detail": f"{type(e).__name__}: {e}"})
+                return
+            if isinstance(res, tuple) and len(res) == 3 and isinstance(res[1], (bytes, bytearray)):
+                code, raw, ctype = res
+                self._send(code, bytes(raw), str(ctype))
+                return
+            code, obj = res
+            self._json(code, obj)
+        finally:
+            if getattr(_AFTER_RESPONSE, "callbacks", None) is after:
+                _AFTER_RESPONSE.callbacks = None
+            for callback in after:
+                try:
+                    callback()
+                except Exception:
+                    _LOG.exception("after-response callback failed")
 
     def _events(self, query) -> None:
         """Server-Sent Events: everything after `since` (or Last-Event-ID).
