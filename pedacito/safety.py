@@ -212,15 +212,22 @@ def redact_private_paths_counted(text: str,
     return _PRIVATE_PATH_RE.subn(replacement, str(text))
 
 
-def scrub(text, *, root=None, redact_acknowledged: bool = False) -> str:
+def scrub(text, *, root=None, redact_acknowledged: bool = False,
+          redact_paths: bool = True) -> str:
     """The canonical union scrubber (WP-8101).
 
     Runs `redact` (provider-shaped tokens, private keys and high-entropy
     assignments), `security.redact_secrets_in_text` (the audit scanner's own
     rules: PyPI, GitHub, AWS, Google, Slack, GitLab and Hugging Face tokens,
-    JWT, PEM keys), and masks private absolute/home filesystem paths. Use this
-    wherever text may persist or be shown to the model; it covers the union of
-    both scanners in one pass.
+    JWT, PEM keys), and -- by default -- masks private absolute/home
+    filesystem paths. Use this wherever text may persist or be shown to the
+    model; it covers the union of both scanners in one pass.
+
+    Callers that persist local state intended to be re-read (campaign
+    journals, stored project roots, checkpoint metadata) must pass
+    ``redact_paths=False`` so the masked-in paths survive the round trip;
+    raw output surfaces (stdout, logs, exports, notify, debug reports) keep
+    the default masking.
 
     `root`/`redact_acknowledged` pass through to `redact_secrets_in_text` so a
     caller that consults the acknowledgment store can still honour it.
@@ -229,7 +236,9 @@ def scrub(text, *, root=None, redact_acknowledged: bool = False) -> str:
     out = security.redact_secrets_in_text(
         redact(str(text or "")), root=root,
         redact_acknowledged=redact_acknowledged)
-    return redact_private_paths(out)
+    if redact_paths:
+        out = redact_private_paths(out)
+    return out
 
 
 # --------------------------------------------------------------------------

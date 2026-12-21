@@ -240,9 +240,12 @@ def _scrub_obj(value: Any) -> Any:
     from . import safety
 
     if isinstance(value, str):
-        return safety.scrub(value)
+        # The journal stores local state (project root, WPs, checkpoints) that
+        # must round-trip; only secrets are masked, never absolute paths.
+        return safety.scrub(value, redact_paths=False)
     if isinstance(value, dict):
-        return {safety.scrub(str(k)): _scrub_obj(v) for k, v in value.items()}
+        return {safety.scrub(str(k), redact_paths=False): _scrub_obj(v)
+                for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_scrub_obj(v) for v in value]
     return value

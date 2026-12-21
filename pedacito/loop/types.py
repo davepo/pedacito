@@ -1145,8 +1145,9 @@ def _task_stats(client, before: dict, started: float) -> dict:
 
 
 def safe_text(text: str, cfg=None) -> str:
-    """`text` with secret-looking values masked when redaction is on (log
-    lines and session files must not become a secret store)."""
+    """`text` with secret-looking values and private filesystem paths
+    masked when redaction is on (log lines and session files must not become
+    a secret store)."""
     if cfg is not None and not getattr(cfg, "redact_secrets", True):
         return text
     return safety.scrub(text)
