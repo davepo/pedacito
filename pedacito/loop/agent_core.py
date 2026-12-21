@@ -1208,8 +1208,13 @@ class Agent:
         results = _answer_mod.apply_once(self, reply, dry_run, backup_dir=backup_dir,
                                          allow_whole_file=allow_whole_file)
         if not dry_run:
+            written = getattr(self, "_task_written_keys", None)
+            if not isinstance(written, set):
+                written = set()
+                self._task_written_keys = written
             for r in results or ():
                 if getattr(r, "ok", False) and getattr(r, "file", ""):
+                    written.add(fileio.path_key(r.file))
                     self.invalidate_files(r.file, reason="edit_applied")
         return results
 

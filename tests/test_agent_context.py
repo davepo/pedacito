@@ -740,3 +740,14 @@ def test_preflight_unread_file_blocks_edit_before_apply(tmp_path):
     results, _out = agent.apply(reply, dry_run=False, task="bump value")
     assert not results
     assert (tmp_path / "other.py").read_text(encoding="utf-8") == "VALUE = 1\n"
+
+
+def test_apply_refuses_unread_file_even_without_preflight(tmp_path):
+    """The mutation layer itself refuses an edit to a never-read existing
+    file (zero-edit recovery or a direct apply cannot bypass the gate)."""
+    unread = _edit("other.py", "VALUE = 1", "VALUE = 2")
+    agent = _verify_agent(tmp_path, Scripted())
+    results, _out = agent.apply(unread, dry_run=False, task="bump value")
+    assert results and not results[0].ok
+    assert "unread" in results[0].message.lower()
+    assert (tmp_path / "other.py").read_text(encoding="utf-8") == "VALUE = 1\n"

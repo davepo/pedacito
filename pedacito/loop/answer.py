@@ -4211,6 +4211,45 @@ def apply_once(agent, reply: str, dry_run: bool, backup_dir=None,
             else:
                 kept_edits.append(e)
         edits = kept_edits
+    # Final read-evidence guard: even if a caller bypasses preflight, an
+    # edit to an existing file this run never read may not be written.
+    if edits and not dry_run:
+        spans = getattr(agent, "_read_spans", None) or {}
+        if spans or getattr(agent, "read_any", False):
+            created: set[str] = set()
+            bdir = getattr(agent.cfg, "_backup_dir", None)
+            if bdir:
+                try:
+                    created = {
+                        fileio.path_key(x) for x in
+                        fileio.created_manifest(bdir).read_text(
+                            encoding="utf-8").splitlines() if x.strip()}
+                except OSError:
+                    created = set()
+            written = getattr(agent, "_task_written_keys", None) or set()
+            root = agent.index.root
+            unread: list[str] = []
+            kept_edits = []
+            for e in edits:
+                rel = fileio.normalise_rel(e.file)
+                key = fileio.path_key(rel)
+                path = root / rel
+                if not path.is_file() or key in created or key in written:
+                    kept_edits.append(e)
+                    continue
+                read = spans.get(key) or next(
+                    (v for k, v in spans.items()
+                     if k.endswith("/" + key) or key.endswith("/" + k)), None)
+                if read:
+                    kept_edits.append(e)
+                elif rel not in unread:
+                    unread.append(rel)
+                    failed.append(Result(
+                        False, rel,
+                        "refused: unread edit -- this file was never `read` "
+                        "in the lookup phase, so the edit's SEARCH text "
+                        "cannot have come from the file. Read it first."))
+            edits = kept_edits
     if edits and not dry_run and atomic_edits_enabled(agent.cfg):
         # Staged all-or-nothing transaction (WP-4105C): every candidate is
         # validated and snapshotted to a durable WAL before the first
