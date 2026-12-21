@@ -2275,6 +2275,10 @@ async function submitComposer() {
   const j = job();
   let text = (S.drafts[S.mode] || '').trim();
   if (handleSideCommand(text)) return;
+  if (S.btw.open && text) {
+    await send();
+    return;
+  }
   const expandedSlash = await expandCustomSlashCommand(text);
   if (expandedSlash !== text) {
     text = expandedSlash;

@@ -1597,6 +1597,17 @@ async function send(forceAuto) {
   const submittedDraft = S.drafts[S.mode] || '';
   const text = submittedDraft.trim();
   if (handleSideCommand(text)) return;
+  if (S.btw.open && text) {
+    // The /btw overlay owns the composer while open: Enter / Send asks the
+    // ephemeral side question instead of starting (or steering) a main-task
+    // turn. Never touch the coding transcript.
+    S.drafts[S.mode] = '';
+    if (inputEl) inputEl.value = '';
+    clearDraft();
+    askBtw(text);
+    emit();
+    return;
+  }
   if (j) {
     if (!text) return;
     if (j.kind === 'task' && s.allow_steering) {
