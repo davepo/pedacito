@@ -268,3 +268,88 @@ def test_complex_preserves_full_spec_text_in_plan_goal(tmp_path, monkeypatch):
     assert "test_pelican_bike.py" in seen["goal"]
     # A long spec is bounded so tiny context windows are not swamped.
     assert len(seen["goal"]) <= scaffold.COMPLEX_GOAL_BUDGET
+
+
+def test_generated_scaffold_main_prints_and_repaired_python_passes(tmp_path):
+    """FUNC-1: generated hello.py main() explicitly prints its string result,
+    and common tiny-model scaffold slips (Optional[T, default], argparse help
+    without a dest, missing top-level main) are repaired so pytest passes."""
+    import subprocess
+    import sys
+
+    hello_root = tmp_path / "hello"
+    hello_root.mkdir()
+    _write(hello_root, "hello.py",
+           'def main():\n    return "R03_NEW_OK"\n')
+    _write(hello_root, "test_hello.py",
+           'import hello\n\n\ndef test_main():\n'
+           '    assert hello.main() == "R03_NEW_OK"\n')
+    plan = scaffold.Plan(
+        "hello", "hello", [scaffold.PlannedFile("hello.py", "module")],
+        spec=scaffold.Spec("hello.py prints R03_NEW_OK"))
+    assert scaffold._ensure_python_cli_entrypoint(hello_root, plan)
+    hello_run = subprocess.run(
+        [sys.executable, "hello.py"], cwd=hello_root, capture_output=True,
+        text=True, encoding="utf-8", timeout=20)
+    assert hello_run.returncode == 0, hello_run.stderr
+    assert hello_run.stdout == "R03_NEW_OK\n"
+    hello_test = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-c", "/dev/null",
+         "test_hello.py"], cwd=hello_root, capture_output=True, text=True,
+        encoding="utf-8", timeout=30)
+    assert hello_test.returncode == 0, hello_test.stdout + hello_test.stderr
+
+    todo_root = tmp_path / "todo"
+    todo_root.mkdir()
+    _write(todo_root, "todo.py", '''import argparse
+from typing import Optional
+
+
+class TodoCLI:
+    def __init__(self, filename):
+        self.filename = filename
+        self.todos = []
+
+    def loadTodos(self):
+        self.todos: list[dict] = Optional[list[dict], []]
+
+    def addTodo(self, task, completed=False):
+        self.todos.append({"task": task, "completed": completed})
+
+    def run(self, argv):
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="command")
+        add = sub.add_parser("add")
+        add.add_argument(help="Description of the todo.")
+        sub.add_parser("list")
+        args = parser.parse_args(argv)
+        if not args.command:
+            parser.print_help()
+            return "help"
+        if args.command == "add":
+            self.addTodo(args.description)
+            return "added"
+        return "\\n".join(t["task"] for t in self.todos)
+''')
+    _write(todo_root, "test_todo.py", '''import todo
+
+
+def test_cli_run_and_main():
+    cli = todo.TodoCLI("todo.json")
+    cli.loadTodos()
+    assert cli.run(["add", "task one"]) == "added"
+    assert cli.run(["list"]) == "task one"
+    assert callable(todo.main)
+    todo.main()
+''')
+    todo_plan = scaffold.Plan(
+        "todo", "todo",
+        [scaffold.PlannedFile("todo.py", "CLI module"),
+         scaffold.PlannedFile("test_todo.py", "pytest tests")],
+        spec=scaffold.Spec("a CLI todo project"))
+    assert scaffold._ensure_python_cli_entrypoint(todo_root, todo_plan)
+    todo_test = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-c", "/dev/null",
+         "test_todo.py"], cwd=todo_root, capture_output=True, text=True,
+        encoding="utf-8", timeout=30)
+    assert todo_test.returncode == 0, todo_test.stdout + todo_test.stderr
