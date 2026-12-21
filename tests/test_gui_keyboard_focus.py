@@ -66,7 +66,7 @@ globalThis.document = {
 def run_node(script):
     result = subprocess.run(
         ["node", "--input-type=module"], cwd=STATIC, input=DOM + script,
-        capture_output=True, text=True, timeout=10,
+        capture_output=True, text=True, encoding="utf-8", timeout=10,
     )
     assert result.returncode == 0, result.stderr[:3000]
 
