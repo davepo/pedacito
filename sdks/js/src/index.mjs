@@ -170,11 +170,55 @@ export class PedacitoClient extends EventEmitter {
     this.stderrTail = [];
     this.helloResult = null;
     this.capabilities = [];
+    this._starting = false;
+  }
+
+  _workerAlive() {
+    const child = this.child;
+    if (!child) return false;
+    if (child.exitCode !== null || child.signalCode !== null) return false;
+    if (!child.stdin || child.stdin.destroyed || child.stdin.writable === false) {
+      return false;
+    }
+    return true;
+  }
+
+  _retireChild(child) {
+    if (!child) return;
+    if (this.child === child) {
+      this.child = null;
+      this.helloResult = null;
+      this.capabilities = [];
+    }
+    this._failAll(new PedacitoError("pedacito rpc exited"));
+    try {
+      if (child.stdin && !child.stdin.destroyed) child.stdin.destroy();
+    } catch {
+      /* already closed */
+    }
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill();
+      } catch {
+        /* already gone */
+      }
+    }
   }
 
   async start() {
     if (this.closed) throw new PedacitoError("client is closed");
-    if (this.child) return this.helloResult;
+    if (this._starting) return this.helloResult;
+    if (this._workerAlive()) return this.helloResult;
+    if (this.child) this._retireChild(this.child);
+    this._starting = true;
+    try {
+      return await this._startWorker();
+    } finally {
+      this._starting = false;
+    }
+  }
+
+  async _startWorker() {
     const argv = this.options.argv || buildArgv(this.project, this.options);
     const [command, ...args] = argv;
     const child = spawn(command, args, {
@@ -183,20 +227,21 @@ export class PedacitoClient extends EventEmitter {
       windowsHide: true,
     });
     this.child = child;
+    child.stdin?.on("error", () => {
+      /* EPIPE after a crash is reported through the request/exit path */
+    });
     child.on("error", (error) => {
-      if (this.child === child) {
-        this.child = null;
-        this.helloResult = null;
-        this.capabilities = [];
-      }
+      if (this.child !== child) return;
+      this.child = null;
+      this.helloResult = null;
+      this.capabilities = [];
       this._failAll(error);
     });
     child.on("exit", () => {
-      if (this.child === child) {
-        this.child = null;
-        this.helloResult = null;
-        this.capabilities = [];
-      }
+      if (this.child !== child) return;
+      this.child = null;
+      this.helloResult = null;
+      this.capabilities = [];
       this._failAll(new PedacitoError("pedacito rpc exited"));
       this.emit("close");
     });
@@ -265,10 +310,25 @@ export class PedacitoClient extends EventEmitter {
   }
 
   _write(frame) {
-    if (!this.child || !this.child.stdin || this.closed) {
-      throw new PedacitoError("pedacito rpc is not running");
+    if (this.closed) {
+      throw new PedacitoError("client is closed");
     }
-    this.child.stdin.write(`${JSON.stringify(frame)}\n`);
+    const child = this.child;
+    if (!child || !child.stdin || child.stdin.destroyed
+        || child.stdin.writable === false) {
+      const error = new PedacitoError("pedacito rpc is not running");
+      error.code = "worker_not_running";
+      throw error;
+    }
+    try {
+      child.stdin.write(`${JSON.stringify(frame)}\n`);
+    } catch (error) {
+      if (error && (error.code === "EPIPE" || error.code === "ERR_STREAM_DESTROYED"
+          || error.code === "ERR_STREAM_WRITE_AFTER_END")) {
+        error.code = "worker_not_running";
+      }
+      throw error;
+    }
   }
 
   _newId() {
@@ -304,7 +364,7 @@ export class PedacitoClient extends EventEmitter {
     });
   }
 
-  _requestWithSummary(method, params = {}) {
+  _sendOnce(method, params = {}) {
     const id = this._newId();
     return new Promise((resolve, reject) => {
       const waiter = { resolve, reject, timer: null, summary: null };
@@ -321,6 +381,26 @@ export class PedacitoClient extends EventEmitter {
         reject(error);
       }
     });
+  }
+
+  async _requestWithSummary(method, params = {}) {
+    if (this.closed) throw new PedacitoError("client is closed");
+    if (!this._starting && !this._workerAlive()) {
+      await this.start();
+    }
+    try {
+      return await this._sendOnce(method, params);
+    } catch (error) {
+      // A worker that died while idle leaves no pending request to protect;
+      // respawn it and retry this request once. A mid-request crash rejects
+      // with "pedacito rpc exited" and is never replayed automatically.
+      if (error && error.code === "worker_not_running"
+          && !this.closed && !this._starting) {
+        await this.start();
+        return this._sendOnce(method, params);
+      }
+      throw error;
+    }
   }
 
   async _request(method, params = {}) {
