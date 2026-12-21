@@ -477,3 +477,47 @@ def test_desktop_loads_same_browser_projection(monkeypatch):
     styles = (ROOT / "pedacito/gui/static/styles/components.css").read_text(encoding="utf-8")
     assert ".usage-evidence" in styles
     assert "prefers-contrast" in styles
+
+
+def test_carried_new_project_thread_links_own_usage_ledger(tmp_path, monkeypatch):
+    """FUNC-4: carrying a creation turn into a new project must link a fresh
+    SessionStore session there, so its usage-ledger request authorizes (200)
+    instead of 404ing against the previous project's session identity."""
+    old_root = tmp_path / "old"
+    old_root.mkdir()
+    new_root = tmp_path / "new"
+    new_root.mkdir()
+    state = core.State("gui-tab", load_global_threads=False)
+    state.set_root(old_root)
+    old_msg = state.add_message("user", "build turn")
+    old_sid = str(state.threads[state.thread_id].get("session_store_id") or "")
+    assert old_sid and old_msg.get("session_store_id") == old_sid
+    transcript = state.messages_snapshot()
+
+    state.set_root(new_root)
+    state.carry_transcript(transcript, title="new project")
+    rec = state.threads[state.thread_id]
+    new_sid = str(rec.get("session_store_id") or "")
+    assert new_sid and new_sid != old_sid
+    carried = [m for m in state.messages_snapshot() if m.get("text") == "build turn"]
+    assert carried and carried[0].get("turn_id")
+    assert carried[0].get("session_store_id") == new_sid
+
+    cfg = _cfg()
+    ledger = billing.create_task_ledger("task_carry", workspace_root=new_root)
+    session_ctx.bind_usage_ledger(cfg, ledger, root_task_id="task_carry",
+                                  session_id=new_sid, actor="gui")
+    _settle(ledger, cfg, dict(R7_USAGE))
+    with state.lock:
+        state.root = new_root
+        state.cfg = cfg
+    route_globals = session_routes._sessions_usage.__globals__
+    monkeypatch.setitem(route_globals, "_project_root", lambda: new_root)
+    monkeypatch.setitem(route_globals, "STATE", state)
+    monkeypatch.setattr(session_routes, "_project_root", lambda: new_root,
+                        raising=False)
+    monkeypatch.setattr(session_routes, "STATE", state)
+    code, payload = session_routes._sessions_usage(new_sid, {
+        "scope": ["tree"], "tree": ["task_carry"], "timezone": ["UTC"]})
+    assert code == 200, payload
+    assert payload["report"]["summary"]["known_cost"]["amount_micro_usd"] == 3000

@@ -4997,11 +4997,12 @@ def _usage_stats(client) -> dict:
         sess = session_ctx.current_session()
         cfg = (getattr(client, "cfg", None) if client is not None else None) \
             or getattr(sess, "cfg", None)
+        ident = session_ctx.usage_lineage_identity(cfg) \
+            if cfg is not None else {}
+        sid = str(ident.get("session_id") or "")
+        root_id = str(ident.get("root_task_id") or "")
         ledger = billing.current_ledger(cfg) if cfg is not None else None
         if ledger is not None:
-            ident = session_ctx.usage_lineage_identity(cfg)
-            sid = str(ident.get("session_id") or "")
-            root_id = str(ident.get("root_task_id") or "")
             report = ur.project_usage(
                 ledger, ur.UsageQuery(root_task_id=root_id, scope="tree"))
     except Exception as exc:  # noqa: BLE001 - retain visible uncertainty

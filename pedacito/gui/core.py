@@ -2578,6 +2578,14 @@ class State:
         msgs = [dict(m) for m in messages if isinstance(m, dict)]
         if not msgs:
             return
+        # The carried messages came from another project's thread/SessionStore.
+        # Their durable turn/session ids belong to that store; clearing them
+        # lets the new project's SessionStore mirror create/link its own
+        # session and turn ids (so the usage ledger authorized for the new
+        # session resolves instead of 404ing against a foreign id).
+        for m in msgs:
+            m.pop("turn_id", None)
+            m.pop("session_store_id", None)
         with self.lock:
             rec = self.threads.get(self.thread_id)
             if rec is None:
