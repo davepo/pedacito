@@ -1063,6 +1063,7 @@ def _scrub_private_paths(text: str, stats: dict[str, int] | None) -> str:
     from . import safety
     out, count = safety.redact_private_paths_counted(text, "<PATH>")
     _bump(stats, "private_paths", count)
+    _bump(stats, "home_paths", count)
     return out
 
 
@@ -1924,6 +1925,7 @@ def render_debug_report_md(
         f"- redacted: {int(packet.redaction_stats.get('redacted', 0))}",
         f"- masked secrets: {int(packet.redaction_stats.get('masked', 0))}",
         f"- home paths: {int(packet.redaction_stats.get('home_paths', 0))}",
+        f"- project paths: {int(packet.redaction_stats.get('project_paths', 0))}",
         f"- private paths: {int(packet.redaction_stats.get('private_paths', 0))}",
         f"- auth headers: {int(packet.redaction_stats.get('headers', 0))}",
         f"- usernames: {int(packet.redaction_stats.get('usernames', 0))}",
