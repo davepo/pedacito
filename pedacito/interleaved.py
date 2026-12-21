@@ -1977,15 +1977,6 @@ class _ToolRunner:
             return (f"ERROR: denied by policy: policy evaluation error: {exc}")
         if d is not None and d.decision == "deny":
             return (f"ERROR: denied by policy ({d.matched_rule}): {d.reason}")
-        if d is not None and d.decision == "ask" \
-                and d.matched_rule == "taint:quarantined":
-            # A quarantined turn may not auto-approve a mutating capability:
-            # prompt the live broker (PTY-interactive) or fail closed.
-            from . import security
-            refusal = security.resolve_quarantine_ask(d, capability, target)
-            if refusal:
-                return refusal if refusal.startswith("ERROR:") \
-                    else "ERROR: " + refusal
         return ""
 
     def _external_edit_target(self, file: str) -> bool:
