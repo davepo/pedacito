@@ -185,6 +185,31 @@ def test_ask_apply_locks_checkpoints_and_reports_changed():
     h.stop()
 
 
+def test_ask_reports_settled_gather_write_as_applied_and_changed():
+    """R09 TRAN-6: a gather-phase write lands on disk with settled=True but
+    applied=False on TaskResult; the RPC wire must still surface the real
+    changed path and applied=True to SDK consumers."""
+    def run(h, task, apply, refine, plan, r):
+        r.applied = False
+        r.settled = True
+        r.changed = ["app.py"]
+        r.results = []
+        r.reply = "written"
+        return r
+
+    h = Harness(run=run)
+    h.inp.feed({"id": 1, "method": "ask",
+                "params": {"task": "raise LIMIT", "apply": True}})
+    res = h.respond(1)
+    assert res["ok"]
+    assert res["result"]["applied"] is True
+    assert res["result"]["changed"] == ["app.py"]
+    frame = h.wait(lambda f: f["kind"] == "result" and f.get("id") == 1,
+                   "result frame")
+    assert frame["applied"] is True and frame["changed"] == ["app.py"]
+    h.stop()
+
+
 def test_ask_missing_task_refused_without_killing_session():
     h = Harness()
     h.inp.feed({"id": 1, "method": "ask", "params": {}})

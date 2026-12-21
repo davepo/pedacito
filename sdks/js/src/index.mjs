@@ -224,12 +224,16 @@ export class PedacitoClient extends EventEmitter {
           this._answerPermission(frame).catch(() => {});
         }
         this.emit("event", frame);
+        if (frame.kind === "result") {
+          const waiter = this.pending.get(frame.id);
+          if (waiter) waiter.summary = frame;
+        }
         if (frame.kind === "rpc_response") {
           const waiter = this.pending.get(frame.id);
           if (waiter) {
             this.pending.delete(frame.id);
             clearTimeout(waiter.timer);
-            waiter.resolve(frame);
+            waiter.resolve({ frame, summary: waiter.summary || null });
           }
         }
       });
@@ -300,22 +304,42 @@ export class PedacitoClient extends EventEmitter {
     });
   }
 
-  _request(method, params = {}) {
+  _requestWithSummary(method, params = {}) {
     const id = this._newId();
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const waiter = { resolve, reject, timer: null, summary: null };
+      waiter.timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new PedacitoError(`no response to ${method} within ${this.timeoutMs}ms`));
       }, this.timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, waiter);
       try {
         this._write({ id, method, params });
       } catch (error) {
         this.pending.delete(id);
-        clearTimeout(timer);
+        clearTimeout(waiter.timer);
         reject(error);
       }
     });
+  }
+
+  async _request(method, params = {}) {
+    const { frame } = await this._requestWithSummary(method, params);
+    return frame;
+  }
+
+  _mergeAskPayload(frame, summary) {
+    const terminal = frame && frame.result;
+    const base = summary && typeof summary === "object" ? { ...summary } : {};
+    if (terminal && typeof terminal === "object") {
+      if (!Object.keys(base).length) return { ...terminal };
+      for (const [key, value] of Object.entries(terminal)) {
+        if (value !== null || !(key in base) || key === "changed") {
+          base[key] = value;
+        }
+      }
+    }
+    return base;
   }
 
   async _result(method, params = {}) {
@@ -373,9 +397,9 @@ export class PedacitoClient extends EventEmitter {
     };
     if (options.refine) params.refine = true;
     if (options.plan !== undefined) params.plan = Boolean(options.plan);
-    const frame = await this._request("ask", params);
+    const { frame, summary } = await this._requestWithSummary("ask", params);
     if (!frame.ok) throw new RpcError(String(frame.error || "ask failed"), frame);
-    const result = frame.result || {};
+    const result = this._mergeAskPayload(frame, summary);
     return {
       reply: String(result.reply || ""),
       applied: Boolean(result.applied),

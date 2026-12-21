@@ -2058,17 +2058,32 @@ class RpcServer:
     @staticmethod
     def _summary(res: Any) -> dict:
         stats = getattr(res, "stats", None) or {}
-        applied = bool(getattr(res, "applied", False))
+        applied_flag = bool(getattr(res, "applied", False))
+        settled = bool(getattr(res, "settled", False))
         results = getattr(res, "results", None) or []
         # `edits.Result` spells the fields `file`/`ok`; test doubles and
         # other result shapes use `path`/`applied`. Accept both so a real
         # apply reports its changed files instead of an empty list.
-        changed = sorted({
+        result_changed = {
             str(getattr(r, "file", "") or getattr(r, "path", ""))
             for r in results
             if getattr(r, "ok", getattr(r, "applied", False))
             and (getattr(r, "file", "") or getattr(r, "path", ""))
-        }) if applied else []
+        }
+        res_changed = {
+            str(f) for f in (getattr(res, "changed", None) or [])
+            if str(f).strip()
+        }
+        # WP-8103 splits TaskResult.applied (edit blocks) from settled
+        # (gather-phase writes / tool edits / external effects). The RPC/SDK
+        # consumer only has `applied` and `changed`: surface every path that
+        # actually landed and report applied=True when work settled so a
+        # gather-phase write is not invisible on the wire.
+        if applied_flag or settled or res_changed:
+            changed = sorted(result_changed | res_changed)
+        else:
+            changed = []
+        applied = bool(applied_flag or settled or changed)
         # Gate findings the run ended on: the edits landed, so `applied` is
         # honestly true, but "applied" alone let one RPC `ask` answer a
         # feature whose module graph could not link. A caller that only reads
