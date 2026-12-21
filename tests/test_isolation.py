@@ -899,3 +899,86 @@ def test_cli_isolated_refuses_invalid_instance_name_before_setup(tmp_path):
         assert "invalid instance name" in done.stderr
         assert done.stdout == ""
     assert list(scratch.iterdir()) == []
+
+
+def test_os_enforced_isolated_confines_pathname_unix_sockets(tmp_path):
+    """SEC-2: Landlock ABI v9+ RESOLVE_UNIX must allow the project's own Unix
+    daemon socket while denying a foreign socket outside the allowed roots."""
+    if not (sys.platform.startswith("linux")
+            and isolation._landlock_abi() >= 9):
+        pytest.skip("Linux Landlock ABI v9+ required for Unix socket test")
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    own_path = proj / "own.sock"
+    foreign_path = tmp_path / "foreign.sock"
+    received: dict[str, list[bytes]] = {"own": [], "foreign": []}
+    servers = []
+    for label, path in (("own", own_path), ("foreign", foreign_path)):
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(path))
+        srv.listen(1)
+        srv.settimeout(3)
+        servers.append(srv)
+
+        def _accept(s=srv, key=label):
+            try:
+                conn, _ = s.accept()
+                with conn:
+                    data = conn.recv(4096)
+                    if data:
+                        received[key].append(data)
+            except OSError:
+                pass
+
+        threading.Thread(target=_accept, daemon=True).start()
+    probe = r'''
+import json, socket, sys
+from pathlib import Path
+from pedacito import isolation
+proj, own, foreign = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+iso = isolation.create_isolated_environment(
+    project_roots=[proj], env=__import__("os").environ.copy(),
+    backend="landlock")
+isolation.apply_isolated_environment(iso)
+isolation.enforce_isolated(iso)
+out = {}
+for label, path in (("own", own), ("foreign", foreign)):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1)
+    try:
+        s.connect(path)
+        s.sendall((b"OWN2" if label == "own" else b"ESCAPE2"))
+        out[label] = "ok"
+    except Exception as exc:
+        out[label] = type(exc).__name__
+    finally:
+        s.close()
+out["cleanup"] = isolation.cleanup_isolated_environment(iso)
+print("RESULT=" + json.dumps(out))
+'''
+    home = tmp_path / "home"
+    home.mkdir()
+    env = _clean_env({
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_STATE_HOME": str(home / ".local" / "state"),
+    })
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", probe, str(proj), str(own_path),
+             str(foreign_path)],
+            env=env, capture_output=True, text=True, encoding="utf-8",
+            timeout=30)
+    finally:
+        for srv in servers:
+            srv.close()
+        # Let the accept threads observe the connections/closes.
+        import time
+        time.sleep(0.15)
+    assert done.returncode == 0, done.stderr
+    line = [l for l in done.stdout.splitlines() if l.startswith("RESULT=")][-1]
+    out = json.loads(line.split("=", 1)[1])
+    assert out["own"] == "ok", out
+    assert out["foreign"] != "ok", out
+    assert received["own"] == [b"OWN2"], received
+    assert received["foreign"] == [], received
