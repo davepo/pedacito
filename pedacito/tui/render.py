@@ -2605,7 +2605,8 @@ class RenderMixin:
         in_diff_fence = False
         in_code_fence = False
         role_used = False
-        for raw in body.splitlines() or [""]:
+        raw_lines = body.splitlines() or [""]
+        for raw_idx, raw in enumerate(raw_lines):
             stripped_raw = raw.strip()
             if not fence_char:
                 opened = _fence_open(raw)
@@ -2682,7 +2683,21 @@ class RenderMixin:
             rest = raw[lead:]
             marker = re.match(r"(?:[-*+]\s+|\d+[.)]\s+|>\s+)", rest)
             extra = len(marker.group(0)) if marker else 0
-            cont_indent = gutter + " " * (lead + extra)
+            hang_col = lead + extra
+            if not marker and lead == 2:
+                # Two-column help/keys rows: wrap beneath the description
+                # column rather than at the outer gutter. A command row whose
+                # description starts on the next explicitly-indented line uses
+                # that continuation column.
+                gap = re.search(r"(?<=\S)( {2,})(?=\S)", raw)
+                if gap:
+                    hang_col = gap.end(1)
+                elif rest.startswith("/") and raw_idx + 1 < len(raw_lines):
+                    nxt = raw_lines[raw_idx + 1]
+                    nlead = len(nxt) - len(nxt.lstrip(" "))
+                    if nlead > lead and not nxt.lstrip().startswith("/"):
+                        hang_col = nlead
+            cont_indent = gutter + " " * hang_col
             styled_raw = self._markdown_inline(raw)
             start_idx = len(chunks)
             wrapped = _wrap_ansi_text(
