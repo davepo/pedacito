@@ -3629,14 +3629,23 @@ class DaemonServer:
             logger.debug("Could not recover durable reviews: %s", exc)
             return []
 
-    def _stream_events(self, handler: BaseHTTPRequestHandler,
-                       query: dict[str, list[str]]) -> None:
-        parts = [p for p in urlparse(handler.path).path.split("/") if p]
-        ws = self.get_session(parts[2]) if len(parts) == 4 else None
-        if ws is None:
-            self._json(handler, 404, {"error": "session not found"})
-            return
-        raw_after = str((query.get("after") or [""])[0] or "").strip()
+    @staticmethod
+    def _event_replay_after(handler: BaseHTTPRequestHandler,
+                            query: dict[str, list[str]]) -> int:
+        """Resolve the exclusive replay cursor from query/Last-Event-ID.
+
+        `after` (or the `since` / `last_event_id` aliases) names the cursor
+        explicitly; otherwise the standard SSE `Last-Event-ID` header from a
+        reconnect is used. A non-numeric or `resync` value fails open to 0 so
+        the client at least receives the retained event window instead of an
+        empty stream.
+        """
+        raw_after = ""
+        for key in ("after", "since", "last_event_id", "last-event-id"):
+            vals = query.get(key) or []
+            if vals and str(vals[0] or "").strip():
+                raw_after = str(vals[0]).strip()
+                break
         if not raw_after:
             headers = getattr(handler, "headers", None)
             try:
@@ -3645,10 +3654,21 @@ class DaemonServer:
                      else "") or "").strip()
             except (AttributeError, TypeError, ValueError):
                 raw_after = ""
+        if raw_after.lower() == "resync":
+            return 0
         try:
-            after = max(0, int(raw_after)) if raw_after else 0
+            return max(0, int(raw_after)) if raw_after else 0
         except (TypeError, ValueError):
-            after = 0
+            return 0
+
+    def _stream_events(self, handler: BaseHTTPRequestHandler,
+                       query: dict[str, list[str]]) -> None:
+        parts = [p for p in urlparse(handler.path).path.split("/") if p]
+        ws = self.get_session(parts[2]) if len(parts) == 4 else None
+        if ws is None:
+            self._json(handler, 404, {"error": "session not found"})
+            return
+        after = self._event_replay_after(handler, query)
         once = str((query.get("once") or ["0"])[0]).lower() in (
             "1", "true", "yes")
         bus = getattr(ws.ctx, "event_bus", None)

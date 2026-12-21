@@ -167,6 +167,52 @@ def test_sessions_are_isolated_and_replay_events(server, tmp_path):
     assert "editor-2" in attached["attached_clients"]
 
 
+def test_sse_last_event_id_replays_blackboard_events_non_empty(server, tmp_path):
+    """R09 TRAN-1: Last-Event-ID replay (JSON once and streaming SSE) returns
+    the ordered, non-empty frames after the cursor for real blackboard events."""
+    import urllib.request
+    srv, info, _state = server
+    root = tmp_path / "sse-replay"
+    root.mkdir()
+    token = info["token"]
+    code, created = _request(info, "POST", "/v1/sessions",
+                             {"root": str(root)}, token=token)
+    assert code == 201
+    sid = created["session_id"]
+    ws = srv.get_session(sid)
+    cursor = ws.ctx.event_bus.seq
+    for i in range(3):
+        code, published = _request(
+            info, "POST", "/v1/blackboard/publish",
+            {"scope": "global", "topic": "sse-test", "payload": {"i": i}},
+            token=token)
+        assert code == 200 and published.get("ok") is True
+
+    def get_events(path):
+        req = urllib.request.Request(
+            str(info["url"]).rstrip("/") + path,
+            headers={"X-Pedacito-Token": token,
+                     "Last-Event-ID": str(cursor)})
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=5.0) as resp:
+            return int(getattr(resp, "status", 200) or 200), resp.read().decode()
+
+    status, raw = get_events(f"/v1/sessions/{sid}/events?once=1")
+    assert status == 200
+    payload = json.loads(raw)
+    seqs = [e["seq"] for e in payload["events"]]
+    assert len(seqs) == 3 and seqs == sorted(seqs)
+    assert all(seq > cursor for seq in seqs)
+    assert all(e["kind"] == "blackboard_message" for e in payload["events"])
+
+    status, body = get_events(f"/v1/sessions/{sid}/events?timeout=0.25")
+    assert status == 200
+    frames = [line for line in body.splitlines() if line.startswith("id:")]
+    ids = [int(line.split(":", 1)[1].strip()) for line in frames]
+    assert ids == seqs
+    assert all(seq > cursor for seq in ids)
+
+
 def test_worktree_session_and_resource_teardown(server, tmp_path):
     srv, info, _state = server
     root = tmp_path / "repo"
