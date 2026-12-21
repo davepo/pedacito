@@ -1872,23 +1872,32 @@ def _decode_literal_escaped_newlines(text: str) -> str:
         return alt
 
 
+def _strip_prefixed_lines(body: str) -> tuple[str, bool]:
+    """Strip read-style ``NNN | `` prefixes from whichever lines carry one."""
+    lines = body.split("\n")
+    out: list[str] = []
+    changed = False
+    for ln in lines:
+        m = re.match(r"^[ \t]*\d+[ \t]*\|[ \t]?(.*)$", ln)
+        if m:
+            changed = True
+            out.append(m.group(1))
+        else:
+            out.append(ln)
+    return "\n".join(out), changed
+
+
 def _strip_numbered_body(body: str) -> tuple[str, bool]:
     lines = body.split("\n")
     nonempty = [ln for ln in lines if ln.strip()]
     if not nonempty:
         return body, False
-    out: list[str] = []
-    matched = 0
-    for ln in lines:
-        m = re.match(r"^[ \t]*\d+[ \t]*\|[ \t]?(.*)$", ln)
-        if m:
-            matched += 1
-            out.append(m.group(1))
-        else:
-            out.append(ln)
+    new_body, changed = _strip_prefixed_lines(body)
+    matched = sum(1 for ln in lines
+                  if re.match(r"^[ \t]*\d+[ \t]*\|", ln))
     if matched != len(nonempty):
         return body, False
-    return "\n".join(out), True
+    return new_body, changed
 
 
 def _normalize_numbered_edit_reply(reply: str) -> str:
@@ -1935,6 +1944,17 @@ def _normalize_numbered_edit_reply(reply: str) -> str:
         replace = "\n".join(lines[sep_idx + 1:close_idx])
         new_search, c1 = _strip_numbered_body(search)
         new_replace, c2 = _strip_numbered_body(replace)
+        if c1 or c2:
+            # A mixed body (a quoted numbered line plus a newly added
+            # unprefixed line, e.g. an appended marker) must be stripped too;
+            # leaving the prefix on only one side writes "NNN | " into the
+            # file and mutates the quoted existing line.
+            if not c1:
+                new_search, p1 = _strip_prefixed_lines(search)
+                c1 = c1 or p1
+            if not c2:
+                new_replace, p2 = _strip_prefixed_lines(replace)
+                c2 = c2 or p2
         c3 = c4 = False
         if target.lower().endswith(".py"):
             dec_search = _decode_literal_escaped_newlines(new_search)

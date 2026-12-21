@@ -677,3 +677,24 @@ def test_line_numbered_edit_reply_recovered_on_fix_task(tmp_path):
     assert "4 |" not in text
     assert "self.assertTrue(cfgcheck.valid(\"x=y\"))" in text
     assert tr.applied is True
+
+
+def test_numbered_mixed_replace_preserves_existing_line_and_appends(tmp_path):
+    """FUNC-2: a numbered SEARCH with a mixed numbered+new REPLACE must strip
+    the read prefix from BOTH sides, preserving the existing line byte-exact."""
+    from pedacito.edits import apply_edits, parse_edits
+    from pedacito.loop.phases.verify import _normalize_numbered_edit_reply
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "a.txt").write_text("PRE_EXISTING_DIRT_A\n", encoding="utf-8")
+    reply = (
+        "--- FILE: a.txt\n<<<<<<< SEARCH\n"
+        "1 | PRE_EXISTING_DIRT_A\n=======\n"
+        "1 | PRE_EXISTING_DIRT_A\nSTOP_MARKER_51C9\n>>>>>>> REPLACE\n")
+    fixed = _normalize_numbered_edit_reply(reply)
+    edits = parse_edits(fixed)
+    assert len(edits) == 1
+    results = apply_edits(root, edits, backup=False, dry_run=False)
+    assert [r.ok for r in results] == [True], [r.message for r in results]
+    assert (root / "a.txt").read_text(encoding="utf-8") == (
+        "PRE_EXISTING_DIRT_A\nSTOP_MARKER_51C9\n")
