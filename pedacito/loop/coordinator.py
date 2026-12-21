@@ -407,6 +407,13 @@ class RunCoordinator:
                     cfg.__dict__.pop(attr, None)
                 except Exception:
                     pass
+            # Ticking a checklist item uses atomic_update_text, whose advisory
+            # lock leaves a zero-byte PLAN.md.lock behind. Clean it once the
+            # run is finished so it is not a stale workspace artifact.
+            try:
+                workspace.cleanup_empty_lock_file(Path(plan_path))
+            except Exception:
+                pass
 
     def _run_loop_body(
         self, root, cfg, client, idx, plan_path, apply, verify,

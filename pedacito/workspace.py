@@ -1804,6 +1804,30 @@ def _advisory_file_lock(path: Path):
         fh.close()
 
 
+def cleanup_empty_lock_file(target: Path | str) -> bool:
+    """Remove a zero-byte ``<target>.lock`` advisory-lock sidecar.
+
+    Called at quiescent points (a finished Auto run, a checkpoint restore or
+    a completed memory save) so the empty lock files left behind by
+    ``atomic_update_text`` / ``atomic_update_json`` do not linger as stale
+    workspace artifacts. Only regular zero-byte files are removed; a lock
+    held by another writer is left untouched.
+    """
+    lock_path = Path(str(target) + ".lock")
+    try:
+        st = lock_path.lstat()
+    except OSError:
+        return False
+    import stat as _stat
+    if not _stat.S_ISREG(st.st_mode) or st.st_size != 0:
+        return False
+    try:
+        lock_path.unlink()
+        return True
+    except OSError:
+        return False
+
+
 def _read_text_retry(p: Path) -> str:
     """Read `p`, retrying transient `PermissionError` (a Windows sharing
     violation) with bounded backoff. Raises `FileNotFoundError` when the file

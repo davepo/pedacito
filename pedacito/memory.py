@@ -210,6 +210,7 @@ def _update_memory(path: Path, mutate) -> None:
         mutate(data)
         return _serialize(data)
     workspace.atomic_update_text(path, updater)
+    workspace.cleanup_empty_lock_file(path)
 
 
 def guess_category(text: str) -> str:
@@ -486,6 +487,8 @@ def _update_records(path: Path | None, mutate) -> None:
         workspace.atomic_update_json(path, mutate)
     except OSError:
         pass
+    finally:
+        workspace.cleanup_empty_lock_file(path)
 
 
 def _cap_rows(rows: dict[str, dict]) -> dict[str, dict]:

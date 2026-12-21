@@ -38,7 +38,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import fileio, recovery_store, security
+from . import fileio, recovery_store, security, workspace
 from .index import state_dir
 
 _REAL_COPY_FILE_ATOMIC = fileio.copy_file_atomic
@@ -2654,8 +2654,23 @@ def restore_checkpoint(root, checkpoint_id: str, files=None,
     accepted-effect capture stream.
     """
     with _suppress_effect_capture():
-        return _restore_checkpoint_impl(
+        result = _restore_checkpoint_impl(
             root, checkpoint_id, files=files, dry_run=dry_run)
+    if not dry_run:
+        _cleanup_workspace_lock_artifacts(root)
+    return result
+
+
+def _cleanup_workspace_lock_artifacts(root) -> None:
+    """Remove zero-byte PLAN.md.lock / memory.md.lock after a restore/undo."""
+    root_p = Path(root)
+    for target in (root_p / "PLAN.md",
+                   root_p / ".pedacito" / "memory.md",
+                   root_p / ".pedacito" / "memory_records.json"):
+        try:
+            workspace.cleanup_empty_lock_file(target)
+        except Exception:
+            pass
 
 
 def _undo_clobber_warning(root, head_entry: dict) -> str:
@@ -3445,6 +3460,7 @@ def _apply_reversal_plan(
             "safety": safety,
             "safety_id": str(safety.get("id")) if safety else "",
         })
+        _cleanup_workspace_lock_artifacts(root)
         if root_task_id:
             result["root_task_id"] = root_task_id
         result.setdefault("conflicts", [])
