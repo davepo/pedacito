@@ -2144,9 +2144,16 @@ def _dispatch_main(argv=None) -> int:
         # initialize/session/new with no model server; a prompt turn still runs
         # through the same engine and the already-built LLMClient (DF-015).
         defer_model = args.cmd == "acp"
+        task_summaries_ok = not defer_model
+        if not defer_model and args.cmd in ("ask", "auto") \
+                and not getattr(args, "replay", None):
+            _task_pre = str(getattr(args, "task", "") or "").strip()
+            if _task_pre:
+                _proceed, task_summaries_ok = _cli_task_context_preflight(
+                    args, cfg, client, _task_pre)
         idx = _get_index(args, cfg, None if defer_model else client,
                          rebuild=getattr(args, "reindex", False),
-                         summarise=not defer_model)
+                         summarise=not defer_model and task_summaries_ok)
         # Evict resident models on other local servers (e.g. Strata <-> Lemonade)
         # before loading this profile so they never fight for VRAM/RAM.
         if not defer_model and _cli_evict_other_local_servers(cfg):
@@ -2156,7 +2163,8 @@ def _dispatch_main(argv=None) -> int:
         # silently inside the first gather step.
         if not defer_model:
             client.warmup()
-        if not defer_model and args.cmd in ("ask", "chat", "auto", "rpc") \
+        if not defer_model and task_summaries_ok \
+                and args.cmd in ("ask", "chat", "auto", "rpc") \
                 and cfg.refresh_summaries:
             index_mod.refresh_summaries(
                 idx, roles_mod.client_for(cfg, "summarizer", client), cfg,
