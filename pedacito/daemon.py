@@ -1959,6 +1959,10 @@ class DaemonServer:
                 supplied = auth[7:].strip()
         if not supplied:
             return False
+        # A valid token is ASCII; reject any non-ASCII value fail-closed with
+        # a clean 401 (never compare or treat it as passing).
+        if not supplied.isascii():
+            return False
         # Compare as UTF-8 bytes so a non-ASCII header value answers 401
         # instead of raising a 500 TypeError from `hmac.compare_digest`.
         return hmac.compare_digest(supplied.encode("utf-8"),

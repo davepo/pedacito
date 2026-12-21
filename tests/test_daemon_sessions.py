@@ -466,3 +466,23 @@ def test_rpc_hello_and_status_include_protocol_version():
     status = srv.dispatch({"id": 2, "method": "status"})
     assert status["result"]["protocol_version"] == "0.5.2"
     assert "capabilities" in status["result"]
+
+
+def test_non_ascii_bearer_and_token_headers_return_401(server):
+    srv, info, _state = server
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for headers in ({"X-Pedacito-Token": "caf\u00e9-token"},
+                    {"Authorization": "Bearer caf\u00e9-token"}):
+        req = urllib.request.Request(
+            str(info["url"]).rstrip("/") + "/v1/health",
+            headers={"Accept": "application/json", **headers},
+            method="GET")
+        try:
+            with opener.open(req, timeout=4.0) as response:
+                status = int(getattr(response, "status", 200) or 200)
+                payload = json.loads(response.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            status = int(exc.code)
+            payload = json.loads(exc.read().decode("utf-8") or "{}")
+        assert status == 401, (headers, status, payload)
+        assert payload.get("error") == "unauthorized"
