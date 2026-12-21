@@ -137,9 +137,11 @@ RUNNER = r"""
 const fs = require('fs');
 const vm = require('vm');
 const apiCalls = [];
+const pendingRequests = [];
 let nextResponse = null;
 let responseMode = 'immediate';
-let deferredResolve = null;
+let lastBlobParts = null;
+let lastDownload = null;
 const context = {
   console,
   PDC: {
@@ -149,12 +151,29 @@ const context = {
     api: (path) => {
       apiCalls.push(path);
       if (responseMode === 'defer') {
-        return new Promise((resolve) => { deferredResolve = resolve; });
+        return new Promise((resolve, reject) => {
+          pendingRequests.push({ path, resolve, reject });
+        });
       }
-      return Promise.resolve(nextResponse || { ok: false, detail: 'unexpected' });
+      return Promise.resolve(typeof nextResponse === 'function'
+        ? nextResponse(path)
+        : (nextResponse || { ok: false, detail: 'unexpected' }));
     },
   },
-  Blob: function () {}, URL: {}, document: undefined, setTimeout,
+  Blob: function (parts) { lastBlobParts = Array.prototype.slice.call(parts); },
+  URL: { createObjectURL: () => 'blob:test', revokeObjectURL: () => {} },
+  document: {
+    body: { appendChild: () => {} },
+    createElement: () => {
+      const anchor = {
+        href: '', download: '',
+        click: () => { lastDownload = { href: anchor.href, download: anchor.download }; },
+        remove: () => {},
+      };
+      return anchor;
+    },
+  },
+  setTimeout,
 };
 vm.createContext(context);
 vm.runInContext(fs.readFileSync(process.argv[2], 'utf8'), context);
@@ -166,11 +185,29 @@ function clone(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
+function resetApi(mode) {
+  apiCalls.length = 0;
+  pendingRequests.length = 0;
+  responseMode = mode || 'immediate';
+  nextResponse = null;
+  lastBlobParts = null;
+  lastDownload = null;
+}
+
+function sessionQueryFixtures(report, sid) {
+  report.identity.query = {
+    scope: 'session', root_task_id: 'camp_g6a_nested', session_id: sid,
+  };
+  const attempts = ((report.detail || {}).attempts) || [];
+  attempts.forEach((row) => { row.session_id = sid; });
+  return report;
+}
+
 function sessionFixture() {
   const report = clone(populated);
   report.identity.ledger_revision = 14;
   report.identity.freshness = 'fresh';
-  report.identity.query = { scope: 'session', root_task_id: 'camp_g6a_nested' };
+  sessionQueryFixtures(report, 'ses_g6a_coord');
   report.coverage = {
     dispatched_attempts: 1, complete: 1, partial: 0, missing: 0,
     pre_dispatch_refusals_excluded: 0,
@@ -207,6 +244,7 @@ function sessionFixture() {
 function sessionBReport() {
   const report = sessionFixture();
   report.identity.ledger_revision = 22;
+  sessionQueryFixtures(report, 'ses_B');
   report.summary.known_cost.amount_micro_usd = 4000;
   report.summary.cumulative = {
     prompt_tokens: 2000, completion_tokens: 100, cached_tokens: 0,
@@ -218,6 +256,17 @@ function sessionBReport() {
   attempt.session_id = 'ses_B';
   attempt.tokens = { prompt: 2000, completion: 100 };
   attempt.cost.actual_micro_usd = 4000;
+  return report;
+}
+
+function variantReport(revision, micro, entryId, sid) {
+  const report = sessionFixture();
+  report.identity.ledger_revision = revision;
+  sessionQueryFixtures(report, sid || 'ses_g6a_coord');
+  report.summary.known_cost.amount_micro_usd = micro;
+  report.detail.attempts[0].entry_id = entryId;
+  report.detail.attempts[0].attempt_id = 'att_' + entryId;
+  report.detail.attempts[0].cost.actual_micro_usd = micro;
   return report;
 }
 
@@ -297,6 +346,12 @@ function rejectLine(lines, needle) {
   }
 }
 
+function expectNoTreeCalls() {
+  if (apiCalls.some((path) => path.includes('scope=tree'))) {
+    throw new Error('unexpected tree-scope request: ' + JSON.stringify(apiCalls));
+  }
+}
+
 async function flush() {
   await new Promise((resolve) => setTimeout(resolve, 0));
   await Promise.resolve();
@@ -358,23 +413,23 @@ async function main() {
   rejectLine(Usage.summaryLines(zeroProvisional),
     'Headroom: bounded $0.000000 [confirmed zero]');
 
-  // Initial null/{} report with a sessionId auto-loads on mount, without a
-  // Detail or Refresh click, and never issues a duplicate request.
+  // Initial null/{} report with a sessionId paints Loading… first (never a
+  // false empty claim), auto-loads on mount, and issues no duplicate request.
   for (const initialReport of [null, {}]) {
     context.__resetHooks();
-    apiCalls.length = 0;
-    responseMode = 'immediate';
+    resetApi('immediate');
     nextResponse = { ok: true, report: populated };
     const props = { report: initialReport, sessionId: 'ses_g6a_coord', compact: true };
     let tree = context.__render(Usage.UsageEvidence, props);
     if (interpolatedAfter(tree, 'data-contract=') !== 'unknown') {
       throw new Error('initial data-contract was not unknown');
     }
-    if (initialReport === null) {
-      const before = collectLines(tree);
-      if (before.length !== 1 || before[0] !== 'No usage evidence yet') {
-        throw new Error('initial empty summary regressed:\n' + before.join('\n'));
-      }
+    const before = collectLines(tree);
+    if (before.length !== 1 || before[0] !== 'Loading…') {
+      throw new Error('initial paint did not show Loading…:\n' + before.join('\n'));
+    }
+    if (collectText(tree).join('\n').includes('No usage evidence yet')) {
+      throw new Error('initial paint falsely claimed no usage evidence yet');
     }
     await flush();
     if (apiCalls.length !== 1
@@ -399,15 +454,17 @@ async function main() {
     }
   }
 
-  // Loading state is honest while the mount request is still pending.
+  // Loading state stays honest while the mount request is pending.
   context.__resetHooks();
-  apiCalls.length = 0;
-  responseMode = 'defer';
-  deferredResolve = null;
+  resetApi('defer');
   let tree = context.__render(Usage.UsageEvidence,
     { report: null, sessionId: 'ses_g6a_coord', compact: true });
   await flush();
-  if (!deferredResolve) throw new Error('mount auto-load did not call api');
+  if (pendingRequests.length !== 1
+      || pendingRequests[0].path !== '/api/sessions/ses_g6a_coord/usage?scope=session&refresh=0') {
+    throw new Error('mount auto-load did not issue one session request: '
+      + JSON.stringify(pendingRequests.map((r) => r.path)));
+  }
   tree = context.__render(Usage.UsageEvidence,
     { report: null, sessionId: 'ses_g6a_coord', compact: true });
   let loadingTree = collectText(tree).join('\n');
@@ -418,10 +475,7 @@ async function main() {
     throw new Error('loading placeholder showed empty evidence text:\n'
       + collectLines(tree).join('\n'));
   }
-  const finishLoading = deferredResolve;
-  deferredResolve = null;
-  responseMode = 'immediate';
-  finishLoading({ ok: true, report: populated });
+  pendingRequests.shift().resolve({ ok: true, report: populated });
   await flush();
   tree = context.__render(Usage.UsageEvidence,
     { report: null, sessionId: 'ses_g6a_coord', compact: true });
@@ -429,8 +483,7 @@ async function main() {
 
   // A usable summary already on props must not trigger a duplicate mount load.
   context.__resetHooks();
-  apiCalls.length = 0;
-  responseMode = 'immediate';
+  resetApi('immediate');
   nextResponse = { ok: true, report: populated };
   const populatedProps = { report: populated, sessionId: 'ses_g6a_coord', compact: true };
   tree = context.__render(Usage.UsageEvidence, populatedProps);
@@ -441,10 +494,9 @@ async function main() {
   }
   assertLoaded(collectLines(tree), tree);
 
-  // Stale props.report: Refresh replaces summary and contract with loaded report.
+  // Stale props.report: Refresh replaces summary/contract using session scope.
   context.__resetHooks();
-  apiCalls.length = 0;
-  responseMode = 'immediate';
+  resetApi('immediate');
   const staleProps = { report: stale, sessionId: 'ses_g6a_coord', compact: true };
   tree = context.__render(Usage.UsageEvidence, staleProps);
   const before = collectLines(tree);
@@ -458,7 +510,7 @@ async function main() {
   handlerFor(tree, 'Refresh')();
   await flush();
   if (apiCalls.length !== 1 || apiCalls[0] !== '/api/sessions/ses_g6a_coord/usage'
-      + '?scope=tree&tree=camp_g6a_nested&refresh=1') {
+      + '?scope=session&refresh=1') {
     throw new Error('unexpected refresh paths: ' + JSON.stringify(apiCalls));
   }
   tree = context.__render(Usage.UsageEvidence, staleProps);
@@ -469,12 +521,171 @@ async function main() {
     throw new Error('stale props summary survived refresh:\n' + after.join('\n'));
   }
 
+  // Realistic session-style report (scope=session AND lineage root_task_id):
+  // mount auto-load, Detail, Refresh and JSON/CSV export must stay session scope.
+  context.__resetHooks();
+  resetApi('immediate');
+  nextResponse = { ok: true, report: session };
+  const sessionProps = { report: null, sessionId: 'ses_g6a_coord', compact: true };
+  tree = context.__render(Usage.UsageEvidence, sessionProps);
+  await flush();
+  if (apiCalls.length !== 1
+      || apiCalls[0] !== '/api/sessions/ses_g6a_coord/usage?scope=session&refresh=0') {
+    throw new Error('realistic session auto-load path: ' + JSON.stringify(apiCalls));
+  }
+  tree = context.__render(Usage.UsageEvidence, sessionProps);
+  let realisticLines = collectLines(tree);
+  expectLine(realisticLines, 'Usage evidence: wp9619.usage-report.v1 · revision 14'
+    + ' · fresh · scope=session · timezone=UTC');
+  expectLine(realisticLines, 'Coverage: dispatched=1 complete=1 partial=0 missing=0');
+  expectLine(realisticLines, 'Known cost: $0.003000 [calculated]');
+  expectLine(realisticLines, 'Headroom: bounded $0.019230 [confirmed]');
+  rejectLine(realisticLines, 'Headroom: bounded $0.019230 [calculated]');
+
+  // Manual Refresh is an explicit new request in the same session scope.
+  nextResponse = { ok: true, report: session };
+  handlerFor(tree, 'Refresh')();
+  await flush();
+  if (apiCalls.length !== 2
+      || apiCalls[1] !== '/api/sessions/ses_g6a_coord/usage?scope=session&refresh=1') {
+    throw new Error('refresh after auto-load changed scope: ' + JSON.stringify(apiCalls));
+  }
+  tree = context.__render(Usage.UsageEvidence, sessionProps);
+  expectLine(collectLines(tree), 'Known cost: $0.003000 [calculated]');
+
+  // Repeated state-poll renders (hidden drawer) must not trigger new requests.
+  const callsAfterRefresh = apiCalls.length;
+  for (let i = 0; i < 4; i++) tree = context.__render(Usage.UsageEvidence, sessionProps);
+  await flush();
+  tree = context.__render(Usage.UsageEvidence, sessionProps);
+  if (apiCalls.length !== callsAfterRefresh) {
+    throw new Error('state-poll re-renders issued requests: ' + JSON.stringify(apiCalls));
+  }
+
+  // JSON/CSV exports stay session scope and carry the one attempt row identity.
+  nextResponse = {
+    ok: true, filename: 'usage-ses_g6a_coord.json', content: JSON.stringify(session),
+  };
+  handlerForStatic(tree, 'JSON')();
+  await flush();
+  if (apiCalls.length !== 3
+      || apiCalls[2] !== '/api/sessions/ses_g6a_coord/usage/export?format=json'
+        + '&scope=session&refresh=0') {
+    throw new Error('JSON export changed scope: ' + JSON.stringify(apiCalls));
+  }
+  if (!lastDownload || lastDownload.download !== 'usage-ses_g6a_coord.json') {
+    throw new Error('JSON export filename missing: ' + JSON.stringify(lastDownload));
+  }
+  const downloadedJson = JSON.parse(lastBlobParts.join(''));
+  if (downloadedJson.detail.attempts.length !== 1
+      || downloadedJson.detail.attempts[0].entry_id !== 'ent_r8_coord_1'
+      || downloadedJson.summary.known_cost.amount_micro_usd !== 3000) {
+    throw new Error('JSON export row/totals mismatch: ' + lastBlobParts.join(''));
+  }
+  nextResponse = {
+    ok: true, filename: 'usage-ses_g6a_coord.csv',
+    content: 'entry_id,attempt_id\nent_r8_coord_1,att_r8_coord_1\n',
+  };
+  handlerForStatic(tree, 'CSV')();
+  await flush();
+  if (apiCalls.length !== 4
+      || apiCalls[3] !== '/api/sessions/ses_g6a_coord/usage/export?format=csv'
+        + '&scope=session&refresh=0') {
+    throw new Error('CSV export changed scope: ' + JSON.stringify(apiCalls));
+  }
+  if (!lastDownload || lastDownload.download !== 'usage-ses_g6a_coord.csv'
+      || !lastBlobParts.join('').includes('ent_r8_coord_1')) {
+    throw new Error('CSV export row identity missing: '
+      + JSON.stringify(lastDownload) + ' ' + lastBlobParts.join(''));
+  }
+  expectNoTreeCalls();
+
+  // Parent rootTaskId prop must not promote a session report/request to tree.
+  context.__resetHooks();
+  resetApi('immediate');
+  nextResponse = { ok: true, report: session };
+  const rootPropSession = {
+    report: null, sessionId: 'ses_g6a_coord', rootTaskId: 'parent_ROOT', compact: true,
+  };
+  tree = context.__render(Usage.UsageEvidence, rootPropSession);
+  await flush();
+  if (apiCalls.length !== 1
+      || apiCalls[0] !== '/api/sessions/ses_g6a_coord/usage?scope=session&refresh=0') {
+    throw new Error('parent root promoted session auto-load: ' + JSON.stringify(apiCalls));
+  }
+  tree = context.__render(Usage.UsageEvidence, rootPropSession);
+  nextResponse = { ok: true, report: session };
+  handlerFor(tree, 'Refresh')();
+  await flush();
+  if (apiCalls.length !== 2
+      || apiCalls[1] !== '/api/sessions/ses_g6a_coord/usage?scope=session&refresh=1') {
+    throw new Error('parent root promoted session Refresh: ' + JSON.stringify(apiCalls));
+  }
+  expectNoTreeCalls();
+
+  // Explicit tree mode (scope=tree report/root) still requests tree scope.
+  context.__resetHooks();
+  resetApi('immediate');
+  const treeReport = clone(session);
+  treeReport.identity.query = { scope: 'tree', root_task_id: 'root_tree' };
+  nextResponse = { ok: true, report: treeReport };
+  const treeProps = {
+    report: null, sessionId: 'ses_g6a_coord', scope: 'tree',
+    rootTaskId: 'root_tree', compact: true,
+  };
+  tree = context.__render(Usage.UsageEvidence, treeProps);
+  await flush();
+  if (apiCalls.length !== 1
+      || apiCalls[0] !== '/api/sessions/ses_g6a_coord/usage'
+        + '?scope=tree&tree=root_tree&refresh=0') {
+    throw new Error('explicit tree auto-load path: ' + JSON.stringify(apiCalls));
+  }
+  tree = context.__render(Usage.UsageEvidence, treeProps);
+  expectLine(collectLines(tree), 'Usage evidence: wp9619.usage-report.v1 · revision 14'
+    + ' · fresh · scope=tree · timezone=UTC');
+  nextResponse = { ok: true, report: treeReport };
+  handlerFor(tree, 'Refresh')();
+  await flush();
+  if (apiCalls.length !== 2
+      || apiCalls[1] !== '/api/sessions/ses_g6a_coord/usage'
+        + '?scope=tree&tree=root_tree&refresh=1') {
+    throw new Error('explicit tree Refresh path: ' + JSON.stringify(apiCalls));
+  }
+  tree = context.__render(Usage.UsageEvidence, treeProps);
+  nextResponse = {
+    ok: true, filename: 'usage-ses_g6a_coord.json', content: JSON.stringify(treeReport),
+  };
+  handlerForStatic(tree, 'JSON')();
+  await flush();
+  if (apiCalls.length !== 3
+      || apiCalls[2] !== '/api/sessions/ses_g6a_coord/usage/export?format=json'
+        + '&scope=tree&tree=root_tree&refresh=0') {
+    throw new Error('explicit tree export path: ' + JSON.stringify(apiCalls));
+  }
+
+  // Explicit tree mode from a supplied tree report (no scope prop) still works.
+  context.__resetHooks();
+  resetApi('immediate');
+  const treeReportProps = {
+    report: treeReport, sessionId: 'ses_g6a_coord', compact: true,
+  };
+  tree = context.__render(Usage.UsageEvidence, treeReportProps);
+  await flush();
+  tree = context.__render(Usage.UsageEvidence, treeReportProps);
+  nextResponse = { ok: true, report: treeReport };
+  handlerFor(tree, 'Refresh')();
+  await flush();
+  if (apiCalls.length !== 1
+      || apiCalls[0] !== '/api/sessions/ses_g6a_coord/usage'
+        + '?scope=tree&tree=root_tree&refresh=1') {
+    throw new Error('supplied tree report Refresh path: ' + JSON.stringify(apiCalls));
+  }
+
   // sessionId change resets detail/summary and reloads the new authorized session.
   context.__resetHooks();
-  apiCalls.length = 0;
-  responseMode = 'immediate';
+  resetApi('immediate');
   nextResponse = { ok: true, report: populated };
-  const propsA = { report: null, sessionId: 'ses_A', compact: true };
+  const propsA = { report: null, sessionId: 'ses_g6a_coord', compact: true };
   tree = context.__render(Usage.UsageEvidence, propsA);
   await flush();
   tree = context.__render(Usage.UsageEvidence, propsA);
@@ -494,6 +705,9 @@ async function main() {
       || staleSwitch.includes('revision 14')
       || staleSwitch.includes('$0.003000')) {
     throw new Error('stale session A detail/summary rendered for session B: ' + staleSwitch);
+  }
+  if (!collectText(tree).join('\n').includes('Loading…')) {
+    throw new Error('session switch did not paint loading while reloading');
   }
   await flush();
   if (apiCalls.length !== 2
@@ -517,14 +731,15 @@ async function main() {
     throw new Error('session B detail followed stale session:\n' + textB);
   }
 
-  // sessionId change rejects a stale props.report object from the old session
-  // and reloads the new authorized session.
+  // Stale same-object props.report after sessionId switch: reload and keep
+  // Refresh/Export on session scope, never the old lineage root.
   context.__resetHooks();
-  apiCalls.length = 0;
-  responseMode = 'immediate';
+  resetApi('immediate');
   nextResponse = { ok: true, report: populated };
-  const oldReportA = clone(populated);
-  oldReportA.identity.query = { scope: 'session', root_task_id: 'root_OLD_A' };
+  const oldReportA = sessionQueryFixtures(clone(session), 'ses_A');
+  oldReportA.identity.query = {
+    scope: 'session', root_task_id: 'root_OLD_A', session_id: 'ses_A',
+  };
   const oldReportProps = { report: oldReportA, sessionId: 'ses_A', compact: true };
   tree = context.__render(Usage.UsageEvidence, oldReportProps);
   await flush();
@@ -548,7 +763,6 @@ async function main() {
     + ' · fresh · scope=session · timezone=UTC');
   expectLine(switchedLines, 'Known cost: $0.004000 [calculated]');
   rejectLine(switchedLines, 'revision 14');
-  // Refresh/Export after the reload must not fall back to the stale old root.
   nextResponse = { ok: true, report: reportB };
   handlerFor(tree, 'Refresh')();
   await flush();
@@ -567,11 +781,149 @@ async function main() {
     throw new Error('export after session switch used stale root: '
       + JSON.stringify(apiCalls));
   }
+  expectNoTreeCalls();
 
-  // Failed auto-load keeps the actionable error and does not crash.
+  // Changed-object stale props.report (new object containing prior session data)
+  // must not render as current and must reload the new session.
   context.__resetHooks();
-  apiCalls.length = 0;
+  resetApi('immediate');
+  const staleOldProps = { report: oldReportA, sessionId: 'ses_A', compact: true };
+  tree = context.__render(Usage.UsageEvidence, staleOldProps);
+  await flush();
+  tree = context.__render(Usage.UsageEvidence, staleOldProps);
+  expectLine(collectLines(tree), 'Usage evidence: wp9619.usage-report.v1 · revision 14'
+    + ' · fresh · scope=session · timezone=UTC');
+  const changedStale = clone(oldReportA);
+  nextResponse = { ok: true, report: reportB };
+  const changedStaleProps = {
+    report: changedStale, sessionId: 'ses_B', compact: true,
+  };
+  tree = context.__render(Usage.UsageEvidence, changedStaleProps);
+  if (JSON.stringify(tree).includes('ent_r8_coord_1')
+      || JSON.stringify(tree).includes('revision 14')
+      || JSON.stringify(tree).includes('root_OLD_A')) {
+    throw new Error('changed-object stale props leaked into current render: '
+      + JSON.stringify(tree));
+  }
+  await flush();
+  if (apiCalls.length !== 1
+      || apiCalls[0] !== '/api/sessions/ses_B/usage?scope=session&refresh=0') {
+    throw new Error('changed-object stale props did not reload B: '
+      + JSON.stringify(apiCalls));
+  }
+  tree = context.__render(Usage.UsageEvidence, changedStaleProps);
+  expectLine(collectLines(tree), 'Usage evidence: wp9619.usage-report.v1 · revision 22'
+    + ' · fresh · scope=session · timezone=UTC');
+  rejectLine(collectLines(tree), 'revision 14');
+
+  // A->B->A with delayed responses: late old A/B results and late errors never
+  // overwrite the current A render.
+  context.__resetHooks();
+  resetApi('defer');
+  const delayedA = { report: null, sessionId: 'ses_A', compact: true };
+  const delayedB = { report: null, sessionId: 'ses_B', compact: true };
+  tree = context.__render(Usage.UsageEvidence, delayedA);
+  await flush();
+  if (pendingRequests.length !== 1
+      || pendingRequests[0].path !== '/api/sessions/ses_A/usage?scope=session&refresh=0') {
+    throw new Error('A request missing: ' + JSON.stringify(pendingRequests.map((r) => r.path)));
+  }
+  const reqA1 = pendingRequests.shift();
+  tree = context.__render(Usage.UsageEvidence, delayedB);
+  await flush();
+  if (pendingRequests.length !== 1
+      || pendingRequests[0].path !== '/api/sessions/ses_B/usage?scope=session&refresh=0') {
+    throw new Error('B request missing: ' + JSON.stringify(pendingRequests.map((r) => r.path)));
+  }
+  const reqB = pendingRequests.shift();
+  tree = context.__render(Usage.UsageEvidence, delayedA);
+  if (JSON.stringify(tree).includes('revision 14')
+      || !collectText(tree).join('\n').includes('Loading…')) {
+    throw new Error('A->B->A switch did not reset to loading: ' + JSON.stringify(tree));
+  }
+  await flush();
+  if (pendingRequests.length !== 1
+      || pendingRequests[0].path !== '/api/sessions/ses_A/usage?scope=session&refresh=0') {
+    throw new Error('A2 request missing: ' + JSON.stringify(pendingRequests.map((r) => r.path)));
+  }
+  const reqA2 = pendingRequests.shift();
+  const reportA2 = variantReport(44, 5000, 'ent_A2', 'ses_A');
+  reqA2.resolve({ ok: true, report: reportA2 });
+  await flush();
+  tree = context.__render(Usage.UsageEvidence, delayedA);
+  expectLine(collectLines(tree), 'Usage evidence: wp9619.usage-report.v1 · revision 44'
+    + ' · fresh · scope=session · timezone=UTC');
+  expectLine(collectLines(tree), 'Known cost: $0.005000 [calculated]');
+  const reportA1 = variantReport(11, 1000, 'ent_A1', 'ses_A');
+  reqA1.resolve({ ok: true, report: reportA1 });
+  reqB.resolve({ ok: true, report: reportB });
+  await flush();
+  tree = context.__render(Usage.UsageEvidence, delayedA);
+  const lateText = collectText(tree).join('\n');
+  const lateLines = collectLines(tree);
+  if (lateLines.some((line) => line.includes('revision 11')
+      || line.includes('revision 22') || line.includes('$0.001000'))
+      || lateText.includes('ent_A1') || lateText.includes('ent_session_b')) {
+    throw new Error('late A/B response overwrote current A: ' + lateText);
+  }
+  expectLine(lateLines, 'Usage evidence: wp9619.usage-report.v1 · revision 44'
+    + ' · fresh · scope=session · timezone=UTC');
+  expectLine(lateLines, 'Known cost: $0.005000 [calculated]');
+
+  // Late errors from an old session must not surface in the current session.
+  context.__resetHooks();
+  resetApi('defer');
+  tree = context.__render(Usage.UsageEvidence, delayedA);
+  await flush();
+  const oldAReq = pendingRequests.shift();
+  tree = context.__render(Usage.UsageEvidence, delayedB);
+  await flush();
+  const oldBReq = pendingRequests.shift();
+  oldAReq.reject(new Error('old session A failure'));
+  await flush();
+  tree = context.__render(Usage.UsageEvidence, delayedB);
+  if (collectText(tree).join('\n').includes('old session A failure')) {
+    throw new Error('late old-session error leaked into current session');
+  }
+  oldBReq.resolve({ ok: true, report: reportB });
+  await flush();
+  tree = context.__render(Usage.UsageEvidence, delayedB);
+  expectLine(collectLines(tree), 'Usage evidence: wp9619.usage-report.v1 · revision 22'
+    + ' · fresh · scope=session · timezone=UTC');
+
+  // Old export errors are not shown in a newly switched session.
+  context.__resetHooks();
+  resetApi('immediate');
+  const exportAProps = { report: oldReportA, sessionId: 'ses_A', compact: true };
+  tree = context.__render(Usage.UsageEvidence, exportAProps);
+  await flush();
+  tree = context.__render(Usage.UsageEvidence, exportAProps);
+  responseMode = 'defer';
+  handlerForStatic(tree, 'JSON')();
+  await flush();
+  if (pendingRequests.length !== 1
+      || !pendingRequests[0].path.includes('format=json&scope=session&refresh=0')) {
+    throw new Error('old export request missing: '
+      + JSON.stringify(pendingRequests.map((r) => r.path)));
+  }
+  const oldExport = pendingRequests.shift();
   responseMode = 'immediate';
+  nextResponse = { ok: true, report: reportB };
+  tree = context.__render(Usage.UsageEvidence, delayedB);
+  await flush();
+  tree = context.__render(Usage.UsageEvidence, delayedB);
+  oldExport.reject(new Error('old export failure'));
+  await flush();
+  tree = context.__render(Usage.UsageEvidence, delayedB);
+  if (collectText(tree).join('\n').includes('old export failure')) {
+    throw new Error('old export error leaked into current session');
+  }
+  expectLine(collectLines(tree), 'Known cost: $0.004000 [calculated]');
+
+  // Failed auto-load keeps the actionable error visible, manual Refresh retries
+  // it, and a later success recovers the current session cleanly.
+  context.__resetHooks();
+  resetApi('immediate');
   nextResponse = { ok: false, detail: 'denied' };
   const errorProps = { report: null, sessionId: 'ses_g6a_coord', compact: true };
   tree = context.__render(Usage.UsageEvidence, errorProps);
@@ -583,7 +935,6 @@ async function main() {
   if (apiCalls.length !== 1) {
     throw new Error('auto-load error duplicated request: ' + JSON.stringify(apiCalls));
   }
-  // Refresh path still surfaces the server error too.
   handlerFor(tree, 'Refresh')();
   await flush();
   tree = context.__render(Usage.UsageEvidence, errorProps);
@@ -593,10 +944,18 @@ async function main() {
       + '?scope=session&refresh=1') {
     throw new Error('error refresh path: ' + JSON.stringify(apiCalls));
   }
+  nextResponse = { ok: true, report: populated };
+  handlerFor(tree, 'Refresh')();
+  await flush();
+  tree = context.__render(Usage.UsageEvidence, errorProps);
+  if (JSON.stringify(tree).includes('denied')) {
+    throw new Error('current-session error did not recover: ' + JSON.stringify(tree));
+  }
+  assertLoaded(collectLines(tree), tree);
 
   // Empty/unauthorized sessionId fails gracefully without calling the API.
   context.__resetHooks();
-  apiCalls.length = 0;
+  resetApi('immediate');
   nextResponse = { ok: true, report: populated };
   const unauthorizedProps = { report: null, sessionId: '', compact: true };
   tree = context.__render(Usage.UsageEvidence, unauthorizedProps);
@@ -650,7 +1009,7 @@ const useEffect = (effect, deps) => {
     return;
   }
   __effectSlots[i] = { deps: nextDeps, effect };
-  __pendingEffects.push(i);
+  if (!__pendingEffects.includes(i)) __pendingEffects.push(i);
   if (!__effectFlushScheduled) {
     __effectFlushScheduled = true;
     Promise.resolve().then(() => {
@@ -717,3 +1076,16 @@ def test_usage_evidence_summary_and_contract_follow_loaded_report(tmp_path):
     result = _run_node(tmp_path, source)
     assert result.returncode == 0, result.stderr + result.stdout
     assert "usage evidence load regression OK" in result.stdout
+
+
+def test_plan_and_chat_pass_explicit_scope_without_promoting_session_roots():
+    plan = (ROOT / "pedacito/gui/static/views/plan.js").read_text(encoding="utf-8")
+    chat = (ROOT / "pedacito/gui/static/views/chat.js").read_text(encoding="utf-8")
+    assert "const usageScope = String(usageQuery.scope || '').toLowerCase() === 'tree'" in plan
+    assert "const usageRoot = usageScope === 'tree'" in plan
+    assert "scope=${usageScope} rootTaskId=${usageRoot}" in plan
+    assert "rootTaskId=${(s.usage_evidence?.identity?.query || {}).root_task_id || ''}" not in plan
+    assert "const usageReportScope = String(usageQuery.scope || '').toLowerCase();" in chat
+    assert "const usageScope = usageReportScope === 'tree' ? 'tree' : 'session';" in chat
+    assert "scope=${usageScope} rootTaskId=${usageRoot}" in chat
+    assert "rootTaskId=${stats.usage_root_task_id || ''}" not in chat

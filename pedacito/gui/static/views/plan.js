@@ -373,6 +373,12 @@ function TelemetryBar({ children }) {
   const ramText = mem ? `${fmt1(ram.used_gb)} / ${fmt1(ram.total_gb)} GB` : '\u2014';
   const spend = usageCostText(s);
   const footerSpend = usageFooterCostText(s);
+  const usageReport = s.usage_evidence || null;
+  const usageQuery = (usageReport?.identity?.query) || {};
+  const usageScope = String(usageQuery.scope || '').toLowerCase() === 'tree'
+    ? 'tree' : 'session';
+  const usageRoot = usageScope === 'tree'
+    ? String(usageQuery.root_task_id || '') : '';
   const remaining = t.context_tokens ? Math.max(0, 100 - pct).toFixed(1) + '%' : '—';
   const drawer = html`
     <div class="tele-drawer" id="teleDrawer" hidden=${!open} tabIndex="0">
@@ -399,9 +405,9 @@ function TelemetryBar({ children }) {
         ${s.scout_profile ? html`<div><span class="muted">${PDC.t('gui.tele.scout', null, 'Scout')}</span><b>${s.scout_profile}</b></div>` : null}
         ${multiResident ? html`<div><span class="muted">${PDC.t('gui.tele.resident', null, 'Resident models')}</span><b>${residents.join(', ')}</b></div>` : null}
       </div>
-      <${UsageEvidence} report=${s.usage_evidence} compact=${true}
+      <${UsageEvidence} report=${usageReport} compact=${true}
         sessionId=${s.active_thread_store_id || s.session_id}
-        rootTaskId=${(s.usage_evidence?.identity?.query || {}).root_task_id || ''} />
+        scope=${usageScope} rootTaskId=${usageRoot} />
     </div>`;
   return html`
     <footer id="telemetryBar" class=${open ? 'open' : ''}>

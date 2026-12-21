@@ -340,9 +340,10 @@ def test_anonymous_refused_row_allowed_for_session_tree_and_exports_but_foreign_
 def test_real_javascript_projection_labels_detail_and_keyboard_controls():
     source = (ROOT / "pedacito/gui/static/views/usage.js").read_text(encoding="utf-8")
     source = source.replace(
-        "import { html, useState } from '../vendor.js';",
+        "import { html, useEffect, useState } from '../vendor.js';",
         "const html = (strings, ...values) => ({strings, values});"
-        "const useState = (value) => [value, () => {}];")
+        "const useState = (value) => [value, () => {}];"
+        "const useEffect = () => {};")
     source = source.replace(
         "import { PDC } from '../app.js';", "const PDC = globalThis.PDC;")
     source = source.replace("export {", "globalThis.Usage = {")

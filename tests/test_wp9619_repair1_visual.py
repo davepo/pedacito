@@ -205,9 +205,10 @@ def test_f12_production_javascript_uses_canonical_keys_for_en_and_es():
     source = (ROOT / "pedacito/gui/static/views/usage.js").read_text(
         encoding="utf-8")
     source = source.replace(
-        "import { html, useState } from '../vendor.js';",
+        "import { html, useEffect, useState } from '../vendor.js';",
         "const html = (strings, ...values) => ({strings, values});"
-        "const useState = (value) => [value, () => {}];")
+        "const useState = (value) => [value, () => {}];"
+        "const useEffect = () => {};")
     source = source.replace(
         "import { PDC } from '../app.js';", "const PDC = globalThis.PDC;")
     source = source.replace("export {", "globalThis.Usage = {")

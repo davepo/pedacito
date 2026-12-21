@@ -1144,6 +1144,11 @@ function AssistantMsg(props) {
   ));
   const stats = m.stats || {};
   const usageEvidence = stats.usage_evidence || null;
+  const usageQuery = (usageEvidence?.identity?.query) || {};
+  const usageReportScope = String(usageQuery.scope || '').toLowerCase();
+  const usageScope = usageReportScope === 'tree' ? 'tree' : 'session';
+  const usageRoot = usageScope === 'tree'
+    ? String(stats.usage_root_task_id || usageQuery.root_task_id || '') : '';
   const costDisplay = stats.cost_display || 'unknown';
   return html`
     <div class=${'msg assistant' + (m.kind ? ' ' + m.kind : '')}>
@@ -1183,7 +1188,7 @@ function AssistantMsg(props) {
         <${BudgetSummary} m=${m} s=${s} />
         ${usageEvidence ? html`<${UsageEvidence} report=${usageEvidence} compact=${true}
           sessionId=${stats.usage_session_id || handoffSid}
-          rootTaskId=${stats.usage_root_task_id || ''} />` : null}
+          scope=${usageScope} rootTaskId=${usageRoot} />` : null}
       </div>
     </div>`;
 }
