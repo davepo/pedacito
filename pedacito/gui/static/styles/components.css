@@ -690,6 +690,7 @@ body[data-popout="1"] #shellAlerts { display: none !important; }
 .usage-error { color: var(--danger); font-weight: 600; }
 .usage-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
 .usage-actions button { min-height: 30px; }
+.usage-actions button[aria-disabled="true"] { opacity: .45; cursor: default; box-shadow: none; }
 .usage-actions button:focus-visible,
 .usage-detail:focus-visible {
   outline: 3px solid var(--focus-ring, var(--accent));

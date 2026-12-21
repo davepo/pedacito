@@ -552,6 +552,11 @@ function UsageEvidence(props) {
   const pendingAutoLoad = active && !propReportUsable && !!sessionId
     && !loadedReport && !loading && !errorMessage;
   const busy = loading || pendingSwitchLoad || pendingAutoLoad;
+  // Native disabled drops focus to the body. Keep Refresh in the tab order
+  // while loading so completion never has to guess whether to take focus back.
+  const refresh = () => {
+    if (!busy && sessionId) return load(true);
+  };
 
   const setUnauthorized = () => {
     setErrorState({
@@ -700,8 +705,8 @@ function UsageEvidence(props) {
       <button type="button" class="small" aria-expanded=${open ? 'true' : 'false'}
         aria-controls=${'usage-detail-' + (sessionId || 'campaign')} onClick=${toggle}>
         ${tt('detail', 'Detail')}</button>
-      <button type="button" class="small" disabled=${busy || !sessionId}
-        onClick=${() => load(true)}>${tt('refresh', 'Refresh')}</button>
+      <button type="button" class="small" disabled=${!sessionId}
+        aria-disabled=${busy ? 'true' : null} onClick=${refresh}>${tt('refresh', 'Refresh')}</button>
       <button type="button" class="small" disabled=${!sessionId}
         onClick=${() => exportReport('json')}>JSON</button>
       <button type="button" class="small" disabled=${!sessionId}

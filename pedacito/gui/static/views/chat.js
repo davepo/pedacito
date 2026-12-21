@@ -2574,6 +2574,12 @@ function installKeyboardInsetHandlers() {
   };
 }
 
+// Reverse tabbing can leave a partially visible button clipped by the
+// horizontal tool strip. Reveal it synchronously without moving focus.
+function revealComposerTool(event) {
+  event.target.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
+}
+
 function Composer() {
   const s = S.status, j = job(), m = MODES[S.mode] || MODES['auto-route'];
   const taRef = useRef(null);
@@ -3045,7 +3051,7 @@ function Composer() {
                 }} />
       </div>
       <div id="composerBtns">
-        <div class="composer-tools">
+        <div class="composer-tools" onfocusin=${revealComposerTool}>
         <button id="btwBtn" class="small btw-btn" aria-expanded=${S.btw.open ? 'true' : 'false'}
                 title="Ask a side question that never touches this chat (/btw QUESTION)"
                 onClick=${btwToggle}>/btw${S.btw.unread ? html`<span class="btw-dot" role="img" aria-label="new /btw answer"></span>` : null}</button>
