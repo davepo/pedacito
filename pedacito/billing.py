@@ -40,7 +40,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -4522,6 +4522,28 @@ class BillingLedger:
                         ))
                         if bound_d <= 0 and quote.upper_bound_usd:
                             bound_d = _ceil_micro_usd(_dec(quote.upper_bound_usd))
+                        # Last-cent serialization: when at most one cent of
+                        # strict headroom remains, reserve the whole remaining
+                        # cent atomically so two concurrent callers cannot each
+                        # reserve a fraction of the last cent and both
+                        # dispatch past the cap.
+                        if cap_d > 0:
+                            _totals_now = self._compute_totals(state)
+                            _remaining_d = cap_d - _dec(
+                                _totals_now["total_committed_usd"])
+                            _max_res_d = _dec(state.get("max_reservation_usd"))
+                            _reserve_d = _remaining_d.quantize(
+                                MICRO_USD, rounding=ROUND_FLOOR)
+                            if (
+                                Decimal("0") < _remaining_d
+                                <= Decimal("0.01")
+                                and _reserve_d > 0
+                                and (
+                                    _max_res_d <= 0
+                                    or _reserve_d <= _max_res_d + Decimal("1e-12")
+                                )
+                            ):
+                                bound_d = max(bound_d, _reserve_d)
                     else:
                         raw_bound = quote.upper_bound_usd
                         bound_d = _ceil_micro_usd(_dec(raw_bound)) if raw_bound is not None else Decimal("0")
