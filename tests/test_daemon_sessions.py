@@ -532,3 +532,69 @@ def test_non_ascii_bearer_and_token_headers_return_401(server):
             payload = json.loads(exc.read().decode("utf-8") or "{}")
         assert status == 401, (headers, status, payload)
         assert payload.get("error") == "unauthorized"
+
+
+def test_daemon_steer_visible_in_control_and_diff_has_fallback_sample(
+        server, tmp_path):
+    """R09 TRAN-2: a queued steer is visible in the control snapshot/events,
+    and GET /diff returns a non-empty unified sample even without git."""
+    srv, info, _state = server
+    root = tmp_path / "ops"
+    root.mkdir()
+    token = info["token"]
+    started = threading.Event()
+    release = threading.Event()
+
+    def runner(ctx, task, apply_):
+        started.set()
+        release.wait(5)
+        (Path(ctx.root) / "app.py").write_text("LIMIT = 35\n", encoding="utf-8")
+        return {"reply": "done", "changed_files": ["app.py"]}
+
+    srv._runner = runner
+    code, created = _request(info, "POST", "/v1/sessions",
+                             {"root": str(root)}, token=token)
+    assert code == 201
+    sid = created["session_id"]
+    code, prompt = _request(
+        info, "POST", f"/v1/sessions/{sid}/prompt",
+        {"task": "edit app.py", "background": True}, token=token)
+    assert code == 202
+    assert started.wait(3)
+
+    code, steer = _request(
+        info, "POST", f"/v1/sessions/{sid}/steer",
+        {"message": "keep LIMIT focused"}, token=token)
+    assert code == 200 and steer["queued"] is True
+
+    code, snapshot = _request(
+        info, "GET", f"/v1/sessions/{sid}/control", token=token)
+    assert code == 200
+    control = snapshot["control"]
+    assert "keep LIMIT focused" in control["queued_steering"]
+    assert control["pending_steering_count"] >= 1
+    assert control["steering"]["pending"] >= 1
+
+    code, events = _request(
+        info, "GET", f"/v1/sessions/{sid}/events?after=0&once=1",
+        token=token)
+    assert code == 200
+    assert any(e.get("kind") == "steer_queued"
+               and "keep LIMIT focused" in str(e.get("note") or "")
+               for e in events["events"])
+
+    release.set()
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if srv.get_session(sid).state == "done":
+            break
+        time.sleep(0.02)
+    assert srv.get_session(sid).state == "done"
+
+    code, diff_body = _request(
+        info, "GET", f"/v1/sessions/{sid}/diff", token=token)
+    assert code == 200
+    assert diff_body["changed_files"] == ["app.py"]
+    assert diff_body["diff"].strip()
+    assert "app.py" in diff_body["diff"]
+    assert "+LIMIT = 35" in diff_body["diff"]

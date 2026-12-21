@@ -824,6 +824,14 @@ class WorkspaceSession:
         if text:
             self.steering_inbox.put(text)
 
+    def pending_steering_notes(self) -> list[str]:
+        """Steering notes still queued for the worker (oldest first)."""
+        try:
+            with self.steering_inbox.mutex:
+                return [str(item) for item in self.steering_inbox.queue]
+        except (AttributeError, TypeError, ValueError):
+            return []
+
     # ------------------------------------------------------------------ #
     # WP-5403b: busy-session prompt queue (thread-safe)
     # ------------------------------------------------------------------ #
@@ -2310,10 +2318,10 @@ class DaemonServer:
             _send, name=f"pedacito-relay-{request_id[-6:]}", daemon=True)
 
     def _control_state(self, ws: WorkspaceSession) -> dict[str, Any]:
-        from . import control_ui
+        from . import control_ui, safety
         with self._lock:
             ws.last_activity = ws.last_activity
-            return control_ui.snapshot(
+            state = control_ui.snapshot(
                 ws.ensure_control(), cfg=ws.ctx.cfg, tokens=ws.tokens,
                 progress=ws.progress, queued=len(ws.list_prompt_queue()),
                 branch=ws.worktree_branch, checkpoint=ws.checkpoint_id,
@@ -2321,6 +2329,12 @@ class DaemonServer:
                 permission_broker=getattr(ws.ctx, "permission_broker", None),
                 review_queue=getattr(ws.ctx, "review_queue", None),
                 root=ws.ctx.root or ws.project_root)
+        notes = [safety.scrub(note)
+                 for note in ws.pending_steering_notes()]
+        state["queued_steering"] = notes
+        state["pending_steering_count"] = len(notes)
+        state["steering"] = {"pending": len(notes), "notes": notes}
+        return state
 
     def _diff_payload(self, ws: WorkspaceSession, *,
                       state: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -2349,6 +2363,41 @@ class DaemonServer:
             rel = str(item.get("rel") or item.get("file") or "")
             if rel and rel not in changed:
                 changed.append(rel)
+        if changed and root is not None:
+            # A non-git workspace (or an untracked/new changed file) has no
+            # `git diff HEAD` entry; synthesize a readable unified-diff sample
+            # from the current bytes so the endpoint never reports changed
+            # files with an empty diff.
+            import difflib
+            root_path = Path(root)
+            sections = [combined.rstrip("\n")] if combined.strip() else []
+            for rel in changed:
+                if rel in combined:
+                    continue
+                path = root_path / rel
+                try:
+                    if not path.exists():
+                        sections.append(
+                            f"diff --git a/{rel} b/{rel}\n"
+                            f"--- a/{rel}\n+++ /dev/null")
+                        continue
+                    if not path.is_file():
+                        continue
+                    text, _style = fileio.read(path, errors="replace")
+                except (OSError, ValueError):
+                    continue
+                diff_lines = list(difflib.unified_diff(
+                    [], text.splitlines(), fromfile=f"a/{rel}",
+                    tofile=f"b/{rel}", lineterm=""))
+                if not diff_lines:
+                    diff_lines = [f"--- a/{rel}", f"+++ b/{rel}",
+                                  "@@ -0,0 +0,0 @@"]
+                sections.append(
+                    f"diff --git a/{rel} b/{rel}\n"
+                    + "\n".join(diff_lines))
+            combined = "\n".join(sections)
+            if combined and not combined.endswith("\n"):
+                combined += "\n"
         out = {
             "ok": True,
             "session_id": ws.session_id,
@@ -2639,8 +2688,16 @@ class DaemonServer:
             return 400, {"error": "message is required"}
         ws.queue_steering(message)
         ws.last_activity = time.time()
+        note = message[:4000]
+        bus = getattr(ws.ctx, "event_bus", None)
+        if bus is not None:
+            try:
+                bus.emit("steer_queued", note=note, text=note, message=note,
+                         queued=True)
+            except _DAEMON_BEST_EFFORT_ERRORS as exc:
+                logger.debug("Could not emit steer_queued event: %s", exc)
         return 200, {"ok": True, "session_id": ws.session_id,
-                     "queued": True}
+                     "queued": True, "note": note}
 
     def _control(self, ws: WorkspaceSession,
                  body: dict[str, Any]) -> tuple[int, Any]:
