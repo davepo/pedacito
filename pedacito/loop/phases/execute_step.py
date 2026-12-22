@@ -500,6 +500,49 @@ def _review(root: Path, results, task: str, cfg, backup_dir, stamp: str,
             for r in results]
 
 
+def _stage_daemon_interleaved_preview(root: Path, results, task: str,
+                                     cfg, backup_dir, stamp: str):
+    """R15-F4: expose staged interleaved dry-run edits as a pending review
+    handle on daemon sessions.
+
+    The interleaved engine stages its edits in a VirtualWorkspace overlay for
+    dry-run/review runs. On a daemon session a dry-run prompt used to print the
+    staged proposal and drop it, so HTTP clients had no `pending_review_ids`
+    entry to accept or reject. Staging the proposal into the session's durable
+    ReviewQueue (non-blocking here; the review stays pending until an explicit
+    /review decision) gives it a scoped review id while keeping the disk
+    untouched. Returns the staged review or None when this is not a daemon
+    session / there is nothing to stage.
+    """
+    from ... import session_ctx
+    sess = session_ctx.current_session()
+    if sess is None or str(getattr(sess, "mode", "")) != "daemon":
+        return None
+    queue = getattr(sess, "review_queue", None)
+    if queue is None:
+        return None
+    has_listener = getattr(queue, "has_listener", None)
+    if not ((callable(has_listener) and has_listener())
+            or callable(getattr(queue, "listener", None))):
+        return None
+    diffs = review_mod.diffs_from_results(results, root)
+    if not diffs:
+        return None
+
+    def writer():
+        bdir = backup_dir
+        if bdir is None and bool(getattr(cfg, "backup", False)):
+            bdir = workspace.new_backup_dir(root, stamp, unique=True)
+        return review_mod.write_files(root, diffs, bdir)
+
+    ttl = float(getattr(cfg, "review_timeout", 1800) or 1800)
+    try:
+        return queue.stage(task=str(task or ""), diffs=diffs, writer=writer,
+                           partial_ok=True, ttl_s=ttl)
+    except Exception:
+        return None
+
+
 def _enforce_unified_escalation(root: Path, cfg, task: str, *, idx=None,
                                 pinned_mode: str = "task",
                                 previous_route: str = "") -> TaskResult | None:
@@ -1012,22 +1055,32 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
         except Exception:
             pass
     results = list(res.edit_results or [])
-    reply = (res.summary or "").strip()
-    if res.error:
-        reply = (reply + "\n\n" if reply else "") + f"[{res.error}]"
     applied = False
+    previewed = None
     if review:
         results = _svc._review(root, results, task, cfg, backup_dir, when)
         applied = any(r.ok and "applied" in r.message for r in results)
     else:
         _svc._report(results, dry_run=not apply)
         applied = bool(apply and any(r.ok for r in results))
+        if not apply and results:
+            # R15-F4: keep an actionable scoped review handle for staged
+            # interleaved dry-run proposals on daemon sessions.
+            previewed = _stage_daemon_interleaved_preview(
+                root, results, task, cfg, backup_dir, when)
         if apply and results and not applied:
             print(f"\n[NOTHING APPLIED: all {len(results)} edit target(s) "
                   "failed; zero files were changed]", file=sys.stderr)
             workspace.log_event(
                 root, f"NOTHING APPLIED: all {len(results)} edit target(s) "
                       "failed", "ERROR")
+    reply = (res.summary or "").strip()
+    preview_rid = str(getattr(previewed, "review_id", "") or "")
+    if preview_rid:
+        note = f"[pending review: {preview_rid}]"
+        reply = (reply + "\n\n" + note) if reply else note
+    if res.error:
+        reply = (reply + "\n\n" if reply else "") + f"[{res.error}]"
     external_effects = _surviving_task_external_effects(root, cfg, results)
     changed: list[str] = []
     if applied:
@@ -1069,8 +1122,10 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
          if key in effect}
         for effect in external_effects
     ]
-    settled_now = bool(getattr(res, "changed_files", None) or applied
-                       or external_effects)
+    # Only an actually applied write (or a surviving external effect) is
+    # settled: a staged/rejected review or dry-run overlay is NOT a disk
+    # change even though the interleaved engine reports `changed_files`.
+    settled_now = bool(applied or external_effects)
     events_mod.get(root, cfg).emit(
         "task", task=task[:200], steps=len(steps_log), applied=applied,
         edits_ok=ok_n, edits_failed=len(results) - ok_n, changed=changed,
@@ -1103,9 +1158,10 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
     # campaign.py / goal_loop.py. `settled` = real changes landed;
     # `no_change_needed` = a clean finish that honestly concluded no change.
     res_ok = bool(getattr(res, "ok", False))
-    settled = bool(getattr(res, "changed_files", None) or applied
-                   or external_effects)
-    no_change_needed = bool(res_ok and not settled)
+    settled = bool(applied or external_effects)
+    no_change_needed = bool(
+        res_ok and not settled
+        and not getattr(res, "changed_files", None))
     tr = TaskResult(results, reply, applied, changed, idx, session,
                     steps_log, backup_dir=backup_dir,
                     live_ok=bool(live_kinds) if live_kinds else None,

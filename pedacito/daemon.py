@@ -72,12 +72,12 @@ DISCOVERY_FILENAME = "daemon.json"
 
 # WP-4202A: the extended WorkspaceSession lifecycle states.
 DAEMON_SESSION_STATES = (
-    "idle", "running", "waiting_permission", "done", "failed",
-    "draining", "closed", "paused_rate_limit", "paused_budget",
+    "idle", "running", "waiting_permission", "waiting_review", "done",
+    "failed", "draining", "closed", "paused_rate_limit", "paused_budget",
     "cancelled",
 )
 # States that count as "busy" for the max_parallel_sessions ceiling.
-_ACTIVE_STATES = ("running", "waiting_permission")
+_ACTIVE_STATES = ("running", "waiting_permission", "waiting_review")
 
 _LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 _LOOPBACK_SET = set(_LOOPBACK_HOSTS)
@@ -196,10 +196,12 @@ def resolve_prompt_mode(body: dict[str, Any] | None, *,
         dry = _mode_bool(value, False)
     if any(k in data for k in ("apply", "apply_")):
         apply = _mode_bool(data.get("apply", data.get("apply_")), False)
-    if dry:
-        return False, False, "dry_run"
+    # R15-F4: an explicit review request is never silently bypassed, even
+    # when conflicting legacy flags (apply/dry_run) are also present.
     if review:
         return False, True, "review"
+    if dry:
+        return False, False, "dry_run"
     return bool(apply), False, ("apply" if apply else "dry_run")
 
 
@@ -3455,6 +3457,14 @@ class DaemonServer:
             return 400, {"error": "task is required"}
         apply_, review_, mode_name = resolve_prompt_mode(
             body, default_apply=False)
+        # R15-F4: a session whose config asks for review sign-off must never
+        # let a direct apply prompt bypass review. An explicit `no_review`
+        # (or an explicit review request) stays authoritative.
+        explicit_no_review = _mode_bool(
+            body.get("no_review", body.get("noReview")), False)
+        if (apply_ and not review_ and not explicit_no_review
+                and bool(getattr(ws.ctx.cfg, "review", False))):
+            apply_, review_, mode_name = False, True, "review"
         client = str(body.get("client_id") or body.get("clientId") or "http")
         with self._lock:
             if ws.state in _ACTIVE_STATES or ws.workers:
@@ -4217,11 +4227,35 @@ class DaemonServer:
         ok, detail = queue.decide(review_id, action, files=files,
                                   accepted_hunks=hunks)
         if ok:
+            staged = queue.get(review_id)
+            action_norm = str(action or "").strip().lower()
+            if action_norm in ("apply", "accept", "approve"):
+                # R15-F4: an applied review is a real write boundary; record
+                # the review checkpoint so undo/restore works for reviews
+                # decided over HTTP as well as through the local page.
+                try:
+                    from . import checkpoints as checkpoints_mod
+                    review_root = ws.ctx.root or ws.project_root
+                    if review_root is not None:
+                        checkpoints_mod.record_checkpoint(
+                            Path(review_root),
+                            "review: "
+                            + str(getattr(staged, "task", "") or "")[:180],
+                            mode="task",
+                            enabled=bool(getattr(
+                                ws.ctx.cfg, "checkpoints", True)),
+                            prefix="review checkpoint",
+                            root_task_id=str(
+                                ws.budget_root_task_id
+                                or ws.session_id or ""),
+                            on_error=lambda message: logger.debug(
+                                "review checkpoint skipped: %s", message))
+                except _DAEMON_BEST_EFFORT_ERRORS as exc:
+                    logger.debug("Could not record review checkpoint: %s", exc)
             bus = getattr(ws.ctx, "event_bus", None)
             emit = getattr(bus, "emit", None)
             if callable(emit):
                 try:
-                    staged = queue.get(review_id)
                     emit("review_decision", review_id=review_id,
                          action=str(action or ""),
                          outcome=str(getattr(staged, "outcome", "") or ""))

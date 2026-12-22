@@ -235,3 +235,189 @@ def test_prompt_mode_resolution_keeps_three_modes_distinct():
     # A review request never silently equals a direct apply.
     assert daemon.resolve_prompt_mode({"apply": True, "review": True}) == (
         False, True, "review")
+
+
+def test_r15f4_interleaved_stage_exposes_scoped_review_and_survives_restart(
+        tmp_path):
+    """R15-F4: interleaved staging exposes an actionable HTTP review id.
+
+    Locks the full daemon path: an explicit review request is never bypassed
+    by apply=True (nor by a session configured for review), a staged
+    interleaved edit yields a scoped pending_review_ids handle that can be
+    accepted/rejected, and a pending review survives a daemon restart as
+    recoverable state without writing until an explicit decision.
+    """
+    from pedacito import loop as loop_mod
+    from pedacito.agent import Agent
+    from pedacito.config import Config
+
+    class _ScriptedInterleaved:
+        def __init__(self, state):
+            self.state = state
+            self.turns = 0
+
+        def chat_tools(self, messages, tools, max_tokens, **kw):
+            self.turns += 1
+            if self.turns == 1:
+                search, replace = self.state["edit"]
+                args = {"file": "greet.py", "search": search,
+                        "replace": replace}
+                name = "edit_file"
+            else:
+                args = {"summary": "done"}
+                name = "finish"
+            return {
+                "content": "",
+                "usage": {"completion_tokens": 5},
+                "tool_calls": [{
+                    "id": f"call_{self.turns}", "type": "function",
+                    "function": {"name": name,
+                                 "arguments": json.dumps(args)},
+                }],
+            }
+
+    state = {"edit": ("return 'hello'", "return 'hi'")}
+
+    def runner(ctx, task, apply_, pinned=None, review=False):
+        cfg = ctx.cfg
+        cfg.execution_mode = "interleaved"
+        cfg.backup = False
+        cfg.checkpoints = False
+        cfg.log_events = False
+        cfg.log_sessions = False
+        cfg.sources = {}
+        cfg.review_timeout = 30
+        client = _ScriptedInterleaved(state)
+        agent = Agent(ctx.idx, client, cfg)
+        tr = loop_mod.run_task(
+            ctx.root, cfg, client, agent, ctx.idx, task,
+            apply=apply_, review=review, pinned=list(pinned or []))
+        return {
+            "reply": str(getattr(tr, "reply", "") or ""),
+            "changed_files": list(getattr(tr, "changed", None) or []),
+            "tokens": {}, "cost_usd": 0.0,
+        }
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "greet.py").write_text(
+        "def greet():\n    return 'hello'\n", encoding="utf-8")
+    state_dir = tmp_path / "state"
+
+    def wait_pending(info, sid, token, timeout=5.0):
+        import time
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            code, snap = _request(
+                info, "GET", f"/v1/sessions/{sid}", token=token)
+            if code == 200 and snap.get("pending_review_ids"):
+                return snap
+            time.sleep(0.02)
+        raise AssertionError("no pending_review_ids appeared")
+
+    def wait_idle(info, sid, token, timeout=5.0):
+        import time
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            code, snap = _request(
+                info, "GET", f"/v1/sessions/{sid}", token=token)
+            if code == 200 and snap.get("state") == "idle":
+                return snap
+            time.sleep(0.02)
+        raise AssertionError("session did not return to idle")
+
+    srv = daemon.DaemonServer(state_dir=state_dir, runner=runner)
+    info = srv.start()
+    try:
+        code, created = _request(
+            info, "POST", "/v1/sessions", {"root": str(root)},
+            token=info["token"])
+        assert code == 201, created
+        sid = created["session_id"]
+
+        # 1. Explicit review mode wins over apply=True and stages an actionable
+        # scoped id; nothing is written until the decision.
+        code, reply = _request(
+            info, "POST", f"/v1/sessions/{sid}/prompt",
+            {"task": "stage greet edit", "mode": "review", "apply": True},
+            token=info["token"])
+        assert code == 202, reply
+        assert (reply["apply"], reply["review"], reply["mode"]) == (
+            False, True, "review")
+        snap = wait_pending(info, sid, info["token"])
+        rid = snap["pending_review_ids"][0]
+        assert rid.startswith("rev_") and rid.endswith("_1")
+        assert snap["review_ids"] == [rid]
+        assert (root / "greet.py").read_text(encoding="utf-8") == (
+            "def greet():\n    return 'hello'\n")
+        code, decided = _request(
+            info, "POST", f"/v1/sessions/{sid}/review",
+            {"review_id": rid, "action": "accept"},
+            token=info["token"])
+        assert code == 200 and decided["ok"] is True, decided
+        assert (root / "greet.py").read_text(encoding="utf-8") == (
+            "def greet():\n    return 'hi'\n")
+        wait_idle(info, sid, info["token"])
+
+        # 2. A session configured for review cannot have apply=True bypass it.
+        ws = srv.get_session(sid)
+        ws.ctx.cfg.review = True
+        state["edit"] = ("return 'hi'", "return 'HELLO'")
+        code, reply = _request(
+            info, "POST", f"/v1/sessions/{sid}/prompt",
+            {"task": "respect configured review", "apply": True},
+            token=info["token"])
+        assert code == 202 and (reply["apply"], reply["review"]) == (
+            False, True)
+        snap = wait_pending(info, sid, info["token"])
+        rid2 = snap["pending_review_ids"][0]
+        code, rejected = _request(
+            info, "POST", f"/v1/sessions/{sid}/review",
+            {"review_id": rid2, "action": "reject"},
+            token=info["token"])
+        assert code == 200 and rejected["ok"] is True, rejected
+        assert (root / "greet.py").read_text(encoding="utf-8") == (
+            "def greet():\n    return 'hi'\n")
+        wait_idle(info, sid, info["token"])
+
+        # 3. Interleaved dry-run staging still exposes a pending review id on
+        # the HTTP surface; it survives a daemon restart as recoverable state
+        # and is NOT applied until the explicit decision.
+        ws.ctx.cfg.review = False
+        state["edit"] = ("return 'hi'", "return 'welcome'")
+        code, reply = _request(
+            info, "POST", f"/v1/sessions/{sid}/prompt",
+            {"task": "preview greet edit"},
+            token=info["token"])
+        assert code == 202 and (reply["apply"], reply["review"]) == (
+            False, False)
+        snap = wait_pending(info, sid, info["token"])
+        rid3 = snap["pending_review_ids"][0]
+        assert rid3 not in {rid, rid2}
+        assert (root / "greet.py").read_text(encoding="utf-8") == (
+            "def greet():\n    return 'hi'\n")
+        srv.stop()
+    finally:
+        try:
+            srv.stop(drain_timeout_s=0.2)
+        except Exception:
+            pass
+
+    srv2 = daemon.DaemonServer(state_dir=state_dir, runner=runner)
+    info2 = srv2.start()
+    try:
+        token2 = info2["token"]
+        code, meta = _request(
+            info2, "GET", f"/v1/sessions/{sid}", token=token2)
+        assert code == 200, meta
+        assert meta["pending_review_ids"] == [rid3]
+        assert (root / "greet.py").read_text(encoding="utf-8") == (
+            "def greet():\n    return 'hi'\n")
+        code, applied = _request(
+            info2, "POST", f"/v1/sessions/{sid}/review",
+            {"review_id": rid3, "action": "apply"}, token=token2)
+        assert code == 200 and applied["ok"] is True, applied
+        assert (root / "greet.py").read_text(encoding="utf-8") == (
+            "def greet():\n    return 'welcome'\n")
+    finally:
+        srv2.stop()

@@ -795,7 +795,9 @@ class ReviewQueue:
             if review.expires_at and now >= review.expires_at:
                 self._expire_locked(review)
                 return False, "this review expired; stage it again"
-            verb = str(action or "").lower()
+            verb = str(action or "").strip().lower()
+            if verb in ("approve", "accept"):
+                verb = "apply"
             if verb in ("reject", "cancel", "discard"):
                 detail = self._discard_locked(review, "cancelled",
                                               "No files were changed.")
