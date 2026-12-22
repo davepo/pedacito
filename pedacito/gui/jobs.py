@@ -12,6 +12,7 @@ answered in the chat, and reviews are signed off in the page.
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import logging
 import re
@@ -3049,7 +3050,8 @@ def _project(need_index: bool = True) -> SimpleNamespace:
         root, args = STATE.root, STATE.args
         profile = str(getattr(STATE, "profile_request", "") or "")
         raw_cfg, raw_client = STATE.cfg, STATE.client
-        if raw_cfg is not None and raw_client is not None:
+        config_error = str(getattr(STATE, "_config_error", "") or "")
+        if raw_cfg is not None and not config_error:
             if need_index and STATE.agent is None:
                 raise ConfigError("This project has no index yet -- build it "
                                   "first (the banner in the chat has a button).")
@@ -4040,6 +4042,26 @@ def check_model(job: Job):
     return report
 
 
+def _profile_is_image_model(cfg, *, probe_server: bool = False) -> bool:
+    """Call `imagegen.profile_is_image_model` while tolerating legacy
+    single-argument test doubles/fakes that predate the `probe_server` kwarg.
+    The real classifier still gets the opt-in live metadata probe."""
+    from .. import imagegen
+    fn = imagegen.profile_is_image_model
+    accepts_probe = False
+    if probe_server:
+        try:
+            params = inspect.signature(fn).parameters.values()
+        except (TypeError, ValueError):
+            params = ()
+        accepts_probe = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD or p.name == "probe_server"
+            for p in params)
+    if accepts_probe:
+        return fn(cfg, probe_server=True)
+    return fn(cfg)
+
+
 def run_calibrate(job: Job, opts: dict) -> None:
     """`pedacito calibrate` for one profile: run the scripted mini-suite
     against its model and save the measured card. The suite's progress prints
@@ -4059,7 +4081,7 @@ def run_calibrate(job: Job, opts: dict) -> None:
     cfg = config_mod.load(root=root, profile=name or None,
                           require_hardware=False, warn_budgets=False)
     label = name or cfg.active_profile or "the current config"
-    if imagegen.profile_is_image_model(cfg, probe_server=True):
+    if _profile_is_image_model(cfg, probe_server=True):
         from .. import isolation as _isolation
         cfg._cancel_event = job.cancel_event
         STATE.add_message(
@@ -4171,7 +4193,7 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
         for idx, (n, cfg) in enumerate(todo):
             if job.cancelled:
                 break
-            if imagegen.profile_is_image_model(cfg, probe_server=True):
+            if _profile_is_image_model(cfg, probe_server=True):
                 with STATE.lock:
                     job.title = (f"probing image {n} "
                                  f"({idx + 1}/{len(todo)})")

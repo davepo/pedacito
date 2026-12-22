@@ -346,6 +346,32 @@ def test_run_calibrate_all_unloads_image_in_finally_before_llm(monkeypatch,
     assert "same-server-evict" in events
 
 
+def test_calibration_classifier_tolerates_legacy_single_arg_stub(monkeypatch):
+    """Regression: calibration passes probe_server=True to the real image
+    classifier but must not crash on legacy single-argument test doubles."""
+    from pedacito import imagegen
+    from pedacito.gui import jobs as gui_jobs
+
+    cfg = Config()
+    cfg.model = "Qwen-Image-2512-GGUF"
+    calls: list[str] = []
+    monkeypatch.setattr(
+        imagegen, "profile_is_image_model",
+        lambda c: calls.append(c.model) or True)
+    assert gui_jobs._profile_is_image_model(cfg, probe_server=True) is True
+    assert calls == ["Qwen-Image-2512-GGUF"]
+
+    seen_flags: list[bool] = []
+
+    def modern(c, *, probe_server=False):
+        seen_flags.append(probe_server)
+        return False
+
+    monkeypatch.setattr(imagegen, "profile_is_image_model", modern)
+    assert gui_jobs._profile_is_image_model(cfg, probe_server=True) is False
+    assert seen_flags == [True]
+
+
 # --------------------------------------------------------------------------- #
 # Issue #4: open_project announces a legacy migration                        #
 # --------------------------------------------------------------------------- #

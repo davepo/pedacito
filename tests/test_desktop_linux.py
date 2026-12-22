@@ -34,6 +34,10 @@ def test_constants_and_no_eager_gui_imports(monkeypatch):
 
 
 def test_find_spec_probe_does_not_import(monkeypatch):
+    # Isolate from any GUI toolkit modules already imported by sibling tests
+    # on the same worker; this test verifies the probe adds neither module.
+    for mod in ("PySide6", "webview"):
+        monkeypatch.delitem(sys.modules, mod, raising=False)
     seen: list[str] = []
 
     def fake_find_spec(name: str):
@@ -46,6 +50,21 @@ def test_find_spec_probe_does_not_import(monkeypatch):
     assert seen == ["PySide6.QtWebEngineWidgets"]
     for mod in ("PySide6", "webview"):
         assert mod not in sys.modules
+
+
+def test_desktop_probe_ignores_preimported_toolkit_modules(monkeypatch):
+    monkeypatch.setitem(sys.modules, "PySide6", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "webview", SimpleNamespace())
+    seen: list[str] = []
+
+    def fake_find_spec(name: str):
+        seen.append(name)
+        return SimpleNamespace(name=name) if name == "PySide6.QtWebEngineWidgets" else None
+
+    monkeypatch.setattr(importlib.util, "find_spec", fake_find_spec)
+    ok, reason = desktop_mod.desktop_available()
+    assert ok is True and reason == ""
+    assert seen == ["PySide6.QtWebEngineWidgets"]
 
 
 def test_desktop_available_missing_pyside6(monkeypatch):

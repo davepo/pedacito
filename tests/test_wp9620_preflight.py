@@ -51,6 +51,15 @@ def test_existing_suite_has_zero_portability_false_positives():
     assert report["checked_files"] >= 600
 
 
+def test_repair_added_tests_avoid_raw_path_assertions():
+    """Regression: repair-added regression tests must stay portable under the
+    raw-path-assertion rule (use .as_posix(), never raw str(Path) in asserts)."""
+    paths = ["tests/test_campaign.py", "tests/test_daemon_sessions.py"]
+    report = ci_preflight.check_portability(REPO, paths=paths)
+    assert report["ok"], report["errors"]
+    assert report["findings"] == []
+
+
 def test_paired_capability_guard_fixtures(tmp_path):
     broken = _write_fixture(
         tmp_path,

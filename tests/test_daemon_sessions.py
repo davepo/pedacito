@@ -691,7 +691,7 @@ def test_daemon_sessions_survive_restart_with_history_and_reviews(
             assert "record history" in turns
             assert "history reply" in turns
         capsys.readouterr()
-        assert cli.main(["history", str(root), "--json"]) == 0
+        assert cli.main(["history", root.as_posix(), "--json"]) == 0
         history = json.loads(capsys.readouterr().out)
         assert any(row.get("kind") == "session"
                    and row.get("id") == sid

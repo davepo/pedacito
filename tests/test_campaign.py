@@ -1291,11 +1291,11 @@ def test_r08_p3_markdown_mutex_concurrent_run_409_and_rescue_prerequisite(
         "work_packages": [{"wp_id": "WP-1", "title": "one",
                            "target_files": ["generated.txt"]}],
     }), encoding="utf-8")
-    assert dispatch.main(["campaign", "plan", "--spec", str(spec),
-                          "--root", str(root), "--json"]) == 0
+    assert dispatch.main(["campaign", "plan", "--spec", spec.as_posix(),
+                          "--root", root.as_posix(), "--json"]) == 0
     campaign_id = json.loads(capsys.readouterr().out)["campaign_id"]
     assert dispatch.main(["campaign", "approve", campaign_id,
-                          "--root", str(root), "--json"]) == 0
+                          "--root", root.as_posix(), "--json"]) == 0
     capsys.readouterr()
 
     first_result = {}
