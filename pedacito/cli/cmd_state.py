@@ -1455,6 +1455,66 @@ def _usage_find_ledger(root: Path, *, project_id: str = "",
     return session_ctx.read_only_ledger(candidates[-1][1])
 
 
+def _usage_find_campaign_ledger(root: Path, ident: str):
+    """Resolve a campaign identifier against authorized durable ledger state.
+
+    Exact durable ``campaign_id`` matches win. A unique prefix over durable
+    campaign identities (top-level or entry rows) is accepted so shortened
+    campaign identifiers resolve without widening scope to ambiguous or
+    unrelated campaigns. Only ledgers inside the authorized billing
+    directory are considered; resolution never opens or exposes another
+    campaign's entries.
+    """
+    from .. import session_ctx, usage_reporting as ur
+    real_dir = _usage_authorized_billing_dir(root)
+    by_campaign: dict[str, list[tuple[float, str, Path]]] = {}
+    for path in sorted(real_dir.glob("*.json")):
+        try:
+            real = path.resolve()
+        except OSError:
+            continue
+        if not real.is_relative_to(real_dir) or not real.is_file():
+            continue
+        try:
+            data = json.loads(real.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        identities: set[str] = set()
+        top = str(data.get("campaign_id") or "").strip()
+        if top:
+            identities.add(top)
+        for entry in data.get("entries") or []:
+            if not isinstance(entry, dict):
+                continue
+            cid = str(entry.get("campaign_id") or "").strip()
+            if cid:
+                identities.add(cid)
+        if not identities:
+            continue
+        try:
+            mtime = float(real.stat().st_mtime)
+        except OSError:
+            continue
+        for cid in identities:
+            by_campaign.setdefault(cid, []).append((mtime, str(real), real))
+    if ident in by_campaign:
+        canonical = ident
+    else:
+        matches = sorted(cid for cid in by_campaign if cid.startswith(ident))
+        if len(matches) != 1:
+            raise ur.UsageAuthorizationError(
+                "no authorized ledger found for the requested scope")
+        canonical = matches[0]
+    rows = by_campaign.get(canonical) or []
+    if not rows:
+        raise ur.UsageAuthorizationError(
+            "no authorized ledger found for the requested scope")
+    rows.sort(key=lambda item: (item[0], item[1]))
+    return session_ctx.read_only_ledger(rows[-1][2]), canonical
+
+
 def _usage_authorized_ledgers(root: Path) -> list:
     """Open every authorized ledger under this project's billing directory."""
     from .. import session_ctx, usage_reporting as ur
@@ -1831,6 +1891,27 @@ def _cmd_usage(args) -> int:
         timezone = str(getattr(args, "timezone", None) or "UTC").strip()
         breakdowns = _usage_parse_breakdowns(
             getattr(args, "breakdown", None) or [])
+        # WP-9619 F13: project/day reports span every authorized durable
+        # ledger; session/tree/campaign keep single-ledger resolution.
+        ledgers = None
+        if scope in ("project", "day"):
+            ledgers = _usage_authorized_ledgers(root)
+        else:
+            if project_id:
+                ledger = _usage_find_ledger(root, project_id=project_id)
+            elif root_task_id:
+                ledger = _usage_find_ledger(
+                    root, root_task_id=root_task_id,
+                    field="root_task_id", ident=root_task_id)
+            elif campaign_id:
+                ledger, campaign_id = _usage_find_campaign_ledger(
+                    root, campaign_id)
+            elif session_id:
+                ledger = _usage_find_ledger(
+                    root, root_task_id=session_id,
+                    field="session_id", ident=session_id)
+            else:
+                ledger = _usage_latest_ledger(root)
         query = ur.UsageQuery(
             project_id=project_id,
             root_task_id=root_task_id,
@@ -1841,32 +1922,13 @@ def _cmd_usage(args) -> int:
             day=day,
             breakdowns=tuple(breakdowns),
         )
-        # WP-9619 F13: project/day reports span every authorized durable
-        # ledger; session/tree/campaign keep single-ledger resolution.
         if scope in ("project", "day"):
-            ledgers = _usage_authorized_ledgers(root)
             if len(ledgers) == 1:
                 report = ur.project_usage(ledgers[0], query)
             else:
                 report = _usage_enrich_aggregate(
                     ur.aggregate_usage(ledgers, query), ledgers, query)
         else:
-            if project_id:
-                ledger = _usage_find_ledger(root, project_id=project_id)
-            elif root_task_id:
-                ledger = _usage_find_ledger(
-                    root, root_task_id=root_task_id,
-                    field="root_task_id", ident=root_task_id)
-            elif campaign_id:
-                ledger = _usage_find_ledger(
-                    root, root_task_id=campaign_id,
-                    field="campaign_id", ident=campaign_id)
-            elif session_id:
-                ledger = _usage_find_ledger(
-                    root, root_task_id=session_id,
-                    field="session_id", ident=session_id)
-            else:
-                ledger = _usage_latest_ledger(root)
             report = ur.project_usage(ledger, query)
         if getattr(args, "csv", False) and getattr(args, "json", False):
             raise ValueError("--json and --csv are mutually exclusive")

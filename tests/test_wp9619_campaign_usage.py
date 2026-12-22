@@ -195,3 +195,63 @@ def test_campaign_status_exposes_usage_evidence(tmp_path, capsys,
     assert status["usage"]["evidence_source"] == "legacy_journal_incomplete"
     assert status["usage"]["legacy_incomplete"] is True
     assert status["verdict"]["state"] == "Implemented"
+
+
+def test_campaign_usage_cli_resolves_durable_campaign_identity_safely(
+        tmp_path, capsys):
+    root = tmp_path / "proj"
+    root.mkdir()
+    cid_a = "camp_f0bde6f8bfdf4260"
+    cid_b = "camp_ffffffffffffffff"
+    for cid, attempts in ((cid_a, 2), (cid_b, 3)):
+        cfg = _cfg()
+        ledger = billing.create_task_ledger(
+            cid, workspace_root=root, strict=False)
+        session_ctx.bind_usage_ledger(
+            cfg, ledger, root_task_id=cid, campaign_id=cid,
+            session_id=f"ses_{cid}", actor="campaign", role="coordinator")
+        for index in range(attempts):
+            q = billing.quote_attempt(
+                cfg,
+                payload={"model": cfg.model,
+                         "messages": [{"role": "user", "content": "hi"}]},
+                max_tokens=200, wire_model=cfg.model,
+                root_task_id=cid, campaign_id=cid,
+                session_id=f"ses_{cid}", actor="campaign", role="worker",
+                child_id=f"WP-{index + 1}", attempt_index=1)
+            rid = ledger.reserve(q)
+            ledger.mark_dispatched(rid)
+            cost = billing.compute_actual_cost(q, {
+                "prompt_tokens": 100, "completion_tokens": 10,
+                "total_tokens": 110})
+            ledger.settle(rid, cost, seconds=0.1)
+
+    # R08 passed a unique shortened campaign id from the fixture dirname.
+    short_id = cid_a[:16]
+    assert short_id == "camp_f0bde6f8bfd"
+    code = dispatch.main([
+        "usage", "--root", str(root), "--scope", "campaign",
+        "--campaign", short_id, "--json"])
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    report = json.loads(out)
+    rows = report["detail"]["attempts"]
+    assert report["identity"]["query"]["campaign_id"] == cid_a
+    assert len(rows) == 2
+    assert {row["campaign_id"] for row in rows} == {cid_a}
+
+    # Exact ids still resolve; unrelated and ambiguous ids stay unauthorized.
+    code = dispatch.main([
+        "usage", "--root", str(root), "--scope", "campaign",
+        "--campaign", cid_b, "--json"])
+    out, err = capsys.readouterr()
+    assert code == 0, err
+    assert len(json.loads(out)["detail"]["attempts"]) == 3
+    for bad in ("camp_other", "camp_"):
+        code = dispatch.main([
+            "usage", "--root", str(root), "--scope", "campaign",
+            "--campaign", bad, "--json"])
+        out, err = capsys.readouterr()
+        assert code == 2, (bad, out, err)
+        assert out == ""
+        assert "unauthorized" in err
