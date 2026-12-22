@@ -265,6 +265,35 @@ def test_generate_image_refuses_path_escape(tmp_path):
         srv.server_close()
 
 
+def test_generate_image_validates_output_destination_before_generation(tmp_path):
+    """R10-F04: an existing-directory --out fails fast with zero generation;
+    a valid destination path still saves the PNG bytes."""
+    png = _png(32, 32)
+    b64 = base64.b64encode(png).decode()
+    bodies, responses = [], [(200, {"data": [{"b64_json": b64}]})]
+    srv = _start_server(_make_handler(bodies, responses))
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+        cfg = _img_cfg(base)
+        (tmp_path / "dir-as-out").mkdir()
+        with pytest.raises(imagegen.ImageGenError) as exc:
+            imagegen.generate_image(cfg, "x", output_path="dir-as-out",
+                                    root=tmp_path, user_out=True)
+        assert "directory" in str(exc.value).lower()
+        assert "dir-as-out" in str(exc.value)
+        assert bodies == []
+
+        valid = tmp_path / "nested" / "saved.png"
+        result = imagegen.generate_image(cfg, "x", output_path=str(valid),
+                                         root=tmp_path, user_out=True)
+        assert result["ok"] is True
+        assert len(bodies) == 1
+        assert valid.read_bytes() == png
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
 def test_generate_image_raises_without_image_profile():
     cfg = Config()
     cfg.model = "qwen2.5-coder"

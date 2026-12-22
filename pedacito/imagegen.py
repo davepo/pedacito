@@ -1068,6 +1068,29 @@ def _validate_image_destination(cfg, resolved_root: Path, dest: Path,
                 raise ImageGenError(f"refused: {why}")
 
 
+def _check_output_destination(dest: Path) -> None:
+    """Fail fast when `dest` cannot be used as a file path (for example it is
+    an existing directory, or one of its ancestors is a regular file). Called
+    before any network request so an invalid save path never triggers an
+    image generation."""
+    if dest.exists() and dest.is_dir():
+        raise ImageGenError(
+            f"invalid image output path {dest}: it is a directory; choose a "
+            "file path (for example --out image.png)")
+    parent = dest.parent
+    while True:
+        if parent.exists():
+            if not parent.is_dir():
+                raise ImageGenError(
+                    f"invalid image output path {dest}: parent {parent} is "
+                    "not a directory")
+            return
+        nxt = parent.parent
+        if nxt == parent:
+            return
+        parent = nxt
+
+
 def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
                    cfg_scale=None, seed=None, negative_prompt="", profile=None,
                    root=None, timeout=None, user_out: bool = False,
@@ -1104,20 +1127,33 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
             f"the [profiles.{profile_name}] table (model and base_url).")
 
     # Resolve and validate an explicit output path BEFORE eviction probes or
-    # the image POST, so a refused path never makes the server generate an
-    # image only to discard it.
+    # the image POST, so a refused or unwritable path never makes the server
+    # generate an image only to discard it.
     early_dest = None
     early_rel = ""
-    if output_path and not user_out:
-        early_dest = security.resolve_safe_path(resolved_root,
-                                                str(output_path))
-        try:
-            early_rel = early_dest.relative_to(resolved_root).as_posix()
-        except ValueError:
-            early_rel = str(early_dest)
-        _validate_image_destination(
-            cfg, resolved_root, early_dest, early_rel,
-            output_path_supplied=True)
+    if output_path:
+        if user_out:
+            # Explicit CLI --out: honor an absolute path (or one relative to
+            # the current directory / parent dir); the model-called tool never
+            # reaches this branch.
+            out_p = Path(str(output_path)).expanduser()
+            early_dest = (out_p.resolve() if out_p.is_absolute()
+                          else (resolved_root / out_p).resolve())
+            try:
+                early_rel = early_dest.relative_to(resolved_root).as_posix()
+            except ValueError:
+                early_rel = str(early_dest)
+        else:
+            early_dest = security.resolve_safe_path(resolved_root,
+                                                    str(output_path))
+            try:
+                early_rel = early_dest.relative_to(resolved_root).as_posix()
+            except ValueError:
+                early_rel = str(early_dest)
+            _validate_image_destination(
+                cfg, resolved_root, early_dest, early_rel,
+                output_path_supplied=True)
+        _check_output_destination(early_dest)
 
     try:
         local_server = bool(_is_local_server(pcfg))
@@ -1324,21 +1360,8 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
     fmt, width, height = sniff_image_format(image_bytes)
 
     if output_path:
-        if user_out:
-            # Explicit CLI --out: honor an absolute path (or one relative to
-            # the current directory / parent dir); the model-called tool never
-            # reaches this branch.
-            out_p = Path(str(output_path)).expanduser()
-            dest = (out_p.resolve() if out_p.is_absolute()
-                    else (resolved_root / out_p).resolve())
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                rel = dest.relative_to(resolved_root).as_posix()
-            except ValueError:
-                rel = str(dest)
-        else:
-            dest = early_dest
-            rel = early_rel
+        dest = early_dest
+        rel = early_rel
     else:
         ext = {"png": "png", "jpg": "jpg", "webp": "webp"}.get(fmt, "bin")
         name = f"{time.strftime('%Y%m%d-%H%M%S')}_{_slug(str(prompt or ''))}.{ext}"
@@ -1358,7 +1381,12 @@ def generate_image(cfg, prompt: str, *, output_path=None, size="", steps=0,
         _validate_image_destination(
             cfg, resolved_root, dest, rel, output_path_supplied=bool(output_path))
 
-    fileio.write_bytes(dest, image_bytes)
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fileio.write_bytes(dest, image_bytes)
+    except OSError as exc:
+        raise ImageGenError(
+            f"could not save generated image to {dest}: {exc}") from exc
 
     # W096: after LOCAL image generation, unload the diffusion weights and
     # re-warm the chat LLM so the conversation continues with context intact.
