@@ -505,6 +505,11 @@ def materialize_structured_edits(root, intents: list[StructuredIntent],
         except security.SecurityError as exc:
             errors.append(f"{rel}: {exc}")
             continue
+        denial = security.permission_denial_for(
+            cfg, action="edit", target=rel, root=root_resolved)
+        if denial:
+            errors.append(f"{rel}: {denial}")
+            continue
         s_ok, s_err = security.check_sensitive_write(
             root_resolved, rel, action="edit", policy=policy)
         if not s_ok:

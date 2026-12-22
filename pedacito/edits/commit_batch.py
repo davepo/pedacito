@@ -211,6 +211,18 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
             results.append(Result(False, rel, refusal))
             del groups[rel]
 
+    # ---- explicit task-scoped permission denials ---------------------------
+    # A human denial of a mutating escalation for a path is terminal for
+    # this task. Answer-phase edit blocks (and the atomic/structured edit
+    # engines) must not bypass the denied gate and report applied:True
+    # (R13-F3).
+    for rel in list(groups):
+        denial = security.permission_denial_for(
+            cfg, action="edit", target=rel, root=root_resolved)
+        if denial:
+            results.append(Result(False, rel, denial))
+            del groups[rel]
+
     # ---- unified policy engine (WP-4005) -----------------------------------
     try:
         from .. import policy as policy_mod
@@ -357,6 +369,14 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
     # ---- rename detection --------------------------------------------------
     renames, by_file, orphan_placeholders = classify_renames(
         groups, root_resolved, cfg)
+    for old, new in list(renames.items()):
+        if new not in by_file:
+            continue
+        denial = security.permission_denial_for(
+            cfg, action="rename", target=old, root=root_resolved)
+        if denial:
+            results.append(Result(False, old, denial))
+            del by_file[new]
 
     results_before = len(results)   # rollback truncates Results back to here
     undo: list = []                 # (rel, restore-fn) for EVERY mutation below

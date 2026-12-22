@@ -1863,6 +1863,14 @@ def _broker_approve_capability(
             or str(getattr(cfg, "permission_mode", "ask") or "ask").strip().lower() == "plan"
             or not security.permission_broker_active()):
         return disabled_msg
+    root = getattr(index, "root", "") or ""
+    # An explicit denial earlier in this task is terminal for the same
+    # operation/target: never re-prompt or let a retry slip through.
+    prior = security.permission_denial_for(
+        cfg, action=action, target=detail, root=root)
+    if prior:
+        _note_broker_refusal(cfg, action, detail, root)
+        return prior
     summary = f"{action}: `{detail[:120]}`" if detail else f"Allow `{action}`"
     allowed, msg = security.request_permission(
         category=security.CAT_MODE_ESCALATION,
@@ -1872,9 +1880,33 @@ def _broker_approve_capability(
         reason=f"{setting_key} is off in the config",
         key=f"{setting_key}:{action}:{detail}",
         setting_key=setting_key,
-        project_root=str(getattr(index, "root", "") or ""),
+        project_root=str(root),
     )
-    return "" if allowed else msg
+    if allowed:
+        return ""
+    refusal = msg or security.DENIED_MESSAGE
+    security.record_permission_denial(
+        cfg, action=action, target=detail or action, root=root,
+        category=security.CAT_MODE_ESCALATION, setting_key=setting_key,
+        key=f"{setting_key}:{action}:{detail}", message=refusal)
+    _note_broker_refusal(cfg, action, detail, root)
+    return refusal
+
+
+def _note_broker_refusal(cfg, action: str, detail: str, root) -> None:
+    """Record a denied file mutation in the task refusal ledger so a refused
+    write cannot leave the task reported as a clean success (BUG-03/R13-F3)."""
+    if not security.is_file_mutation_action(action):
+        return
+    try:
+        from .write import _note_refusal
+        if action == "move" and " -> " in str(detail or ""):
+            for part in str(detail).split(" -> ", 1):
+                _note_refusal(cfg, part.strip())
+        else:
+            _note_refusal(cfg, str(detail or "").strip())
+    except Exception:
+        pass
 
 
 def tool_screenshot(index, cfg, client, command: str = "", file: str = "",

@@ -3671,7 +3671,9 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                       f"after one failure: {', '.join(skipped)}]",
                       file=sys.stderr)
                 failures = named
-        if all("denied by policy" in str(r.message or "").lower()
+        if all(any(marker in str(r.message or "").lower()
+                   for marker in ("denied by policy",
+                                  "permission denied by user"))
                for r in failures):
             ev_log = getattr(agent, "events", None)
             if ev_log is not None:

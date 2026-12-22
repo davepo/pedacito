@@ -665,6 +665,10 @@ def _check_anchor_read_allowed(root_resolved: Path, rel: str, cfg) -> str:
         return f"refused: {exc}"
     if path.is_dir():
         return "this path is a directory, not a file"
+    denial = security.permission_denial_for(
+        cfg, action="edit", target=rel, root=root_resolved)
+    if denial:
+        return denial
     why = safety.is_protected(rel, cfg)
     if why:
         return f"refused: {why}"

@@ -52,6 +52,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import posixpath
 import re
 import socket
 import threading
@@ -119,8 +120,10 @@ __all__ = [
     "normalize_project_root",
     "outbound_mode",
     "permission_broker_active",
+    "permission_denial_for",
     "permission_handler",
     "post_origin_allowed",
+    "record_permission_denial",
     "protected_host_target",
     "protected_host_write_refusal",
     "redact_messages",
@@ -769,6 +772,115 @@ NEVER_AUTO_APPROVE_CATEGORIES = frozenset({
 DENIED_MESSAGE = ("[PERMISSION DENIED BY USER: Do not retry this action. "
                   "Proceed using local project files and standard library "
                   "only.]")
+
+# File-mutating actions whose explicit human denial is terminal for the
+# target path during the current task. A denied write to `config/prod.yaml`
+# blocks a repeated write/append/delete AND an answer-phase SEARCH/REPLACE
+# edit to the same path (R13-F3): the final apply path used to bypass the
+# denied escalation and report applied:True anyway.
+_FILE_MUTATION_ACTIONS = frozenset({
+    "write", "append", "create", "create_file", "write_file", "edit",
+    "delete", "move", "rename", "rename_symbol", "codemod",
+})
+
+
+def is_file_mutation_action(action: str) -> bool:
+    """True when `action` is one of the file-mutating tool/edit verbs."""
+    return str(action or "").strip().lower() in _FILE_MUTATION_ACTIONS
+
+
+def _denial_target_key(target: Any, root: Any = None) -> str:
+    """Canonical comparison key for a denied file target."""
+    raw = str(target or "").strip().strip("`\"'")
+    if not raw:
+        return ""
+    raw = raw.replace("\\", "/")
+    root_path = None
+    if root:
+        try:
+            root_path = Path(str(root)).expanduser().resolve()
+        except (OSError, ValueError):
+            root_path = None
+    rel = (_display_rel(root_path, raw) if root_path is not None else raw)
+    rel = fileio.normalise_rel(rel)
+    if not rel:
+        return ""
+    norm = posixpath.normpath(rel)
+    if norm in ("", "."):
+        return ""
+    return fileio.path_key(norm, root=root_path)
+
+
+def record_permission_denial(
+    cfg: Any, *, action: str = "", target: Any = "",
+    root: Any = None, category: str = "", setting_key: str = "",
+    key: str = "", message: str = "",
+) -> None:
+    """Remember an explicit human denial for the current task.
+
+    The ledger lives on `cfg` (`_task_permission_denials`) and is reset at
+    the task boundary. It is only consulted for file-mutating actions: a
+    denial of `write config/prod.yaml` makes the same target terminal for
+    `write`/`append`/`delete` tool calls and for answer-phase edit blocks,
+    closing the retry/apply bypass behind R13-F3.
+    """
+    if cfg is None:
+        return
+    action_name = str(action or "").strip().lower()
+    if action_name not in _FILE_MUTATION_ACTIONS:
+        return
+    targets: list[Any] = []
+    if action_name == "move" and " -> " in str(target or ""):
+        targets.extend(part.strip() for part in str(target).split(" -> ", 1))
+    else:
+        targets.append(target)
+    ledger = getattr(cfg, "_task_permission_denials", None)
+    if not isinstance(ledger, dict):
+        ledger = {}
+        try:
+            cfg._task_permission_denials = ledger
+        except (AttributeError, TypeError):
+            return
+    msg = str(message or DENIED_MESSAGE)
+    for item_target in targets:
+        target_key = _denial_target_key(item_target, root)
+        if not target_key:
+            continue
+        ledger[target_key] = {
+            "action": action_name,
+            "target": target_key,
+            "category": str(category or ""),
+            "setting_key": str(setting_key or ""),
+            "key": str(key or ""),
+            "message": msg,
+        }
+
+
+def permission_denial_for(
+    cfg: Any, *, action: str, target: Any, root: Any = None,
+) -> str:
+    """The stored denial message when `action` on `target` was explicitly
+    denied this task, or "" when no denial applies.
+
+    Any file-mutating action on a denied target is refused: a denied
+    `write` must not be bypassed by `append`, a rename, or an answer edit
+    block to the same path.
+    """
+    if cfg is None:
+        return ""
+    action_name = str(action or "").strip().lower()
+    if action_name not in _FILE_MUTATION_ACTIONS:
+        return ""
+    ledger = getattr(cfg, "_task_permission_denials", None)
+    if not isinstance(ledger, dict) or not ledger:
+        return ""
+    target_key = _denial_target_key(target, root)
+    if not target_key:
+        return ""
+    entry = ledger.get(target_key)
+    if not isinstance(entry, dict):
+        return ""
+    return str(entry.get("message") or DENIED_MESSAGE)
 
 # The MCP variant: the decline steers back to the repository tools, not the
 # standard library (the declined thing was an external tool call anyway).

@@ -680,6 +680,11 @@ def _external_write_run(index, cfg, file: str, content: str,
     raw = str(file or "").strip().strip("`\"'")
     if not raw:
         return _result(False, f"ERROR: {verb} needs a `file` path.")
+    denial = security.permission_denial_for(
+        cfg, action=verb, target=raw, root=index.root)
+    if denial:
+        _note_refusal(cfg, raw)
+        return _result(False, denial)
     if not isinstance(content, str):
         return _result(False, (f"ERROR: {verb} needs `content` to be a string "
                                f"of file text, not "
@@ -820,8 +825,13 @@ def _external_write_run(index, cfg, file: str, content: str,
             always_allow_blocked=always_blocked,
             always_allow_block_reason=always_reason)
         if not allowed:
+            refusal = msg or security.EXTERNAL_WRITE_DENIED_MESSAGE
+            security.record_permission_denial(
+                cfg, action=verb, target=raw, root=index.root,
+                category=security.CAT_EXTERNAL_WRITE, key=str(grant_dir),
+                message=refusal)
             _note_refusal(cfg, raw)
-            return _result(False, msg or security.EXTERNAL_WRITE_DENIED_MESSAGE)
+            return _result(False, refusal)
 
         message = _perform_external_write(index, cfg, resolved, text, existed,
                                           raw, verb, append)
@@ -955,6 +965,11 @@ def tool_write(index, cfg, file: str, content: str,
     rel = _root_rel(index, file)
     if rel is None:
         return f"ERROR: refusing to write outside the project root: {file}"
+    denial = security.permission_denial_for(
+        cfg, action=verb, target=rel, root=index.root)
+    if denial:
+        _note_refusal(cfg, rel)
+        return denial
     if not isinstance(content, str):
         return (f"ERROR: {verb} needs `content` to be a string of file text, "
                 f"not {type(content).__name__}.")
@@ -1130,6 +1145,12 @@ def tool_move(index, cfg, file: str, to: str) -> str:
     dst_rel = _root_rel(index, dst_name)
     if src_rel is None or dst_rel is None:
         return f"ERROR: refusing to move outside the project root: {file} -> {to}"
+    for rel in (src_rel, dst_rel):
+        denial = security.permission_denial_for(
+            cfg, action="move", target=rel, root=index.root)
+        if denial:
+            _note_refusal(cfg, rel)
+            return denial
     root = Path(index.root).resolve()
     src = (root / src_rel).resolve()
     dst = (root / dst_rel).resolve()
@@ -1248,6 +1269,11 @@ def tool_delete(index, cfg, file: str) -> str:
     rel = index.resolve_file(name) or _root_rel(index, name)
     if rel is None:
         return f"ERROR: refusing to delete outside the project root: {file}"
+    denial = security.permission_denial_for(
+        cfg, action="delete", target=rel, root=index.root)
+    if denial:
+        _note_refusal(cfg, rel)
+        return denial
     root = Path(index.root).resolve()
     path = (root / rel).resolve()
     try:
@@ -1497,6 +1523,11 @@ def tool_codemod(index, cfg, operation: str = "", recipe: str = "",
     # is about to commit, so every path is gated before the one atomic write
     # and a concurrent change cannot add an ungated file.
     def _write_gate(rel: str, _path: Path) -> str | None:
+        denial = security.permission_denial_for(
+            cfg, action="codemod", target=rel, root=root)
+        if denial:
+            _note_refusal(cfg, rel)
+            return denial
         denial = _pkg_call("_policy_denied", cfg, "write", rel, root=root)
         if denial:
             return denial.removeprefix("ERROR: ")

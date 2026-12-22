@@ -1513,9 +1513,13 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
 
 
 def _policy_denied(tr) -> bool:
-    """True when a result explicitly says the requested action was policy-blocked."""
-    return any("denied by policy" in str(getattr(result, "message", "")).lower()
-               for result in (getattr(tr, "results", None) or ()))
+    """True when a result explicitly says the requested action was policy-blocked
+    or denied by the user (R13-F3: an explicit denial is terminal too)."""
+    for result in (getattr(tr, "results", None) or ()):
+        msg = str(getattr(result, "message", "") or "").lower()
+        if "denied by policy" in msg or "permission denied by user" in msg:
+            return True
+    return False
 
 
 def _run_ladder(root: Path, cfg, client, agent, idx, task: str, *,
@@ -1651,6 +1655,12 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
     _snap(client)
     try:
         _reset_task_evidence(cfg)     # a fresh task mutation/effect ledger
+        # R13-F3: an explicit denial is terminal for the current task, but
+        # must not leak into the next independent task/attempt ladder.
+        try:
+            cfg._task_permission_denials = {}
+        except Exception:
+            pass
         # Files that exist BEFORE this task's gather: the repair test-lock (#46)
         # protects exactly these test files, never ones the task itself creates.
         _files = getattr(idx, "files", None)
