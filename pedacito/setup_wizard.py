@@ -984,6 +984,34 @@ def _pick_rec_for_models(models: list[str],
     return "", "", None
 
 
+def _pick_live_server(servers, runtime: str = "", model: str = "") -> dict | None:
+    """Pick a live server endpoint in caller order, preferring a model match.
+
+    `servers` is the normalized reachable-server list. Callers pass explicit
+    endpoints first (profile URLs / explicit scan URLs) and scanned defaults
+    after, so an explicit override keeps winning over a default-port server.
+    """
+    want_rt = _normalize_runtime(runtime) or str(runtime or "")
+    candidates = [
+        srv for srv in _normalize_servers(servers)
+        if not want_rt or str(srv.get("runtime") or "") == want_rt
+    ]
+    if not candidates:
+        return None
+    wanted = str(model or "").strip()
+    if wanted:
+        for srv in candidates:
+            if wanted in (srv.get("models") or []):
+                return srv
+        want_key = _model_match_key(wanted)
+        if want_key:
+            for srv in candidates:
+                if any(_model_match_key(m) == want_key
+                       for m in srv.get("models") or []):
+                    return srv
+    return candidates[0]
+
+
 def recommend_configuration(hw, *, runtime: str = "", model: str = "",
                             installed_models=(), reachable_servers=(),
                             available_ram_gb: float | None = None,
@@ -1047,6 +1075,9 @@ def recommend_configuration(hw, *, runtime: str = "", model: str = "",
         selected_rec["model_id"] = chosen_model
         selected_rec["tier"] = chosen_tier
         selected_rec["runtime"] = chosen_rt
+        server = _pick_live_server(servers, chosen_rt, chosen_model)
+        if server is not None:
+            base_url = server["base_url"]
         source = "explicit"
         source_note = "explicitly requested"
     else:
@@ -1086,7 +1117,9 @@ def recommend_configuration(hw, *, runtime: str = "", model: str = "",
                     source_note = (
                         f"already installed at {item.get('path') or mid} "
                         "(no model download)")
-                    base_url = _default_url(chosen_rt)
+                    server = _pick_live_server(servers, chosen_rt, mid)
+                    base_url = (server["base_url"] if server is not None
+                                else _default_url(chosen_rt))
                     break
         # 3. Offline deterministic catalog recommendation.
         if selected_rec is None:
@@ -1094,14 +1127,19 @@ def recommend_configuration(hw, *, runtime: str = "", model: str = "",
             chosen_model = selected_rec["model_id"]
             chosen_tier = selected_rec["tier"]
             chosen_rt = selected_rec["runtime"]
-            base_url = _default_url(chosen_rt)
+            server = _pick_live_server(servers, chosen_rt, chosen_model)
+            base_url = (server["base_url"] if server is not None
+                        else _default_url(chosen_rt))
             source_note = "hardware-fit catalog recommendation"
 
     assert selected_rec is not None
     chosen_rt = _normalize_runtime(selected_rec.get("runtime", "")) or chosen_rt
     chosen_model = chosen_model or str(selected_rec.get("model_id") or "")
     chosen_tier = chosen_tier or str(selected_rec.get("tier") or "tiny")
-    base_url = base_url or _default_url(chosen_rt)
+    if not base_url:
+        server = _pick_live_server(servers, chosen_rt, chosen_model)
+        base_url = (server["base_url"] if server is not None
+                    else _default_url(chosen_rt))
 
     if available_ram_gb is None:
         available_ram_gb = _LAST_HARDWARE_DETAILS.get("ram_available_gb")
@@ -1720,11 +1758,41 @@ def _call_probe_hardware(*, discover: bool, lan_consent: bool = False,
         return probe_hardware(discover=discover)
 
 
-def _find_running_server(hw: HardwareProbe, rt: str) -> dict | None:
-    for srv in hw.running_servers:
-        if str(srv.get("runtime") or "") == rt:
-            return srv
-    return None
+def _find_running_server(hw: HardwareProbe, rt: str,
+                         model: str = "") -> dict | None:
+    matches = [srv for srv in hw.running_servers
+               if str(srv.get("runtime") or "") == rt]
+    wanted = str(model or "").strip()
+    if wanted:
+        for srv in matches:
+            if wanted in [str(m) for m in (srv.get("models") or ())]:
+                return srv
+    return matches[0] if matches else None
+
+
+def _setup_base_url(rec_choice: dict | None, running: dict | None,
+                    runtime: str, model: str = "") -> str:
+    """Resolve the endpoint setup persists and calibrates against.
+
+    A detected live server wins over the static runtime default, while an
+    explicit non-default endpoint from the recommendation (profile URL or
+    explicit override) is retained.
+    """
+    rt = _normalize_runtime(runtime) or runtime
+    default_url = _RUNTIME_DEFAULT_URLS.get(
+        rt, "http://127.0.0.1:11434/v1")
+    default_key = discovery.normalize_url(default_url)
+    rec_url = str((rec_choice or {}).get("base_url") or "").strip()
+    running_url = str((running or {}).get("base_url") or "").strip()
+    if rec_url:
+        if discovery.normalize_url(rec_url) == default_key:
+            if (running_url
+                    and discovery.normalize_url(running_url) != default_key):
+                return running_url
+        return rec_url
+    if running_url:
+        return running_url
+    return default_url
 
 
 def _write_setup_config(
@@ -2567,7 +2635,7 @@ def _prompt_interactive_choice(
     ask_fn,
 ) -> tuple[str, str, str, str]:
     rt = _pick_runtime(hw, explicit_runtime)
-    running = _find_running_server(hw, rt)
+    running = _find_running_server(hw, rt, explicit_model)
     default_rec = recs[-1]
 
     if explicit_model:
@@ -2612,11 +2680,7 @@ def _prompt_interactive_choice(
             chosen_tier = default_rec.tier
             rt = default_rec.runtime
 
-    base_url = (
-        str(running.get("base_url") or "")
-        if running and running.get("base_url")
-        else _RUNTIME_DEFAULT_URLS.get(rt, "http://127.0.0.1:11434/v1")
-    )
+    base_url = _setup_base_url({}, running, rt, chosen_model)
     return rt, chosen_model, chosen_tier, base_url
 
 
@@ -2867,7 +2931,7 @@ def _run_setup_impl(
             chosen_rt, chosen_model, chosen_tier, base_url = _prompt_interactive_choice(
                 hw, recs, runtime, model, ask_fn
             )
-        running = _find_running_server(hw, chosen_rt)
+        running = _find_running_server(hw, chosen_rt, chosen_model)
     else:
         rec_choice = onboarding.get("recommended") or {}
         if model:
@@ -2886,13 +2950,9 @@ def _run_setup_impl(
                                or default_rec.model_id)
             chosen_tier = str(rec_choice.get("tier") or default_rec.tier)
             chosen_rt = str(rec_choice.get("runtime") or chosen_rt)
-        base_url = (
-            str(rec_choice.get("base_url") or "")
-            or (str(running.get("base_url") or "")
-                if running and running.get("base_url") else "")
-            or _RUNTIME_DEFAULT_URLS.get(
-                chosen_rt, "http://127.0.0.1:11434/v1")
-        )
+        running = _find_running_server(hw, chosen_rt, chosen_model)
+        base_url = _setup_base_url(
+            rec_choice, running, chosen_rt, chosen_model)
     timer.mark("select", _select_started)
 
     selection_advice = {
