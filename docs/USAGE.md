@@ -732,6 +732,26 @@ policy. `workspace index` prints the file and chunk counts for each root. Cross-
 import resolution is available to library callers (`MultiRepoWorkspace.resolve_cross_repo_imports`);
 the CLI does not print it yet.
 
+### Strict cost budget scope and the $2 per-call ceiling
+
+With `strict_cost_budget = true`, `max_cost` is enforced as a task-scoped
+reservation ledger: every billable call reserves its known-pricing worst-case
+cost before dispatch. The task scope is one durable ledger/root (`root_task_id`).
+A daemon session owns one such ledger, so a stale-state retry (or another client
+prompting the same session after the boundary fired) reloads the authoritative
+spend and cannot reset the boundary; a fresh session/task root starts a fresh
+task budget, and session-level totals aggregate task roots. CLI invocations bind
+to an existing task root with `PEDACITO_USAGE_ROOT_TASK_ID` (or a reused
+`root_task_id`).
+
+Independently of `max_cost`, a single call cannot reserve more than the hard
+**$2.00 per-call liability safety ceiling** (`MAX_LIABILITY_RESERVATION_USD`).
+`--max-cost` and `--strict-cost` never raise that per-call ceiling; a refusal
+names the $2 ceiling and its hard-bound source explicitly instead of failing
+silently. Snapshots, receipts, CLI JSON `budget` and daemon session metadata
+expose `effective_limits` with the effective task cap, per-call bound and
+scope.
+
 ### Agent workflows
 
 A workflow is a graph of nodes in `.pedacito/workflows/NAME.toml`, or in `.yaml` or

@@ -444,9 +444,17 @@ class _DaemonBudgetScope:
         self.ws.budget_mode = self.mode
         self.ws.receipt_path = ""
         self.ws.budget_root_task_id = ""
+        # R14-F4: one daemon session owns one task-scoped ledger. Reusing the
+        # session id (instead of minting a fresh random task id per prompt)
+        # makes a stale-state retry reopen the same authoritative ledger and
+        # refresh actual spend before dispatch instead of granting a new
+        # per-task budget. A genuinely new task is a new session/task root;
+        # --max-cost/--strict-cost still apply to that task ledger only.
+        env_root = str(os.environ.get(
+            "PEDACITO_USAGE_ROOT_TASK_ID", "") or "").strip()
         try:
             self.ledger = billing.create_task_ledger(
-                None if self.active else self.ws.session_id,
+                env_root or self.ws.session_id,
                 strict=self.strict,
                 max_cost_usd=self.max_cost,
                 workspace_root=self.root,
@@ -456,6 +464,29 @@ class _DaemonBudgetScope:
                 raise
             self.ledger = None
         if self.ledger is not None:
+            # Refresh authoritative persisted caps/mode/spend before the run.
+            try:
+                snap = self.ledger.refresh()
+            except Exception:
+                snap = {}
+            ledger_strict = bool(getattr(self.ledger, "strict", False))
+            try:
+                ledger_cap = max(0.0, float(
+                    getattr(self.ledger, "max_cost_usd", 0.0) or 0.0))
+            except (TypeError, ValueError):
+                ledger_cap = 0.0
+            if ledger_strict:
+                self.strict = True
+            if ledger_cap > 0.0:
+                self.max_cost = ledger_cap
+            if self.strict:
+                self.mode = billing.BUDGET_MODE_STRICT
+            elif self.max_cost > 0.0:
+                self.mode = billing.BUDGET_MODE_ADVISORY
+            else:
+                self.mode = "uncapped"
+            self.active = bool(self.strict or self.max_cost > 0.0)
+            self.ws.budget_mode = self.mode
             self._ctx = billing.use_ledger(self.ledger, self.cfg)
             self._ctx.__enter__()
             self.root_task_id = str(
@@ -470,6 +501,7 @@ class _DaemonBudgetScope:
             self.ws.budget_root_task_id = self.root_task_id
             self.ws.usage_ledger_path = str(self.ledger.ledger_path)
             self.ws.usage_root_task_id = self.root_task_id
+            self._publish_budget_state(snap)
             try:
                 from .session_ctx import bind_usage_ledger
                 bind_usage_ledger(
@@ -495,6 +527,46 @@ class _DaemonBudgetScope:
             if self.active:
                 self.preflight_error = self._preflight_strict_unknown_pricing()
         return self
+
+    def _publish_budget_state(self, snap: dict | None = None) -> dict:
+        """Publish authoritative spend/effective limits on the session."""
+        if self.ledger is None:
+            return {}
+        if snap is None:
+            try:
+                snap = self.ledger.refresh()
+            except Exception:
+                snap = {}
+        snap = snap if isinstance(snap, dict) else {}
+        limits = dict(snap.get("effective_limits") or {})
+        if not limits:
+            try:
+                limits = dict(self.ledger.snapshot().get("effective_limits") or {})
+            except Exception:
+                limits = {}
+        try:
+            spent = float(snap.get("spent_usd") or 0.0)
+        except (TypeError, ValueError):
+            spent = 0.0
+        try:
+            committed = float(snap.get("committed_usd") or spent)
+        except (TypeError, ValueError):
+            committed = spent
+        remaining = snap.get("remaining_usd")
+        try:
+            remaining = float(remaining) if remaining is not None else None
+        except (TypeError, ValueError):
+            remaining = None
+        try:
+            self.ws.budget_scope = str(
+                snap.get("budget_scope") or limits.get("scope") or "task")
+            self.ws.budget_effective_limits = limits
+            self.ws.authoritative_spent_usd = spent
+            self.ws.budget_committed_usd = committed
+            self.ws.budget_remaining_usd = remaining
+        except Exception:
+            pass
+        return limits
 
     def _preflight_strict_unknown_pricing(self) -> str:
         billing = self.billing
@@ -602,6 +674,18 @@ class _DaemonBudgetScope:
                 return (
                     "Strict cost cap: output token bound is unknown or "
                     "non-positive, so worst-case cost cannot be reserved.")
+            if reason == "max_reservation_exceeded":
+                msg = str(entry.get("message") or "").strip()
+                if msg:
+                    return msg
+                bound = float(getattr(
+                    self.ledger, "max_reservation_usd",
+                    billing.MAX_LIABILITY_RESERVATION_USD)
+                    or billing.MAX_LIABILITY_RESERVATION_USD)
+                return (
+                    "Strict cost cap: maximum liability reservation exceeds "
+                    f"per-call bound ${bound:.4f} (hard per-call safety "
+                    "ceiling; --max-cost does not raise it).")
             if reason == "cap_exceeded":
                 return (
                     "Strict cost cap: reserving this call would exceed the "
@@ -637,6 +721,10 @@ class _DaemonBudgetScope:
         try:
             self.export()
         finally:
+            try:
+                self._publish_budget_state()
+            except Exception:
+                pass
             if self._ctx is not None:
                 try:
                     self._ctx.__exit__(None, None, None)
@@ -718,6 +806,12 @@ class WorkspaceSession:
     budget_root_task_id: str = ""
     usage_ledger_path: str = ""
     usage_root_task_id: str = ""
+    # R13-F4/R14-F4: exposed effective limits/scope + authoritative spend.
+    budget_scope: str = ""
+    budget_effective_limits: dict = field(default_factory=dict)
+    authoritative_spent_usd: float = 0.0
+    budget_committed_usd: float = 0.0
+    budget_remaining_usd: float | None = None
     # WP-9316: per-session control plane, created lazily by ensure_control().
     # Serialises idempotent control commands (steer/queue_next/pause/resume/
     # cancel) against the session's root/attempt/revision and answers each with
@@ -792,8 +886,46 @@ class WorkspaceSession:
             "budget_mode": str(
                 self.budget_mode or _daemon_budget_mode(cfg)),
             "receipt_path": str(self.receipt_path or ""),
+            "budget_root_task_id": str(self.budget_root_task_id or ""),
             "usage_ledger_path": str(self.usage_ledger_path or ""),
             "usage_root_task_id": str(self.usage_root_task_id or ""),
+            # R13-F4/R14-F4: effective scope/limits and authoritative spend.
+            "budget_scope": str(self.budget_scope or "task"),
+            "effective_limits": dict(self.budget_effective_limits or {}),
+            "authoritative_spent_usd": float(
+                self.authoritative_spent_usd or 0.0),
+        }
+        try:
+            from . import billing as _billing
+            _hard_liability = float(_billing.MAX_LIABILITY_RESERVATION_USD)
+        except Exception:
+            _hard_liability = 2.0
+        _limits = dict(self.budget_effective_limits or {})
+        _per_call = float(
+            _limits.get("per_call_liability_bound_usd") or _hard_liability)
+        out["per_call_liability_bound_usd"] = _per_call
+        out["hard_liability_ceiling_usd"] = _hard_liability
+        out["max_cost_usd"] = float(
+            _limits.get("max_cost_usd")
+            if _limits.get("max_cost_usd") is not None
+            else float(getattr(cfg, "max_cost", 0.0) or 0.0))
+        out["budget"] = {
+            "mode": str(out["budget_mode"]),
+            "strict": str(out["budget_mode"]) == "strict",
+            "scope": str(out["budget_scope"]),
+            "max_cost_scope": "task",
+            "max_cost_usd": float(out["max_cost_usd"]),
+            "per_call_liability_bound_usd": _per_call,
+            "hard_liability_ceiling_usd": _hard_liability,
+            "max_cost_raises_per_call_bound": False,
+            "effective_limits": dict(_limits),
+            "spent_usd": float(self.authoritative_spent_usd or 0.0),
+            "committed_usd": float(self.budget_committed_usd or 0.0),
+            "remaining_usd": (
+                float(self.budget_remaining_usd)
+                if self.budget_remaining_usd is not None else None),
+            "receipt_path": str(self.receipt_path or ""),
+            "usage_ledger_path": str(self.usage_ledger_path or ""),
         }
         try:
             from . import control_ui
@@ -1446,8 +1578,16 @@ class DaemonServer:
             "checkpoint_id": str(ws.checkpoint_id or ""),
             "budget_mode": str(ws.budget_mode or ""),
             "receipt_path": str(ws.receipt_path or ""),
+            "budget_root_task_id": str(ws.budget_root_task_id or ""),
             "usage_ledger_path": str(ws.usage_ledger_path or ""),
             "usage_root_task_id": str(ws.usage_root_task_id or ""),
+            "budget_scope": str(ws.budget_scope or ""),
+            "budget_effective_limits": dict(ws.budget_effective_limits or {}),
+            "authoritative_spent_usd": float(ws.authoritative_spent_usd or 0.0),
+            "budget_committed_usd": float(ws.budget_committed_usd or 0.0),
+            "budget_remaining_usd": (
+                float(ws.budget_remaining_usd)
+                if ws.budget_remaining_usd is not None else None),
         }
 
     def _persist_durable_session(self, ws: WorkspaceSession) -> None:
@@ -1619,10 +1759,33 @@ class DaemonServer:
             ws.checkpoint_id = str(record.get("checkpoint_id") or "")
             ws.budget_mode = str(record.get("budget_mode") or "")
             ws.receipt_path = str(record.get("receipt_path") or "")
+            ws.budget_root_task_id = str(
+                record.get("budget_root_task_id") or "")
             ws.usage_ledger_path = str(
                 record.get("usage_ledger_path") or "")
             ws.usage_root_task_id = str(
                 record.get("usage_root_task_id") or "")
+            if not ws.budget_root_task_id:
+                ws.budget_root_task_id = ws.usage_root_task_id
+            ws.budget_scope = str(record.get("budget_scope") or "")
+            eff = record.get("budget_effective_limits")
+            ws.budget_effective_limits = dict(eff) if isinstance(eff, dict) else {}
+            try:
+                ws.authoritative_spent_usd = float(
+                    record.get("authoritative_spent_usd") or 0.0)
+            except (TypeError, ValueError):
+                ws.authoritative_spent_usd = 0.0
+            try:
+                ws.budget_committed_usd = float(
+                    record.get("budget_committed_usd") or 0.0)
+            except (TypeError, ValueError):
+                ws.budget_committed_usd = 0.0
+            try:
+                rem = record.get("budget_remaining_usd")
+                ws.budget_remaining_usd = (
+                    float(rem) if rem is not None else None)
+            except (TypeError, ValueError):
+                ws.budget_remaining_usd = None
             if state in _ACTIVE_STATES or state in (
                     "draining", "waiting_review", "paused_rate_limit",
                     "paused_budget", "waiting_permission"):

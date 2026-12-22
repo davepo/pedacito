@@ -340,6 +340,18 @@ class _JobBudgetScope:
                 return (
                     "Strict cost cap: output token bound is unknown or "
                     "non-positive, so worst-case cost cannot be reserved.")
+            if reason == "max_reservation_exceeded":
+                msg = str(entry.get("message") or "").strip()
+                if msg:
+                    return msg
+                bound = float(getattr(
+                    self.ledger, "max_reservation_usd",
+                    self.billing.MAX_LIABILITY_RESERVATION_USD)
+                    or self.billing.MAX_LIABILITY_RESERVATION_USD)
+                return (
+                    "Strict cost cap: maximum liability reservation exceeds "
+                    f"per-call bound ${bound:.4f} (hard per-call safety "
+                    "ceiling; --max-cost does not raise it).")
             if reason == "cap_exceeded":
                 return (
                     "Strict cost cap: reserving this call would exceed the "

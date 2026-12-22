@@ -416,6 +416,18 @@ class _TuiBudgetScope:
                 return (
                     "Strict cost cap: output token bound is unknown or "
                     "non-positive, so worst-case cost cannot be reserved.")
+            if reason == "max_reservation_exceeded":
+                msg = str(entry.get("message") or "").strip()
+                if msg:
+                    return msg
+                bound = float(getattr(
+                    self.ledger, "max_reservation_usd",
+                    self.billing.MAX_LIABILITY_RESERVATION_USD)
+                    or self.billing.MAX_LIABILITY_RESERVATION_USD)
+                return (
+                    "Strict cost cap: maximum liability reservation exceeds "
+                    f"per-call bound ${bound:.4f} (hard per-call safety "
+                    "ceiling; --max-cost does not raise it).")
             if reason == "cap_exceeded":
                 return (
                     "Strict cost cap: reserving this call would exceed the "
@@ -447,10 +459,23 @@ class _TuiBudgetScope:
         totals = (receipt.get("totals") or {}) if isinstance(receipt, dict) else {}
         refused = bool(self._refused or int(
             totals.get("refused_attempts") or 0) > 0)
+        try:
+            _limits = dict((self.ledger.snapshot().get("effective_limits") or {})
+                           if self.ledger is not None else {})
+        except Exception:
+            _limits = {}
+        _per_call = float(
+            _limits.get("per_call_liability_bound_usd")
+            or getattr(self.billing, "MAX_LIABILITY_RESERVATION_USD", 2.0))
         info = {
             "mode": self.mode,
             "cap": float(self.max_cost),
             "strict": bool(self.strict),
+            "scope": "task",
+            "effective_limits": _limits,
+            "per_call_liability_bound_usd": _per_call,
+            "hard_liability_ceiling_usd": float(
+                getattr(self.billing, "MAX_LIABILITY_RESERVATION_USD", 2.0)),
             "receipt_path": (str(self.receipt_path)
                              if self.receipt_path else ""),
             "root_task_id": self.root_task_id,

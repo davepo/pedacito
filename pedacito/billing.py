@@ -4475,11 +4475,28 @@ class BillingLedger:
                         daily_limit_d = _dec(state.get("daily_limit_usd"))
                         project_limits = state.get("project_limits_usd") or {}
                         if max_res_d > 0 and bound_d > max_res_d + Decimal("1e-12"):
+                            # R13-F4: surface the $2.00 hard per-call liability
+                            # safety ceiling explicitly instead of a silent
+                            # bound.  --max-cost raises the task budget, never
+                            # this per-call ceiling; the diagnostic says so.
+                            _is_hard_default = (
+                                abs(float(max_res_d) - float(MAX_LIABILITY_RESERVATION_USD))
+                                <= 1e-9
+                            )
+                            _hard_note = (
+                                " (hard per-call safety ceiling "
+                                f"${MAX_LIABILITY_RESERVATION_USD:.2f}; "
+                                "--max-cost does not raise it)"
+                                if _is_hard_default else ""
+                            )
                             _record_refusal(
                                 "max_reservation_exceeded",
                                 f"Strict cost cap: maximum liability reservation "
                                 f"${float(bound_d):.6f} exceeds per-call bound "
-                                f"${float(max_res_d):.4f}.",
+                                f"${float(max_res_d):.4f}{_hard_note}. "
+                                "Reduce the call's context/output bound or split "
+                                "the work so one call's worst-case cost fits the "
+                                "per-call ceiling.",
                             )
                         elif cap_d > 0 and committed_d + bound_d > cap_d + Decimal("1e-12"):
                             _record_refusal(
@@ -5410,6 +5427,55 @@ class BillingLedger:
     reconcile_export = import_receipt
     merge_export = import_receipt
 
+    @staticmethod
+    def _effective_limits(state: dict[str, Any]) -> dict[str, Any]:
+        """Expose effective cost limits and their scope.
+
+        ``max_cost_usd`` is a per-task (root-ledger) boundary; ``max_reservation_usd``
+        is the per-call liability bound and defaults to the hard ``$2.00``
+        safety ceiling.  ``--max-cost`` changes the task budget only and never
+        raises that per-call ceiling.
+        """
+        cap = float(state.get("max_cost_usd") or 0.0)
+        per_call = float(state.get("max_reservation_usd") or 0.0)
+        hard_default = abs(per_call - float(MAX_LIABILITY_RESERVATION_USD)) <= 1e-9
+        return {
+            "scope": "task",
+            "max_cost_scope": "task",
+            "max_cost_usd": cap,
+            "per_call_liability_bound_usd": per_call,
+            "max_liability_usd": per_call,
+            "hard_liability_ceiling_usd": float(MAX_LIABILITY_RESERVATION_USD),
+            "per_call_bound_is_hard_default": bool(hard_default),
+            "max_cost_raises_per_call_bound": False,
+            "daily_limit_usd": float(state.get("daily_limit_usd") or 0.0),
+            "project_limits_usd": {
+                str(k): float(v)
+                for k, v in (state.get("project_limits_usd") or {}).items()
+            },
+        }
+
+    def refresh(self) -> dict[str, Any]:
+        """Reload authoritative persisted spend, caps and mode under lock.
+
+        Used before retries so a stale in-memory handle reflects durable
+        accounting (including spend recorded by another client/process) rather
+        than reusing a stale cached cap. Returns the live snapshot.
+        """
+        with self._locked_state(mutate=False) as state:
+            if not getattr(self, "_read_only", False):
+                self._budget_mode = str(
+                    state.get("budget_mode") or BUDGET_MODE_ADVISORY)
+                self._max_cost_usd = float(state.get("max_cost_usd") or 0.0)
+                self._currency = str(state.get("currency") or "USD")
+                self._daily_limit_usd = float(
+                    state.get("daily_limit_usd") or 0.0)
+                self._max_reservation_usd = float(
+                    state.get("max_reservation_usd") or 0.0)
+                self._project_limits_usd = dict(
+                    state.get("project_limits_usd") or {})
+            return self._summary_from_state(state, now=self._now(None))
+
     def _summary_from_state(
         self,
         state: dict[str, Any],
@@ -5516,9 +5582,12 @@ class BillingLedger:
             "projects": list(state.get("projects") or []),
             "ledger_path": str(self.ledger_path),
             "budget_mode": str(state["budget_mode"]),
+            "budget_scope": "task",
             "strict": is_strict,
             "max_cost_usd": cap,
+            "max_liability_usd": float(state.get("max_reservation_usd") or 0.0),
             "max_reservation_usd": float(state.get("max_reservation_usd") or 0.0),
+            "effective_limits": self._effective_limits(state),
             "daily_limit_usd": daily_limit,
             "currency": str(state.get("currency") or "USD"),
             "spent_usd": totals["metered_api_usd"],
@@ -5793,8 +5862,11 @@ def _build_receipt_from_state(state: dict[str, Any], *, now: float | None = None
         "project_id": str(state.get("project_id") or ""),
         "projects": list(state.get("projects") or []),
         "budget_mode": str(state.get("budget_mode") or BUDGET_MODE_ADVISORY),
+        "budget_scope": "task",
         "max_cost_usd": cap,
+        "max_liability_usd": float(state.get("max_reservation_usd") or 0.0),
         "max_reservation_usd": float(state.get("max_reservation_usd") or 0.0),
+        "effective_limits": BillingLedger._effective_limits(state),
         "daily_limit_usd": daily_limit,
         "currency": str(state.get("currency") or "USD"),
         "poisoned": bool(state.get("poisoned")),

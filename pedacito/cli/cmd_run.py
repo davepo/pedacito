@@ -156,6 +156,14 @@ class _BudgetScope:
                 if strict:
                     raise
                 self.ledger = None
+        if self.ledger is not None:
+            # R14-F4: reopen/refresh authoritative persisted spend and caps
+            # before a retry can dispatch (PEDACITO_USAGE_ROOT_TASK_ID or a
+            # reused root ledger keeps the same task boundary).
+            try:
+                self.ledger.refresh()
+            except Exception:
+                pass
         if self.ledger is not None and not existed:
             self._ctx = billing.use_ledger(self.ledger, self.cfg)
             self._ctx.__enter__()
@@ -436,6 +444,26 @@ def _budget_refusal_detail(result=None, scope=None) -> str:
                 return text[:800]
     if isinstance(scope, _BudgetScope) and scope.preflight_error:
         return scope.preflight_error
+    if isinstance(scope, _BudgetScope) and scope.ledger is not None:
+        try:
+            receipt = scope.billing.export_receipt(scope.ledger) or {}
+            refused = [e for e in (receipt.get("entries") or [])
+                       if isinstance(e, dict) and e.get("status") == "refused"]
+            if refused:
+                last = refused[-1]
+                msg = str(last.get("message") or "").strip()
+                if msg:
+                    return msg[:800]
+                if str(last.get("reason") or "") == "max_reservation_exceeded":
+                    bound = float(
+                        receipt.get("max_reservation_usd")
+                        or scope.billing.MAX_LIABILITY_RESERVATION_USD)
+                    return (
+                        "Strict cost cap: maximum liability reservation "
+                        f"exceeds per-call bound ${bound:.4f} (hard per-call "
+                        "safety ceiling; --max-cost does not raise it).")
+        except Exception:
+            pass
     return "cost budget refused the run"
 
 
@@ -474,10 +502,19 @@ def _attach_budget_json_fields(payload: dict, scope, cfg=None,
     payload["receipt_path"] = meta.get("receipt_path", "")
     payload["receipt"] = meta.get("receipt_path", "")
     payload["cost_totals"] = totals_out
+    effective_limits = dict(snapshot.get("effective_limits") or {})
     payload["budget"] = {
         "strict": bool(snapshot.get("strict")),
         "budget_mode": str(snapshot.get("budget_mode") or mode),
+        "scope": str(snapshot.get("budget_scope") or "task"),
         "max_cost_usd": float(snapshot.get("max_cost_usd") or 0.0),
+        "per_call_liability_bound_usd": float(
+            effective_limits.get("per_call_liability_bound_usd")
+            or snapshot.get("max_reservation_usd") or 0.0),
+        "hard_liability_ceiling_usd": float(
+            effective_limits.get("hard_liability_ceiling_usd") or 0.0),
+        "max_cost_raises_per_call_bound": False,
+        "effective_limits": effective_limits,
         "spent_usd": float(snapshot.get("spent_usd") or 0.0),
         "reserved_usd": float(snapshot.get("reserved_usd") or 0.0),
         "committed_usd": float(snapshot.get("committed_usd") or 0.0),
@@ -485,6 +522,8 @@ def _attach_budget_json_fields(payload: dict, scope, cfg=None,
         "refused_attempts": totals_out["refused_attempts"],
         "poisoned": bool(snapshot.get("poisoned")),
     }
+    payload["effective_limits"] = effective_limits
+    payload["budget_scope"] = str(snapshot.get("budget_scope") or "task")
     payload["metered_api_usd"] = totals_out["metered_api_usd"]
     payload["flat_rate_quota_calls"] = totals_out["flat_rate_quota_calls"]
     payload["flat_rate_quota_tokens"] = totals_out["flat_rate_quota_tokens"]

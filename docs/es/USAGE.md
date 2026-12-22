@@ -761,6 +761,28 @@ imprime los conteos de archivos y fragmentos de cada raíz. La resolución de im
 entre repositorios está disponible para quien usa la biblioteca
 (`MultiRepoWorkspace.resolve_cross_repo_imports`); la CLI todavía no la imprime.
 
+### Alcance del presupuesto estricto y el techo de $2 por llamada
+
+Con `strict_cost_budget = true`, `max_cost` se aplica como un ledger de reserva
+con alcance de tarea: toda llamada facturable reserva su costo de peor caso con
+precios conocidos antes de despacharse. El alcance de tarea es un ledger/raíz
+durable (`root_task_id`). Una sesión del daemon posee un ledger así, por lo que
+un reintento desde estado obsoleto (u otro cliente que envíe a la misma sesión
+tras dispararse el límite) recarga el gasto autoritativo y no puede reiniciar el
+límite; una sesión/tarea nueva empieza un presupuesto de tarea nuevo, y los
+totales de sesión agregan esas raíces de tarea. Las invocaciones de CLI se unen a
+una raíz de tarea existente con `PEDACITO_USAGE_ROOT_TASK_ID` (o un
+`root_task_id` reutilizado).
+
+Con independencia de `max_cost`, una sola llamada no puede reservar más que el
+techo duro de seguridad de **$2.00 de responsabilidad por llamada**
+(`MAX_LIABILITY_RESERVATION_USD`). `--max-cost` y `--strict-cost` nunca suben ese
+techo por llamada; un rechazo nombra el techo de $2 y su origen de límite duro de
+forma explícita en vez de fallar en silencio. Las instantáneas, recibos, el JSON
+de CLI (`budget`) y los metadatos de sesión del daemon exponen
+`effective_limits` con el límite efectivo de tarea, el límite por llamada y el
+alcance.
+
 ### Flujos de agentes
 
 Un flujo de trabajo es un grafo de nodos en `.pedacito/workflows/NAME.toml`, o en `.yaml` o

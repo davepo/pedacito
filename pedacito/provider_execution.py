@@ -2152,7 +2152,9 @@ def post_stream_sse(
 
     Hosted URLs are refused unless ``allow_hosted=True`` and a positive
     ``liability_usd`` no greater than ``min(max_liability_usd, 2.0)`` is
-    reserved.  This is a fail-closed guard against accidental live calls.
+    reserved.  ``$2.00`` (:data:`MAX_LIABILITY_USD`) is a hard per-call safety
+    ceiling and is not raised by a caller-supplied larger cap.  This is a
+    fail-closed guard against accidental live calls.
     """
     parsed_url = urlsplit(str(url or ""))
     host = parsed_url.hostname or ""
@@ -2185,8 +2187,16 @@ def post_stream_sse(
                 reason="liability_reservation_missing",
             )
         if liability_val > cap + 1e-9:
+            # R13-F4: make the hard $2.00 safety ceiling explicit; a caller
+            # cannot silently raise it with a larger configured cap.
+            hard_note = (
+                f" (hard per-call safety ceiling ${MAX_LIABILITY_USD:.2f}; "
+                f"requested cap ${max_cap_val:.2f} cannot raise it)"
+                if abs(cap - MAX_LIABILITY_USD) <= 1e-9 else ""
+            )
             raise LiabilityExceeded(
-                f"liability reservation ${liability_val:.2f} exceeds cap ${cap:.2f}",
+                f"liability reservation ${liability_val:.2f} exceeds cap "
+                f"${cap:.2f}{hard_note}",
                 reason="liability_cap_exceeded",
             )
 
