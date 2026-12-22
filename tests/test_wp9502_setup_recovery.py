@@ -80,6 +80,49 @@ def test_partial_setup_reports_coverage_and_accepts_4b_ack(local, monkeypatch, c
     assert "Smoke task passed" in report
 
 
+def test_broken_config_returns_structured_recovery_without_overwrite(
+        monkeypatch, capsys, tmp_path):
+    cfg = tmp_path / "broken config.toml"
+    original = (
+        "# truncated pre-existing config\n"
+        "[profiles.default\n"
+        'base_url = "http://127.0.0.1:11434/v1"\n'
+    )
+    cfg.write_text(original, encoding="utf-8")
+    hw = setup.HardwareProbe(
+        "linux", "x86_64", 16.0, None, "unknown", 100.0, (), ())
+    monkeypatch.setattr(setup, "probe_hardware", lambda **kw: hw)
+    monkeypatch.setattr(setup, "detect_installed_models", lambda: ())
+    monkeypatch.setattr(setup, "router_cache_status", lambda: {})
+    base = ["setup", "--config", str(cfg), "--yes", "--non-interactive",
+            "--manual", "--skip-smoke", "--no-practice"]
+
+    rc = cli.main([*base, "--json"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "Traceback" not in captured.err
+    data = json.loads(captured.out)
+    assert data["ok"] is False
+    assert data["failed_stage"] == "config_write"
+    assert data["config"]["written"] is False
+    assert data["config"]["path"] == cfg.as_posix()
+    assert "invalid TOML" in data["error"]
+    assert data["recovery"] == data["next_action"]
+    assert "pdc config --setup" in data["recovery"]
+    assert "--config" in data["recovery"]
+    assert cfg.read_text(encoding="utf-8") == original
+    assert not cfg.with_name(cfg.name + ".bak").exists()
+
+    rc = cli.main(base)
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "Traceback" not in captured.err + captured.out
+    assert "invalid TOML" in captured.err
+    assert "pdc config --setup" in captured.err
+    assert cfg.read_text(encoding="utf-8") == original
+    assert not cfg.with_name(cfg.name + ".bak").exists()
+
+
 def test_expired_budget_keeps_saved_profile_and_first_failure(local, monkeypatch, capsys):
     _, args = local
     check = setup._SetupTimer._check_budget

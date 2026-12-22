@@ -1827,54 +1827,61 @@ def _write_setup_config(
         "provider": provider,
         "server_label": runtime,
     }
-    if not existing.strip():
-        text = config.TEMPLATE
-        # Replace the example [profiles.default] block cleanly if present.
-        sample = (
-            '[profiles.default]\n'
-            '# The fallback profile. Replace these with your server and model.\n'
-            'base_url = "http://localhost:1234/v1"\n'
-            'model    = "google/gemma-3-27b"\n'
-        )
-        lines = [
-            "[profiles.default]",
-            f"base_url = {config_editor.literal(base_url)}",
-            f"model    = {config_editor.literal(model)}",
-            f"tier     = {config_editor.literal(tier)}",
-        ]
-        if provider:
-            lines.append(f"provider = {config_editor.literal(provider)}")
-        lines.append(f"vram_gb  = {vram_gb}")
-        if sample in text:
-            text = text.replace(sample, "\n".join(lines) + "\n", 1)
-            text = text.replace("vram_gb = 8\n", f"vram_gb = {vram_gb}\n", 1)
-            text = text.replace('# default_profile = ""', 'default_profile = "default"', 1)
-            profile_name = "default"
-        else:
-            text = config_editor.upsert_profiles(text, [entry])
-            _flat, profiles = config_editor.validate_text(text, target.as_posix())
-            profile_name = next(iter(profiles), "default")
-    else:
-        text = config_editor.upsert_profiles(existing, [entry])
-        _flat, profiles = config_editor.validate_text(text, target.as_posix())
-        norm_target = servers.normalize_url(base_url)
-        profile_name = "default"
-        for pname, body in profiles.items():
-            p_url = str(body.get("base_url") or _flat.get("base_url") or "")
-            if str(body.get("model") or "") == model and servers.normalize_url(p_url) == norm_target:
-                profile_name = pname
-                break
-
-    if offline:
-        text = config_editor.set_values(
-            text,
-            {"check_for_updates": False,
-             "auto_refresh_model_catalog": False},
-        )
     try:
+        if not existing.strip():
+            text = config.TEMPLATE
+            # Replace the example [profiles.default] block cleanly if present.
+            sample = (
+                '[profiles.default]\n'
+                '# The fallback profile. Replace these with your server and model.\n'
+                'base_url = "http://localhost:1234/v1"\n'
+                'model    = "google/gemma-3-27b"\n'
+            )
+            lines = [
+                "[profiles.default]",
+                f"base_url = {config_editor.literal(base_url)}",
+                f"model    = {config_editor.literal(model)}",
+                f"tier     = {config_editor.literal(tier)}",
+            ]
+            if provider:
+                lines.append(f"provider = {config_editor.literal(provider)}")
+            lines.append(f"vram_gb  = {vram_gb}")
+            if sample in text:
+                text = text.replace(sample, "\n".join(lines) + "\n", 1)
+                text = text.replace("vram_gb = 8\n", f"vram_gb = {vram_gb}\n", 1)
+                text = text.replace('# default_profile = ""', 'default_profile = "default"', 1)
+                profile_name = "default"
+            else:
+                text = config_editor.upsert_profiles(text, [entry])
+                _flat, profiles = config_editor.validate_text(text, target.as_posix())
+                profile_name = next(iter(profiles), "default")
+        else:
+            text = config_editor.upsert_profiles(existing, [entry])
+            _flat, profiles = config_editor.validate_text(text, target.as_posix())
+            norm_target = servers.normalize_url(base_url)
+            profile_name = "default"
+            for pname, body in profiles.items():
+                p_url = str(body.get("base_url") or _flat.get("base_url") or "")
+                if str(body.get("model") or "") == model and servers.normalize_url(p_url) == norm_target:
+                    profile_name = pname
+                    break
+
+        if offline:
+            text = config_editor.set_values(
+                text,
+                {"check_for_updates": False,
+                 "auto_refresh_model_catalog": False},
+            )
         config_editor.validate_text(text, target.as_posix())
     except config.ConfigError as exc:
-        return False, "", f"Generated config invalid: {exc}"
+        # A pre-existing malformed config must never traceback or be
+        # overwritten: return a structured config_write failure so setup can
+        # report the path and a recovery action.
+        return False, "", (
+            f"Cannot update {target.as_posix()}: {exc}. "
+            "The existing config was left untouched; fix the invalid TOML "
+            "or rebuild the file before re-running setup."
+        )
 
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -2013,53 +2020,57 @@ def _write_hosted_config(
     elif api_key_ref:
         entry["api_key_ref"] = api_key_ref
 
-    if not existing.strip():
-        text = config.TEMPLATE
-        sample = (
-            '[profiles.default]\n'
-            '# The fallback profile. Replace these with your server and model.\n'
-            'base_url = "http://localhost:1234/v1"\n'
-            'model    = "google/gemma-3-27b"\n'
-        )
-        lines = [
-            "[profiles.default]",
-            f"base_url = {config_editor.literal(base_url)}",
-            f"model    = {config_editor.literal(model)}",
-            'tier     = "hosted"',
-        ]
-        if provider:
-            lines.append(f"provider = {config_editor.literal(provider)}")
-        if api_key_env:
-            lines.append(f"api_key_env = {config_editor.literal(api_key_env)}")
-        elif api_key_ref:
-            lines.append(f"api_key_ref = {config_editor.literal(api_key_ref)}")
-        if sample in text:
-            text = text.replace(sample, "\n".join(lines) + "\n", 1)
-            text = text.replace('# default_profile = ""', 'default_profile = "default"', 1)
-            profile_name = "default"
-        else:
-            text = config_editor.upsert_profiles(text, [entry])
-            _flat, profiles = config_editor.validate_text(text, target.as_posix())
-            profile_name = next(iter(profiles), "default")
-    else:
-        text = config_editor.upsert_profiles(existing, [entry])
-        _flat, profiles = config_editor.validate_text(text, target.as_posix())
-        profile_name = "default"
-        for pname, body in profiles.items():
-            if str(body.get("model") or "") == model \
-                    and str(body.get("base_url") or "") == base_url:
-                profile_name = pname
-                break
-
-    if credential and isinstance(credential, dict) and credential.get("id"):
-        text = config_editor._set_table_values(
-            text, ("credentials", str(credential["id"])),
-            dict(credential.get("spec") or {}))
-
     try:
+        if not existing.strip():
+            text = config.TEMPLATE
+            sample = (
+                '[profiles.default]\n'
+                '# The fallback profile. Replace these with your server and model.\n'
+                'base_url = "http://localhost:1234/v1"\n'
+                'model    = "google/gemma-3-27b"\n'
+            )
+            lines = [
+                "[profiles.default]",
+                f"base_url = {config_editor.literal(base_url)}",
+                f"model    = {config_editor.literal(model)}",
+                'tier     = "hosted"',
+            ]
+            if provider:
+                lines.append(f"provider = {config_editor.literal(provider)}")
+            if api_key_env:
+                lines.append(f"api_key_env = {config_editor.literal(api_key_env)}")
+            elif api_key_ref:
+                lines.append(f"api_key_ref = {config_editor.literal(api_key_ref)}")
+            if sample in text:
+                text = text.replace(sample, "\n".join(lines) + "\n", 1)
+                text = text.replace('# default_profile = ""', 'default_profile = "default"', 1)
+                profile_name = "default"
+            else:
+                text = config_editor.upsert_profiles(text, [entry])
+                _flat, profiles = config_editor.validate_text(text, target.as_posix())
+                profile_name = next(iter(profiles), "default")
+        else:
+            text = config_editor.upsert_profiles(existing, [entry])
+            _flat, profiles = config_editor.validate_text(text, target.as_posix())
+            profile_name = "default"
+            for pname, body in profiles.items():
+                if str(body.get("model") or "") == model \
+                        and str(body.get("base_url") or "") == base_url:
+                    profile_name = pname
+                    break
+
+        if credential and isinstance(credential, dict) and credential.get("id"):
+            text = config_editor._set_table_values(
+                text, ("credentials", str(credential["id"])),
+                dict(credential.get("spec") or {}))
+
         config_editor.validate_text(text, target.as_posix())
     except config.ConfigError as exc:
-        return False, "", f"Generated config invalid: {exc}"
+        return False, "", (
+            f"Cannot update {target.as_posix()}: {exc}. "
+            "The existing config was left untouched; fix the invalid TOML "
+            "or rebuild the file before re-running setup."
+        )
 
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -2716,6 +2727,24 @@ def _config_option(path: Path | str | None) -> str:
     return f" --config {shlex.quote(Path(path).as_posix())}"
 
 
+def _config_write_recovery(cfg_err: str, target_cfg: Path,
+                           config_option: str) -> str:
+    """Actionable next step for a failed config write, including broken TOML."""
+    err = str(cfg_err or "")
+    if "invalid TOML" in err or "left untouched" in err:
+        path_q = shlex.quote(target_cfg.as_posix())
+        return (
+            f"Fix the invalid TOML in {target_cfg.as_posix()} (setup left "
+            "it untouched) or restore it from backup, then retry "
+            f"`pdc setup{config_option}`. To rebuild it interactively, run "
+            f"`pdc config --setup --force --path {path_q}`."
+        )
+    return (
+        "Check the config path and write permissions, then retry "
+        f"`pdc setup{config_option}`."
+    )
+
+
 def run_setup(
     *,
     non_interactive: bool = False,
@@ -3083,6 +3112,8 @@ def _run_setup_impl(
             offline=True,
         )
         if not cfg_written:
+            recovery = _config_write_recovery(cfg_err, target_cfg,
+                                              config_option)
             return {
                 "ok": False,
                 "dry_run": False,
@@ -3099,6 +3130,8 @@ def _run_setup_impl(
                     "error": cfg_err,
                 },
                 "error": cfg_err,
+                "recovery": recovery,
+                "next_action": recovery,
                 **onboarding_fields,
             }
         return {
@@ -3236,6 +3269,7 @@ def _run_setup_impl(
         cfg_err = "user declined config write"
 
     if not cfg_written and cfg_err != "user declined config write":
+        recovery = _config_write_recovery(cfg_err, target_cfg, config_option)
         return {
             "ok": False,
             "dry_run": False,
@@ -3247,8 +3281,8 @@ def _run_setup_impl(
             "serve": serve_result,
             "config": {"written": False, "path": target_cfg.as_posix(), "error": cfg_err},
             "error": cfg_err or "Could not write the configuration.",
-            "recovery": f"Check the config path and write permissions, then retry `pdc setup{config_option}`.",
-            "next_action": "Fix the config path/write error and re-run setup.",
+            "recovery": recovery,
+            "next_action": recovery,
             **onboarding_fields,
         }
 

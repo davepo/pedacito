@@ -524,24 +524,53 @@ def _cmd_setup(args) -> int:
     config creation, auto-calibration, and optional smoke task. With --offline
     it verifies a bundle first and configures a zero-network profile."""
     from .. import setup_wizard
-    res = setup_wizard.run_setup(
-        non_interactive=bool(getattr(args, "non_interactive", False)),
-        runtime=str(getattr(args, "runtime", "") or ""),
-        model=str(getattr(args, "model", "") or ""),
-        skip_smoke=bool(getattr(args, "skip_smoke", False)),
-        yes=bool(getattr(args, "yes", False)),
-        dry_run=bool(getattr(args, "dry_run", False)),
-        config_path=Path(args.config) if getattr(args, "config", None) else None,
-        root=(Path(args.root).expanduser().resolve()
-              if getattr(args, "root", None) else None),
-        offline=(Path(args.offline).expanduser()
-                 if getattr(args, "offline", None) else None),
-        lan_consent=bool(getattr(args, "lan", False)),
-        lan_hosts=tuple(getattr(args, "lan_host", None) or ()),
-        lan_urls=tuple(getattr(args, "lan_url", None) or ()),
-        manual=bool(getattr(args, "manual", False)),
-        practice=not bool(getattr(args, "no_practice", False)),
-    )
+    try:
+        res = setup_wizard.run_setup(
+            non_interactive=bool(getattr(args, "non_interactive", False)),
+            runtime=str(getattr(args, "runtime", "") or ""),
+            model=str(getattr(args, "model", "") or ""),
+            skip_smoke=bool(getattr(args, "skip_smoke", False)),
+            yes=bool(getattr(args, "yes", False)),
+            dry_run=bool(getattr(args, "dry_run", False)),
+            config_path=Path(args.config) if getattr(args, "config", None) else None,
+            root=(Path(args.root).expanduser().resolve()
+                  if getattr(args, "root", None) else None),
+            offline=(Path(args.offline).expanduser()
+                     if getattr(args, "offline", None) else None),
+            lan_consent=bool(getattr(args, "lan", False)),
+            lan_hosts=tuple(getattr(args, "lan_host", None) or ()),
+            lan_urls=tuple(getattr(args, "lan_url", None) or ()),
+            manual=bool(getattr(args, "manual", False)),
+            practice=not bool(getattr(args, "no_practice", False)),
+        )
+    except ConfigError as exc:
+        # Broken pre-existing config (invalid TOML) must stay a controlled
+        # failure with recovery guidance, never an uncaught traceback.
+        target = (Path(args.config) if getattr(args, "config", None)
+                  else Path(config.USER_CONFIG))
+        config_option = setup_wizard._config_option(target)
+        recovery = setup_wizard._config_write_recovery(
+            str(exc), target, config_option)
+        err = f"Config error: {exc}"
+        payload = {
+            "ok": False,
+            "dry_run": bool(getattr(args, "dry_run", False)),
+            "failure_kind": "setup",
+            "failed_stage": "config_write",
+            "error": err,
+            "recovery": recovery,
+            "next_action": recovery,
+            "config": {
+                "written": False,
+                "path": target.as_posix(),
+                "error": err,
+            },
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(payload, indent=1, default=str))
+        else:
+            print(f"Setup failed: {err}\n{recovery}", file=sys.stderr)
+        return 1
     if getattr(args, "json", False):
         print(json.dumps(res, indent=1, default=str))
     else:
