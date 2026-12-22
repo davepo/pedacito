@@ -1767,6 +1767,11 @@ class State:
         self._job_counter = 0
         self.error = ""
         self.note = ""
+        # Last config-load failure for the adopted project root (R03): when
+        # `open_project` fails validation after `set_root`, a later index
+        # build surfaces this actionable ConfigError instead of dereferencing
+        # an unloaded client.
+        self._config_error = ""
         # Busy-session prompt queue (WP-5403): follow-up prompts parked while a
         # job runs, then auto-fired in order once it settles cleanly. Each item
         # is {"id", "text", "mode", "created_at", "pinned"}; `text` holds the
@@ -2076,6 +2081,7 @@ class State:
         with self.lock:
             self.root = new_root
             self.index_meta = meta
+            self._config_error = ""
             self._lazy_index_pending = False
             self._detect_test = ("", "", "", 0.0)
             self._detect_test_stale = False

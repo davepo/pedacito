@@ -2699,6 +2699,22 @@ def session(p: SimpleNamespace, job: Job, *, interactive: bool, lock: bool,
     # WP-8102: isolate the shared client per job so concurrent tabs never
     # clobber each other's cancel_event / cfg / stream_callback.
     client = _isolated_client(client, cfg)
+    if client is None:
+        # A project root adopted before `open_project`'s config validation
+        # (e.g. `pedacito gui --project` with missing vram_gb) has no loaded
+        # cfg/client. Surface the loader's actionable ConfigError, never a raw
+        # AttributeError on `client.stream_callback`.
+        if cfg is None and root is not None:
+            detail = _project_config_error(
+                root, getattr(p, "args", None),
+                getattr(target_state, "profile_request", ""))
+        elif cfg is None:
+            detail = "No model configuration is loaded. Open a project first."
+        else:
+            detail = ("No model client is loaded for this job. Fix the model "
+                      "configuration (or run `pedacito config --setup`) and "
+                      "reopen the project.")
+        raise ConfigError(detail)
     p.client = client
     sess = session_ctx.current_session()
     if sess is not None:
@@ -2978,6 +2994,28 @@ def _isolated_client(client, cfg=None):
         return c
 
 
+def _project_config_error(root, args=None, profile: str = "") -> str:
+    """Actionable ConfigError text for a project root whose cfg never loaded.
+
+    Prefer the failure `open_project` already recorded; otherwise re-run the
+    same CLI config load so a stale root still reports the real diagnostics
+    (for example the mandatory `vram_gb` requirement)."""
+    with STATE.lock:
+        recorded = str(getattr(STATE, "_config_error", "") or "")
+    if recorded:
+        return recorded
+    probe_args = args if args is not None else args_for(
+        str(root), str(profile or "") or None)
+    try:
+        cli_mod._config(probe_args)
+    except ConfigError as exc:
+        return str(exc)
+    except _GUI_JOB_ERRORS as exc:
+        return f"Could not load the project configuration: {exc}"
+    return ("The project configuration is not loaded. Fix the configuration "
+            "error (or run `pedacito config --setup`) and reopen the project.")
+
+
 def _project(need_index: bool = True) -> SimpleNamespace:
     """A snapshot of the open project's pieces for a worker to use unlocked.
 
@@ -2987,17 +3025,25 @@ def _project(need_index: bool = True) -> SimpleNamespace:
     with STATE.lock:
         if STATE.root is None:
             raise ConfigError("Open a project first.")
-        if need_index and STATE.agent is None:
-            raise ConfigError("This project has no index yet -- build it "
-                              "first (the banner in the chat has a button).")
-        cfg = session_ctx.clone_config(STATE.cfg)
-        override = getattr(STATE, "thinking_override", None)
-        if override is not None:
-            apply_thinking_override(cfg, override)
-        return SimpleNamespace(root=STATE.root, args=STATE.args,
-                               cfg=cfg,
-                               client=STATE.client, idx=STATE.idx,
-                               agent=STATE.agent)
+        root, args = STATE.root, STATE.args
+        profile = str(getattr(STATE, "profile_request", "") or "")
+        raw_cfg, raw_client = STATE.cfg, STATE.client
+        if raw_cfg is not None and raw_client is not None:
+            if need_index and STATE.agent is None:
+                raise ConfigError("This project has no index yet -- build it "
+                                  "first (the banner in the chat has a button).")
+            cfg = session_ctx.clone_config(raw_cfg)
+            override = getattr(STATE, "thinking_override", None)
+            if override is not None:
+                apply_thinking_override(cfg, override)
+            return SimpleNamespace(root=root, args=args,
+                                   cfg=cfg,
+                                   client=raw_client, idx=STATE.idx,
+                                   agent=STATE.agent)
+    # Root was adopted but open_project's config load failed: re-propagate the
+    # actionable ConfigError instead of handing a None cfg/client downstream
+    # (R03: raw NoneType.stream_callback AttributeError in index build).
+    raise ConfigError(_project_config_error(root, args, profile))
 
 
 def _global_project(profile: str = "") -> SimpleNamespace:
@@ -3388,7 +3434,16 @@ def open_project(path: str, profile: str, announce: bool = True,
                 restored = ""
     active_profile = requested or restored
     args = args_for(str(p), active_profile)
-    cfg = cli_mod._config(args)
+    try:
+        cfg = cli_mod._config(args)
+    except ConfigError as exc:
+        # Keep the loader's actionable diagnostics for any later GUI job on
+        # this root (index build, model check) while no cfg/client is loaded.
+        with STATE.lock:
+            STATE._config_error = str(exc)
+        raise
+    with STATE.lock:
+        STATE._config_error = ""
     root = cli_mod._root(args)
     with STATE.lock:
         active_job = job if job is not None else (
