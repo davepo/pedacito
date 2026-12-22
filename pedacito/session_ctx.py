@@ -1129,9 +1129,19 @@ def bind_usage_ledger(cfg: Any, ledger: Any, **lineage: Any) -> Any:
     orig_reserve = ledger.reserve
     fallback_cfg = cfg
 
-    def _reserve_with_lineage(quote, *, now=None):
+    def _reserve_with_lineage(quote, *, now=None, routing_check=None,
+                              routing_update=None):
         enriched = _enrich_quote_lineage(quote, ledger, fallback_cfg)
-        return orig_reserve(enriched, now=now)
+        reserve_kwargs: dict[str, Any] = {"now": now}
+        # Preserve the WP-9621 cutover callback contract: a consumer-bound
+        # ledger must carry routing revalidation/commit through to the real
+        # reserve() atomically instead of dropping it or raising TypeError
+        # before the first dispatch.
+        if routing_check is not None:
+            reserve_kwargs["routing_check"] = routing_check
+        if routing_update is not None:
+            reserve_kwargs["routing_update"] = routing_update
+        return orig_reserve(enriched, **reserve_kwargs)
 
     try:
         ledger.reserve = _reserve_with_lineage  # type: ignore[method-assign]
