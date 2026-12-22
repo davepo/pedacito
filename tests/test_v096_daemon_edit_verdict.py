@@ -20,7 +20,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+from pedacito.local_server import LocalHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -76,7 +77,7 @@ class _LoopbackMockLLM:
         self._lock = threading.Lock()
         self._plan: dict = {}
         self._gather_idx = 0
-        self._srv: ThreadingHTTPServer | None = None
+        self._srv: LocalHTTPServer | None = None
 
     def set_plan(self, plan: dict) -> None:
         with self._lock:
@@ -196,7 +197,7 @@ class _LoopbackMockLLM:
                         "usage": usage,
                     })
 
-        self._srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._srv = LocalHTTPServer(("127.0.0.1", 0), Handler)
         port = self._srv.server_address[1]
         threading.Thread(target=self._srv.serve_forever, daemon=True).start()
         return f"http://127.0.0.1:{port}/v1"
