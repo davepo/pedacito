@@ -899,6 +899,7 @@ def tool_rename_symbol(index, cfg, old: str, new: str, file: str = "",
     gates, task snapshots, and an index refresh over the changed files."""
     from .tools import (
         _note_mutation,
+        _note_refusal,
         _protected_error,
         _snapshot,
         _task_allowlist_error,
@@ -919,6 +920,11 @@ def tool_rename_symbol(index, cfg, old: str, new: str, file: str = "",
         return f"ERROR: denied by policy ({d.matched_rule}): {d.reason}"
 
     def _gate(rel: str, path: Path) -> str | None:
+        denial = security.permission_denial_for(
+            cfg, action="rename_symbol", target=rel, root=root)
+        if denial:
+            _note_refusal(cfg, rel)
+            return denial
         allowed, sensitive_error = security.check_sensitive_write(
             root, rel, action="rename_symbol",
             policy=getattr(cfg, "policy", None))

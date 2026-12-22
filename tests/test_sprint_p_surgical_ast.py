@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_agent_context import Scripted, _agent  # noqa: E402
 
-from pedacito import cli, edits, refactor, tools  # noqa: E402
+from pedacito import cli, edits, refactor, security, tools  # noqa: E402
 from pedacito.chunker import locate_symbol_span  # noqa: E402
 from pedacito.chunker_ts import TS_AVAILABLE  # noqa: E402
 from pedacito.config import Config  # noqa: E402
@@ -526,6 +526,24 @@ def test_rename_symbol_records_task_mutations(tmp_path):
     refactor.tool_rename_symbol(index, cfg, "apply_discount", "markdown_price",
                                 file="pkg/core.py")
     assert set(cfg._task_mutations) >= {"pkg/core.py", "pkg/shop.py"}
+
+
+def test_tool_rename_symbol_honors_task_permission_denial(tmp_path):
+    root = _tree(tmp_path, PY_PKG)
+    index = Index(root, [])
+    cfg = _cfg()
+    security.record_permission_denial(
+        cfg, action="write", target="pkg/core.py", root=root,
+        category=security.CAT_MODE_ESCALATION, setting_key="allow_write",
+        key="allow_write:write:pkg/core.py",
+        message="[PERMISSION DENIED BY USER: pkg/core.py]")
+    out = refactor.tool_rename_symbol(index, cfg, "apply_discount",
+                                      "markdown_price", file="pkg/core.py")
+    assert out.startswith("ERROR:") and "PERMISSION DENIED BY USER" in out
+    assert "def apply_discount(price):" in (
+        root / "pkg/core.py").read_text(encoding="utf-8")
+    assert "# apply_discount here" in (
+        root / "pkg/shop.py").read_text(encoding="utf-8")
 
 
 # ------------------------------------------------------------------ GUI route

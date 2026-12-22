@@ -2337,23 +2337,25 @@ class RpcServer:
         )
         with self._mu:
             cached_timeout = self._perm_timed_out.get(key)
+        if cached_timeout is not None:
+            deadline_cached = float(cached_timeout.get("deadline") or 0.0)
+            self.out.emit({
+                "kind": "permission_decision",
+                "id": self._id_for(None),
+                "req_id": self._tag_for(None),
+                "request_id": str(
+                    cached_timeout.get("request_id") or ""),
+                "category": category, "key": key,
+                "decision": "deny", "reason": "timeout",
+                "timed_out": True, "reused": True,
+                "deadline": deadline_cached,
+                "expires_at": deadline_cached,
+                "timeout_seconds": self._perm_timeout,
+            })
+            return False, str(
+                cached_timeout.get("message") or security.DENIED_MESSAGE)
+        with self._mu:
             granted = self._allowed | self._run_allowed
-            if cached_timeout is not None:
-                deadline_cached = float(cached_timeout.get("deadline") or 0.0)
-                self.out.emit({
-                    "kind": "permission_decision",
-                    "id": self._id_for(None),
-                    "req_id": self._tag_for(None),
-                    "request_id": str(
-                        cached_timeout.get("request_id") or ""),
-                    "category": category, "key": key,
-                    "decision": "deny", "reason": "timeout",
-                    "timed_out": True, "reused": True,
-                    "deadline": deadline_cached,
-                    "expires_at": deadline_cached,
-                    "timeout_seconds": self._perm_timeout,
-                })
-                return False, security.DENIED_MESSAGE
             if category == security.CAT_EXTERNAL_WRITE:
                 check_target = target_path or key
                 if not self._taint_quarantined("external_write", check_target):

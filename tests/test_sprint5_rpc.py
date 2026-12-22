@@ -339,6 +339,35 @@ def test_permission_timeout_denies_like_no_answer():
     h.stop()
 
 
+def test_cached_permission_timeout_reuses_explicit_timeout_message():
+    msgs: list[str] = []
+
+    def run(h, task, apply, refine, plan, r):
+        for _ in range(2):
+            allowed, msg = security.request_permission("shell", "x",
+                                                       detail="run x",
+                                                       key="x")
+            assert allowed is False
+            msgs.append(msg)
+        r.reply = "done"
+        return r
+
+    h = Harness(run=run, permission_timeout=1.0)
+    h.inp.feed({"id": 1, "method": "ask", "params": {"task": "gate"}})
+    h.wait(lambda f: f["kind"] == "permission_request", "perm")
+    res = h.respond(1, timeout=10)
+    assert res["ok"] and res["result"]["reply"] == "done"
+    assert len(msgs) == 2
+    assert msgs[0] == security.DENIED_MESSAGE
+    assert msgs[1].startswith("[PERMISSION TIMEOUT:") and "NOT allowed" in msgs[1]
+    reused = [f for f in h.frames()
+              if f["kind"] == "permission_decision"
+              and f.get("reused") is True]
+    assert reused and reused[-1]["reason"] == "timeout"
+    assert reused[-1]["timed_out"] is True
+    h.stop()
+
+
 def test_always_allow_flips_the_live_knob_via_glue():
     flipped = []
 
