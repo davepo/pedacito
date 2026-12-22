@@ -902,6 +902,20 @@ def main(argv=None) -> int:
         except (BrokenPipeError, OSError, ValueError):
             pass
         return 130
+    except ModuleNotFoundError as exc:
+        # A `--no-deps` minimal install skips required core packages. Never
+        # surface a raw ModuleNotFoundError traceback for a required dependency:
+        # fail with an actionable install diagnostic instead.
+        try:
+            from .. import deps as _deps_mod
+            if _deps_mod.is_required_dependency_error(exc):
+                name = str(getattr(exc, "name", "") or "").split(".", 1)[0]
+                print(_deps_mod.required_runtime_deps_message([name]),
+                      file=sys.stderr)
+                return 2
+        except Exception:
+            pass
+        raise
     finally:
         try:
             from .. import isolation as _isolation_mod
@@ -2006,14 +2020,28 @@ def _dispatch_main(argv=None) -> int:
             print(f"[replaying {args.replay}: no model server is used]",
                   file=sys.stderr)
         else:
+            # R12-F3: before touching the model transport, fail with a
+            # controlled diagnostic when the required HTTP client is absent
+            # (e.g. a `pip install --no-deps` minimal install). Offline paths
+            # (`map`/`files`/`cost`, `index --no-summaries`, `acp` startup)
+            # keep working without it.
+            _needs_model_http = not (
+                args.cmd == "acp"
+                or args.cmd in _OFFLINE_INDEX_COMMANDS
+                or (args.cmd == "index"
+                    and getattr(args, "no_summaries", False)))
+            if _needs_model_http:
+                from .. import deps as _deps_mod
+                _missing_deps = _deps_mod.missing_required_runtime_deps()
+                if _missing_deps:
+                    _msg = _deps_mod.required_runtime_deps_message(_missing_deps)
+                    print(_msg, file=sys.stderr)
+                    return _emit_ask_json_early_error(_msg, 2, cfg)
             client = LLMClient(cfg)
             # DF-026: a static `index --no-summaries` never talks to the
             # server. DF-015: `acp` must answer initialize/session/new before
             # a model is reachable; a real prompt turn still uses this client.
-            if not (args.cmd == "acp"
-                    or args.cmd in _OFFLINE_INDEX_COMMANDS
-                    or (args.cmd == "index"
-                        and getattr(args, "no_summaries", False))):
+            if _needs_model_http:
                 # A budgeted run avoids even the non-billable /models probe
                 # before the durable ledger is enforcing the ceiling.
                 _budget_active = bool(

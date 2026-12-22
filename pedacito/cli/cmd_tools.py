@@ -4007,6 +4007,12 @@ def _cmd_config(args, cfg) -> int:
     # --profile when one was given). It never walks cfg.profiles' other local
     # servers, so `--profile <hosted>` cannot wake a local daemon just to test
     # an unrelated profile.
+    from .. import deps as _deps_mod
+    _missing_deps = _deps_mod.missing_required_runtime_deps()
+    if _missing_deps:
+        print(_deps_mod.required_runtime_deps_message(_missing_deps),
+              file=sys.stderr)
+        return 2
     print(f"\nConnecting to {cfg.base_url} ...")
     client = LLMClient(cfg)
     try:

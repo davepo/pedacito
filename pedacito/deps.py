@@ -97,6 +97,54 @@ EXTRAS: tuple[str, ...] = (
     "full",
 )
 
+# Required core runtime packages, mirroring [project] dependencies in
+# pyproject.toml. These are not optional extras; `pip install --no-deps`
+# skips them. Keep the module names and specs in sync with pyproject.toml /
+# requirements.txt.
+REQUIRED_RUNTIME_DEPS: tuple[tuple[str, str], ...] = (
+    ("requests", "requests>=2.31"),
+)
+_REQUIRED_RUNTIME_SPECS: dict[str, str] = dict(REQUIRED_RUNTIME_DEPS)
+
+
+def missing_required_runtime_deps() -> list[str]:
+    """Import names of required core packages absent from this interpreter.
+
+    Uses importlib spec lookup only, so checking never imports the package and
+    never triggers a ModuleNotFoundError traceback by itself.
+    """
+    return [module for module, _spec in REQUIRED_RUNTIME_DEPS
+            if not _module_present(module)]
+
+
+def required_runtime_deps_message(
+        missing: list[str] | tuple[str, ...] | set[str]) -> str:
+    """An actionable, non-traceback diagnostic for missing core dependencies."""
+    names = [str(name) for name in missing if str(name)]
+    specs = [_REQUIRED_RUNTIME_SPECS.get(name, name) for name in names]
+    packages = ", ".join(specs) or "required core dependencies"
+    python = sys.executable or "python"
+    return (
+        f"ERROR: Pedacito requires {packages}, but it is not installed in "
+        f"this interpreter ({python}).\n"
+        "These are core dependencies declared in pyproject.toml and "
+        "requirements.txt; `pip install --no-deps` skips them.\n"
+        "Install the core dependencies with:\n"
+        f"  {python} -m pip install -r requirements.txt\n"
+        "or reinstall Pedacito normally (without --no-deps):\n"
+        f"  {python} -m pip install pedacito\n"
+        "Pedacito does not auto-install packages behind your back."
+    )
+
+
+def is_required_dependency_error(exc: BaseException) -> bool:
+    """True when ``exc`` is a ModuleNotFoundError for a required core module."""
+    if not isinstance(exc, ModuleNotFoundError):
+        return False
+    name = str(getattr(exc, "name", "") or "")
+    root = name.split(".", 1)[0]
+    return root in _REQUIRED_RUNTIME_SPECS
+
 
 @dataclass(frozen=True)
 class ExtraStatus:
