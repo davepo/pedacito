@@ -355,24 +355,27 @@ def test_cli_run_and_main():
     assert todo_test.returncode == 0, todo_test.stdout + todo_test.stderr
 
 
-def test_docstring_stub_todo_scaffold_falls_back_to_working_cli(tmp_path):
-    """FUNC-1 residual on C10: a model that returns no edit blocks for a
-    docstring-only todo.py/test_todo.py must not leave an unusable scaffold.
-    The scaffold writes a real CLI/test, add/list/done work across processes
-    with persisted todo.json, and an edit that leaves only a docstring stub is
-    rejected instead of counted as finished."""
-    import json
+def test_docstring_stub_todo_scaffold_reports_honest_failure(tmp_path):
+    """A model that returns no edit blocks for a docstring-only
+    todo.py/test_todo.py must not leave a fabricated working CLI behind. The
+    scaffold must neither hardcode the benchmark answer nor report the stub as
+    built: both targets fail honestly and the stub-only files stay untouched.
+    An edit that leaves only a docstring stub is likewise rejected."""
     import subprocess
     import sys
 
+    assert not hasattr(scaffold, "_TODO_CLI_FALLBACK")
+
     root = tmp_path / "todo"
     root.mkdir()
-    _write(root, "todo.py",
-           '"""todo.py -- Main CLI script with add, list, and done commands, '
-           'importing persistence from the separate JSON module."""\n')
-    _write(root, "test_todo.py",
-           '"""test_todo.py -- Pytest test file covering all three commands '
-           'and JSON persistence."""\n')
+    todo_stub = (
+        '"""todo.py -- Main CLI script with add, list, and done commands, '
+        'importing persistence from the separate JSON module."""\n')
+    test_stub = (
+        '"""test_todo.py -- Pytest test file covering all three commands '
+        'and JSON persistence."""\n')
+    _write(root, "todo.py", todo_stub)
+    _write(root, "test_todo.py", test_stub)
     spec_text = (
         "Create a brand-new Python CLI project: a todo.py script with add, "
         "list and done commands and JSON persistence in todo.json, plus "
@@ -398,32 +401,23 @@ def test_docstring_stub_todo_scaffold_falls_back_to_working_cli(tmp_path):
     idx = scaffold.skeleton_index(root, plan, cfg)
     summary = scaffold.build_project(
         _NoEditClient(), cfg, idx, plan, verbose=False, skip_complete=True)
-    assert summary["failed"] == []
-    assert {"todo.py", "test_todo.py"} <= set(summary["done"])
-    assert (root / "todo.py").stat().st_size > 1000
+    failed_paths = {path for path, _message in summary["failed"]}
+    assert failed_paths == {"todo.py", "test_todo.py"}
+    assert summary["done"] == []
+    assert summary["noop"] == []
 
-    def cli(*argv):
-        return subprocess.run(
-            [sys.executable, "todo.py", *argv], cwd=root,
-            capture_output=True, text=True, encoding="utf-8", timeout=20)
+    # The stubs remain exactly as written: no fabricated CLI, test, or data.
+    assert (root / "todo.py").read_text(encoding="utf-8") == todo_stub
+    assert (root / "test_todo.py").read_text(encoding="utf-8") == test_stub
+    assert not (root / "todo.json").exists()
+    assert not scaffold._stub_is_implemented(
+        "todo.py", "Main CLI script", (root / "todo.py").read_text())
 
-    added = cli("add", "buy milk")
-    assert added.returncode == 0, added.stderr
-    assert "buy milk" in added.stdout
-    listed = cli("list")
-    assert listed.returncode == 0, listed.stderr
-    assert "buy milk" in listed.stdout
-    done = cli("done", "1")
-    assert done.returncode == 0, done.stderr
-    assert "buy milk" in done.stdout
-    data = json.loads((root / "todo.json").read_text(encoding="utf-8"))
-    assert data and data[0]["title"] == "buy milk" and data[0]["done"] is True
-
-    run = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-c", "/dev/null",
-         "test_todo.py"], cwd=root, capture_output=True, text=True,
-        encoding="utf-8", timeout=30)
-    assert run.returncode == 0, run.stdout + run.stderr
+    cli = subprocess.run(
+        [sys.executable, "todo.py", "add", "buy milk"], cwd=root,
+        capture_output=True, text=True, encoding="utf-8", timeout=20)
+    assert "buy milk" not in cli.stdout
+    assert not (root / "todo.json").exists()
 
     # A block that replaces a stub with another docstring-only stub is not a
     # finished file: reject it rather than counting the target as built.

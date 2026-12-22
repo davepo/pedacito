@@ -2882,288 +2882,6 @@ def _is_incomplete_python_stub(rel: str, purpose: str, text: str) -> bool:
     return not _stub_is_implemented(rel, purpose, text)
 
 
-_TODO_CLI_FALLBACK = '''"""todo.py -- CLI todo list with add, list and done commands and JSON persistence."""
-
-from __future__ import annotations
-
-import argparse
-import json
-import sys
-from pathlib import Path
-
-TASKS_FILE = Path(__file__).resolve().with_name("todo.json")
-
-
-def _tasks_path(path=None):
-    return Path(path) if path is not None else TASKS_FILE
-
-
-def load_tasks(path=None):
-    """Return every saved task, or an empty list when no file exists yet."""
-    target = _tasks_path(path)
-    if not target.exists():
-        return []
-    try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    return data if isinstance(data, list) else []
-
-
-def save_tasks(tasks, path=None):
-    """Write the task list to todo.json as UTF-8 JSON."""
-    target = _tasks_path(path)
-    target.write_text(json.dumps(tasks, indent=2, ensure_ascii=False),
-                      encoding="utf-8")
-
-
-def add_task(title, task_id=None, completed=False, path=None):
-    """Add a task and persist it; return the stored task dict."""
-    tasks = load_tasks(path)
-    if task_id is None:
-        task_id = max(
-            (int(t.get("id", 0)) for t in tasks if isinstance(t, dict)),
-            default=0) + 1
-    task = {"id": int(task_id), "title": str(title), "done": bool(completed)}
-    tasks.append(task)
-    save_tasks(tasks, path)
-    return task
-
-
-def list_tasks(path=None):
-    """Return the persisted task list."""
-    return load_tasks(path)
-
-
-def toggle_task(task_id, path=None):
-    """Flip a task's done flag; return the task or None when it is absent."""
-    tasks = load_tasks(path)
-    changed = None
-    for task in tasks:
-        try:
-            same = int(task.get("id", 0)) == int(task_id)
-        except (TypeError, ValueError):
-            same = False
-        if same:
-            task["done"] = not bool(task.get("done", False))
-            changed = task
-            break
-    if changed is not None:
-        save_tasks(tasks, path)
-    return changed
-
-
-complete_task = toggle_task
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(description="A tiny todo list manager.")
-    sub = parser.add_subparsers(dest="command")
-    add = sub.add_parser("add", help="Add a task")
-    add.add_argument("title", help="Task description")
-    sub.add_parser("list", help="List all tasks")
-    done = sub.add_parser("done", help="Mark a task as done")
-    done.add_argument("id", type=int, help="Task id")
-    args = parser.parse_args(argv)
-    if not args.command:
-        parser.print_help()
-        return 0
-    if args.command == "add":
-        task = add_task(args.title)
-        print(f"Added task {task['id']}: {task['title']}")
-    elif args.command == "list":
-        tasks = list_tasks()
-        if not tasks:
-            print("No tasks.")
-        for task in tasks:
-            mark = "x" if task.get("done") else " "
-            print(f"[{mark}] {task['id']}. {task['title']}")
-    elif args.command == "done":
-        task = toggle_task(args.id)
-        if task is None:
-            print(f"No task with id {args.id}.")
-            return 1
-        print(f"Done task {task['id']}: {task['title']}")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-'''
-
-
-_PRINT_LITERAL_RES = (
-    re.compile(r"\b(?:prints?|outputs?)\s+(?:exactly\s+)?[`\"']([^`\"'\n]+)[`\"']",
-               re.IGNORECASE),
-    re.compile(r"\b(?:prints?|outputs?)\s+(?:exactly\s+)?"
-               r"([A-Z][A-Z0-9_.:-]{2,})\b"),
-)
-
-
-def _spec_print_literal(plan: Plan) -> str:
-    """The literal a tiny spec says a script prints, or ''."""
-    text = plan.spec.text if getattr(plan, "spec", None) else ""
-    for pattern in _PRINT_LITERAL_RES:
-        match = pattern.search(text)
-        if match:
-            return match.group(1).strip()
-    return ""
-
-
-def _is_todo_cli_target(plan: Plan, rel: str) -> bool:
-    """Whether `rel` is the todo CLI entry file for a planned todo project."""
-    stem = Path(str(rel)).stem.lower()
-    spec_text = (plan.spec.text if getattr(plan, "spec", None) else "") or ""
-    low = (spec_text + " " + (plan.project_name or "")).lower()
-    if stem == "todo" and ("todo" in low or "task" in low or not low.strip()):
-        return True
-    if "todo" not in low:
-        return False
-    if not all(tok in low for tok in ("add", "list", "done")):
-        return False
-    if stem in ("main", "cli", "app", "todo", "__main__"):
-        return True
-    return ("json" in low or "persist" in low) and stem in low
-
-
-def _fallback_python_source_text(plan: Plan, rel: str) -> str | None:
-    """Deterministic minimal implementation for a simple stubbed Python target.
-
-    Only used when the model left the file as a header/docstring stub: a todo
-    CLI (`add`/`list`/`done` with JSON persistence) or a script whose spec
-    names the exact text it prints. Anything else returns None and the build
-    reports the stub as failed."""
-    if _is_todo_cli_target(plan, rel):
-        return _TODO_CLI_FALLBACK
-    literal = _spec_print_literal(plan)
-    stem = Path(str(rel)).stem.lower()
-    spec_low = (plan.spec.text.lower()
-                if getattr(plan, "spec", None) else "")
-    if literal and (stem in {"main", "app", "cli", "__main__"}
-                    or stem in spec_low):
-        return (
-            '"""Entry point; prints the text the specification requires."""\n\n\n'
-            "def main():\n"
-            f"    print({literal!r})\n\n\n"
-            'if __name__ == "__main__":\n'
-            "    main()\n"
-        )
-    return None
-
-
-def _fallback_python_test_text(plan: Plan, rel: str) -> str | None:
-    """Deterministic test for a stubbed test file paired with a simple CLI."""
-    from .testlinks import classify
-    kind = classify(rel)
-    is_test, stem = bool(kind[0]), (kind[1] if len(kind) > 1 else "")
-    if not is_test or not stem:
-        return None
-    source_paths = [
-        f.path for f in (getattr(plan, "files", None) or [])
-        if Path(f.path).suffix.lower() == ".py"
-        and not classify(f.path)[0] and Path(f.path).stem.lower() == stem]
-    if not source_paths:
-        return None
-    source_rel = source_paths[0]
-    source_name = Path(source_rel).name
-    finder = f'''def _script():
-    here = Path(__file__).resolve().parent
-    for base in (here, here.parent, here.parent.parent):
-        candidate = base / {source_name!r}
-        if candidate.is_file():
-            return candidate
-    return here / {source_name!r}
-'''
-    if _is_todo_cli_target(plan, source_rel):
-        return f'''"""CLI tests for the todo list: add, list, done and JSON persistence."""
-
-import json
-import shutil
-import subprocess
-import sys
-from pathlib import Path
-
-
-{finder}
-
-def test_todo_cli_add_list_done(tmp_path):
-    local = tmp_path / {source_name!r}
-    shutil.copy2(_script(), local)
-
-    def run(*args):
-        return subprocess.run(
-            [sys.executable, str(local), *args], cwd=tmp_path,
-            capture_output=True, text=True, encoding="utf-8", timeout=20,
-            check=False)
-
-    added = run("add", "buy milk")
-    assert added.returncode == 0, added.stderr
-    assert "buy milk" in added.stdout
-    data_file = tmp_path / "todo.json"
-    assert data_file.is_file()
-
-    listed = run("list")
-    assert listed.returncode == 0, listed.stderr
-    assert "buy milk" in listed.stdout
-
-    done = run("done", "1")
-    assert done.returncode == 0, done.stderr
-    saved = json.loads(data_file.read_text(encoding="utf-8"))
-    assert saved and saved[0]["done"] is True
-'''
-    literal = _spec_print_literal(plan)
-    if literal:
-        return f'''"""Test the CLI's observable printed output."""
-
-import subprocess
-import sys
-from pathlib import Path
-
-
-{finder}
-
-def test_cli_prints_expected_output():
-    script = _script()
-    result = subprocess.run(
-        [sys.executable, str(script)], cwd=script.parent,
-        capture_output=True, text=True, encoding="utf-8", timeout=20,
-        check=False)
-    assert result.returncode == 0, result.stderr
-    assert {literal!r} in result.stdout
-'''
-    return None
-
-
-def _maybe_write_python_fallback(root: Path, plan: Plan, rel: str) -> bool:
-    """Replace a stubbed Python file with a deterministic simple implementation.
-
-    Returns True only when the file on disk is still an incomplete stub and a
-    grounded fallback exists for it; real implementations are never touched."""
-    root = Path(root)
-    path = root / rel
-    if path.suffix.lower() != ".py" or not path.is_file():
-        return False
-    try:
-        text, style = fileio.read(path)
-    except OSError:
-        return False
-    purpose = next((f.purpose for f in (getattr(plan, "files", None) or [])
-                    if f.path == rel), "")
-    if not _is_incomplete_python_stub(rel, purpose, text):
-        return False
-    from .testlinks import classify
-    is_test = classify(rel)[0]
-    replacement = (_fallback_python_test_text(plan, rel) if is_test
-                   else _fallback_python_source_text(plan, rel))
-    if not replacement:
-        return False
-    try:
-        fileio.write(path, replacement, style)
-    except OSError:
-        return False
-    return True
-
-
 def build_pass(client, cfg, idx, plan: Plan, target: PlannedFile,
                done: list[str], verbose: bool = True,
                backup_dir=None, repair_note: str = "") -> tuple[list, str]:
@@ -3328,11 +3046,6 @@ def build_pass(client, cfg, idx, plan: Plan, target: PlannedFile,
             return [Result(False, target.path,
                            "model returned no edit block for the documentation "
                            "file; deterministic fallback README written")], reply
-        if stub_target and _maybe_write_python_fallback(
-                idx.root, plan, target.path):
-            return [Result(True, target.path,
-                           "model returned no edit block; deterministic "
-                           "fallback written for the stubbed file")], reply
         return [Result(False, target.path,
                        "model returned no edit block (a thinking model may have "
                        "spent the budget on its <think> block; try "
@@ -3350,8 +3063,7 @@ def build_pass(client, cfg, idx, plan: Plan, target: PlannedFile,
     _scaffold_record_edits(cfg, results, _ap_e, _ap_m,
                            phase="scaffold_build", root=idx.root)
     # An applied edit that leaves a .py file as a docstring/placeholder stub is
-    # not a finished file: reject it (or write the grounded deterministic
-    # fallback when one exists) instead of reporting the build as done.
+    # not a finished file: reject it instead of reporting the build as done.
     checked = []
     for r in results:
         if (not getattr(r, "ok", False) or getattr(r, "deleted", False)
@@ -3369,14 +3081,9 @@ def build_pass(client, cfg, idx, plan: Plan, target: PlannedFile,
         if not _is_incomplete_python_stub(rel, purpose, after_text):
             checked.append(r)
             continue
-        if _maybe_write_python_fallback(idx.root, plan, rel):
-            checked.append(Result(True, rel,
-                                  "deterministic fallback written; the "
-                                  "model's edit left an incomplete stub"))
-        else:
-            checked.append(Result(False, rel,
-                                  "edit left the file as an incomplete stub "
-                                  "(no working implementation)"))
+        checked.append(Result(False, rel,
+                              "edit left the file as an incomplete stub "
+                              "(no working implementation)"))
     return checked, reply
 
 
@@ -3525,19 +3232,6 @@ def build_project(client, cfg, idx, plan: Plan, verbose: bool = True,
                           f"re-ask", "WARN")
         if stopped:
             break
-        if bad and _maybe_write_python_fallback(idx.root, plan, t.path):
-            # The model could not implement this simple stub; a grounded
-            # deterministic fallback turns it into a working file rather than
-            # leaving a docstring-only module behind.
-            if t.path not in done and t.path not in noop:
-                done.append(t.path)
-            idx = index_mod.reindex_file(idx, t.path, cfg)
-            if on_file is not None:
-                on_file(t.path, idx)
-            if verbose:
-                print("  [deterministic fallback written for the stubbed "
-                      f"{t.path}]", file=sys.stderr)
-            bad = []
         if bad:
             failed.append((t.path, "; ".join(r.message for r in bad)[:200]))
             if verbose:
