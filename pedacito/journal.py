@@ -107,12 +107,18 @@ def _valid_uuid(value: Any) -> bool:
 
 def _redact(value: Any) -> Any:
     """Recursively redact string keys AND values so no secret-shaped text is
-    ever persisted -- including arbitrary dictionary keys."""
+    ever persisted -- including arbitrary dictionary keys.
+
+    Persisted WAL entries store local recovery metadata (worktree paths,
+    project roots) that must survive read-back on restart/cleanup, so pass
+    ``redact_paths=False`` per ``safety.scrub`` while still redacting secrets.
+    """
     from . import safety
     if isinstance(value, str):
-        return safety.scrub(value)
+        return safety.scrub(value, redact_paths=False)
     if isinstance(value, dict):
-        return {safety.scrub(str(k)): _redact(v) for k, v in value.items()}
+        return {safety.scrub(str(k), redact_paths=False): _redact(v)
+                for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_redact(v) for v in value]
     return value

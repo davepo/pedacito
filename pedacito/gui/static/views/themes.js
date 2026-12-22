@@ -953,6 +953,18 @@ function buildThemeManagerUI(initial, st, callbacks) {
   };
 }
 
+function focusThemePill(grid, name) {
+  if (!grid || !name) return;
+  const pills = grid.querySelectorAll('.theme-pill');
+  for (let i = 0; i < pills.length; i += 1) {
+    if (pills[i].title === name) {
+      try { pills[i].focus({ preventScroll: true }); }
+      catch (e) { try { pills[i].focus(); } catch (e2) {} }
+      return;
+    }
+  }
+}
+
 function showThemeConflictDialog(j, sentRevision, onReload) {
   const expected = (j && j.expected_revision) || sentRevision || '';
   const current = (j && j.current_revision) || '';
@@ -984,6 +996,7 @@ export {
   clearThemeTokens,
   contrastRatio,
   expandThemeHex,
+  focusThemePill,
   openThemeManagerModal,
   relativeLuminance,
   restoreThemeSnapshot,

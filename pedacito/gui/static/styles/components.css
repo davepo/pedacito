@@ -633,13 +633,19 @@ body[data-popout="1"] #shellAlerts { display: none !important; }
 #composerBtns > button { flex: none; max-width: 33%; text-overflow: ellipsis;
   white-space: nowrap; overflow: hidden; }
 .composer-tools { display: flex; align-items: center; gap: inherit; flex: 1; min-width: 0;
-  flex-wrap: wrap; row-gap: 6px; overflow: visible; }
-.composer-tools > * { flex: none; white-space: nowrap; }
+  flex-wrap: wrap; row-gap: 3px; max-height: 58px; overflow-x: hidden; overflow-y: auto;
+  scrollbar-width: thin; }
+.composer-tools > * { flex: none; white-space: nowrap; max-width: min(100%, 14rem);
+  overflow: hidden; text-overflow: ellipsis; }
+#composerBtns .composer-tools > button,
+#composerBtns .composer-tools > .composer-toggle { min-height: 24px; padding-block: 2px; }
+#shell #chatPanel > #composer { max-height: min(60%, calc(100% - 48px)); }
 @media (max-width: 540px) {
   .tele-label, .tele-bar { display: none; }
   #telemetryBar .tele-row { gap: 5px; padding-inline: 5px; }
 }
 @media (max-height: 760px), (max-width: 980px) {
+  .composer-tools { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; max-height: none; }
   #shell #securityNotice { max-height: min(12vh, 76px); padding: 4px 8px; }
   #shell #chatPanel > #composer { max-height: 85%; }
   #shell #input { max-height: 11vh; min-height: 40px; }

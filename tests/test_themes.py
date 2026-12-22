@@ -204,7 +204,8 @@ def test_hex_to_rgb_and_truecolor_sequences():
     assert themes.ansi_bg("#336699") == "\x1b[48;2;51;102;153m"
 
 
-def test_ansi_256_fallbacks_and_style_text():
+def test_ansi_256_fallbacks_and_style_text(monkeypatch):
+    monkeypatch.delenv("NO_COLOR", raising=False)
     assert themes.ansi_fg("#ff0000", truecolor=False) == "\x1b[38;5;196m"
     assert themes.ansi_bg("#ffffff", truecolor=False) == "\x1b[48;5;231m"
     styled = themes.style_text("hello", fg="#ff0000", bg="#000000", bold=True)

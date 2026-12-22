@@ -67,7 +67,7 @@ def test_acc2_last_cent_two_processes_reserve_once(tmp_path):
                         proc.wait(timeout=5)
         posts = srv.requests_for("openai")
     assert len(posts) == 1
-    results = [json.loads((tmp_path / f"done-{n}").read_text())
+    results = [json.loads((tmp_path / f"done-{n}").read_text(encoding="utf-8"))
                for n in ("a", "b")]
     winners = [r for r in results if r.get("output") == "LASTCENT-OK"]
     losers = [r for r in results if r.get("error")]

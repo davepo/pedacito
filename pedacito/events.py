@@ -48,18 +48,40 @@ TEST_CATEGORY_KIND = "test_category"
 # the emit path unchanged and survive a write/read round trip.
 
 
-def _clean_value(v: Any, *, redact: bool, cap: int) -> Any:
+# Structured effect-accounting event fields carry resolved filesystem paths
+# that local consumers and truth audits read back; scrub secrets inside them
+# without masking the path strings themselves.
+_PATH_PRESERVING_EVENT_KEYS = frozenset({
+    "accepted_effects",
+    "external_effects",
+    "accepted_external_effects",
+})
+
+
+def _clean_value(
+    v: Any, *, redact: bool, cap: int, redact_paths: bool = True
+) -> Any:
     if isinstance(v, str):
-        return safety.scrub(v)[:cap] if redact else v[:cap]
+        return (
+            safety.scrub(v, redact_paths=redact_paths)[:cap]
+            if redact
+            else v[:cap]
+        )
     if isinstance(v, dict):
-        return {
-            (safety.scrub(str(k))[:cap] if redact else str(k)[:cap]): _clean_value(
-                x, redact=redact, cap=cap
+        out: dict[str, Any] = {}
+        for k, x in v.items():
+            sk = str(k)
+            rk = safety.scrub(sk)[:cap] if redact else sk[:cap]
+            keep_path = (not redact_paths) or (sk in _PATH_PRESERVING_EVENT_KEYS)
+            out[rk] = _clean_value(
+                x, redact=redact, cap=cap, redact_paths=not keep_path
             )
-            for k, x in v.items()
-        }
+        return out
     if isinstance(v, (list, tuple)):
-        return [_clean_value(x, redact=redact, cap=cap) for x in list(v)[:50]]
+        return [
+            _clean_value(x, redact=redact, cap=cap, redact_paths=redact_paths)
+            for x in list(v)[:50]
+        ]
     return v
 
 
@@ -118,7 +140,10 @@ class SessionEventBus:
         cap = 60000 if _full else 4000
         cleaned = {
             (safety.scrub(str(k))[:cap] if self.redact else str(k)[:cap]): _clean_value(
-                v, redact=self.redact, cap=cap
+                v,
+                redact=self.redact,
+                cap=cap,
+                redact_paths=str(k) not in _PATH_PRESERVING_EVENT_KEYS,
             )
             for k, v in fields.items()
         }
@@ -264,7 +289,9 @@ class EventLog:
         a SessionEventBus."""
         cap = 60000 if _full else 600
         cleaned_fields = {
-            (safety.scrub(str(k))[:cap] if self.redact else str(k)[:cap]): self._clean(v, cap)
+            (safety.scrub(str(k))[:cap] if self.redact else str(k)[:cap]): self._clean(
+                v, cap, redact_paths=str(k) not in _PATH_PRESERVING_EVENT_KEYS
+            )
             for k, v in fields.items()
         }
         # WP-9004: snapshot the listener list under the log lock (a concurrent
@@ -363,8 +390,10 @@ class EventLog:
             kind, _full=_full, session_id=eff_sid, seq=eff_seq, **fields
         )
 
-    def _clean(self, v, cap: int = 600):
-        return _clean_value(v, redact=self.redact, cap=cap)
+    def _clean(self, v, cap: int = 600, *, redact_paths: bool = True):
+        return _clean_value(
+            v, redact=self.redact, cap=cap, redact_paths=redact_paths
+        )
 
     def count(self, kind: str) -> int:
         """Events of `kind` emitted by this process so far."""

@@ -1184,6 +1184,11 @@ def _run_interleaved_task(root: Path, cfg, client, agent, idx, task: str, *,
             setattr(tr, attr, value)
         except Exception:
             pass
+    if not res_ok and str(getattr(res, "error", "") or "").strip():
+        try:
+            setattr(tr, "terminal_error", str(res.error).strip())
+        except Exception:
+            pass
     return _attach_result_telemetry(
         _stamp_attempt(tr, cfg), cfg, root)
 
@@ -3204,6 +3209,7 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                                   or gather_mut or external_effects))
         no_change_needed = bool(
             apply and not settled
+            and not any(not r.ok for r in results)
             and _svc._is_noop(reply))
         if apply and results and not settled:
             print(f"\n[NOTHING APPLIED: all {len(results)} edit target(s) "

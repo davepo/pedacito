@@ -61,7 +61,7 @@ def test_acc4_crash_and_post_accept_disconnect_no_duplicate_or_free_release(
         resume = _spawn_worker(worker, resume_args)
         out, err = resume.communicate(timeout=20)
         assert resume.returncode == 0, err
-        resume_res = json.loads((root1 / "resume-done.json").read_text())
+        resume_res = json.loads((root1 / "resume-done.json").read_text(encoding="utf-8"))
         assert resume_res["output"] is None
         assert "Budget" in (resume_res["error"] or "")
         assert len(srv.requests_for("openai")) == 1
@@ -100,7 +100,7 @@ def test_acc4_crash_and_post_accept_disconnect_no_duplicate_or_free_release(
         while not (root2 / "done").exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         proc2.wait(timeout=10)
-        first = json.loads((root2 / "done").read_text())
+        first = json.loads((root2 / "done").read_text(encoding="utf-8"))
         assert first["output"] is None and first["error"]
         assert len(srv2.requests_for("openai")) == 1
         resume_args2 = dict(args2, root=str(root2 / "resume"),
@@ -111,7 +111,7 @@ def test_acc4_crash_and_post_accept_disconnect_no_duplicate_or_free_release(
         resume2 = _spawn_worker(worker, resume_args2)
         out2, err2 = resume2.communicate(timeout=20)
         assert resume2.returncode == 0, err2
-        res2 = json.loads((root2 / "resume-done.json").read_text())
+        res2 = json.loads((root2 / "resume-done.json").read_text(encoding="utf-8"))
         assert res2["output"] is None
         assert "Budget" in (res2["error"] or "")
         assert len(srv2.requests_for("openai")) == 1

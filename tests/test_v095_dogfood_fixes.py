@@ -18,6 +18,19 @@ import pytest
 
 from pedacito.local_server import LocalHTTPServer
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _subprocess_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Ensure subprocesses import the checkout under test rather than any
+    stale non-editable wheel in site-packages."""
+    env = dict(os.environ if base is None else base)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in (str(REPO_ROOT), existing) if p
+    )
+    return env
+
 
 # --------------------------------------------------------------------------- #
 # R05-S1 (P1): `pdc init --root DIR` / `pdc iniciar --root DIR`
@@ -40,6 +53,7 @@ def test_init_and_iniciar_respect_root_flag(tmp_path):
             [sys.executable, "-m", "pedacito", subcmd,
              "--root", str(target_dir), "--yes", "--json"],
             cwd=str(cwd_dir),
+            env=_subprocess_env(),
             capture_output=True, text=True, encoding="utf-8", timeout=20,
         )
         assert proc.returncode == 0, (proc.stdout, proc.stderr)
@@ -261,6 +275,7 @@ def test_isolated_gui_binds_loopback_under_landlock(tmp_path):
         "XDG_DATA_HOME": str(home / ".local" / "share"),
         "PEDACITO_CHECK_FOR_UPDATES": "0",
     }
+    env = _subprocess_env(env)
 
     for extra_flags in ([], ["--protect-config"]):
         proc = subprocess.Popen(
@@ -364,14 +379,14 @@ def test_protect_config_calibrate_saves_model_card_and_blocks_direct(tmp_path):
         )
         proj = tmp_path / "proj"
         proj.mkdir()
-        env = {
+        env = _subprocess_env({
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(home),
             "XDG_CONFIG_HOME": str(home / ".config"),
             "XDG_STATE_HOME": str(home / ".local" / "state"),
             "XDG_CACHE_HOME": str(home / ".cache"),
             "PEDACITO_CHECK_FOR_UPDATES": "0",
-        }
+        })
         proc = subprocess.run(
             [sys.executable, "-m", "pedacito", "--protect-config",
              "calibrate", "--quick", "--yes", "--root", str(proj)],
@@ -425,13 +440,13 @@ def test_protect_config_ask_with_absent_state_dir_creates_state_root(tmp_path):
         "mgr.verify_url('http://127.0.0.1:9/v1')\n"
         "print('LEASE_OK')\n"
     )
-    env = {
+    env = _subprocess_env({
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
         "HOME": str(home),
         "XDG_CONFIG_HOME": str(home / ".config"),
         "XDG_STATE_HOME": str(home / ".local" / "state"),
         "XDG_CACHE_HOME": str(home / ".cache"),
-    }
+    })
     assert not (home / ".local" / "state" / "pedacito").exists()
     proc = subprocess.run(
         [sys.executable, "-c", probe],

@@ -1544,6 +1544,80 @@ class DaemonServer:
         except (OSError, ValueError):
             return str(value)
 
+    @staticmethod
+    def _serialize_prompt_queue(ws: WorkspaceSession) -> list[dict[str, Any]]:
+        """Data-only, secret-redacted snapshot of `ws.prompt_queue` for disk."""
+        from . import safety
+        from . import security
+
+        with ws._queue_lock:
+            items = list(ws.prompt_queue[:MAX_QUEUED_PROMPTS])
+        out: list[dict[str, Any]] = []
+        for item in items:
+            raw_text = str(getattr(item, "text", "") or "").strip()
+            if not raw_text:
+                continue
+            safe_text = security.redact_secrets_in_text(
+                safety.redact(raw_text)).strip()
+            if not safe_text:
+                continue
+            item_id = str(getattr(item, "item_id", "") or "").strip()
+            if not item_id:
+                continue
+            pinned = getattr(item, "pinned", None) or []
+            try:
+                created_at = float(getattr(item, "created_at", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                created_at = 0.0
+            out.append({
+                "item_id": item_id,
+                "text": safe_text,
+                "mode": str(getattr(item, "mode", "task") or "task"),
+                "pinned": [str(p) for p in pinned if str(p)],
+                "held": bool(getattr(item, "held", False)),
+                "created_at": created_at,
+            })
+        return out
+
+    @staticmethod
+    def _deserialize_prompt_queue(raw: Any) -> list[QueuedPrompt]:
+        """Rebuild bounded, validated `QueuedPrompt` entries from disk."""
+        if not isinstance(raw, list):
+            return []
+        restored: list[QueuedPrompt] = []
+        seen_ids: set[str] = set()
+        for entry in raw:
+            if len(restored) >= MAX_QUEUED_PROMPTS:
+                break
+            if not isinstance(entry, dict):
+                continue
+            item_id = str(entry.get("item_id") or "").strip()
+            text = str(entry.get("text") or "").strip()
+            if not item_id or not text or item_id in seen_ids:
+                continue
+            seen_ids.add(item_id)
+            mode = str(entry.get("mode") or "task").strip() or "task"
+            raw_pinned = entry.get("pinned")
+            pinned = (
+                [str(p) for p in raw_pinned if str(p)]
+                if isinstance(raw_pinned, list) else [])
+            held = bool(entry.get("held", False))
+            try:
+                created_at = float(entry.get("created_at") or 0.0)
+            except (TypeError, ValueError):
+                created_at = 0.0
+            if created_at <= 0.0:
+                created_at = time.time()
+            restored.append(QueuedPrompt(
+                item_id=item_id,
+                text=text,
+                mode=mode,
+                pinned=pinned,
+                created_at=created_at,
+                held=held,
+            ))
+        return restored
+
     def _durable_session_snapshot(self, ws: WorkspaceSession) -> dict[str, Any]:
         """Data-only snapshot of a live session (never any live grant)."""
         cfg = getattr(ws.ctx, "cfg", None)
@@ -1590,6 +1664,7 @@ class DaemonServer:
             "budget_remaining_usd": (
                 float(ws.budget_remaining_usd)
                 if ws.budget_remaining_usd is not None else None),
+            "prompt_queue": self._serialize_prompt_queue(ws),
         }
 
     def _persist_durable_session(self, ws: WorkspaceSession) -> None:
@@ -1788,6 +1863,11 @@ class DaemonServer:
                     float(rem) if rem is not None else None)
             except (TypeError, ValueError):
                 ws.budget_remaining_usd = None
+            restored_queue = self._deserialize_prompt_queue(
+                record.get("prompt_queue"))
+            if restored_queue:
+                with ws._queue_lock:
+                    ws.prompt_queue = restored_queue
             if state in _ACTIVE_STATES or state in (
                     "draining", "waiting_review", "paused_rate_limit",
                     "paused_budget", "waiting_permission"):
@@ -3210,6 +3290,7 @@ class DaemonServer:
         def enqueue(data):
             item = ws.enqueue_prompt(data["text"], mode=data.get("mode") or "task",
                                      pinned=data.get("pinned"))
+            self._persist_durable_session(ws)
             self._emit_queue_updated(ws)
             return item.to_dict()
 
@@ -3270,6 +3351,7 @@ class DaemonServer:
                 return 429, {"error": f"prompt queue is full "
                                       f"({MAX_QUEUED_PROMPTS} max)"}
             ws.last_activity = time.time()
+            self._persist_durable_session(ws)
             self._emit_queue_updated(ws)
             return 200, {"ok": True, "item": item.to_dict(),
                          "queue": ws.list_prompt_queue()}
@@ -3282,6 +3364,7 @@ class DaemonServer:
             if item is None:
                 return 404, {"error": f"queued prompt not found: {item_id}"}
             ws.last_activity = time.time()
+            self._persist_durable_session(ws)
             self._emit_queue_updated(ws)
             return 200, {"ok": True, "item": item.to_dict(),
                          "queue": ws.list_prompt_queue()}
@@ -3292,12 +3375,14 @@ class DaemonServer:
             if not ws.cancel_queued_prompt(item_id):
                 return 404, {"error": f"queued prompt not found: {item_id}"}
             ws.last_activity = time.time()
+            self._persist_durable_session(ws)
             self._emit_queue_updated(ws)
             return 200, {"ok": True, "item_id": item_id,
                          "queue": ws.list_prompt_queue()}
         if action == "clear":
             removed = ws.clear_prompt_queue()
             ws.last_activity = time.time()
+            self._persist_durable_session(ws)
             self._emit_queue_updated(ws)
             return 200, {"ok": True, "removed": removed,
                          "queue": ws.list_prompt_queue()}
@@ -3320,6 +3405,7 @@ class DaemonServer:
             changed = ws.reorder_prompt_queue(
                 item_id, direction, index=index, to_index=to_index)
             ws.last_activity = time.time()
+            self._persist_durable_session(ws)
             self._emit_queue_updated(ws)
             return 200, {"ok": True, "reordered": bool(changed),
                          "item_id": item_id,
@@ -3977,6 +4063,8 @@ class DaemonServer:
             changed: list[str] = []
             tokens: dict = {"prompt": 0, "completion": 0, "total": 0}
             cost_usd = 0.0
+            result_ok = True
+            result_error = ""
             if isinstance(result, dict):
                 ws.checkpoint_id = str(result.get("checkpoint_id") or ws.checkpoint_id)
                 reply = str(result.get("reply") or result.get("digest") or "")
@@ -3987,6 +4075,13 @@ class DaemonServer:
                     cost_usd = float(result.get("cost_usd") or 0.0)
                 except (TypeError, ValueError):
                     cost_usd = 0.0
+                if result.get("ok") is False:
+                    result_ok = False
+                raw_err = str(result.get("error") or "").strip()
+                if raw_err:
+                    result_error = raw_err
+                    if result.get("ok") is not True:
+                        result_ok = False
             elif result is not None:
                 reply = str(result)
             ws.changed_files = [str(f) for f in changed]
@@ -4015,27 +4110,45 @@ class DaemonServer:
                              reply=reply[:8000], cancelled=True)
                 drained_cleanly = False
             else:
-                # Background sessions keep a rich terminal state; attached
-                # (foreground) sessions return to `idle` so an editor can
-                # prompt them again -- the pre-WP-4202A contract tests rely on
-                # that. W041: a successful completion clears any stale pause
-                # error (e.g. after an in-place rate-limit resume).
-                if int(getattr(ws, "permission_timeout_count", 0) or 0) > 0:
-                    if not str(getattr(ws, "error", "") or "").strip():
-                        ws.error = (
-                            "permission timeout: a pending permission request "
-                            "expired before its deadline; the action was "
-                            "denied")
+                perm_timed_out = int(
+                    getattr(ws, "permission_timeout_count", 0) or 0) > 0
+                if perm_timed_out or not result_ok:
+                    # A permission timeout or unlanded/failed task must never
+                    # emit a clean `prompt_finished(ok=True)` / `done` verdict.
+                    if perm_timed_out:
+                        if not str(getattr(ws, "error", "") or "").strip():
+                            ws.error = (
+                                "permission timeout: a pending permission "
+                                "request expired before its deadline; the "
+                                "action was denied")
+                    else:
+                        ws.error = (result_error
+                                    or "task did not complete cleanly")
+                    ws.state = "failed" if ws.background else "idle"
+                    ws.progress = {"phase": "failed", "step": 0,
+                                   "max_steps": 0}
+                    if bus is not None:
+                        bus.emit("prompt_error", ok=False,
+                                 error=ws.error[:1000])
+                    if ws.background:
+                        self._notify(ws, "failed", ws.error)
+                    drained_cleanly = False
                 else:
+                    # Background sessions keep a rich terminal state; attached
+                    # (foreground) sessions return to `idle` so an editor can
+                    # prompt them again -- the pre-WP-4202A contract tests rely
+                    # on that. W041: a successful completion clears any stale
+                    # pause error (e.g. after an in-place rate-limit resume).
                     ws.error = ""
-                ws.state = "done" if ws.background else "idle"
-                ws.progress = {"phase": "done", "step": 1, "max_steps": 1}
-                if bus is not None:
-                    bus.emit("prompt_finished", ok=True, reply=reply[:8000])
-                if ws.background:
-                    why = _exhausted_budget(ctx)
-                    self._notify(ws, "budget" if why else "done", why or task)
-                drained_cleanly = True
+                    ws.state = "done" if ws.background else "idle"
+                    ws.progress = {"phase": "done", "step": 1, "max_steps": 1}
+                    if bus is not None:
+                        bus.emit("prompt_finished", ok=True, reply=reply[:8000])
+                    if ws.background:
+                        why = _exhausted_budget(ctx)
+                        self._notify(ws, "budget" if why else "done",
+                                     why or task)
+                    drained_cleanly = True
         except RateLimitPausedError as exc:
             # W041: if the cancel landed around the pause, report cancelled
             # rather than a parked/done state; otherwise park and STOP -- the
@@ -4547,6 +4660,56 @@ def daemon_status(state_dir: Path | str | None = None) -> dict[str, Any]:
             "info": info, "health": health}
 
 
+def _task_result_failure(tr: Any, *, apply_: bool, review: bool) -> str:
+    """Return a concise failure reason when `tr` did not finish cleanly.
+
+    Mirrors the CLI's BUG-212 verdict rules so daemon sessions never report a
+    failed apply, refused/rolled-back write, budget stop, or backend error as
+    a clean completion. Review rejections, dry runs, read-only Q&A, and honest
+    "No changes:" replies return `""`.
+    """
+    if tr is None:
+        return ""
+    results = list(getattr(tr, "results", None) or ())
+    reply = str(getattr(tr, "reply", "") or "")
+    terminal_error = str(getattr(tr, "terminal_error", "") or "").strip()
+    if getattr(tr, "ok", None) is False:
+        if terminal_error:
+            return terminal_error
+        for r in results:
+            if not getattr(r, "ok", False):
+                msg = str(getattr(r, "message", "") or "").strip()
+                rel = str(getattr(r, "file", "") or "").strip()
+                if msg:
+                    return f"edit failed ({rel}): {msg}" if rel else msg
+        return "task did not complete cleanly"
+    if getattr(tr, "budget_hit", False):
+        reason = str(getattr(tr, "budget_reason", "") or "task budget").strip()
+        return f"stopped: {reason} (task budget exhausted)"
+    if terminal_error:
+        return terminal_error
+    landed = bool(getattr(tr, "applied", False)
+                  or getattr(tr, "settled", False))
+    if apply_ and not review and not landed:
+        failed = [r for r in results if not getattr(r, "ok", False)]
+        if failed:
+            detail = str(getattr(failed[0], "message", "") or "").strip()
+            base = (f"NOTHING APPLIED: {len(failed)}/{len(results)} edit "
+                    "target(s) failed; zero files were changed")
+            return f"{base} ({detail[:200]})" if detail else base
+        is_noop = bool(getattr(tr, "no_change_needed", False))
+        if not is_noop:
+            try:
+                from . import loop as loop_mod
+                is_noop = bool(loop_mod._is_noop(reply))
+            except Exception:
+                is_noop = False
+        if not is_noop and getattr(tr, "unaccepted", None):
+            return ("NOTHING APPLIED: no task clause was addressed by an "
+                    "edit")
+    return ""
+
+
 def run_task_in_session(ctx, task: str, apply_: bool = True,
                         pinned: list[str] | None = None,
                         review: bool = False) -> dict:
@@ -4586,20 +4749,36 @@ def run_task_in_session(ctx, task: str, apply_: bool = True,
     tr = loop_mod.run_task(root, cfg, client, agent, idx, str(task),
                            apply=bool(apply_), review=bool(review),
                            pinned=[str(p) for p in (pinned or []) if str(p)])
+    results_list = list(getattr(tr, "results", None) or ())
+    if hasattr(tr, "settled") or hasattr(tr, "applied"):
+        landed = bool(getattr(tr, "applied", False)
+                      or getattr(tr, "settled", False))
+    else:
+        landed = bool(apply_)
     changed: list[str] = []
     diffs: list[str] = []
-    for r in (getattr(tr, "results", None) or []):
+    for r in results_list:
         if not getattr(r, "ok", False):
             continue
-        rel = str(getattr(r, "file", "") or "")
-        if rel:
-            changed.append(rel)
         text = str(getattr(r, "diff", "") or "")
         if text:
             diffs.append(text)
-    if not changed:
+    if landed:
         changed = [str(f) for f in (getattr(tr, "changed", []) or [])
                    if str(f).strip()]
+        if not changed:
+            for r in results_list:
+                if not getattr(r, "ok", False):
+                    continue
+                if str(getattr(r, "message", "") or "").startswith("not written"):
+                    continue
+                if getattr(r, "deleted", False):
+                    continue
+                rel = str(getattr(r, "file", "") or "")
+                if rel and rel not in changed:
+                    changed.append(rel)
+    failure = _task_result_failure(
+        tr, apply_=bool(apply_), review=bool(review))
     stats = getattr(tr, "stats", {}) or {}
     try:
         prompt = int(stats.get("prompt_tokens")
@@ -4612,6 +4791,10 @@ def run_task_in_session(ctx, task: str, apply_: bool = True,
     except (TypeError, ValueError):
         completion = 0
     return {
+        "ok": not bool(failure),
+        "error": failure,
+        "applied": bool(getattr(tr, "applied", False)),
+        "settled": bool(landed),
         "reply": str(getattr(tr, "reply", "") or ""),
         "checkpoint_id": str(getattr(tr, "checkpoint_id", "") or ""),
         "changed_files": changed,

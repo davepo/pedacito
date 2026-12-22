@@ -1977,9 +1977,25 @@ def _main_outputs_result(fn: ast.FunctionDef) -> bool:
     return False
 
 
+def _is_non_string_literal(node: ast.AST) -> bool:
+    """True for constant non-string literals such as integer exit codes
+    (``0``, ``1``, ``-1``), ``None``, or booleans."""
+    if isinstance(node, ast.Constant):
+        return not isinstance(node.value, str)
+    if (isinstance(node, ast.UnaryOp)
+            and isinstance(node.op, (ast.UAdd, ast.USub))
+            and isinstance(node.operand, ast.Constant)
+            and isinstance(node.operand.value, (int, float))):
+        return True
+    return False
+
+
 def _main_returns_value(fn: ast.FunctionDef) -> bool:
+    """True when ``main()`` can return a printable string result (skipping
+    standard exit-code functions whose returns are all non-string literals)."""
     for node in _iter_main_nodes(fn):
-        if isinstance(node, ast.Return) and node.value is not None:
+        if (isinstance(node, ast.Return) and node.value is not None
+                and not _is_non_string_literal(node.value)):
             return True
     return False
 

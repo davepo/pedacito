@@ -114,7 +114,7 @@ with billing.use_ledger(ledger, cfg):
             int(args.get("max_tokens", 500)), stream=False)
     except Exception as exc:
         err = type(exc).__name__ + ": " + str(exc)
-Path(args["done"]).write_text(json.dumps({"output": out, "error": err}))
+Path(args["done"]).write_text(json.dumps({"output": out, "error": err}), encoding="utf-8")
 '''
 
 
@@ -122,7 +122,7 @@ def _spawn_worker(worker: Path, args: dict) -> subprocess.Popen:
     return subprocess.Popen(
         [sys.executable, str(worker), json.dumps(args)],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        env=_env(), cwd=str(REPO_ROOT))
+        encoding="utf-8", env=_env(), cwd=str(REPO_ROOT))
 
 
 def _write_cli_config(path: Path, url: str) -> Path:

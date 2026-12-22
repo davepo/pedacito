@@ -99,3 +99,52 @@ def test_debug_report_redacts_private_paths_and_counts_them(tmp_path):
     assert int(report.redaction_stats.get("private_paths", 0)) >= 1
     assert "- private paths: 0" not in report.markdown
     assert "- auth headers: 0" in report.markdown  # truthful zero
+
+
+def test_persisted_state_preserves_local_paths_while_scrubbing_secrets(tmp_path):
+    """DEF-1: local recovery/accounting paths survive round-trip while secrets
+    inside those fields and private paths in prose fields stay redacted."""
+    from pedacito import journal
+    from pedacito.session_store import RootTaskRecord, SessionStore
+
+    root = tmp_path / "proj"
+    root.mkdir()
+    secret = "sk-r06-canary-9f27c81a62"
+    ext_path = str((tmp_path / "ext" / "settings.txt").resolve())
+    wt_path = str((tmp_path / "wt-login").resolve())
+
+    # 1. EventLog preserves structured effect paths, scrubs secrets & prose paths.
+    log = events.EventLog(root, keep=5)
+    log.emit(
+        "two_phase_status",
+        accepted_effects=[ext_path],
+        external_effects=[ext_path, f"token={secret}"],
+        note=f"prose {ext_path} {secret}",
+    )
+    row = json.loads(log.path.read_text(encoding="utf-8").splitlines()[-1])
+    assert row["accepted_effects"] == [ext_path]
+    assert row["external_effects"][0] == ext_path
+    assert secret not in row["external_effects"][1]
+    assert ext_path not in row["note"]
+    assert secret not in row["note"]
+
+    # 2. SessionStore preserves RootTaskRecord.worktree_path and scrubs secrets.
+    with SessionStore(root) as store:
+        sess = store.create_session(title="paths")
+        rec = RootTaskRecord(
+            root_task_id="rt-paths",
+            objective=f"keep worktree {secret}",
+            worktree_path=wt_path,
+            ownership={"owner": "agent-1", "worktree_path": wt_path},
+        )
+        saved = store.save_root_task(sess.session_id, rec)
+        assert saved.worktree_path == wt_path
+        assert saved.ownership["worktree_path"] == wt_path
+        assert secret not in saved.objective
+
+    # 3. TaskJournal preserves checkpoint worktree paths and scrubs secrets.
+    tj = journal.TaskJournal(root, "wal-paths", session_id="ses-paths")
+    tj.append("checkpoint", worktree=wt_path, note=f"secret {secret}")
+    rec_last = journal.read_journal(tj.path)[-1]
+    assert rec_last.data["worktree"] == wt_path
+    assert secret not in rec_last.data["note"]

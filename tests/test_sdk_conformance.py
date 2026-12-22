@@ -275,7 +275,8 @@ def test_sync_client_reports_fresh_pid_after_worker_crash(tmp_path):
     """R09 TRAN-8: after the worker dies, the next request recovers on a new
     process and `status()` reports that real fresh pid (not None)."""
     import threading
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from http.server import BaseHTTPRequestHandler
+    from pedacito.local_server import LocalHTTPServer
 
     class _Models(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -301,7 +302,7 @@ def test_sync_client_reports_fresh_pid_after_worker_crash(tmp_path):
             self.end_headers()
             self.wfile.write(body)
 
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Models)
+    httpd = LocalHTTPServer(("127.0.0.1", 0), _Models)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     port = httpd.server_address[1]

@@ -592,6 +592,11 @@ def test_item9_busy_side_commands_steering_ack_multiline_queue_and_password_prom
             queue_reqs = [r for r in mock_gui.requests if r["path"].endswith("/queue")]
             assert queue_reqs == [], f"Side command leaked into queue: {queue_reqs}"
 
+            # Close the /btw overlay before testing main-task composer flows
+            # (FUNC-11: while #btwOverlay is open, Enter routes to /api/btw).
+            page.click('#btwOverlay button[aria-label="Close"]')
+            page.wait_for_selector("#btwOverlay", state="detached", timeout=5000)
+
             # 2. Multiline queue editor + redaction preservation
             code_with_secret = 'def f():\n    token = "sk-secretvalue1234567890"\n    return 1'
             page.fill("#input", code_with_secret)

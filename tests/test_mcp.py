@@ -260,7 +260,8 @@ def test_forget_server_reaps_owned_cross_process_stdio_child(
     )
     helper = subprocess.Popen(
         [sys.executable, "-c", helper_code],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        encoding="utf-8", env=env)
     decoy = None
     child_pid = 0
     try:

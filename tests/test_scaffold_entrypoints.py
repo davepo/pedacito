@@ -386,7 +386,8 @@ def test_docstring_stub_todo_scaffold_reports_honest_failure(tmp_path):
          scaffold.PlannedFile("test_todo.py", "pytest tests")],
         spec=scaffold.Spec(spec_text))
     assert not scaffold._stub_is_implemented(
-        "todo.py", "Main CLI script", (root / "todo.py").read_text())
+        "todo.py", "Main CLI script",
+        (root / "todo.py").read_text(encoding="utf-8"))
 
     class _NoEditClient:
         def chat(self, messages, **kw):
@@ -411,7 +412,8 @@ def test_docstring_stub_todo_scaffold_reports_honest_failure(tmp_path):
     assert (root / "test_todo.py").read_text(encoding="utf-8") == test_stub
     assert not (root / "todo.json").exists()
     assert not scaffold._stub_is_implemented(
-        "todo.py", "Main CLI script", (root / "todo.py").read_text())
+        "todo.py", "Main CLI script",
+        (root / "todo.py").read_text(encoding="utf-8"))
 
     cli = subprocess.run(
         [sys.executable, "todo.py", "add", "buy milk"], cwd=root,
@@ -442,3 +444,20 @@ def test_docstring_stub_todo_scaffold_reports_honest_failure(tmp_path):
         other_plan.files[0], [], verbose=False)
     assert results and all(not r.ok for r in results)
     assert "incomplete stub" in results[0].message
+
+
+def test_ensure_entrypoint_does_not_wrap_numeric_exit_code_main(tmp_path):
+    """DEF-5: main() returning only non-string literals (exit codes) is not
+    wrapped with _pedacito_print_main_result."""
+    src = (
+        "def main():\n"
+        "    if False:\n"
+        "        return -1\n"
+        "    return 0\n\n\n"
+        'if __name__ == "__main__":\n'
+        "    raise SystemExit(main())\n"
+    )
+    cli_path = tmp_path / "cli.py"
+    cli_path.write_text(src, encoding="utf-8")
+    assert scaffold._ensure_python_cli_entrypoint(tmp_path) is False
+    assert cli_path.read_text(encoding="utf-8") == src
