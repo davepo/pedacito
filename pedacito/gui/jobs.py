@@ -838,7 +838,11 @@ def _cutover_open_ledger(root, cfg, durable_sid: str, *, mutate: bool,
 
 
 def _cutover_remember_ref(root, durable_sid: str, ledger, payload: dict) -> None:
-    if not durable_sid or ledger is None:
+    if ledger is None:
+        return
+    if not durable_sid:
+        from .. import rpc
+        rpc._cutover_remember_project_ref(Path(root), ledger, payload)
         return
     from .. import session_store
     with session_store.SessionStore(root) as store:

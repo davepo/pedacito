@@ -450,13 +450,13 @@ class TestF08SessionIsolationCli:
         assert json.loads(capsys.readouterr().out)["policy_revision"] == 1
         rc = self._run(root, "edit", "--policy", policy_json, "--json",
                        "--expected-revision", "1", "--stage", "1",
-                       "--session", "sesZ")
+                       "--session", "sesZ", "--yes")
         assert rc == 0
         edited = json.loads(capsys.readouterr().out)
         assert edited["policy_revision"] == 2
         assert edited["stage"] == 1
         rc = self._run(root, "disable", "--json", "--expected-revision", "2",
-                       "--session", "sesZ")
+                       "--session", "sesZ", "--yes")
         assert rc == 0
         assert json.loads(capsys.readouterr().out)["enabled"] is False
         rc = self._run(root, "resume", "--json", "--session", "sesZ")

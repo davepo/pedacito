@@ -2640,7 +2640,11 @@ class CommandsMixin:
 
     def _cutover_remember_ref(self, ledger, payload: dict) -> None:
         sid = self._cutover_session_id()
-        if not sid or ledger is None:
+        if ledger is None:
+            return
+        if not sid:
+            from .. import rpc
+            rpc._cutover_remember_project_ref(Path(self.root), ledger, payload)
             return
         from .. import session_store
         with session_store.SessionStore(self.root) as store:

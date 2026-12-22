@@ -2064,6 +2064,16 @@ def _cutover_ledger(root: Path, *, mutate: bool, create: bool = False,
                                         create=create)
 
 
+def _cutover_remember(root: Path, ledger, payload: dict,
+                      session_id: str) -> None:
+    """Persist the project-level ledger reference for default mutations so
+    later billing-ledger mtimes cannot orphan the chain."""
+    if session_id or ledger is None:
+        return
+    from ..rpc import _cutover_remember_project_ref
+    _cutover_remember_project_ref(root, ledger, payload)
+
+
 def _cutover_money(micro) -> str:
     if micro is None:
         return "?"
@@ -2346,6 +2356,7 @@ def _cmd_cutover(args) -> int:
                 ledger, cfg, policy, expected_revision=int(expected),
                 explicit_stage=getattr(args, "resulting_stage", None),
                 authority=authority)
+            _cutover_remember(root, ledger, payload, session)
             human = _cutover_text(
                 "cli.cutover.save.ok",
                 "Cutover policy saved: revision {rev}, stage {stage} on "
@@ -2382,9 +2393,31 @@ def _cmd_cutover(args) -> int:
                                      session_id=session)
             if ledger is None:
                 raise _cutover_no_ledger_error(session)
+            preview = sc.preview_policy(cfg, policy, authority=authority)
+            if not preview.get("ok"):
+                _cutover_emit(preview, as_json,
+                              _cutover_preview_lines(preview))
+                return 1
+            if not _cutover_confirm(args, preview):
+                pending = {
+                    "schema": sc.PREVIEW_SCHEMA, "ok": True,
+                    "action": "edit", "needs_confirmation": True,
+                    "state_changed": False,
+                    "expected_revision": int(expected),
+                    "resulting_stage": int(stage),
+                    "preview": preview, "inference_calls": 0,
+                }
+                _cutover_emit(
+                    pending, as_json,
+                    _cutover_preview_lines(preview) + "\n" + _cutover_text(
+                        "cli.cutover.confirm.required",
+                        "Consequences shown; nothing was saved. Re-run with "
+                        "--yes (or `cutover confirm --yes`) to apply."))
+                return _CUTOVER_NEEDS_CONFIRMATION
             payload = sc.edit_policy(
                 ledger, cfg, policy, expected_revision=int(expected),
                 resulting_stage=int(stage), authority=authority)
+            _cutover_remember(root, ledger, payload, session)
             human = _cutover_text(
                 "cli.cutover.edit.ok",
                 "Cutover policy edited: revision {rev}, resulting stage "
@@ -2404,9 +2437,38 @@ def _cmd_cutover(args) -> int:
                                      session_id=session)
             if ledger is None:
                 raise _cutover_no_ledger_error(session)
+            with ledger._locked_state(mutate=False) as state:
+                routing = state.get("routing") if isinstance(state, dict) else None
+                routing = routing if isinstance(routing, dict) else {}
+                current_rev = int(routing.get("policy_revision") or 0)
+                has_policy = isinstance(routing.get("policy"), dict)
+            if int(expected) != current_rev:
+                raise sc.CutoverStaleError(
+                    f"stale policy revision: expected {int(expected)}, "
+                    f"current {current_rev}",
+                    details={"expected_revision": int(expected),
+                             "current_revision": current_rev})
+            if not has_policy:
+                raise sc.CutoverStaleError("no cutover policy is configured")
+            if not _cutover_confirm(args, None):
+                pending = {
+                    "schema": sc.PREVIEW_SCHEMA, "ok": True,
+                    "action": "disable", "needs_confirmation": True,
+                    "state_changed": False,
+                    "expected_revision": int(expected),
+                    "inference_calls": 0,
+                }
+                _cutover_emit(
+                    pending, as_json,
+                    _cutover_text(
+                        "cli.cutover.confirm.required",
+                        "Consequences shown; nothing was saved. Re-run with "
+                        "--yes (or `cutover confirm --yes`) to apply."))
+                return _CUTOVER_NEEDS_CONFIRMATION
             payload = sc.disable_policy(
                 ledger, cfg, expected_revision=int(expected),
                 authority=authority)
+            _cutover_remember(root, ledger, payload, session)
             human = _cutover_text(
                 "cli.cutover.disable.ok",
                 "Cutover chain disabled at revision {rev}; history, "
@@ -2426,6 +2488,7 @@ def _cmd_cutover(args) -> int:
                     args, "expected_stage_revision", None),
                 resume_stage=getattr(args, "resume_stage", None),
                 authority=authority)
+            _cutover_remember(root, ledger, payload, session)
             if payload.get("ok") and payload.get("resumed"):
                 human = _cutover_text(
                     "cli.cutover.resume.ok",

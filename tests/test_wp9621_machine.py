@@ -143,16 +143,31 @@ class TestCliCutover:
         status = json.loads(capsys.readouterr().out)
         assert status["policy_enabled"] is True
         assert status["active_route"] == "astra"
-        # owner edit with explicit resulting stage
+        # owner edit without --yes on a non-tty: consequences shown, exit 4,
+        # nothing mutated
         rc = self._run(root, "edit", "--policy", policy_json, "--json",
                        "--expected-revision", "1", "--stage", "1")
+        assert rc == 4
+        pending = json.loads(capsys.readouterr().out)
+        assert pending["needs_confirmation"] is True
+        assert pending["state_changed"] is False
+        # owner edit with explicit resulting stage and --yes
+        rc = self._run(root, "edit", "--policy", policy_json, "--json",
+                       "--expected-revision", "1", "--stage", "1", "--yes")
         assert rc == 0
         edited = json.loads(capsys.readouterr().out)
         assert edited["policy_revision"] == 2
         assert edited["stage"] == 1
         assert edited["active_route"] == "neon"
-        # disable preserves history/liability/caps
+        # disable without --yes gates (exit 4), state unchanged
         rc = self._run(root, "disable", "--json", "--expected-revision", "2")
+        assert rc == 4
+        pending = json.loads(capsys.readouterr().out)
+        assert pending["needs_confirmation"] is True
+        assert pending["state_changed"] is False
+        # disable with --yes preserves history/liability/caps
+        rc = self._run(root, "disable", "--json", "--expected-revision", "2",
+                       "--yes")
         assert rc == 0
         disabled = json.loads(capsys.readouterr().out)
         assert disabled["enabled"] is False

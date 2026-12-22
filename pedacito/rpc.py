@@ -1119,28 +1119,150 @@ def _cutover_billing_dir(root: Path) -> Path:
     return _rpc_billing_dir(root)
 
 
-def _cutover_ledger_path(root: Path) -> Path | None:
-    """The canonical routed-session ledger: newest durable ledger in the
-    project's authorized billing directory.  ``None`` when no ledger exists
-    (the billing directory may be absent on a fresh project)."""
+_CUTOVER_PROJECT_REF_SCHEMA = "wp9621.project-ref.v1"
+
+
+def _cutover_billing_root(root: Path) -> tuple[Path, Path]:
+    from . import instance_paths
+    state_dir = instance_paths.project_state_dir(Path(root))
+    return state_dir, state_dir / "billing"
+
+
+def _cutover_project_ref_path(root: Path) -> Path:
+    """Durable project-level reference for the default cutover chain ledger."""
+    state_dir, _bdir = _cutover_billing_root(root)
+    return state_dir / "cutover_ref.json"
+
+
+def _cutover_load_project_ref(root: Path) -> Path | None:
+    """Resolve the durable project-level cutover ledger reference.
+
+    The reference records the ledger that owns the project's default cutover
+    chain, so resolution never depends on whichever billing ledger happens
+    to have the newest mtime.  Any target outside the authorized billing
+    directory (or a malformed/missing target) is ignored, never trusted.
+    """
+    _state_dir, bdir = _cutover_billing_root(root)
+    ref_path = _cutover_project_ref_path(root)
     try:
-        bdir = _rpc_billing_dir(root)
-    except Exception:
+        if not ref_path.is_file():
+            return None
+        data = json.loads(ref_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
         return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("schema") not in (None, _CUTOVER_PROJECT_REF_SCHEMA):
+        return None
+    raw = str(data.get("ledger_path") or "").strip()
+    if not raw:
+        return None
+    try:
+        real_bdir = bdir.resolve()
+        real = Path(raw).expanduser().resolve()
+    except OSError:
+        return None
+    if (not bdir.is_dir() or not real.is_relative_to(real_bdir)
+            or real.suffix != ".json" or not real.is_file()):
+        return None
+    return real
+
+
+def _cutover_remember_project_ref(root: Path, ledger: Any,
+                                  payload: Any = None) -> None:
+    """Persist the project-level reference to ``ledger`` after a successful
+    default (non-session-scoped) chain mutation.  Best-effort: the policy is
+    already committed on the canonical ledger."""
+    from . import billing
+    path = getattr(ledger, "ledger_path", None)
+    if path is None:
+        return
+    try:
+        _state_dir, bdir = _cutover_billing_root(root)
+        if not bdir.is_dir():
+            return
+        real_bdir = bdir.resolve()
+        real = Path(path).expanduser().resolve()
+        if not real.is_relative_to(real_bdir) or real.suffix != ".json":
+            return
+        info = payload if isinstance(payload, dict) else {}
+        ref = {
+            "schema": _CUTOVER_PROJECT_REF_SCHEMA,
+            "ledger_path": str(real),
+            "root_task_id": str(getattr(ledger, "root_task_id", "") or ""),
+            "policy_revision": int(info.get("policy_revision") or 0),
+            "source_revision": int(info.get("source_revision") or 0),
+        }
+        billing._atomic_write_json(_cutover_project_ref_path(root), ref)
+    except (OSError, ValueError, TypeError):
+        return
+
+
+def _cutover_ledger_has_policy(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    routing = data.get("routing")
+    if not isinstance(routing, dict):
+        return False
+    if isinstance(routing.get("policy"), dict):
+        return True
+    try:
+        return int(routing.get("policy_revision") or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _cutover_policy_ledger_paths(root: Path) -> list[Path]:
+    """Every authorized billing ledger that holds a cutover policy document."""
+    _state_dir, bdir = _cutover_billing_root(root)
     if not bdir.is_dir():
-        return None
-    rows = []
+        return []
+    try:
+        real_bdir = bdir.resolve()
+    except OSError:
+        return []
+    found: dict[str, Path] = {}
     for path in bdir.glob("*.json"):
         try:
             real = path.resolve()
-            if real.is_relative_to(bdir) and real.is_file():
-                rows.append((real.stat().st_mtime, real))
-        except OSError:
+            if not real.is_relative_to(real_bdir) or not real.is_file():
+                continue
+            data = json.loads(real.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
             continue
-    if not rows:
-        return None
-    rows.sort()
-    return rows[-1][1]
+        if _cutover_ledger_has_policy(data):
+            found[str(real)] = real
+    return sorted(found.values())
+
+
+def _cutover_ledger_path(root: Path) -> Path | None:
+    """Resolve the canonical default cutover ledger without trusting mtime.
+
+    Resolution order: durable project reference, then legacy migration from
+    the unique policy-bearing ledger (or the CLI's canonical
+    ``cutover_session.json`` if several policies exist and it is present).
+    ``None`` when no chain exists yet.  Ambiguous legacy migrations raise a
+    structured error instead of silently picking a ledger.
+    """
+    from . import session_cutover as sc
+    ref = _cutover_load_project_ref(root)
+    if ref is not None:
+        return ref
+    candidates = _cutover_policy_ledger_paths(root)
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) > 1:
+        canonical = [p for p in candidates
+                     if p.name == "cutover_session.json"]
+        if len(canonical) == 1:
+            return canonical[0]
+        raise sc.CutoverError(
+            "ambiguous_ledger",
+            "multiple cutover policy ledgers exist; use --session to select "
+            "one explicitly",
+            reasons=["ambiguous_policy_ledger"],
+            details={"candidates": [p.name for p in candidates]})
+    return None
 
 
 def _cutover_open_ledger(root: Path, *, mutate: bool,
@@ -1148,12 +1270,12 @@ def _cutover_open_ledger(root: Path, *, mutate: bool,
     """Open the canonical ledger writer/read-only (or create it on first
     owner authorization).  Returns ``None`` when nothing exists and creation
     is not allowed."""
-    from . import billing, instance_paths
+    from . import billing
     path = _cutover_ledger_path(root)
     if path is None:
         if not create:
             return None
-        bdir = instance_paths.project_state_dir(root) / "billing"
+        _state_dir, bdir = _cutover_billing_root(root)
         ledger = billing.create_task_ledger(
             "cutover_session", budget_dir=bdir)
         return ledger
@@ -1903,6 +2025,8 @@ class RpcServer:
                             "expected_stage_revision"),
                         resume_stage=params.get("resume_stage"),
                         authority=authority)
+                if not session_id:
+                    _cutover_remember_project_ref(root, ledger, result)
             else:  # pragma: no cover - guarded by _CUTOVER_METHODS
                 return self._frame(req_id, method, error=f"unknown {method}")
         except sc.CutoverError as exc:

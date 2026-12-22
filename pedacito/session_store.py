@@ -2463,7 +2463,27 @@ class SessionStore(SQLiteStore):
             "policy_revision": int(ref.get("policy_revision") or 0),
             "source_revision": int(ref.get("source_revision") or 0),
         }
-        return self.update_session_metadata(sid, {"cutover_ref": safe})
+        # The validated ledger path is local state intended to be re-read
+        # (SEC-4: private-path redaction applies to user-facing surfaces, not
+        # this internal reference); other fields still go through redaction.
+        with self.write_transaction():
+            row = self._conn.execute(
+                "SELECT metadata_json FROM sessions WHERE session_id = ?",
+                (sid,)).fetchone()
+            if row is None:
+                return False
+            merged = self._loads(row["metadata_json"])
+            others = self._redact_data(
+                {k: v for k, v in merged.items() if k != "cutover_ref"})
+            clean_ref = self._redact_data(
+                {k: v for k, v in safe.items() if k != "ledger_path"})
+            clean_ref["ledger_path"] = safe["ledger_path"]
+            merged = {**others, "cutover_ref": clean_ref}
+            cur = self._conn.execute(
+                "UPDATE sessions SET metadata_json = ? WHERE session_id = ?",
+                (self._dumps(merged), sid),
+            )
+            return bool(cur.rowcount)
 
     def load_cutover_ref(self, session_id: str) -> dict[str, Any] | None:
         sid = str(session_id or "").strip()
