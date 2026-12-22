@@ -362,6 +362,17 @@ class Agent:
         if self.events is not None:
             self.events.emit(kind, **fields)
 
+    def _take_steering(self, **fields) -> list[str]:
+        """Drain mid-run steering notes at a model-call safe step and emit one
+        ``steer`` event per delivered note (carrying the note text so the
+        surface can publish it in the transcript)."""
+        from .. import steering as steering_mod
+        notes = steering_mod.drain(getattr(self.cfg, "_steer", None))
+        for note in notes:
+            self._emit("steer", chars=len(note), note=str(note)[:4000],
+                       **fields)
+        return notes
+
     # ------------------------------------------------- prompt provenance
     def _prompt_begin(self, root) -> None:
         """Start (or restart) this run's prompt capture.
@@ -904,6 +915,16 @@ class Agent:
                system: str | None = None, max_tokens: int | None = None,
                include_edit_format: bool = True,
                images: list[dict] | None = None) -> str:
+        # R03: steering queued during the final gather step or during an edit
+        # commit must reach the next model call, not be silently consumed by a
+        # non-model boundary. Append delivered notes to the task text so both
+        # rebuild and continue answer prompts carry them.
+        notes = self._take_steering(phase="answer")
+        if notes:
+            block = "\n\n".join(
+                f"[The USER says, mid-task: {note}  -- follow this over your "
+                "earlier plan.]" for note in notes)
+            task = f"{task or ''}\n\n{block}"
         rec = action_log_mod.recorder_for(self.cfg)
         pending = None
         if rec is not None:

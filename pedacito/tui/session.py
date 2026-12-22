@@ -2773,7 +2773,7 @@ class TuiSession(InputMixin, RenderMixin, CommandsMixin):
             except BaseException as exc:          # shown, never silently lost
                 holder["error"] = exc
             finally:
-                plane.end_atomic()
+                plane.finish_turn()
                 try:
                     if (run_cancel is not None
                             and self._worker_cancel_events.get(worker_tid)

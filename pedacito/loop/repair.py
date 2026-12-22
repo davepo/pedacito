@@ -2813,6 +2813,12 @@ def repair_from_findings(agent, task: str, reply: str, errors,
             agent.file = file
             agent.message = "check failed"
 
+    steer_notes = (agent._take_steering(phase="repair")
+                   if hasattr(agent, "_take_steering") else [])
+    if steer_notes:
+        task = (f"{task or ''}\n\n" + "\n\n".join(
+            f"[The USER says, mid-task: {note}  -- follow this over your "
+            "earlier plan.]" for note in steer_notes))
     files = [fileio.normalise_rel(f.file) for f in errors if f.file]
     src = agent._repair_source([_F(f) for f in dict.fromkeys(files)],
                               "") if files else ""

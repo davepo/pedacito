@@ -1512,7 +1512,7 @@ def spawn(kind: str, title: str, fn, *, echo=None,
         except KeyboardInterrupt:
             pass            # a Stop that arrived after the job body finished
         finally:
-            job.control.end_atomic()
+            job.control.finish_turn()
             job.telemetry = _uninterruptible(events_mod.end_run)
             # One canonical terminal outcome (W089): a nonzero Auto exit was
             # already stored on `job.terminal_status` by run_auto; here the
@@ -2584,6 +2584,27 @@ class _Feed:
         elif kind == "recovery":
             self.activity(f"recovery: {f.get('signal', '')}")
         elif kind == "steer":
+            note = str(f.get("note") or f.get("text") or "").strip()
+            if note and _owns_state(STATE, self.job):
+                # R03: steering accepted on the control plane used to be
+                # consumed without ever reaching the transcript. Publish the
+                # delivered note as a user/steer message (or mark the queued
+                # /api/steer entry delivered) so consumed != delivered is
+                # visible in the chat.
+                existing = None
+                with STATE.lock:
+                    for m in reversed(STATE.messages):
+                        if (m.get("role") == "user"
+                                and m.get("kind") == "steer"
+                                and str(m.get("text") or "").strip() == note[:4000]
+                                and not m.get("delivered")):
+                            existing = m["id"]
+                            break
+                if existing is not None:
+                    STATE.set_message(existing, delivered=True)
+                else:
+                    STATE.add_message("user", note[:4000], kind="steer",
+                                      delivered=True, job=self.job.id)
             self.activity("your note was delivered to the model")
         elif kind == "fold":
             self.activity("context folded to stay inside the window")

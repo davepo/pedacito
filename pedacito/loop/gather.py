@@ -2832,7 +2832,8 @@ def run_gather(agent, task: str, verbose: bool = True,
                 f"\n\n[The USER says, mid-task: {note}  -- follow this "
                 "over your earlier plan.]",
             )
-            agent._emit("steer", step=step, chars=len(note))
+            agent._emit("steer", step=step, chars=len(note),
+                        note=str(note)[:4000])
             if verbose:
                 print(f"  [steering delivered: {note[:70]}]", file=sys.stderr)
         model_calls += 1

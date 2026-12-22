@@ -4972,7 +4972,8 @@ class State:
 
     def steer(self, text: str) -> None:
         self.steer_queue.put(text.strip()[:500])
-        self.add_message("user", text.strip(), kind="steer")
+        self.add_message("user", text.strip(), kind="steer",
+                         delivered=False)
 
     def ensure_control(self):
         """Return (creating on first use) this session's WP-9316 control plane."""

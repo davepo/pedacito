@@ -4091,7 +4091,7 @@ class DaemonServer:
             if ws.background:
                 self._notify(ws, "failed", ws.error)
         finally:
-            plane.end_atomic()
+            plane.finish_turn()
             self._clear_run_grants(ws)
             ws.last_activity = time.time()
             self._persist_durable_session(ws)

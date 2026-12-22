@@ -3423,7 +3423,8 @@ class _Loop:
                 "content": (f"[The USER says, mid-task: {note}  -- follow "
                             "this over your earlier plan.]"),
             })
-            self.emit("steer", turn=self.result.turns, chars=len(note))
+            self.emit("steer", turn=self.result.turns, chars=len(note),
+                      note=str(note)[:4000])
 
     def _preflight_step(self, max_tokens: int) -> int:
         # WP-9624: opt-in occupancy diagnostics shared with the two_phase loop
