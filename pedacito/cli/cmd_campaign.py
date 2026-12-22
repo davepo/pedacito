@@ -733,7 +733,37 @@ def _campaign_resume_pending(runner, plan, event_cb) -> dict:
     return summary
 
 
+def _campaign_run_conflict(args, journal, exc) -> int:
+    """Surface a concurrent campaign run as an actionable 409 conflict."""
+    detail = str(getattr(exc, "detail", "") or exc)
+    holder = dict(getattr(exc, "holder", {}) or {})
+    payload = {
+        "ok": False,
+        "campaign_id": journal.campaign_id,
+        "status": 409,
+        "http_status": 409,
+        "code": "campaign_run_conflict",
+        "detail": detail,
+        "holder": holder,
+        "next": f"pdc campaign status {journal.campaign_id}",
+    }
+    print(f"campaign: {detail}", file=sys.stderr)
+    if _campaign_json_out(args):
+        _campaign_print_json(payload)
+    return 2
+
+
 def _campaign_execute(args, journal, *, resume: bool) -> int:
+    from ..campaign_journal import CampaignRunConflict, campaign_run_lease
+    root = _campaign_root(args)
+    try:
+        with campaign_run_lease(root, journal.campaign_id):
+            return _campaign_execute_locked(args, journal, resume=resume)
+    except CampaignRunConflict as exc:
+        return _campaign_run_conflict(args, journal, exc)
+
+
+def _campaign_execute_locked(args, journal, *, resume: bool) -> int:
     from ..campaign import (CampaignApprovalRequiredError, CampaignDAGError,
                             CampaignError, CampaignRunner,
                             build_agent_wp_executor, load_or_build_index)
@@ -1361,10 +1391,12 @@ def _campaign_cmd_rescue(args) -> int:
             return 2
         params.update(raw)
     for key in ("preview_id", "nonce", "consultation_id", "verify_command",
-                "max_cost_usd"):
+                "max_cost_usd", "model"):
         val = getattr(args, key, None)
         if val not in (None, ""):
             params[key] = val
+    if getattr(args, "run_local", False):
+        params["run_local"] = True
     action = str(getattr(args, "rescue_action", "") or "")
     try:
         out = cockpit.rescue_action(root, cfg, action, params)

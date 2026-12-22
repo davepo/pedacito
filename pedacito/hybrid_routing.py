@@ -2601,20 +2601,40 @@ class ScopedRescueSession:
         _op()
         model_name = str(model or "").strip()
         if not model_name:
-            raise RescueDenied(("local_model_required",))
+            detail = (
+                "local-retry requires a local model name (prerequisite: "
+                "provide `\"model\": \"<local-model>\"` in the --spec JSON or "
+                "pass `--model <local-model>`; for execution also supply a "
+                "local destination and `run_local: true` / `--run-local`)")
+            self._record("local_retry_denied",
+                         reasons=["local_model_required"],
+                         prerequisite="model")
+            raise RescueDenied(("local_model_required",), detail=detail)
         dest = None
         if destination is not None:
             dest = _coerce_destination(destination)
             if not dest.is_local_endpoint():
                 self._record("local_retry_denied",
-                             reasons=["local_destination_required"])
-                raise RescueDenied(("local_destination_required",))
+                             reasons=["local_destination_required"],
+                             prerequisite="local_destination")
+                raise RescueDenied(
+                    ("local_destination_required",),
+                    detail=("local-retry requires a loopback/local destination "
+                            "(prerequisite: provide `destination` with a "
+                            "127.0.0.1/localhost endpoint or configure a local "
+                            "profile)"))
         dest_dict = dest.to_dict() if dest is not None else None
         executed = False
         success: bool | None = None
         output = None
         reason = ""
         if runner is not None:
+            if dest is None:
+                raise RescueDenied(
+                    ("local_destination_required",),
+                    detail=("local-retry execution requires a local destination "
+                            "(prerequisite: provide `destination` in --spec or "
+                            "configure a local profile endpoint)"))
             executed = True
             try:
                 raw = runner(model_name, dest)
@@ -4239,13 +4259,25 @@ def rescue_workflow_action(cfg: Any, root: str | Path, action: str,
         return {"ok": True, "action": "decline", "outcome": out.to_dict()}
     if op_name in ("local-retry", "try-another-local"):
         runner = None
+        dest_param = params.get("destination")
+        if dest_param is None and params.get("run_local"):
+            endpoint = str(getattr(cfg, "base_url", "") or "").strip()
+            if endpoint:
+                dest_param = {
+                    "provider": "local",
+                    "endpoint": endpoint,
+                    "transport": "compatibility",
+                    "model": str(params.get("model")
+                                 or getattr(cfg, "model", "") or ""),
+                    "local": True,
+                }
         if params.get("run_local"):
             runner = rescue_local_model_runner(
                 root_path, cfg, max_tokens=int(
                     params.get("max_tokens") or 512))
         result = session.try_another_local(
             str(params.get("model") or ""),
-            destination=params.get("destination"),
+            destination=dest_param,
             runner=runner,
             preview=params.get("preview_id"))
         return {"ok": True, "action": "local-retry",

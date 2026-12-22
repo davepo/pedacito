@@ -61,6 +61,8 @@ __all__ = [
     "BudgetCheck",
     "CampaignJournal",
     "CampaignJournalError",
+    "CampaignRunConflict",
+    "campaign_run_lease",
     "HunkRevisionError",
     "RouteRejectedError",
     "StaleApprovalError",
@@ -116,6 +118,24 @@ _CI_FAILURE_BUCKETS = frozenset({"fail", "failing", "failed"})
 
 class CampaignJournalError(RuntimeError):
     """Base class for campaign-journal / self-hosting / post-WP failures."""
+
+
+class CampaignRunConflict(CampaignJournalError):
+    """Another live `campaign run`/`resume` owns the project campaign lease.
+
+    Carries HTTP-style ``status = 409`` semantics so CLI, TUI and GUI surfaces
+    can surface an actionable conflict instead of silently queueing behind the
+    other run's model lease.
+    """
+
+    status = 409
+    http_status = 409
+    code = "campaign_run_conflict"
+
+    def __init__(self, detail: str, *, holder: dict | None = None):
+        super().__init__(detail)
+        self.detail = str(detail)
+        self.holder = dict(holder or {})
 
 
 class SelfHostingGuardError(CampaignJournalError):
@@ -365,6 +385,149 @@ def _lock_release(fh) -> None:
         msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
     except OSError:
         pass
+
+
+def _run_lease_path(project_root: Path | str) -> Path:
+    """Per-project campaign execution lease (hidden so listings ignore it)."""
+    return _campaigns_dir(project_root) / ".run.lease"
+
+
+def _lease_try_lock(fh) -> bool:
+    """Try to take a non-blocking exclusive advisory lock on `fh`.
+
+    Returns ``True`` on success and ``False`` when another holder owns it.
+    """
+    try:
+        import fcntl  # type: ignore[import-not-found]
+    except ImportError:
+        fcntl = None
+    if fcntl is not None:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except OSError:
+            return False
+    try:
+        import msvcrt  # type: ignore[import-not-found]
+    except ImportError:
+        msvcrt = None
+    if msvcrt is not None:
+        try:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(),
+                           getattr(msvcrt, "LK_NBLCK", msvcrt.LK_LOCK), 1)
+            return True
+        except OSError:
+            return False
+    # Last-resort fallback: create an exclusive sibling marker. Released by
+    # the context manager below.
+    marker = Path(str(getattr(fh, "name", "")) + ".held")
+    try:
+        fd = os.open(str(marker), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError:
+        return False
+    except OSError:
+        return False
+    os.close(fd)
+    return True
+
+
+def _lease_unlock(fh) -> None:
+    try:
+        import fcntl  # type: ignore[import-not-found]
+    except ImportError:
+        fcntl = None
+    if fcntl is not None:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return
+    try:
+        import msvcrt  # type: ignore[import-not-found]
+    except ImportError:
+        msvcrt = None
+    if msvcrt is not None:
+        try:
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        return
+    try:
+        Path(str(getattr(fh, "name", "")) + ".held").unlink()
+    except OSError:
+        pass
+
+
+def _read_lease_holder(fh) -> dict:
+    try:
+        fh.seek(0)
+        raw = fh.read(4096).decode("utf-8", errors="replace").strip()
+        data = json.loads(raw) if raw else {}
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+@contextmanager
+def campaign_run_lease(project_root: Path | str, campaign_id: str):
+    """Exclusive cross-process lease for executing a campaign in `project_root`.
+
+    Serialises *whole campaign runs*: a concurrent run/resume fails fast with
+    :class:`CampaignRunConflict` (409 semantics) naming the active holder and
+    how to proceed, instead of silently waiting behind the other run's model
+    lease. Work-package mutex serialisation inside a run is unchanged.
+    """
+    cid = _safe_campaign_id(campaign_id)
+    path = _run_lease_path(project_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a+b")
+    try:
+        # Guarantee at least one byte for msvcrt and for readers.
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b"\0")
+            fh.flush()
+        if not _lease_try_lock(fh):
+            holder = _read_lease_holder(fh)
+            who = ""
+            if holder.get("pid"):
+                who = f" (campaign {holder.get('campaign_id') or '?'}, " \
+                      f"pid {holder.get('pid')})"
+            detail = (
+                "409 conflict: a campaign run is already active for this "
+                f"project{who}; wait for it to finish or stop it before "
+                "retrying, then re-run `pdc campaign resume`")
+            raise CampaignRunConflict(detail, holder=holder)
+        payload = {
+            "version": 1,
+            "pid": os.getpid(),
+            "campaign_id": cid,
+            "acquired_at": time.time(),
+        }
+        try:
+            fh.seek(0)
+            fh.truncate()
+            fh.write(json.dumps(payload).encode("utf-8"))
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        except OSError:
+            pass
+        try:
+            yield payload
+        finally:
+            _lease_unlock(fh)
+    finally:
+        try:
+            fh.close()
+        except OSError:
+            pass
 
 
 @contextmanager

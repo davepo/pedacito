@@ -201,6 +201,12 @@ class WorkPackage:
             return [str(p) for p in raw if str(p)]
 
         micro = data.get("micro_facts") or {}
+        raw_mutex = data.get("mutex_groups")
+        if raw_mutex in (None, ""):
+            raw_mutex = data.get("mutexes", data.get("mutex"))
+        if isinstance(raw_mutex, str):
+            raw_mutex = [p.strip() for p in raw_mutex.split(",") if p.strip()]
+        mutex_groups = [str(p) for p in (raw_mutex or []) if str(p)]
         return cls(
             wp_id=wp_id,
             title=str(data.get("title") or ""),
@@ -208,7 +214,7 @@ class WorkPackage:
             target_files=_list("target_files"),
             dependencies=_normalise_deps(data.get("dependencies")
                                          or data.get("deps")),
-            mutex_groups=_list("mutex_groups"),
+            mutex_groups=mutex_groups,
             profile_tier=str(data.get("profile_tier") or "worker_fast"),
             thinking_level=str(data.get("thinking_level") or ""),
             test_command=str(data.get("test_command") or ""),
@@ -1178,6 +1184,7 @@ _SPEC_WP_ID_RE = re.compile(
     r"[A-Za-z0-9_.-]*)\s*[:\-\u2013\u2014]\s*(.+)$")
 _SPEC_KEY_RE = re.compile(
     r"^\s*(files?|targets?|target_files?|deps?|depends(?:\s*on)?|dependencies"
+    r"|mutex(?:_?groups?|es)?"
     r"|tier|profile(?:\s*tier)?|thinking(?:_level)?|tests?|test_command|verify)"
     r"\s*[:=]\s*(.*)$",
     re.IGNORECASE)
@@ -1239,6 +1246,9 @@ def _spec_apply_key(wp: dict[str, Any], key: str, value: str) -> None:
     elif low.startswith("dep"):
         wp.setdefault("dependencies", []).extend(
             _normalise_deps(_spec_split_list(value)))
+    elif low.startswith("mutex"):
+        wp.setdefault("mutex_groups", []).extend(
+            p for p in re.split(r"[,\s]+", str(value or "").strip()) if p)
     elif low == "tier" or low.startswith("profile"):
         wp["profile_tier"] = " ".join(value.split())
     elif low.startswith("thinking"):
@@ -1269,8 +1279,9 @@ def parse_spec(spec_text: str) -> tuple[str, list[dict[str, Any]]]:
     Accepts an optional ``# goal`` heading, then ``## WP-N: Title`` headings
     (or ``- [ ] task`` items). Under each work-package heading, recognised
     metadata directives (``files:`` / ``deps:`` / ``depends on:`` /
-    ``tier:`` / ``profile:`` / ``tests:`` / ``test:`` / ``verify:``) are
-    parsed into their fields, and every remaining body line (paragraphs,
+    ``mutex:`` / ``mutexes:`` / ``tier:`` / ``profile:`` / ``tests:`` /
+    ``test:`` / ``verify:``) are parsed into their fields, and every
+    remaining body line (paragraphs,
     bullet requirements, acceptance criteria) is accumulated into the
     package's ``description``.
     """

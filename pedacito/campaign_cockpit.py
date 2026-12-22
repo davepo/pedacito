@@ -1114,6 +1114,25 @@ def run_campaign(root: Path | str, campaign_id: Any, *, cfg: Any = None,
     non-applied package runs in dependency order through the injected (or
     real) ``wp_executor``. Returns the same summary shape the CLI reports.
     """
+    from .campaign_journal import (CampaignJournalError, CampaignRunConflict,
+                                   campaign_run_lease)
+    try:
+        with campaign_run_lease(root, str(campaign_id or "")):
+            return _run_campaign_locked(
+                root, campaign_id, cfg=cfg, channels=channels,
+                wp_executor=wp_executor,
+                allow_unsafe_self_edit=allow_unsafe_self_edit)
+    except CampaignRunConflict as exc:
+        raise CockpitError(409, str(getattr(exc, "detail", "") or exc)) from exc
+    except CampaignJournalError as exc:
+        text = str(exc)
+        status = 404 if text.startswith("no campaign journal") else 400
+        raise CockpitError(status, text) from exc
+
+
+def _run_campaign_locked(root: Path | str, campaign_id: Any, *, cfg: Any = None,
+                         channels: Any = None, wp_executor: Any = None,
+                         allow_unsafe_self_edit: bool = False) -> dict[str, Any]:
     from .campaign import (CampaignError, CampaignRunner,
                            build_agent_wp_executor, load_or_build_index,
                            topological_order)
@@ -1590,5 +1609,9 @@ def rescue_action(root: Path | str, cfg: Any, action: str,
         raise CockpitError(409, "stale advice/resources: " + ", ".join(
             exc.reasons or (type(exc).__name__,))) from exc
     except rescue.RescueError as exc:
-        raise CockpitError(403, "scoped rescue refused: " + ", ".join(
-            exc.reasons or (str(exc),))) from exc
+        msg = "scoped rescue refused: " + ", ".join(
+            exc.reasons or (str(exc),))
+        detail = str(getattr(exc, "detail", "") or "").strip()
+        if detail:
+            msg = f"{msg} ({detail})"
+        raise CockpitError(403, msg) from exc
