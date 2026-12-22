@@ -1976,6 +1976,10 @@ def _reset_task_evidence(cfg) -> None:
         cfg._task_external_effects = []
     except Exception:
         pass
+    try:
+        cfg._task_append_receipts = []
+    except Exception:
+        pass
 
 
 def _is_external_target(root: Path, rel: str) -> bool:
@@ -2578,6 +2582,7 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
             cfg._backup_dir = backup_dir
         gather_mut = []
         cfg._task_mutations = []
+        cfg._task_append_receipts = []
     if apply and not review and gather_mut:
         # Deterministic recovery for generated test files before the answer
         # phase: a one-line literal-escaped blob or a missing sibling import

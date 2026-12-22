@@ -80,6 +80,86 @@ def _note_mutation(cfg, *rels: str) -> None:
             seen.append(rel)
 
 
+def _normalised_append_content(content: str) -> str:
+    text = str(content or "").replace("\r\n", "\n").replace("\r", "\n")
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return text
+
+
+def _trimmed_content_lines(content: str) -> list[str]:
+    lines = edits_mod._content_lines(content)
+    while lines and not lines[0].strip():
+        lines = lines[1:]
+    while lines and not lines[-1].strip():
+        lines = lines[:-1]
+    return lines
+
+
+def _append_receipt_key(rel: str, content: str) -> tuple[str, str]:
+    norm = _normalised_append_content(content)
+    return (fileio.path_key(rel),
+            hashlib.sha256(norm.encode("utf-8")).hexdigest())
+
+
+def _append_receipts(cfg) -> list:
+    receipts = getattr(cfg, "_task_append_receipts", None)
+    if receipts is None:
+        receipts = []
+        try:
+            cfg._task_append_receipts = receipts
+        except Exception:
+            return []
+    return receipts
+
+
+def _note_append_applied(cfg, rel: str, content: str) -> None:
+    """Record one successful task-scoped append for replay suppression."""
+    if cfg is None or not rel:
+        return
+    key = _append_receipt_key(rel, content)
+    receipts = _append_receipts(cfg)
+    if key not in receipts:
+        receipts.append(key)
+
+
+def _content_present_anywhere(text: str, content: str) -> bool:
+    want = _trimmed_content_lines(content)
+    if not want:
+        return False
+    hay = edits_mod._content_lines(text)
+    for i in range(len(hay) - len(want) + 1):
+        if hay[i:i + len(want)] == want:
+            return True
+    return False
+
+
+def _append_is_replay(cfg, rel: str, original: str, new_text: str) -> bool:
+    """True when this append operation already landed and must not be replayed.
+
+    Covers both a repeated operation in the same task (tracked receipt while
+    its content is still in the file) and the same content already sitting at
+    the file tail (e.g. a retry after the task ledger was reset). Distinct
+    append content never matches either check and is still appended.
+    """
+    if edits_mod.duplicate_tail_refusal(rel, original, new_text) is not None:
+        return True
+    if cfg is None:
+        return False
+    key = _append_receipt_key(rel, new_text)
+    if key in _append_receipts(cfg) \
+            and _content_present_anywhere(original, new_text):
+        return True
+    return False
+
+
+def _append_replay_message(rel: str, original: str) -> str:
+    n = len((original or "").splitlines())
+    return (f"ALREADY APPENDED to {rel}: this exact content is already present "
+            f"in the file (now {n} lines total); skipped the duplicate append.\n"
+            "[No change was made -- the same append already landed this task.]")
+
+
 def _note_refusal(cfg, *rels: str) -> None:
     """Record that a gather-phase mutation of `rels` was refused by a
     protected-path, sensitive-path or policy guard. The task loop reads the
@@ -451,6 +531,21 @@ def tool_write_chunked(index, cfg, file: str, content: str,
                 f"{max_chars:,}-char file limit (max_write_chars). Split the "
                 "file into smaller files or raise max_write_chars; do not "
                 "minify the code.")
+    rel_for_receipt = None
+    if append and not _is_external_write_candidate(file):
+        try:
+            rel_for_receipt = _root_rel(index, file)
+            if rel_for_receipt:
+                root = Path(index.root).resolve()
+                p = (root / rel_for_receipt).resolve()
+                p.relative_to(root)
+                if p.is_file():
+                    original, _sty = fileio.read(p, errors="strict")
+                    full = _normalised_append_content(content)
+                    if _append_is_replay(cfg, rel_for_receipt, original, full):
+                        return _append_replay_message(rel_for_receipt, original)
+        except Exception:
+            pass
     # Reserve a little room for the existing file when appending.
     chunks = chunk_write_content(content, budget, max_chars)
     if len(chunks) <= 1:
@@ -467,6 +562,9 @@ def tool_write_chunked(index, cfg, file: str, content: str,
                     f"landed before the failure. Fix the error, then continue "
                     f"with `append` -- do not re-write the whole file.]")
         done += 1
+    if append and rel_for_receipt:
+        _note_append_applied(cfg, rel_for_receipt,
+                             _normalised_append_content(content))
     return (note + f"\n[Chunked {verb}: applied {len(chunks)} chunks of at "
                    f"most {budget} line(s)/{max_chars:,} chars each. Never "
                    "minify code to fit a budget.]")
@@ -922,6 +1020,9 @@ def tool_write(index, cfg, file: str, content: str,
     new_text = content.replace("\r\n", "\n").replace("\r", "\n")
     if not new_text.endswith("\n"):
         new_text += "\n"
+    if append and existed and not chunked \
+            and _append_is_replay(cfg, rel, original or "", new_text):
+        return _append_replay_message(rel, original or "")
     if append and existed:
         base = original or ""
         if base and not base.endswith("\n"):
@@ -984,6 +1085,8 @@ def tool_write(index, cfg, file: str, content: str,
         print(f"  [write] index refresh failed for {rel}: {e}", file=sys.stderr)
 
     _note_mutation(cfg, rel)
+    if append and not chunked:
+        _note_append_applied(cfg, rel, new_text)
 
     n = len(text.splitlines())
     syntax = _syntax_note(path, text)

@@ -2575,7 +2575,8 @@ def _build_child_cfg(
         child._root = str(root)
     for scratch in (
         "_backup_dir", "_task_reads", "_task_allowlist", "_task_mutations",
-        "_task_preexisting", "_agent", "_steer", "_conversation_context",
+        "_task_append_receipts", "_task_preexisting", "_agent", "_steer",
+        "_conversation_context",
         "_prior_turn_failure", "_role_clients", "_scout_clients",
         "_specialist_clients",
     ):

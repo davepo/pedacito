@@ -1628,6 +1628,7 @@ class CommandsMixin:
             cfg = self.cfg
             bind_agent_attempt(agent, cfg)
             cfg._task_mutations = []
+            cfg._task_append_receipts = []
             run_id = f"ask_{user_turn_id or uuid.uuid4().hex}"
             label = f"Ask: {question[:200]}"
             pre = checkpoints_mod.acquire_pre_run_checkpoint(
