@@ -353,3 +353,98 @@ def test_cli_run_and_main():
          "test_todo.py"], cwd=todo_root, capture_output=True, text=True,
         encoding="utf-8", timeout=30)
     assert todo_test.returncode == 0, todo_test.stdout + todo_test.stderr
+
+
+def test_docstring_stub_todo_scaffold_falls_back_to_working_cli(tmp_path):
+    """FUNC-1 residual on C10: a model that returns no edit blocks for a
+    docstring-only todo.py/test_todo.py must not leave an unusable scaffold.
+    The scaffold writes a real CLI/test, add/list/done work across processes
+    with persisted todo.json, and an edit that leaves only a docstring stub is
+    rejected instead of counted as finished."""
+    import json
+    import subprocess
+    import sys
+
+    root = tmp_path / "todo"
+    root.mkdir()
+    _write(root, "todo.py",
+           '"""todo.py -- Main CLI script with add, list, and done commands, '
+           'importing persistence from the separate JSON module."""\n')
+    _write(root, "test_todo.py",
+           '"""test_todo.py -- Pytest test file covering all three commands '
+           'and JSON persistence."""\n')
+    spec_text = (
+        "Create a brand-new Python CLI project: a todo.py script with add, "
+        "list and done commands and JSON persistence in todo.json, plus "
+        "test_todo.py pytest tests covering all three commands.")
+    plan = scaffold.Plan(
+        "todo", "a todo cli",
+        [scaffold.PlannedFile("todo.py", "Main CLI script"),
+         scaffold.PlannedFile("test_todo.py", "pytest tests")],
+        spec=scaffold.Spec(spec_text))
+    assert not scaffold._stub_is_implemented(
+        "todo.py", "Main CLI script", (root / "todo.py").read_text())
+
+    class _NoEditClient:
+        def chat(self, messages, **kw):
+            return ""
+
+        def chat_json(self, messages, schema, max_tokens=0, **kw):
+            return {"files": []}
+
+    cfg = config.load(require_hardware=False)
+    cfg.backup = False
+    cfg.log_sessions = False
+    idx = scaffold.skeleton_index(root, plan, cfg)
+    summary = scaffold.build_project(
+        _NoEditClient(), cfg, idx, plan, verbose=False, skip_complete=True)
+    assert summary["failed"] == []
+    assert {"todo.py", "test_todo.py"} <= set(summary["done"])
+    assert (root / "todo.py").stat().st_size > 1000
+
+    def cli(*argv):
+        return subprocess.run(
+            [sys.executable, "todo.py", *argv], cwd=root,
+            capture_output=True, text=True, encoding="utf-8", timeout=20)
+
+    added = cli("add", "buy milk")
+    assert added.returncode == 0, added.stderr
+    assert "buy milk" in added.stdout
+    listed = cli("list")
+    assert listed.returncode == 0, listed.stderr
+    assert "buy milk" in listed.stdout
+    done = cli("done", "1")
+    assert done.returncode == 0, done.stderr
+    assert "buy milk" in done.stdout
+    data = json.loads((root / "todo.json").read_text(encoding="utf-8"))
+    assert data and data[0]["title"] == "buy milk" and data[0]["done"] is True
+
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-c", "/dev/null",
+         "test_todo.py"], cwd=root, capture_output=True, text=True,
+        encoding="utf-8", timeout=30)
+    assert run.returncode == 0, run.stdout + run.stderr
+
+    # A block that replaces a stub with another docstring-only stub is not a
+    # finished file: reject it rather than counting the target as built.
+    other_root = tmp_path / "other"
+    other_root.mkdir()
+    _write(other_root, "helper.py", '"""helper.py -- helper"""\n')
+    other_plan = scaffold.Plan(
+        "helper", "a helper",
+        [scaffold.PlannedFile("helper.py", "helper module")],
+        spec=scaffold.Spec("a small helper module"))
+    other_idx = scaffold.skeleton_index(other_root, other_plan, cfg)
+
+    class _DocstringEditClient:
+        def chat(self, messages, **kw):
+            return ("--- FILE: helper.py\n<<<<<<< SEARCH\n"
+                    '"""helper.py -- helper"""\n=======\n'
+                    '"""helper.py -- still only a docstring"""\n'
+                    ">>>>>>> REPLACE\n")
+
+    results, _reply = scaffold.build_pass(
+        _DocstringEditClient(), cfg, other_idx, other_plan,
+        other_plan.files[0], [], verbose=False)
+    assert results and all(not r.ok for r in results)
+    assert "incomplete stub" in results[0].message
