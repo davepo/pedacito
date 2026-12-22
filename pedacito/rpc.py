@@ -605,7 +605,9 @@ def describe() -> dict:
                 "req_id": "string", "turn_id": "int|null",
                 "category": "string", "key": "string",
                 "decision_vocabulary": list(_DECISIONS),
-                "timeout_seconds": "float"},
+                "timeout_seconds": "float",
+                "deadline": "unix epoch seconds",
+                "expires_at": "unix epoch seconds"},
         },
         "events": {"flag": "--events on|off (default on)",
                    "per_request": "params.events = false disables the "
@@ -1504,6 +1506,9 @@ class RpcServer:
         # stdin thread fills it from permission_reply
         self._perm: dict[str, dict] = {}
         self._perm_seq = 0
+        # R15-F3: deadline/timeout supervision for headless JSONL/ACP clients.
+        self._perm_timed_out: dict[str, dict] = {}
+        self._perm_timeouts: list[dict] = []
         self._allowed: set = set()          # (category, key) -> session-allowed
         # WP-9009: run-scoped grants (`allow_run`) live apart from session-scoped
         # ones so a new run clears only the run grants, never `allow_session`.
@@ -1939,6 +1944,8 @@ class RpcServer:
             # WP-9009: a new run clears only the run-scoped `allow_run` grants;
             # `allow_session`/`allow_always` grants survive across turns.
             self._run_allowed = set()
+            self._perm_timed_out = {}
+            self._perm_timeouts = []
         # A previous cancel sets the shared client's own `_cancel` flag;
         # clear it so a warm server does not abort the next ask before its
         # transport starts (R9-2-13 / R9-3-11).
@@ -1998,6 +2005,15 @@ class RpcServer:
             res = self._run(task, apply=apply_, refine=refine, plan=plan)
             cancelled = self._cancel.is_set()
             payload = self._summary(res)
+            with self._mu:
+                timeouts = list(self._perm_timeouts)
+            if timeouts:
+                last_timeout = timeouts[-1]
+                payload.setdefault("permission_timeout", last_timeout)
+                if not payload.get("error"):
+                    payload["error"] = str(
+                        last_timeout.get("message")
+                        or "permission request timed out")
             meta = budget.meta()
             payload = _attach_rpc_budget(payload, meta)
             if meta:
@@ -2196,7 +2212,24 @@ class RpcServer:
             and 1 <= int(p) <= 65535
         )
         with self._mu:
+            cached_timeout = self._perm_timed_out.get(key)
             granted = self._allowed | self._run_allowed
+            if cached_timeout is not None:
+                deadline_cached = float(cached_timeout.get("deadline") or 0.0)
+                self.out.emit({
+                    "kind": "permission_decision",
+                    "id": self._id_for(None),
+                    "req_id": self._tag_for(None),
+                    "request_id": str(
+                        cached_timeout.get("request_id") or ""),
+                    "category": category, "key": key,
+                    "decision": "deny", "reason": "timeout",
+                    "timed_out": True, "reused": True,
+                    "deadline": deadline_cached,
+                    "expires_at": deadline_cached,
+                    "timeout_seconds": self._perm_timeout,
+                })
+                return False, security.DENIED_MESSAGE
             if category == security.CAT_EXTERNAL_WRITE:
                 check_target = target_path or key
                 if not self._taint_quarantined("external_write", check_target):
@@ -2228,6 +2261,7 @@ class RpcServer:
             ev = threading.Event()
             self._perm[rid] = {"event": ev, "decision": "", "info": info}
         req_id = self._tag_for(None)
+        wall_deadline = time.time() + max(0.0, float(self._perm_timeout))
         self.out.emit({
             "kind": "permission_request",
             "id": self._id_for(None),
@@ -2246,16 +2280,64 @@ class RpcServer:
             "service_cli": service_cli,
             "decision_vocabulary": list(_DECISIONS),
             "timeout_seconds": self._perm_timeout,
+            "deadline": wall_deadline,
+            "expires_at": wall_deadline,
         })
         deadline = time.monotonic() + self._perm_timeout
+        timed_out = False
         # 0.5s beats keep the wait interruptible by cancel, same rhythm as
         # the GUI's broker.
         while not ev.wait(0.5):
-            if time.monotonic() > deadline or self._cancel.is_set():
+            if self._cancel.is_set():
+                break
+            if time.monotonic() > deadline:
+                timed_out = True
                 break
         with self._mu:
             slot = self._perm.pop(rid, None)
         decision = (slot or {}).get("decision") or ""
+        if not decision and not self._cancel.is_set():
+            timed_out = True
+        timeout_message = (
+            "[PERMISSION TIMEOUT: no decision for "
+            f"`{info.get('action_summary') or info.get('detail') or category}` "
+            f"(request {rid}) timed out before the deadline ({wall_deadline:.3f}, "
+            f"{self._perm_timeout:.0f}s). The action was NOT allowed. Approve "
+            "pending permissions before their deadline; do not retry this "
+            "action.]") if timed_out else ""
+        if timed_out:
+            record = {
+                "request_id": rid, "category": category, "key": key,
+                "decision": "deny", "reason": "timeout",
+                "deadline": wall_deadline, "expires_at": wall_deadline,
+                "timeout_seconds": float(self._perm_timeout),
+                "action_summary": str(info.get("action_summary") or ""),
+                "message": timeout_message,
+            }
+            with self._mu:
+                self._perm_timed_out[key] = record
+                self._perm_timeouts.append(record)
+            self.out.emit({
+                "kind": "permission_decision",
+                "id": self._id_for(None),
+                "req_id": req_id,
+                "request_id": rid, "category": category, "key": key,
+                "decision": "deny", "reason": "timeout",
+                "timed_out": True,
+                "deadline": wall_deadline, "expires_at": wall_deadline,
+                "timeout_seconds": float(self._perm_timeout),
+                "action_summary": str(info.get("action_summary") or ""),
+            })
+        elif decision:
+            self.out.emit({
+                "kind": "permission_decision",
+                "id": self._id_for(None),
+                "req_id": req_id,
+                "request_id": rid, "category": category, "key": key,
+                "decision": decision, "reason": "user",
+                "deadline": wall_deadline, "expires_at": wall_deadline,
+                "timeout_seconds": float(self._perm_timeout),
+            })
         if decision == "allow_once":
             if category == security.CAT_LOCAL_SERVICE:
                 self._record_local_service_ports(service_ports)

@@ -1016,8 +1016,13 @@ def tool_write(index, cfg, file: str, content: str,
         _note_refusal(cfg, rel)
         return f"ERROR: {sensitive_error}"
     err = _protected_error(cfg, rel, verb) \
-        or _task_allowlist_error(index, cfg, rel, verb)
+        or _task_allowlist_error(index, cfg, rel, verb) \
+        or security.unexpected_creation_refusal(
+            cfg, root, rel, verb=verb, exists=path.is_file())
     if err:
+        if ("unexpected creation" in err.lower()
+                or "target substitution" in err.lower()):
+            _note_refusal(cfg, rel)
         return err
 
     existed = path.is_file()

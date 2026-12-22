@@ -661,6 +661,11 @@ class WorkspaceSession:
     project_root: Path | None = None
     worktree_branch: str = ""
     error: str = ""
+    # R15-F3: permission timeout/decision supervision surfaced to headless
+    # clients (metadata) instead of disappearing into a silent retry loop.
+    last_permission_decision: dict = field(default_factory=dict)
+    permission_timeout_count: int = 0
+    permission_request_deadline: float = 0.0
     workers: list[threading.Thread] = field(default_factory=list, repr=False)
     # --- WP-4202A additive supervision fields ------------------------------
     task: str = ""
@@ -807,8 +812,34 @@ class WorkspaceSession:
                 out[key] = pending.get(key)
             out["pending_approval_count"] = len(
                 pending.get("pending_approvals") or [])
+            pending_perms = list(out.get("pending_permissions") or [])
+            deadlines = []
+            for item in pending_perms:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    d = float(item.get("deadline")
+                              or item.get("expires_at") or 0.0)
+                except (TypeError, ValueError):
+                    d = 0.0
+                if d > 0.0:
+                    deadlines.append(d)
+            if deadlines:
+                out["pending_permission_deadline"] = min(deadlines)
+                out["pending_permission_expires_at"] = min(deadlines)
+            else:
+                out["pending_permission_deadline"] = 0.0
+                out["pending_permission_expires_at"] = 0.0
         except Exception:
             pass
+        out["permission_timeout_s"] = float(
+            getattr(cfg, "permission_relay_timeout_s", 120.0) or 120.0)
+        out["last_permission_decision"] = dict(
+            getattr(self, "last_permission_decision", None) or {})
+        out["permission_timeout_count"] = int(
+            getattr(self, "permission_timeout_count", 0) or 0)
+        out["permission_request_deadline"] = float(
+            getattr(self, "permission_request_deadline", 0.0) or 0.0)
         return out
 
     def _relay_channel_names(self) -> list[str]:
@@ -3289,9 +3320,16 @@ class DaemonServer:
             else:
                 self._spawn_prompt(ws, task, apply_)
             state = ws.state
-        return 202, {"ok": True, "session_id": ws.session_id,
-                     "state": state, "mode": mode_name,
-                     "apply": bool(apply_), "review": bool(review_)}
+        return 202, {
+            "ok": True, "session_id": ws.session_id,
+            "state": state, "mode": mode_name,
+            "apply": bool(apply_), "review": bool(review_),
+            "permission_timeout_s": float(getattr(
+                ws.ctx.cfg, "permission_relay_timeout_s", 120.0) or 120.0),
+            "permissions_endpoint": (
+                f"/v1/sessions/{ws.session_id}/permission"),
+            "events_endpoint": f"/v1/sessions/{ws.session_id}/events",
+        }
 
     def _spawn_prompt(self, ws: WorkspaceSession, task: str,
                       apply_: bool, pinned: list[str] | None = None,
@@ -3309,6 +3347,9 @@ class DaemonServer:
                        "max_steps": int(getattr(ws.ctx.cfg, "max_steps", 0)
                                          or 0)}
         ws.error = ""
+        ws.last_permission_decision = {}
+        ws.permission_timeout_count = 0
+        ws.permission_request_deadline = 0.0
         ws.state = "running"
         ws.last_activity = time.time()
         ws.persist_snapshot = True
@@ -3439,6 +3480,29 @@ class DaemonServer:
         if ws is None:
             return
         if kind == "permission_decision":
+            ws.last_permission_decision = dict(payload or {})
+            reason = str(payload.get("reason") or "").strip().lower()
+            decision = str(payload.get("decision") or "").strip().lower()
+            if reason == "timeout" and not payload.get("reused"):
+                ws.permission_timeout_count = int(
+                    getattr(ws, "permission_timeout_count", 0) or 0) + 1
+                try:
+                    deadline = float(
+                        payload.get("deadline")
+                        or payload.get("expires_at") or 0.0)
+                except (TypeError, ValueError):
+                    deadline = 0.0
+                rid = str(payload.get("request_id") or "")
+                detail = str(payload.get("action_summary") or "")
+                msg = (
+                    "permission timeout: request "
+                    + (f"{rid} " if rid else "")
+                    + "timed out before the deadline "
+                    + (f"({deadline:.3f}s)" if deadline > 0 else "(unknown)")
+                    + " without a decision; the action was denied"
+                    + (f" ({detail})" if detail else ""))
+                if not str(getattr(ws, "error", "") or "").strip():
+                    ws.error = msg
             if ws.state == "waiting_permission":
                 # A live worker continues running after its decision; a
                 # recovered (worker-less) parked session returns to a settled
@@ -3447,8 +3511,6 @@ class DaemonServer:
                 if workers is None or workers:
                     ws.state = "running"
                 else:
-                    decision = str(
-                        payload.get("decision") or "").strip().lower()
                     if decision in ("deny", "denied"):
                         ws.state = "cancelled" if ws.background else "idle"
                     else:
@@ -3465,6 +3527,12 @@ class DaemonServer:
         if kind == "permission_request":
             if ws.state == "running":
                 ws.state = "waiting_permission"
+            try:
+                ws.permission_request_deadline = float(
+                    payload.get("deadline")
+                    or payload.get("expires_at") or 0.0)
+            except (TypeError, ValueError):
+                pass
             self._notify(ws, "permission",
                          str(payload.get("action_summary")
                              or "Permission requested"))
@@ -3779,7 +3847,14 @@ class DaemonServer:
                 # prompt them again -- the pre-WP-4202A contract tests rely on
                 # that. W041: a successful completion clears any stale pause
                 # error (e.g. after an in-place rate-limit resume).
-                ws.error = ""
+                if int(getattr(ws, "permission_timeout_count", 0) or 0) > 0:
+                    if not str(getattr(ws, "error", "") or "").strip():
+                        ws.error = (
+                            "permission timeout: a pending permission request "
+                            "expired before its deadline; the action was "
+                            "denied")
+                else:
+                    ws.error = ""
                 ws.state = "done" if ws.background else "idle"
                 ws.progress = {"phase": "done", "step": 1, "max_steps": 1}
                 if bus is not None:

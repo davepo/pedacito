@@ -1641,8 +1641,12 @@ def _stage_review_or_dry_run_mutation(agent, action: str,
         return f"ERROR: {sensitive_error}"
     err = (_write_mod._protected_error(agent.cfg, rel, action)
            or _write_mod._task_allowlist_error(
-               agent.index, agent.cfg, rel, action))
+               agent.index, agent.cfg, rel, action)
+           or security.unexpected_creation_refusal(
+               agent.cfg, root, rel, verb=action, exists=path.is_file()))
     if err:
+        if "unexpected creation" in err.lower() or "target substitution" in err.lower():
+            _write_mod._note_refusal(agent.cfg, rel)
         return err
 
     task_text = str(getattr(agent.cfg, "_task_text", "") or "")
@@ -2381,6 +2385,10 @@ def run_gather(agent, task: str, verbose: bool = True,
     # files the task title names. Reset per task, like _backup_dir above.
     agent.cfg._task_reads = spans
     agent.cfg._task_allowlist = agent._task_file_targets(agent._targets_text)
+    try:
+        agent.cfg._unexpected_creation_allowed = set()
+    except (AttributeError, TypeError):
+        pass
     # WP-8103: hard-deny paths ("do not modify game.js") are computed once per
     # task and exclude those files from the write allowlist, so a gather write
     # or an answer edit to a forbidden file is refused, not merely ungated.

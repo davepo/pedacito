@@ -991,7 +991,8 @@ class AcpServer:
             meta["error"] = error
         summary = {k: result.get(k) for k in
                    ("applied", "changed", "blockers", "cost", "steps",
-                    "tests_ok", "session") if k in result}
+                    "tests_ok", "session", "permission_timeout")
+                   if k in result}
         if summary:
             meta["pedacito"] = summary
         if meta:
@@ -1287,6 +1288,9 @@ class AcpServer:
                 "riskLevel": frame.get("risk_level") or "medium",
                 "reason": frame.get("reason") or "",
                 "timeoutSeconds": frame.get("timeout_seconds"),
+                "deadline": frame.get("deadline"),
+                "expires_at": frame.get("expires_at"),
+                "decisionVocabulary": frame.get("decision_vocabulary"),
             },
         }
         self._write({"jsonrpc": JSONRPC, "id": req_id,

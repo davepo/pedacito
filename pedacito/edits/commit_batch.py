@@ -378,6 +378,24 @@ def apply_edits(root: Path, edits: list[Edit], backup: bool = True,
             results.append(Result(False, old, denial))
             del by_file[new]
 
+    # ---- unexpected target substitution / creation authorization (R15-F2) --
+    # Creating new files is normally allowed, but a new path that substitutes
+    # an existing intended file (e.g. `project/conventions/greet.py` while
+    # `greet.py` is the task target) must not silently persist under a broad
+    # write grant: it needs explicit authorization for the exact target.
+    rename_dests = set(renames.values())
+    for rel in list(by_file):
+        if rel in rename_dests:
+            continue
+        path = resolve_inside(root_resolved, rel)
+        if path is None:
+            continue
+        refusal = security.unexpected_creation_refusal(
+            cfg, root_resolved, rel, verb="edit", exists=path.is_file())
+        if refusal:
+            results.append(Result(False, rel, refusal))
+            del by_file[rel]
+
     results_before = len(results)   # rollback truncates Results back to here
     undo: list = []                 # (rel, restore-fn) for EVERY mutation below
 

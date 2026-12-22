@@ -265,6 +265,8 @@ class PermissionRequest:
     detail: str
     decision_vocabulary: tuple[str, ...]
     timeout_seconds: float
+    deadline: float = 0.0
+    expires_at: float = 0.0
     payload: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
@@ -275,6 +277,15 @@ class PermissionRequest:
             timeout = float(frame.get("timeout_seconds") or 120.0)
         except (TypeError, ValueError):
             timeout = 120.0
+        try:
+            deadline = float(frame.get("deadline")
+                             or frame.get("expires_at") or 0.0)
+        except (TypeError, ValueError):
+            deadline = 0.0
+        try:
+            expires_at = float(frame.get("expires_at") or deadline or 0.0)
+        except (TypeError, ValueError):
+            expires_at = deadline
         return cls(
             request_id=str(frame.get("request_id") or ""),
             req_id=str(frame.get("req_id") or ""),
@@ -283,5 +294,7 @@ class PermissionRequest:
             detail=str(frame.get("detail") or ""),
             decision_vocabulary=tuple(str(item) for item in vocabulary),
             timeout_seconds=timeout,
+            deadline=deadline,
+            expires_at=expires_at,
             payload=dict(frame),
         )

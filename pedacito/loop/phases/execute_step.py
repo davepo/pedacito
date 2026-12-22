@@ -1990,6 +1990,10 @@ def _reset_task_evidence(cfg) -> None:
         cfg._task_append_receipts = []
     except Exception:
         pass
+    try:
+        cfg._unexpected_creation_allowed = set()
+    except Exception:
+        pass
 
 
 def _is_external_target(root: Path, rel: str) -> bool:

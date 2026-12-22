@@ -3476,6 +3476,7 @@ class _Loop:
         cfg = self.cfg
         try:
             cfg._task_text = self.task
+            cfg._unexpected_creation_allowed = set()
         except Exception:
             pass
         # N0-C3: turn-boundary git_head + Index.stale() check when Index is reused

@@ -129,6 +129,7 @@ __all__ = [
     "redact_messages",
     "redact_secrets_in_text",
     "request_permission",
+    "unexpected_creation_refusal",
     "resolve_checked",
     "resolve_external_read_path",
     "resolve_external_write_path",
@@ -882,6 +883,159 @@ def permission_denial_for(
         return ""
     return str(entry.get("message") or DENIED_MESSAGE)
 
+# ---------------------------------------------------------------------------
+# Unexpected-target-substitution / unexpected-creation authorization
+# ---------------------------------------------------------------------------
+# A small local model can copy a path-like token from memory/instructions and
+# write a NEW nested file whose basename is an existing intended file (R15-F2:
+# `project/conventions/greet.py` while `greet.py` stayed untouched). Creating
+# new files is normally allowed; an unexplained substitution of an existing
+# file is NOT and needs explicit authorization for the exact new path (a broad
+# `allow_write` capability grant alone must not cover it).
+_TASK_TARGET_TOKEN_RX = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./\-]*")
+_TASK_TARGET_EXT_RX = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}$")
+
+
+def _task_named_paths(task_text: str) -> set[str]:
+    out: set[str] = set()
+    for tok in _TASK_TARGET_TOKEN_RX.findall(task_text or ""):
+        if "/" in tok or _TASK_TARGET_EXT_RX.search(tok):
+            rel = fileio.normalise_rel(tok)
+            if rel:
+                out.add(rel)
+    return out
+
+
+def _intended_task_paths(cfg: Any, task_text: str = "") -> set[str]:
+    """Project-relative paths the task names, read, or already mutated."""
+    out: set[str] = set()
+
+    def _add(value: Any) -> None:
+        if isinstance(value, str):
+            rel = fileio.normalise_rel(value)
+            if rel:
+                out.add(rel)
+        elif isinstance(value, dict):
+            for key in value:
+                _add(key)
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            for item in value:
+                _add(item)
+
+    if cfg is not None:
+        _add(getattr(cfg, "_task_allowlist", ()) or ())
+        _add(getattr(cfg, "_task_reads", None) or {})
+        _add(getattr(cfg, "_task_mutations", ()) or ())
+        _add(getattr(cfg, "_task_created_keys", ()) or ())
+        _add(getattr(cfg, "_task_written_keys", ()) or ())
+    task = str(task_text or getattr(cfg, "_task_text", "") or "")
+    out |= _task_named_paths(task)
+    return out
+
+
+def unexpected_creation_refusal(
+    cfg: Any, root: Any, rel: str, *, verb: str = "write",
+    exists: bool | None = None, task_text: str = "",
+) -> str:
+    """Refuse / explicitly authorize an unexplained new-file substitution.
+
+    Returns ``""`` when `rel` is not a suspicious new creation, or when the
+    exact new path was explicitly authorized for this task. Otherwise returns
+    an ``ERROR:`` refusal string and leaves the caller to skip the write.
+    """
+    if cfg is None or root is None:
+        return ""
+    norm = fileio.normalise_rel(str(rel or ""))
+    if not norm or _has_parent_component(norm):
+        return ""
+    try:
+        root_path = Path(str(root)).expanduser().resolve()
+    except (OSError, ValueError):
+        return ""
+    try:
+        cand_path = (root_path / norm).resolve()
+        cand_path.relative_to(root_path)
+    except (OSError, ValueError):
+        return ""
+    existed = cand_path.is_file() if exists is None else bool(exists)
+    if existed:
+        return ""
+
+    intended = _intended_task_paths(cfg, task_text)
+    cand_key = fileio.path_key(norm, root=root_path)
+    intended_keys = {fileio.path_key(p, root=root_path) for p in intended}
+    if cand_key in intended_keys:
+        return ""
+    base = PurePosixPath(norm).name
+    if not base:
+        return ""
+    base_key = fileio.path_key(base, root=root_path)
+
+    matches: list[str] = []
+    # A nested creation whose basename already exists at the project root is
+    # the canonical hallucinated-substitution shape (project/conventions/greet.py
+    # vs greet.py); task-named/read existing files anywhere are also checked.
+    if "/" in norm and cand_key != base_key:
+        try:
+            if (root_path / base).is_file():
+                matches.append(base)
+        except OSError:
+            pass
+    for rel_key in sorted(intended_keys):
+        if rel_key == cand_key:
+            continue
+        try:
+            if fileio.path_key(PurePosixPath(rel_key).name,
+                               root=root_path) != base_key:
+                continue
+            if (root_path / rel_key).is_file() and rel_key not in matches:
+                matches.append(rel_key)
+        except OSError:
+            continue
+    if not matches:
+        return ""
+
+    allowed = getattr(cfg, "_unexpected_creation_allowed", None)
+    if not isinstance(allowed, set):
+        allowed = set()
+        try:
+            cfg._unexpected_creation_allowed = allowed
+        except (AttributeError, TypeError):
+            pass
+    if cand_key in allowed:
+        return ""
+
+    intended_desc = ", ".join(f"`{m}`" for m in matches[:3])
+    summary = (
+        f"refusing unexpected creation of `{norm}`: the path looks like an "
+        f"unexplained target substitution for existing project file "
+        f"{intended_desc}. The existing file was left untouched.")
+    if permission_broker_active():
+        allowed_ok, msg = request_permission(
+            category=CAT_MODE_ESCALATION,
+            action_summary=(
+                f"Create unexpected file `{norm}` (substitutes `{matches[0]}`)"),
+            detail=(f"target: {norm}\n"
+                    f"existing intended file(s): {', '.join(matches[:3])}"),
+            risk_level="high",
+            reason=summary,
+            key=f"unexpected_target:{norm}",
+            project_root=str(root_path),
+        )
+        if allowed_ok:
+            allowed.add(cand_key)
+            return ""
+        refusal = str(msg or summary)
+        record_permission_denial(
+            cfg, action=verb, target=norm, root=root_path,
+            category=CAT_MODE_ESCALATION, setting_key="",
+            key=f"unexpected_target:{norm}", message=refusal)
+        return refusal if refusal.startswith("ERROR:") else "ERROR: " + refusal
+    return ("ERROR: " + summary + " Creating this new path requires explicit "
+            "authorization (approve the exact target interactively or name it "
+            "in the task); the write was not applied.")
+
+
 # The MCP variant: the decline steers back to the repository tools, not the
 # standard library (the declined thing was an external tool call anyway).
 MCP_DENIED_MESSAGE = ("[PERMISSION DENIED BY USER: MCP tool execution was "
@@ -966,6 +1120,7 @@ class PermissionRequest:
             "created_at": self.created_at,
             "deadline": deadline,
             "expires_at": deadline,
+            "timeout_seconds": max(0.0, deadline - float(self.created_at or 0.0)),
             "diff_preview": self.diff_preview,
             "target_path": self.target_path,
             "always_allow_blocked": self.always_allow_blocked,
@@ -1124,6 +1279,11 @@ class SessionPermissionBroker:
         # request is approved, so WP-8502b can scope the dynamic sandbox to the
         # exact ports granted this run.
         self._local_service_ports: set[int] = set()
+        # Request keys whose prompt expired unanswered in the CURRENT run.
+        # A model/headless automation that retries the same gated action after
+        # the deadline gets the timeout refusal immediately instead of parking
+        # another full timeout window (R15-F3 "no silent repeated turns").
+        self._timed_out_keys: dict[str, dict[str, Any]] = {}
         if self._cfg is not None or self._root is not None:
             self.revalidate_policy(self._cfg, self._root)
 
@@ -1394,6 +1554,40 @@ class SessionPermissionBroker:
                 continue
         return tuple(sorted(out.values(), key=lambda p: p.as_posix()))
 
+    @staticmethod
+    def _timeout_message(req: PermissionRequest) -> str:
+        """Explicit timeout refusal carrying the request id and deadline."""
+        try:
+            created = float(req.created_at or 0.0)
+            deadline = float(req.deadline or 0.0)
+            timeout_s = max(0.0, deadline - created) if deadline > 0 else 0.0
+        except (TypeError, ValueError):
+            deadline = 0.0
+            timeout_s = 0.0
+        deadline_text = f"{deadline:.3f}" if deadline > 0 else "unknown"
+        return (
+            "[PERMISSION TIMEOUT: no decision for "
+            f"`{req.action_summary or req.detail or req.category}` "
+            f"(request {req.request_id}) timed out before the deadline "
+            f"({deadline_text}, {timeout_s:.0f}s). The action was NOT allowed. "
+            "Approve pending permissions before their deadline "
+            "(for a daemon session: POST /v1/sessions/<id>/permission with "
+            "the request_id); do not retry this action.]")
+
+    @staticmethod
+    def _timeout_fields(req: PermissionRequest) -> dict[str, Any]:
+        try:
+            deadline = float(req.deadline or 0.0)
+        except (TypeError, ValueError):
+            deadline = 0.0
+        try:
+            timeout_s = max(0.0, deadline - float(req.created_at or 0.0)) \
+                if deadline > 0 else 0.0
+        except (TypeError, ValueError):
+            timeout_s = 0.0
+        return {"deadline": deadline, "expires_at": deadline,
+                "timeout_seconds": timeout_s}
+
     def request(self, info: dict[str, Any]) -> tuple[bool, str]:
         category = str(info.get("category") or CAT_SHELL)
         detail = str(info.get("detail") or "")[:4000]
@@ -1465,6 +1659,24 @@ class SessionPermissionBroker:
                 reason="non_interactive_or_policy_never",
             )
             return False, DENIED_MESSAGE
+
+        with self._lock:
+            timed_out = self._timed_out_keys.get(key)
+        if timed_out:
+            self._emit(
+                "permission_decision",
+                session_id=self.session_id,
+                request_id=str(timed_out.get("request_id") or ""),
+                category=category,
+                key=key,
+                decision="deny",
+                reason="timeout",
+                deadline=float(timed_out.get("deadline") or 0.0),
+                expires_at=float(timed_out.get("deadline") or 0.0),
+                timeout_seconds=float(timed_out.get("timeout_seconds") or 0.0),
+                reused=True,
+            )
+            return False, str(timed_out.get("message") or DENIED_MESSAGE)
 
         with self._lock:
             if (category, key) in self._run_grants or (category, key) in self._session_grants:
@@ -1703,14 +1915,37 @@ class SessionPermissionBroker:
             )
             return True, message
 
+        timed_out = not decision and not self._is_cancelled()
         deny_reason = (
             "cancelled"
             if (not decision and self._is_cancelled())
             else ("timeout" if not decision else "denied")
         )
+        timeout_message = self._timeout_message(req) if timed_out else ""
+        if timed_out:
+            with self._lock:
+                self._timed_out_keys[key] = {
+                    "request_id": request_id,
+                    "deadline": float(
+                        self._timeout_fields(req).get("deadline") or 0.0),
+                    "timeout_seconds": float(
+                        self._timeout_fields(req).get("timeout_seconds") or 0.0),
+                    "message": timeout_message,
+                }
+            try:
+                if self._cfg is not None:
+                    self._cfg._last_permission_timeout = {
+                        "request_id": request_id,
+                        "category": category,
+                        "key": key,
+                        "deadline": float(
+                            self._timeout_fields(req).get("deadline") or 0.0),
+                        "message": timeout_message,
+                    }
+            except (AttributeError, TypeError):
+                pass
         self._resolve_durable(request_id, "deny", deny_reason)
-        self._emit(
-            "permission_decision",
+        emit_fields = dict(
             session_id=self.session_id,
             request_id=request_id,
             category=category,
@@ -1718,6 +1953,13 @@ class SessionPermissionBroker:
             decision="deny",
             reason=deny_reason,
         )
+        if timed_out:
+            emit_fields.update(self._timeout_fields(req))
+            emit_fields["timed_out"] = True
+            emit_fields["action_summary"] = str(req.action_summary or "")
+        self._emit("permission_decision", **emit_fields)
+        if timed_out:
+            return False, timeout_message
         return False, message or DENIED_MESSAGE
 
     _VALID_DECISIONS = frozenset({
@@ -1769,6 +2011,8 @@ class SessionPermissionBroker:
                 key=req.key,
                 decision="deny",
                 reason="timeout",
+                timed_out=True,
+                **self._timeout_fields(req),
             )
             return False, "This permission request has expired."
         # Explicit decisions always clear the durable pending record so a
@@ -1825,6 +2069,8 @@ class SessionPermissionBroker:
                 key=req.key,
                 decision="deny",
                 reason="timeout",
+                timed_out=True,
+                **self._timeout_fields(req),
             )
         return out
 
@@ -1860,6 +2106,7 @@ class SessionPermissionBroker:
         """Clear run-scoped (`allow_run`) grants for this session."""
         with self._lock:
             self._run_grants.clear()
+            self._timed_out_keys.clear()
             self._external_write_grants = {
                 (scope, key) for scope, key in self._external_write_grants
                 if scope != "run"
@@ -1878,6 +2125,7 @@ class SessionPermissionBroker:
             self._session_grants.clear()
             self._external_write_grants.clear()
             self._local_service_ports.clear()
+            self._timed_out_keys.clear()
         if had:
             self._emit(
                 "grants_expired",
