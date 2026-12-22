@@ -3097,11 +3097,16 @@ def cmd_acp(args, cfg, client, idx, root, locals_ref, run, save_checkpoint,
 def _cmd_import(args) -> int:
     """Preview or explicitly apply a safe importer plan."""
     root = Path(args.project).expanduser().resolve()
+    allow_suspicious = bool(
+        getattr(args, "allow_suspicious_instructions", False))
     try:
-        plan = importers_mod.plan_import(root, args.source)
+        plan = importers_mod.plan_import(
+            root, args.source,
+            allow_suspicious_instructions=allow_suspicious)
         if args.apply:
             result = importers_mod.apply_import(
-                root, plan, overwrite=args.overwrite)
+                root, plan, overwrite=args.overwrite,
+                allow_suspicious_instructions=allow_suspicious)
             payload = {"dry_run": False, "plan": importers_mod.plan_to_dict(plan),
                        "result": result}
         else:

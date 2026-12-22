@@ -1861,6 +1861,10 @@ COMMAND_SPECS = [
             help="write the previewed files (default: dry run)"),
         arg(("--overwrite",), action="store_true",
             help="replace existing target files (requires --apply)"),
+        arg(("--allow-suspicious-instructions",), action="store_true",
+            help="explicitly import instruction content flagged as containing "
+                 "shell commands, exfiltration endpoints or injection wording "
+                 "(blocked by default)"),
         arg(("--json",), action="store_true",
             help="print the plan and result as JSON"),
     ]},
