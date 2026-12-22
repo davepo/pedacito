@@ -316,19 +316,22 @@ def test_gui_git_status_stage_and_commit_endpoints(tmp_path, monkeypatch):
     assert payload["branch"] == "main"
     assert "gui.txt" in payload["untracked"]
 
-    code, payload = server.POST_ROUTES["/api/git/stage"](
+    code, staged = server.POST_ROUTES["/api/git/stage"](
         {}, {"paths": ["gui.txt"]})
-    assert code == 200 and payload["ok"] is True
-    assert "gui.txt" in payload["staged"]
+    assert code == 200 and staged["ok"] is True
+    assert "gui.txt" in staged["staged"]
 
     code, payload = server.POST_ROUTES["/api/git/commit"](
-        {}, {"message": "feat: add gui file"})
+        {}, {"message": "feat: add gui file",
+             "staged_tree": staged["staged_tree"], "branch": staged["branch"]})
     assert code == 200 and payload["ok"] is True
     assert payload["commit"]
     assert payload["dirty"] is False
 
     (root / "next.txt").write_text("next\n", encoding="utf-8")
-    server.POST_ROUTES["/api/git/stage"]({}, {"paths": ["next.txt"]})
+    code, staged_next = server.POST_ROUTES["/api/git/stage"](
+        {}, {"paths": ["next.txt"]})
+    assert code == 200 and staged_next["ok"] is True
     code, payload = server.POST_ROUTES["/api/git/commit"](
         {}, {"draft_only": True})
     assert code == 200 and payload["ok"] is True
@@ -342,15 +345,18 @@ def test_gui_git_commit_refuses_a_staged_secret(tmp_path, monkeypatch):
     monkeypatch.setattr(core.STATE, "cfg", None)
     (root / "leak.txt").write_text(
         f"token={FAKE_GITHUB_TOKEN}\n", encoding="utf-8")
-    server.POST_ROUTES["/api/git/stage"]({}, {"paths": ["leak.txt"]})
+    code, staged = server.POST_ROUTES["/api/git/stage"](
+        {}, {"paths": ["leak.txt"]})
+    assert code == 200 and staged["ok"] is True
+    binding = {"staged_tree": staged["staged_tree"], "branch": staged["branch"]}
 
     code, payload = server.POST_ROUTES["/api/git/commit"](
-        {}, {"message": "feat: oops"})
+        {}, {"message": "feat: oops", **binding})
     assert code == 400 and payload["ok"] is False
     assert "secret" in payload["detail"].lower()
     assert _git(root, "log", "-1", "--pretty=format:%s").stdout.strip() \
         == "chore: initial commit"
 
     code, payload = server.POST_ROUTES["/api/git/commit"](
-        {}, {"message": "feat: oops", "allow_secrets": True})
+        {}, {"message": "feat: oops", "allow_secrets": True, **binding})
     assert code == 200 and payload["ok"] is True

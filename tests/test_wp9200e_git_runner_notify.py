@@ -167,7 +167,9 @@ def test_staged_secret_findings_real_filename_line(gui, tmp_path):
     assert "src/leak.py:7" in text
     assert "<staged diff>" not in text
 
-    code, body = gui.post("/api/git/commit", {"message": "feat: leak"})
+    code, body = gui.post("/api/git/commit", {
+        "message": "feat: leak",
+        "staged_tree": status["staged_tree"], "branch": status["branch"]})
     assert code == 400 and body.get("ok") is False
     assert "src/leak.py:7" in body["detail"]
     assert "<staged diff>" not in body["detail"]

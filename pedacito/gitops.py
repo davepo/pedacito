@@ -881,6 +881,17 @@ def create_commit(root, message, *, stage_all: bool = False,
     findings = scan_staged_secrets(resolved)
     if findings and not allow_secrets:
         raise _secret_refusal(findings, "commit")
+    if has_expected and not stage_all:
+        # Final precommit comparison for an individual commit: an external
+        # index mutation during the checks above must not slip into HEAD.
+        actual_tree = _write_tree(resolved)
+        actual_branch = _current_branch(resolved)
+        if (str(expected_tree) != actual_tree
+                or str(expected_branch) != actual_branch):
+            raise CommitStaleError(
+                "The staged change drifted before committing; re-review "
+                "before committing.", tree=actual_tree,
+                branch=actual_branch)
     proc = _git(resolved, "commit", "-m", text)
     if proc.returncode != 0:
         raise GitOpsError(_output(proc) or "`git commit` failed.")
