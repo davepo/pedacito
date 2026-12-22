@@ -500,6 +500,56 @@ def _validate_manifest_version_and_release(manifest: dict) -> dict[str, str]:
     return problems
 
 
+def _manifest_commit_binding_problems(manifest: dict) -> list[tuple[str, str, str]]:
+    """Return (code, ref, message) for artifact provenance commit binding.
+
+    Every built distribution (wheel/sdist) must carry provenance whose commit
+    is a strict 40-character lowercase hex SHA and equals the top-level
+    manifest commit.  Any provenance present on other artifacts is bound the
+    same way; a missing provenance identity on a built distribution is a
+    failure, never silently tolerated.
+    """
+    problems: list[tuple[str, str, str]] = []
+    if not isinstance(manifest, dict):
+        return problems
+    top_commit = manifest.get("commit")
+    artifacts = manifest.get("artifacts")
+    if not isinstance(artifacts, list):
+        return problems
+    for artifact in artifacts:
+        if not isinstance(artifact, dict):
+            continue
+        kind = str(artifact.get("kind", ""))
+        name = str(artifact.get("name", ""))
+        provenance = artifact.get("provenance")
+        if provenance is None:
+            if kind in ("wheel", "sdist"):
+                problems.append((
+                    "manifest_provenance_missing", name,
+                    f"{kind} artifact {name!r} has no provenance; its commit "
+                    "identity cannot be bound to the manifest commit"))
+            continue
+        if not isinstance(provenance, dict):
+            problems.append((
+                "manifest_provenance_invalid", name,
+                f"{kind} artifact {name!r} provenance is not an object"))
+            continue
+        prov_commit = provenance.get("commit")
+        if not is_commit_sha(prov_commit):
+            problems.append((
+                "invalid_sha_format", name,
+                f"{kind} artifact {name!r} provenance commit "
+                f"{prov_commit!r} is not a strict 40-character lowercase hex "
+                "SHA (placeholders are rejected)"))
+        elif is_commit_sha(top_commit) and prov_commit != top_commit:
+            problems.append((
+                "manifest_provenance_commit_mismatch", name,
+                f"{kind} artifact {name!r} provenance commit "
+                f"{str(prov_commit)[:12]}… differs from manifest commit "
+                f"{str(top_commit)[:12]}…"))
+    return problems
+
+
 def build_manifest(dist, commit: str, repo=None, storage_uri: str | None = None,
                    release: str | None = None,
                    built_at: str | None = None,
@@ -696,6 +746,9 @@ def verify_manifest(manifest: dict, dist, published: dict | None = None) -> dict
                 manifest).items():
             findings.append(finding(
                 code, SEV_FAIL, "local_readiness", message=message))
+        for code, ref, message in _manifest_commit_binding_problems(manifest):
+            findings.append(finding(
+                code, SEV_FAIL, "local_readiness", ref=ref, message=message))
         artifacts_pre = manifest.get("artifacts")
         if isinstance(artifacts_pre, list):
             for artifact in artifacts_pre:

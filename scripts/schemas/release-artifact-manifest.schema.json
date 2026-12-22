@@ -65,7 +65,20 @@
           },
           "size": { "type": "integer" },
           "sbom_refs": { "type": "array", "items": { "type": "string" } },
-          "provenance": { "type": "object" }
+          "provenance": {
+            "type": "object",
+            "required": ["commit"],
+            "properties": {
+              "built_at": { "type": "string" },
+              "commit": {
+                "type": "string",
+                "minLength": 40,
+                "maxLength": 40,
+                "pattern": "^[0-9a-f]{40}$"
+              },
+              "builder": { "type": "object" }
+            }
+          }
         }
       }
     }

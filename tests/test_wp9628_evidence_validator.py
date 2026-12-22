@@ -1409,3 +1409,78 @@ def test_promotion_refuses_stale_or_unbound_approval(tmp_path):
     report = ev.validate_evidence(plan, observed_bad)
     assert report["verdict"] == ev.VERDICT_FAIL
     assert "approval_binding_mismatch" in _codes(report)
+
+
+# ---------------------------------------------------------------------------
+# 8. R12-F2: manifest verify binds top-level and provenance commit identities
+# ---------------------------------------------------------------------------
+
+def test_manifest_verify_binds_commit_identity_fields(tmp_path):
+    dist = _make_dist(tmp_path)
+    manifest = _base_manifest(dist)
+    assert ev.verify_manifest(manifest, dist["dir"])["verdict"] == \
+        ev.VERDICT_PASS
+
+    other_commit = "f" * 40
+
+    # Top-level commit swapped to another valid SHA while provenance keeps
+    # the original commit: must fail at verify level.
+    top_swapped = json.loads(json.dumps(manifest))
+    top_swapped["commit"] = other_commit
+    report = ev.verify_manifest(top_swapped, dist["dir"])
+    assert report["verdict"] == ev.VERDICT_FAIL
+    mismatches = _findings_with(
+        report, "manifest_provenance_commit_mismatch")
+    assert {f["ref"] for f in mismatches} == {
+        "pedacito-0.9.6-py3-none-any.whl", "pedacito-0.9.6.tar.gz"}
+
+    # Per-artifact provenance commit swapped on one artifact: must fail.
+    prov_swapped = json.loads(json.dumps(manifest))
+    wheel_entry = next(
+        a for a in prov_swapped["artifacts"] if a["kind"] == "wheel")
+    wheel_entry["provenance"]["commit"] = other_commit
+    report = ev.verify_manifest(prov_swapped, dist["dir"])
+    assert report["verdict"] == ev.VERDICT_FAIL
+    mismatches = _findings_with(
+        report, "manifest_provenance_commit_mismatch")
+    assert [f["ref"] for f in mismatches] == [
+        "pedacito-0.9.6-py3-none-any.whl"]
+
+    # Missing provenance identity on a built distribution: must fail.
+    no_prov = json.loads(json.dumps(manifest))
+    sdist_entry = next(
+        a for a in no_prov["artifacts"] if a["kind"] == "sdist")
+    del sdist_entry["provenance"]
+    report = ev.verify_manifest(no_prov, dist["dir"])
+    assert report["verdict"] == ev.VERDICT_FAIL
+    missing = _findings_with(report, "manifest_provenance_missing")
+    assert [f["ref"] for f in missing] == ["pedacito-0.9.6.tar.gz"]
+
+    # Missing or malformed provenance commit: must fail.
+    for bad_commit in (None, "JUNK", "a" * 39, "A" * 40):
+        malformed = json.loads(json.dumps(manifest))
+        wheel_entry = next(
+            a for a in malformed["artifacts"] if a["kind"] == "wheel")
+        if bad_commit is None:
+            del wheel_entry["provenance"]["commit"]
+        else:
+            wheel_entry["provenance"]["commit"] = bad_commit
+        report = ev.verify_manifest(malformed, dist["dir"])
+        assert report["verdict"] == ev.VERDICT_FAIL, bad_commit
+
+    # Missing/malformed top-level commit: must fail.
+    for bad_top in (None, "JUNK", "PENDING-G6B-FREEZE:" + "a" * 24):
+        mutated = json.loads(json.dumps(manifest))
+        if bad_top is None:
+            del mutated["commit"]
+        else:
+            mutated["commit"] = bad_top
+        report = ev.verify_manifest(mutated, dist["dir"])
+        assert report["verdict"] == ev.VERDICT_FAIL, bad_top
+
+    # The CLI surfaces the failure with exit code 1.
+    manifest_path = _write_json(tmp_path / "manifest-swapped.json", prov_swapped)
+    result = _run_cli("manifest", "verify", "--manifest", str(manifest_path),
+                      "--dist", str(dist["dir"]))
+    assert result.returncode == 1
+    assert "manifest_provenance_commit_mismatch" in result.stdout
