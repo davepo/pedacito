@@ -73,8 +73,8 @@ SUMMARY_DEFAULT_CHARS = 2400
 _DEFAULT_BRANCH = "main"
 
 # The `mode` values a session may carry (`sessions.mode`).
-SESSION_MODES = ("ask", "chat", "tui", "gui", "acp", "auto", "goal",
-                 "scratchpad", "task")
+SESSION_MODES = ("ask", "chat", "tui", "gui", "acp", "daemon", "auto",
+                 "goal", "scratchpad", "task")
 
 _TURN_ROLES = ("user", "assistant", "system", "tool", "summary")
 

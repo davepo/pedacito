@@ -57,7 +57,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
-from . import fileio, permission_recovery, workspace
+from . import daemon_sessions, fileio, permission_recovery, workspace
 from .session_ctx import SessionContext, spawn_thread_with_context, use_session
 from .llm.errors import CancelledError, RateLimitPausedError
 
@@ -721,6 +721,9 @@ class WorkspaceSession:
     last_apply: bool = False
     last_review: bool = False
     checkpoint_id: str = ""
+    # R15 F1: explicit cancellation forgets the durable restart snapshot;
+    # any later prompt/attach re-engages persistence.
+    persist_snapshot: bool = True
 
     @property
     def session_id(self) -> str:
@@ -1004,6 +1007,9 @@ class DaemonServer:
         # SH-2 F4: durable parked permission store in the daemon state dir.
         self._permission_recovery = permission_recovery.PermissionRecoveryStore(
             _state_path(self.state_dir))
+        # R15 F1: durable daemon-session snapshots in the same state dir.
+        self._durable_sessions = daemon_sessions.DaemonSessionStore(
+            _state_path(self.state_dir))
         self._http: Any = None
         self._thread: threading.Thread | None = None
         self._started = False
@@ -1067,9 +1073,12 @@ class DaemonServer:
             self._started = True
             self._stopped.clear()
             self._cooldown_stop.clear()
-            # SH-2 F4: recover parked permissions (same state dir, original
-            # ids/deadline) before publishing the discovery file/serving new
-            # clients. Recovery never emits a notification or replays a task.
+            # R15 F1: restore durable sessions (same ids/metadata), then
+            # SH-2 F4: recover parked permissions onto them (same state dir,
+            # original ids/deadline) before publishing the discovery
+            # file/serving new clients. Recovery never emits a notification
+            # or replays a task, and never resurrects stale authorization.
+            self._recover_durable_sessions()
             self._recover_parked_permissions()
             self._cooldown_thread = spawn_thread_with_context(
                 self._cooldown_watch, name="pedacito-rate-limit-watcher",
@@ -1101,6 +1110,12 @@ class DaemonServer:
         # stop/restart, while still waking and cancelling live workers below.
         if preserve_pending:
             for ws in sessions:
+                # R15 F1: snapshot every session before shutdown so the next
+                # daemon process can restore the same ids/metadata/history.
+                self._persist_durable_session(ws)
+                # Freeze the snapshot: worker teardown below must not
+                # overwrite it with a cancelled/idle shutdown state.
+                ws.persist_snapshot = False
                 broker = getattr(ws.ctx, "permission_broker", None)
                 preserve = getattr(
                     broker, "preserve_pending_for_shutdown", None)
@@ -1111,6 +1126,19 @@ class DaemonServer:
                         logger.debug(
                             "Could not mark permissions restart-preserved: %s",
                             exc)
+                review_queue = getattr(ws.ctx, "review_queue", None)
+                preserve_reviews = getattr(
+                    review_queue, "preserve_pending_for_shutdown", None)
+                if callable(preserve_reviews):
+                    try:
+                        preserve_reviews(True)
+                    except Exception as exc:
+                        logger.debug(
+                            "Could not mark reviews restart-preserved: %s",
+                            exc)
+        else:
+            for ws in sessions:
+                ws.persist_snapshot = False
         self._cooldown_stop.set()
         watcher = self._cooldown_thread
         if watcher is not None and watcher is not threading.current_thread():
@@ -1222,6 +1250,7 @@ class DaemonServer:
         _session_id: str = "",
         _created_at: float = 0.0,
         _root_override: Path | str | None = None,
+        _persist: bool = True,
     ) -> WorkspaceSession:
         """Create an isolated session; the index and lease manager stay warm."""
         from . import events as events_mod
@@ -1328,10 +1357,255 @@ class DaemonServer:
         self._wire_permission_recovery(ws)
         with self._lock:
             self._sessions[ctx.session_id] = ws
+        # R15 F1: make the session discoverable in project history and keep a
+        # durable snapshot for stop/restart recovery.
+        self._ensure_history_session(ws)
+        if _persist:
+            self._persist_durable_session(ws)
         bus.emit("session_created", root=str(ctx.root),
                  project_root=str(root_path),
                  worktree_branch=ws.worktree_branch)
         return ws
+
+    # ------------------------------------------------------------------ #
+    # R15 F1: durable daemon session lifecycle, history and restart recovery
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _resolved_path_text(value: Any) -> str:
+        if value is None or str(value).strip() == "":
+            return ""
+        try:
+            return str(Path(value).expanduser().resolve())
+        except (OSError, ValueError):
+            return str(value)
+
+    def _durable_session_snapshot(self, ws: WorkspaceSession) -> dict[str, Any]:
+        """Data-only snapshot of a live session (never any live grant)."""
+        cfg = getattr(ws.ctx, "cfg", None)
+        root_text = self._resolved_path_text(
+            ws.ctx.root or ws.project_root)
+        project_text = self._resolved_path_text(ws.project_root) or root_text
+        tokens = dict(ws.tokens or {})
+        tokens.setdefault(
+            "total",
+            int(tokens.get("prompt", 0) or 0)
+            + int(tokens.get("completion", 0) or 0))
+        return {
+            "session_id": ws.session_id,
+            "root": root_text,
+            "project_root": project_text,
+            "profile": str(getattr(cfg, "active_profile", "") or ""),
+            "permission_mode": str(
+                getattr(cfg, "permission_mode", "") or ""),
+            "background": bool(ws.background),
+            "worktree_branch": str(ws.worktree_branch or ""),
+            "created_at": float(ws.ctx.created_at or 0.0),
+            "last_activity": float(ws.last_activity or 0.0),
+            "state": str(ws.state or "idle"),
+            "error": str(ws.error or ""),
+            "task": str(ws.task or "")[:4000],
+            "progress": dict(ws.progress or {}),
+            "tokens": tokens,
+            "cost_usd": float(ws.cost_usd or 0.0),
+            "changed_files": [str(f) for f in (ws.changed_files or [])],
+            "attached_clients": sorted(
+                str(c) for c in (ws.attached_clients or ()) if str(c)),
+            "last_apply": bool(ws.last_apply),
+            "last_review": bool(ws.last_review),
+            "checkpoint_id": str(ws.checkpoint_id or ""),
+            "budget_mode": str(ws.budget_mode or ""),
+            "receipt_path": str(ws.receipt_path or ""),
+            "usage_ledger_path": str(ws.usage_ledger_path or ""),
+            "usage_root_task_id": str(ws.usage_root_task_id or ""),
+        }
+
+    def _persist_durable_session(self, ws: WorkspaceSession) -> None:
+        store = getattr(self, "_durable_sessions", None)
+        if store is None or ws is None:
+            return
+        if not bool(getattr(ws, "persist_snapshot", True)):
+            return
+        try:
+            store.save_session(self._durable_session_snapshot(ws))
+        except _DAEMON_BEST_EFFORT_ERRORS as exc:
+            logger.debug("Could not persist daemon session %s: %s",
+                         getattr(ws, "session_id", "?"), exc)
+
+    def _history_root_for(self, ws: WorkspaceSession) -> Path | None:
+        root = ws.project_root or ws.ctx.root
+        if root is None or str(root).strip() == "":
+            return None
+        try:
+            return Path(root).expanduser().resolve()
+        except (OSError, ValueError):
+            return None
+
+    def _ensure_history_session(self, ws: WorkspaceSession) -> None:
+        """Ensure the session has a SessionStore history row (best effort)."""
+        root = self._history_root_for(ws)
+        if root is None:
+            return
+        try:
+            from . import session_store
+            with session_store.SessionStore(root) as store:
+                if store.get_session(ws.session_id) is not None:
+                    return
+                title = str(ws.task or "").strip().splitlines()
+                store.create_session(
+                    session_id=ws.session_id,
+                    mode="daemon",
+                    title=(title[0][:200] if title else ""),
+                    metadata={
+                        "daemon": True,
+                        "worktree_branch": str(ws.worktree_branch or ""),
+                        "root": str(ws.ctx.root or ""),
+                    })
+        except _DAEMON_BEST_EFFORT_ERRORS as exc:
+            logger.debug("Could not mirror daemon session %s into history: %s",
+                         getattr(ws, "session_id", "?"), exc)
+
+    def _record_history_turn(self, ws: WorkspaceSession, role: str,
+                             content: str, *, checkpoint_id: str = "",
+                             tokens_in: int = 0, tokens_out: int = 0,
+                             cost_usd: float = 0.0) -> None:
+        """Best-effort mirror of one daemon turn into the SessionStore."""
+        if not str(content or "").strip():
+            return
+        root = self._history_root_for(ws)
+        if root is None:
+            return
+        try:
+            from . import session_store
+            with session_store.SessionStore(root) as store:
+                if store.get_session(ws.session_id) is None:
+                    title = str(ws.task or "").strip().splitlines()
+                    store.create_session(
+                        session_id=ws.session_id, mode="daemon",
+                        title=(title[0][:200] if title else ""),
+                        metadata={"daemon": True})
+                cfg = getattr(ws.ctx, "cfg", None)
+                store.append_turn(
+                    ws.session_id, str(role), str(content),
+                    model=str(getattr(cfg, "model", "") or ""),
+                    profile=str(getattr(cfg, "active_profile", "") or ""),
+                    checkpoint_id=str(checkpoint_id or ""),
+                    tokens_in=int(tokens_in or 0),
+                    tokens_out=int(tokens_out or 0),
+                    cost_usd=float(cost_usd or 0.0))
+        except _DAEMON_BEST_EFFORT_ERRORS as exc:
+            logger.debug("Could not mirror daemon turn for %s: %s",
+                         getattr(ws, "session_id", "?"), exc)
+
+    def _recover_durable_sessions(self) -> list[WorkspaceSession]:
+        """Rebuild durable daemon sessions in the same state dir after restart.
+
+        Restored sessions keep their original ids/metadata and become idle
+        (no live worker, no persisted authorization). Parked permissions are
+        re-attached afterwards by :meth:`_recover_parked_permissions`; staged
+        reviews are revalidated by ``recover_staged_reviews`` (never replayed).
+        """
+        store = getattr(self, "_durable_sessions", None)
+        if store is None:
+            return []
+        try:
+            records = store.load_sessions()
+        except Exception as exc:
+            logger.debug("Could not read durable daemon sessions: %s", exc)
+            return []
+        recovered: list[WorkspaceSession] = []
+        for record in records:
+            sid = str(record.get("session_id") or "").strip()
+            if not sid or self.get_session(sid) is not None:
+                continue
+            state = str(record.get("state") or "idle").strip() or "idle"
+            # Explicit cancellation/closure is terminal: never resurrect it.
+            if state in ("cancelled", "closed"):
+                continue
+            root_text = str(record.get("root") or "")
+            project_text = str(
+                record.get("project_root") or root_text or "")
+            if not root_text or not Path(root_text).is_dir():
+                logger.debug(
+                    "Skipping durable session recovery: workspace missing "
+                    "for %s", sid)
+                continue
+            if not project_text or not Path(project_text).is_dir():
+                logger.debug(
+                    "Skipping durable session recovery: project missing "
+                    "for %s", sid)
+                continue
+            root_path = Path(root_text).expanduser().resolve()
+            project_path = Path(project_text).expanduser().resolve()
+            root_override = root_path if root_path != project_path else None
+            try:
+                ws = self.create_session(
+                    project_path,
+                    profile=str(record.get("profile") or ""),
+                    permission_mode=str(record.get("permission_mode") or ""),
+                    _session_id=sid,
+                    _created_at=float(record.get("created_at") or 0.0),
+                    _root_override=root_override,
+                    _persist=False,
+                )
+            except Exception as exc:
+                logger.debug("Could not restore durable session %s: %s",
+                             sid, exc)
+                continue
+            ws.background = bool(record.get("background", False))
+            ws.worktree_branch = str(record.get("worktree_branch") or "")
+            ws.task = str(record.get("task") or "")
+            try:
+                ws.last_activity = float(
+                    record.get("last_activity") or ws.last_activity or 0.0)
+            except (TypeError, ValueError):
+                pass
+            ws.error = str(record.get("error") or "")
+            changed = record.get("changed_files")
+            if isinstance(changed, list):
+                ws.changed_files = [str(f) for f in changed if str(f)]
+            tokens = record.get("tokens")
+            if isinstance(tokens, dict):
+                ws.tokens = {
+                    "prompt": _as_int(tokens.get("prompt")),
+                    "completion": _as_int(tokens.get("completion")),
+                    "total": _as_int(tokens.get("total")),
+                }
+                ws.tokens["total"] = ws.tokens["total"] or (
+                    ws.tokens["prompt"] + ws.tokens["completion"])
+            try:
+                ws.cost_usd = float(record.get("cost_usd") or 0.0)
+            except (TypeError, ValueError):
+                ws.cost_usd = 0.0
+            progress = record.get("progress")
+            if isinstance(progress, dict):
+                ws.progress = dict(progress)
+            clients = record.get("attached_clients")
+            if isinstance(clients, list):
+                ws.attached_clients.update(
+                    str(c) for c in clients if str(c))
+            ws.last_apply = bool(record.get("last_apply", False))
+            ws.last_review = bool(record.get("last_review", False))
+            ws.checkpoint_id = str(record.get("checkpoint_id") or "")
+            ws.budget_mode = str(record.get("budget_mode") or "")
+            ws.receipt_path = str(record.get("receipt_path") or "")
+            ws.usage_ledger_path = str(
+                record.get("usage_ledger_path") or "")
+            ws.usage_root_task_id = str(
+                record.get("usage_root_task_id") or "")
+            if state in _ACTIVE_STATES or state in (
+                    "draining", "waiting_review", "paused_rate_limit",
+                    "paused_budget", "waiting_permission"):
+                state = "idle"
+            if state not in DAEMON_SESSION_STATES:
+                state = "idle"
+            ws.state = state
+            self._ensure_history_session(ws)
+            self._persist_durable_session(ws)
+            # Re-attach pending durable reviews with revalidation; terminal
+            # records are never re-armed and nothing is auto-applied.
+            self._recover_session_reviews(ws)
+            recovered.append(ws)
+        return recovered
 
     # ------------------------------------------------------------------ #
     # SH-2 F4: durable parked permission persistence/recovery
@@ -1444,16 +1718,42 @@ class DaemonServer:
         for record in records:
             session = record.get("session") or {}
             sid = str(session.get("session_id") or "")
-            if not sid or self.get_session(sid) is not None:
+            if not sid:
+                continue
+            existing = self.get_session(sid)
+            if existing is not None and existing.state == "closed":
                 continue
             root_text = str(session.get("root") or "")
             project_text = str(
                 session.get("project_root") or root_text or "")
-            if not root_text or not Path(root_text).is_dir():
-                logger.debug(
-                    "Skipping parked permission recovery: workspace missing "
-                    "for %s", sid)
-                continue
+            ws = existing
+            if ws is None:
+                if not root_text or not Path(root_text).is_dir():
+                    logger.debug(
+                        "Skipping parked permission recovery: workspace "
+                        "missing for %s", sid)
+                    continue
+                root_path = Path(root_text)
+                project_path = Path(project_text or root_text)
+                root_override = (
+                    root_path if str(root_path) != str(project_path)
+                    else None)
+                try:
+                    ws = self.create_session(
+                        project_path,
+                        profile=str(session.get("profile") or ""),
+                        permission_mode=str(
+                            session.get("permission_mode") or ""),
+                        _session_id=sid,
+                        _created_at=float(
+                            session.get("created_at") or 0.0),
+                        _root_override=root_override,
+                        _persist=False,
+                    )
+                except Exception as exc:
+                    logger.debug(
+                        "Could not restore parked session %s: %s", sid, exc)
+                    continue
             pending_items = list(record.get("pending") or [])
             valid: list[tuple[Any, float]] = []
             expired: list[Any] = []
@@ -1483,27 +1783,18 @@ class DaemonServer:
                 except Exception as exc:
                     logger.debug(
                         "Could not expire stale parked permission: %s", exc)
-            root_path = Path(root_text)
-            project_path = Path(project_text or root_text)
-            root_override = (
-                root_path if str(root_path) != str(project_path) else None)
-            try:
-                ws = self.create_session(
-                    project_path,
-                    profile=str(session.get("profile") or ""),
-                    permission_mode=str(
-                        session.get("permission_mode") or ""),
-                    _session_id=sid,
-                    _created_at=float(session.get("created_at") or 0.0),
-                    _root_override=root_override,
-                )
-            except Exception as exc:
-                logger.debug(
-                    "Could not restore parked session %s: %s", sid, exc)
-                continue
-            ws.background = bool(session.get("background", False))
-            ws.worktree_branch = str(session.get("worktree_branch") or "")
-            ws.task = str(session.get("task") or "")
+            if existing is None:
+                ws.background = bool(session.get("background", False))
+                ws.worktree_branch = str(session.get("worktree_branch") or "")
+                ws.task = str(session.get("task") or "")
+            else:
+                if session.get("background"):
+                    ws.background = True
+                if session.get("worktree_branch") and not ws.worktree_branch:
+                    ws.worktree_branch = str(
+                        session.get("worktree_branch") or "")
+                if session.get("task") and not ws.task:
+                    ws.task = str(session.get("task") or "")
             clients = session.get("attached_clients")
             if isinstance(clients, list):
                 ws.attached_clients.update(
@@ -1535,7 +1826,12 @@ class DaemonServer:
                             pass
             else:
                 with self._lock:
-                    ws.state = "idle"
+                    if ws.state in ("waiting_permission", "idle",
+                                    "waiting_review"):
+                        ws.state = "idle"
+            self._ensure_history_session(ws)
+            self._persist_durable_session(ws)
+            self._recover_session_reviews(ws)
             recovered.append(ws)
         return recovered
 
@@ -1622,6 +1918,9 @@ class DaemonServer:
             if ws is None:
                 return False
             ws.state = "closed"
+            # A closing worker must not re-persist a durable snapshot after
+            # an explicit delete/close removed it.
+            ws.persist_snapshot = False
         broker = getattr(ws.ctx, "permission_broker", None)
         preserve_fn = getattr(broker, "preserve_pending_for_shutdown", None)
         if preserve_restart and callable(preserve_fn):
@@ -1636,7 +1935,16 @@ class DaemonServer:
             pass
         if not preserve_restart:
             # Ordinary close/cancel clears any durable parked permission
-            # record so a later daemon restart can never resurrect it.
+            # record so a later daemon restart can never resurrect it, and
+            # forgets the durable session snapshot (explicit delete/close).
+            store = getattr(self, "_durable_sessions", None)
+            if store is not None:
+                try:
+                    store.remove_session(ws.ctx.session_id)
+                except Exception as exc:
+                    logger.debug(
+                        "Could not remove durable session %s: %s",
+                        ws.ctx.session_id, exc)
             self._clear_persisted_permissions(
                 ws.ctx.session_id, reason=reason, decision="deny")
         bus = getattr(ws.ctx, "event_bus", None)
@@ -2876,6 +3184,8 @@ class DaemonServer:
                 }
             ws.attached_clients.add(client)
             ws.last_activity = time.time()
+            ws.persist_snapshot = True
+            self._persist_durable_session(ws)
             return 200, self._session_view(
                 ws, extra={"attached": True, "resolved": True,
                            "created": False, "mode": "daemon"})
@@ -2899,6 +3209,8 @@ class DaemonServer:
                 return exc.status, payload
             ws.attached_clients.add(client)
             ws.last_activity = time.time()
+            ws.persist_snapshot = True
+            self._persist_durable_session(ws)
             return 200, self._session_view(
                 ws, extra={"attached": True, "resolved": True,
                            "created": False, "mode": "daemon"})
@@ -2920,6 +3232,7 @@ class DaemonServer:
             return 400, {"error": f"{type(exc).__name__}: {exc}"}
         ws.background = bool(body.get("background", False))
         ws.attached_clients.add(client)
+        self._persist_durable_session(ws)
         return 201, self._session_view(
             ws, extra={"attached": False, "resolved": False,
                        "created": True, "mode": "daemon"})
@@ -2998,6 +3311,12 @@ class DaemonServer:
         ws.error = ""
         ws.state = "running"
         ws.last_activity = time.time()
+        ws.persist_snapshot = True
+        # R15 F1: mirror the user turn into project history and snapshot the
+        # running state before the worker starts.
+        self._ensure_history_session(ws)
+        self._record_history_turn(ws, "user", task)
+        self._persist_durable_session(ws)
         # WP-9009: a fresh prompt starts from a CLEAR cancel event, so a prior
         # cancel (which set `ctx.cancel_event`) can never permanently poison the
         # session's next run.
@@ -3434,6 +3753,13 @@ class DaemonServer:
                          "completion": int(tokens.get("completion") or 0),
                          "total": int(tokens.get("total") or 0)}
             ws.cost_usd = cost_usd
+            if reply and str(reply).strip():
+                self._record_history_turn(
+                    ws, "assistant", str(reply),
+                    checkpoint_id=ws.checkpoint_id,
+                    tokens_in=int(ws.tokens.get("prompt") or 0),
+                    tokens_out=int(ws.tokens.get("completion") or 0),
+                    cost_usd=float(ws.cost_usd or 0.0))
             if ctx.cancel_event.is_set():
                 # W041: /cancel during an active run is a cancellation, never
                 # `done`/success with an empty error.
@@ -3520,6 +3846,7 @@ class DaemonServer:
             plane.end_atomic()
             self._clear_run_grants(ws)
             ws.last_activity = time.time()
+            self._persist_durable_session(ws)
             try:
                 cfg.__dict__.pop("_steer", None)
             except (AttributeError, TypeError, KeyError) as exc:
@@ -3605,6 +3932,17 @@ class DaemonServer:
             else:
                 ws.state = "idle"
         ws.last_activity = time.time()
+        # Explicit cancellation is terminal for restart recovery: forget the
+        # durable snapshot so a stopped/restarted daemon never resurrects a
+        # cancelled session (a later prompt/attach re-engages persistence).
+        ws.persist_snapshot = False
+        store = getattr(self, "_durable_sessions", None)
+        if store is not None:
+            try:
+                store.remove_session(ws.session_id)
+            except Exception as exc:
+                logger.debug("Could not remove cancelled session %s: %s",
+                             ws.session_id, exc)
         return 200, {"ok": True, "session_id": ws.session_id,
                      "cancelled": True}
 

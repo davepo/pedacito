@@ -598,3 +598,134 @@ def test_daemon_steer_visible_in_control_and_diff_has_fallback_sample(
     assert diff_body["diff"].strip()
     assert "app.py" in diff_body["diff"]
     assert "+LIMIT = 35" in diff_body["diff"]
+
+
+def test_daemon_sessions_survive_restart_with_history_and_reviews(
+        tmp_path, capsys):
+    """R13/R15 F1+F2: daemon sessions survive stop/restart in history and
+    staged reviews recover as pending, revalidated proposals (never an
+    auto-applied grant or resurrected terminal decision)."""
+    from pedacito import session_store
+
+    state = tmp_path / "state"
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+    calls: list[str] = []
+
+    def runner(ctx, task, apply_):
+        calls.append(str(task))
+        return {
+            "reply": "history reply",
+            "changed_files": [],
+            "tokens": {"prompt": 12, "completion": 5},
+        }
+
+    srv = daemon.DaemonServer(state_dir=state, runner=runner)
+    info = srv.start()
+    token = info["token"]
+    try:
+        code, created = _request(
+            info, "POST", "/v1/sessions", {"root": str(root)}, token=token)
+        assert code == 201, created
+        sid = created["session_id"]
+        code, second = _request(
+            info, "POST", "/v1/sessions", {"root": str(root)}, token=token)
+        assert code == 201, second
+        sid2 = second["session_id"]
+        code, prompt = _request(
+            info, "POST", f"/v1/sessions/{sid}/prompt",
+            {"task": "record history", "background": True}, token=token)
+        assert code == 202, prompt
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if srv.get_session(sid).state == "done":
+                break
+            time.sleep(0.02)
+        assert srv.get_session(sid).state == "done"
+        ws = srv.get_session(sid)
+        rows, added, removed, hunks = review_mod.build_diff(
+            "x = 1\n", "x = 2\n")
+        fd = review_mod.FileDiff(
+            "a.py", rows, added, removed, review_mod._sha("x = 1\n"),
+            "x = 2\n", "edit", hunks=hunks, before_text="x = 1\n")
+        staged = ws.ctx.review_queue.stage(
+            task="staged change", diffs=[fd],
+            writer=lambda: review_mod.write_files(root, [fd], None))
+        rejected = ws.ctx.review_queue.stage(
+            task="rejected change", diffs=[fd],
+            writer=lambda: review_mod.write_files(root, [fd], None))
+        ok, _detail = ws.ctx.review_queue.decide(
+            rejected.review_id, "reject")
+        assert ok
+        srv.stop()
+    finally:
+        try:
+            srv.stop(drain_timeout_s=0.2)
+        except Exception:
+            pass
+
+    # A fresh daemon process on the same state dir restores both sessions.
+    srv2 = daemon.DaemonServer(state_dir=state, runner=runner)
+    info2 = srv2.start()
+    token2 = info2["token"]
+    try:
+        code, listed = _request(info2, "GET", "/v1/sessions", token=token2)
+        assert code == 200
+        ids = {s["session_id"] for s in listed["sessions"]}
+        assert {sid, sid2} <= ids
+        code, meta = _request(
+            info2, "GET", f"/v1/sessions/{sid}", token=token2)
+        assert code == 200, meta
+        assert meta["task"] == "record history"
+        assert meta["tokens"]["prompt"] == 12
+        assert meta["tokens"]["completion"] == 5
+        code, meta2 = _request(
+            info2, "GET", f"/v1/sessions/{sid2}", token=token2)
+        assert code == 200, meta2
+        # Project history (SessionStore + `pdc history --json`) survives.
+        with session_store.SessionStore(root, read_only=True) as store:
+            record = store.get_session(sid)
+            assert record is not None and record.mode == "daemon"
+            turns = [t.content for t in store.lineage(sid)]
+            assert "record history" in turns
+            assert "history reply" in turns
+        capsys.readouterr()
+        assert cli.main(["history", str(root), "--json"]) == 0
+        history = json.loads(capsys.readouterr().out)
+        assert any(row.get("kind") == "session"
+                   and row.get("id") == sid
+                   for row in history["timeline"])
+        # The pending staged review is recoverable via the SAME session id,
+        # while the rejected decision is not resurrected and nothing was
+        # written before an explicit apply.
+        assert (root / "a.py").read_text(encoding="utf-8") == "x = 1\n"
+        assert meta["pending_review_ids"] == [staged.review_id]
+        assert rejected.review_id not in meta["pending_review_ids"]
+        code, snap = _request(
+            info2, "GET", f"/v1/sessions/{sid}/control", token=token2)
+        assert code == 200
+        assert snap["control"]["pending_review_ids"] == [staged.review_id]
+        code, applied = _request(
+            info2, "POST", f"/v1/sessions/{sid}/review",
+            {"review_id": staged.review_id, "action": "apply"},
+            token=token2)
+        assert code == 200 and applied["ok"] is True, applied
+        assert (root / "a.py").read_text(encoding="utf-8") == "x = 2\n"
+        # A fresh stage after restart gets a fresh id (no collision with the
+        # recovered/terminal durable history) and remains a pending proposal.
+        rows2, added2, removed2, hunks2 = review_mod.build_diff(
+            "x = 2\n", "x = 3\n")
+        fd2 = review_mod.FileDiff(
+            "a.py", rows2, added2, removed2, review_mod._sha("x = 2\n"),
+            "x = 3\n", "edit", hunks=hunks2, before_text="x = 2\n")
+        fresh = srv2.get_session(sid).ctx.review_queue.stage(
+            task="fresh after restart", diffs=[fd2],
+            writer=lambda: review_mod.write_files(root, [fd2], None))
+        assert fresh.review_id not in {
+            staged.review_id, rejected.review_id}
+        with session_store.SessionStore(root, read_only=True) as store:
+            row = store.get_staged_review(sid, fresh.review_id)
+        assert row is not None and row["status"] == "pending"
+    finally:
+        srv2.stop()
