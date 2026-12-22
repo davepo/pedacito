@@ -368,12 +368,70 @@ def _reconcile_legacy_modality(model: str, modality: str, labels, recipe,
     return mod, labs, rec
 
 
-def profile_is_image_model(cfg, name: str | None = None) -> bool:
+def _classify_profile_image(cfg, model: str, modality: str, labels, recipe,
+                            base_url: str, *, probe_server: bool = False,
+                            timeout: float = 1.0) -> bool:
+    """Classify one profile after filling metadata gaps.
+
+    Explicit profile metadata always wins. When it is absent the cached
+    model-card metadata is consulted, and callers that are about to contact
+    the endpoint anyway (calibration) can pass ``probe_server=True`` so live
+    authoritative labels/recipe veto an image-looking model name. Only a
+    metadata-free endpoint falls through to the model-id heuristic.
+    """
+    if metadata_modality(labels=labels, recipe=recipe) is None:
+        cached: dict = {}
+        if model and base_url:
+            try:
+                from . import modelcard
+                cached = modelcard.server_metadata_for(base_url, model)
+            except Exception:
+                cached = {}
+        live: dict = {}
+        if probe_server and model and base_url:
+            headers = None
+            try:
+                from .llm import _api_key
+                key = _api_key(cfg) or ""
+                if key:
+                    headers = {"Authorization": f"Bearer {key}"}
+            except Exception:
+                headers = None
+            try:
+                live = fetch_server_model_metadata(
+                    base_url, model, headers=headers, timeout=timeout)
+            except Exception:
+                live = {}
+        # Live server metadata is freshest; the cached card fills any gap.
+        for source in (live, cached):
+            if not isinstance(source, dict):
+                continue
+            if labels is None and source.get("labels") is not None:
+                labels = source.get("labels")
+            if not recipe and source.get("recipe"):
+                recipe = source.get("recipe")
+            if metadata_modality(labels=labels, recipe=recipe) is not None:
+                break
+    modality, labels, recipe = _reconcile_legacy_modality(
+        model, modality, labels, recipe, base_url)
+    return is_image_model(model, labels=labels, recipe=recipe,
+                          modality=modality or None)
+
+
+def profile_is_image_model(cfg, name: str | None = None, *,
+                           probe_server: bool = False,
+                           timeout: float = 1.0) -> bool:
     """True when profile `name` (the active profile when None) is an image
     generator, from its `modality`, server labels/recipe, and `model` (or the
     top-level config). A legacy explicit ``modality="image"`` contradicted by
     authoritative server metadata (labels/recipe or a cached metadata card) is
-    reconciled to text; with no contradicting metadata it is preserved."""
+    reconciled to text; with no contradicting metadata it is preserved.
+
+    ``probe_server=True`` is opt-in (calibration dispatch): when the profile
+    and cached card carry no labels/recipe, one bounded GET of the endpoint's
+    `/models` listing supplies authoritative metadata before the name
+    heuristic is considered. Rendering/listing callers keep the no-network
+    default."""
     if name is None:
         name = str(getattr(cfg, "active_profile", "") or "")
     profiles = getattr(cfg, "profiles", None) or {}
@@ -384,20 +442,16 @@ def profile_is_image_model(cfg, name: str | None = None) -> bool:
         if modality or model:
             base_url = str(
                 body.get("base_url") or getattr(cfg, "base_url", "") or "")
-            modality, labels, recipe = _reconcile_legacy_modality(
-                model, modality, body.get("labels"), body.get("recipe"),
-                base_url)
-            return is_image_model(
-                model, labels=labels, recipe=recipe,
-                modality=modality or None)
+            return _classify_profile_image(
+                cfg, model, modality, body.get("labels"), body.get("recipe"),
+                base_url, probe_server=probe_server, timeout=timeout)
     modality = str(getattr(cfg, "modality", "") or "").strip()
     model = str(getattr(cfg, "model", "") or "")
     base_url = str(getattr(cfg, "base_url", "") or "")
-    modality, labels, recipe = _reconcile_legacy_modality(
-        model, modality, getattr(cfg, "labels", None),
-        getattr(cfg, "recipe", None), base_url)
-    return is_image_model(model, labels=labels, recipe=recipe,
-                          modality=modality or None)
+    return _classify_profile_image(
+        cfg, model, modality, getattr(cfg, "labels", None),
+        getattr(cfg, "recipe", None), base_url,
+        probe_server=probe_server, timeout=timeout)
 
 
 def _profile_cfg(cfg, name: str):

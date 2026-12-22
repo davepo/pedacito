@@ -3983,7 +3983,7 @@ def run_calibrate(job: Job, opts: dict) -> None:
     cfg = config_mod.load(root=root, profile=name or None,
                           require_hardware=False, warn_budgets=False)
     label = name or cfg.active_profile or "the current config"
-    if imagegen.profile_is_image_model(cfg):
+    if imagegen.profile_is_image_model(cfg, probe_server=True):
         from .. import isolation as _isolation
         cfg._cancel_event = job.cancel_event
         STATE.add_message(
@@ -4095,7 +4095,7 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
         for idx, (n, cfg) in enumerate(todo):
             if job.cancelled:
                 break
-            if imagegen.profile_is_image_model(cfg):
+            if imagegen.profile_is_image_model(cfg, probe_server=True):
                 with STATE.lock:
                     job.title = (f"probing image {n} "
                                  f"({idx + 1}/{len(todo)})")

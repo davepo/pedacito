@@ -635,7 +635,7 @@ def _cmd_calibrate(args, cfg) -> int:
         print(modelcard.render(existing))
         print("\nA fresh card exists; pass --recalibrate to measure again.")
         return 0
-    if imagegen.profile_is_image_model(cfg):
+    if imagegen.profile_is_image_model(cfg, probe_server=True):
         from .. import isolation as _isolation
         card = modelcard.calibrate_image_model(cfg, verbose=True)
         with _isolation.owner_config_change():
@@ -708,7 +708,7 @@ def _calibrate_all(args) -> int:
     failed: list[str] = []
     try:
         for n, cfg in todo:
-            if imagegen.profile_is_image_model(cfg):
+            if imagegen.profile_is_image_model(cfg, probe_server=True):
                 print(f"\n=== probing image profile '{n}' ({cfg.model}) [image] ===",
                       file=sys.stderr)
                 try:
@@ -984,7 +984,7 @@ def _scan_calibrate(models: list[dict], quick: bool) -> None:
     from .. import isolation as _isolation, leases
     try:
         for cfg in todo:
-            if imagegen.profile_is_image_model(cfg):
+            if imagegen.profile_is_image_model(cfg, probe_server=True):
                 card = modelcard.calibrate_image_model(cfg, verbose=True)
                 with _isolation.owner_config_change():
                     modelcard.save_card(card)
