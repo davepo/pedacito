@@ -1635,6 +1635,7 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | Setting | Default | Meaning |
 |---|---|---|
 | `timeout` | `600.0` | Seconds to wait for one request before failing. |
+| `progress_timeout` | `120.0` | Seconds without response or streamed-token progress before the client aborts a stalled request as non-retryable. `0` disables the watchdog; `timeout` still caps one request. |
 | `max_concurrency` | `0` | Concurrent requests this endpoint can serve. |
 | `max_consecutive_failures` | `3` | Stop a batch after this many failures in a row. |
 | `max_tokens_summary` | `220` | Output-token budget for one indexing summary call. |

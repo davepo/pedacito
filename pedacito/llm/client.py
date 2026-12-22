@@ -58,7 +58,7 @@ from .tokens import (
     merge_consecutive,
     repair_truncated_json,
 )
-from .streaming import CallTiming, RetryPolicy
+from .streaming import CallTiming, RetryPolicy, _RequestProgressWatch
 from .routing import (
     _api_key,
     _is_local_server,
@@ -1333,11 +1333,135 @@ class LLMClient(
                 "is a time-budget stop, not a server failure. `timeout` is "
                 f"{self.cfg.timeout:g}s; raise --max-minutes (or "
                 "max_task_seconds) to allow more.")
-        return LLMError(
+        err = LLMError(
             f"The server at {self.cfg.base_url} did not answer within "
             f"{self.cfg.timeout:g}s (`timeout` in your config). A slow "
             "local model may need a larger timeout; a hosted API may be "
             "overloaded.")
+        err.retryable = False
+        # R10-F02: a timed-out local request must fail fast instead of being
+        # replayed into a stalled/crawling backend.
+        err.non_replayable = True
+        err.hard_quota = False
+        return err
+
+    @staticmethod
+    def _shutdown_response_socket(response) -> None:
+        """Shutdown the underlying socket of a live response so a blocked
+        stream read returns immediately instead of waiting for its timeout."""
+        import socket as _socket
+        raw = getattr(response, "raw", None)
+        if raw is None:
+            return
+        candidates = []
+        for holder in (raw, getattr(raw, "_connection", None),
+                       getattr(raw, "connection", None),
+                       getattr(raw, "_fp", None)):
+            if holder is None:
+                continue
+            sock = getattr(holder, "sock", None)
+            if sock is not None:
+                candidates.append(sock)
+            inner = getattr(holder, "fp", None)
+            if inner is not None:
+                candidates.append(inner)
+                raw_inner = getattr(inner, "raw", None)
+                if raw_inner is not None:
+                    candidates.append(getattr(raw_inner, "_sock", raw_inner))
+        seen: set[int] = set()
+        for sock in candidates:
+            if sock is None or not isinstance(sock, _socket.socket):
+                continue
+            if id(sock) in seen:
+                continue
+            seen.add(id(sock))
+            try:
+                sock.shutdown(_socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def _abort_for_progress_watch(self) -> None:
+        """Abort the in-flight socket/response for a stalled request."""
+        self._abort_active_connections()
+        with self._active_response_lock:
+            response = self._active_response
+        if response is not None:
+            self._shutdown_response_socket(response)
+            _close(response)
+
+    def _start_request_watch(self, cancel_event=None):
+        """Start a client-side progress watchdog for one request attempt.
+
+        The watchdog aborts a request that makes no forward progress for
+        ``cfg.progress_timeout`` seconds (or exceeds the effective request
+        timeout, or is cancelled while a blocking socket read is parked).
+        Bounded client-side mitigation for R10-F02: it never changes server
+        model residency or unload behavior.
+        """
+        try:
+            stall = float(getattr(self.cfg, "progress_timeout", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            stall = 0.0
+        if stall != stall or stall == float("inf") or stall < 0:
+            stall = 0.0
+        req_timeout = float(self._effective_timeout())
+        watch = _RequestProgressWatch(
+            stall_timeout=stall,
+            total_timeout=req_timeout,
+            cancel_check=(lambda: self._cancel_requested(cancel_event)),
+            on_abort=self._abort_for_progress_watch,
+        )
+        self._request_local.watch = watch
+        watch.start()
+        return watch
+
+    def _progress_touch(self) -> None:
+        """Record forward progress (response headers or a streamed line)."""
+        watch = getattr(getattr(self, "_request_local", None), "watch", None)
+        if watch is not None:
+            watch.touch()
+
+    def _watch_fired(self) -> bool:
+        """True when the active attempt's progress watchdog has fired."""
+        watch = getattr(getattr(self, "_request_local", None), "watch", None)
+        return bool(getattr(watch, "reason", "")) if watch is not None else False
+
+    def _watch_error(self, watch):
+        """Turn a fired progress watchdog into a typed, non-retryable error."""
+        reason = getattr(watch, "reason", "")
+        if not reason:
+            return None
+        if reason == "cancel":
+            return RunCancelledError(
+                "Stopped by user; the request was cancelled.")
+        if reason == "stall":
+            try:
+                limit = float(getattr(self.cfg, "progress_timeout", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                limit = 0.0
+            idle = float(getattr(watch, "idle_s", 0.0) or 0.0)
+            self._emit_event(
+                "timeout", timeout_s=round(idle, 1), reason_code="server_stall")
+            err = LLMError(
+                f"The server at {self.cfg.base_url} stalled: no response or "
+                f"token progress for {idle:.1f}s (progress_timeout={limit:g}s). "
+                "The request was stopped instead of being retried against a "
+                "stalled/crawling backend. Check server health/residency "
+                "before retrying; raise progress_timeout for genuinely slow "
+                "local models, or set it to 0 to disable this guard.")
+            err.retryable = False
+            err.non_replayable = True
+            err.hard_quota = False
+            return err
+        total = float(getattr(watch, "total_timeout", 0.0) or 0.0)
+        err = self._timeout_error(total or float(self._effective_timeout()))
+        err.retryable = False
+        err.non_replayable = True
+        return err
 
     def _check_run_deadline(self) -> None:
         """Refuse a retry that would start after the run's or the task's
@@ -1481,6 +1605,7 @@ class LLMClient(
         with self._active_response_lock:
             response = self._active_response
         if response is not None:
+            self._shutdown_response_socket(response)
             _close(response)
 
     def reset_cancel(self) -> None:
@@ -2332,8 +2457,36 @@ class LLMClient(
                 self._check_device_lease()
             attempt_mono0 = time.monotonic()
             attempt_wall0 = time.time()
+            # R10-F02: bound every attempt with a client-side progress
+            # watchdog so a stalled/crawling backend cannot park the call or
+            # be replayed in a runaway POST loop.
+            watch = self._start_request_watch(cancel_event)
             try:
-                return fn(*call_args, **call_kwargs)
+                try:
+                    try:
+                        result = fn(*call_args, **call_kwargs)
+                    except BaseException as exc:
+                        fired = self._watch_error(watch)
+                        if fired is not None:
+                            if (not isinstance(fired, RunCancelledError)
+                                    and not getattr(
+                                        watch, "_error_recorded", False)):
+                                watch._error_recorded = True
+                                self._record_failure()
+                            raise fired from exc
+                        raise
+                    fired = self._watch_error(watch)
+                    if fired is not None:
+                        if (not isinstance(fired, RunCancelledError)
+                                and not getattr(
+                                    watch, "_error_recorded", False)):
+                            watch._error_recorded = True
+                            self._record_failure()
+                        raise fired
+                    return result
+                finally:
+                    watch.stop()
+                    self._request_local.watch = None
             except LeaseLostError:
                 if headroom_v2:
                     self.reconcile_reservation(reason="lease_lost")
@@ -2606,6 +2759,7 @@ class LLMClient(
                     )
                     or self._has_accepted_side_effects(e, self)
                     or bool(getattr(e, "hard_quota", False))
+                    or bool(getattr(e, "non_replayable", False))
                 )
                 if non_replayable:
                     if headroom_v2 and not isinstance(e, BudgetExceeded):
@@ -2656,6 +2810,16 @@ class LLMClient(
                                 unbilled=bool(getattr(e, "unbilled", False)),
                                 status_code=getattr(e, "status_code", None),
                             )
+                        # Bounded-retry diagnostic: state the exact attempt
+                        # budget instead of hiding the repeated POST loop.
+                        try:
+                            e.attempts = drop_waits + 1
+                        except Exception:
+                            pass
+                        print(
+                            f"[giving up after {drop_waits + 1} attempts: "
+                            "the model server kept dropping before any "
+                            "output]", file=sys.stderr)
                         raise
                     drop_waits += 1
                     if headroom_v2:

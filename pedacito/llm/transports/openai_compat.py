@@ -791,6 +791,8 @@ class _OpenAICompatMixin:
                 raise RunCancelledError(
                     "Stopped by user; nothing was read from the reply.")
             for raw in r.iter_lines(decode_unicode=True):
+                if self._watch_fired():
+                    raise RuntimeError("request progress watchdog fired")
                 if self._cancel_requested(external_cancel):
                     cancelled = True
                     break
@@ -800,12 +802,14 @@ class _OpenAICompatMixin:
                 # the bytes branch is belt-and-braces for a custom session.
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8", "replace")
-                if sse_data_seen == 0 and not raw.startswith(":") \
-                        and prelude_chars < 2_000_000:
-                    prelude.append(raw)
-                    prelude_chars += len(raw)
                 if raw.startswith(":"):
                     continue                    # SSE comment / keep-alive
+                # A real stream line is forward progress for the stall watch;
+                # keep-alive comments deliberately do NOT reset it.
+                self._progress_touch()
+                if sse_data_seen == 0 and prelude_chars < 2_000_000:
+                    prelude.append(raw)
+                    prelude_chars += len(raw)
                 if raw.startswith("data:"):
                     body = raw[5:].lstrip()
                 else:
@@ -1068,6 +1072,23 @@ class _OpenAICompatMixin:
             committed = bool(
                 text.strip() or reasoning_text or tool_call_parts)
             self.stream_tokens_committed = committed
+            if isinstance(dropped, requests.exceptions.Timeout):
+                # R10-F02: a read timeout means a stalled/slow backend, not a
+                # transient drop; fail fast (keeping partial_text for the UI)
+                # instead of replaying the POST into a crawling server.
+                err = self._timeout_error(self._effective_timeout())
+                err.retryable = False
+                err.non_replayable = True
+                err.hard_quota = False
+                err.tokens_committed = committed
+                raise _classify_error(
+                    err,
+                    retryable=False,
+                    hard_quota=False,
+                    tokens_committed=committed,
+                    unbilled=False,
+                    post_accept_ambiguous=True,
+                ) from dropped
             if not text.strip():
                 oom = _oom_hint(str(dropped))
                 raise _classify_error(
@@ -1218,6 +1239,8 @@ class _OpenAICompatMixin:
                 raise RunCancelledError(
                     "Stopped by user; nothing was read from the reply.")
             for raw in r.iter_lines(decode_unicode=True):
+                if self._watch_fired():
+                    raise RuntimeError("request progress watchdog fired")
                 if self._cancel_requested(external):
                     self.partial_text = strip_reasoning("".join(out))
                     raise RunCancelledError(
@@ -1227,7 +1250,10 @@ class _OpenAICompatMixin:
                     continue
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8", "replace")
-                if raw.startswith(":") or not raw.startswith("data:"):
+                if raw.startswith(":"):
+                    continue
+                self._progress_touch()
+                if not raw.startswith("data:"):
                     continue
                 body = raw[5:].lstrip()
                 if body.strip() == "[DONE]":
@@ -1342,6 +1368,20 @@ class _OpenAICompatMixin:
             committed = bool(
                 partial.strip() or reasoning_parts or tool_call_parts)
             self.stream_tokens_committed = committed
+            if isinstance(e, requests.exceptions.Timeout):
+                err = self._timeout_error(self._effective_timeout())
+                err.retryable = False
+                err.non_replayable = True
+                err.hard_quota = False
+                err.tokens_committed = committed
+                raise _classify_error(
+                    err,
+                    retryable=False,
+                    hard_quota=False,
+                    tokens_committed=committed,
+                    unbilled=False,
+                    post_accept_ambiguous=True,
+                ) from e
             oom = _oom_hint(str(e))
             raise _classify_error(
                 LLMError(

@@ -116,6 +116,11 @@ class Config:
     # own default).
     image_default_steps: int = 0
     timeout: float = 600.0
+    # Seconds without forward progress (response bytes or streamed tokens)
+    # before the client aborts a request as stalled. A stalled/crawling local
+    # backend used to keep a long client waiting/retrying for minutes; 0
+    # disables the progress watchdog (the hard `timeout` still applies).
+    progress_timeout: float = 120.0
     # Concurrent requests this endpoint can serve. Local servers default to
     # one stream; a local-moe server is always pinned to 1 (its prefill and
     # weight residency assume a single queue). 0 = let the runtime decide.

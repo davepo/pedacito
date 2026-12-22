@@ -804,6 +804,9 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # call for it. false turns engine schemas off everywhere.
 # timeout: seconds per request. load_wait_seconds: model load wait.
 # max_consecutive_failures: abort an indexing batch after N failures.
+# progress_timeout: seconds without response/token progress before a stalled
+# request is aborted (0 disables; `timeout` still caps one request).
+# progress_timeout = 120.0
 # Image generation (opt-in discovery modality): `modality = "image"` marks a
 # profile as an image generator; `image_profile` names the [profiles.*] table
 # whose server serves /images/generations (Lemonade sd-cpp/Flux, or a hosted

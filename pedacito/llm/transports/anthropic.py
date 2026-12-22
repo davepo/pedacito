@@ -277,7 +277,10 @@ class _AnthropicTransportMixin:
                 emit()
 
         def cancel_check() -> bool:
-            return self._cancel_requested(external_cancel)
+            if self._cancel_requested(external_cancel):
+                return True
+            fired = getattr(self, "_watch_fired", None)
+            return bool(fired()) if callable(fired) else False
 
         self._mark_attempt_dispatched()
         try:
@@ -304,6 +307,7 @@ class _AnthropicTransportMixin:
 
         seen_tool = [False]
         saw_message_stop = [False]
+        _touch_progress = getattr(self, "_progress_touch", None)
 
         class _AnthropicStreamProxy:
             def __init__(self, resp):
@@ -313,6 +317,9 @@ class _AnthropicTransportMixin:
                 for raw in self._resp.iter_lines(*args, **kwargs):
                     line = (raw.decode("utf-8", "replace")
                             if isinstance(raw, bytes) else str(raw or ""))
+                    if line and not line.startswith(":") and callable(
+                            _touch_progress):
+                        _touch_progress()
                     if "message_stop" in line:
                         saw_message_stop[0] = True
                     if line.startswith("data:") and (
@@ -421,6 +428,20 @@ class _AnthropicTransportMixin:
             self.stream_tokens_committed = committed
             self.last_stream_content = text[-_STREAM_LIVE_BUFFER:]
             self.last_stream_reasoning = reasoning_text[-_STREAM_LIVE_BUFFER:]
+            if isinstance(dropped, requests.exceptions.Timeout):
+                err = self._timeout_error(self._effective_timeout())
+                err.retryable = False
+                err.non_replayable = True
+                err.hard_quota = False
+                err.tokens_committed = committed
+                raise _classify_error(
+                    err,
+                    retryable=False,
+                    hard_quota=False,
+                    tokens_committed=committed,
+                    unbilled=False,
+                    post_accept_ambiguous=True,
+                ) from dropped
             if text.strip() and not seen_tool[0]:
                 self.stream_truncated = True
                 self._account({}, None, time.time() - t0, prompt_est, text)

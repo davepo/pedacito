@@ -1626,6 +1626,7 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | Ajuste | Por defecto | Significado |
 |---|---|---|
 | `timeout` | `600.0` | Segundos de espera de una petición antes de fallar. |
+| `progress_timeout` | `120.0` | Segundos sin respuesta ni progreso de tokens en streaming antes de que el cliente aborte una petición atascada sin reintentarla. `0` desactiva el vigilante; `timeout` sigue limitando cada petición. |
 | `max_concurrency` | `0` | Peticiones concurrentes que este endpoint puede atender. |
 | `max_consecutive_failures` | `3` | Detiene un lote tras esta cantidad de fallos seguidos. |
 | `max_tokens_summary` | `220` | Presupuesto de tokens de salida para una llamada de resumen de indexación. |
