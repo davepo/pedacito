@@ -1777,6 +1777,94 @@ def plan_campaign(
     return plan
 
 
+class _RootStateLock:
+    """Reader/writer lock guarding the campaign project working tree.
+
+    Root checkpoints and git merges mutate the project tree and take this lock
+    exclusively. Worktree creation only inspects the root (its refuse-dirty
+    check) and registers a new worktree, so parallel WPs create worktrees
+    concurrently through ``shared()`` -- but never while a checkpoint/merge is
+    in flight. Writers are preferred so merges cannot starve behind a steady
+    stream of new worktree creations.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._readers = 0
+        self._writer: int | None = None
+        self._write_depth = 0
+        self._writer_read_depth = 0
+        self._waiting_writers = 0
+
+    def _acquire_write(self) -> None:
+        tid = threading.get_ident()
+        with self._cond:
+            if self._writer == tid:
+                self._write_depth += 1
+                return
+            self._waiting_writers += 1
+            try:
+                while self._writer is not None or self._readers:
+                    self._cond.wait()
+            finally:
+                self._waiting_writers -= 1
+            self._writer = tid
+            self._write_depth = 1
+
+    def _release_write(self) -> None:
+        with self._cond:
+            self._write_depth -= 1
+            if self._write_depth == 0:
+                self._writer = None
+                self._cond.notify_all()
+
+    def _acquire_read(self) -> None:
+        tid = threading.get_ident()
+        with self._cond:
+            if self._writer == tid:
+                self._writer_read_depth += 1
+                return
+            while self._writer is not None or self._waiting_writers:
+                self._cond.wait()
+            self._readers += 1
+
+    def _release_read(self) -> None:
+        tid = threading.get_ident()
+        with self._cond:
+            if self._writer == tid and self._writer_read_depth:
+                self._writer_read_depth -= 1
+                return
+            self._readers -= 1
+            if self._readers == 0:
+                self._cond.notify_all()
+
+    # Default context-manager use is exclusive, matching the prior RLock
+    # semantics for checkpoint/merge callers.
+    def __enter__(self) -> _RootStateLock:
+        self._acquire_write()
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        self._release_write()
+        return False
+
+    def shared(self) -> _RootStateReadGuard:
+        return _RootStateReadGuard(self)
+
+
+class _RootStateReadGuard:
+    def __init__(self, lock: _RootStateLock) -> None:
+        self._lock = lock
+
+    def __enter__(self) -> _RootStateReadGuard:
+        self._lock._acquire_read()
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        self._lock._release_read()
+        return False
+
+
 class CampaignPlanner:
     """Stateful wrapper around :func:`plan_campaign` (holds an index/cfg)."""
 
@@ -2818,7 +2906,7 @@ class CampaignRunner:
         self._wp_by_id: dict[str, WorkPackage] = {}
         self._step_counter = 0
         self._step_lock = threading.Lock()
-        self._merge_lock = threading.RLock()
+        self._merge_lock = _RootStateLock()
         self._index_lock = threading.RLock()
         self._init_lock = threading.RLock()
         self._externally_paused = False
@@ -4450,15 +4538,15 @@ class CampaignRunner:
         ratchet.begin(root, step, task=wp.title)
         session_id = wp.session_branch_id or self._campaign_session_id
         try:
-            # Serialize worktree creation with the merge lock: a parallel WP's
-            # ``git merge`` into the root transiently dirties the working tree
-            # (merged files show as staged until the merge commit lands), and
-            # the refuse-dirty check inside worktree creation must never
+            # Exclude root mutations while creating the worktree: a parallel
+            # WP's ``git merge`` into the root transiently dirties the working
+            # tree (merged files show as staged until the merge commit lands),
+            # and the refuse-dirty check inside worktree creation must never
             # observe that mid-merge state -- same rationale as the checkpoint
-            # snapshot above. The merge itself holds ``_merge_lock`` for its
-            # whole duration, so creation under the same lock can only ever
-            # see a settled tree.
-            with self._merge_lock:
+            # snapshot above. Shared mode lets non-conflicting WPs create
+            # worktrees concurrently while still blocking behind any pending
+            # checkpoint/merge writer.
+            with self._merge_lock.shared():
                 handle = worktree.create_session_worktree(
                     root, f"campaign-{wp.wp_id}", session_id=session_id,
                     dirty_policy="refuse")
