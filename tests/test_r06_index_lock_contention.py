@@ -154,3 +154,46 @@ def test_pdc_index_retries_transient_lock_then_succeeds(
     with IndexStore(root, read_only=True) as store:
         names = {c.qualname for c in store.get_chunks_for_file("app.py")}
     assert "recovered_symbol" in names
+
+
+def test_get_index_commands_report_clean_lock_error_and_recover(
+        tmp_path, monkeypatch, capsys):
+    """The shared `_get_index` surfaces (map/engine and context/light) must
+    also fail cleanly under the same lock contention, not traceback."""
+    cfg_file = _cfg_file(tmp_path, monkeypatch)
+    for command in ("map", "context"):
+        root = tmp_path / command / "project"
+        root.mkdir(parents=True)
+        (root / "app.py").write_text(
+            "def old_symbol():\n    return 1\n", encoding="utf-8")
+        assert cli.main(_index_argv(root, cfg_file)) == 0
+        capsys.readouterr()
+
+        db = root / ".pedacito" / "index.db"
+        (root / "app.py").write_text(
+            "def refreshed_symbol():\n    return 2\n", encoding="utf-8")
+        _short_busy_waits(monkeypatch, attempts=2, backoff=0.0)
+        holder = sqlite3.connect(str(db), timeout=1)
+        try:
+            holder.execute("BEGIN EXCLUSIVE")
+            rc = cli.main([command, str(root), "--config", str(cfg_file)])
+            captured = capsys.readouterr()
+        finally:
+            holder.rollback()
+            holder.close()
+
+        assert rc != 0, (command, captured.err)
+        assert "Traceback" not in captured.err
+        assert "sqlite3.OperationalError" not in captured.err
+        error_lines = [ln for ln in captured.err.splitlines()
+                       if ln.strip().startswith("ERROR:")]
+        assert error_lines, (command, captured.err)
+        assert "locked" in error_lines[-1].lower()
+
+        rc2 = cli.main([command, str(root), "--config", str(cfg_file)])
+        captured2 = capsys.readouterr()
+        assert rc2 == 0, (command, captured2.err)
+        assert "Traceback" not in captured2.err
+        with IndexStore(root, read_only=True) as store:
+            names = {c.qualname for c in store.get_chunks_for_file("app.py")}
+        assert "refreshed_symbol" in names
