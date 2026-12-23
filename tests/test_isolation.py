@@ -791,9 +791,10 @@ def test_sandbox_wrap_adds_named_instance_tmp_for_protected_config(
 # ---------------------------------------------------------------------------
 
 def test_cli_isolated_refuses_unsupported_backend_and_cleans_up(tmp_path):
-    before = {p.name for p in Path("/tmp").glob("pedacito-isolated-*")} \
-        if Path("/tmp").is_dir() else set()
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
     env = _clean_env({
+        "TMPDIR": str(scratch),
         "HOME": str(tmp_path / "home"),
         "XDG_CONFIG_HOME": str(tmp_path / "home" / ".config"),
         "PEDACITO_ISOLATION_BACKEND": "win_restricted",
@@ -805,15 +806,14 @@ def test_cli_isolated_refuses_unsupported_backend_and_cleans_up(tmp_path):
     assert done.returncode == 2
     assert "ERROR:" in done.stderr
     assert "win_restricted" in done.stderr
-    after = {p.name for p in Path("/tmp").glob("pedacito-isolated-*")} \
-        if Path("/tmp").is_dir() else set()
-    assert after == before
+    assert not list(scratch.glob("pedacito-isolated-*"))
 
     # With a real native backend, isolated --version succeeds and leaves no
     # private home behind.
     caps = isolation.available_backends()
     if any(c.supports("isolated") for c in caps.values()):
         env2 = _clean_env({
+            "TMPDIR": str(scratch),
             "HOME": str(tmp_path / "home2"),
             "XDG_CONFIG_HOME": str(tmp_path / "home2" / ".config"),
         })
@@ -822,9 +822,7 @@ def test_cli_isolated_refuses_unsupported_backend_and_cleans_up(tmp_path):
             env=env2, cwd=str(REPO_ROOT), capture_output=True, text=True, encoding="utf-8",
             timeout=30)
         assert done.returncode == 0, done.stderr
-        after2 = {p.name for p in Path("/tmp").glob("pedacito-isolated-*")} \
-            if Path("/tmp").is_dir() else set()
-        assert after2 == before
+        assert not list(scratch.glob("pedacito-isolated-*"))
 
 
 def test_cli_env_isolated_flag_normalizes_whitespace_and_case(tmp_path):
@@ -867,7 +865,15 @@ def test_cli_protect_config_owner_upgrade_persists_and_is_owner_only(tmp_path):
         env=env, cwd=str(proj), capture_output=True, text=True, encoding="utf-8", timeout=30)
     assert done.returncode == 0, done.stderr
     assert "# Pedacito configuration." in done.stdout
+    assert cfg.read_bytes() == b'model = "builder"\n'
+    assert not (cfgdir / "config.toml.bak").exists()
+    done = subprocess.run(
+        [sys.executable, "-m", "pedacito", "--protect-config", "config",
+         "--upgrade"],
+        env=env, cwd=str(proj), capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
     # The owner upgrade wrote through the authenticated broker (no fallback).
+    assert cfg.stat().st_size > len(b'model = "builder"\n')
     assert 'model = "builder"' in cfg.read_text(encoding="utf-8")
     assert (cfgdir / "config.toml.bak").read_text(
         encoding="utf-8") == 'model = "builder"\n'
