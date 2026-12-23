@@ -3555,33 +3555,53 @@ class DaemonServer:
                 and bool(getattr(ws.ctx.cfg, "review", False))):
             apply_, review_, mode_name = False, True, "review"
         client = str(body.get("client_id") or body.get("clientId") or "http")
-        with self._lock:
-            if ws.state in _ACTIVE_STATES or ws.workers:
-                return 409, {"error": "session is busy"}
-            # WP-9009: while the daemon is quiescing (this root or globally),
-            # refuse NEW prompts so a concurrent `quiesce()` cannot be undercut
-            # by a freshly-admitted run. Active foreground sessions are left to
-            # drain on their own; only admission is refused here.
-            if self._quiescing_for(ws):
-                return 409, {"error": "session is quiescing"}
-            ws.background = ws.background or bool(body.get("background", False))
-            if ws.background:
-                limit = self._max_parallel(ws.ctx.cfg)
-                active_bg = sum(
-                    1 for s in self._sessions.values()
-                    if s.background and s.state in _ACTIVE_STATES)
-                if active_bg >= limit:
-                    return 429, {
-                        "error": f"max_parallel_sessions ({limit}) reached: "
-                                 f"{active_bg} background "
-                                 f"session(s) already running; cancel one or "
-                                 f"wait for it to finish"}
-            ws.attached_clients.add(client)
-            if review_:
-                self._spawn_prompt(ws, task, apply_, review=True)
-            else:
-                self._spawn_prompt(ws, task, apply_)
-            state = ws.state
+        deadline = time.monotonic() + 5.0
+        while True:
+            finishing: list[threading.Thread] = []
+            with self._lock:
+                if ws.state in _ACTIVE_STATES:
+                    return 409, {"error": "session is busy"}
+                if ws.workers:
+                    # A finished worker exposes idle/done before its finally
+                    # block persists and prunes itself from ws.workers. Wait
+                    # outside the admission lock so an immediate follow-up
+                    # prompt is accepted once cleanup finishes instead of a
+                    # spurious 409 "session is busy".
+                    if time.monotonic() >= deadline:
+                        return 409, {"error": "session is busy"}
+                    finishing = list(ws.workers)
+                else:
+                    # WP-9009: while the daemon is quiescing (this root or
+                    # globally), refuse NEW prompts so a concurrent `quiesce()`
+                    # cannot be undercut by a freshly-admitted run. Active
+                    # foreground sessions are left to drain on their own; only
+                    # admission is refused here.
+                    if self._quiescing_for(ws):
+                        return 409, {"error": "session is quiescing"}
+                    ws.background = ws.background or bool(
+                        body.get("background", False))
+                    if ws.background:
+                        limit = self._max_parallel(ws.ctx.cfg)
+                        active_bg = sum(
+                            1 for s in self._sessions.values()
+                            if s.background and s.state in _ACTIVE_STATES)
+                        if active_bg >= limit:
+                            return 429, {
+                                "error": f"max_parallel_sessions ({limit}) "
+                                         f"reached: {active_bg} background "
+                                         f"session(s) already running; cancel "
+                                         f"one or wait for it to finish"}
+                    ws.attached_clients.add(client)
+                    if review_:
+                        self._spawn_prompt(ws, task, apply_, review=True)
+                    else:
+                        self._spawn_prompt(ws, task, apply_)
+                    state = ws.state
+                    break
+            current = threading.current_thread()
+            for worker in finishing:
+                if worker is not current and worker.is_alive():
+                    worker.join(timeout=max(0.01, deadline - time.monotonic()))
         return 202, {
             "ok": True, "session_id": ws.session_id,
             "state": state, "mode": mode_name,

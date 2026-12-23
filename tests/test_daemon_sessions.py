@@ -729,3 +729,76 @@ def test_daemon_sessions_survive_restart_with_history_and_reviews(
         assert row is not None and row["status"] == "pending"
     finally:
         srv2.stop()
+
+
+def test_idle_state_not_visible_before_finished_worker_is_pruned(
+        tmp_path, monkeypatch):
+    """A prompt immediately after state=idle must never get 409 busy.
+
+    Regression: the worker exposed idle/done before its finally block pruned
+    the finished thread from ws.workers, so admission saw state=idle while a
+    worker was still listed and returned 409 "session is busy".
+    """
+    state = tmp_path / "state"
+    root = tmp_path / "p"
+    root.mkdir()
+    entered = threading.Event()
+    release = threading.Event()
+    armed = threading.Event()
+
+    def runner(ctx, task, apply_):
+        return {"reply": "done"}
+
+    srv = daemon.DaemonServer(state_dir=state, runner=runner)
+    original = srv._persist_durable_session
+
+    def slow_terminal_persist(ws):
+        if (armed.is_set()
+                and str(getattr(ws, "state", "") or "") in
+                ("idle", "done", "failed", "cancelled")
+                and not entered.is_set()):
+            entered.set()
+            release.wait(5)
+        original(ws)
+
+    monkeypatch.setattr(srv, "_persist_durable_session",
+                        slow_terminal_persist)
+    info = srv.start()
+    result: dict = {}
+    try:
+        code, created = _request(info, "POST", "/v1/sessions",
+                                 {"root": str(root)}, token=info["token"])
+        assert code == 201, created
+        sid = created["session_id"]
+        armed.set()
+        code, reply = _request(
+            info, "POST", f"/v1/sessions/{sid}/prompt",
+            {"task": "first"}, token=info["token"])
+        assert code == 202, reply
+        assert entered.wait(5), "terminal persist did not start"
+
+        def follow_up():
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                status, snap = _request(
+                    info, "GET", f"/v1/sessions/{sid}", token=info["token"])
+                if status == 200 and snap.get("state") == "idle":
+                    result["prompt"] = _request(
+                        info, "POST", f"/v1/sessions/{sid}/prompt",
+                        {"task": "second"}, token=info["token"])
+                    return
+                time.sleep(0.01)
+            result["timeout"] = True
+
+        follower = threading.Thread(target=follow_up, daemon=True)
+        follower.start()
+        time.sleep(0.15)
+        release.set()
+        follower.join(timeout=5)
+        assert not follower.is_alive()
+        assert "timeout" not in result, result
+        code, reply = result["prompt"]
+        assert code == 202, reply
+    finally:
+        release.set()
+        srv.stop()
