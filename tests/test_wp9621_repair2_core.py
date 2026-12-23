@@ -478,3 +478,80 @@ def test_repair2_mutated_gemini_destination_base_url_pauses_route_changed(
                 in (ei.value.pause.get("blocking_reasons") or ()))
         assert src.rec.count() == 0
         assert dst.rec.count() == 0
+
+
+# ------------------------------------- R02 profile-scoped explicit prices
+
+
+_PRICE_KEYS = (
+    "price_input_per_mtok",
+    "price_output_per_mtok",
+    "price_cached_per_mtok",
+    "price_cache_write_per_mtok",
+)
+
+
+def test_r02_cutover_strict_priced_profile_allows_and_unknown_refuses(
+    tmp_path,
+):
+    with _server("src") as src, _server("dst") as dst:
+        # Loader-shaped provenance: active profile owns explicit price_*.
+        cfg = _two_profile_cfg(
+            src, dst, src_provider="openai", src_model="astra-model",
+            dst_provider="openai", dst_model="neon-model")
+        for key in _PRICE_KEYS:
+            cfg.sources[key] = "profile 'src' (via --profile; explicit)"
+        cfg.profiles["dst"].update({
+            "price_input_per_mtok": 2.0,
+            "price_output_per_mtok": 1.0,
+            "price_cached_per_mtok": 0.5,
+            "price_cache_write_per_mtok": 1.0,
+        })
+        cfg.strict_cost_budget = True
+        ledger = _ledger(
+            tmp_path, name="r02-priced", strict=True, max_cost=1.0)
+        pol = _policy(
+            {"id": "ctx", "metric": "next_input_tokens", "operator": "gte",
+             "threshold": 1, "destination": "dst"},
+            initial="src")
+        sc.save_policy(ledger, cfg, pol, expected_revision=0, owner=True)
+        client = LLMClient(cfg)
+        with billing.use_ledger(ledger, cfg):
+            out = client.chat([{"role": "user", "content": "priced"}], 10)
+        assert out == "reply-from-dst"
+        assert src.rec.count() == 0
+        assert dst.rec.count() == 1
+        assert sc.get_status(ledger, cfg, owner=True)["stage"] == 1
+        with ledger._locked_state(mutate=False) as state:
+            settled = [e for e in state["entries"]
+                       if e.get("status") == "settled"]
+        assert settled and settled[-1]["price_status"] == "known"
+        assert "profile 'dst'" in settled[-1]["rate_source"]
+
+    with _server("src2") as src2, _server("dst2") as dst2:
+        # Destination with no explicit price fields must still fail closed.
+        cfg2 = _two_profile_cfg(
+            src2, dst2, src_provider="openai", src_model="astra-model",
+            dst_provider="openai", dst_model="neon-model")
+        # Same endpoint keeps the approved route fingerprint stable so the
+        # failure is specifically strict unknown-pricing refusal.
+        cfg2.profiles["dst"]["base_url"] = cfg2.profiles["src"]["base_url"]
+        for key in _PRICE_KEYS:
+            cfg2.sources[key] = "profile 'src' (via --profile; explicit)"
+            cfg2.profiles["dst"].pop(key, None)
+        cfg2.strict_cost_budget = True
+        ledger2 = _ledger(
+            tmp_path, name="r02-unknown", strict=True, max_cost=1.0)
+        pol2 = _policy(
+            {"id": "ctx", "metric": "next_input_tokens", "operator": "gte",
+             "threshold": 1, "destination": "dst"},
+            initial="src")
+        sc.save_policy(ledger2, cfg2, pol2, expected_revision=0, owner=True)
+        client2 = LLMClient(cfg2)
+        with billing.use_ledger(ledger2, cfg2):
+            with pytest.raises(Exception) as ei:
+                client2.chat([{"role": "user", "content": "unknown"}], 10)
+        assert "unknown" in str(ei.value).lower()
+        assert src2.rec.count() == 0
+        assert dst2.rec.count() == 0
+        assert sc.get_status(ledger2, cfg2, owner=True)["stage"] == 0

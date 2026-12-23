@@ -2553,15 +2553,37 @@ def apply_route_to_cfg(cfg: Any, route: Route, *, selected_profile: str = "",
         new.sources["base_url"] = "model policy route"
     if route.provider:
         new.provider = route.provider
+    token_price_keys = ("price_input_per_mtok", "price_output_per_mtok",
+                        "price_cached_per_mtok", "price_cache_write_per_mtok")
     if route.local:
-        for key in ("price_input_per_mtok", "price_output_per_mtok",
-                    "price_cached_per_mtok", "price_cache_write_per_mtok"):
+        for key in token_price_keys:
             setattr(new, key, 0.0)
+            new.sources[key] = "local endpoint (no hosted billing)"
     else:
         if route.price_input_per_mtok is not None:
             new.price_input_per_mtok = float(route.price_input_per_mtok)
         if route.price_output_per_mtok is not None:
             new.price_output_per_mtok = float(route.price_output_per_mtok)
+        # R02: the selected profile's own explicit price_* fields (including
+        # explicit zero cache rates) must carry its provenance after a route
+        # switch. Leaving the previous profile's source label makes billing's
+        # profile-scope check reject the new route as unknown pricing.
+        if selected_profile and isinstance(getattr(cfg, "profiles", None),
+                                           Mapping):
+            body = cfg.profiles.get(selected_profile) or {}
+            if isinstance(body, Mapping):
+                for key in token_price_keys:
+                    if key not in body or body[key] is None:
+                        continue
+                    raw = body[key]
+                    try:
+                        val = float(raw)
+                    except (TypeError, ValueError):
+                        val = raw
+                    setattr(new, key, val)
+                    new.sources[key] = (
+                        f"profile '{selected_profile}' "
+                        "(model policy route; explicit)")
     try:
         new._hosted_server = not bool(route.local)
         new.active_tier = "hosted" if not route.local else (
