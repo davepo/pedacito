@@ -970,6 +970,79 @@ def test_run_tool_is_gated_by_allow_shell_deny_rules_and_the_broker(tmp_path):
     assert asked and asked[0] == security.CAT_SHELL
 
 
+@pytest.mark.parametrize("execution_mode", ["interleaved", "auto"])
+@pytest.mark.parametrize("allow", [False, True])
+def test_write_file_gated_by_live_broker_when_allow_write_off(
+        tmp_path, execution_mode, allow):
+    """R09: auto -> interleaved with allow_write=false and ask/ask must route
+    write_file through the live permission broker (deny blocks the write; an
+    allow control still writes)."""
+    from pedacito import config as config_mod
+
+    steps = [
+        [("write_file", {"file": "denied.py", "content": "DENIED = 1\n"})],
+        [("finish", {"summary": "done"})],
+    ]
+    client = ScriptedTools(steps)
+    root, agent = make_agent(
+        tmp_path, client, execution_mode=execution_mode,
+        model="qwen35b-a3b", allow_write=False,
+        permission_mode="ask", approval_policy="ask")
+    assert config_mod.resolve_execution_mode(agent.cfg) == "interleaved"
+    asked = []
+
+    def decide(info):
+        asked.append(info)
+        return (True, "Allowed once") if allow else (False, "denied by test")
+
+    security.install_permission_hook(decide)
+    try:
+        res = run_interleaved(agent, "Create denied.py.", apply=True)
+    finally:
+        security.install_permission_hook(None)
+    target = root / "denied.py"
+    assert len(asked) == 1
+    assert asked[0]["category"] == security.CAT_MODE_ESCALATION
+    assert asked[0]["setting_key"] == "allow_write"
+    out = tool_msgs(res, "write_file")[0]
+    if allow:
+        assert target.is_file()
+        assert target.read_text(encoding="utf-8") == "DENIED = 1\n"
+        assert res.changed_files == ["denied.py"]
+        assert res.edit_results and res.edit_results[0].ok
+    else:
+        assert not target.exists()
+        assert "denied by test" in out
+        assert res.changed_files == []
+        assert not res.edit_results
+
+
+@pytest.mark.parametrize("call,tool", [
+    (edit("calc.py", "return a + b", "return a * b"), "edit_file"),
+    (("delete_file", {"file": "calc.py"}), "delete_file"),
+    (("move", {"file": "calc.py", "to": "moved.py"}), "move"),
+])
+def test_interleaved_mutations_gated_by_live_broker(tmp_path, call, tool):
+    client = ScriptedTools([[call], [("finish", {"summary": "done"})]])
+    root, agent = make_agent(
+        tmp_path, client, allow_write=False, permission_mode="ask",
+        approval_policy="ask")
+    asked = []
+    security.install_permission_hook(
+        lambda info: (asked.append(info) or (False, "denied by test")))
+    try:
+        res = run_interleaved(agent, "Update calc.py", apply=True)
+    finally:
+        security.install_permission_hook(None)
+    assert len(asked) == 1
+    assert asked[0]["category"] == security.CAT_MODE_ESCALATION
+    assert asked[0]["setting_key"] == "allow_write"
+    assert "denied by test" in tool_msgs(res, tool)[0]
+    assert res.changed_files == []
+    assert (root / "calc.py").read_text(encoding="utf-8") == CALC
+    assert not (root / "moved.py").exists()
+
+
 def test_run_in_a_dry_run_sees_staged_edits_in_the_mirror(tmp_path):
     cmd = "python -c \"print(open('calc.py').read())\""
     client = ScriptedTools([
