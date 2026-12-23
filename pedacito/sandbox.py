@@ -841,9 +841,13 @@ def wrap(
     # normal agent sandbox config is off or read-only.
     try:
         from . import isolation as _isolation
+        protected = _isolation.protected_config_paths()
+        if protected:
+            alias_refusal = _isolation.protected_config_alias_refusal()
+            if alias_refusal:
+                raise SandboxRefused(alias_refusal)
         if _isolation.isolation_enforced():
             return list(argv), "isolated OS boundary active (inherited)"
-        protected = _isolation.protected_config_paths()
         if protected:
             extra = [Path(p).expanduser().resolve()
                      for p in (getattr(cfg, "sandbox_writable", ()) or ())
@@ -866,7 +870,7 @@ def wrap(
                     extra_rw=extra_rw,
                     allowed_ports=allowed_loopback_ports,
                     cwd=root_path)
-            except _isolation.IsolationUnsupportedError as exc:
+            except _isolation.IsolationError as exc:
                 raise SandboxRefused(str(exc)) from exc
     except ImportError:
         pass

@@ -33,6 +33,32 @@ from pathlib import Path
 _CREATE_SUSPENDED = 0x00000004
 
 
+def _protected_spawn_refusal() -> str:
+    """Fail-closed protect-config hardlink-alias check before every spawn.
+
+    Re-checked immediately before Popen/CreateProcess so a hardlink alias
+    created after --protect-config activation cannot be used by a child raw
+    write even if the wrapper was built earlier.  When protect-config is not
+    active this is a single boolean check and returns '' without touching the
+    filesystem.
+    """
+    try:
+        from . import isolation
+    except Exception:
+        return ""
+    try:
+        return isolation.protected_config_alias_refusal()
+    except Exception as exc:
+        try:
+            active = bool(isolation.protected_config_paths())
+        except Exception:
+            active = False
+        if active:
+            return ("ERROR: refusing child process: protected configuration "
+                    f"hardlink check failed: {exc}")
+        return ""
+
+
 def _strip_outer_quotes(token: str) -> str:
     """Drop one matched pair of surrounding quotes (single or double) that
     `shlex.split(..., posix=False)` keeps around a quoted Windows token."""
@@ -318,6 +344,9 @@ def spawn(command, *, cwd, env: dict | None = None,
     child_env = with_venv_path(env, cwd, bin_dirs=bin_dirs)
     if os.name == "nt" and isinstance(command, (list, tuple)):
         command = resolve_executable(command, child_env, cwd)
+    refusal = _protected_spawn_refusal()
+    if refusal:
+        raise PermissionError(refusal)
     return subprocess.Popen(
         command, cwd=str(cwd), stdin=subprocess.DEVNULL,
         stdout=stdout, stderr=stderr,
@@ -613,6 +642,9 @@ def run(command, *, cwd, timeout: float | None = None,
         missing_before = sandbox.snapshot_missing_guarded(cwd)
         git_command = _is_git_command(command)
     if windows_sandbox and os.name == "nt":
+        refusal = _protected_spawn_refusal()
+        if refusal:
+            return None, refusal, "error", 0.0
         rc, out, stopped, elapsed = _run_windows_sandboxed(
             command, cwd=cwd, timeout=timeout, idle_timeout=eff_idle,
             max_output=max_output, env=env, stdin_text=stdin_text,
@@ -639,6 +671,9 @@ def run(command, *, cwd, timeout: float | None = None,
             # WP-8104: resolve .cmd/.exe/.bat shims via PATHEXT against the
             # child's own PATH (a scrubbed env may have dropped PATHEXT).
             command = resolve_executable(command, child_env, cwd)
+        refusal = _protected_spawn_refusal()
+        if refusal:
+            return None, refusal, "error", time.monotonic() - started
         p = subprocess.Popen(
             command, cwd=str(cwd),
             stdin=subprocess.DEVNULL if stdin_text is None else subprocess.PIPE,

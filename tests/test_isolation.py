@@ -770,6 +770,156 @@ def test_os_enforced_protect_config_refuses_preexisting_hardlink_alias(tmp_path)
     assert cfg.stat().st_ino == alias.stat().st_ino
 
 
+_PROBE_POST_ACTIVATION_ALIAS = r'''
+import json, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+from pedacito import isolation, proc, processes, sandbox
+cfgdir, proj, state, tmp = (Path(x) for x in sys.argv[1:5])
+isolation.activate_protect_config(
+    [cfgdir], apply_os=True, write_roots=[proj, state, tmp])
+cfg = SimpleNamespace(
+    sandbox=True, sandbox_mode="workspace-write", sandbox_network=False,
+    sandbox_strict=True, sandbox_writable=[str(tmp)])
+
+def do_run(code):
+    argv = [sys.executable, "-c", code]
+    try:
+        run_argv, _box = sandbox.wrap(argv, cfg, proj)
+    except sandbox.SandboxRefused as exc:
+        return {"blocked": str(exc)}
+    rc, out, stopped, _ = proc.run(
+        run_argv, cwd=proj, timeout=10, max_output=4000)
+    return {"rc": rc, "out": out, "stopped": stopped}
+
+def do_raw(code):
+    rc, out, stopped, _ = proc.run(
+        [sys.executable, "-c", code], cwd=proj, timeout=10,
+        max_output=4000)
+    return {"rc": rc, "out": out, "stopped": stopped}
+
+def do_runner(code):
+    try:
+        rec = processes.start(proj, [sys.executable, "-c", code],
+                              name="alias-probe", cfg=cfg, wait=1.0)
+        return {"status": rec.get("status"), "error": rec.get("error", "")}
+    except Exception as exc:
+        return {"raised": type(exc).__name__, "detail": str(exc)}
+
+print("READY", flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    mode = req.get("mode")
+    code = req.get("code", "")
+    try:
+        if mode == "run":
+            res = do_run(code)
+        elif mode == "raw":
+            res = do_raw(code)
+        elif mode == "runner":
+            res = do_runner(code)
+        else:
+            res = {"error": "bad mode"}
+    except Exception as exc:
+        res = {"exception": type(exc).__name__ + ": " + str(exc)}
+    print("RESULT=" + json.dumps(res), flush=True)
+    if req.get("quit"):
+        break
+isolation.reset_isolation_state(cleanup=False)
+'''
+
+
+def test_protect_config_refuses_post_activation_hardlink_alias_shell_write(tmp_path):
+    """An alias created AFTER protect-config activation must not let a raw
+    shell/child write mutate the protected config; normal project writes still
+    work before the alias and again after it is removed."""
+    if not (sys.platform.startswith("linux")
+            and isolation._landlock_abi() >= 1):
+        pytest.skip("Linux Landlock required for OS protect-config test")
+    cfgdir = tmp_path / "config"
+    cfgdir.mkdir(mode=0o700)
+    cfg = cfgdir / "config.toml"
+    original = 'model = "builder"\n'
+    cfg.write_text(original, encoding="utf-8")
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    scratch = tmp_path / "tmp"
+    scratch.mkdir(mode=0o700)
+    proc_ = subprocess.Popen(
+        [sys.executable, "-c", _PROBE_POST_ACTIVATION_ALIAS,
+         str(cfgdir), str(proj), str(state), str(scratch)],
+        env=_clean_env(), cwd=str(proj),
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, encoding="utf-8")
+    try:
+        ready = proc_.stdout.readline().strip()
+        assert ready == "READY", proc_.stderr.read()
+
+        def ask(req):
+            proc_.stdin.write(json.dumps(req) + "\n")
+            proc_.stdin.flush()
+            while True:
+                line = proc_.stdout.readline()
+                if not line:
+                    raise AssertionError(
+                        "helper exited early: " + proc_.stderr.read())
+                if line.startswith("RESULT="):
+                    return json.loads(line.split("=", 1)[1])
+
+        write_normal = ("import pathlib; "
+                        "pathlib.Path('normal.txt').write_text('NORMAL_OK')")
+        res = ask({"mode": "run", "code": write_normal})
+        assert res.get("rc") == 0, res
+        assert (proj / "normal.txt").read_text(encoding="utf-8") == "NORMAL_OK"
+
+        alias = proj / "hard_config.toml"
+        try:
+            os.link(cfg, alias)
+        except OSError:
+            pytest.skip("hardlink unavailable on this platform")
+        assert cfg.stat().st_nlink == 2
+        write_alias = ("import pathlib; "
+                       "pathlib.Path('hard_config.toml')."
+                       "write_text('SHELL_HARDLINK_WRITE')")
+        for mode in ("run", "raw", "runner"):
+            res = ask({"mode": mode, "code": write_alias})
+            if mode == "runner":
+                detail = str(res.get("detail") or res.get("error") or "")
+                assert detail, res
+                assert "hard link" in detail.lower(), res
+            else:
+                assert res.get("blocked") or res.get("stopped") == "error", res
+                detail = str(res.get("blocked") or res.get("out") or "")
+                assert "hard link" in detail.lower(), res
+            assert cfg.read_text(encoding="utf-8") == original
+            assert alias.read_text(encoding="utf-8") == original
+
+        alias.unlink()
+        write_after = ("import pathlib; "
+                       "pathlib.Path('after.txt').write_text('AFTER_OK')")
+        res = ask({"mode": "run", "code": write_after})
+        assert res.get("rc") == 0, res
+        assert (proj / "after.txt").read_text(encoding="utf-8") == "AFTER_OK"
+        ask({"quit": True})
+    finally:
+        try:
+            proc_.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc_.wait(timeout=10)
+        except Exception:
+            proc_.kill()
+            proc_.wait(timeout=5)
+        for stream in (proc_.stdout, proc_.stderr):
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+
 def test_owner_broker_rejects_symlink_escape_and_writes_canonical(tmp_path):
     if not hasattr(os, "fork"):
         pytest.skip("owner settings broker requires POSIX fork")
