@@ -343,8 +343,11 @@ build_dir.mkdir(parents=True, exist_ok=True)
 child = subprocess.Popen(
     [sys.executable, "-c", "import time; time.sleep(60)"]
 )
-pidfile.write_text(f"{os.getpid()} {child.pid}\n", encoding="utf-8")
+# Emit the start marker before publishing the PID file the stopper waits
+# for, so cancelling on a loaded runner can never race ahead of the output
+# assertion below.
 print("build-started", flush=True)
+pidfile.write_text(f"{os.getpid()} {child.pid}\n", encoding="utf-8")
 time.sleep(60)
 """
 

@@ -515,6 +515,35 @@ def test_mocked_macos_seatbelt_strict_run_uses_profile(tmp_path, monkeypatch):
 # Caller integration: refusal/timeout/stopped never pass
 # ---------------------------------------------------------------------------
 
+def test_eval_run_tests_status_pins_rootdir_for_external_grader(
+        tmp_path, monkeypatch):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    grader = tmp_path / "grader"
+    grader.mkdir()
+    target = grader / "test_x.py"
+    target.write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    task = types.SimpleNamespace(test_cmd="test_x.py", timeout_s=5,
+                                 grader_dir=str(grader))
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["cmd"] = list(cmd)
+        seen["kw"] = kw
+        return confinement.ConfinedResult(
+            status="ok", backend="bwrap", rc=0, output="1 passed",
+            launched=True)
+
+    monkeypatch.setattr(confinement, "run_confined", fake_run)
+    assert evalrun._run_tests_status(root, task, grader_dir=grader) == (
+        True, "")
+    cmd = seen["cmd"]
+    idx = cmd.index("--rootdir")
+    assert cmd[idx + 1] == str(root.resolve())
+    assert str(target) in cmd
+    assert seen["kw"]["read_only_paths"] == [grader.resolve()]
+
+
 def test_eval_run_tests_status_refusal_timeout_unreaped_missing_pytest(
         tmp_path, monkeypatch):
     task = types.SimpleNamespace(test_cmd="tests/test_x.py", timeout_s=5,

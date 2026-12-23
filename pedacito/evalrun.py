@@ -772,7 +772,12 @@ def _run_tests_status(root: Path, task: EvalTask, *, grader_dir=None,
     if grader_dir is None:
         grader_dir = getattr(task, "grader_dir", "") or None
     from . import confinement
-    cmd = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider"]
+    # Pin pytest's rootdir to the confined workspace. Otherwise pytest derives
+    # the common ancestor of cwd and an out-of-workspace grader path and scans
+    # that parent while collecting, which strict confinement correctly denies
+    # (and Seatbelt surfaces as EPERM rather than an ignorable ENOENT).
+    cmd = [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider",
+           "--rootdir", str(Path(root).resolve())]
     env: dict[str, str] = {}
     target = _grader_target(Path(root), task, grader_dir)
     read_only: list[Path] = []
