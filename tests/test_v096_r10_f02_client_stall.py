@@ -103,7 +103,10 @@ def _cfg(port: int, **overrides) -> Config:
     return cfg
 
 
-def test_client_aborts_stalled_backend_without_runaway_posts():
+@pytest.mark.parametrize("windows_poll", [True] if sys.platform == "win32" else [False, True])
+def test_client_aborts_stalled_backend_without_runaway_posts(monkeypatch, windows_poll):
+    from pedacito.llm import routing
+    monkeypatch.setattr(routing, "_WINDOWS_HTTP", windows_poll)
     # 1) Stalled after headers: no token progress -> progress_timeout aborts
     #    promptly and the POST is never retried into the wedged backend.
     backend = _StalledBackend("hang")

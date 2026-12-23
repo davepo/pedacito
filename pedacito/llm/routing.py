@@ -17,6 +17,7 @@ requests = _LiveRequests()
 
 
 _TRACKING_CLASSES = None
+_WINDOWS_HTTP = sys.platform == "win32"
 
 
 def _tracked_classes():
@@ -51,8 +52,48 @@ def _tracked_classes():
                     except Exception:
                         pass
 
+    import select
+    import socket
+    import time
+
+    class _InterruptibleSocket(socket.socket):
+        """WinSock shutdown need not wake a timed select in another thread."""
+
+        _read_stopped = False
+
+        def shutdown(self, how):
+            if how in (socket.SHUT_RD, socket.SHUT_RDWR):
+                self._read_stopped = True
+            return super().shutdown(how)
+
+        def recv_into(self, buffer, nbytes=0, flags=0):
+            timeout = self.gettimeout()
+            if timeout == 0:
+                return super().recv_into(buffer, nbytes, flags)
+            deadline = None if timeout is None else time.monotonic() + timeout
+            while not self._read_stopped:
+                wait = 0.1
+                if deadline is not None:
+                    wait = min(wait, deadline - time.monotonic())
+                    if wait <= 0:
+                        raise TimeoutError("timed out")
+                if select.select([self], [], [], wait)[0]:
+                    return super().recv_into(buffer, nbytes, flags)
+            raise ConnectionAbortedError("HTTP read stopped")
+
+    class _TrackedHTTPConnection(HTTPConnectionPool.ConnectionCls):
+        def _new_conn(self):
+            sock = super()._new_conn()
+            if not _WINDOWS_HTTP or type(sock) is not socket.socket:
+                return sock
+            timeout = sock.gettimeout()
+            wrapped = _InterruptibleSocket(sock.family, sock.type, sock.proto,
+                                           fileno=sock.detach())
+            wrapped.settimeout(timeout)
+            return wrapped
+
     class _TrackedHTTPPool(_TrackedPoolMixin, HTTPConnectionPool):
-        pass
+        ConnectionCls = _TrackedHTTPConnection
 
     class _TrackedHTTPSPool(_TrackedPoolMixin, HTTPSConnectionPool):
         pass

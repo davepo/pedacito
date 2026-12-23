@@ -61,7 +61,9 @@ class _SlowProbeClient:
 
     def model_info(self):
         self._wait()
-        return {"context_length": 16384}
+        # Missing labels or recipe triggers a separate live metadata request
+        # outside the fake client and consumes the setup deadline on Windows.
+        return {"context_length": 16384, "labels": ["chat"], "recipe": "llama.cpp"}
 
     def check(self, warn=False):
         if self.sleep:
