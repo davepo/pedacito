@@ -682,8 +682,8 @@ class _DaemonBudgetScope:
                     return msg
                 bound = float(getattr(
                     self.ledger, "max_reservation_usd",
-                    billing.MAX_LIABILITY_RESERVATION_USD)
-                    or billing.MAX_LIABILITY_RESERVATION_USD)
+                    self.billing.MAX_LIABILITY_RESERVATION_USD)
+                    or self.billing.MAX_LIABILITY_RESERVATION_USD)
                 return (
                     "Strict cost cap: maximum liability reservation exceeds "
                     f"per-call bound ${bound:.4f} (hard per-call safety "

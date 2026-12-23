@@ -122,7 +122,9 @@ def test_browser_compact(workspace):
 
 
 def test_native_qt_compact(workspace, monkeypatch):
-    monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
+    if not os.environ.get('QT_QPA_PLATFORM') and sys.platform.startswith('linux') \
+            and not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+        monkeypatch.setenv('QT_QPA_PLATFORM', 'offscreen')
     pytest.importorskip('PySide6.QtWebEngineWidgets')
     from PySide6.QtCore import QEvent, QUrl
     from PySide6.QtTest import QTest

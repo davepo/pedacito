@@ -235,6 +235,19 @@ def test_run_project_rule_skips_allowlist_and_broker(tmp_path):
     assert calls == []
 
 
+@pytest.mark.parametrize("exe", ["python", "/usr/bin/python3", r"C:\bin\Python3.12.exe"])
+def test_deny_matches_project_executable_aliases(tmp_path, exe):
+    from pedacito.tools.execution import _deny_error
+
+    cfg = _run_cfg(tmp_path, shell_deny=("python -c *",))
+    argv = [exe, "-c", "print(42)"]
+    assert security.matches_shell_allowlist(argv, ["python *"])
+    assert "shell_deny" in _deny_error(cfg, argv)
+    assert not _deny_error(cfg, [exe, "--version"])
+    cfg.shell_deny = (f"{exe} *",)
+    assert "shell_deny" in _deny_error(cfg, argv)
+
+
 def test_run_project_rule_is_scoped_and_deny_still_wins(tmp_path):
     idx = index_mod.Index(tmp_path, [])
     other = tmp_path / "elsewhere"

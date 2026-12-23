@@ -49,6 +49,17 @@ def _quote(cfg: Config, bound: float, tag: str):
     )
 
 
+def test_daemon_reports_reservation_ceiling_without_receipt_message(monkeypatch):
+    from types import SimpleNamespace
+
+    scope = daemon._DaemonBudgetScope(None, SimpleNamespace(cfg=Config(), root=None))
+    scope.billing = billing
+    monkeypatch.setattr(scope, "_receipt", lambda: {"entries": [
+        {"status": "refused", "reason": "max_reservation_exceeded"},
+    ]})
+    assert f"${billing.MAX_LIABILITY_RESERVATION_USD:.4f}" in scope.refusal_detail()
+
+
 def _daemon_cfg(root: Path) -> Config:
     cfg = Config()
     cfg.base_url = "http://127.0.0.1:9/v1"  # never contacted: runner is deterministic

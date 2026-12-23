@@ -4069,7 +4069,7 @@ def run_calibrate(job: Job, opts: dict) -> None:
     lands in the chat when it finishes. Hosted profiles are refused (the
     endpoint checks too; this keeps a direct job call honest)."""
     from .. import config as config_mod
-    from .. import imagegen, modelcard
+    from .. import modelcard
     from . import settings_api
     name = str(opts.get("profile") or "").strip()
     quick = str(opts.get("mode") or "quick") != "full"
@@ -4146,7 +4146,6 @@ def run_calibrate_all(job: Job, opts: dict) -> None:
     (polling /api/state) can show live progress, and the `calibration` map
     marks each profile done."""
     from .. import config as config_mod
-    from .. import imagegen
     from .. import modelcard, roles
     quick = str(opts.get("mode") or "quick") != "full"
     recalibrate = bool(opts.get("recalibrate"))

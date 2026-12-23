@@ -165,8 +165,12 @@ def _deny_error(cfg, argv: list[str]) -> str:
     if base.lower().endswith(".exe"):
         base = base[:-4]
     rebased = " ".join([base, *argv[1:]])
+    # Check the same versionless name used by project allow rules, while
+    # retaining exact paths and version-specific denials.
+    canonical = " ".join([security._exe_name(head), *argv[1:]])
     lines = {joined, " ".join(joined.split()),
-             rebased, " ".join(rebased.split())}
+             rebased, " ".join(rebased.split()),
+             canonical, " ".join(canonical.split())}
     for pat in pats:
         pl = str(pat).lower()
         for line in lines:

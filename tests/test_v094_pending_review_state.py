@@ -249,7 +249,6 @@ def test_r15f4_interleaved_stage_exposes_scoped_review_and_survives_restart(
     """
     from pedacito import loop as loop_mod
     from pedacito.agent import Agent
-    from pedacito.config import Config
 
     class _ScriptedInterleaved:
         def __init__(self, state):
