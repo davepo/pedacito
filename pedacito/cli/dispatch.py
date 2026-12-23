@@ -2201,16 +2201,22 @@ def _dispatch_main(argv=None) -> int:
         # initialize/session/new with no model server; a prompt turn still runs
         # through the same engine and the already-built LLMClient (DF-015).
         defer_model = args.cmd == "acp"
-        task_summaries_ok = not defer_model
+        # RPC/chat-RPC resolve strict_cost/max_cost per request, after startup
+        # has already finished. Never spend startup model summaries outside a
+        # task ledger/receipt: build the static index (reusing cached
+        # summaries) and let each request's budgeted ledger own its calls.
+        rpc_surface = args.cmd == "rpc" or bool(getattr(args, "rpc", False))
+        defer_summaries = defer_model or rpc_surface
+        task_summaries_ok = not defer_summaries
         if not defer_model and args.cmd in ("ask", "auto") \
                 and not getattr(args, "replay", None):
             _task_pre = str(getattr(args, "task", "") or "").strip()
             if _task_pre:
                 _proceed, task_summaries_ok = _cli_task_context_preflight(
                     args, cfg, client, _task_pre)
-        idx = _get_index(args, cfg, None if defer_model else client,
+        idx = _get_index(args, cfg, None if defer_summaries else client,
                          rebuild=getattr(args, "reindex", False),
-                         summarise=not defer_model and task_summaries_ok)
+                         summarise=not defer_summaries and task_summaries_ok)
         # Evict resident models on other local servers (e.g. Strata <-> Lemonade)
         # before loading this profile so they never fight for VRAM/RAM.
         if not defer_model and _cli_evict_other_local_servers(cfg):
@@ -2220,7 +2226,7 @@ def _dispatch_main(argv=None) -> int:
         # silently inside the first gather step.
         if not defer_model:
             client.warmup()
-        if not defer_model and task_summaries_ok \
+        if not defer_summaries and task_summaries_ok \
                 and args.cmd in ("ask", "chat", "auto", "rpc") \
                 and cfg.refresh_summaries:
             index_mod.refresh_summaries(
