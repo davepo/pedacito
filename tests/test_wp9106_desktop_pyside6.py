@@ -149,6 +149,7 @@ def test_real_pyside6_context_menu_strict_enum_and_wayland_parenting(monkeypatch
 
 @requires_pyside6
 def test_real_desktop_page_links_mailto_and_w054_popout_close_reopen(monkeypatch):
+    from pedacito import instance_ui
     from PySide6.QtCore import QUrl
     from PySide6.QtGui import QDesktopServices
     from PySide6.QtWebEngineCore import QWebEnginePage
@@ -201,7 +202,7 @@ def test_real_desktop_page_links_mailto_and_w054_popout_close_reopen(monkeypatch
             QUrl("http://127.0.0.1:8765/preview/index.html"), nav_click, True) is False
         assert len(desktop_mod._WINDOWS) == 1
         pop1 = desktop_mod._WINDOWS[0]
-        assert pop1.windowTitle() == "Pedacito · Preview"
+        assert pop1.windowTitle() == f"Pedacito · Preview — {instance_ui.label()}"
         pop1.close()
         app.processEvents()
         assert desktop_mod._WINDOWS == []
@@ -213,7 +214,7 @@ def test_real_desktop_page_links_mailto_and_w054_popout_close_reopen(monkeypatch
             nav_click, True) is False
         assert len(desktop_mod._WINDOWS) == 1
         pop2 = desktop_mod._WINDOWS[0]
-        assert pop2.windowTitle() == "Pedacito · App Preview"
+        assert pop2.windowTitle() == f"Pedacito · App Preview — {instance_ui.label()}"
         pop2.close()
         app.processEvents()
         assert desktop_mod._WINDOWS == []
