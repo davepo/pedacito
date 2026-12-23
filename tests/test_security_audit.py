@@ -371,11 +371,18 @@ def test_stdio_session_is_argv_only_shell_false_scrubbed(monkeypatch,
     argv = [sys.executable, "-c", "pass"]
     s = mcp._Session("audit", 5, argv=argv, env={"EXPLICIT_ONLY": "yes"})
     try:
-        assert len(calls) == 1
+        assert calls
         args, kwargs = calls[0]
         assert isinstance(args[0], list) and args[0] == argv
         assert kwargs["shell"] is False
         _assert_scrubbed(kwargs["env"], {"EXPLICIT_ONLY": "yes"})
+        # macOS records the child's start identity via ps; any auxiliary
+        # probe must also be argv-only with a scrubbed environment.
+        for extra_args, extra_kwargs in calls[1:]:
+            assert isinstance(extra_args[0], list)
+            assert extra_args[0][0] in ("ps", "/bin/ps")
+            assert extra_kwargs.get("shell") is False
+            _assert_scrubbed(extra_kwargs["env"], {})
     finally:
         s.close()
 

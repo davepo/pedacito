@@ -802,6 +802,27 @@ _CLI_MARKER_RE = re.compile(
     r"if\s+__name__\s*==\s*['\"]__main__['\"]|ArgumentParser|"
     r"\bargparse\b|\bclick\.|\btyper\.|sys\.argv|def\s+main\s*\(",
     re.IGNORECASE)
+_CLI_PLACEHOLDER_ARG_RE = re.compile(
+    r"^(?:FILE|PATH|DIR|FOLDER|TEXT|KEY|VALUE|ID|IDS|ARG|ARGS|CMD|COMMAND|"
+    r"PROMPT|NAME|URL|TARGET|SOURCE|INPUT|OUTPUT|CONFIG|ROOT|PROJECT|ITEM|"
+    r"MESSAGE|TITLE)\d*$")
+
+
+def _cli_has_placeholder_args(args) -> bool:
+    """True when an illustrative command uses placeholder arguments such as
+    ``python tool.py FILE`` or ``add TEXT``; prose examples must never be
+    executed as literal CLI invocations."""
+    for raw in args or ():
+        tok = str(raw or "").strip().strip("`'\"")
+        if not tok:
+            continue
+        if _CLI_PLACEHOLDER_ARG_RE.match(tok):
+            return True
+        # SCREAMING_SNAKE placeholders (e.g. FILE_PATH, YOUR_TOKEN) are also
+        # prose templates rather than concrete arguments.
+        if "_" in tok and re.fullmatch(r"[A-Z0-9_]+", tok):
+            return True
+    return False
 
 
 def task_requests_cli_behavior(task: str) -> bool:
@@ -850,6 +871,8 @@ def _cli_parse_command(raw: str):
         script = argv[1]
         if not re.search(r"\.[A-Za-z0-9]{1,8}$", script):
             return None
+        if _cli_has_placeholder_args(argv[2:]):
+            return None
         argv = [sys.executable, *argv[1:]]
     elif first in ("node", "nodejs"):
         if len(argv) < 2 or argv[1].startswith("-"):
@@ -857,8 +880,12 @@ def _cli_parse_command(raw: str):
         script = argv[1]
         if not re.search(r"\.[A-Za-z0-9]{1,8}$", script):
             return None
+        if _cli_has_placeholder_args(argv[2:]):
+            return None
     elif re.search(r"\.(?:py|pyw|js|mjs|cjs|sh)$", argv[0], re.IGNORECASE):
         script = argv[0]
+        if _cli_has_placeholder_args(argv[1:]):
+            return None
         if script.lower().endswith((".py", ".pyw")):
             argv = [sys.executable, *argv]
         elif script.lower().endswith((".js", ".mjs", ".cjs")):

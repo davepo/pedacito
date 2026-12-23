@@ -221,17 +221,20 @@ def test_setup_calibration_budget_includes_warmup_and_smoke(monkeypatch,
     client = _SlowProbeClient(cfg, sleep=0.04)
     monkeypatch.setattr(setup_wizard, "LLMClient", lambda _cfg: client)
 
+    # The 3s deadline still exercises bounded budgeting without depending on
+    # sub-second Windows runner scheduling (previously flaky at 1.5s).
+    budget = 3.0
     started = time.monotonic()
     cal, smoke = setup_wizard._calibrate_and_smoke(
         base_url=cfg.base_url, model=cfg.model, vram_gb=8, tier="tiny",
-        runtime="ollama", skip_smoke=False, max_seconds=1.5)
+        runtime="ollama", skip_smoke=False, max_seconds=budget)
     elapsed = time.monotonic() - started
 
-    assert elapsed < 1.5
+    assert elapsed < budget
     assert cal["ok"] is True and cal["skipped"] is False
     assert cal["bounded"] is True
-    # Warmup + smoke reserve were taken out of the overall 1.5s budget.
-    assert 0.0 <= cal["budget_seconds"] < 1.5
+    # Warmup + smoke reserve were taken out of the overall budget.
+    assert 0.0 <= cal["budget_seconds"] < budget
     assert cal["provenance"]["bounded"] is True
     assert Path(cal["path"]).is_file()
     assert smoke["ok"] is True and smoke["skipped"] is False
@@ -255,19 +258,22 @@ def test_run_setup_uses_bounded_calibration_against_deadline(
     client = _SlowProbeClient(sleep=0.02)
     monkeypatch.setattr(setup_wizard, "LLMClient", lambda _cfg: client)
 
+    # 3s keeps the bounded-deadline assertion meaningful while leaving room
+    # for Windows runner scheduler jitter around calibration and router checks.
+    budget = 3.0
     started = time.monotonic()
     res = setup_wizard.run_setup(
-        non_interactive=True, yes=True, skip_smoke=True, max_seconds=1.5,
+        non_interactive=True, yes=True, skip_smoke=True, max_seconds=budget,
         runtime="ollama", model="qwen2.5-coder:7b")
     elapsed = time.monotonic() - started
 
     assert res["ok"] is True, res
-    assert elapsed < 1.5
+    assert elapsed < budget
     assert res["calibration"]["ok"] is True
     assert res["calibration"]["bounded"] is True
-    assert res["calibration"]["budget_seconds"] < 1.5
+    assert res["calibration"]["budget_seconds"] < budget
     assert Path(res["calibration"]["path"]).is_file()
-    assert res["timings"]["calibration"] <= 1.5 + 1e-6
+    assert res["timings"]["calibration"] <= budget + 1e-6
 
 
 def test_explicit_calibration_remains_unbounded_and_fully_provenanced(

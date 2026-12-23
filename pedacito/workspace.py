@@ -908,20 +908,39 @@ def _pid_alive_windows(pid: int) -> bool:
 
 
 def _pid_state(pid: int) -> str:
-    """Linux ``/proc/<pid>/stat`` state letter (``"Z"`` for a zombie).
+    """Process state letter (Linux procfs or macOS/BSD ``ps``), e.g. ``"Z"``
+    for a zombie.
 
-    Returns ``""`` when the platform has no procfs or the state is
-    unreadable, so callers never mistake "unknown" for "dead"."""
+    Returns ``""`` when the state is unreadable, so callers never mistake
+    "unknown" for "dead"."""
     try:
         stat = Path(f"/proc/{pid}/stat").read_text(
             encoding="ascii", errors="replace")
     except OSError:
-        return ""
-    try:
-        # "pid (comm) state ...": the state follows the parenthesized comm.
-        return stat[stat.rfind(")") + 2:].split()[0]
-    except IndexError:
-        return ""
+        stat = ""
+    if stat:
+        try:
+            # "pid (comm) state ...": the state follows the parenthesized comm.
+            return stat[stat.rfind(")") + 2:].split()[0]
+        except IndexError:
+            return ""
+    if sys.platform == "darwin":
+        # macOS has no procfs. A killed child whose live parent has not yet
+        # reaped it stays as a zombie: kill(pid, 0) still succeeds, so use
+        # ps to distinguish it from a genuinely live process.
+        try:
+            import subprocess as _sp
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                   "LC_ALL": "C", "LANG": "C"}
+            out = _sp.run(["ps", "-o", "stat=", "-p", str(pid)],
+                          shell=False, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", env=env,
+                          timeout=2.0)
+            text = (out.stdout or "").strip()
+            return text[0] if text else ""
+        except Exception:
+            return ""
+    return ""
 
 
 def _pid_alive(pid: int) -> bool:
@@ -1001,8 +1020,11 @@ def _process_start_time_ps(pid: int) -> float:
     import subprocess
     import datetime as _dt
     try:
-        env = dict(os.environ)
-        env["LC_ALL"] = "C"
+        # Never pass ambient secrets to the helper ps process.
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+               "LC_ALL": "C", "LANG": "C"}
+        if os.environ.get("TZ"):
+            env["TZ"] = os.environ["TZ"]
         out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)],
                              shell=False, capture_output=True, text=True,
                              encoding="utf-8", errors="replace", env=env,

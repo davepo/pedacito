@@ -370,6 +370,21 @@ def _cli_project(tmp_path, main_body: str):
     return root, idx, cfg
 
 
+def test_cli_prose_placeholder_commands_are_not_executed(tmp_path):
+    from pedacito.loop.answer import (_cli_commands_from_task,
+                                      validate_requested_cli_behavior)
+    root, idx, cfg = _cli_project(tmp_path, "    print('Hi, ' + a.name)")
+    task = ("Create cli.py. When run as python cli.py FILE, print each row. "
+            "Support add TEXT and done ID.")
+    assert _cli_commands_from_task(task) == []
+    assert _cli_commands_from_task("Run `python cli.py FILE_PATH`") == []
+    assert _cli_commands_from_task("Run `./cli.py FILE`") == []
+    parsed = _cli_commands_from_task("Run `python cli.py --name Ada`")
+    assert parsed and parsed[0][1] == "cli.py"
+    assert validate_requested_cli_behavior(
+        root, task, ["cli.py"], cfg=cfg) == []
+
+
 def test_incremental_validates_requested_cli_behavior_and_repairs(tmp_path):
     root, idx, cfg = _cli_project(
         tmp_path, "    print('Hi, ' + a.name)")

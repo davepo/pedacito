@@ -426,6 +426,52 @@ def test_seatbelt_profile_explicit_allowlists_and_network_deny(tmp_path):
     assert "(allow network*)" not in profile
 
 
+def test_seatbelt_probe_resolves_symlinked_temp_and_proves_positive_control(
+        tmp_path, monkeypatch):
+    """macOS /var -> /private/var: the probe must deny the canonical path and
+    verify sandbox-exec itself works before accepting the backend."""
+    real = tmp_path / "real-temp"
+    real.mkdir()
+    link = tmp_path / "link-temp"
+    link.symlink_to(real, target_is_directory=True)
+    monkeypatch.setattr(confinement.tempfile, "mkdtemp",
+                        lambda *a, **k: str(link))
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append(list(argv))
+        target = str(argv[-1])
+        profile = argv[2]
+        if target.endswith("allowed.txt"):
+            return types.SimpleNamespace(returncode=0,
+                                         stdout=b"allowed-probe\n",
+                                         stderr=b"")
+        # Denied canary: ensure the profile names its canonical real path.
+        canonical = Path(target).resolve()
+        assert f'(literal "{canonical}")' in profile
+        return types.SimpleNamespace(returncode=1, stdout=b"", stderr=b"denied")
+
+    monkeypatch.setattr(confinement.subprocess, "run", fake_run)
+    confinement._PROBE_CACHE.clear()
+    try:
+        assert confinement._probe_seatbelt_strict("/usr/bin/sandbox-exec")
+    finally:
+        confinement._PROBE_CACHE.clear()
+    assert len(calls) == 2
+    assert str((real / "canary.txt").resolve()) in calls[0][2]
+
+    # If the positive control cannot run, the probe must fail closed.
+    calls.clear()
+    monkeypatch.setattr(confinement.subprocess, "run", lambda argv,
+                        **kw: types.SimpleNamespace(returncode=1,
+                                                    stdout=b"", stderr=b"x"))
+    confinement._PROBE_CACHE.clear()
+    try:
+        assert not confinement._probe_seatbelt_strict("/usr/bin/sandbox-exec")
+    finally:
+        confinement._PROBE_CACHE.clear()
+
+
 def test_mocked_macos_seatbelt_strict_run_uses_profile(tmp_path, monkeypatch):
     ws = tmp_path / "ws"
     ws.mkdir()

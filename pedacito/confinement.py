@@ -293,17 +293,30 @@ def _probe_seatbelt_strict(exe: str) -> bool:
         td = tempfile.mkdtemp(prefix="pedacito-sb-probe-")
         canary = Path(td) / "canary.txt"
         canary.write_text("confinement-probe\n", encoding="utf-8")
-        q = str(canary).replace("\\", "\\\\").replace('"', '\\"')
+        allowed = Path(td) / "allowed.txt"
+        allowed.write_text("allowed-probe\n", encoding="utf-8")
+        # Seatbelt matches canonical kernel paths; on macOS tempfile dirs
+        # live under /var which is a symlink to /private/var.
+        canary_real = Path(os.path.realpath(canary))
+        allowed_real = Path(os.path.realpath(allowed))
+        q = str(canary_real).replace("\\", "\\\\").replace('"', '\\"')
         profile = (
             "(version 1)\n(allow default)\n"
             "(deny file-read* (literal \"" + q + "\"))\n"
         )
         cat = shutil.which("cat") or "/bin/cat"
-        r = subprocess.run([exe, "-p", profile, "--", cat, str(canary)],
+        # Positive control: the same profile must allow running cat and
+        # reading an unrelated file, proving sandbox-exec itself applied.
+        positive = subprocess.run(
+            [exe, "-p", profile, "--", cat, str(allowed_real)],
+            capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
+        r = subprocess.run([exe, "-p", profile, "--", cat, str(canary_real)],
                            capture_output=True, timeout=10,
                            stdin=subprocess.DEVNULL)
         # A denied read must fail (nonzero) and must not echo the canary.
-        ok = (r.returncode != 0
+        ok = (positive.returncode == 0
+              and b"allowed-probe" in (positive.stdout or b"")
+              and r.returncode != 0
               and b"confinement-probe" not in (r.stdout or b""))
     except (OSError, subprocess.SubprocessError):
         ok = False
