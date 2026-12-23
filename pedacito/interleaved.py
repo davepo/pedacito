@@ -1985,7 +1985,11 @@ class _ToolRunner:
         Broker is listening (or the run is explicitly read-only/safe). The
         interleaved engine still offers edit/write tools without `allow_write`
         (legacy behavior when no broker exists), so a live broker cannot be
-        bypassed: approve returns "" and a denial is terminal/fail-closed."""
+        bypassed: approve returns "" and a denial is terminal/fail-closed.
+        Review/dry-run staging (`ws.apply` false) never touches disk and is
+        not gated here: its edits must reach the user's review queue."""
+        if not bool(getattr(self.ws, "apply", True)):
+            return ""
         if getattr(self.cfg, "allow_write", False):
             return ""
         safe = bool(getattr(self.cfg, "safe_mode", False)) or (

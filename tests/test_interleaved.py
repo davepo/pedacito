@@ -1017,6 +1017,35 @@ def test_write_file_gated_by_live_broker_when_allow_write_off(
         assert not res.edit_results
 
 
+@pytest.mark.parametrize("apply_flag,review_flag", [
+    (False, False), (True, True),
+])
+def test_interleaved_review_staging_not_gated_by_live_broker(
+        tmp_path, apply_flag, review_flag):
+    """R09 regression: review/dry-run staging (ws.apply false) must stage the
+    edit and expose its diff even with allow_write=false and a live broker;
+    only applied disk mutations need the broker escalation."""
+    client = ScriptedTools([[edit("calc.py", "return a + b", "return a * b")],
+                            [("finish", {"summary": "done"})]])
+    root, agent = make_agent(
+        tmp_path, client, allow_write=False, permission_mode="ask",
+        approval_policy="ask")
+    before = (root / "calc.py").read_text(encoding="utf-8")
+    asked = []
+    security.install_permission_hook(
+        lambda info: (asked.append(info) or (False, "denied by test")))
+    try:
+        res = run_interleaved(agent, "Update calc.py", apply=apply_flag,
+                              review=review_flag)
+    finally:
+        security.install_permission_hook(None)
+    assert not asked
+    assert res.changed_files == ["calc.py"]
+    assert res.edit_results and res.edit_results[0].ok
+    assert [fd.rel for fd in res.file_diffs] == ["calc.py"]
+    assert (root / "calc.py").read_text(encoding="utf-8") == before
+
+
 @pytest.mark.parametrize("call,tool", [
     (edit("calc.py", "return a + b", "return a * b"), "edit_file"),
     (("delete_file", {"file": "calc.py"}), "delete_file"),
