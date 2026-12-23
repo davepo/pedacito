@@ -19,6 +19,7 @@ _NATIVE_TOOL_OPEN_RE = re.compile(
 _MAX_STREAM_TOOL_OPENS = 6
 
 _STREAM_REPEAT_WINDOW = 4000        # chars of tail the cycle test inspects
+_LONG_REPEAT_WINDOW = 12000         # long generated functions and test bodies
 
 _STREAM_REPEAT_MIN_CYCLE = 80       # shorter repeats may be real style
 
@@ -90,7 +91,17 @@ def _repeat_run(text: str) -> tuple[int, int]:
     window, so varied prose (even verbose prose) reports no run: only a
     loop that has FILLED the window trips the guard.
     """
-    s = " ".join(text.split())[-_STREAM_REPEAT_WINDOW:]
+    # Keep short-loop detection responsive even after a long varied prefix.
+    # A second, bounded window catches cycles too long to fit three times
+    # in the original one (e.g. a repeated 1,840-character generated test).
+    tail = text[-_LONG_REPEAT_WINDOW:]
+    short = _repeat_period(" ".join(tail[-_STREAM_REPEAT_WINDOW:].split()))
+    if short[0] or len(tail) <= _STREAM_REPEAT_WINDOW:
+        return short
+    return _repeat_period(" ".join(tail.split()))
+
+
+def _repeat_period(s: str) -> tuple[int, int]:
     n = len(s)
     if n < _STREAM_REPEAT_MIN_CYCLE * _STREAM_REPEAT_MIN_TIMES:
         return 0, 0
@@ -323,7 +334,7 @@ class _StreamLoopGuard:
         self.rep_since += len(delta)
         if self.rep_since >= _STREAM_REPEAT_CHECK_CHARS:
             self.rep_since = 0
-            self.rep_acc = self.rep_acc[-_STREAM_REPEAT_WINDOW:]
+            self.rep_acc = self.rep_acc[-_LONG_REPEAT_WINDOW:]
             if _repeat_run(self.rep_acc)[0]:
                 client.stream_repetition = True
                 client._nudge_presence = True
