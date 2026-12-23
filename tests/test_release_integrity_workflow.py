@@ -225,7 +225,8 @@ def test_tag_push_version_contract_allows_match_and_blocks_mismatch(
 
     bad = ppc.RefUpdate("refs/tags/v0.9.5", commit, "refs/tags/v0.9.5",
                         "0" * 40, remote_name="origin")
-    blocked = ppc.check_refs(repo, [bad], options)
+    blocked = ppc.check_refs(repo, [bad], ppc.CheckOptions(
+        work_dir=tmp_path / "mismatch", skip_candidate=True))
     assert blocked["verdict"] == "block"
     causes = {cause["cause"]: cause for cause in blocked["refs"][0]["causes"]}
     assert "release-tag-mismatch" in causes

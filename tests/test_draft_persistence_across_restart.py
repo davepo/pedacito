@@ -325,6 +325,23 @@ def test_cleared_and_drained_items_do_not_resurrect_across_restart(tmp_path):
         srv2.stop()
 
 
+def test_finished_turn_cannot_drain_a_replacement_draft(tmp_path):
+    srv = daemon.DaemonServer(state_dir=tmp_path / "state")
+    info = srv.start()
+    try:
+        code, created = _request(info, "POST", "/v1/sessions",
+                                 {"root": tmp_path.as_posix()}, token=info["token"])
+        assert code == 201
+        ws = srv.get_session(created["session_id"])
+        old = ws.enqueue_prompt("previous")
+        assert ws.pop_next_prompt() is old
+        new = ws.enqueue_prompt("unsent")
+        assert ws.pop_next_prompt(eligible=frozenset({old.item_id})) is None
+        assert ws.pop_next_prompt() is new
+    finally:
+        srv.stop()
+
+
 def test_malformed_prompt_queue_entries_on_disk_are_ignored_safely(tmp_path):
     state = tmp_path / "state"
     root = tmp_path / "proj"

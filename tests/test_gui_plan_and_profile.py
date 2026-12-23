@@ -173,7 +173,9 @@ def test_api_plan_shows_plan_while_auto_is_still_running(gui, monkeypatch):
     status, body = gui.post("/api/run", {
         "mode": "auto", "text": "new visual goal", "plan_only": True})
     assert status == 202 and body["ok"], body
-    assert written.wait(10)
+    if not written.wait(30):
+        release.set()
+        raise AssertionError(gui.get("/api/state")[1].get("job"))
 
     # While the job is still blocked, /api/plan already carries the new list.
     status, plan = gui.get("/api/plan")

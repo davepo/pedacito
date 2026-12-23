@@ -1130,10 +1130,12 @@ class WorkspaceSession:
         with self._queue_lock:
             return [item.to_dict() for item in self.prompt_queue]
 
-    def pop_next_prompt(self) -> QueuedPrompt | None:
+    def pop_next_prompt(self, *, eligible: frozenset[str] | None = None) -> QueuedPrompt | None:
         """Atomically pop the head of the queue, or ``None`` when empty."""
         with self._queue_lock:
             if not self.prompt_queue or self.prompt_queue[0].held:
+                return None
+            if eligible is not None and self.prompt_queue[0].item_id not in eligible:
                 return None
             return self.prompt_queue.pop(0)
 
@@ -4140,7 +4142,11 @@ class DaemonServer:
                     # on that. W041: a successful completion clears any stale
                     # pause error (e.g. after an in-place rate-limit resume).
                     ws.error = ""
-                    ws.state = "done" if ws.background else "idle"
+                    # Once idle is visible a new draft belongs to the next
+                    # turn, even while this worker is still persisting state.
+                    with ws._queue_lock:
+                        eligible = frozenset(item.item_id for item in ws.prompt_queue)
+                        ws.state = "done" if ws.background else "idle"
                     ws.progress = {"phase": "done", "step": 1, "max_steps": 1}
                     if bus is not None:
                         bus.emit("prompt_finished", ok=True, reply=reply[:8000])
@@ -4238,7 +4244,7 @@ class DaemonServer:
                         and not plane.fenced and not plane.paused
                         and ws.state not in _ACTIVE_STATES
                         and not self._quiescing_for(ws)):
-                    nxt = ws.pop_next_prompt()
+                    nxt = ws.pop_next_prompt(eligible=eligible)
                     if nxt is not None:
                         # WP-9009: honor the queued item's mode and carry its
                         # pinned files instead of forcing apply=True / dropping

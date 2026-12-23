@@ -244,6 +244,7 @@ def test_run_setup_uses_bounded_calibration_against_deadline(
           "models": ("qwen2.5-coder:7b",)},),
     )
     monkeypatch.setattr(setup_wizard, "probe_hardware", lambda **k: hw)
+    monkeypatch.setattr(setup_wizard, "detect_installed_models", lambda: ())
     monkeypatch.setattr(setup_wizard, "router_cache_status",
                         lambda: {"installed": False, "model": "m",
                                  "pre_cache_argv": []})
@@ -258,7 +259,7 @@ def test_run_setup_uses_bounded_calibration_against_deadline(
         runtime="ollama", model="qwen2.5-coder:7b")
     elapsed = time.monotonic() - started
 
-    assert res["ok"] is True
+    assert res["ok"] is True, res
     assert elapsed < 1.5
     assert res["calibration"]["ok"] is True
     assert res["calibration"]["bounded"] is True

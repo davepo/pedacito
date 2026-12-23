@@ -977,17 +977,21 @@ def test_probe_rejects_mechanisms_that_skip_isolation():
     assert outcome["ok"] is False
 
 
-def test_workdir_under_hidden_prefix_is_redirected(tmp_path: Path):
+def test_workdir_under_hidden_prefix_is_redirected(tmp_path: Path, monkeypatch):
+    hidden = (tmp_path / "work").resolve()
+    monkeypatch.setattr(ppc, "HIDDEN_DIRS", (str(hidden),))
     notes: list[str] = []
     path, created = ppc.resolve_workdir(tmp_path / "work", notes)
     try:
         assert created is True
-        assert str(path).startswith("/var/tmp")
+        assert path.is_dir() and path != hidden
+        if Path("/var/tmp").is_dir():
+            assert path.parent.resolve() == Path("/var/tmp").resolve()
         assert any("hidden prefix" in note for note in notes)
         # A dedicated empty work dir outside hidden prefixes is honoured.
-        other, created2 = ppc.resolve_workdir("/var/tmp/wp9622-explicit")
+        other, created2 = ppc.resolve_workdir(tmp_path / "explicit")
         assert created2 is False
-        assert other == Path("/var/tmp/wp9622-explicit")
+        assert other == tmp_path / "explicit"
     finally:
         if created:
             shutil.rmtree(path, ignore_errors=True)

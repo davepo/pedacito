@@ -444,7 +444,7 @@ console.log('usage JS projection OK');
 """
     # Use temporary files outside the repository for the real module + fixture.
     import tempfile
-    with tempfile.TemporaryDirectory(prefix="wp9619-gui-", dir="/tmp/opencode") as td:
+    with tempfile.TemporaryDirectory(prefix="wp9619-gui-") as td:
         module = Path(td) / "usage.mjs"
         payload = Path(td) / "report.json"
         runner = Path(td) / "runner.cjs"
