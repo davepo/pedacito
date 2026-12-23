@@ -603,33 +603,38 @@ def test_real_pty_a11y_toggle_and_exact_command_enter(tmp_path):
 
         # Exact commands whose prefix also matches another command must submit
         # on a single Enter instead of being swallowed by the popup.
+        # Generous waits: the Intel macOS CI worker redraws slowly under xdist.
         h.send_line("/think")
-        assert h.wait_canvas("Thinking:", 3), h.canvas()
-        deadline = time.monotonic() + 3.0
+        assert h.wait_canvas("Thinking:", 10), h.canvas()
+        deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             lines = h.canvas().splitlines()
             if lines and lines[-1].startswith("pdc tui (") and not lines[-1].endswith("> /think"):
                 break
             time.sleep(0.02)
         assert not h.canvas().splitlines()[-1].endswith("> /think"), h.canvas()
-        assert h.wait_prompt(3), h.canvas()
+        assert h.wait_prompt(10), h.canvas()
 
         h.send_line("/profile")
-        assert (h.wait_canvas("Profiles (", 2)
-                or h.wait_canvas("No profiles defined", 2)), h.canvas()
-        assert h.wait_prompt(3), h.canvas()
+        assert (h.wait_canvas("Profiles (", 10)
+                or h.wait_canvas("No profiles defined", 10)), h.canvas()
+        assert h.wait_prompt(10), h.canvas()
 
         h.send_line("/a11y on")
-        assert h.wait_raw("Screen-reader mode on", 3), h.raw_text()[-500:]
+        assert h.wait_raw("Screen-reader mode on", 10), h.raw_text()[-500:]
         assert h.echo_enabled() is True
         h.send_line("/a11y status")
-        assert h.wait_raw("Screen-reader mode is on", 3), h.raw_text()[-500:]
+        assert h.wait_raw("Screen-reader mode is on", 10), h.raw_text()[-500:]
         h.send_line("/a11y off")
-        assert h.wait_canvas("pdc tui (", 4), h.canvas()
+        assert h.wait_prompt(10), h.canvas()
+        # Wait until the full-screen prompt is actually back before typing.
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not h.canvas().splitlines()[-1].startswith("pdc tui ("):
+            time.sleep(0.02)
         h.send_line("/status")
         # The /status report now includes the usage evidence block and exceeds
         # a 24-row viewport; assert the visible telemetry section marker.
-        assert h.wait_canvas("per-call-site tokens:", 3), h.canvas()
+        assert h.wait_canvas("per-call-site tokens:", 10), h.canvas()
         h.send_line("/quit")
         assert h.wait_exit(6.0), h.raw_text()[-500:]
         assert h.result.get("rc") == 0
@@ -673,13 +678,13 @@ def test_real_pty_rewind_restores_workspace_files(tmp_path, monkeypatch):
         # The automatic usage report appends below the reply and can scroll
         # the short assistant line out of the 30-row viewport, so check the
         # rendered stream for the reply itself.
-        assert h.wait_raw("Changed beta to 2", 20), h.raw_text()[-2000:]
-        deadline = time.monotonic() + 15.0
+        assert h.wait_raw("Changed beta to 2", 60), h.raw_text()[-2000:]
+        deadline = time.monotonic() + 60.0
         while h.session._task_running and time.monotonic() < deadline:
             time.sleep(0.02)
         h.send_line("set beta again")
-        assert h.wait_raw("Changed beta to 3", 20), h.raw_text()[-2000:]
-        deadline = time.monotonic() + 15.0
+        assert h.wait_raw("Changed beta to 3", 60), h.raw_text()[-2000:]
+        deadline = time.monotonic() + 60.0
         while h.session._task_running and time.monotonic() < deadline:
             time.sleep(0.02)
         assert (tmp_path / "beta.py").read_text(encoding="utf-8") == "BETA = 3\n"
@@ -695,11 +700,11 @@ def test_real_pty_rewind_restores_workspace_files(tmp_path, monkeypatch):
         h.send_line(f"/rewind {turn_id}")
         # The PTY redraws each character of the long turn ID on busy CI hosts
         # (especially Intel macOS under xdist).
-        assert h.wait_raw("rewound to", 45), h.raw_text()[-2000:]
+        assert h.wait_raw("rewound to", 60), h.raw_text()[-2000:]
         assert (tmp_path / "beta.py").read_text(encoding="utf-8") == "BETA = 2\n"
-        assert h.wait_raw("restored beta.py", 15), h.raw_text()[-2000:]
+        assert h.wait_raw("restored beta.py", 60), h.raw_text()[-2000:]
         h.send_line("/quit")
-        assert h.wait_exit(10.0), h.raw_text()[-500:]
+        assert h.wait_exit(15.0), h.raw_text()[-500:]
         assert h.result.get("rc") == 0
     finally:
         h.close()

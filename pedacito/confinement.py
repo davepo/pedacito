@@ -459,6 +459,19 @@ def _runtime_read_roots() -> list[Path]:
 
     for p in ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc"):
         add(p)
+    if sys.platform == "darwin":
+        # macOS interpreters need the sealed system runtime (dyld cache,
+        # system frameworks, locale/timezone metadata). These are read-only
+        # OS paths, never user home/data; /System/Volumes/Data and
+        # /private/var/folders remain denied.
+        for p in (
+            "/System/Library",
+            "/System/Volumes/Preboot/Cryptexes/OS/System/Library",
+            "/Library/Apple/System/Library",
+            "/private/var/db/timezone",
+            "/private/var/db/dyld",
+        ):
+            add(p)
     for p in (sys.prefix, sys.base_prefix, Path(sys.executable).parent,
               Path(sys.executable).resolve().parent):
         add(p)
