@@ -22,6 +22,8 @@ import logging
 import mimetypes
 import os
 import re
+import select as _select
+import socket as _socket
 import subprocess
 import sys
 import tempfile
@@ -1052,16 +1054,27 @@ class _Handler(BaseHTTPRequestHandler):
             self._headers(200, "text/event-stream", None)
             self.wfile.write(b"retry: 1500\n\n")
             self.wfile.flush()
+            next_keepalive = time.monotonic() + 15.0
             while not bus.closed:
-                events, resync = bus.wait(last, 15.0)
+                # Poll the bus in short slices so a client that closed its
+                # EventSource (tab switch/close/reload) is noticed promptly.
+                # Writing to a half-closed TCP peer only fails after a second
+                # keepalive (~30s), which stranded rapid-switch sockets/threads.
+                events, resync = bus.wait(last, 0.25)
+                if self._sse_client_gone():
+                    return
                 if resync:
                     self.wfile.write(b"event: resync\ndata: {}\n\n")
                     self.wfile.flush()
                     return
                 if not events:
-                    self.wfile.write(b": keepalive\n\n")
-                    self.wfile.flush()
+                    now = time.monotonic()
+                    if now >= next_keepalive:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        next_keepalive = now + 15.0
                     continue
+                next_keepalive = time.monotonic() + 15.0
                 chunk = []
                 for e in events:
                     last = e["seq"]
@@ -1071,6 +1084,26 @@ class _Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
         except (*_CLIENT_DISCONNECT, OSError, ValueError):
             return
+
+    def _sse_client_gone(self) -> bool:
+        """True when the SSE client closed its end of the connection.
+
+        The event loop only writes on keepalives/events, so a peer FIN would
+        otherwise sit unnoticed (and half-closed writes can succeed once,
+        leaving the handler/socket alive for ~30s). A non-consuming peek sees
+        EOF immediately without stealing any pipelined request bytes."""
+        try:
+            if self.connection.fileno() < 0:
+                return True
+            readable, _w, _x = _select.select([self.connection], [], [], 0)
+            if not readable:
+                return False
+            peek = self.connection.recv(1, _socket.MSG_PEEK)
+            return peek == b""
+        except (BlockingIOError, InterruptedError):
+            return False
+        except (OSError, ValueError, AttributeError):
+            return True
 
 
 def shutdown_server() -> None:
