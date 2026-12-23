@@ -1008,8 +1008,17 @@ class Config:
     # Manual override profile/model reference: wins over mode ranking, never
     # over the hard invariants.
     model_policy_override: str = ""
-    # Ordered custom-mode rules (WP-9621 hook): [{"when": {...}, "profile":
-    # "name", "name": "label"}]; the last satisfied rule wins.
+    # Set model_policy_mode = "custom" for ordered rules. To avoid a long-prompt
+    # surcharge above 50,000 input tokens OR switch at $10 spent, define an
+    # economy profile and put this list above any TOML tables:
+    # model_policy_rules = [ { when = { min_input_tokens = 50001 }, profile =
+    # "economy" }, { when = { min_cumulative_spend_usd = 10 }, profile = "economy" } ].
+    # Minimums are inclusive. Conditions in one rule must all match; the last
+    # satisfied rule wins. Other conditions: task_type, route_available,
+    # route_unavailable. Routing never grants permission or sets a spending
+    # limit. For a separate strict $15 cap set max_cost = 15.0 and
+    # strict_cost_budget = true on separate lines. Configure prices and an
+    # output bound for each billable profile.
     model_policy_rules: list[dict] = field(default_factory=list)
     # WP-9613 hybrid-assistance consent flags consumed by the policy resolver.
     # Absence/false is NOT consent and hosted rescue is never silent.

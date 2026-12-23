@@ -788,6 +788,19 @@ REFERENCE_TEMPLATE = TEMPLATE + '''
 # need. Section names are organizational; any valid field is accepted under any
 # section, and a profile may override any universal/indexing/agent field.
 #
+# --- Example: long prompts and a separate spending cap ---------------------
+# Copy the lines after "| " above any tables in your user config. Replace
+# "economy" with your cheaper profile name. Configure pricing and an output
+# bound for both profiles. The thresholds below mean over 50,000 input tokens
+# or at least $10 spent. The separate strict cap is $15.
+# | model_policy_mode = "custom"
+# | model_policy_rules = [
+# |   { when = { min_input_tokens = 50001 }, profile = "economy" },
+# |   { when = { min_cumulative_spend_usd = 10 }, profile = "economy" },
+# | ]
+# | max_cost = 15.0
+# | strict_cost_budget = true
+#
 # --- Connection and generation ---------------------------------------------
 # base_url / model are mandatory in the default local profile.
 # vram_gb is a shared hardware setting in [universal]; override it in a

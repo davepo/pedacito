@@ -241,7 +241,9 @@ def _config(args) -> Config:
                           profile=requested_profile,
                           require_hardware=(cmd not in ("config", "tui")
                                             and not offline_static),
-                          warn_budgets=not offline_static)
+                          warn_budgets=not offline_static,
+                          upgrade_user_config=not (
+                              cmd == "config" and getattr(args, "reference", False)))
     except ConfigError as exc:
         if (cmd == "tui" and not requested_profile
                 and not os.environ.get("PEDACITO_PROFILE")
