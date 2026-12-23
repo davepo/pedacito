@@ -59,11 +59,14 @@ def test_models_list_is_accepted_and_dispatches_like_show(monkeypatch, capsys):
     assert args.action == "list"
 
     seen: list[str] = []
-    monkeypatch.setattr(
-        cli, "_cmd_models_show",
-        lambda parsed: (seen.append(parsed.action), 0)[1])
-
-    assert cli.main(["models", "list"]) == 0
+    from pedacito.cli import dispatch
+    dispatch._load_runtime()
+    with monkeypatch.context() as patch:
+        patch.setitem(
+            vars(cli), "_cmd_models_show",
+            lambda parsed: (seen.append(parsed.action), 0)[1])
+        assert cli.main(["models", "list"]) == 0
+    dispatch._sync_runtime_overrides()
     assert seen == ["list"]
     assert "invalid choice" not in capsys.readouterr().err
 
