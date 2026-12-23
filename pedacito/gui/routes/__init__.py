@@ -173,6 +173,8 @@ _ROUTE_ORDER = {
         '/api/settings/profile',
         '/api/settings/profiles/order',
         '/api/settings/raw',
+        '/api/settings/policy',
+        '/api/settings/policy/preview',
         '/api/settings/setup',
         '/api/settings/setup-hosted',
         '/api/settings/trust',

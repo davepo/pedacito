@@ -772,3 +772,50 @@ body[data-popout="1"] #shellAlerts { display: none !important; }
   .cutover-output, .cutover-policy, .cutover-field input { border: 2px solid currentColor; }
   .cutover-zero, .cutover-line, .cutover-line.error { color: var(--text); }
 }
+
+/* WP-9618/9621: model policy preview/save/cancel panel (desktop + narrow). */
+.policy-preview { min-width: 0; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); color: var(--text); }
+.policy-preview * { box-sizing: border-box; min-width: 0; }
+.policy-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-bottom: 8px; }
+.policy-subhead { font-weight: 700; margin: 10px 0 4px; }
+.policy-modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin: 6px 0; }
+.policy-mode-card { display: flex; align-items: center; gap: 6px; padding: 6px 8px; min-height: 40px; border: 1px solid var(--border); border-radius: 6px; cursor: pointer; overflow-wrap: anywhere; }
+.policy-mode-card.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.policy-mode-card input { flex: 0 0 auto; }
+.policy-mode-label { font-weight: 600; }
+.policy-detail, .policy-result, .policy-conflict { border: 1px solid var(--border); border-radius: 6px; padding: 8px; margin: 8px 0; background: var(--surface-alt); overflow-wrap: anywhere; }
+.policy-kv { margin: 3px 0; font-size: 12px; overflow-wrap: anywhere; }
+.policy-list { margin: 4px 0 0 18px; padding: 0; overflow-wrap: anywhere; }
+.policy-field { margin: 8px 0; }
+.policy-field > label { display: block; font-weight: 600; margin-bottom: 3px; overflow-wrap: anywhere; }
+.policy-preview .chk { display: flex; align-items: flex-start; white-space: normal; overflow-wrap: anywhere; }
+.policy-preview .chk input { flex: 0 0 auto; margin-top: 2px; }
+.policy-preview input[type="text"], .policy-preview textarea { width: 100%; max-width: 100%; min-width: 0; }
+.policy-preview textarea { min-height: 96px; resize: vertical; font-family: var(--mono, monospace); }
+.policy-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.policy-actions button { min-height: 36px; }
+.policy-status { flex: 1 1 180px; overflow-wrap: anywhere; }
+.policy-ok { color: var(--ok, var(--text)); font-weight: 600; }
+.policy-bad { color: var(--danger); font-weight: 600; }
+.policy-preview input:focus-visible,
+.policy-preview textarea:focus-visible,
+.policy-preview button:focus-visible,
+.policy-mode-card:focus-within {
+  outline: 3px solid var(--focus-ring, var(--accent));
+  outline-offset: 2px;
+}
+@media (max-width: 700px) {
+  .policy-modes { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .policy-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .policy-actions button { width: 100%; min-height: 44px; }
+  .policy-status { grid-column: 1 / -1; }
+  .policy-detail, .policy-result, .policy-conflict { padding: 6px; }
+}
+@media (max-width: 380px) {
+  .policy-modes, .policy-actions { grid-template-columns: minmax(0, 1fr); }
+}
+@media (prefers-contrast: more) {
+  .policy-preview, .policy-detail, .policy-result, .policy-conflict, .policy-mode-card { border-color: currentColor; }
+  .policy-kv, .policy-status { color: var(--text); }
+}
+
