@@ -66,7 +66,17 @@ def _tracked_classes():
                 self._read_stopped = True
             return super().shutdown(how)
 
+        def close(self):
+            # HTTPConnection.close() can hand a still-readable response to
+            # socket.makefile(). Respect that reader's ownership until the
+            # underlying descriptor actually closes, unless shutdown ran.
+            super().close()
+            if self.fileno() < 0:
+                self._read_stopped = True
+
         def recv_into(self, buffer, nbytes=0, flags=0):
+            if self._read_stopped or self.fileno() < 0:
+                raise ConnectionAbortedError("HTTP read stopped")
             timeout = self.gettimeout()
             if timeout == 0:
                 return super().recv_into(buffer, nbytes, flags)
@@ -77,7 +87,15 @@ def _tracked_classes():
                     wait = min(wait, deadline - time.monotonic())
                     if wait <= 0:
                         raise TimeoutError("timed out")
-                if select.select([self], [], [], wait)[0]:
+                try:
+                    ready = select.select([self], [], [], wait)[0]
+                except (ValueError, OSError) as exc:
+                    if self._read_stopped or self.fileno() < 0:
+                        raise ConnectionAbortedError("HTTP read stopped") from exc
+                    raise
+                if self._read_stopped or self.fileno() < 0:
+                    break
+                if ready:
                     return super().recv_into(buffer, nbytes, flags)
             raise ConnectionAbortedError("HTTP read stopped")
 
@@ -87,9 +105,17 @@ def _tracked_classes():
             if not _WINDOWS_HTTP or type(sock) is not socket.socket:
                 return sock
             timeout = sock.gettimeout()
-            wrapped = _InterruptibleSocket(sock.family, sock.type, sock.proto,
-                                           fileno=sock.detach())
-            wrapped.settimeout(timeout)
+            fd = sock.detach()
+            try:
+                wrapped = _InterruptibleSocket(sock.family, sock.type, sock.proto, fileno=fd)
+            except BaseException:
+                socket.close(fd)
+                raise
+            try:
+                wrapped.settimeout(timeout)
+            except BaseException:
+                wrapped.close()
+                raise
             return wrapped
 
     class _TrackedHTTPPool(_TrackedPoolMixin, HTTPConnectionPool):

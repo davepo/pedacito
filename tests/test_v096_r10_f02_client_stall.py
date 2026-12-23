@@ -103,6 +103,38 @@ def _cfg(port: int, **overrides) -> Config:
     return cfg
 
 
+@pytest.mark.parametrize("action", ["close", "shutdown", "response"])
+def test_windows_http_socket_read_ownership(monkeypatch, action):
+    import select
+    from urllib3.connectionpool import HTTPConnectionPool
+    from pedacito.llm import routing
+
+    monkeypatch.setattr(routing, "_WINDOWS_HTTP", True)
+    adapter = routing._tracked_classes()[0](lambda *_: None)
+    pool = adapter.poolmanager.connection_from_url("http://127.0.0.1/")
+    left, right = socket.socketpair()
+    with left, right:
+        monkeypatch.setattr(HTTPConnectionPool.ConnectionCls, "_new_conn", lambda self: left)
+        with pool.ConnectionCls("127.0.0.1")._new_conn() as sock:
+            if action == "response":
+                with sock.makefile("rb") as reader:
+                    sock.close()
+                    right.sendall(b"ok")
+                    assert reader.read(2) == b"ok"
+                return
+
+            def interrupt(*args):
+                if action == "close":
+                    sock.close()
+                    raise ValueError("negative descriptor")
+                sock.shutdown(socket.SHUT_RDWR)
+                return [sock], [], []
+
+            monkeypatch.setattr(select, "select", interrupt)
+            with pytest.raises(ConnectionAbortedError):
+                sock.recv_into(bytearray(1))
+
+
 @pytest.mark.parametrize("windows_poll", [True] if sys.platform == "win32" else [False, True])
 def test_client_aborts_stalled_backend_without_runaway_posts(monkeypatch, windows_poll):
     from pedacito.llm import routing
