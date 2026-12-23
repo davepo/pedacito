@@ -1979,6 +1979,32 @@ class _ToolRunner:
             return (f"ERROR: denied by policy ({d.matched_rule}): {d.reason}")
         return ""
 
+    def _write_permission_error(self, action: str, target: str) -> str:
+        """R09: file mutations must pass the same mode-escalation approval gate
+        as the two-phase engine when `allow_write` is off and a live Permission
+        Broker is listening (or the run is explicitly read-only/safe). The
+        interleaved engine still offers edit/write tools without `allow_write`
+        (legacy behavior when no broker exists), so a live broker cannot be
+        bypassed: approve returns "" and a denial is terminal/fail-closed."""
+        if getattr(self.cfg, "allow_write", False):
+            return ""
+        safe = bool(getattr(self.cfg, "safe_mode", False)) or (
+            str(getattr(self.cfg, "permission_mode", "ask") or "ask")
+            .strip().lower() == "plan")
+        if not (security.permission_broker_active() or safe):
+            return ""
+        from .tools import execution as execution_mod
+        detail = str(target or "").strip()
+        return execution_mod._broker_approve_capability(
+            self.cfg, self.index, action,
+            setting_key="allow_write",
+            disabled_msg=(
+                f"ERROR: `{action}` is disabled (config allow_write = false). "
+                "Enable allow_write or approve the write through the "
+                "permission broker."),
+            detail=detail or action,
+        )
+
     def _external_edit_target(self, file: str) -> bool:
         """True when `file` is an explicit absolute path OUTSIDE the project
         root (an external edit target, B-35). A relative path -- including a
@@ -2090,6 +2116,9 @@ class _ToolRunner:
                 "existing text to replace), or a `symbol`, or "
                 "start_line/end_line. To create a file or replace one "
                 "wholesale, use write_file.", ok=False)
+        perm_err = self._write_permission_error("edit", file)
+        if perm_err:
+            return ToolOutcome(perm_err, ok=False, file=file)
         blocked = self._allowlist_error(file)
         if blocked:
             return ToolOutcome(blocked, ok=False)
@@ -2126,6 +2155,9 @@ class _ToolRunner:
                 "file text). Emit one tool call with `file` and `content` as "
                 'a JSON object, e.g. {"tool": "write_file", "arguments": '
                 '{"file": "' + file + '", "content": "..."}}.', ok=False)
+        perm_err = self._write_permission_error("write", file)
+        if perm_err:
+            return ToolOutcome(perm_err, ok=False, file=file)
         # External-path support (v0.8.5): an ABSOLUTE path routes through the
         # CAT_EXTERNAL_WRITE authorization + diff flow; a relative `..`
         # traversal stays with the workspace's own containment refusal.
@@ -2161,6 +2193,9 @@ class _ToolRunner:
         malformed = malformed_write_path_refusal(file, verb="delete_file")
         if malformed:
             return ToolOutcome(malformed, ok=False)
+        perm_err = self._write_permission_error("delete", file)
+        if perm_err:
+            return ToolOutcome(perm_err, ok=False, file=file)
         blocked = self._allowlist_error(file)
         if blocked:
             return ToolOutcome(blocked, ok=False)
@@ -2182,6 +2217,10 @@ class _ToolRunner:
                      or malformed_write_path_refusal(dst_name, verb="move"))
         if malformed:
             return ToolOutcome(malformed, ok=False)
+        perm_err = self._write_permission_error(
+            "move", f"{src_name} -> {dst_name}")
+        if perm_err:
+            return ToolOutcome(perm_err, ok=False, file=src_name)
         blocked = self._allowlist_error(src_name)
         if blocked:
             return ToolOutcome(blocked, ok=False)
