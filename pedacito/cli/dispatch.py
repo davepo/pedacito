@@ -8,6 +8,7 @@ import copy
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 import tomllib
@@ -2155,14 +2156,30 @@ def _dispatch_main(argv=None) -> int:
                 print(f"ERROR: {e}", file=sys.stderr)
                 return 2
             _LOCKED.append(root)
-            workspace.ensure(root, cfg.manage_gitignore, cfg.create_ignore_file)
-            idx = index_mod.build(args.paths, cfg,
-                                  client=None if args.no_summaries
-                                  else roles_mod.client_for(cfg, "summarizer",
-                                                            client),
-                                  root=root, summarise=not args.no_summaries,
-                                  matcher=_matcher(args, root),
-                                  resummarise=args.resummarise)
+            from .. import sqlite_store
+            try:
+                workspace.ensure(root, cfg.manage_gitignore,
+                                 cfg.create_ignore_file)
+                idx = index_mod.build(
+                    args.paths, cfg,
+                    client=None if args.no_summaries
+                    else roles_mod.client_for(cfg, "summarizer", client),
+                    root=root, summarise=not args.no_summaries,
+                    matcher=_matcher(args, root),
+                    resummarise=args.resummarise)
+            except sqlite_store.StoreBusyError as e:
+                print(f"ERROR: {e}", file=sys.stderr)
+                return 1
+            except sqlite3.OperationalError as e:
+                if sqlite_store.is_busy_error(e):
+                    print("ERROR: index database is locked by another process; "
+                          "retry after it finishes", file=sys.stderr)
+                else:
+                    print(f"ERROR: index database error: {e}", file=sys.stderr)
+                return 1
+            except sqlite3.Error as e:
+                print(f"ERROR: index database error: {e}", file=sys.stderr)
+                return 1
             print(f"Indexed {len(idx.chunks)} units across {len(idx.files)} files "
                   f"({len(idx.code_files)} code, {len(idx.reference_files)} reference) "
                   f"-> {index_mod.state_dir(root)}", file=sys.stderr)
