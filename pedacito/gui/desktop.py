@@ -1610,8 +1610,9 @@ def _ensure_qapplication() -> Any:
         if (sys.platform.startswith("linux")
                 and not os.environ.get("DISPLAY")
                 and not os.environ.get("WAYLAND_DISPLAY")
-                and os.environ.get("QT_QPA_PLATFORM", "").split(":")[0]
-                in ("", "xcb", "wayland", "wayland-egl")):
+                and all(plugin.partition(":")[0].strip().lower()
+                        in ("", "xcb", "wayland", "wayland-egl")
+                        for plugin in os.environ.get("QT_QPA_PLATFORM", "").split(";"))):
             raise RuntimeError("No display available; use the loopback browser URL.")
         app = QApplication(sys.argv)
     return app

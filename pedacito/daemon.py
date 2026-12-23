@@ -1130,12 +1130,13 @@ class WorkspaceSession:
         with self._queue_lock:
             return [item.to_dict() for item in self.prompt_queue]
 
-    def pop_next_prompt(self, *, eligible: frozenset[str] | None = None) -> QueuedPrompt | None:
+    def pop_next_prompt(self, *, expected: tuple[str, str] | None = None) -> QueuedPrompt | None:
         """Atomically pop the head of the queue, or ``None`` when empty."""
         with self._queue_lock:
             if not self.prompt_queue or self.prompt_queue[0].held:
                 return None
-            if eligible is not None and self.prompt_queue[0].item_id not in eligible:
+            head = self.prompt_queue[0]
+            if expected is not None and (head.item_id, head.text) != expected:
                 return None
             return self.prompt_queue.pop(0)
 
@@ -4027,6 +4028,7 @@ class DaemonServer:
             logger.debug("Could not attach steering inbox to config: %s", exc)
         # WP-5403b: only a clean, non-cancelled settle may auto-drain the queue.
         drained_cleanly = False
+        pending_head = None
         result = None
         try:
             if bus is not None:
@@ -4145,7 +4147,9 @@ class DaemonServer:
                     # Once idle is visible a new draft belongs to the next
                     # turn, even while this worker is still persisting state.
                     with ws._queue_lock:
-                        eligible = frozenset(item.item_id for item in ws.prompt_queue)
+                        if ws.prompt_queue and not ws.prompt_queue[0].held:
+                            head = ws.prompt_queue[0]
+                            pending_head = (head.item_id, head.text)
                         ws.state = "done" if ws.background else "idle"
                     ws.progress = {"phase": "done", "step": 1, "max_steps": 1}
                     if bus is not None:
@@ -4238,13 +4242,13 @@ class DaemonServer:
         # owns it. Synchronize with `self._lock` and re-check cancel_event +
         # `_ACTIVE_STATES` atomically so a concurrent `_prompt` or `_cancel`
         # can never race with queue drain.
-        if drained_cleanly:
+        if drained_cleanly and pending_head is not None:
             with self._lock:
                 if (not ctx.cancel_event.is_set()
                         and not plane.fenced and not plane.paused
                         and ws.state not in _ACTIVE_STATES
                         and not self._quiescing_for(ws)):
-                    nxt = ws.pop_next_prompt(eligible=eligible)
+                    nxt = ws.pop_next_prompt(expected=pending_head)
                     if nxt is not None:
                         # WP-9009: honor the queued item's mode and carry its
                         # pinned files instead of forcing apply=True / dropping

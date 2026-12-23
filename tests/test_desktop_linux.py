@@ -338,3 +338,21 @@ def test_missing_display_falls_back_before_qt_can_abort(monkeypatch):
     import pytest
     with pytest.raises(RuntimeError, match="No display"):
         desktop._ensure_qapplication()
+    for plugins in ("wayland;xcb", "xcb;wayland", "wayland-egl; xcb:foo"):
+        monkeypatch.setenv("QT_QPA_PLATFORM", plugins)
+        with pytest.raises(RuntimeError, match="No display"):
+            desktop._ensure_qapplication()
+    monkeypatch.setattr(desktop, "desktop_available", lambda: (True, ""))
+    monkeypatch.setattr(desktop, "_prepare_desktop_app_identity", lambda *a: None)
+    monkeypatch.setattr(desktop, "_configure_qtwebengine_env", lambda: None)
+    for module, name in (("QtCore", "QUrl"), ("QtGui", "QIcon"),
+                         ("QtWebEngineWidgets", "QWebEngineView")):
+        monkeypatch.setitem(sys.modules, "PySide6." + module, SimpleNamespace(**{name: object}))
+    monkeypatch.setitem(sys.modules, "PySide6.QtWidgets",
+                        SimpleNamespace(QApplication=App, QMainWindow=object))
+    result = desktop.launch_desktop(object(), "http://127.0.0.1:3210/")
+    assert result["tier"] == 2 and not result["blocking"]
+    assert "No display" in result["reason"]
+    monkeypatch.setenv("QT_QPA_PLATFORM", "xcb;offscreen")
+    with pytest.raises(AssertionError, match="Qt must not start"):
+        desktop._ensure_qapplication()

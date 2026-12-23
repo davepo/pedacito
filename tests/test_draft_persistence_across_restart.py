@@ -336,7 +336,7 @@ def test_finished_turn_cannot_drain_a_replacement_draft(tmp_path):
         old = ws.enqueue_prompt("previous")
         assert ws.pop_next_prompt() is old
         new = ws.enqueue_prompt("unsent")
-        assert ws.pop_next_prompt(eligible=frozenset({old.item_id})) is None
+        assert ws.pop_next_prompt(expected=(old.item_id, old.text)) is None
         assert ws.pop_next_prompt() is new
     finally:
         srv.stop()
