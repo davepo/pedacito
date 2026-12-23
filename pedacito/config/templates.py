@@ -369,8 +369,9 @@ TEMPLATE = '''\
 # auto_route_specialties = false
 # Hosted profiles are excluded from that delegation by default: an
 # --auto-delegate run stays on your local models even when a cloud profile
-# carries the matching tag. Set auto_route_allow_hosted = true to include them
-# (and their cost). The old --auto-route / --no-auto-route flags remain
+# carries the matching tag. Set auto_route_allow_hosted = true in your user
+# config or --config to include them (and their cost). A project may only
+# turn this off. The old --auto-route / --no-auto-route flags remain
 # compatibility aliases.
 # auto_route_allow_hosted = false
 

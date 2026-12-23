@@ -623,6 +623,10 @@ def _drop_user_only(path: Path, settings: dict, root,
     a project config can NEVER set -- not even one trusted via `pedacito
     trust`. One warning per file per process."""
     bad = [k for k in settings if k in USER_ONLY_FIELDS]
+    # A project may narrow delegation to local models. Only the owner can
+    # opt into sending work to a hosted provider, including via a profile.
+    if settings.get("auto_route_allow_hosted", False) is not False:
+        bad.append("auto_route_allow_hosted")
     if not bad:
         return settings
     key = str(path)
@@ -634,7 +638,7 @@ def _drop_user_only(path: Path, settings: dict, root,
             "even one you have trusted. Set them in your user config "
             "(or --config) instead.",
             file=sys.stderr)
-    return {k: v for k, v in settings.items() if k not in USER_ONLY_FIELDS}
+    return {k: v for k, v in settings.items() if k not in bad}
 
 
 _missing_credential_warned: set[str] = set()
