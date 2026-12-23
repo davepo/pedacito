@@ -316,3 +316,25 @@ def test_linux_desktop_entry_is_valid_and_idempotent(tmp_path, monkeypatch):
 
 def test_linux_identity_returns_false_without_icon(monkeypatch):
     assert desktop_mod._prepare_desktop_app_identity(None, platform="linux") is False
+
+
+def test_missing_display_falls_back_before_qt_can_abort(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+    from pedacito.gui import desktop
+
+    class App:
+        @staticmethod
+        def instance():
+            return None
+
+        def __init__(self, argv):
+            raise AssertionError("Qt must not start without a display")
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setitem(sys.modules, "PySide6.QtWidgets", SimpleNamespace(QApplication=App))
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "QT_QPA_PLATFORM"):
+        monkeypatch.delenv(key, raising=False)
+    import pytest
+    with pytest.raises(RuntimeError, match="No display"):
+        desktop._ensure_qapplication()
