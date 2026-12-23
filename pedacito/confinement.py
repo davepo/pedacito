@@ -936,6 +936,11 @@ def build_seatbelt_profile(*, workspace: Path,
         "(deny network*)",
         '(deny file-read* (subpath "/"))',
         '(deny file-write* (subpath "/"))',
+        # macOS dyld/Python realpath() traverses ancestors by metadata and
+        # reads the root directory entry; metadata exposes no file contents,
+        # and literal "/" grants no file below the allowlisted roots.
+        "(allow file-read-metadata)",
+        '(allow file-read* (literal "/"))',
     ]
     read_roots = [*runtime_roots, workspace, *writable_roots,
                   *read_only_paths, private_root]

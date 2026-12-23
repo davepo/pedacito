@@ -417,6 +417,11 @@ def test_seatbelt_profile_explicit_allowlists_and_network_deny(tmp_path):
     assert "(deny network*)" in profile
     assert '(deny file-read* (subpath "/"))' in profile
     assert '(deny file-write* (subpath "/"))' in profile
+    # macOS interpreters need ancestor metadata traversal and root-dir read,
+    # but content outside the allowlisted roots must remain denied.
+    assert "(allow file-read-metadata)" in profile
+    assert '(allow file-read* (literal "/"))' in profile
+    assert '(allow file-read* (subpath "/"))' not in profile
     ws, ro, private = map(_profile_path, (ws, ro, private))
     assert f'(allow file-read* (subpath "{ws}"))' in profile
     assert f'(allow file-read* file-write* (subpath "{ws}"))' in profile
