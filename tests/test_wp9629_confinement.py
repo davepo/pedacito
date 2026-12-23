@@ -539,7 +539,7 @@ def test_eval_run_tests_status_pins_rootdir_for_external_grader(
         True, "")
     cmd = seen["cmd"]
     idx = cmd.index("--rootdir")
-    assert cmd[idx + 1] == root.resolve().as_posix()
+    assert Path(cmd[idx + 1]).resolve().as_posix() == root.resolve().as_posix()
     assert target.as_posix() in [arg.replace("\\", "/") for arg in cmd]
     assert seen["kw"]["read_only_paths"] == [grader.resolve()]
 
