@@ -968,9 +968,11 @@ def _attach_web_channel(page: Any, bridge: DesktopBridge | None) -> bool:
                            multiple: bool = True) -> list[str]:
                 return bridge.pick_files(initial_dir, multiple=multiple)
 
-            @Slot(str, str, result="QVariantMap")
-            def popout_window(self, view: str, title: str = "") -> dict:
-                return bridge.popout_window(view, title=title)
+            @Slot(str, str, str, result="QVariantMap")
+            def popout_window(self, view: str, title: str = "",
+                              session_id: str = "") -> dict:
+                return bridge.popout_window(view, title=title,
+                                            session_id=session_id)
 
             @Slot(result="QVariantMap")
             def close_app(self) -> dict:
@@ -1313,20 +1315,26 @@ class DesktopBridge:
         except Exception:
             return []
 
-    def popout_window(self, view: str, title: str = "") -> dict:
+    def popout_window(self, view: str, title: str = "",
+                      session_id: str = "") -> dict:
         """Open a secondary window for `view` ("agent" | "diff" | "trace") on
         the same loopback server URL, requested as ``?view=<view>&popout=1``.
 
         A native secondary QWebEngineView window is attempted when PySide6 is
         running; otherwise (and always as a safe fallback) the URL opens in the
-        default browser. Unknown views are refused.
+        default browser. Unknown views are refused. ``session_id`` (when given)
+        binds the popout to the GUI tab it was opened from.
         """
         view = str(view or "").strip().lower()
         if view not in _POPOUT_VIEWS:
             return {"ok": False, "detail": f"unknown pop-out view {view!r}"}
         from urllib.parse import urlencode
 
-        url = f"{self.base_url}/?{urlencode({'view': view, 'popout': '1'})}"
+        query = {'view': view, 'popout': '1'}
+        sid = str(session_id or "").strip()
+        if sid:
+            query["session_id"] = sid[:128]
+        url = f"{self.base_url}/?{urlencode(query)}"
         title = str(title or "").strip() or f"Pedacito · {view}"
         opened_native = _open_popout(url, title, debug=self._debug, bridge=self)
         if not opened_native:

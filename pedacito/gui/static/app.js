@@ -1780,13 +1780,17 @@ PDC.popout = (view, title) => {
   const v = String(view || '').trim().toLowerCase();
   if (!v) return;
   const label = title || ('Pedacito \u00b7 ' + v);
+  const sid = (S.activeSessionId && S.activeSessionId !== GUI_DEFAULT_SESSION)
+    ? String(S.activeSessionId) : '';
   if (window.DesktopBridge && typeof window.DesktopBridge.popout_window === 'function') {
     try {
-      window.DesktopBridge.popout_window(v, label);
+      window.DesktopBridge.popout_window(v, label, sid);
       return;
     } catch (e) {}
   }
-  window.open('/?view=' + encodeURIComponent(v) + '&popout=1', '_blank', 'noopener,noreferrer');
+  const q = new URLSearchParams({ view: v, popout: '1' });
+  if (sid) q.set('session_id', sid);
+  window.open('/?' + q.toString(), '_blank', 'noopener,noreferrer');
 };
 
 
@@ -3257,6 +3261,8 @@ if (!IS_OPAQUE_PREVIEW_SANDBOX) {
       if (params.get('popout') !== '1') return;
       const view = params.get('view') || '';
       if (view !== 'agent' && view !== 'diff' && view !== 'trace') return;
+      const sid = (params.get('session_id') || '').trim();
+      if (sid) S.activeSessionId = sid;
       S.ui.popout = view;
       S.ui.view = view;
       document.body.dataset.popout = '1';
