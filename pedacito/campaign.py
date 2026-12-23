@@ -4450,9 +4450,18 @@ class CampaignRunner:
         ratchet.begin(root, step, task=wp.title)
         session_id = wp.session_branch_id or self._campaign_session_id
         try:
-            handle = worktree.create_session_worktree(
-                root, f"campaign-{wp.wp_id}", session_id=session_id,
-                dirty_policy="refuse")
+            # Serialize worktree creation with the merge lock: a parallel WP's
+            # ``git merge`` into the root transiently dirties the working tree
+            # (merged files show as staged until the merge commit lands), and
+            # the refuse-dirty check inside worktree creation must never
+            # observe that mid-merge state -- same rationale as the checkpoint
+            # snapshot above. The merge itself holds ``_merge_lock`` for its
+            # whole duration, so creation under the same lock can only ever
+            # see a settled tree.
+            with self._merge_lock:
+                handle = worktree.create_session_worktree(
+                    root, f"campaign-{wp.wp_id}", session_id=session_id,
+                    dirty_policy="refuse")
         except Exception as exc:
             wp.status = "failed"
             wp.error = f"worktree: {type(exc).__name__}: {exc}"

@@ -371,6 +371,109 @@ def test_git_parallel_worktree_campaign_e2e(tmp_path):
 
 
 @gitmark
+def test_parallel_worktree_campaign_merge_race_regression(tmp_path, monkeypatch):
+    """A parallel WP's in-flight root merge must never fail another WP's
+    worktree creation with a spurious dirty-tree refusal.
+
+    A ``git merge`` into the project root transiently dirties the working
+    tree (merged files show as staged until the merge commit lands). Worktree
+    creation refuses a dirty tree, so the campaign runner must serialize
+    creation against its own merges. This test forces the interleaving
+    deterministically: the first merge is applied with ``--no-commit`` and
+    held (the tree stays dirty exactly like a slow in-flight merge), while
+    the second WP's ratchet snapshot is gated until that merge is in flight,
+    so its worktree creation lands inside the merge window. Without merge-lock
+    serialization around creation the second WP observes the mid-merge dirty
+    tree and the campaign fails; with the fix it waits for the merge and the
+    campaign completes.
+    """
+    from pedacito import campaign as campaign_mod
+    from pedacito import ratchet as ratchet_mod
+
+    root = _git_repo(tmp_path)
+    plan = plan_campaign(
+        "merge race regression",
+        [WorkPackage("WP-R1", target_files=["r1.txt"]),
+         WorkPackage("WP-R2", target_files=["r2.txt"])],
+        project_root=root, is_git=True, use_worktrees=True)
+    approve_plan(plan)
+
+    merge_started = threading.Event()
+    release_merge = threading.Event()
+    gate = threading.Lock()
+    gate_state = {"first_done": False}
+
+    real_run_git = campaign_mod._run_git
+
+    def slow_merge(root_, *args, **kw):
+        # Emulate a slow merge under load: apply it without committing (the
+        # tree stays dirty, exactly like a real in-flight merge), hold briefly,
+        # then complete the merge commit.
+        if args and args[0] == "merge":
+            branch = args[2]
+            msg = args[4] if len(args) > 4 and args[3] == "-m" \
+                else "campaign merge"
+            real_run_git(root_, "merge", "--no-ff", "--no-commit", branch)
+            merge_started.set()
+            release_merge.wait(timeout=30)
+            return real_run_git(root_, "commit", "--no-edit", "-m", msg)
+        return real_run_git(root_, *args, **kw)
+
+    monkeypatch.setattr(campaign_mod, "_run_git", slow_merge)
+
+    real_begin = ratchet_mod.begin
+
+    def gated_begin(root_, step, task="", **kw):
+        with gate:
+            if not gate_state["first_done"]:
+                gate_state["first_done"] = True
+                return real_begin(root_, step, task=task, **kw)
+        # The second WP must not proceed until the first WP's merge is in
+        # flight, so its worktree creation lands inside the merge window.
+        assert merge_started.wait(timeout=60), "first merge never started"
+        return real_begin(root_, step, task=task, **kw)
+
+    monkeypatch.setattr(ratchet_mod, "begin", gated_begin)
+
+    def executor(wp, ctx):
+        time.sleep(0.05)
+        ctx.ws.write(wp.target_files[0], f"VALUE = '{wp.wp_id}'\n")
+        return {"ok": True, "summary": wp.wp_id}
+
+    runner = CampaignRunner(plan, cfg=Config(), wp_executor=executor,
+                            max_parallel=2)
+    box: dict = {}
+
+    def _run():
+        try:
+            box["result"] = runner.run()
+        except BaseException as exc:  # noqa: BLE001 - surfaced in the assert
+            box["error"] = exc
+
+    t = threading.Thread(target=_run, name="race-regression-runner")
+    t.start()
+    try:
+        assert merge_started.wait(timeout=60), "campaign never reached a merge"
+        # Give the second WP time to reach its worktree creation: it either
+        # waits for the merge lock (fixed) or fails on the dirty tree.
+        time.sleep(0.5)
+    finally:
+        release_merge.set()
+        t.join(timeout=120)
+
+    assert not t.is_alive(), "campaign runner did not finish"
+    assert "error" not in box, f"campaign raised: {box.get('error')!r}"
+    result = box["result"]
+    assert result["ok"] is True
+    assert set(result["applied"]) == {"WP-R1", "WP-R2"}
+    for target in ("r1.txt", "r2.txt"):
+        assert (root / target).is_file()
+    log = _git(root, "log", "--oneline")
+    for wid in ("WP-R1", "WP-R2"):
+        assert f"campaign: merge {wid}" in log
+
+
+@gitmark
 def test_git_campaign_on_main_refuses_auto_merge(tmp_path):
     root = _git_repo(tmp_path, dev_branch="")      # stays on `main`
     assert _git(root, "symbolic-ref", "--short", "HEAD").strip() == "main"
