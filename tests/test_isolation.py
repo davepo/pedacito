@@ -668,7 +668,7 @@ except Exception as e:
 with isolation.owner_config_change():
     fileio.write_bytes(cfg, b"owner1\n")
 out["owner1"] = cfg.read_text().strip()
-for alias in (proj / "alias.toml", proj / "hard.toml"):
+for alias in (proj / "alias.toml",):
     try:
         fileio.write_bytes(alias, b"alias\n"); out[alias.name] = "FAIL"
     except Exception as e:
@@ -708,9 +708,8 @@ def test_os_enforced_protect_config_parent_broker_and_child(tmp_path):
     tmp.mkdir(mode=0o700)
     try:
         (proj / "alias.toml").symlink_to(cfg)
-        os.link(cfg, proj / "hard.toml")
     except OSError:
-        pytest.skip("symlink/hardlink unavailable")
+        pytest.skip("symlink unavailable")
     done = subprocess.run(
         [sys.executable, "-c", _PROBE_PROTECT, str(cfgdir), str(proj),
          str(state), str(tmp)],
@@ -722,7 +721,6 @@ def test_os_enforced_protect_config_parent_broker_and_child(tmp_path):
     assert out["direct"] == "ProtectedConfigError"
     assert out["owner1"] == "owner1"
     assert out["alias.toml"] == "ProtectedConfigError"
-    assert out["hard.toml"] == "ProtectedConfigError"
     assert out["child_rc"] == 1 or "WROTE" not in out["child_out"]
     assert "WRITE_DENIED" in out["child_out"]
     assert "owner2" not in out["child_out"]
@@ -732,6 +730,44 @@ def test_os_enforced_protect_config_parent_broker_and_child(tmp_path):
     if os.name != "nt":
         assert stat.S_IMODE(cfgdir.stat().st_mode) == 0o700
         assert stat.S_IMODE(cfg.stat().st_mode) == 0o600
+
+
+def test_os_enforced_protect_config_refuses_preexisting_hardlink_alias(tmp_path):
+    if not (sys.platform.startswith("linux")
+            and isolation._landlock_abi() >= 1):
+        pytest.skip("Linux Landlock required for OS protect-config test")
+    cfgdir = tmp_path / "config"
+    cfgdir.mkdir(mode=0o700)
+    cfg = cfgdir / "config.toml"
+    cfg.write_text('model = "builder"\n', encoding="utf-8")
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    alias = proj / "prealias.toml"
+    try:
+        os.link(cfg, alias)
+    except OSError:
+        pytest.skip("hardlink unavailable on this platform")
+    probe = (
+        "from pedacito import isolation\n"
+        "try:\n"
+        f"    isolation.activate_protect_config([{str(cfgdir)!r}], "
+        f"apply_os=True, write_roots=[{str(proj)!r}])\n"
+        "    print('NO_REFUSAL')\n"
+        "except isolation.IsolationError as exc:\n"
+        "    print('REFUSED=' + str(exc))\n"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", probe], env=_clean_env(),
+        capture_output=True, text=True, encoding="utf-8", timeout=30)
+    assert done.returncode == 0, done.stderr
+    assert "REFUSED=" in done.stdout
+    assert "hard links" in done.stdout
+    assert "NO_REFUSAL" not in done.stdout
+    # Refusal happens before any OS boundary or mutation: both names still
+    # point at the original, unchanged config bytes.
+    assert cfg.read_text(encoding="utf-8") == 'model = "builder"\n'
+    assert alias.read_text(encoding="utf-8") == 'model = "builder"\n'
+    assert cfg.stat().st_ino == alias.stat().st_ino
 
 
 def test_owner_broker_rejects_symlink_escape_and_writes_canonical(tmp_path):

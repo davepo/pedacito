@@ -2328,6 +2328,28 @@ def _apply_landlock_protect_config(protected_paths: tuple[Path, ...],
         raise IsolationBackendError(f"Landlock protect-config failed: {exc}") from exc
 
 
+def _refuse_protected_hardlinks(paths: tuple[Path, ...]) -> None:
+    """Refuse OS-enforced protect-config when a protected file has aliases.
+
+    A pre-existing hardlink inside a writable root shares the protected
+    inode while sitting under an allowed Landlock path, so a raw OS write via
+    that alias would mutate the protected configuration. Landlock starts as
+    deny-write in this process and cannot retroactively remove such an alias;
+    fail closed and require the owner to remove the extra link first. Fresh
+    aliases created after activation are already blocked by the boundary.
+    """
+    for path in _denied_files(paths):
+        try:
+            st = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+            raise IsolationError(
+                f"protected configuration {path} has {st.st_nlink} hard links; "
+                "refusing OS-enforced --protect-config until extra aliases "
+                "are removed")
+
+
 def _harden_protected_settings(paths: tuple[Path, ...]) -> None:
     """Keep protected settings owner-only (0700 dirs / 0600 files)."""
     uid = _owner_uid()
@@ -2385,6 +2407,7 @@ def activate_protect_config(paths, *, apply_os: bool = False,
     info = {"active": True, "paths": [str(p) for p in protected],
             "backend": caps.backend, "os_enforced": False}
     if apply_os:
+        _refuse_protected_hardlinks(protected)
         _harden_protected_settings(protected)
     if not apply_os:
         return info
