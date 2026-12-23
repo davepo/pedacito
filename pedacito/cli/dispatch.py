@@ -8,6 +8,7 @@ import copy
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 import tomllib
@@ -803,6 +804,19 @@ def _redact_cli_text(text: str, cfg=None) -> str:
         return raw
 
 
+def _cli_sqlite_busy_message(exc: BaseException) -> str | None:
+    """One-line user message for SQLite lock contention, else None."""
+    from .. import sqlite_store
+    if isinstance(exc, sqlite_store.StoreBusyError):
+        return (str(exc).strip()
+                or "index database is locked by another process; retry after "
+                   "it finishes")
+    if sqlite_store.is_busy_error(exc):
+        return ("index database is locked by another process; retry after "
+                "it finishes")
+    return None
+
+
 _LAST_BUDGET_EXPORT_FAILURE = ""
 
 
@@ -885,6 +899,12 @@ def main(argv=None) -> int:
         broken_pipe = True
         _silence_broken_pipe(real_stdout, real_stderr)
         return 0
+    except sqlite3.OperationalError as exc:
+        busy = _cli_sqlite_busy_message(exc)
+        if busy is None:
+            raise
+        print(f"ERROR: {busy}", file=sys.stderr)
+        return 1
     except OSError as exc:
         if sys.platform == "win32":
             import errno as _errno
@@ -2155,14 +2175,23 @@ def _dispatch_main(argv=None) -> int:
                 print(f"ERROR: {e}", file=sys.stderr)
                 return 2
             _LOCKED.append(root)
-            workspace.ensure(root, cfg.manage_gitignore, cfg.create_ignore_file)
-            idx = index_mod.build(args.paths, cfg,
-                                  client=None if args.no_summaries
-                                  else roles_mod.client_for(cfg, "summarizer",
-                                                            client),
-                                  root=root, summarise=not args.no_summaries,
-                                  matcher=_matcher(args, root),
-                                  resummarise=args.resummarise)
+            try:
+                workspace.ensure(root, cfg.manage_gitignore,
+                                 cfg.create_ignore_file)
+                idx = index_mod.build(
+                    args.paths, cfg,
+                    client=None if args.no_summaries
+                    else roles_mod.client_for(cfg, "summarizer", client),
+                    root=root, summarise=not args.no_summaries,
+                    matcher=_matcher(args, root),
+                    resummarise=args.resummarise)
+            except sqlite3.Error as e:
+                busy = _cli_sqlite_busy_message(e)
+                if busy is not None:
+                    print(f"ERROR: {busy}", file=sys.stderr)
+                else:
+                    print(f"ERROR: index database error: {e}", file=sys.stderr)
+                return 1
             print(f"Indexed {len(idx.chunks)} units across {len(idx.files)} files "
                   f"({len(idx.code_files)} code, {len(idx.reference_files)} reference) "
                   f"-> {index_mod.state_dir(root)}", file=sys.stderr)
@@ -2897,6 +2926,13 @@ def _dispatch_main(argv=None) -> int:
         err_msg = _redact_cli_text(str(e), cfg)
         print(err_msg, file=sys.stderr)
         return _emit_ask_json_early_error(err_msg, 2, cfg)
+    except sqlite3.OperationalError as e:
+        busy = _cli_sqlite_busy_message(e)
+        if busy is None:
+            raise
+        err_msg = _redact_cli_text(busy, cfg)
+        print(f"ERROR: {err_msg}", file=sys.stderr)
+        return _emit_ask_json_early_error(err_msg, 1, cfg)
     except BrokenPipeError:
         _cancel_client(locals_ref)
         if locals_ref is not None:
