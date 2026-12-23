@@ -297,8 +297,8 @@ def _probe_seatbelt_strict(exe: str) -> bool:
         allowed.write_text("allowed-probe\n", encoding="utf-8")
         # Seatbelt matches canonical kernel paths; on macOS tempfile dirs
         # live under /var which is a symlink to /private/var.
-        canary_real = Path(os.path.realpath(canary))
-        allowed_real = Path(os.path.realpath(allowed))
+        canary_real = Path(os.path.realpath(canary)).as_posix()
+        allowed_real = Path(os.path.realpath(allowed)).as_posix()
         q = str(canary_real).replace("\\", "\\\\").replace('"', '\\"')
         profile = (
             "(version 1)\n(allow default)\n"
@@ -308,9 +308,9 @@ def _probe_seatbelt_strict(exe: str) -> bool:
         # Positive control: the same profile must allow running cat and
         # reading an unrelated file, proving sandbox-exec itself applied.
         positive = subprocess.run(
-            [exe, "-p", profile, "--", cat, str(allowed_real)],
+            [exe, "-p", profile, "--", cat, allowed_real],
             capture_output=True, timeout=10, stdin=subprocess.DEVNULL)
-        r = subprocess.run([exe, "-p", profile, "--", cat, str(canary_real)],
+        r = subprocess.run([exe, "-p", profile, "--", cat, canary_real],
                            capture_output=True, timeout=10,
                            stdin=subprocess.DEVNULL)
         # A denied read must fail (nonzero) and must not echo the canary.

@@ -447,7 +447,7 @@ def test_seatbelt_probe_resolves_symlinked_temp_and_proves_positive_control(
                                          stdout=b"allowed-probe\n",
                                          stderr=b"")
         # Denied canary: ensure the profile names its canonical real path.
-        canonical = Path(target).resolve()
+        canonical = Path(target).resolve().as_posix()
         assert f'(literal "{canonical}")' in profile
         return types.SimpleNamespace(returncode=1, stdout=b"", stderr=b"denied")
 
@@ -458,7 +458,7 @@ def test_seatbelt_probe_resolves_symlinked_temp_and_proves_positive_control(
     finally:
         confinement._PROBE_CACHE.clear()
     assert len(calls) == 2
-    assert str((real / "canary.txt").resolve()) in calls[0][2]
+    assert (real / "canary.txt").resolve().as_posix() in calls[0][2]
 
     # If the positive control cannot run, the probe must fail closed.
     calls.clear()
