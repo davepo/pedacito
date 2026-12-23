@@ -227,7 +227,7 @@ def test_default_benchmarks_root_prefers_config_then_project_parent(tmp_path):
 
 
 # --------------------------------------------------------------- grading ------
-def test_holdout_rubric_scores_a_correct_calculator(tmp_path):
+def test_holdout_rubric_scores_a_correct_calculator(tmp_path, strict_grader):
     project = tmp_path / "calc"
     _write_calc(project)
     suite = benchmarks.run_holdout(project, "rpn_expression_calc")
@@ -250,7 +250,7 @@ def test_holdout_rubric_names_specific_failures(tmp_path):
 
 
 # ------------------------------------------------------ runner and report -----
-def test_run_benchmark_writes_report_and_keeps_project(tmp_path):
+def test_run_benchmark_writes_report_and_keeps_project(tmp_path, strict_grader):
     cfg = _cfg(tmp_path)
     project_box: list[Path] = []
 
@@ -295,7 +295,7 @@ def test_run_benchmark_writes_report_and_keeps_project(tmp_path):
 
 
 def test_default_generator_uses_scaffold_apply_and_the_benchmark_prompt(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, strict_grader):
     cfg = _cfg(tmp_path)
     calls = []
 
@@ -314,7 +314,7 @@ def test_default_generator_uses_scaffold_apply_and_the_benchmark_prompt(
     assert result.rubric.ok
 
 
-def test_report_lists_shortcomings_for_a_broken_generation(tmp_path):
+def test_report_lists_shortcomings_for_a_broken_generation(tmp_path, strict_grader):
     cfg = _cfg(tmp_path)
 
     def generator(project: Path, _cfg, _client):
@@ -337,7 +337,7 @@ def test_report_lists_shortcomings_for_a_broken_generation(tmp_path):
     assert "Model's own tests failed" in text
 
 
-def test_recent_runs_reads_report_metadata(tmp_path):
+def test_recent_runs_reads_report_metadata(tmp_path, strict_grader):
     cfg = _cfg(tmp_path)
 
     def generator(project: Path, _cfg, _client):
@@ -574,7 +574,7 @@ def _write_pelican(project: Path, source: str = GOLDEN_PELICAN) -> None:
                                                    encoding="utf-8")
 
 
-def test_pelican_rubric_scores_golden_drawing(tmp_path):
+def test_pelican_rubric_scores_golden_drawing(tmp_path, strict_grader):
     project = tmp_path / "pelican"
     _write_pelican(project)
     suite = benchmarks.run_holdout(project, "pelican_bicycle_svg")
@@ -585,7 +585,7 @@ def test_pelican_rubric_scores_golden_drawing(tmp_path):
     assert benchmarks.run_model_tests(project).ok
 
 
-def test_pelican_rubric_flags_collapsed_wheels(tmp_path):
+def test_pelican_rubric_flags_collapsed_wheels(tmp_path, strict_grader):
     project = tmp_path / "collapsed"
     _write_pelican(project, GOLDEN_PELICAN.replace(
         '_wheel("front-wheel", 580)', '_wheel("front-wheel", 300)'))
@@ -766,7 +766,7 @@ def _write_ledger(project: Path, source: str = GOLDEN_LEDGER) -> None:
                                              encoding="utf-8")
 
 
-def test_ledger_rubric_scores_golden(tmp_path):
+def test_ledger_rubric_scores_golden(tmp_path, strict_grader):
     project = tmp_path / "ledger"
     _write_ledger(project)
     suite = benchmarks.run_holdout(project, "sqlite_ledger_cli")
@@ -913,7 +913,7 @@ def _write_viewer(project: Path, html: str = GOLDEN_VIEWER_HTML) -> None:
                                                 encoding="utf-8")
 
 
-def test_viewer_rubric_scores_golden(tmp_path):
+def test_viewer_rubric_scores_golden(tmp_path, strict_grader):
     project = tmp_path / "viewer"
     _write_viewer(project)
     suite = benchmarks.run_holdout(project, "canvas_3d_viewer")

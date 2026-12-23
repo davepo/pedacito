@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import signal
 import sys
 import time
 from pathlib import Path
@@ -50,7 +49,7 @@ def test_acc4_crash_and_post_accept_disconnect_no_duplicate_or_free_release(
             if srv.requests_for("openai"):
                 break
             time.sleep(0.02)
-        proc.send_signal(signal.SIGKILL)
+        proc.kill()
         proc.wait(timeout=10)
         assert len(srv.requests_for("openai")) == 1
         resume_args = dict(args, root=str(root1 / "resume"),

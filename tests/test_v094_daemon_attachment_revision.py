@@ -529,7 +529,8 @@ def test_prompt_endpoint_preserves_dry_apply_and_review_modes(tmp_path):
             import time
             deadline = time.time() + 5
             while time.time() < deadline:
-                if srv.get_session(sid).state == "idle":
+                session = srv.get_session(sid)
+                if session.state == "idle" and not session.workers:
                     return
                 time.sleep(0.02)
             raise AssertionError("session did not return to idle")

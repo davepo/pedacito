@@ -505,8 +505,11 @@ def test_state_file_is_private_and_temp_is_unique(tmp_path):
     engine = make_engine(tmp_path, decide=DecisionCounter())
     engine.ingest(Event("worker_result", {"agent": "w1", "result": "ok"}))
     state_file = tmp_path / "state" / "supervision_state.json"
-    mode = stat.S_IMODE(state_file.stat().st_mode)
-    assert mode == 0o600  # private: no group/other access
+    import os
+    assert state_file.is_file()
+    if os.name == "posix":
+        # Windows stat exposes a synthetic mode, not the file ACL.
+        assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
     # No leftover temp files in the state dir (unique PID/UUID temps cleaned up).
     leftovers = [p.name for p in (tmp_path / "state").iterdir()
                  if p.name != "supervision_state.json"]

@@ -2009,11 +2009,8 @@ def _pedacito_print_main_result(_fn):
         if isinstance(_result, str) and _result:
             print(_result)
         return _result
-    try:
-        _wrapped.__name__ = getattr(_fn, "__name__", "_wrapped")
-        _wrapped.__doc__ = getattr(_fn, "__doc__", None)
-    except Exception:
-        pass
+    _wrapped.__name__ = getattr(_fn, "__name__", "_wrapped")
+    _wrapped.__doc__ = getattr(_fn, "__doc__", None)
     return _wrapped
 """
 

@@ -368,7 +368,7 @@ def test_interleaved_dry_run_external_write_is_not_ok(tmp_path):
 
 
 # ---------------------------------------------- 5. eval / lang gate / evolve
-def test_tax_rate_eval_fixture_is_solvable(tmp_path):
+def test_tax_rate_eval_fixture_is_solvable(tmp_path, strict_grader):
     task = next(t for t in evalrun.TASKS if t.id == "py-tax-rate-config")
     assert task.test_cmd == "tests/test_tax.py"
     root = tmp_path / "pyshop"

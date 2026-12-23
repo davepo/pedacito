@@ -291,6 +291,9 @@ def _alive(pid: int) -> bool:
                 _remember_exit_code(pid, rc)
                 _forget_child(pid)
                 return False
+            # The owned handle is authoritative. A second OS probe can
+            # observe an exit between polls before we have its return code.
+            return True
         except (OSError, ValueError):
             pass
     from .workspace import _pid_alive

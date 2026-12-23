@@ -293,8 +293,10 @@ def test_generated_scaffold_main_prints_and_repaired_python_passes(tmp_path):
         text=True, encoding="utf-8", timeout=20)
     assert hello_run.returncode == 0, hello_run.stderr
     assert hello_run.stdout == "R03_NEW_OK\n"
+    config = tmp_path / "pytest.ini"
+    config.write_text("[pytest]\n", encoding="utf-8")
     hello_test = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-c", "/dev/null",
+        [sys.executable, "-m", "pytest", "-q", "-c", str(config),
          "test_hello.py"], cwd=hello_root, capture_output=True, text=True,
         encoding="utf-8", timeout=30)
     assert hello_test.returncode == 0, hello_test.stdout + hello_test.stderr
@@ -349,7 +351,7 @@ def test_cli_run_and_main():
         spec=scaffold.Spec("a CLI todo project"))
     assert scaffold._ensure_python_cli_entrypoint(todo_root, todo_plan)
     todo_test = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-c", "/dev/null",
+        [sys.executable, "-m", "pytest", "-q", "-c", str(config),
          "test_todo.py"], cwd=todo_root, capture_output=True, text=True,
         encoding="utf-8", timeout=30)
     assert todo_test.returncode == 0, todo_test.stdout + todo_test.stderr

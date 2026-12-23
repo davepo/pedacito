@@ -595,7 +595,7 @@ def test_builder_owner_change_works_and_restart_keeps_settings(
     hash."""
     monkeypatch.chdir(tmp_path)
     root, info, ident = _builder_instance(tmp_path, "builder-2")
-    original = ident.user_config.read_text(encoding="utf-8")
+    original = ident.user_config.read_bytes()
     baseline = hash_manifest([ident.user_config])
     isolation.configure_protect_config([ident.config_dir])
     try:
@@ -627,7 +627,7 @@ def test_builder_owner_change_works_and_restart_keeps_settings(
     isolation.configure_protect_config([ident.config_dir])
     try:
         with isolation.owner_config_change():
-            fileio.write_bytes(ident.user_config, original.encode("utf-8"))
+            fileio.write_bytes(ident.user_config, original)
         assert hash_manifest([ident.user_config]) == baseline
     finally:
         isolation.reset_protect_config()

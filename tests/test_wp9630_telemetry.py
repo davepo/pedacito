@@ -35,11 +35,11 @@ except Exception:  # pragma: no cover - self-contained fallback imports below
 # ---------------------------------------------------------------------------
 # 1. ActionRecorder unit tests
 # ---------------------------------------------------------------------------
-def test_recorder_schema_timestamps_and_default_classifier():
-    rec = action_log.ActionRecorder(root="/tmp/proj", root_task_id="r1")
+def test_recorder_schema_timestamps_and_default_classifier(tmp_path):
+    rec = action_log.ActionRecorder(root=str(tmp_path), root_task_id="r1")
     rec.set_task_start(1000.0, 50.0)
     a = rec.record(
-        phase="gather", action="read", ok=True, target="/tmp/proj/a.py",
+        phase="gather", action="read", ok=True, target=str(tmp_path / "a.py"),
         start_epoch=1000.1, start_mono=50.1,
         end_epoch=1000.2, end_mono=50.2)
     assert a["seq"] == 1
@@ -424,7 +424,7 @@ def test_two_phase_rejected_and_malformed_steps_are_not_useful(tmp_path):
     assert "no_useful_action" in fua["missing_flags"]
 
 
-def test_evalrun_row_additive_fields_steps_int_log_events_false(tmp_path):
+def test_evalrun_row_additive_fields_steps_int_log_events_false(tmp_path, strict_grader):
     from test_wp9309_eval_controls import (
         GOOD_REPLY, STEPS, ScriptedClient, _cfg, _tax_task)
     task = _tax_task()

@@ -1688,17 +1688,27 @@ class ScopedRescueSession:
             except OSError:
                 pass
             try:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            except (ImportError, OSError):
-                pass
+                if os.name == "nt":
+                    import msvcrt
+                    # Windows permits byte-range locks beyond EOF. Each
+                    # fresh descriptor starts at offset zero.
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+            except BaseException:
+                # Dispatch must never consume a nonce without serialization.
+                os.close(fd)
+                raise
         try:
             yield
         finally:
             if fd is not None:
                 try:
-                    import fcntl
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    if os.name == "nt":
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
                 except (ImportError, OSError):
                     pass
                 try:

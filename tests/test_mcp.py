@@ -239,6 +239,7 @@ def test_forget_server_reaps_owned_cross_process_stdio_child(
     monkeypatch.setattr(config_mod, "USER_STATE_DIR", state)
     env = dict(os.environ)
     env["XDG_STATE_HOME"] = str(tmp_path / "xdg-state")
+    env["LOCALAPPDATA"] = str(tmp_path / "xdg-state")
     env["HOME"] = str(tmp_path / "home")
     env["PEDACITO_CHECK_FOR_UPDATES"] = "false"
     env["PEDACITO_AUTO_REFRESH_MODEL_CATALOG"] = "false"

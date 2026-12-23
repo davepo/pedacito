@@ -308,7 +308,10 @@ def test_sync_client_reports_fresh_pid_after_worker_crash(tmp_path):
     port = httpd.server_address[1]
     client = None
     try:
+        config = tmp_path / "mock.toml"
+        config.write_text("[universal]\nvram_gb = 16\n", encoding="utf-8")
         argv = [sys.executable, "-m", "pedacito", "rpc", str(tmp_path),
+                "--config", str(config),
                 "--url", f"http://127.0.0.1:{port}/v1",
                 "--model", "fake-model"]
         env = dict(os.environ)

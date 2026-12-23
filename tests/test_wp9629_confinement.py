@@ -64,6 +64,7 @@ def workspace(tmp_path: Path) -> Path:
 # ---------------------------------------------------------------------------
 
 def test_refuses_missing_bwrap_without_launching(workspace, monkeypatch):
+    monkeypatch.setattr(confinement, "_platform_name", lambda: "linux")
     real_which = confinement.shutil.which
     monkeypatch.setattr(
         confinement.shutil, "which",
@@ -398,6 +399,11 @@ except OSError:
 # macOS Seatbelt profile assertions / mocked strict run
 # ---------------------------------------------------------------------------
 
+def _profile_path(path):
+    # A Windows path embedded in a Seatbelt string has escaped separators.
+    return confinement._seatbelt_canonical(path).replace("\\", "\\\\")
+
+
 def test_seatbelt_profile_explicit_allowlists_and_network_deny(tmp_path):
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -411,6 +417,7 @@ def test_seatbelt_profile_explicit_allowlists_and_network_deny(tmp_path):
     assert "(deny network*)" in profile
     assert '(deny file-read* (subpath "/"))' in profile
     assert '(deny file-write* (subpath "/"))' in profile
+    ws, ro, private = map(_profile_path, (ws, ro, private))
     assert f'(allow file-read* (subpath "{ws}"))' in profile
     assert f'(allow file-read* file-write* (subpath "{ws}"))' in profile
     assert f'(allow file-read* (subpath "{ro}"))' in profile
@@ -446,7 +453,7 @@ def test_mocked_macos_seatbelt_strict_run_uses_profile(tmp_path, monkeypatch):
     profile = cmd[2]
     assert "(deny network*)" in profile
     assert '(deny file-read* (subpath "/"))' in profile
-    ws_profile = confinement._seatbelt_canonical(ws)
+    ws_profile = _profile_path(ws)
     assert f'(allow file-read* file-write* (subpath "{ws_profile}"))' in profile
     assert cmd[-2:] == ["/bin/echo", "hi"]
     assert seen["env"]["HOME"] != os.environ.get("HOME")
@@ -819,9 +826,9 @@ def test_seatbelt_profile_workspace_read_only_writable_roots_and_guarded(
         workspace=ws, writable_roots=[ws, extra],
         read_only_paths=[], private_root=private,
         runtime_roots=[Path("/usr")], workspace_read_only=True)
-    ws_sp = confinement._seatbelt_canonical(ws)
-    extra_sp = confinement._seatbelt_canonical(extra)
-    private_sp = confinement._seatbelt_canonical(private)
+    ws_sp = _profile_path(ws)
+    extra_sp = _profile_path(extra)
+    private_sp = _profile_path(private)
     assert f'(allow file-read* file-write* (subpath "{ws_sp}"))' not in profile_ro
     assert f'(allow file-read* file-write* (subpath "{extra_sp}"))' in profile_ro
     assert f'(allow file-read* file-write* (subpath "{private_sp}"))' in profile_ro
@@ -842,10 +849,10 @@ def test_seatbelt_profile_workspace_read_only_writable_roots_and_guarded(
         runtime_roots=[Path("/usr")])
     allow_ws_line = f'(allow file-read* file-write* (subpath "{ws_sp}"))'
     assert allow_ws_line in profile_inner
-    assert f'(allow file-read* (subpath "{confinement._seatbelt_canonical(inner)}"))' in profile_inner
+    assert f'(allow file-read* (subpath "{_profile_path(inner)}"))' in profile_inner
     for p in (inner, outside_ro, ws / ".git", ws / ".pedacito",
               ws / "pedacito.toml"):
-        sp = confinement._seatbelt_canonical(Path(os.path.realpath(p)))
+        sp = _profile_path(Path(os.path.realpath(p)))
         deny_line = f'(deny file-write* (subpath "{sp}"))'
         assert deny_line in profile_inner, deny_line
         assert profile_inner.index(deny_line) > profile_inner.index(

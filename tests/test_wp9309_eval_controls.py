@@ -137,7 +137,7 @@ def test_tampered_test_fails_closed_and_skips_running_tests(
     assert called == []
 
 
-def test_isolated_grader_dir_runs_external_tests_with_pythonpath(tmp_path):
+def test_isolated_grader_dir_runs_external_tests_with_pythonpath(tmp_path, strict_grader):
     root = tmp_path / "work"
     root.mkdir()
     evalrun.write_fixture(root, "pyshop", task_id="py-tax-rate-config")
@@ -202,7 +202,7 @@ def test_build_eval_manifest_is_reproducible_and_carries_all_fields():
     assert isinstance(defaults["harness_version"], str)
 
 
-def test_run_task_records_additive_fields_as_none_when_unknown(tmp_path):
+def test_run_task_records_additive_fields_as_none_when_unknown(tmp_path, strict_grader):
     task = _tax_task()
     row = evalrun.run_task(
         task, ScriptedClient(GOOD_REPLY, STEPS), _cfg(), tmp_path)
@@ -216,7 +216,7 @@ def test_run_task_records_additive_fields_as_none_when_unknown(tmp_path):
     assert row["peak_vram_gb"] is None
 
 
-def test_run_task_copies_available_attempt_metrics(tmp_path):
+def test_run_task_copies_available_attempt_metrics(tmp_path, strict_grader):
     task = copy.copy(_tax_task())
     task.root_task_id = "root-1"
     task.attempt_id = "attempt-7"
@@ -321,7 +321,7 @@ def test_lh7_scorecard_zero_solves():
 
 
 # ------------------------------------------------------------ negative controls
-def test_run_negative_controls_covers_all_six_cases(tmp_path):
+def test_run_negative_controls_covers_all_six_cases(tmp_path, strict_grader):
     result = evalrun.run_negative_controls(tmp_path)
     assert result["ok"] is True
     controls = result["controls"]

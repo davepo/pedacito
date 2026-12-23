@@ -345,6 +345,23 @@ def test_stale_session_mutations_cannot_reset_consumed_nonce(
     assert len(server.captures) == 1
 
 
+def test_lock_failure_refuses_dispatch_before_transport(tmp_path, server, monkeypatch):
+    cfg = _load_cfg(_write_cfg(tmp_path, server.origin), tmp_path)
+    session = rescue.rescue_session_from_cfg(cfg, tmp_path)
+    session.authorize(_make_session_preview(session, server), nonce="lock-failure")
+
+    def refuse(*args):
+        raise OSError("lock unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("msvcrt.locking" if os.name == "nt" else "fcntl.flock", refuse)
+        with pytest.raises(OSError, match="lock unavailable"):
+            session.dispatch("lock-failure")
+    assert not server.captures
+    assert session.dispatch("lock-failure").status == "consulted"
+    assert len(server.captures) == 1
+
+
 def test_concurrent_sessions_dispatch_once_and_finish_preserves_updates(
         tmp_path, server):
     cfg = _load_cfg(_write_cfg(tmp_path, server.origin), tmp_path)

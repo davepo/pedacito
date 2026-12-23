@@ -31,8 +31,14 @@ def test_auto_duplicate_append_guard_and_zero_byte_lock_cleanup(tmp_path):
     # A real memory save must not leave an empty memory.md.lock behind.
     stored, _msg = memory.remember(root, "fact: pytest runs locally")
     assert stored is True
-    assert not (root / ".pedacito" / "memory.md.lock").exists()
-    assert not (root / ".pedacito" / "memory_records.json.lock").exists()
+    import os
+    for name in ("memory.md.lock", "memory_records.json.lock"):
+        lock = root / ".pedacito" / name
+        if os.name == "nt" and lock.exists():
+            # msvcrt locks a real byte; only zero-byte sidecars are stale.
+            assert lock.read_bytes() == b"\0"
+        else:
+            assert not lock.exists()
 
     # Undo/restore cleans a stale empty PLAN.md.lock.
     (root / "PLAN.md").write_text("# Plan\n- [ ] x\n", encoding="utf-8")

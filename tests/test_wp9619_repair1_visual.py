@@ -296,7 +296,7 @@ if (!summary.includes('Ocupación del contexto: al menos 14 [al menos]')) {
 console.log('canonical EN/ES usage JS rendering OK');
 """
     with tempfile.TemporaryDirectory(
-            prefix="wp9619-visual-", dir="/tmp/opencode") as td:
+            prefix="wp9619-visual-") as td:
         module = Path(td) / "usage.mjs"
         script = Path(td) / "runner.cjs"
         module.write_text(source, encoding="utf-8")

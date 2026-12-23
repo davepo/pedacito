@@ -54,6 +54,7 @@ def test_no_deps_missing_requests_gives_actionable_diagnostic(tmp_path):
     env.update({
         "HOME": str(home),
         "XDG_CONFIG_HOME": str(home / ".config"),
+        "APPDATA": str(home / ".config"),
         "PYTHONPATH": os.pathsep.join(
             [str(blocker), str(ROOT), env.get("PYTHONPATH", "")]),
         "PEDACITO_CHECK_FOR_UPDATES": "false",

@@ -404,7 +404,7 @@ def test_simulated_evidence_never_enables_adoption(monkeypatch):
 # Protected graders: real grading isolation on an executable sample fixture
 # ---------------------------------------------------------------------------
 
-def test_grading_isolation_real_fixture(tmp_path):
+def test_grading_isolation_real_fixture(tmp_path, strict_grader):
     root = tmp_path / "workspace"
     root.mkdir()
     (root / "conftest.py").write_text("", encoding="utf-8")

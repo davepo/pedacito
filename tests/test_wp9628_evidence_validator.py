@@ -188,7 +188,7 @@ def _approval(dist: dict) -> dict:
 
 def _run_cli(*args: str, timeout: int = 120) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, str(VALIDATOR), *args],
+        [sys.executable, "-X", "utf8", str(VALIDATOR), *args],
         capture_output=True, text=True, encoding="utf-8", timeout=timeout, cwd=str(REPO))
 
 

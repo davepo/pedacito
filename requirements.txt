@@ -4,6 +4,7 @@
 
 # HTTP client for model servers and hosted APIs.
 requests>=2.31
+tzdata; sys_platform == 'win32'
 
 # AST chunking and the exact syntax gate for edits. Stay below 0.26:
 # 0.26.0 segfaults CPython 3.12/3.14 (py-tree-sitter#472).

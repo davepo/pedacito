@@ -36,6 +36,8 @@ classifiers = [
 dependencies = [
     # HTTP client for every model server and hosted API.
     "requests>=2.31",
+    # Windows does not ship an IANA zoneinfo database.
+    "tzdata; sys_platform == 'win32'",
     # AST chunking and the exact syntax gate for edits. 0.26.0 regressed Node
     # lifetime handling and segfaults CPython 3.12/3.14 (py-tree-sitter#472).
     # 0.25.2 is the last known-good release and ships cp314 wheels; keep the

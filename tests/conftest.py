@@ -28,6 +28,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pedacito import config as config_mod
 from pedacito import llm as llm_mod
 
+
+@pytest.fixture
+def strict_grader():
+    """Positive grading requires outbound-network denial by the OS."""
+    if sys.platform == "win32":
+        from pedacito import confinement
+
+        try:
+            confinement.select_strict_backend()
+        except confinement.ConfinementUnavailable as exc:
+            if "win_restricted" not in str(exc):
+                raise
+            pytest.skip(str(exc))
+
 if os.name == "nt":
     import site
 

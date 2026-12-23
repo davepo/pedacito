@@ -694,7 +694,7 @@ def test_secondary_files_mapping_without_inline_text_hashes_disk_and_blocks_bypa
     src = tmp_path / "src" / "app.py"
     src.parent.mkdir(parents=True)
     orig_body = f"VALUE = '{FILE_CANARY}'\n"
-    src.write_text(orig_body, encoding="utf-8")
+    src.write_bytes(orig_body.encode("utf-8"))
     cfg = _load_cfg(_write_cfg(tmp_path, server.origin), tmp_path)
 
     pv = rescue.rescue_workflow_action(
@@ -727,7 +727,7 @@ def test_secondary_files_mapping_without_inline_text_hashes_disk_and_blocks_bypa
     assert server.captures == []
 
     # Restore exact disk bytes -> dispatch succeeds once.
-    src.write_text(orig_body, encoding="utf-8")
+    src.write_bytes(orig_body.encode("utf-8"))
     out = rescue.rescue_workflow_action(
         cfg, tmp_path, "dispatch", {"nonce": "disk-map-1"})
     assert out["outcome"]["status"] == "consulted"

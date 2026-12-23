@@ -78,6 +78,15 @@ jobs:
       - name: Install (with dev extras)
         run: |
           pip install -e ".[dev]"
+      - name: Keep Windows test workspaces outside the real user profile
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $scratch = Join-Path $env:RUNNER_TEMP "pedacito-tests"
+          New-Item -ItemType Directory -Path $scratch -Force | Out-Null
+          "TEMP=$scratch" >> $env:GITHUB_ENV
+          "TMP=$scratch" >> $env:GITHUB_ENV
+          "TMPDIR=$scratch" >> $env:GITHUB_ENV
       - name: Lint (ruff)
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: ruff check pedacito/ tests/ scripts/
