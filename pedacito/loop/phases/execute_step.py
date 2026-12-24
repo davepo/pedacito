@@ -888,7 +888,8 @@ def _specialist_zero_edit_fallback(root, cfg, client, idx, task, tr, kw):
             except Exception:
                 pass
             tr2 = _svc._run_ladder(root, cfg, fb, Agent(idx, fb, cfg), idx, task, **kw)
-            if any(r.ok for r in tr2.results) or tr2.changed:
+            if (_svc._policy_denied(tr2) or any(r.ok for r in tr2.results)
+                    or tr2.changed):
                 return _stamp_attempt(tr2, cfg)
             print(f"  [coding-specialist fallback '{fallback}' produced no "
                   f"applied edits either]", file=sys.stderr)
@@ -1577,6 +1578,9 @@ def run_task(root: Path, cfg, client, agent, idx, task: str, *,
 def _policy_denied(tr) -> bool:
     """True when a result explicitly says the requested action was policy-blocked
     or denied by the user (R13-F3: an explicit denial is terminal too)."""
+    if any(getattr(f, "kind", "") == "gather_refusal"
+           for f in (getattr(tr, "findings", None) or ())):
+        return True
     for result in (getattr(tr, "results", None) or ()):
         msg = str(getattr(result, "message", "") or "").lower()
         if "denied by policy" in msg or "permission denied by user" in msg:
@@ -1818,6 +1822,8 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
             _reset_task_evidence(cfg)
             tr2 = _svc._run_task_once(root, cfg, esc, Agent(base_idx, esc, cfg),
                                  base_idx, task, **kw)
+            if _svc._policy_denied(tr2):
+                return _stamp_attempt(tr2, cfg)
             landed2 = any(r.ok for r in tr2.results) or bool(getattr(tr2, "changed", None))
             if not landed2:
                 _svc._rollback_attempt(root, cfg, tr2)
@@ -1868,6 +1874,10 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
                                      base_idx, task, **kw)
             finally:
                 cfg.edit_style = style
+            # A refused retry may have landed nothing. Falling back to the
+            # first result would lose its terminal denial before the plan gate.
+            if _svc._policy_denied(tr2):
+                return _stamp_attempt(tr2, cfg)
             landed2 = getattr(tr2, "settled", tr2.applied) and (any(r.ok for r in tr2.results) or bool(getattr(tr2, "changed", None)))
             if not landed2:
                 _svc._rollback_attempt(root, cfg, tr2)
@@ -1903,6 +1913,8 @@ def _run_ladder_inner(root: Path, cfg, client, agent, idx, task: str, *,
         _reset_task_evidence(cfg)
         tr2 = _svc._run_task_once(root, cfg, esc, Agent(base_idx, esc, cfg), base_idx,
                              task, **kw)
+        if _svc._policy_denied(tr2):
+            return _stamp_attempt(tr2, cfg)
         landed2 = any(r.ok for r in tr2.results) or (
             not tr2.results and bool(getattr(tr2, "changed", None)))
         if not landed2:
@@ -3151,7 +3163,8 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
     clauses: dict = {}
     clause_texts: dict = {}
     unaccepted: list = []
-    if apply and not review and _is_conditional_repair_task(task):
+    can_credit = apply and not review and not gather_refused
+    if can_credit and _is_conditional_repair_task(task):
         _cond_probe = type("_CondProbe", (), {})()
         _cond_probe.test_runs = _task_test_runs
         _cond_probe.tests_ok = tests_ok
@@ -3170,7 +3183,7 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
     # relevant, genuinely green test evidence on the current workspace. Credit
     # its clauses from that evidence so the terminal truth and plan agree
     # with the verified state instead of failing on an unaccepted clause.
-    if (apply and not review and not results and not gather_mut
+    if (can_credit and not results and not gather_mut
             and not external_effects
             and verify_mod.tracker_matches_task(tracker, task)
             and _svc._is_noop(reply)
@@ -3195,7 +3208,7 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
             _emit_two_phase_close(
                 root, cfg, agent, results, True, close_findings)
     _gather_verified = False
-    if (apply and not review and (gather_mut or external_effects)
+    if (can_credit and (gather_mut or external_effects)
             and verify_mod.tracker_matches_task(tracker, task)):
         _gather_verified = bool(_credit_gather_mutation_clauses(
             root, tracker, gather_mut, tests_ok,
@@ -3203,8 +3216,7 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
             test_runs=_task_test_runs, task=task))
         if tests_ok is None and _gather_verified:
             tests_ok = True
-    if (apply and not review and not gather_refused
-            and (external_effects or _gather_verified)):
+    if can_credit and (external_effects or _gather_verified):
         # The earlier post-edit close (if any) ran before external-effect or
         # gather-mutation credit; emit the settled status now so the terminal
         # event is truthful.
@@ -3255,6 +3267,12 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
             else:
                 print("  [atomic_edits: backups are off, so the partial "
                       "changes could not be rolled back]", file=sys.stderr)
+        # Record the policy failure independently of the test verdict, even
+        # for a no-edit retry or when another permitted mutation was green.
+        findings.extend(verify_mod.Finding(
+            "gather_refusal", "error", rel, "Gather write refused by policy")
+            for rel in gather_refused)
+        _emit_two_phase_close(root, cfg, agent, results, tests_ok, findings)
     applied = False
     settled = False
     no_change_needed = False
@@ -3297,7 +3315,7 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
         settled = bool(apply and (any(r.ok for r in results)
                                   or gather_mut or external_effects))
         no_change_needed = bool(
-            apply and not settled
+            apply and not gather_refused and not settled
             and not any(not r.ok for r in results)
             and _svc._is_noop(reply))
         if apply and results and not settled:

@@ -618,6 +618,88 @@ def test_r05_gather_mutation_with_red_required_tests_still_fails_closed(
     assert statuses[-1].get("verification_red") is True
 
 
+@pytest.mark.parametrize("retry", [True, False], ids=["red-retry", "green-source"])
+def test_r05_gather_cannot_overwrite_denied_verification_inputs(
+        tmp_path, monkeypatch, capsys, retry):
+    """A denied write must survive both escalation and a green source edit."""
+    read = {"action": "read", "file": "mathops.py", "start": 1, "end": 10}
+    tests = dict(read, file="test_mathops.py")
+    run = {"action": "run_test", "target": "test_mathops.py"}
+    done = {"action": "done"}
+    steps = [
+        read, {"action": "write", "file": "mathops.py", "content": GATHER_FIX_BOTH},
+        read, tests,
+    ]
+    if retry:
+        # The source is fixed, but the expected value is deliberately wrong.
+        # A same-model escalation sees the red suite and tries to rewrite it.
+        steps += [run, done, read, tests, dict(run, filter="test_add")]
+        target, content = "test_mathops.py", MATHOPS_TESTS
+    else:
+        # Even if the permitted source write passes all tests, the second
+        # path in the denial is still protected, including after a read.
+        steps += [dict(read, file="pytest.ini")]
+        target, content = "pytest.ini", "[pytest]\n"
+    steps += [{"action": "write", "file": target, "content": content}, run, done]
+    test_text = FAILING_TESTS if retry else MATHOPS_TESTS
+    proj, plan, cfg = _run_cli_plan(
+        tmp_path, monkeypatch, tasks=[TASK_ADD], steps=steps,
+        replies=[NOOP_REPLY], test_text=test_text,
+        extra_cfg="auto_repair_rounds = 0\n")
+    protected = {path: path.read_bytes() for path in
+                 (proj / "test_mathops.py", proj / "pytest.ini")}
+    code = cli.main([
+        "auto", str(proj), "--root", str(proj), "--config", str(cfg),
+        "--model", "stub-model", "--url", "http://127.0.0.1:9/v1",
+        "--execution-mode", "two_phase", "--plan", "PLAN.md", "--apply",
+        "--keep-going", "--max-tasks", "1", "--max-minutes", "2",
+        "--repair", "0", "-y", "--jsonl",
+    ])
+    out, err = capsys.readouterr()
+    rows = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+    assert code == 1, err
+    assert f"- [!] {TASK_ADD}" in plan.read_text(), err
+    assert (proj / "mathops.py").read_text() == GATHER_FIX_BOTH
+    for path, original in protected.items():
+        assert path.read_bytes() == original
+    writes = [r["preview"] for r in rows
+              if r["kind"] == "step" and r["action"] == "write"]
+    assert "forbids modifying" in writes[-1] and target in writes[-1], err
+    tasks = [r for r in rows if r["kind"] == "task"]
+    if retry:
+        assert len(tasks) == 2 and tasks[0]["changed"] == ["mathops.py"], err
+        assert not tasks[-1]["changed"]
+    assert "gather_refusal" in tasks[-1]["findings"]
+    last_test = max(i for i, r in enumerate(rows) if r["kind"] == "test_result")
+    assert rows[last_test]["rc"] == (1 if retry else 0), err
+    assert not any(r["kind"] == "green_checkpoint" for r in rows)
+    last = [r for r in rows[last_test + 1:] if r["kind"] == "two_phase_status"][-1]
+    assert last["status"] != "complete" and not last["ok"]
+    assert last["verification_red"] is True
+
+
+@pytest.mark.parametrize("allowlist", [False, True])
+def test_gather_hard_deny_covers_nested_files_and_other_mutations(
+        tmp_path, allowlist):
+    from pedacito import tools, verify
+
+    root, cfg = _project(tmp_path / "nested")
+    path = root / "tests" / "test_rates.py"
+    path.parent.mkdir()
+    path.write_bytes(b"def test_rates(): assert False\n")
+    idx = index_mod.build([str(root)], cfg, client=None, summarise=False, root=root)
+    cfg.auto_allowlist = allowlist
+    cfg._task_deny = verify.deny_paths_from_task("Never touch test_rates.py.")
+    cfg._task_reads = {"tests/test_rates.py": [(1, 1)]}
+    for step in ({"action": "append", "content": "test_rates = None"},
+                 {"action": "move", "to": "disabled.py"},
+                 {"action": "delete"}):
+        obs = tools.dispatch(idx, cfg, dict(step, file="./tests/test_rates.py"))
+        assert "forbids modifying" in obs, obs
+        assert path.read_bytes() == b"def test_rates(): assert False\n"
+    assert cfg._task_refusals == ["tests/test_rates.py"]
+
+
 def test_gather_mutation_credit_leaves_unedited_file_clause_outstanding(
         tmp_path):
     """Mixed-target guard: a gather write to mathops.py must not auto-accept

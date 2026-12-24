@@ -2389,15 +2389,9 @@ def run_gather(agent, task: str, verbose: bool = True,
         agent.cfg._unexpected_creation_allowed = set()
     except (AttributeError, TypeError):
         pass
-    # WP-8103: hard-deny paths ("do not modify game.js") are computed once per
-    # task and exclude those files from the write allowlist, so a gather write
-    # or an answer edit to a forbidden file is refused, not merely ungated.
-    try:
-        from .. import verify as verify_mod
-        agent.cfg._task_deny = verify_mod.deny_paths_from_task(
-            agent._targets_text or "")
-    except Exception:
-        agent.cfg._task_deny = []
+    # A hard denial is independent of the opt-in allowlist. Never silently
+    # drop the task's protections if parsing fails.
+    agent.cfg._task_deny = verify_mod.deny_paths_from_task(agent._targets_text)
     # Charged per NEW byte, so re-reading lines already in context is free.
     # Explicit pins are allocated first: automatic retrieval only gets
     # what remains after their (already-injected) source.
