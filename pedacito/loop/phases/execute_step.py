@@ -3119,6 +3119,26 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
             if tests_ok is None:
                 tests_ok = True
             _emit_two_phase_close(root, cfg, agent, results, True, findings)
+    # A verification-style task that legitimately concludes no edit is needed
+    # (an earlier task already landed the fix) is accepted only on fresh,
+    # relevant, genuinely green test evidence on the current workspace. Credit
+    # its clauses from that evidence so the terminal truth and plan agree
+    # with the verified state instead of failing on an unaccepted clause.
+    if (apply and not review and not results and not gather_mut
+            and not external_effects
+            and verify_mod.tracker_matches_task(tracker, task)
+            and _svc._is_noop(reply)
+            and _svc._is_verification_task(task)
+            and not _is_conditional_repair_task(task)
+            and tests_ok is not False
+            and not str(getattr(cfg, "_tests_infra_kind", "") or "")):
+        _green_run = _fresh_green_test_run(root, _task_test_runs)
+        if _green_run is not None:
+            _credit_conditional_repair_clauses(
+                root, tracker, task, [_green_run])
+            if tests_ok is None:
+                tests_ok = True
+            _emit_two_phase_close(root, cfg, agent, results, True, findings)
     _gather_verified = False
     if (apply and not review and (gather_mut or external_effects)
             and verify_mod.tracker_matches_task(tracker, task)):

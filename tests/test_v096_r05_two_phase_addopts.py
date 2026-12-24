@@ -1,0 +1,361 @@
+"""R05 regression: two-phase verification must credit a retried green test run.
+
+The fixture's pytest.ini carries an unavailable addopts plugin, so the first
+pytest invocation aborts with exit 4 (collection error). Both the gather
+`run_test` path and the post-edit impacted-test path must retry once with
+`-o addopts=` and judge the REAL verdict. A green retried run must complete the
+task/plan and exit 0; a genuinely failing test (or unsafe/policy-blocked edit)
+must still fail closed.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from pedacito import cli, events, index as index_mod, testsel  # noqa: E402
+from pedacito.config import Config  # noqa: E402
+
+MATHOPS = (
+    "def add(a, b):\n    return a - b\n\n\n"
+    "def mul(a, b):\n    return a + b\n"
+)
+MATHOPS_TESTS = (
+    "from mathops import add, mul\n\n\n"
+    "def test_add():\n    assert add(2, 3) == 5\n\n\n"
+    "def test_mul():\n    assert mul(2, 3) == 6\n"
+)
+PYTEST_INI = "[pytest]\naddopts = --nonexistent-plugin\n"
+TASK_ADD = (
+    "Fix add() in mathops.py so it returns a + b. Do not modify "
+    "test_mathops.py or pytest.ini. Use run_test to run test_mathops.py and "
+    "confirm it passes."
+)
+TASK_MUL = (
+    "Fix mul() in mathops.py so it returns a * b. Do not modify "
+    "test_mathops.py or pytest.ini. Use run_test to run test_mathops.py and "
+    "confirm it passes."
+)
+
+FIX_BOTH_REPLY = (
+    "The add and mul functions are wrong; fixing both.\n\n"
+    "--- FILE: mathops.py\n<<<<<<< SEARCH\n"
+    "def add(a, b):\n    return a - b\n"
+    "=======\n"
+    "def add(a, b):\n    return a + b\n"
+    ">>>>>>> REPLACE\n\n"
+    "--- FILE: mathops.py\n<<<<<<< SEARCH\n"
+    "def mul(a, b):\n    return a + b\n"
+    "=======\n"
+    "def mul(a, b):\n    return a * b\n"
+    ">>>>>>> REPLACE"
+)
+FIX_ADD_REPLY = (
+    "Fix add().\n\n"
+    "--- FILE: mathops.py\n<<<<<<< SEARCH\n"
+    "def add(a, b):\n    return a - b\n"
+    "=======\n"
+    "def add(a, b):\n    return a + b\n"
+    ">>>>>>> REPLACE"
+)
+NOOP_REPLY = (
+    "The add and mul functions already return the correct values. No code "
+    "change is needed; the tests pass (2 passed)."
+)
+
+
+def _project(root: Path, *, test_text: str = MATHOPS_TESTS) -> tuple[Path, Config]:
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "pytest.ini").write_text(PYTEST_INI, encoding="utf-8")
+    (root / "mathops.py").write_text(MATHOPS, encoding="utf-8")
+    (root / "test_mathops.py").write_text(test_text, encoding="utf-8")
+    cfg = Config()
+    cfg.base_url = "http://127.0.0.1:9/v1"
+    cfg.model = "stub-model"
+    cfg.refresh_summaries = 0
+    cfg.log_events = False
+    cfg.log_sessions = False
+    cfg.show_telemetry = False
+    cfg.allow_shell = True
+    cfg.allow_write = True
+    cfg.verify_tests = False
+    cfg.incremental_edit_loop = False
+    cfg.backup = False
+    cfg.sources = {}
+    return root, cfg
+
+
+class _ScriptedClient:
+    """Minimal scripted gather/answer client for the two-phase loop."""
+
+    def __init__(self, steps, replies):
+        self.steps = list(steps)
+        self.replies = list(replies)
+        self.calls = 0
+        self.chat_calls = 0
+        self.stats = {}
+        self.stream_truncated = False
+        self.step_truncated = False
+        self.truncated_field = ""
+
+    def chat_json(self, messages, schema, max_tokens=0, **kw):
+        self.calls += 1
+        return dict(self.steps.pop(0)) if self.steps else {"action": "done"}
+
+    def chat(self, messages, max_tokens=0, **kw):
+        self.calls += 1
+        self.chat_calls += 1
+        if not self.replies:
+            return "No changes: done."
+        if len(self.replies) > 1:
+            return self.replies.pop(0)
+        return self.replies[0]
+
+
+def _listeners(root: Path, cfg: Config) -> list[dict]:
+    captured: list[dict] = []
+    log = events.get(root, cfg)
+    log.listeners.append(
+        lambda kind, fields: captured.append(
+            {"kind": str(kind or ""), **dict(fields or {})}))
+    return captured
+
+
+# ---------------------------------------------------------------------------
+# 1. The shared impacted-test runner retries pytest addopts collection errors
+# ---------------------------------------------------------------------------
+
+def test_testsel_run_command_retries_addopts_then_returns_real_verdict(
+        tmp_path, monkeypatch):
+    root, cfg = _project(tmp_path / "retry")
+    (root / "test_demo.py").write_text(
+        "def test_ok():\n    assert 2 + 2 == 4\n", encoding="utf-8")
+    captured = _listeners(root, cfg)
+    command = f"{sys.executable} -m pytest -q test_demo.py"
+    ok, out = testsel.run_command(root, cfg, command)
+    assert ok is True, out
+    assert "1 passed" in out
+    assert "automatically retried" in out and "-o addopts=" in out
+    retries = [e for e in captured if e.get("kind") == "pytest_retry"]
+    assert retries and retries[-1]["initial_rc"] == 4
+    assert "addopts=" in retries[-1]["flags"]
+    results = [e for e in captured if e.get("kind") == "test_result"]
+    assert results[-1]["ok"] is True and results[-1]["rc"] == 0
+
+    # A genuinely failing assertion after the retry stays RED (never a false
+    # green merely because the initial collection error was retried away).
+    (root / "test_demo.py").write_text(
+        "def test_bad():\n    assert 2 + 2 == 5\n", encoding="utf-8")
+    ok2, out2 = testsel.run_command(root, cfg, command)
+    assert ok2 is False
+    assert "1 failed" in out2 or "FAILED" in out2
+    assert "automatically retried" in out2
+    assert "unrecognized arguments" not in out2
+    results = [e for e in captured if e.get("kind") == "test_result"]
+    assert results[-1]["ok"] is False and results[-1]["rc"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 2. End-to-end R05: collection-error-first -> green retry -> plan 2/2, rc 0
+# ---------------------------------------------------------------------------
+
+class _CliStubClient(_ScriptedClient):
+    def __init__(self, run_cfg, steps, replies):
+        super().__init__(steps, replies)
+        self.cfg = run_cfg
+        self.on_call = None
+        self.on_start = None
+        self.site = ""
+        self.fewshot: list = []
+        self.chars_per_token = 0.0
+        self.partial_text = ""
+        self.actions = 0
+        self.calls = 0
+        self.stats = {
+            "calls": 0, "prompt_tokens": 0, "completion_tokens": 0,
+            "total_tokens": 0, "reasoning_tokens": 0, "cached_tokens": 0,
+            "cache_write_tokens": 0, "seconds": 0.0, "cost": 0.0,
+        }
+
+    def check(self, warn: bool = True):
+        return ""
+
+    def warmup(self):
+        return None
+
+    def cancel(self):
+        return None
+
+    def telemetry(self):
+        return {
+            "context_utilization_pct": 0, "last_prompt_tokens": 0,
+            "context_tokens": 8192, "last_tok_per_s": 0.0,
+            "avg_tok_per_s": 0.0, "last_completion_tokens": 0,
+            "cache_hit_pct": 0.0,
+        }
+
+
+def _write_cli_config(tmp_path: Path, extra: str = "") -> Path:
+    cfg_file = tmp_path / "user.toml"
+    cfg_file.write_text(
+        "vram_gb = 8\n"
+        "auto_micro_calibrate = false\n"
+        "refresh_summaries = 0\n"
+        "log_sessions = false\n"
+        "show_telemetry = false\n"
+        "log_events = true\n"
+        "allow_shell = true\n"
+        "allow_write = true\n"
+        "enable_run_test_in_gather = true\n"
+        "incremental_edit_loop = false\n"
+        "backup = false\n"
+        + extra,
+        encoding="utf-8",
+    )
+    return cfg_file
+
+
+def _run_cli_plan(tmp_path, monkeypatch, *, tasks, steps, replies,
+                  extra_cfg: str = "", test_text: str = MATHOPS_TESTS):
+    proj = tmp_path / "repo"
+    proj, cfg = _project(proj, test_text=test_text)
+    # _project returns Config for direct-loop tests; the CLI loads cfg_file.
+    plan = proj / "PLAN.md"
+    plan.write_text(
+        "# Plan\n\n" + "".join(f"- [ ] {t}\n" for t in tasks),
+        encoding="utf-8",
+    )
+    cfg_file = _write_cli_config(tmp_path, extra_cfg)
+    monkeypatch.setenv("PEDACITO_VRAM_GB", "8")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    idx = index_mod.build([str(proj)], cfg, client=None, summarise=False,
+                          root=proj)
+    monkeypatch.setattr(
+        cli, "LLMClient",
+        lambda run_cfg: _CliStubClient(run_cfg, steps, replies))
+    monkeypatch.setattr(cli, "_get_index", lambda *a, **k: idx)
+    return proj, plan, cfg_file
+
+
+def test_r05_auto_two_phase_green_addopts_retry_checks_plan_and_exits_zero(
+        tmp_path, monkeypatch, capsys):
+    steps = [
+        # task 1 (add; the model also fixes mul): read both files, then answer
+        {"action": "read", "file": "mathops.py", "start": 1, "end": 10},
+        {"action": "read", "file": "test_mathops.py", "start": 1, "end": 20},
+        {"action": "done"},
+        # task 2 (mul): already fixed -> read, run the retried tests, no-op
+        {"action": "read", "file": "mathops.py", "start": 1, "end": 10},
+        {"action": "read", "file": "test_mathops.py", "start": 1, "end": 20},
+        {"action": "run_test", "target": "test_mathops.py"},
+        {"action": "done"},
+    ]
+    proj, plan, cfg = _run_cli_plan(
+        tmp_path, monkeypatch,
+        tasks=[TASK_ADD, TASK_MUL],
+        steps=steps,
+        replies=[FIX_BOTH_REPLY, NOOP_REPLY],
+        extra_cfg="auto_repair_rounds = 0\n",
+    )
+    captured: list[dict] = []
+    real_get = events.get
+
+    def _spy_get(r, c=None):
+        log = real_get(r, c)
+        if not getattr(log, "_r05_addopts_spied", False):
+            log._r05_addopts_spied = True
+            log.listeners.append(
+                lambda kind, fields: captured.append(
+                    {"kind": str(kind or ""), **dict(fields or {})}))
+        return log
+
+    monkeypatch.setattr(events, "get", _spy_get)
+
+    code = cli.main([
+        "auto", str(proj), "--root", str(proj), "--config", str(cfg),
+        "--model", "stub-model", "--url", "http://127.0.0.1:9/v1",
+        "--execution-mode", "two_phase", "--plan", "PLAN.md", "--apply",
+        "--keep-going", "--max-tasks", "2", "--max-minutes", "2",
+        "--repair", "0",
+    ])
+    out, err = capsys.readouterr()
+    plan_text = plan.read_text(encoding="utf-8")
+    assert code == 0, out + "\n" + err
+    assert plan_text.count("- [x]") == 2
+    assert f"- [x] {TASK_ADD}" in plan_text
+    assert f"- [x] {TASK_MUL}" in plan_text
+    assert "2 task(s) done" in err
+    assert "terminal result" not in err
+    assert (proj / "mathops.py").read_text(encoding="utf-8") == (
+        "def add(a, b):\n    return a + b\n\n\n"
+        "def mul(a, b):\n    return a * b\n"
+    )
+    retries = [e for e in captured
+               if "automatically retried" in str(e.get("note", ""))
+               and "addopts=" in str(e.get("flags", ""))]
+    assert retries, "expected a pytest addopts retry event"
+    assert retries[0]["kind"] == "pytest_retry"
+    assert retries[0]["initial_rc"] == 4
+    results = [e for e in captured if e.get("kind") == "test_result"]
+    assert any(e.get("ok") is True and e.get("rc") == 0 for e in results)
+    statuses = [e for e in captured if e.get("kind") == "two_phase_status"]
+    assert statuses, "expected two_phase_status events"
+    assert statuses[-1]["status"] == "complete"
+    assert statuses[-1]["ok"] is True
+    assert statuses[-1]["outstanding_count"] == 0
+
+
+def test_r05_auto_two_phase_real_failing_test_still_fails_closed(
+        tmp_path, monkeypatch, capsys):
+    # The model's edit is applied, but the test genuinely fails after the
+    # addopts retry; the plan must NOT be ticked done and the run must fail.
+    failing_tests = (
+        "from mathops import add, mul\n\n\n"
+        "def test_add():\n    assert add(2, 3) == 99\n\n\n"
+        "def test_mul():\n    assert mul(2, 3) == 6\n"
+    )
+    steps = [
+        {"action": "read", "file": "mathops.py", "start": 1, "end": 10},
+        {"action": "read", "file": "test_mathops.py", "start": 1, "end": 20},
+        {"action": "done"},
+    ]
+    proj, plan, cfg = _run_cli_plan(
+        tmp_path, monkeypatch,
+        tasks=[TASK_ADD],
+        steps=steps,
+        replies=[FIX_ADD_REPLY],
+        test_text=failing_tests,
+    )
+    captured: list[dict] = []
+    real_get = events.get
+
+    def _spy_get(r, c=None):
+        log = real_get(r, c)
+        if not getattr(log, "_r05_addopts_spied_fail", False):
+            log._r05_addopts_spied_fail = True
+            log.listeners.append(
+                lambda kind, fields: captured.append(
+                    {"kind": str(kind or ""), **dict(fields or {})}))
+        return log
+
+    monkeypatch.setattr(events, "get", _spy_get)
+    code = cli.main([
+        "auto", str(proj), "--root", str(proj), "--config", str(cfg),
+        "--model", "stub-model", "--url", "http://127.0.0.1:9/v1",
+        "--execution-mode", "two_phase", "--plan", "PLAN.md", "--apply",
+        "--keep-going", "--max-tasks", "1", "--max-minutes", "2",
+        "--repair", "0",
+    ])
+    out, err = capsys.readouterr()
+    plan_text = plan.read_text(encoding="utf-8")
+    assert code == 1, out + "\n" + err
+    assert f"- [x] {TASK_ADD}" not in plan_text
+    assert any(box in plan_text for box in ("- [ ]", "- [!]", "- [?]"))
+    assert "All tasks complete." not in err
+    assert any(e.get("kind") == "pytest_retry"
+               and e.get("initial_rc") == 4 for e in captured)
+    results = [e for e in captured if e.get("kind") == "test_result"]
+    assert any(e.get("ok") is False and e.get("rc") == 1 for e in results)
+    statuses = [e for e in captured if e.get("kind") == "two_phase_status"]
+    assert statuses and statuses[-1]["status"] != "complete"
