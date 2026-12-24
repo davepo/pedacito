@@ -33,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import warnings
 import webbrowser
 from pathlib import Path
@@ -606,8 +607,10 @@ def _is_qobject_valid(obj: Any) -> bool:
         import shiboken6
         is_valid = getattr(shiboken6, "isValid", None)
         if callable(is_valid):
-            mod = getattr(type(obj), "__module__", "")
-            if mod.startswith("PySide6"):
+            mods = [getattr(type(obj), "__module__", "")]
+            mods.extend(getattr(base, "__module__", "")
+                        for base in getattr(type(obj), "__mro__", ()))
+            if any(str(mod).startswith("PySide6") for mod in mods):
                 return bool(is_valid(obj))
     except Exception:
         pass
@@ -1695,6 +1698,77 @@ def _create_identity_browser_profile(app: Any) -> tuple[Any, Path]:
     return profile, browser_dir
 
 
+def _release_embedded_browser(profile: Any, *objects: Any) -> None:
+    """Destroy the embedded browser page/view/profile before returning.
+
+    QtWebEngine's Chromium child processes can flush persistent profile files
+    during shutdown.  If the profile stays alive as a child of QApplication
+    until process exit, temporary-instance cleanup can remove the instance root
+    first and Chromium then recreates ``cache/browser`` after the deletion.
+    Delete the page/view/window before the profile and pump DeferredDelete
+    events with a bounded wait so the profile shutdown completes before
+    ``_run_native_shell`` returns (and before CLI instance cleanup runs).
+    """
+    if profile is None:
+        return
+    try:
+        from PySide6.QtCore import QCoreApplication, QEvent
+        from PySide6.QtWidgets import QApplication
+    except Exception:
+        return
+    app = QApplication.instance()
+
+    def _pump() -> None:
+        try:
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        except Exception:
+            pass
+        if app is not None:
+            try:
+                app.processEvents()
+            except Exception:
+                pass
+
+    for obj in objects:
+        if not _is_qobject_valid(obj):
+            continue
+        stop = getattr(obj, "stop", None)
+        if callable(stop):
+            try:
+                stop()
+            except Exception:
+                pass
+    for obj in objects:
+        if not _is_qobject_valid(obj):
+            continue
+        delete_later = getattr(obj, "deleteLater", None)
+        if callable(delete_later):
+            try:
+                delete_later()
+            except Exception:
+                pass
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        _pump()
+        if not any(_is_qobject_valid(obj) for obj in objects):
+            break
+        time.sleep(0.005)
+
+    if _is_qobject_valid(profile):
+        delete_later = getattr(profile, "deleteLater", None)
+        if callable(delete_later):
+            try:
+                delete_later()
+            except Exception:
+                pass
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        _pump()
+        if not _is_qobject_valid(profile):
+            break
+        time.sleep(0.005)
+
+
 def _ensure_qapplication() -> Any:
     """The running QApplication (created on first use)."""
     from PySide6.QtWidgets import QApplication
@@ -1745,6 +1819,10 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
     _ACTIVE_BRIDGE = None
     _ACTIVE_CAPABILITIES = None
     _ACTIVE_BROWSER_PROFILE = None
+    browser_profile: Any = None
+    window: Any = None
+    view: Any = None
+    page: Any = None
     # Must run before PySide6/QtWebEngine is imported (it reads the env at
     # module load) and before QApplication exists.
     _configure_qtwebengine_env()
@@ -1819,6 +1897,7 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
     except Exception as exc:
         _LAST_LAUNCH_ERROR = " ".join(str(exc).splitlines()).strip()
         _close_all_windows_direct(list(_WINDOWS), quit_app=False)
+        _release_embedded_browser(browser_profile, page, view, window)
         _stop_serve_thread(server, serve_thread)
         _cancel_pending_main_thread_tasks()
         _SHUTDOWN_BRIDGE = None
@@ -1834,11 +1913,14 @@ def _run_native_shell(server: Any, url: str, *, debug: bool = False,
     except Exception as exc:
         _LAST_LAUNCH_ERROR = " ".join(str(exc).splitlines()).strip()
         _close_all_windows_direct(list(_WINDOWS), quit_app=False)
+        _release_embedded_browser(browser_profile, page, view, window)
         _stop_serve_thread(server, serve_thread)
         return "failed"
     finally:
         _QT_LOOP_RUNNING = False
         _cancel_pending_main_thread_tasks()
+        _close_all_windows_direct(list(_WINDOWS), quit_app=False)
+        _release_embedded_browser(browser_profile, page, view, window)
         _SHUTDOWN_BRIDGE = None
         _QT_MAIN_THREAD = None
         _ACTIVE_BRIDGE = None

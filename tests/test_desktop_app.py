@@ -775,3 +775,61 @@ def test_install_desktop_page_forwards_browser_profile(monkeypatch):
     assert isinstance(page, _FakePage)
     assert view.page is page
     assert seen["profile"] is profile
+
+def test_release_embedded_browser_destroys_children_before_profile(monkeypatch):
+    from pedacito.gui import desktop
+
+    order: list[tuple[str, object]] = []
+
+    class _Obj:
+        def __init__(self, name):
+            self.name = name
+            self.deleted = False
+
+        def stop(self):
+            order.append(("stop", self.name))
+
+        def deleteLater(self):  # noqa: N802
+            order.append(("deleteLater", self.name))
+            self.deleted = True
+
+    class _Event:
+        class Type:
+            DeferredDelete = "DeferredDelete"
+
+    class _Core:
+        @staticmethod
+        def sendPostedEvents(obj, event_type):  # noqa: N802
+            order.append(("sendPostedEvents", event_type))
+
+    class _App:
+        def processEvents(self):  # noqa: N802
+            order.append(("processEvents", None))
+
+    monkeypatch.setitem(sys.modules, "PySide6", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "PySide6.QtCore",
+                        SimpleNamespace(QCoreApplication=_Core, QEvent=_Event))
+    monkeypatch.setitem(
+        sys.modules, "PySide6.QtWidgets",
+        SimpleNamespace(QApplication=SimpleNamespace(instance=lambda: _App())))
+    monkeypatch.setattr(
+        desktop, "_is_qobject_valid",
+        lambda obj: obj is not None and not getattr(obj, "deleted", False))
+
+    page, view, window, profile = (
+        _Obj("page"), _Obj("view"), _Obj("window"), _Obj("profile"))
+    desktop._release_embedded_browser(profile, page, view, window)
+
+    stops = [name for kind, name in order if kind == "stop"]
+    deletes = [name for kind, name in order if kind == "deleteLater"]
+    assert stops == ["page", "view", "window"]
+    assert deletes == ["page", "view", "window", "profile"]
+    profile_delete_at = max(
+        index for index, item in enumerate(order)
+        if item == ("deleteLater", "profile"))
+    child_deletes = [
+        index for index, item in enumerate(order)
+        if item[0] == "deleteLater" and item[1] != "profile"]
+    assert max(child_deletes) < profile_delete_at
+    assert any(item[0] == "sendPostedEvents"
+               for item in order[:profile_delete_at])
