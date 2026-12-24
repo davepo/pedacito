@@ -1668,6 +1668,7 @@ def _is_test_verification_clause(req, verify_mod=None) -> bool:
     text = str(getattr(req, "text", "") or "")
     if not text or verify_mod._is_test_author_clause(text):
         return False
+    saw_test_file = False
     for m in verify_mod._FILE_TOKEN_RE.finditer(text):
         tok = fileio.normalise_rel(m.group(0))
         try:
@@ -1676,8 +1677,14 @@ def _is_test_verification_clause(req, verify_mod=None) -> bool:
             is_test = False
         if not is_test:
             return False
+        saw_test_file = True
     low = text.lower()
-    if not _VERIFY_CLAUSE_WORD_RE.search(low):
+    # `run_test` and `test_mathops.py` have no word boundary around "test"
+    # (underscore/dot are word chars), so the standalone-word regex misses
+    # the canonical R05 verification clause. A named test file or the
+    # run_test tool is itself the test reference.
+    if not (saw_test_file or "run_test" in low
+            or _VERIFY_CLAUSE_WORD_RE.search(low)):
         return False
     return bool(_VERIFY_CLAUSE_ACTION_RE.search(low))
 

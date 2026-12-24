@@ -2411,22 +2411,37 @@ def _recover_generated_test_files(root: Path, cfg, agent, idx, task: str,
 
 
 def _fresh_green_test_run(root: Path | str | None, test_runs) -> dict | None:
-    """Latest gather test run when it is fresh, non-stale, green and relevant."""
+    """Latest usable gather test run when it is fresh, green and relevant.
+
+    A later filtered/irrelevant green run does not invalidate an earlier
+    full-scope green run on the same workspace, so skip it. A later non-stale
+    RED run is authoritative and ends the search: stale green evidence must
+    never outvote a newer failing verdict."""
     if not isinstance(test_runs, list) or not test_runs:
         return None
-    run = test_runs[-1]
-    if not isinstance(run, dict) or not run.get("ok") or run.get("stale_after"):
-        return None
-    if not run.get("relevant"):
-        return None
-    recorded_fp = str(run.get("workspace_fingerprint") or "")
-    if root is not None and recorded_fp:
-        try:
-            if _workspace_fingerprint(root) != recorded_fp:
-                return None
-        except Exception:
+    for run in reversed(test_runs):
+        if not isinstance(run, dict) or run.get("stale_after"):
+            continue
+        # A run_test action can be answered by a harness redirect (loop
+        # guard / no-progress) instead of a test verdict. That is not red
+        # evidence and must not invalidate an earlier real green run.
+        output = str(run.get("output") or "")
+        if not (run.get("command") or run.get("returncode") is not None
+                or "RUN TEST:" in output or "EXIT" in output):
+            continue
+        if not run.get("ok"):
             return None
-    return run
+        if not run.get("relevant"):
+            continue
+        recorded_fp = str(run.get("workspace_fingerprint") or "")
+        if root is not None and recorded_fp:
+            try:
+                if _workspace_fingerprint(root) != recorded_fp:
+                    return None
+            except Exception:
+                return None
+        return run
+    return None
 
 
 def _credit_conditional_repair_clauses(root: Path, tracker, task: str,
@@ -2488,14 +2503,28 @@ def _credit_conditional_repair_clauses(root: Path, tracker, task: str,
 
 def _credit_gather_mutation_clauses(root: Path, tracker, gather_mut,
                                     tests_ok, external_effects=(),
-                                    test_runs=()) -> bool:
+                                    test_runs=(), task: str = "") -> bool:
     """Credit a gather/materialized task's requirement clauses from disk/test
     evidence. Only clauses whose named files ALL survived in the accepted
     workspace mutations or external effects (or file-less clauses matching the
     written body) are credited; a clause targeting a different, unedited file
-    is never auto-accepted."""
+    is never auto-accepted.
+
+    Files named only by a "do not modify" prohibition are constraints, not
+    edit targets: they must not make an otherwise-satisfied edit clause look
+    like it targets an unedited file. Test-run/verification clauses are
+    credited separately from fresh, relevant green test evidence."""
     from ... import verify as verify_mod
     root_path = Path(root)
+    task_text = str(task or getattr(tracker, "task", "") or "")
+    try:
+        denied = {
+            fileio.normalise_rel(p)
+            for p in verify_mod.deny_paths_from_task(task_text)
+            if p
+        }
+    except Exception:
+        denied = set()
     targets: list[tuple[str, str, bool]] = []
     for rel in gather_mut or ():
         if (root_path / rel).exists():
@@ -2516,8 +2545,7 @@ def _credit_gather_mutation_clauses(root: Path, tracker, gather_mut,
     if not targets:
         return False
 
-    green_run = (_fresh_green_test_run(root_path, test_runs)
-                 if tests_ok is None else None)
+    green_run = _fresh_green_test_run(root_path, test_runs)
     verified_tests = bool(tests_ok is True or green_run is not None)
     runner_output = str(green_run.get("output") or "") if green_run else ""
     check_cmd = str(green_run.get("command") or "") if green_run else ""
@@ -2526,6 +2554,9 @@ def _credit_gather_mutation_clauses(root: Path, tracker, gather_mut,
     def _tokens(text: str) -> list[str]:
         return [fileio.normalise_rel(m.group(0))
                 for m in verify_mod._FILE_TOKEN_RE.finditer(text or "")]
+
+    def _is_denied(tok: str) -> bool:
+        return any(verify_mod._same_file(tok, d) for d in denied)
 
     def _all_targets_gathered(tokens: list[str]) -> bool:
         return all(any(verify_mod._same_file(tok, target)
@@ -2539,7 +2570,7 @@ def _credit_gather_mutation_clauses(root: Path, tracker, gather_mut,
                 continue
             if _is_gather_verification_clause(req, verify_mod):
                 continue
-            tokens = _tokens(req.text)
+            tokens = [t for t in _tokens(req.text) if not _is_denied(t)]
             if tokens:
                 if not _all_targets_gathered(tokens):
                     continue
@@ -2589,6 +2620,20 @@ def _credit_gather_mutation_clauses(root: Path, tracker, gather_mut,
                 verified_any = True
             for other, snap in snaps:
                 _restore_requirement(other, snap)
+    if verified_tests and task_text:
+        # Test-run clauses that name a test file (e.g. "Use run_test to run
+        # test_mathops.py and confirm it passes") are verification clauses,
+        # not edit targets. Credit them from the same fresh green run, but
+        # only when that run actually covers the named test file(s).
+        try:
+            from .verify import _credit_verification_clauses
+            credited = _credit_verification_clauses(
+                root_path, task_text, tracker, tests_ok=True,
+                check_cmd=check_cmd, runner_output=runner_output)
+            if credited:
+                verified_any = True
+        except Exception:
+            pass
     return verified_any
 
 
@@ -3138,14 +3183,23 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
                 root, tracker, task, [_green_run])
             if tests_ok is None:
                 tests_ok = True
-            _emit_two_phase_close(root, cfg, agent, results, True, findings)
+            # A no-op verification answer has no edit to cite or read; its
+            # citation/unread findings describe the reply, not the verified
+            # workspace. Keep every product/evidence finding, but do not let
+            # those answer-shape errors override fresh green test evidence.
+            close_findings = [
+                f for f in findings
+                if getattr(f, "kind", "") not in ("citation", "unread")
+            ]
+            _emit_two_phase_close(
+                root, cfg, agent, results, True, close_findings)
     _gather_verified = False
     if (apply and not review and (gather_mut or external_effects)
             and verify_mod.tracker_matches_task(tracker, task)):
         _gather_verified = bool(_credit_gather_mutation_clauses(
             root, tracker, gather_mut, tests_ok,
             external_effects=external_effects,
-            test_runs=_task_test_runs))
+            test_runs=_task_test_runs, task=task))
         if tests_ok is None and _gather_verified:
             tests_ok = True
     if (apply and not review and not gather_refused

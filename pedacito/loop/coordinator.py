@@ -423,6 +423,13 @@ class RunCoordinator:
         verify_final, validate_plan, pinned, scaffold_build,
     ) -> int:
         attempted = 0
+        # max_tasks caps distinct plan-task executions, not bounded retries of
+        # the same still-unchecked task (procedural re-runs / retry notes).
+        # A retry is already bounded per task by _MAX_TASK_RETRIES; charging it
+        # against the plan budget could strand the remaining plan after a
+        # recovered retry (R05).
+        budget_used = 0
+        previous_task_key = None
         done = 0
         failed = 0
         strict_bad = False
@@ -869,7 +876,7 @@ class RunCoordinator:
                 except Exception:
                     pass
 
-        while max_tasks == 0 or attempted < max_tasks:
+        while True:
             if _svc._cancel_requested(cfg, client):
                 print(f"\n[stopped by user; {plan_path.name} keeps its "
                       f"remaining unchecked tasks]", file=sys.stderr)
@@ -960,6 +967,15 @@ class RunCoordinator:
                         "WARN")
                 break
             _, task = nxt
+            task_key = (nxt[0], task)
+            is_retry = task_key == previous_task_key
+            if max_tasks and budget_used >= max_tasks and not is_retry:
+                # The plan-task budget is spent; only a bounded retry of the
+                # task already in flight may still run.
+                break
+            if not is_retry:
+                budget_used += 1
+                previous_task_key = task_key
             # WP-8104: files the remaining plan tasks (and the goal) still queue
             # are PENDING siblings for the frontend contract gate: an import of
             # a file a later task creates is not a hard contract error.
