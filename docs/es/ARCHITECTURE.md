@@ -1825,7 +1825,7 @@ sobre un servidor local con CORS/Wayland corregidos.
 ### Corredor dogfood de caja negra
 
 `scripts/dogfood_smoke.py` ejecuta los recorridos de usuario de caja negra `DJ-01`–`DJ-10`
-de `tests/dogfood/DOGFOOD_JOURNEYS.md` con $0 de gasto en LLM: el Nivel A es el nivel
+con $0 de gasto en LLM: el Nivel A es el nivel
 determinista de CLI/TUI/núcleo y el Nivel C es el nivel de GUI en vivo + Chromium sin
 cabeza. El Nivel B (`DJ-11`–`DJ-15`) sigue siendo un cuaderno de fricción con modelos
 reales para humanos/agentes.

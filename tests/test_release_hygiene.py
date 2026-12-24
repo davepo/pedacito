@@ -10,8 +10,7 @@ when the changelog names that version:
 * `CHANGELOG.md` `## vX.Y.Z` heading (the release notes).
 
 If either copy drifts, or the changelog has no section for the version,
-this test fails before a broken artifact can be built or uploaded. See
-RELEASE.md for the full checklist.
+this test fails before a broken artifact can be built or uploaded.
 """
 from __future__ import annotations
 
@@ -42,7 +41,7 @@ def test_version_is_identical_in_pyproject_and_package():
     assert pyproject_version == package_version, (
         "Version drift: pyproject.toml says "
         f"{pyproject_version!r} but pedacito/__init__.py says "
-        f"{package_version!r}. Bump both together (see RELEASE.md)."
+        f"{package_version!r}. Bump both together."
     )
 
 
@@ -81,7 +80,7 @@ def test_changelog_has_a_heading_for_the_release_version():
     )
     assert heading.search(changelog), (
         f"CHANGELOG.md has no '## v{version}' heading. Add the release "
-        "notes before tagging (see RELEASE.md)."
+        "notes before tagging."
     )
 
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Pedacito Black-Box Dogfood Smoke Runner (Tier A CLI/TUI/Core + Tier C Browser).
 
-Executes real, isolated black-box user journeys (`DJ-01`..`DJ-10` in
-`tests/dogfood/DOGFOOD_JOURNEYS.md`) with $0 LLM spend, zero network access,
-and zero coupling to internal JS/CSS symbol names.
+Executes real, isolated black-box user journeys (`DJ-01`..`DJ-10`)
+with $0 LLM spend, zero network access, and zero coupling to internal
+JS/CSS symbol names.
 
 Usage:
     python scripts/dogfood_smoke.py                 # Tier A + Tier C (if Playwright available)

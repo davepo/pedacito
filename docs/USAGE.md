@@ -2025,11 +2025,6 @@ reviews,comments`. When a check fails or a review asks for a change it cuts a
 run yourself. The watcher stops after the first healthy poll, `--once`, or the
 `--max-cycles` / `--max-cost` bounds.
 
-CI recipes are ready to copy from `docs/ci/github-actions/` (`issue-to-pr.yml`,
-`review-pr.yml`, `fix-ci.yml`, `docs-sync.yml`) and
-`docs/ci/gitlab-ci/pedacito-ci.yml`. They grant read-only repository access,
-upload proposals as artifacts, and contain no push step.
-
 Machine clients can drive one warm session from Python or Node:
 
 ```python

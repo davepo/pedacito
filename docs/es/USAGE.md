@@ -2063,11 +2063,6 @@ enumera los comandos `git` exactos que puedes ejecutar tú. El vigilante se deti
 tras el primer sondeo sano, con `--once`, o con los límites `--max-cycles` /
 `--max-cost`.
 
-Las recetas de CI se copian de `docs/ci/github-actions/` (`issue-to-pr.yml`,
-`review-pr.yml`, `fix-ci.yml`, `docs-sync.yml`) y de
-`docs/ci/gitlab-ci/pedacito-ci.yml`. Conceden acceso de solo lectura al repositorio,
-suben las propuestas como artefactos y no contienen ningún paso de push.
-
 Los clientes máquina pueden controlar una sesión caliente desde Python o Node:
 
 ```python

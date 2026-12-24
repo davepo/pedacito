@@ -1792,8 +1792,8 @@ fixed server.
 
 ### Black-box dogfood runner
 
-`scripts/dogfood_smoke.py` executes the black-box user journeys `DJ-01`–`DJ-10` from
-`tests/dogfood/DOGFOOD_JOURNEYS.md` at $0 LLM spend: Tier A is the deterministic
+`scripts/dogfood_smoke.py` executes the black-box user journeys `DJ-01`–`DJ-10`
+at $0 LLM spend: Tier A is the deterministic
 CLI/TUI/core tier and Tier C is the live GUI + headless Chromium tier. Tier B
 (`DJ-11`–`DJ-15`) stays a human/agent live-model friction playbook.
 

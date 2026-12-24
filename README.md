@@ -74,7 +74,7 @@ owner-only WP-9621 session cutover chain is managed with `pedacito cutover`.
 - **Edits, context, outbound & budgets:** Revision-bound anchors with staged commits and selective Undo, adaptive local context with tool reasoning, centralized outbound classification with a serialized send gate, and protected completion allowances with trust-classified local handoff.
 - **Supervision, rescue & red-team hardening:** Deterministic unattended supervision with workday recovery, an explicit one-use scoped rescue contract for hybrid runs, and end-to-end indirect prompt-injection regressions across every boundary.
 - **Release integrity & CI:** Artifact integrity manifest with an evidence reconciliation validator, shared pre-push checks and release rehearsal, portability checks, and Option 1A exact-byte promotion with owner-approved digests.
-- **Prerelease status:** This candidate ships a partial G6c benchmark runner only; hosted P1 benchmarks, R13/hardware and final qualification remain pending. See the changelog for the deferred items.
+- **Prerelease status:** This prerelease ships a partial G6c benchmark runner only; hosted P1 benchmarks, R13/hardware and final qualification remain pending. See the changelog for complete notes and known limits.
 
 See the [changelog](CHANGELOG.md) for the full list of work packages and compatibility notes.
 

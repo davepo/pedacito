@@ -170,7 +170,7 @@ include-package-data = false
 # their docs/ path so links inside the installed README resolve too.
 [tool.setuptools.data-files]
 "share/pedacito" = ["README.md", "QUICKSTART.md", "MODEL_GUIDE.md",
-                    "TECHNIQUES.md", "CHANGELOG.md", "RELEASE.md",
+                    "TECHNIQUES.md", "CHANGELOG.md",
                     "LICENSE", "THIRD_PARTY_NOTICES", "README.es.md", "QUICKSTART.es.md",
                     "MODEL_GUIDE.es.md", "TECHNIQUES.es.md"]
 "share/pedacito/docs" = ["docs/*.md"]

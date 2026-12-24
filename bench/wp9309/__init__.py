@@ -1,1 +1,0 @@
-"""WP-9309 G6c local benchmark tooling (bench-only; no product code)."""

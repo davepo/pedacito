@@ -2270,7 +2270,7 @@ def compute_affected_tests(
             selected.add(rel)
         if rel.startswith("docs/") or posixpath.basename(rel) in {
                 "README.md", "QUICKSTART.md", "MODEL_GUIDE.md",
-                "TECHNIQUES.md", "CHANGELOG.md", "RELEASE.md",
+                "TECHNIQUES.md", "CHANGELOG.md",
                 "README.es.md", "QUICKSTART.es.md",
                 "MODEL_GUIDE.es.md", "TECHNIQUES.es.md"}:
             for candidate in (

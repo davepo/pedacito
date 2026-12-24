@@ -7,10 +7,6 @@ test_doc_sync.py) with the canonical v0.9.6 candidate expectations:
 * CHANGELOG.md carries the dated v0.9.6 prerelease heading and states the
   deferred/blocked qualification items explicitly (no false final-release
   claims inside the candidate section);
-* RELEASE.md names v0.9.6 as the current release, keeps its version-in-tree
-  and CHANGELOG rows in sync with the actual files, preserves the v0.9.5
-  publication history, does not claim the candidate is merged/tagged/
-  published, and still documents the Option 1A approval-gated flow;
 * README.md / README.es.md carry the matching 0.9.6 "What's new" sections,
   keep the previous-release details range in sync, and preserve the v0.9.5
   history section;
@@ -34,7 +30,6 @@ ROOT = Path(__file__).resolve().parents[1]
 RELEASE_VERSION = "0.9.6"
 RELEASE_TAG = "v0.9.6"
 RELEASE_DATE = "2026-12-20"
-PREVIOUS_RELEASE = "v0.9.5"
 
 
 def _read(rel: str) -> str:
@@ -69,7 +64,7 @@ def test_changelog_v096_heading_is_dated_and_marked_prerelease():
         changelog, re.M)
     assert heading, (
         "CHANGELOG.md needs the exact '## v0.9.6 — 2026-12-20 (Prerelease)' "
-        "heading for the candidate (see RELEASE.md step 4).")
+        "heading for the candidate.")
 
 
 def test_changelog_v096_states_the_deferred_qualification():
@@ -85,43 +80,6 @@ def test_changelog_v096_states_the_deferred_qualification():
     assert "prerelease candidate" in section
     for false_claim in ("merged to `main`", "published to PyPI"):
         assert false_claim not in section, false_claim
-
-
-def test_release_md_current_release_is_v096_without_publication_claim():
-    text = _read("RELEASE.md")
-    assert re.search(rf"^## Current release: {re.escape(RELEASE_TAG)} "
-                     r"\(prerelease\)$", text, re.M)
-    assert "Current release: v0.9.5" not in text
-    # The candidate must not claim merge/tag/publication.
-    row = re.search(r"^\| Merged to `main`, tagged, built for upload, or "
-                    r"published \| (.+) \|$", text, re.M)
-    assert row, "RELEASE.md status table lost its merge/tag/publish row"
-    assert row.group(1).startswith("No."), row.group(1)
-    # The v0.9.5 publication history is preserved, not deleted.
-    assert PREVIOUS_RELEASE in text
-    # The Option 1A approval-gated exact-byte flow is still documented.
-    assert "workflow_dispatch" in text
-    assert "expected_wheel_sha256" in text
-
-
-def test_release_md_status_rows_match_the_tree():
-    text = _read("RELEASE.md")
-    version = _pyproject_version()
-    assert version == __version__
-    version_row = re.search(
-        rf"^\| Version in the tree \| `{re.escape(version)}` in "
-        r"`pyproject.toml` and `pedacito/__init__.py`", text, re.M)
-    assert version_row, (
-        "RELEASE.md version-in-tree row does not match the tree version")
-    changelog_row = re.search(
-        rf"^\| CHANGELOG \| `## v{re.escape(version)} — "
-        r"(\d{4}-\d{2}-\d{2}) \(Prerelease\)`", text, re.M)
-    assert changelog_row, (
-        "RELEASE.md CHANGELOG row does not quote the tree version")
-    # The row quotes the exact CHANGELOG heading that exists in the tree.
-    assert re.search(
-        rf"^## v{re.escape(version)} — {changelog_row.group(1)} "
-        r"\(Prerelease\)$", _read("CHANGELOG.md"), re.M)
 
 
 def test_readme_whats_new_sections_track_the_release():

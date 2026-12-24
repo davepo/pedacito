@@ -75,7 +75,7 @@ cadena de traspaso de sesión WP-9621 solo del propietario se gestiona con
 - **Ediciones, contexto, salidas y presupuestos:** Anclas ligadas a revisiones con commits escalonados y Undo selectivo, contexto local adaptativo con razonamiento de herramientas, clasificación centralizada de salidas con puerta de envío serializada, y asignaciones de finalización protegidas con traspaso local clasificado por confianza.
 - **Supervisión, rescate y endurecimiento red-team:** Supervisión desatendida determinista con recuperación de jornada de trabajo, un contrato de rescate con alcance de un solo uso y explícito para ejecuciones híbridas, y regresiones indirectas de inyección de prompt de extremo a extremo en todos los límites.
 - **Integridad de publicación y CI:** Manifiesto de integridad de artefactos con validador de reconciliación de evidencia, comprobaciones pre-push compartidas y ensayo de publicación, comprobaciones de portabilidad, y promoción de bytes exactos Opción 1A con digestos aprobados por el propietario.
-- **Estado de prerelease:** Este candidato incluye únicamente un corredor de benchmarks G6c parcial; los benchmarks P1 alojados, R13/hardware y la cualificación final siguen pendientes. Consulta el registro de cambios para ver los elementos aplazados.
+- **Estado de versión preliminar:** Esta versión preliminar incluye únicamente un corredor de benchmarks G6c parcial; los benchmarks P1 alojados, R13/hardware y la cualificación final siguen pendientes. Consulta el registro de cambios para ver las notas completas y los límites conocidos.
 
 Consulta el [registro de cambios](CHANGELOG.md) para ver la lista completa de paquetes de trabajo y notas de compatibilidad.
 
