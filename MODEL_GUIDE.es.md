@@ -33,7 +33,7 @@ que la cantidad bruta de parámetros.
 - **Usa Q4_K_M como cuantización por defecto.** Usa Q5 o Q6 si el modelo aún cabe
   con holgura. Evita Q2 e IQ2 para editar código.
 - **Calibra cada modelo una vez** con `pedacito calibrate`. Compara modelos en
-  tu propio hardware con los seis benchmarks integrados, o con `pedacito eval`.
+  tu propio hardware con los ocho benchmarks integrados, o con `pedacito eval`.
 - **No elijas una configuración solo por el nombre del modelo.**
 - **Deja que el servidor sostenga la gramática JSON.** Pedacito le pide al motor un
   esquema JSON estricto en cada paso de recolección y, por modelo, recurre a
@@ -846,14 +846,14 @@ alta señal y comprobaciones de transferencia junto a las tasas clásicas:
 
 ## Compara modelos con los benchmarks de diagnóstico
 
-Pedacito incluye seis proyectos de diagnóstico pequeños. Para cada uno, un modelo construye el
+Pedacito incluye ocho proyectos de diagnóstico pequeños. Para cada uno, un modelo construye el
 proyecto con el ciclo normal de Pedacito, y el resultado se califica de dos maneras:
 
 1. **Las pruebas del propio modelo** (`pytest -q`, o el script de verificación del proyecto).
 2. **Una rúbrica oculta de evaluación**, escrita por Pedacito, que usa solo la API
    pública que describe la tarea. Verifica las cosas en las que los modelos pequeños suelen equivocarse.
 
-Los seis proyectos contienen 71 verificaciones de evaluación en total.
+Los ocho proyectos contienen 91 verificaciones de evaluación en total.
 
 | Benchmark | Qué pide | Qué detecta |
 |---|---|---|
@@ -863,6 +863,8 @@ Los seis proyectos contienen 71 verificaciones de evaluación en total.
 | **Streaming Log Parser & JSON Report** (`log_anomaly_analyzer`, 11 verificaciones) | Analizar registros mixtos, calcular percentiles por servicio, marcar picos de 5xx y emitir JSON estricto | Precisión de regex, percentiles por rango más cercano, ventanas móviles de 60 segundos, disciplina de JSON |
 | **Single-File Interactive Kanban Board** (`mini_kanban_html`, 13 verificaciones) | Un tablero de HTML, CSS y JavaScript sin dependencias, con filtros, persistencia e importación/exportación | Ids del DOM que coinciden entre HTML y JS, conexión de eventos, localStorage, diseño CSS, entrega sin conexión |
 | **Pelican Riding a Bicycle (Parametric SVG & Geometry)** (`pelican_bicycle_svg`, 10 verificaciones) | Un script de Python que escribe un dibujo SVG etiquetado de un pelícano en una bicicleta, una página de vista previa para el navegador y pruebas de geometría | Geometría de coordenadas 2D, los siete grupos semánticos requeridos, XML bien formado con `viewBox="0 0 800 600"`, dos ruedas sobre una misma línea de suelo, un pico grande, un cuerpo sobre el eje y un mínimo de detalle visual |
+| **SQLite Transactional Ledger & Inventory CLI** (`sqlite_ledger_cli`, 10 verificaciones) | Un libro mayor transaccional en SQLite con transferencias atómicas, saldos de cuentas, un resumen agregado y una CLI | Esquema SQL y claves foráneas, transacciones atómicas y reversión ante errores, seguridad con consultas parametrizadas e informes CLI/JSON |
+| **Interactive 3D Polyhedron Canvas Viewer** (`canvas_3d_viewer`, 10 verificaciones) | Un visor de poliedros 3D en un solo archivo sin dependencias, con rotación, proyección en perspectiva y ordenamiento por profundidad | Matrices de rotación 3D, proyección en perspectiva, ordenamiento por profundidad con algoritmo del pintor, enlace de ids del DOM y entrega sin conexión ni CDN |
 
 El benchmark del pelícano es el espacial. Sus verificaciones de ruedas y cuerpo leen las
 coordenadas que escribió el modelo, así que un dibujo hecho de dos círculos vacíos falla. Sus
@@ -882,10 +884,10 @@ Desde la GUI:
 Desde la CLI:
 
 ```bash
-pedacito bench --list                      # the six ids and their checks
-pedacito bench rpn_expression_calc         # one benchmark
-pedacito bench all --json --strict         # all six, CI-friendly
-pedacito bench --recent                    # earlier runs, no model needed
+pedacito bench --list                      # los ocho ids y sus verificaciones
+pedacito bench rpn_expression_calc         # un benchmark
+pedacito bench all --json --strict         # los ocho, apto para CI
+pedacito bench --recent                    # ejecuciones previas, sin modelo
 ```
 
 `--dir DIR` elige la raíz de salida. El progreso va a stderr, la tarjeta de puntuación a
@@ -1169,7 +1171,7 @@ para la cuantización. Apunta al equivalente de unos 4 bits por peso.
       planificador o el verificador.
 - [ ] Con 24 GB, mide el razonamiento activado y desactivado antes de convertirlo en el valor por defecto.
 - [ ] Ejecuta `pedacito calibrate` una vez por modelo y cuantización.
-- [ ] Compara los modelos candidatos con los seis benchmarks, en el mismo hardware.
+- [ ] Compara los modelos candidatos con los ocho benchmarks, en el mismo hardware.
 - [ ] Ejecuta `pedacito eval` antes y después de un cambio, y usa `--baseline` como compuerta.
 - [ ] Juzga por first-apply-clean y por los números de tokens y tiempo, no solo por la tasa de aprobación.
 - [ ] Mantén simple el enrutamiento de roles en una sola GPU. Cada cambio de modelo puede recargar.

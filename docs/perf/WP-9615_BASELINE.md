@@ -4,7 +4,7 @@ Work package: WP-9615 (v0.9.6 roadmap, P1) — profile the **unmodified** v0.9.5
 baseline before any local behavior changes, per Invariant 3's v0.9.6 rule.
 Harness: `scripts/bench_baseline_profile.py` (NEW, this WP). Tests:
 `tests/test_wp9615_baseline_profile.py` (NEW). Machine-readable report:
-`/mnt/hdd/projects/reference/v096-runs/run-001/bench/wp9615_baseline.{json,md}`.
+`<EVIDENCE_DIR>/v096-runs/run-001/bench/wp9615_baseline.{json,md}`.
 
 Repair 1 (acceptance gate) applied: offline local edit-engine check added to
 the guarded workload, test monkeypatch-leak fixed, measurement accuracy fixed
@@ -210,7 +210,7 @@ core is the evidence-backed result.**
 # Exit code 0.
 python3 scripts/bench_baseline_profile.py all
 #   -> /tmp/opencode/wp9615-out/wp9615_baseline.{json,md}
-#   -> /mnt/hdd/projects/reference/v096-runs/run-001/bench/wp9615_baseline.{json,md}
+#   -> <EVIDENCE_DIR>/v096-runs/run-001/bench/wp9615_baseline.{json,md}
 
 # One-time wheelhouse provisioning (the only network step; the runs above used
 # the completed cache and made zero network requests):
@@ -219,10 +219,10 @@ python3 -m pip download "pedacito @ file:///tmp/opencode/v095-published/pedacito
     --python-version 3.12 --implementation cp
 
 # Targeted tests (AGENTS.md: python -m pytest, targeted only): 15 passed, exit 0.
-/mnt/hdd/projects/pedacito/.venv/bin/python -m pytest tests/test_wp9615_baseline_profile.py -x -q
+python -m pytest tests/test_wp9615_baseline_profile.py -x -q
 
 # Lint contract: exit 0.
-/mnt/hdd/projects/pedacito/.venv/bin/python -m ruff check scripts/bench_baseline_profile.py tests/test_wp9615_baseline_profile.py
+python -m ruff check scripts/bench_baseline_profile.py tests/test_wp9615_baseline_profile.py
 
 # Smoke-scale rerun (fast): exit 0.
 python3 scripts/bench_baseline_profile.py profile --quick
