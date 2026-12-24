@@ -658,8 +658,8 @@ def test_r05_gather_cannot_overwrite_denied_verification_inputs(
     out, err = capsys.readouterr()
     rows = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
     assert code == 1, err
-    assert f"- [!] {TASK_ADD}" in plan.read_text(), err
-    assert (proj / "mathops.py").read_text() == GATHER_FIX_BOTH
+    assert f"- [!] {TASK_ADD}" in plan.read_text(encoding="utf-8"), err
+    assert (proj / "mathops.py").read_text(encoding="utf-8") == GATHER_FIX_BOTH
     for path, original in protected.items():
         assert path.read_bytes() == original
     writes = [r["preview"] for r in rows
@@ -758,16 +758,16 @@ def _run_shared_suite(tmp_path, monkeypatch, capsys, *, steps, replies,
     ])
     out, err = capsys.readouterr()
     rows = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
-    assert (proj / "test_mathops.py").read_text() == test_text
-    assert (proj / "pytest.ini").read_text() == PYTEST_INI
-    return proj, plan.read_text(), code, rows, err
+    assert (proj / "test_mathops.py").read_text(encoding="utf-8") == test_text
+    assert (proj / "pytest.ini").read_text(encoding="utf-8") == PYTEST_INI
+    return proj, plan.read_text(encoding="utf-8"), code, rows, err
 
 
 def _assert_shared_suite_green(proj, plan, code, rows, err):
-    assert (proj / "mathops.py").read_text() == GATHER_FIX_BOTH, err
+    assert (proj / "mathops.py").read_text(encoding="utf-8") == GATHER_FIX_BOTH, err
     independent = subprocess.run(
         [sys.executable, "-m", "pytest", "-o", "addopts=", "test_mathops.py", "-x", "-q"],
-        cwd=proj, capture_output=True, text=True)
+        cwd=proj, capture_output=True, text=True, encoding="utf-8")
     assert independent.returncode == 0 and "2 passed" in independent.stdout
     assert code == 0, err
     assert plan == f"# Plan\n\n- [x] {TASK_ADD}\n- [x] {TASK_MUL}\n"
@@ -851,7 +851,7 @@ def test_r05_sibling_green_cannot_credit_an_overwritten_edit(
     proj, plan, code, rows, err = _run_shared_suite(
         tmp_path, monkeypatch, capsys, steps=steps,
         replies=[FIX_ADD_REPLY, ADD_NOOP, NOOP_REPLY])
-    assert (proj / "mathops.py").read_text() == changed
+    assert (proj / "mathops.py").read_text(encoding="utf-8") == changed
     assert [r["rc"] for r in rows if r["kind"] == "test_result"][-2:] == [0, 0]
     assert code == 1 and f"- [!] {TASK_ADD}" in plan, err
     assert f"- [x] {TASK_MUL}" in plan
@@ -876,7 +876,7 @@ def test_r05_deferred_check_needs_current_full_green_run(
         if verdict == "filtered":
             return real(idx, cfg, target, k_filter="test_add")
         result = real(idx, cfg, target)
-        (idx.root / "extra.py").write_text("changed = True\n")
+        (idx.root / "extra.py").write_text("changed = True\n", encoding="utf-8")
         return result
 
     monkeypatch.setattr(tools, "tool_run_test", check)
