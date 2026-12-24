@@ -266,7 +266,10 @@ _HEADER_LINE_RE = re.compile(r"(?m)^[ \t]*-{3}\s*FILE:[ \t]*(?P<file>[^\n]*)$")
 _SEARCH_MARK_RE = re.compile(r"(?m)^[ \t]*<{5,}\s*SEARCH")
 _WRONG_HEADER_RE = re.compile(
     r"(?im)^[ \t]*(?:\*{2})?(?:file|path)\s*[:=]\s*(?P<file>[^\n]+?)(?:\*{2})?\s*$"
-    r"|^[ \t]*#{2,4}\s+(?P<file2>[\w./\\-]+\.\w+)\s*$")
+    r"|^[ \t]*#{2,4}\s+(?P<file2>[\w./\\-]+\.\w+)\s*$"
+    # A dashed header missing the literal `FILE:` keyword (`--- shop/a.py`)
+    # is still a named target: report it instead of `(unknown file)`.
+    r"|^[ \t]*-{2,}[ \t]+(?!file\b)(?P<file3>[\w./\\-]+\.\w+)[ \t]*$")
 
 
 def malformed_blocks(text: str, parsed: int) -> list[tuple[str, str]]:
@@ -296,8 +299,11 @@ def malformed_blocks(text: str, parsed: int) -> list[tuple[str, str]]:
         hint = ("a `<<<<<<< SEARCH` block has no `--- FILE: path` header "
                 "above it -- did you mean `--- FILE: relative/path.py`?")
         wrong = _WRONG_HEADER_RE.search(text)
-        out.append(((wrong.group("file") or wrong.group("file2")).strip()
-                    if wrong else "(unknown file)", hint))
+        candidate = ""
+        if wrong:
+            candidate = (wrong.group("file") or wrong.group("file2")
+                         or wrong.group("file3") or "").strip()
+        out.append((candidate or "(unknown file)", hint))
         missing -= 1
     for dm in delete_marks:
         if missing <= 0:

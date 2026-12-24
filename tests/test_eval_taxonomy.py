@@ -150,6 +150,62 @@ def test_a_correct_answer_has_no_label_and_edit_labels_are_unchanged(tmp_path):
     assert row["failure"] == "wrong file"
 
 
+def test_malformed_header_repair_gets_the_read_source_and_forbids_new_file(
+        tmp_path):
+    """R12 eval regression: a reply with `--- SHOP/pricing.py` (no FILE
+    keyword, wrong case) failed as malformed; the old repair prompt said the
+    failed files were new and told the model to write full new contents, so a
+    local model created `tax.py`. The repair prompt must include the source it
+    already read and explicitly forbid creating a new file for a bad header."""
+    task = _task("py-tax-rate-config")
+    malformed = (
+        "--- SHOP/pricing.py\n<<<<<<< SEARCH\n"
+        "def add_tax(price):\n"
+        '    """Return `price` with the sales tax added, rounded to cents."""\n'
+        "    return round(price * (1 + TAX_RATE), 2)\n"
+        "=======\n"
+        "def add_tax(price, rate=None):\n"
+        '    """Return `price` with the sales tax added, rounded to cents."""\n'
+        "    if rate is None:\n"
+        "        rate = TAX_RATE\n"
+        "    return round(price * (1 + rate), 2)\n"
+        ">>>>>>> REPLACE\n")
+    good = (
+        "--- FILE: shop/pricing.py\n<<<<<<< SEARCH\n"
+        "def add_tax(price):\n"
+        '    """Return `price` with the sales tax added, rounded to cents."""\n'
+        "    return round(price * (1 + TAX_RATE), 2)\n"
+        "=======\n"
+        "def add_tax(price, rate=TAX_RATE):\n"
+        '    """Return `price` with the sales tax added, rounded to cents."""\n'
+        "    return round(price * (1 + rate), 2)\n"
+        ">>>>>>> REPLACE\n")
+
+    class RepairClient(EvalModel):
+        def __init__(self):
+            super().__init__("", READ_PRICING)
+            self.replies = [malformed, good]
+            self.prompts = []
+
+        def chat(self, messages, max_tokens, **kw):
+            self.stats["calls"] += 1
+            self.prompts.append(messages)
+            return self.replies.pop(0) if self.replies else ""
+
+    client = RepairClient()
+    row = evalrun.run_task(task, client, _eval_cfg(), tmp_path)
+    assert len(client.prompts) == 2
+    repair = client.prompts[1][-1]["content"]
+    assert "SHOP/pricing.py" in repair
+    assert "shop/pricing.py lines 1-20" in repair
+    assert "TAX_RATE = 0.08" in repair
+    assert "MALFORMED FILE HEADER" in repair
+    assert "Do NOT create a new file" in repair
+    assert "failed files are new" not in repair
+    assert row["edit_ok"] is True
+    assert row["changed"] == ["shop/pricing.py"], row["failure"]
+
+
 def test_every_emitted_label_is_in_the_taxonomy(tmp_path):
     rows = [
         _ask(tmp_path, "py-where-is-tax", "I cannot say.", READ_PRICING),
