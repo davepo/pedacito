@@ -57,7 +57,8 @@ def test_personal_identity_matches_legacy_paths(tmp_path, monkeypatch):
     assert ident.user_config == config._user_config_dir() / "config.toml"
     assert ident.themes_file == config._user_config_dir() / "themes.json"
     assert ident.browser_data_dir == ident.cache_dir / "browser"
-    assert ident.to_dict()["browser_data_dir"] == str(ident.browser_data_dir)
+    assert (Path(ident.to_dict()["browser_data_dir"]).as_posix()
+            == ident.browser_data_dir.as_posix())
     assert ident.keyring_service == "pedacito"
     assert ident.project_state_dir(tmp_path) == tmp_path / ".pedacito"
     assert ident.project_cache_dir(tmp_path) == tmp_path / ".pedacito"
@@ -83,7 +84,8 @@ def test_named_layout_and_project_isolation(tmp_path):
     assert ident.user_config == inst_root / "config" / "config.toml"
     assert ident.themes_file == inst_root / "config" / "themes.json"
     assert ident.browser_data_dir == inst_root / "cache" / "browser"
-    assert ident.to_dict()["browser_data_dir"] == str(ident.browser_data_dir)
+    assert (Path(ident.to_dict()["browser_data_dir"]).as_posix()
+            == ident.browser_data_dir.as_posix())
     assert ident.manifest_path == inst_root / instances.MANIFEST_NAME
     assert ident.keyring_service == "pedacito.instance.work-1"
     assert ident.project_state_dir(tmp_path) == (
@@ -127,8 +129,8 @@ def test_browser_data_dir_isolated_across_identity_kinds(tmp_path, monkeypatch):
     assert named.browser_data_dir.is_dir()
     assert temporary.browser_data_dir.is_dir()
     for ident in (personal, named, temporary):
-        assert ident.to_dict()["browser_data_dir"] == str(
-            ident.browser_data_dir)
+        assert (Path(ident.to_dict()["browser_data_dir"]).as_posix()
+                == ident.browser_data_dir.as_posix())
     # Creation is explicit, idempotent and fail-closed against symlinks/non-dirs.
     created = named.ensure_browser_data_dir()
     assert created == named.browser_data_dir and created.is_dir()
@@ -168,9 +170,10 @@ def test_status_json_exposes_read_only_browser_data_dir(tmp_path, monkeypatch,
     assert cmd_ops._cmd_instance(args) == 0
     payload = json.loads(capsys.readouterr().out)
     active = payload["active"]
-    expected = str(Path(active["cache_dir"]) / "browser")
-    assert active["browser_data_dir"] == expected
-    assert not Path(expected).exists()
+    expected = Path(active["cache_dir"]) / "browser"
+    assert (Path(active["browser_data_dir"]).as_posix()
+            == expected.as_posix())
+    assert not expected.exists()
 
 
 def test_name_validation_and_reserved_names():
