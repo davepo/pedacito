@@ -199,6 +199,20 @@ def test_c5h6_repair_source_shows_closest_context_on_anchor_miss(tmp_path):
     assert "the real definition" in src, src
 
 
+def test_repair_source_unknown_target_uses_gathered_source_not_new_file():
+    agent = SimpleNamespace(
+        index=SimpleNamespace(root=Path("/nonexistent")),
+        cfg=SimpleNamespace(max_read_lines=20),
+        gathered_source=("--- read shop/pricing.py\n"
+                         "shop/pricing.py lines 1-20:\n"
+                         " 3 | TAX_RATE = 0.08\n"),
+    )
+    failure = SimpleNamespace(file="(unknown file)")
+    out = repair_mod.repair_source(agent, [failure])
+    assert "shop/pricing.py" in out and "TAX_RATE = 0.08" in out
+    assert "failed files are new" not in out
+
+
 def test_c5h6_repair_source_uses_the_matching_files_needle(tmp_path):
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "a.py").write_text(

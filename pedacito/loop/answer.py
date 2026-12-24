@@ -3763,6 +3763,13 @@ def run_apply(agent, reply: str, dry_run: bool, repair_rounds: int | None = None
                 "and its REPLACE must be EMPTY -- Pedacito recognises the "
                 "pair and moves the entire real file itself.\n"
                 "Keep this reply tiny: four blocks total, nothing else.")
+        if any("no `--- FILE:" in str(r.message or "") for r in failures):
+            extras.append(
+                "MALFORMED FILE HEADER: every edit block must start with the "
+                "exact line `--- FILE: relative/path.py` (the word FILE, a "
+                "colon, then the existing relative path shown in SOURCE "
+                "above). Do NOT create a new file to work around a bad "
+                "header: re-emit the edit for the existing file you read.")
         if any("search block not found" in r.message for r in failures):
             # An anchor miss is often a botched whole-file rewrite; offer
             # the empty-SEARCH form, which needs no quote of the old text.

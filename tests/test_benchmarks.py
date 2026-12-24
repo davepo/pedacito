@@ -191,6 +191,26 @@ def test_catalog_has_the_eight_diagnostic_benchmarks():
         benchmarks.get_benchmark("does-not-exist")
 
 
+def test_every_benchmark_task_prompt_is_clean_and_yields_valid_pyproject():
+    """R12 bench regression: the raw task literals opened with a literal
+    backslash line, which became PLAN.md's `Goal: \\` and the starter
+    pyproject's unparseable `description = "\\"`. Task prompts must start
+    with the actual instructions (no stray leading line/whitespace) and the
+    deterministic starter manifest built from each must parse as TOML."""
+    import tomllib
+    for benchmark in benchmarks.BENCHMARKS.values():
+        assert not benchmark.task[:1].isspace(), benchmark.id
+        assert not benchmark.task.startswith("\\"), benchmark.id
+        assert benchmark.task.startswith("Build "), benchmark.id
+        spec = scaffold.Spec(text=benchmark.task, name_hint=benchmark.title)
+        plan = scaffold.Plan(project_name="demo", summary="", files=[],
+                             spec=spec)
+        desc = scaffold._project_description(plan)
+        data = tomllib.loads(scaffold.starter_pyproject("demo", desc))
+        assert data["project"]["name"] == "demo"
+        assert data["project"]["description"]
+
+
 def test_every_holdout_source_is_valid_python():
     for benchmark in benchmarks.BENCHMARKS.values():
         source = benchmarks.holdout_source(benchmark)

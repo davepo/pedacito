@@ -1024,6 +1024,22 @@ def _plan_files(raw: dict, root: Path, limit: int,
     return files, dropped
 
 
+def _is_bare_self_path(rel: str, text: str) -> bool:
+    """True when the whole content is just the file's own path/basename.
+
+    A local model can answer an interface-stub request with the literal path
+    (`calc.py`, `test_calc.py`); that parses as an attribute expression in
+    Python, so syntax validation alone accepts it and the build treats the
+    file as implemented. It is never code: reject it at the stub boundary."""
+    body = str(text or "").strip().strip("`'\"")
+    if not body or "\n" in body:
+        return False
+    norm = fileio.normalise_rel(rel).strip("`'\"")
+    if not norm:
+        return False
+    return body in (norm, Path(norm).name)
+
+
 def _stub_language_error(rel: str, code: str) -> str | None:
     """Why `code` is not valid syntax for `rel`'s extension, or None.
 
@@ -1254,6 +1270,13 @@ def _scaffold_write_gate(root: Path, plan: Plan, cfg, verbose: bool = True
         if low == "package.json":
             issues.extend(_validate_package_json(text, has_tests=has_tests))
             continue
+        if low == "pyproject.toml":
+            try:
+                import tomllib
+                tomllib.loads(text)
+            except Exception as exc:
+                issues.append(f"pyproject.toml is not valid TOML: {exc}")
+            continue
         ext = Path(rel).suffix.lower()
         if ext in (".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".mts",
                    ".cts"):
@@ -1313,7 +1336,7 @@ def build_interface(plan: Plan, client, cfg, verbose: bool = True,
         code = str(entry.get("code", ""))
         if not rel or not code.strip() or rel not in planned_paths:
             return "", ""
-        if not _interface_stub_target(rel):
+        if not _interface_stub_target(rel) or _is_bare_self_path(rel, code):
             return "", ""
         if node_js and _is_js_test_path(rel):
             code = _normalise_node_test_code(rel, code, node=True)
@@ -1548,6 +1571,21 @@ build-backend = "setuptools.build_meta"
 [tool.pytest.ini_options]
 pythonpath = ["."]
 """
+
+
+def _toml_basic_inner(value: str) -> str:
+    """Escape text for inside a TOML basic string (quotes/backslashes/newlines)."""
+    return json.dumps(str(value or ""), ensure_ascii=False)[1:-1]
+
+
+def starter_pyproject(name: str, summary: str) -> str:
+    """The deterministic Python starter manifest, with TOML-safe strings.
+
+    A project description derived from user/benchmark text can contain a quote,
+    backslash or newline; filling the template raw produced an unparseable
+    pyproject.toml (R12 bench) that broke every later pytest run."""
+    return STARTER_PYPROJECT.format(name=_toml_basic_inner(name),
+                                    summary=_toml_basic_inner(summary))
 
 
 # ---------------------------------------------------------------------------
@@ -2298,7 +2336,7 @@ def apply_skeleton(root: Path, plan: Plan, dry_run: bool = False,
             # A planned pyproject gets a real starter file, never a bare
             # 1-line `# ...` header: a broken pyproject silently breaks
             # `pytest -q` / `pip install -e .` for a fresh scaffold.
-            wanted[f.path] = STARTER_PYPROJECT.format(name=name, summary=summary)
+            wanted[f.path] = starter_pyproject(name, summary)
         elif low == "package.json":
             wanted[f.path] = starter_package_json(
                 name, manifest_summary, typescript=has_ts)
@@ -2314,7 +2352,8 @@ def apply_skeleton(root: Path, plan: Plan, dry_run: bool = False,
                 stub = _normalise_node_test_code(f.path, stub, node=True)
             # Never write a wrong-language stub: an `export` line in .html or
             # a Python body in .js falls back to the file's own starter.
-            if _stub_language_error(f.path, stub) is None:
+            if (_stub_language_error(f.path, stub) is None
+                    and not _is_bare_self_path(f.path, stub)):
                 if Path(f.path).suffix.lower() in (".html", ".htm", ".xhtml"):
                     stub = _normalise_html_title(stub, page_title, f.purpose)
                 wanted[f.path] = stub
@@ -2335,7 +2374,7 @@ def apply_skeleton(root: Path, plan: Plan, dry_run: bool = False,
         # it would mislead the repo brief, the diagnostics, and the model about
         # what stack and test command the project has.
         wanted.setdefault("pyproject.toml",
-                          STARTER_PYPROJECT.format(name=name, summary=summary))
+                          starter_pyproject(name, summary))
     if not plan.no_extras:
         # Gate-ready starter manifests for non-Python plans (WP-5105): a
         # package.json (+ tsconfig for TS) so the TS/JS gates and test
@@ -2756,6 +2795,8 @@ def _stub_is_implemented(rel: str, purpose: str, text: str) -> bool:
     implemented" in every body (INTERFACE_SYSTEM), so that marker still
     present means the file is a stub."""
     if not text.strip():
+        return False
+    if _is_bare_self_path(rel, text):
         return False
     if _doc_is_stub(rel, text):
         return False

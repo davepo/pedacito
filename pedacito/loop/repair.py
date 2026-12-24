@@ -2990,10 +2990,14 @@ def repair_source(agent, failures, prev_blocks: str = "") -> str:
     to max_read_lines, else what gather captured."""
     chunks = []
     seen: set[str] = set()
+    unknown = False
     for r in failures:
         rel = fileio.normalise_rel(r.file or "")
         low = rel.lower()
-        if not rel or low in seen:
+        if not rel or rel == "(unknown file)":
+            unknown = True
+            continue
+        if low in seen:
             continue
         seen.add(low)
         path = agent.index.root / rel
@@ -3053,8 +3057,20 @@ def repair_source(agent, failures, prev_blocks: str = "") -> str:
         header = f"FILE: {rel} ({len(lines)} lines total; showing {start + 1}-{end})"
         chunks.append(header + "\n" + numbered[:8000])
     joined = "\n\n".join(chunks)
-    return joined or "(source unavailable -- the failed files are new; " \
-                     "output the FULL intended file contents in one block)"
+    if joined:
+        return joined[:8000]
+    gathered = str(getattr(agent, "gathered_source", "") or "").strip()
+    if gathered:
+        return ("SOURCE YOU ALREADY READ (use the exact FILE path shown in "
+                "the source below; do not create a new file unless the task "
+                "asks for one)\n\n" + gathered[:8000])
+    if unknown:
+        return ("(source unavailable -- the failed block had no valid "
+                "`--- FILE: relative/path.py` header; re-emit the edit with "
+                "the exact existing path from the project map and do not "
+                "create a new file unless the task asks for one)")
+    return "(source unavailable -- the failed files are new; " \
+           "output the FULL intended file contents in one block)"
 
 
 # ARCH-24: explicit LoopServices DI (replaces the scattered

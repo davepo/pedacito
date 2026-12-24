@@ -590,6 +590,14 @@ def test_malformed_blocks_are_reported_not_silently_dropped():
     assert out and "--- FILE:" in out[0][1]
 
 
+def test_malformed_blocks_names_a_dashed_header_missing_the_file_keyword():
+    text = ("--- SHOP/pricing.py\n<<<<<<< SEARCH\nx\n=======\ny\n"
+            ">>>>>>> REPLACE\n")
+    out = malformed_blocks(text, len(parse_edits(text)))
+    assert out and out[0][0] == "SHOP/pricing.py"
+    assert "--- FILE:" in out[0][1]
+
+
 def test_apply_reports_a_malformed_block_as_a_failure_for_the_repair_loop(tmp_path):
     client = Scripted(replies=["nothing more"])
     agent = _verify_agent(tmp_path, client)
