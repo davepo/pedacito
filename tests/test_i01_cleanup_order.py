@@ -165,6 +165,7 @@ def test_temporary_instance_gui_teardown_leaves_no_browser_profile(tmp_path):
     proc = subprocess.Popen(
         [sys.executable, str(script), str(tmp_path)],
         cwd=str(ROOT), env=env, text=True,
+        encoding="utf-8", errors="replace",
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         start_new_session=(os.name != "nt"))
     try:
