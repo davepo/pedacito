@@ -2684,6 +2684,7 @@ def preflight(agent, task: str, reply: str, gathered: str = "",
     verify_answer = "full" and a clean deterministic pass, one adversarial
     verifier call is made too. Returns (reply, findings)."""
     from .. import verify as verify_mod
+    agent._refused_unread_blocks = []
     mode = (getattr(agent.cfg, "verify_answer", "deterministic") or "off")
     if mode == "off" or not _svc.parse_edits(reply):
         return reply, []
@@ -2738,6 +2739,15 @@ def preflight(agent, task: str, reply: str, gathered: str = "",
             fileio.normalise_rel(str(f.file)) for f in unread_errors
             if str(f.file or "").strip()})
         if refused_unread:
+            # Preserve the exact refused proposal. A gather write can have
+            # already landed it and invalidated the earlier read span.
+            duplicates = [
+                b for b in parse_edits(reply)
+                if fileio.normalise_rel(b.file) in refused_unread]
+            gathered_files = getattr(agent.cfg, "_task_mutations", ()) or ()
+            if (duplicates and all(b.file in gathered_files for b in duplicates)
+                    and _replacements_on_disk(agent.index.root, duplicates)):
+                agent._refused_unread_blocks = duplicates
             stripped = _strip_files_from_reply(reply, refused_unread)
             if stripped != reply:
                 reply = stripped
@@ -3384,6 +3394,25 @@ def apply_structured(agent, reply: str, dry_run: bool, task: str = "",
             dry_run=False, backup_dir=backup_dir, cfg=agent.cfg,
             allowlist=allowlist)
     return results, reply
+
+def _replacements_on_disk(root, blocks) -> bool:
+    """Require surviving, unambiguous replacement lines for a verified close."""
+    from .. import security
+    if not blocks:
+        return False
+    for block in blocks:
+        try:
+            path = security.resolve_safe_path(root, block.file)
+            if not path.is_file():
+                return False
+            current = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError, security.SecurityError):
+            return False
+        if (not block.search or block.search in current
+                or not _replace_already_present(current, block.replace)):
+            return False
+    return True
+
 
 def block_already_applied(agent, block) -> bool:
     """True when the target file already holds this block's intended result.

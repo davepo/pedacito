@@ -99,6 +99,7 @@ from .verify import (
     _is_noop,
     _is_verification_task,
     _live_kinds_of,
+    _needs_visual_evidence,
     _normalize_numbered_edit_reply,
     _prose_collapse,
     _structured_files,
@@ -3207,7 +3208,21 @@ def _run_task_once_body(root: Path, cfg, client, agent, idx, task: str, *,
         # The earlier post-edit close (if any) ran before external-effect or
         # gather-mutation credit; emit the settled status now so the terminal
         # event is truthful.
-        _emit_two_phase_close(root, cfg, agent, results, tests_ok, findings)
+        close_findings = findings
+        refused = getattr(agent, "_refused_unread_blocks", ())
+        if (_gather_verified and tests_ok is True and refused
+                and not _needs_visual_evidence(tracker.task)
+                and not tracker.outstanding_obligations()):
+            # The discarded answer block was never applied. If gather already
+            # landed its exact replacement and it survived the green repair,
+            # its obsolete read-span error cannot veto the settled workspace.
+            from ..answer import _replacements_on_disk
+            if _replacements_on_disk(root, refused):
+                duplicates = {b.file for b in refused}
+                close_findings = [
+                    f for f in findings if not (
+                        f.kind == "unread" and f.file in duplicates)]
+        _emit_two_phase_close(root, cfg, agent, results, tests_ok, close_findings)
     if verify_mod.tracker_matches_task(tracker, task):
         clauses = tracker.clause_map()
         clause_texts = tracker.clause_texts()

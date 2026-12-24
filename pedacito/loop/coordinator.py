@@ -89,6 +89,7 @@ from .phases.repair import (
     _CREATE_FILE_RETRY_NOTE,
 )
 from .phases.verify import (
+    _PendingTestCheck,
     _build_procedural_retry_note,
     _clip_report,
     _conditional_repair_miss,
@@ -501,6 +502,8 @@ class RunCoordinator:
         pending_check: list[str] = []     # check whose repair runs next (0 or 1)
         retried: dict[str, int] = {}      # task title -> corrective re-runs used
         retry_note: list[str] = []        # one-shot note for the next attempt
+        retry_edit = None
+        pending_tests: dict[str, _PendingTestCheck] = {}
         adaptive_on = bool(getattr(cfg, "adaptive_execution", False))
         clarified_tasks: set[str] = set()
         prev_agent_by_task: dict[str, Any] = {}
@@ -883,7 +886,16 @@ class RunCoordinator:
                 workspace.log_event(root, "auto stopped by user", "WARN")
                 _svc._emit_run_cancelled(root, cfg, "loop", plan=str(plan_path))
                 break
-            nxt = _svc.next_task(_svc.read_plan(plan_path))
+            lines = _svc.read_plan(plan_path)
+            nxt = _svc.next_task(lines)
+            if pending_tests:
+                # Leave pending boxes unchecked on disk (also on interruption).
+                # Run the remaining plan first, then recheck without another
+                # worker call or a second charge against --max-tasks.
+                ready = ["" if (m := _is_unchecked(line)) and
+                         m.group(3).strip() in pending_tests else line
+                         for line in lines]
+                nxt = _svc.next_task(ready) or nxt
             if nxt is None:
                 # TUI-01/P3-01: a scaffold build that still has failed tasks
                 # gets a bounded final repair pass -- reopen the [!] boxes and
@@ -967,6 +979,20 @@ class RunCoordinator:
                         "WARN")
                 break
             _, task = nxt
+            if task in pending_tests:
+                check = pending_tests.pop(task)
+                if (not failed and not red_tasks and not strict_bad
+                        and check.recheck(root, cfg, idx, task)
+                        and not _svc._cancel_requested(cfg, client)
+                        and _svc.mark_done(plan_path, task, notify=plan_changed)):
+                    check.retry_truth["resolved_by_recheck"] = True
+                    done += 1
+                    print(f"  [deferred verification passed: {task}]", file=sys.stderr)
+                    notify(task)
+                else:
+                    failed += 1
+                    _svc.mark_failed(plan_path, task, notify=plan_changed)
+                continue
             task_key = (nxt[0], task)
             is_retry = task_key == previous_task_key
             if max_tasks and budget_used >= max_tasks and not is_retry:
@@ -1232,6 +1258,7 @@ class RunCoordinator:
                 continue
             publish_tr = tr
             idx = tr.idx
+            prior_edit, retry_edit = retry_edit, None
 
             if _svc._policy_denied(tr):
                 if getattr(cfg, "safe_mode", False):
@@ -1361,6 +1388,18 @@ class RunCoordinator:
             # OR a gather-phase mutation); `applied` alone (any edit Result.ok)
             # would drop gather-only runs from the done path.
             if not getattr(tr, "settled", tr.applied) or not (ok_edits or tr.changed):
+                if prior_edit and prior_edit[0] == task:
+                    _, prior_agent, original = prior_edit
+                    following = _svc.next_task(lines[nxt[0] + 1:])
+                    if following and following[1] != task:
+                        check = _PendingTestCheck.from_retry(
+                            root, task, prior_agent, original, tr, following[1])
+                        if check:
+                            pending_tests[task] = check
+                            print(f"  [required suite still red; deferring "
+                                  f"{check.target} until after the remaining plan]",
+                                  file=sys.stderr)
+                            continue
                 if task != _REMEDIATION_TITLE:
                     # TUI-03: a "Create <new file>" brief that emitted a normal
                     # SEARCH/REPLACE block against a not-yet-existing path lands
@@ -1982,6 +2021,9 @@ class RunCoordinator:
                     if adaptive_on:
                         undo_step(attempted, task,
                                   f"reconciling failed attempt before rerun: {miss}", tr)
+                    elif (apply and not stop_on_fail and not verify
+                          and tr.tests_ok is False and _task_requires_passing_tests(task)):
+                        retry_edit = (task, agent, tr)
                     continue
                 if outcome == "retire":
                     if adaptive_on:

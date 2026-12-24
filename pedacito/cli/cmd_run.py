@@ -921,6 +921,7 @@ def _auto_terminal_result_guard(args, cfg, root):
 
     orig_run = getattr(loop_mod, "run_task", None)
     failures: list[str] = []
+    pending: list[tuple[dict, str]] = []
     if not callable(orig_run):
         yield failures
         return
@@ -943,7 +944,13 @@ def _auto_terminal_result_guard(args, cfg, root):
                 tr, agent, events, args=args, apply=apply_flag,
                 review=review_flag, task=task)
             if err and not is_repair:
-                failures.append(err)
+                if (truth.get("status") == "outstanding"
+                        and getattr(tr, "no_change_needed", False)
+                        and getattr(tr, "ok", None) is not False):
+                    truth["resolved_by_recheck"] = False
+                    pending.append((truth, err))
+                else:
+                    failures.append(err)
                 _apply_auto_terminal_failure(tr, truth, err)
             return tr
         return _wrapped
@@ -952,6 +959,10 @@ def _auto_terminal_result_guard(args, cfg, root):
         setattr(loop_mod, "run_task", _wrap(orig_run))
         yield failures
     finally:
+        # Keep errors attached to their exact attempt. Only a successful
+        # coordinator recheck of that attempt's deferred suite retires one.
+        failures.extend(err for truth, err in pending
+                        if not truth.get("resolved_by_recheck"))
         try:
             setattr(loop_mod, "run_task", orig_run)
         except Exception:

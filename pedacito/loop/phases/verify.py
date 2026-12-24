@@ -1991,6 +1991,103 @@ def _conditional_repair_satisfied(root: Path | str | None, task: str,
             and not _conditional_repair_miss(root, task, tr))
 
 
+@dataclass
+class _PendingTestCheck:
+    """A landed edit whose only open obligation is a shared test file."""
+
+    agent: Any
+    results: list
+    blocks: list
+    target: str
+    protected: dict[str, str]
+    retry_truth: dict
+
+    @staticmethod
+    def _hashes(root, paths) -> dict[str, str]:
+        from ... import security
+        hashes = {}
+        try:
+            for rel in paths:
+                path = security.resolve_safe_path(root, rel)
+                if not path.is_file():
+                    return {}
+                hashes[rel] = hashlib.sha256(path.read_bytes()).hexdigest()
+        except (OSError, security.SecurityError):
+            return {}
+        return hashes
+
+    @classmethod
+    def from_retry(cls, root, task, agent, original, retry,
+                   following) -> _PendingTestCheck | None:
+        from ... import fileio, verify as verify_mod
+        from ...edits import parse_edits
+        from ..answer import _replacements_on_disk
+
+        tracker = getattr(agent, "requirements", None)
+        truth = getattr(retry, "terminal_result", {})
+        runs = getattr(retry, "test_runs", None)
+        if (not runs or retry.results or retry.settled
+                or retry.fabricated or retry.budget_hit or retry.tests_infra
+                or truth.get("resolved_by_recheck") is not False
+                or _needs_visual_evidence(task) or _is_conditional_repair_task(task)
+                or not verify_mod.tracker_matches_task(tracker, task)
+                or original.tests_ok is not False or original.tests_infra
+                or original.ok is False or original.budget_hit or original.rolled_back
+                or not original.applied or not all(r.ok for r in original.results)
+                or any(f.severity == "error" and f.kind != "tests"
+                       for f in original.findings + retry.findings)):
+            return None
+        # Never carry missing edits/reports or prior-context obligations into
+        # the test-only close. Preserve the actual edit tracker, not the
+        # empty tracker built for the no-op retry.
+        checks = [r for r in tracker.items if _is_test_verification_clause(r)]
+        if len(checks) != 1 or len(tracker.outstanding_obligations()) != 1:
+            return None
+        tests = _workspace_test_files(root)
+        targets = _clause_named_test_files(checks[0], verify_mod, tests)
+        run = runs[-1]
+        if (len(targets) != 1 or run.get("target") not in targets
+                or not targets <= _task_named_test_files(following, tests)
+                or run.get("returncode") != 1 or not run.get("relevant")
+                or run.get("stale_after")
+                or run.get("workspace_fingerprint") != _workspace_fingerprint(root)):
+            return None
+        denied = set(verify_mod.deny_paths_from_task(task))
+        blocks = parse_edits(original.reply)
+        files = {b.file for b in blocks}
+        named = {fileio.normalise_rel(m.group(0))
+                 for r in tracker.items if r.is_edit and r.final
+                 for m in verify_mod._FILE_TOKEN_RE.finditer(r.text)}
+        if (not blocks or files != set(original.changed) or named - denied != files
+                or files & (denied | set(tests))
+                or not _replacements_on_disk(root, blocks)):
+            return None
+        protected = cls._hashes(root, targets | denied)
+        if not protected:
+            return None
+        return cls(agent, original.results, blocks, run["target"], protected, truth)
+
+    def recheck(self, root, cfg, idx, task) -> bool:
+        from ..answer import _replacements_on_disk
+        from ..repair import _emit_two_phase_close
+
+        tracker = self.agent.requirements
+        green = False
+        if (_replacements_on_disk(root, self.blocks)
+                and self._hashes(root, self.protected) == self.protected):
+            before = _workspace_fingerprint(root)
+            run = _parse_test_run_observation(
+                tools_mod.tool_run_test(idx, cfg, target=self.target))
+            green = (run["ok"] and before == _workspace_fingerprint(root)
+                     and _conditional_repair_run_relevant(root, task, {}, run)[0])
+            if green:
+                _credit_verification_clauses(
+                    root, task, tracker, tests_ok=True,
+                    check_cmd=run["command"], runner_output=run["output"])
+        _emit_two_phase_close(root, cfg, self.agent, self.results, green, [])
+        return green and not tracker.outstanding_obligations()
+
+
 # ---------------------------------------------------------------------------
 # Bounded recovery helpers for malformed generated tests / escaped newlines
 # ---------------------------------------------------------------------------
