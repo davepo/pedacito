@@ -1641,6 +1641,14 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
         # either way", never "green".
         _emit_two_phase_close(root, cfg, agent, results, None, collect)
         return results, reply, None, False
+    tests_required = False
+    try:
+        from .phases.verify import _task_requires_passing_tests
+        tests_required = _task_requires_passing_tests(
+            task, getattr(agent, "requirements", None)
+            if agent is not None else None)
+    except Exception:
+        tests_required = False
     from .. import verify as verify_mod
 
     def unresolved(kind: str, errors) -> None:
@@ -2368,6 +2376,18 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
                 unresolved_tests("error", diff, score, last_out)
                 break
             if test_cls.failure_class == "pre_existing_failure":
+                if tests_required:
+                    # The task itself requires tests to pass; a baseline-red
+                    # required suite is still an unsatisfied obligation.
+                    workspace.log_event(
+                        root,
+                        "failure_recovery_v2: required tests still red "
+                        f"({test_cls.reason[:120]}) -- baseline failure is "
+                        "not an exemption",
+                        "ERROR",
+                    )
+                    unresolved_tests("error", diff, score, last_out)
+                    break
                 preexisting_only = True
                 workspace.log_event(
                     root,
@@ -2413,6 +2433,21 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             print("  [tests: failure pre-dates this run (recorded command "
                   "history); not auto-repaired]", file=sys.stderr)
         if not should_repair:
+            if tests_required and not ok and not triage.unverified:
+                # The task/plan explicitly requires tests to pass, so a red
+                # final suite cannot be dismissed as unrelated baseline rot.
+                preexisting_only = False
+                print("  [tests: required tests remain RED after this task; "
+                      "a pre-existing baseline is not an exemption]",
+                      file=sys.stderr)
+                workspace.log_event(
+                    root,
+                    "required tests remain red after this task; baseline "
+                    "failure is not an exemption",
+                    "ERROR",
+                )
+                unresolved_tests("error", diff, score, last_out, triage)
+                break
             preexisting_only = not ok and not triage.unverified
             if triage.unverified:
                 print(f"  [tests: not repaired -- {triage.category}: "

@@ -913,7 +913,9 @@ def _evidence_failure(task: str, tr) -> str:
         return (f"independent runner failure ({tests_infra}): checks did not "
                 "produce a valid passing verdict")
     tests_ok = getattr(tr, "tests_ok", None)
-    if tests_ok is False and not getattr(tr, "tests_preexisting_only", False):
+    if tests_ok is False and (
+            not getattr(tr, "tests_preexisting_only", False)
+            or _task_requires_passing_tests(task)):
         return "independent test runner failed (tests_ok=False)"
     self_cert = detect_self_certification(tr.reply or "", tr=tr)
     if self_cert:
@@ -1615,6 +1617,42 @@ _VERIFY_CLAUSE_WORD_RE = re.compile(
 _VERIFY_CLAUSE_ACTION_RE = re.compile(
     r"\b(?:run|runs|running|execute|pass|passes|passing|green|verify|"
     r"confirm|ensure|check|make\s+sure)\b", re.IGNORECASE)
+_REQUIRED_TESTS_RE = re.compile(
+    r"\buse\s+run_test\b"
+    r"|\brun_test\b[^.\n]{0,80}\btests?\b"
+    r"|\b(?:make|get|ensure|confirm|verify|check)\b[^.\n]{0,80}"
+    r"\b(?:tests?|test\s+suite|suite|pytest|specs?)\b"
+    r"[^.\n]{0,80}\b(?:pass|passes|passing|green)\b"
+    r"|\buntil\s+(?:all\s+)?(?:the\s+)?tests?\s+"
+    r"(?:pass|passes|are\s+green|go\s+green)\b"
+    r"|\brun\s+(?:the\s+)?(?:tests?|pytest|test\s+suite|suite)\b",
+    re.IGNORECASE)
+
+
+def _task_requires_passing_tests(task, tracker=None) -> bool:
+    """True when the task/plan clause itself requires tests to pass.
+
+    Such a task cannot treat a red final suite as an unrelated pre-existing
+    failure: its own declared verification is still unsatisfied. Tasks that
+    never ask for passing tests keep the existing BUG-220 pre-existing
+    exemption."""
+    from ... import verify as verify_mod
+    try:
+        cleaned = verify_mod.clean_task_for_coverage(str(task or ""))
+    except Exception:
+        cleaned = str(task or "")
+    if _is_conditional_repair_task(cleaned) \
+            or _REQUIRED_TESTS_RE.search(cleaned or ""):
+        return True
+    if tracker is not None:
+        try:
+            if verify_mod.tracker_matches_task(tracker, task):
+                for req in tracker.items:
+                    if _is_test_verification_clause(req, verify_mod):
+                        return True
+        except Exception:
+            pass
+    return False
 
 
 def _is_test_verification_clause(req, verify_mod=None) -> bool:
@@ -1912,8 +1950,9 @@ def _conditional_repair_miss(root: Path | str | None, task: str, tr) -> str:
     tests_infra = str(getattr(tr, "tests_infra", "") or "")
     if tests_infra:
         return f"independent tests stopped on infrastructure ({tests_infra})"
-    if getattr(tr, "tests_ok", None) is False \
-            and not getattr(tr, "tests_preexisting_only", False):
+    if getattr(tr, "tests_ok", None) is False:
+        # A conditional repair task's own contract is "tests pass": a red
+        # suite is not excused merely because it was red at baseline.
         return "independent test runner reported failures"
     runs = getattr(tr, "test_runs", None)
     if not isinstance(runs, list) or not runs:

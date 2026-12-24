@@ -12,6 +12,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pedacito import cli, events, index as index_mod, testsel  # noqa: E402
@@ -62,6 +64,15 @@ FIX_ADD_REPLY = (
 NOOP_REPLY = (
     "The add and mul functions already return the correct values. No code "
     "change is needed; the tests pass (2 passed)."
+)
+FAILING_TESTS = (
+    "from mathops import add, mul\n\n\n"
+    "def test_add():\n    assert add(2, 3) == 99\n\n\n"
+    "def test_mul():\n    assert mul(2, 3) == 6\n"
+)
+GATHER_FIX_ADD_ONLY = (
+    "def add(a, b):\n    return a + b\n\n\n"
+    "def mul(a, b):\n    return a + b\n"
 )
 
 
@@ -181,6 +192,12 @@ class _CliStubClient(_ScriptedClient):
     def check(self, warn: bool = True):
         return ""
 
+    def chat(self, messages, max_tokens=0, **kw):
+        system = str((messages or [{}])[0].get("content", ""))
+        if "symbol-sized edits" in system:
+            return "[]"
+        return super().chat(messages, max_tokens=max_tokens, **kw)
+
     def warmup(self):
         return None
 
@@ -196,9 +213,10 @@ class _CliStubClient(_ScriptedClient):
         }
 
 
-def _write_cli_config(tmp_path: Path, extra: str = "") -> Path:
+def _write_cli_config(tmp_path: Path, extra: str = "", *,
+                      endurance: bool = False) -> Path:
     cfg_file = tmp_path / "user.toml"
-    cfg_file.write_text(
+    base = (
         "vram_gb = 8\n"
         "auto_micro_calibrate = false\n"
         "refresh_summaries = 0\n"
@@ -208,16 +226,21 @@ def _write_cli_config(tmp_path: Path, extra: str = "") -> Path:
         "allow_shell = true\n"
         "allow_write = true\n"
         "enable_run_test_in_gather = true\n"
-        "incremental_edit_loop = false\n"
-        "backup = false\n"
-        + extra,
-        encoding="utf-8",
+        "verify_tests = false\n"
     )
+    if endurance:
+        # Old R05 endurance config: incremental_edit_loop/backup at defaults
+        # and auto_verify_rounds = 1.
+        base += "auto_verify_rounds = 1\n"
+    else:
+        base += "incremental_edit_loop = false\nbackup = false\n"
+    cfg_file.write_text(base + extra, encoding="utf-8")
     return cfg_file
 
 
 def _run_cli_plan(tmp_path, monkeypatch, *, tasks, steps, replies,
-                  extra_cfg: str = "", test_text: str = MATHOPS_TESTS):
+                  extra_cfg: str = "", test_text: str = MATHOPS_TESTS,
+                  endurance: bool = False):
     proj = tmp_path / "repo"
     proj, cfg = _project(proj, test_text=test_text)
     # _project returns Config for direct-loop tests; the CLI loads cfg_file.
@@ -226,7 +249,7 @@ def _run_cli_plan(tmp_path, monkeypatch, *, tasks, steps, replies,
         "# Plan\n\n" + "".join(f"- [ ] {t}\n" for t in tasks),
         encoding="utf-8",
     )
-    cfg_file = _write_cli_config(tmp_path, extra_cfg)
+    cfg_file = _write_cli_config(tmp_path, extra_cfg, endurance=endurance)
     monkeypatch.setenv("PEDACITO_VRAM_GB", "8")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     idx = index_mod.build([str(proj)], cfg, client=None, summarise=False,
@@ -238,8 +261,9 @@ def _run_cli_plan(tmp_path, monkeypatch, *, tasks, steps, replies,
     return proj, plan, cfg_file
 
 
+@pytest.mark.parametrize("endurance", [False, True])
 def test_r05_auto_two_phase_green_addopts_retry_checks_plan_and_exits_zero(
-        tmp_path, monkeypatch, capsys):
+        tmp_path, monkeypatch, capsys, endurance):
     steps = [
         # task 1 (add; the model also fixes mul): read both files, then answer
         {"action": "read", "file": "mathops.py", "start": 1, "end": 10},
@@ -257,6 +281,7 @@ def test_r05_auto_two_phase_green_addopts_retry_checks_plan_and_exits_zero(
         steps=steps,
         replies=[FIX_BOTH_REPLY, NOOP_REPLY],
         extra_cfg="auto_repair_rounds = 0\n",
+        endurance=endurance,
     )
     captured: list[dict] = []
     real_get = events.get
@@ -359,3 +384,72 @@ def test_r05_auto_two_phase_real_failing_test_still_fails_closed(
     assert any(e.get("ok") is False and e.get("rc") == 1 for e in results)
     statuses = [e for e in captured if e.get("kind") == "two_phase_status"]
     assert statuses and statuses[-1]["status"] != "complete"
+
+
+def test_r05_old_endurance_config_prefailing_required_tests_fail_closed(
+        tmp_path, monkeypatch, capsys):
+    """Residual old-endurance-config fail-open: the required suite was already
+    failing at baseline, the model's answer edit was already applied by its
+    gather write (so the in-run baseline saw the same failures), and the post-
+    edit run was therefore classified pre-existing. A task whose declared
+    verification requires tests to pass must still be unaccepted, leave the
+    plan not-done, and exit rc1."""
+    steps = [
+        # task 1: read + gather-write fix add; tests fail before/after answer
+        {"action": "read", "file": "mathops.py", "start": 1, "end": 10},
+        {"action": "write", "file": "mathops.py",
+         "content": GATHER_FIX_ADD_ONLY},
+        {"action": "read", "file": "test_mathops.py", "start": 1, "end": 20},
+        {"action": "run_test", "target": "test_mathops.py"},
+        {"action": "done"},
+        # safety for a possible retry attempt
+        {"action": "read", "file": "mathops.py", "start": 1, "end": 10},
+        {"action": "read", "file": "test_mathops.py", "start": 1, "end": 20},
+        {"action": "done"},
+    ]
+    proj, plan, cfg = _run_cli_plan(
+        tmp_path, monkeypatch,
+        tasks=[TASK_ADD],
+        steps=steps,
+        replies=[FIX_ADD_REPLY, NOOP_REPLY],
+        test_text=FAILING_TESTS,
+        extra_cfg="auto_repair_rounds = 0\n",
+        endurance=True,
+    )
+    captured: list[dict] = []
+    real_get = events.get
+
+    def _spy_get(r, c=None):
+        log = real_get(r, c)
+        if not getattr(log, "_r05_preexisting_spied", False):
+            log._r05_preexisting_spied = True
+            log.listeners.append(
+                lambda kind, fields: captured.append(
+                    {"kind": str(kind or ""), **dict(fields or {})}))
+        return log
+
+    monkeypatch.setattr(events, "get", _spy_get)
+    code = cli.main([
+        "auto", str(proj), "--root", str(proj), "--config", str(cfg),
+        "--model", "stub-model", "--url", "http://127.0.0.1:9/v1",
+        "--execution-mode", "two_phase", "--plan", "PLAN.md", "--apply",
+        "--keep-going", "--max-tasks", "1", "--max-minutes", "2",
+        "--repair", "0",
+    ])
+    out, err = capsys.readouterr()
+    plan_text = plan.read_text(encoding="utf-8")
+    assert code == 1, out + "\n" + err
+    assert f"- [x] {TASK_ADD}" not in plan_text
+    assert any(box in plan_text for box in ("- [ ]", "- [!]", "- [?]"))
+    assert "All tasks complete." not in err
+    assert (proj / "test_mathops.py").read_text(encoding="utf-8") == \
+        FAILING_TESTS
+    assert any(e.get("kind") == "pytest_retry"
+               and e.get("initial_rc") == 4 for e in captured)
+    results = [e for e in captured if e.get("kind") == "test_result"]
+    assert any(e.get("ok") is False and e.get("rc") == 1 for e in results)
+    statuses = [e for e in captured if e.get("kind") == "two_phase_status"]
+    assert statuses and statuses[-1]["status"] != "complete"
+    assert statuses[-1].get("verification_red") is True
+    result_rows = [e for e in captured if e.get("kind") == "result"]
+    assert any(e.get("unaccepted") for e in result_rows)

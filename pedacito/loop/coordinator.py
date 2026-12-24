@@ -103,6 +103,7 @@ from .phases.verify import (
     _is_noop_verify_item,
     _is_verification_task,
     _noop_verify_already_green,
+    _task_requires_passing_tests,
     _used_live_evidence,
     install_modules,
 )
@@ -2063,8 +2064,13 @@ class RunCoordinator:
 
             # WP-8104: a task whose last gate round was RED, whose tests never
             # ran on an infrastructure stop, or whose check was retired
-            # unlaunchable is UNVERIFIED -- never ticked done.
-            tests_red = tr.tests_ok is False and not tr.tests_preexisting_only
+            # unlaunchable is UNVERIFIED -- never ticked done. A task that
+            # explicitly requires passing tests cannot use the pre-existing
+            # baseline exemption for its own required red suite.
+            tests_required = _task_requires_passing_tests(
+                task, getattr(agent, "requirements", None))
+            tests_red = (tr.tests_ok is False
+                         and (not tr.tests_preexisting_only or tests_required))
             infra_not_run = str(getattr(tr, "tests_infra", "") or "")
             gate_unverified = bool(tests_red or infra_not_run or check_unverified)
 
@@ -2079,6 +2085,22 @@ class RunCoordinator:
                                     "failed blocks or failing tests", "ERROR")
 
             if gate_unverified:
+                if tests_red and tests_required:
+                    # This task's declared verification requires tests to pass:
+                    # a red final suite is a failed task (nonzero exit), not a
+                    # silently ticked done or soft-unverified item.
+                    print("  [verification red: this task requires tests to "
+                          "pass and the final suite is RED -- marking it "
+                          "failed, not done; the files stay written]",
+                          file=sys.stderr)
+                    workspace.log_event(
+                        root, f"required tests remain red on task "
+                              f"'{task[:60]}': marking failed", "ERROR")
+                    failed += 1
+                    if stop_on_fail:
+                        break
+                    _svc.mark_failed(plan_path, task, notify=plan_changed)
+                    continue
                 # BUG-808 named the silence; WP-8104 removes the false done tick:
                 # the plan box becomes [?] (unverified), not [x].
                 red_tasks.append(task)
