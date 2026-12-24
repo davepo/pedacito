@@ -2459,6 +2459,19 @@ def _post_edit_tests(root, cfg, agent, idx, task, results, reply, backup_dir,
             "tests still fail with runtime/semantic errors (a TypeError, a "
             "failed assertion, or a loop that never ends) after the repair "
             "rounds; the edits apply but the code does not work")
+    if tests_ok is True:
+        # A green impacted-test run covering a clause that asks to run/confirm
+        # tests (e.g. "Use run_test to run test_mathops.py and confirm it
+        # passes") satisfies that clause. Without this the tracker kept the
+        # verification clause outstanding forever and the two-phase close
+        # reported `outstanding` even though the final files/tests were green.
+        try:
+            from .phases.verify import _credit_verification_clauses
+            _credit_verification_clauses(
+                root, task, getattr(agent, "requirements", None),
+                tests_ok=True, check_cmd=desc, runner_output=last_out)
+        except Exception:
+            pass
     _svc._note_lesson_run(root, cfg, lesson_kinds, injected)
     # WP06 (R05): the ladder's closing status is grounded in the tracker's
     # accepted requirements and the verification verdict -- never in the

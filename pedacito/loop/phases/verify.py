@@ -10,6 +10,7 @@ adds the phrase-matching layer on top.
 from __future__ import annotations
 
 import ast
+import copy
 import hashlib
 import json
 import re
@@ -24,7 +25,7 @@ from ... import safety
 from ... import test_classify
 from ... import tools as tools_mod
 from ..types import LoopServices
-from ..verify import pip_name, run_verify
+from ..verify import _task_named_tests, pip_name, run_verify
 
 
 _NOOP_PHRASES = (
@@ -921,9 +922,15 @@ def _evidence_failure(task: str, tr) -> str:
     if live_ok is None:                 # callers/tests predating the flag
         live_ok = _svc._used_live_evidence(getattr(tr, "steps", ()))
     if _needs_live_evidence(task) and not live_ok:
-        return ("it never successfully drove the app (no run/browser/"
-                "screenshot step produced an observation); reading source "
-                "or a failed launch attempt is not live evidence")
+        # A task that explicitly names a test command and whose independent
+        # impacted-test run is GREEN already has the runner evidence it asked
+        # for (e.g. "Use run_test to run test_mathops.py and confirm it
+        # passes"). This does NOT count as visual/app evidence: the visual
+        # gate below still requires a real browser/screenshot observation.
+        if not (_task_named_tests(task) and tests_ok is True):
+            return ("it never successfully drove the app (no run/browser/"
+                    "screenshot step produced an observation); reading source "
+                    "or a failed launch attempt is not live evidence")
     if live_ok and _needs_visual_evidence(task) and not _observed_the_app(tr):
         return ("it never OBSERVED the app: the title asks what the page/"
                 "canvas showed, and only a `browser` or `screenshot` step "
@@ -1600,6 +1607,112 @@ def _command_test_coverage(root: Path, command: str, target: str,
     if not saw_target:
         whole = True
     return covered, whole
+
+
+_VERIFY_CLAUSE_WORD_RE = re.compile(
+    r"\b(?:test|tests|pytest|unittest|suite|specs?|verify|verification|"
+    r"check|checks|checking|green)\b", re.IGNORECASE)
+_VERIFY_CLAUSE_ACTION_RE = re.compile(
+    r"\b(?:run|runs|running|execute|pass|passes|passing|green|verify|"
+    r"confirm|ensure|check|make\s+sure)\b", re.IGNORECASE)
+
+
+def _is_test_verification_clause(req, verify_mod=None) -> bool:
+    """True for a task clause that asks to run/confirm tests rather than edit
+    a source file. A clause naming only test files (e.g. "Use run_test to run
+    test_mathops.py and confirm it passes") IS a verification clause; a clause
+    naming a source file or asking to author tests is not."""
+    if verify_mod is None:
+        from ... import verify as verify_mod
+    from ... import fileio, testlinks
+    if getattr(req, "kind", "") != "edit" or getattr(req, "final", False):
+        return False
+    text = str(getattr(req, "text", "") or "")
+    if not text or verify_mod._is_test_author_clause(text):
+        return False
+    for m in verify_mod._FILE_TOKEN_RE.finditer(text):
+        tok = fileio.normalise_rel(m.group(0))
+        try:
+            is_test = bool(tok) and bool(testlinks.classify(tok)[0])
+        except Exception:
+            is_test = False
+        if not is_test:
+            return False
+    low = text.lower()
+    if not _VERIFY_CLAUSE_WORD_RE.search(low):
+        return False
+    return bool(_VERIFY_CLAUSE_ACTION_RE.search(low))
+
+
+def _clause_named_test_files(req, verify_mod, workspace_tests) -> set[str]:
+    """Workspace test files named by a verification clause (unmatched tokens
+    are kept so a missing/non-workspace test target can never be covered)."""
+    from ... import fileio
+    out: set[str] = set()
+    for m in verify_mod._FILE_TOKEN_RE.finditer(
+            str(getattr(req, "text", "") or "")):
+        tok = fileio.normalise_rel(m.group(0))
+        if not tok:
+            continue
+        matches = [
+            t for t in workspace_tests
+            if t == tok or t.rsplit("/", 1)[-1] == tok.rsplit("/", 1)[-1]
+        ]
+        if matches:
+            out.update(matches)
+        else:
+            out.add(tok)
+    return out
+
+
+def _credit_verification_clauses(root, task, tracker, *, tests_ok,
+                                 check_cmd: str = "",
+                                 runner_output: str = "") -> list:
+    """Promote verification-only task clauses to VERIFIED after a green test
+    run that actually covers their named test file(s).
+
+    This never credits an edit clause, a test-authoring clause, or a clause
+    whose named test file was not covered by the run; tests_ok must be True
+    (red/infra/skipped runs leave the clause outstanding)."""
+    if tests_ok is not True or tracker is None:
+        return []
+    from ... import verify as verify_mod
+    from ...verify.requirements import REQ_VERIFIED, _compute_evidence_sha
+    if not verify_mod.tracker_matches_task(tracker, task):
+        return []
+    command = str(check_cmd or "").strip()
+    m = re.search(r"`([^`]+)`", command)
+    if m:
+        command = m.group(1).strip()
+    rootp = Path(root) if root is not None else None
+    workspace_tests = _workspace_test_files(rootp) if rootp is not None else []
+    covered: set[str] = set()
+    whole = False
+    if rootp is not None and command:
+        covered, whole = _command_test_coverage(
+            rootp, command, "", workspace_tests)
+    changed: list = []
+    for req in tracker.items:
+        if not _is_test_verification_clause(req, verify_mod):
+            continue
+        targets = _clause_named_test_files(req, verify_mod, workspace_tests)
+        if targets:
+            if not (whole or targets.issubset(covered)):
+                continue
+        elif not (whole or covered):
+            continue
+        req.tested = True
+        req.blocked_reason = ""
+        if command:
+            req.check_cmd = command
+        if req.workspace_revision is None \
+                and tracker.workspace_revision is not None:
+            req.workspace_revision = copy.deepcopy(tracker.workspace_revision)
+        req.evidence_sha = _compute_evidence_sha(
+            req, runner_output=runner_output, verified_files=[], root=rootp)
+        if tracker._advance(req, REQ_VERIFIED):
+            changed.append(req)
+    return changed
 
 
 def _conditional_repair_run_relevant(

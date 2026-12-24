@@ -535,7 +535,14 @@ def _pytest_temp_env(scratch: str) -> dict[str, str]:
 def run_command(root, cfg, command: str, timeout: int | None = None, *,
                 env: dict | None = None) -> tuple[bool, str]:
     """Run a test command as an argv (no shell) with the scrubbed environment;
-    (passed, output). `env` replaces that environment (isolated shadow runs)."""
+    (passed, output). `env` replaces that environment (isolated shadow runs).
+
+    Like `tool_run`/`tool_run_test`, a pytest invocation that aborts on project
+    config (`addopts` / `required_plugins` naming a missing plugin, exit 4 or a
+    plugin import error) is retried once with `-o addopts=` (plus env/flag
+    overrides) so the post-edit impacted-test gate sees the real test verdict
+    instead of a permanent collection_error. An explicit user override already
+    present on the command is respected and never retried."""
     argv = _argv(command)
     if not argv:
         return False, "(empty test command)"
@@ -549,13 +556,53 @@ def run_command(root, cfg, command: str, timeout: int | None = None, *,
         gate_err = f"ERROR: denied by policy: policy evaluation error: {exc}"
     if gate_err:
         return False, gate_err
+    is_pytest = _is_pytest_command(command)
+    plugin_retry_note = ""
+    retry_flags: list[str] = []
+    initial_rc = None
+    allow_plugin_retry = is_pytest
+    if is_pytest:
+        try:
+            from .tools import execution as execution_mod
+            allow_plugin_retry = not execution_mod._argv_has_pytest_plugin_override(
+                argv)
+        except Exception:
+            execution_mod = None
+    else:
+        execution_mod = None
+
+    def _maybe_retry(rc, out, stopped, env_now, rerun):
+        """One bounded retry for a pytest plugin/addopts startup failure."""
+        nonlocal plugin_retry_note, retry_flags, initial_rc
+        if (stopped or not allow_plugin_retry or execution_mod is None
+                or not execution_mod._needs_pytest_plugin_retry(
+                    rc, (out or "").strip())):
+            return rc, out, stopped
+        initial_rc = rc
+        retry_flags, retry_env = execution_mod._pytest_plugin_retry_params(
+            out or "", env_now)
+        rc2, out2, stopped2 = rerun(retry_flags, retry_env)
+        plugin_retry_note = (
+            "[note: initial pytest run failed due to missing pytest "
+            f"plugin/addopts (exit {initial_rc}); automatically retried "
+            f"with `{' '.join(retry_flags)}`]")
+        try:
+            from . import events as events_mod
+            events_mod.get(root, cfg).emit(
+                "pytest_retry", command=str(command)[:200],
+                initial_rc=int(initial_rc), flags=" ".join(retry_flags),
+                note=plugin_retry_note)
+        except Exception:
+            pass
+        return rc2, out2, stopped2
+
     from . import confinement
     strict_ctx = confinement.is_strict_context(cfg)
     if strict_ctx:
         resolved = env_resolve.resolve_environment(root)
         child_env = dict(env) if env is not None else \
             env_resolve.command_env(resolved, None)
-        if _is_pytest_command(command):
+        if is_pytest:
             # Keep pytest's temp tree out of the project; run_confined's
             # private TMPDIR already points at the confined temp directory.
             argv += ["-o", "tmp_path_retention_policy=none"]
@@ -565,18 +612,27 @@ def run_command(root, cfg, command: str, timeout: int | None = None, *,
             _backend = "unavailable"
         box = f"strict confinement ({_backend})"
         cap = int(getattr(cfg, "max_shell_output_chars", 8000) or 8000) * 2
-        res = confinement.run_confined(
-            argv, root=Path(root), timeout=timeout, cwd=Path(root),
-            env=child_env, cfg=cfg, max_output=cap)
-        if res.status == "blocked":
-            return False, (f"could not run `{command}`: "
-                           f"{res.error or 'confinement-unavailable'}")
-        if res.status in ("timeout", "cancelled", "unreaped", "error") \
-                or not res.launched:
-            rc, out, stopped = res.rc, (res.output or res.error or ""), \
-                res.status
-        else:
-            rc, out, stopped = res.rc, res.output or "", ""
+
+        def _run_confined(run_argv, run_env):
+            res = confinement.run_confined(
+                run_argv, root=Path(root), timeout=timeout, cwd=Path(root),
+                env=run_env, cfg=cfg, max_output=cap)
+            if res.status == "blocked":
+                return None, (f"could not run `{command}`: "
+                              f"{res.error or 'confinement-unavailable'}"), None
+            if res.status in ("timeout", "cancelled", "unreaped", "error") \
+                    or not res.launched:
+                return res.rc, (res.output or res.error or ""), res.status
+            return res.rc, res.output or "", ""
+
+        rc, out, stopped = _run_confined(argv, child_env)
+        if rc is None and stopped is None:
+            return False, out
+        rc, out, stopped = _maybe_retry(
+            rc, out, stopped, child_env,
+            lambda flags, retry_env: _run_confined(argv + flags, retry_env))
+        if rc is None and stopped is None:
+            return False, out
     else:
         try:
             argv, box = sandbox.wrap(argv, cfg, root)
@@ -589,7 +645,7 @@ def run_command(root, cfg, command: str, timeout: int | None = None, *,
         # dir and the child's temp env, so the Low-Integrity child can write it.
         scratch = ""
         writable: tuple[Path, ...] = ()
-        if _is_pytest_command(command):
+        if is_pytest:
             scratch = tempfile.mkdtemp(prefix="pdc-pytest-")
             writable = (Path(scratch),)
             argv += _pytest_temp_args(_pytest_basetemp(scratch))
@@ -598,17 +654,26 @@ def run_command(root, cfg, command: str, timeout: int | None = None, *,
         if scratch:
             child_env.update(_pytest_temp_env(scratch))
         try:
-            rc, out, stopped, _el = proc.run(
-                argv, cwd=Path(root), timeout=timeout, idle_timeout=0,
-                max_output=int(getattr(cfg, "max_shell_output_chars", 8000) or 8000) * 2,
-                env=child_env,
-                windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
-                sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
-                writable_dirs=writable,
-                bin_dirs=resolved.bin_dirs)
+            def _run_proc(run_argv, run_env):
+                rc_, out_, stopped_, _el = proc.run(
+                    run_argv, cwd=Path(root), timeout=timeout, idle_timeout=0,
+                    max_output=int(getattr(cfg, "max_shell_output_chars", 8000) or 8000) * 2,
+                    env=run_env,
+                    windows_sandbox=sandbox.windows_sandbox_active(cfg, root=root),
+                    sandbox_mode=sandbox.effective_sandbox_mode(cfg, root=root),
+                    writable_dirs=writable,
+                    bin_dirs=resolved.bin_dirs)
+                return rc_, out_, stopped_
+
+            rc, out, stopped = _run_proc(argv, child_env)
+            rc, out, stopped = _maybe_retry(
+                rc, out, stopped, child_env,
+                lambda flags, retry_env: _run_proc(argv + flags, retry_env))
         finally:
             if scratch:
                 shutil.rmtree(scratch, ignore_errors=True)
+    if plugin_retry_note:
+        out = (str(out or "").rstrip() + "\n" + plugin_retry_note).strip()
     # BUG-011: type the run outcome so autopsy can classify a test failure
     # (the auto/recipe `run_impacted` path never emitted `test_result` before).
     try:
