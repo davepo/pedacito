@@ -16,6 +16,7 @@ las skills personalizadas, los servidores MCP con nombre, los hooks JSON y la so
 - [Plantillas de prompt slash (`.pedacito/commands/*.md`)](#plantillas-de-prompt-slash-pedacitocommandsmd)
 - [Exposición de herramientas respaldada por el corredor](#exposición-de-herramientas-respaldada-por-el-corredor)
 - [Codemode MCP (`mcp_code`)](#codemode-mcp-mcp_code)
+- [Búsqueda web conectable](#búsqueda-web-conectable)
 - [Hooks JSON](#hooks-json)
 - [Acción de generación de imágenes](#acción-de-generación-de-imágenes)
 - [Formatos de recolección y observaciones grandes (v0.3.3)](#formatos-de-recolección-y-observaciones-grandes-v033)
@@ -60,9 +61,9 @@ Las skills de proyecto anulan a las del usuario, que a su vez anulan a la biblio
 Crea una desde la línea de comandos:
 
 ```bash
-pedacito skills add NAME --description "..." --triggers "k1,k2" --body "1. ..."   # this project
-pedacito skills add NAME --global ...                                              # your user library
-pedacito skills draft "Skill idea in plain words"    # the model drafts it for you to review
+pedacito skills add NAME --description "..." --triggers "k1,k2" --body "1. ..."   # este proyecto
+pedacito skills add NAME --global ...                                              # tu biblioteca de usuario
+pedacito skills draft "Idea de skill en palabras sencillas"    # el modelo la redacta para que la revises
 pedacito skills list | show NAME | rm NAME
 ```
 
@@ -79,7 +80,7 @@ procedimentales concisos mientras los mayores/alojados omiten andamiaje redundan
 trayectorias registradas (diff de simulacro por defecto; `--apply` escribe). Consulta
 [USAGE.md](USAGE.md#adaptación-de-modelos-y-el-scorecard-estratificado).
 
-En la GUI abre **Project ▾ → Skills library & creator…**, completa el formulario o presiona
+En la GUI abre **Proyecto ▾ → Biblioteca y creador de habilidades…**, completa el formulario o presiona
 **✦ Auto-Draft from Description**. Para forzar una skill en la siguiente tarea sin esperar una
 coincidencia de disparador, usa **Use in next task** en ese diálogo o, en la TUI, `/skill NAME`. Una skill
 fijada acompaña a cada tarea como `skill:NAME` hasta que ejecutes `/pin remove skill:NAME` o `/pin clear`.
@@ -96,7 +97,7 @@ enable_mcp = true
 [mcp_servers.docs]
 command = "python"
 args = ["-m", "docs_server"]
-trusted = false          # true: calls run without asking
+trusted = false          # true: las llamadas se ejecutan sin preguntar
 
 [mcp_servers.jira]
 url = "http://127.0.0.1:8000/mcp"

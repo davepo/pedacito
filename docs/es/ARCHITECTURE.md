@@ -10,7 +10,7 @@ Para el uso diario, consulta [USAGE.md](USAGE.md). Para los límites de segurida
 [SECURITY.md](SECURITY.md). Para los ajustes, consulta [CONFIG.md](CONFIG.md). Para skills, servidores MCP y hooks, consulta
 [SKILLS_AND_TOOLS.md](SKILLS_AND_TOOLS.md); para contribuir, consulta [CONTRIBUTING.md](CONTRIBUTING.md).
 
-**Propiedad de la documentación.** `docs/` (INSTALLATION, ARCHITECTURE, USAGE, CONFIG, SKILLS_AND_TOOLS, SECURITY y CONTRIBUTING) es la referencia canónica de ajustes, comandos y garantías. Las tres guías de la raíz, [QUICKSTART.es.md](../../QUICKSTART.es.md), [MODEL_GUIDE.es.md](../../MODEL_GUIDE.es.md) y [TECHNIQUES.es.md](../../TECHNIQUES.es.md), siguen siendo las guías canónicas orientadas a tareas: primeras ejecuciones, combinación y ajuste de modelos, y técnicas para modelos pequeños. Este README es el índice, y [CHANGELOG.md](../../CHANGELOG.md) es el historial. La nueva prosa de referencia va en `docs/`, los nuevos tutoriales van en las guías de la raíz, y cada conjunto enlaza al otro en lugar de copiar texto.
+**Propiedad de la documentación.** `docs/` (INSTALLATION, ARCHITECTURE, USAGE, CONFIG, SKILLS_AND_TOOLS, SECURITY y CONTRIBUTING) es la referencia canónica de ajustes, comandos y garantías. Las tres guías de la raíz, [QUICKSTART.es.md](../../QUICKSTART.es.md), [MODEL_GUIDE.es.md](../../MODEL_GUIDE.es.md) y [TECHNIQUES.es.md](../../TECHNIQUES.es.md), siguen siendo las guías canónicas orientadas a tareas: primeras ejecuciones, combinación y ajuste de modelos, y técnicas para modelos pequeños. El README es el índice, y [CHANGELOG.md](../../CHANGELOG.md) es el historial. La nueva prosa de referencia va en `docs/`, los nuevos tutoriales van en las guías de la raíz, y cada conjunto enlaza al otro en lugar de copiar texto.
 
 ## Visión general del motor
 
@@ -143,7 +143,7 @@ de modelos locales como **un solo conjunto con controles explícitos del ciclo d
 | **Descubrimiento** | `configured_local_servers` lista los endpoints locales de tu configuración. `list_server_states` sondea cada uno con un tiempo límite de 1.5 segundos e informa si está en línea y qué modelos están residentes. |
 | **Vista de memoria** | `get_hardware_memory` lee la RAM del sistema de `/proc/meminfo` y la VRAM de los contadores sysfs de DRM para cada tarjeta que los expone (amdgpu de AMD, xe de Intel y otros controladores). Su forma no cambia. `profiler.snapshot()` agrega encima lectores de NVIDIA (`nvidia-smi`), macOS (`sysctl` + `vm_stat`) y Windows (`GlobalMemoryStatusEx`), con una fuente por número. |
 | **Cargar y descargar** | Se usa la API nativa de cada runtime: `/v1/load` y `/v1/unload` de Lemonade, `/models/load` y `/models/unload` de llama.cpp, y los endpoints genéricos que usan los servidores MoE por niveles. Ollama se descarga con `keep_alive: 0`. Para un demonio de un solo modelo, `load_cmd` y `unload_cmd` pueden ejecutar tu propio comando en su lugar. |
-| **Fijar / desfijar** | Solo Lemonade: `pin_server_model` llama a `POST /internal/pin` con `{"model_name": "...", "pinned": true|false}` para que la expulsión LRU omita un modelo cargado. `/api/v1/internal/pin` es la grafía alternativa; los demás runtimes tratan la fijación como una operación nula. |
+| **Fijar / desfijar** | Solo Lemonade: `pin_server_model` llama a `POST /internal/pin` con `{"model_name": "...", "pinned": true\|false}` para que la expulsión LRU omita un modelo cargado. `/api/v1/internal/pin` es la grafía alternativa; los demás runtimes tratan la fijación como una operación nula. |
 | **Auto-expulsión** | Antes de que comience una ejecución en un servidor local, se descargan los modelos residentes en los *otros* servidores locales. Luego se sondea brevemente la memoria, para que los pesos del destino puedan reclamarla. Se controla con `auto_evict_servers` (activado por defecto). La GUI tiene un interruptor. |
 | **Mejor esfuerzo** | Un servidor dormido es un estado normal, nunca una excepción. Las APIs alojadas nunca se tocan. |
 
@@ -535,8 +535,8 @@ el traceback en vivo esté frente al modelo antes de que escriba el parche.
   independiente que pasaba como `test_*` para hacer desaparecer el número.
 
 Está activado por defecto (`enable_run_test_in_gather = true`). Defínelo en `false` para que
-cada ejecución pregunte primero en el diálogo **Permission requested** bajo **Test Execution**.
-Una ejecución simple de CLI no tiene diálogo, así que allí la herramienta informa que está deshabilitada.
+cada ejecución pregunte primero en el diálogo **Permiso solicitado** bajo **Ejecución de pruebas**.
+Las ejecuciones CLI no interactivas (sin TTY / sin interfaz) no tienen intermediario, así que allí la herramienta informa que está deshabilitada (una terminal interactiva pregunta en línea mediante el intermediario TTY de la CLI).
 
 ### Oráculo de API sin conexión (`api_oracle_exec`)
 
@@ -1088,7 +1088,7 @@ respaldos y archivos de eventos más recientes y recorta `log.txt`.
 - **`pedacito/config/endpoints.py: _endpoint_is_local`**: el único predicado de localidad (loopback, `.local`,
   RFC 1918, CGNAT RFC 6598 / Tailscale, link-local, ULA de IPv6, etiquetas de proveedor local).
   `config`, `llm`, `modelcard`, `servers`, `model_catalog` y `cli` delegan en él.
-- **Volcado a `pedacito/tools.py` (scratch)**: las observaciones grandes de las acciones que producen
+- **Volcado a `pedacito/tools/` (scratch)**: las observaciones grandes de las acciones que producen
   salida se escriben en `.pedacito/scratch/*.log`. El modelo las lee y busca con `read` y `grep`, y no
   puede escribirlas.
 - **Formato de herramienta `tool_mode = "plain"`**: un formato de palabras simples junto a los formatos
@@ -1470,7 +1470,7 @@ generados en un directorio temporal, e imprime un objeto JSON. Ejecútalo desde 
 
 ```
 python scripts/bench_index_scale.py --files 1000 --json
-python scripts/bench_index_scale.py --files 100000 --json   # release soak
+python scripts/bench_index_scale.py --files 100000 --json   # prueba de resistencia de lanzamiento
 ```
 
 El JSON informa `cold_build_ms` (construcción completa en frío, incluida la escritura FTS5),
@@ -1512,11 +1512,11 @@ list`, `status` e `index` muestran e indexan las raíces.
 
 ### Personas y DAG de flujos de trabajo
 
-**Personas** (`pedacito/personas.py`) son archivos Markdown: `.pedacito/agents/<name>.md`
+**Personas** (`pedacito/personas/`) son archivos Markdown: `.pedacito/agents/<name>.md`
 para el proyecto, o `agents/<name>.md` dentro de la carpeta de configuración del usuario.
 Un bloque de frontmatter opcional define campos como `allowed_tools`, `denied_tools`,
 `read_only`, `permission_mode` y `max_cost_usd`, y el cuerpo es el prompt de sistema. Hay
-cinco personas incluidas: `planner`, `builder`, `reviewer`, `tester` y `documenter`. Un
+seis personas incluidas: `planner`, `builder`, `reviewer`, `tester`, `documenter` y `creator`. Un
 archivo de proyecto o de usuario con el mismo nombre reemplaza a la persona incluida. Las
 personas solo restringen: una solicitud de permiso bajo un espacio de trabajo más estricto
 sigue siendo estricta, `read_only` fuerza el modo plan, y las listas de herramientas no
@@ -1839,7 +1839,7 @@ incluidos.
 - **El tamaño del modelo fija el techo, no el arnés.** Un modelo de 4B a 8B es un
   excelente scout y un editor confiable de un solo archivo. El trabajo de arquitectura de varios archivos
   es donde los modelos locales de 14B a 30B+, o un `planner` híbrido, se ganan su lugar. Las tareas
-  estructurales amplias como "modernize this codebase" exigen a todo modelo pequeño, así que
+  estructurales amplias como "moderniza esta base de código" exigen a todo modelo pequeño, así que
   divídelas en pasos acotados (`pedacito auto` está hecho justo para eso).
 - El grafo de llamadas registra destinos calificados por receptor (`Store.get`, `this.x()`,
   locales tipados) donde el receptor es demostrable, pero una llamada sin tipo aún coincide

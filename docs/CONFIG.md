@@ -20,7 +20,9 @@ scheme tokens, model profiles, language selection, and the full settings referen
 Settings resolve in layers. Each layer overrides the one before it: built-in defaults, then the
 user config, then the project's `.pedacito.toml`, then `--config FILE`, then `--profile`, then
 command-line flags. Environment variables `PEDACITO_<KEY>` (for example `PEDACITO_MODEL`) and
-`PEDACITO_PROFILE` are also honoured. Unknown keys are rejected with a suggestion.
+`PEDACITO_PROFILE` are also honoured. Project `.pedacito.toml` files reject all unknown keys with a
+suggestion, while user `config.toml` rejects near-miss typos with a suggestion and preserves
+custom/plugin keys safely without applying them to `Config`.
 
 To see the value of every setting and where it came from, run `pedacito config`. To print the
 annotated template, run `pedacito config --reference`.
@@ -67,8 +69,10 @@ the context window) and not needed for hosted APIs.
 Settings resolve in layers, each overriding the previous: built-in defaults →
 user config → the project's `.pedacito.toml` → `--config FILE` → `--profile` →
 command-line flags. Environment variables `PEDACITO_<KEY>` (for example
-`PEDACITO_MODEL`) and `PEDACITO_PROFILE` are also honored. Unknown keys are
-rejected with a suggestion. The legacy `[lmstudio]` section is still accepted as
+`PEDACITO_MODEL`) and `PEDACITO_PROFILE` are also honored. Project `.pedacito.toml`
+files reject all unknown keys with a suggestion; user `config.toml` rejects near-miss
+typos with a suggestion and preserves custom/plugin keys safely without applying them
+to `Config`. The legacy `[lmstudio]` section is still accepted as
 an alias for `[server]`.
 
 ## Project rules: `.pedacito/rules.md`
@@ -80,7 +84,7 @@ through `client.py`" or "never add a dependency without asking".
 
 ```markdown
 - Use `pytest -q` for tests. Do not change `tests/conftest.py` fixtures.
-- Public functions in `pedacito/api/` keep their signatures.
+- Public functions in `src/api/` keep their signatures.
 - Do not write to `legacy/`.
 ```
 
@@ -1487,7 +1491,7 @@ config --reference` prints the annotated template. Key settings:
 | `base_url` | `http://localhost:1234/v1` | Server address. |
 | `model` | `google/gemma-3-27b` | Exact id/name the server reports. |
 | `api_key` / `api_key_env` | `"lm-studio"` / `""` | For hosted APIs and secured servers. `api_key_env` stores the *name* of an environment variable holding the key, so the secret never lands in the config file. |
-| `vram_gb` | *(required for local)* | GPU VRAM; set in `[universal]`, overridable per profile. |
+| `vram_gb` | `0` *(required for local)* | GPU VRAM; set in `[universal]`, overridable per profile. |
 | `context_tokens` | `8192` | Server-side context window. With `auto_detect_context` on (the default) the server's reported window replaces it; set it explicitly when detection is wrong. |
 | `auto_tune` | false | Opt in to hardware/probe-driven tuning of context, retrieval budgets and timeout. Off by default: nothing changes until it is true. See [Advanced system profiling and auto-tune](#advanced-system-profiling-and-auto-tune). |
 | `profile_probe_on_load` | true | Schedule the background speed probe once per server+model after a successful explicit load. `false` = no probe thread starts after a load; `pdc profile --run` still works. |
@@ -1551,7 +1555,7 @@ config --reference` prints the annotated template. Key settings:
 | `max_thinking_level` | `"high"` | Strict ceiling (`off`, `on`, `low`, `medium`, `high`, `xhigh`) applied to `thinking_level` across config, CLI (`--think`, `profile:level`), TUI (`/think`), GUI topbar dropdown, and orchestrator overrides. |
 | `allow_orchestrator_thinking_override` | true | Allow the orchestrator/router and user natural-language thinking directives to adjust `thinking_level` per task or work package (always clamped to `max_thinking_level`). |
 | `default_profile` | `""` | Profile used when `--profile` isn't given. |
-| `default_persona` | `""` | Persona applied to `ask`/`chat` (and workflow nodes with no persona) when `--persona` isn't given: a name from `.pedacito/agents/NAME.md`, the user agents directory, or a bundled persona (`planner`, `builder`, `reviewer`, `tester`, `documenter`). A persona can only narrow permissions, tools and budgets. |
+| `default_persona` | `""` | Persona applied to `ask`/`chat` (and workflow nodes with no persona) when `--persona` isn't given: a name from `.pedacito/agents/NAME.md`, the user agents directory, or a bundled persona (`planner`, `builder`, `reviewer`, `tester`, `documenter`, `creator`). A persona can only narrow permissions, tools and budgets. |
 | `scout_profile` | `""` | Profile whose client runs gather's lookup steps while the active (architect) profile plans and edits; empty = no scout. |
 | `specialties` | `()` | What this profile's model is good at, e.g. `["coding", "testing_qa"]`; empty = the model card detects them (name heuristics + architecture library + six micro-probes). An explicit list always beats the card. See [Specialist auto-routing](ARCHITECTURE.md#specialist-auto-routing). |
 | `auto_route_specialties` | false | Route each task to the best-matching specialist profile at task boundaries (clean VRAM handoff on one local server); `--auto-delegate` / `--no-auto-delegate` flip it per run (`--auto-route` / `--no-auto-route` are compatibility aliases). Chat-mode routing (`unified_chat_default_mode`) is a separate setting. |
@@ -1619,9 +1623,9 @@ config --reference` prints the annotated template. Key settings:
 | `tool_mode` | `grammar` | `native` sends lookup steps through the model's tool-call channel; `plain` (v0.3.3) sends them as short plain words (`read app.py 1 40`), which suits small models that stumble on JSON; `calibrate` A/B-tests the formats and keeps the one that scores better. Valid values: `grammar`, `native`, `plain`. |
 | `execution_mode` | `auto` | The task engine: `auto` (the default) picks `interleaved` (one agentic read/edit/test conversation) for hosted APIs, local-MoE servers and calibrated large local models whose card chose native tool calls, and `two_phase` (gather then answer) for tiny/small/medium and uncalibrated local models. Pin `interleaved` or `two_phase` to override the choice. `--execution-mode` overrides it per run; the TUI's `/mode` switches it live. |
 | `step_reasoning_first` | true | `true` puts `reasoning` before the action in each lookup step (the model says what it needs, then picks); unset lets the model card decide. `calibrate` measures both orders with the same adopt-only-if-0.1-better rule as `tool_mode`. |
-| `fewshot_steps` | unset | `true` shows three worked steps from your project (grep a symbol, read it, done) once in the first user turn, even under grammar or native tool calls; unset lets the model card decide. About 70 extra prompt tokens on every lookup call (the server caches them after the first, but a prompt-token count such as `eval`'s still includes them on each call). `calibrate` adopts it only if it picks the right action 0.1 more often with no loss of well-formed steps. |
+| `fewshot_steps` | `None` (unset) | `true` shows three worked steps from your project (grep a symbol, read it, done) once in the first user turn, even under grammar or native tool calls; unset lets the model card decide. About 70 extra prompt tokens on every lookup call (the server caches them after the first, but a prompt-token count such as `eval`'s still includes them on each call). `calibrate` adopts it only if it picks the right action 0.1 more often with no loss of well-formed steps. |
 | `edit_plan_brief` | true | The edit brief asks for 1-3 plan lines before the blocks (file, lines or symbol, why) and no other text between or inside blocks. A prompt override (`edit_format.md`, `answer.md`) bypasses it. |
-| `sandbox_mode` | `"read-only"` \| `"workspace-write"` \| `"danger-full-access"` \| `"off"` | `"workspace-write"` | How far the OS sandbox confines `run` and test commands: read-only (project read-only, private temp writable), workspace-write (project and temp writable), danger-full-access (no filesystem confinement), or off (same as `sandbox = false`). Independent of `approval_policy`. Trust-gated (an `EXEC_FIELDS` setting). Safe mode forces `read-only`. |
+| `sandbox_mode` | `"workspace-write"` | Allowed values: `"read-only"`, `"workspace-write"`, `"danger-full-access"`, `"off"`. How far the OS sandbox confines `run` and test commands: read-only (project read-only, private temp writable), workspace-write (project and temp writable), danger-full-access (no filesystem confinement), or off (same as `sandbox = false`). Independent of `approval_policy`. Trust-gated (an `EXEC_FIELDS` setting). Safe mode forces `read-only`. |
 | `sandbox` / `sandbox_network` | true / false | OS sandbox for `run` and test commands; allow network inside it. |
 | `sandbox_writable` / `sandbox_strict` | `[]` / false | Extra writable dirs; refuse to run when no sandbox can be applied. |
 | `atomic_edits` | false (auto for local small tiers) | Staged all-or-nothing multi-file apply: every file is validated and its preimage snapshotted to a durable WAL before the first write; a write failure rolls back the whole batch and a crash mid-commit is recovered on the next run. An explicit `true`/`false` always wins; left unset it turns itself on only for a local endpoint whose tier is tiny/small/medium. |
@@ -1641,7 +1645,7 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `max_tokens_summary` | `220` | Output-token budget for one indexing summary call. |
 | `max_tokens_step` | `700` | One tool call plus a short note; the schema puts the action first so a truncated reply loses only the explanation. |
 | `max_tokens_answer` | `3000` | Output-token budget for the answer phase. |
-| `max_total_model_calls` | `30` | Action-independent global safety bounds that still apply when max_steps = 0 removes the lookup cap: a hard ceiling on total LLM invocations per task, and a ceiling on consecutive gather steps that show no progress (ad... |
+| `max_total_model_calls` | `30` | Action-independent global safety bounds that still apply when `max_steps = 0` removes the lookup cap: a hard ceiling on total LLM invocations per task, paired with `max_no_progress_steps` for consecutive gather steps that show no progress (add no new unread line span to the read ledger and resolve no new symbol). Either ceiling ends gather cleanly with a harness note; `0` = off. |
 | `max_no_progress_steps` | `4` | Consecutive gather steps that add no new code or symbol before gather ends cleanly. |
 | `max_task_completion_tokens` | `60000` | Task-level budget guard (BUG-218): ceilings on ONE task's total completion tokens and wall-clock seconds, gather + answer + repair together. |
 | `max_task_seconds` | `900` | Wall-clock ceiling for one task; 0 disables it. |
@@ -1713,14 +1717,14 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | Setting | Default | Meaning |
 |---|---|---|
 | `max_todo_chars` | `1500` | Cap on the model's own checklist when injected into a prompt. |
-| `dynamic_tool_pruning` | `true` | Dynamic tool schema pruning: keep the core navigation actions always available, but omit an enabled optional/specialized action from the prompt schema once the repository's tool-use stats show it has gone unused for `... |
+| `dynamic_tool_pruning` | `true` | Dynamic tool schema pruning: keep the core navigation actions always available, but omit an enabled optional/specialized action from the prompt schema once the repository's tool-use stats show it has gone unused for `tool_prune_after_tasks` tasks and the current task text has no trigger keyword for it. Disabled actions are already omitted. |
 | `tool_prune_after_tasks` | `10` | Consecutive tasks a tool may go unused before pruning considers it. |
 | `max_completion_rounds` | `0` | Limit on follow-up answer turns when the model defers remaining work; 0 = no limit (stops on NOTHING MORE or when no blocks are produced). |
 | `max_continuation_rounds` | `0` | Limit on continuation turns when a reply is cut off mid-block; 0 = no limit (the continuation char budget is the real bound). |
-| `max_rehydration_rounds` | `2` | Rounds of `NEED path/to/file.py:120-168` exact-span rehydration allowed per answer, repair or verifier generation: the harness fetches ONLY those spans (hash-checked, token-clipped like a `read`), APPENDS them at the... |
+| `max_rehydration_rounds` | `2` | Rounds of `NEED path/to/file.py:120-168` exact-span rehydration allowed per answer, repair or verifier generation: the harness fetches ONLY those spans (hash-checked, token-clipped like a `read`), APPENDS them at the conversation tail so the prompt-prefix cache survives, and re-asks. `0` disables the directive. |
 | `max_read_lines` | `200` | Maximum lines returned by one `read` call. |
 | `read_context_hint` | `true` | Attach the enclosing signature and module imports when a `read` starts mid- file. |
-| `read_skeleton` | `true` | When a `read` targets a class/module larger than the read budget, return a deterministic AST skeleton (signatures + docstrings + [lines X-Y] pointers, bodies folded) instead of the first page of the giant unit; contin... |
+| `read_skeleton` | `true` | When a `read` targets a class/module larger than the read budget, return a deterministic AST skeleton (signatures + docstrings + `[lines X-Y]` pointers, bodies folded) instead of the first page of the giant unit; continuation parts of a split definition auto-merge into one span either way. Set `false` for the old truncated-read behaviour. |
 | `compact_step_schema` | `false` | EXPERIMENTAL: require only `action` and `reasoning` in the gather step schema so grammar-constrained decoding may omit unused fields (~20-40 output tokens per step). |
 | `fold_tail_steps` | `0` | Recent gather steps kept verbatim when older ones are folded into a STATE digest at window pressure; 0 = chosen from the tier. |
 | `max_memory_chars` | `1500` | Cap on project and user memory text included in prompts. |
@@ -1772,7 +1776,7 @@ Every remaining public setting is listed below, grouped by subsystem, with its r
 | `hybrid_routing` | `false` | Run each task in two stages: a strong architect model plans first (root cause, target files, exact signatures, edge cases), then the active editor model implements the blueprint. |
 | `architect_provider` | `""` | The profile whose server/model plans in hybrid Stage 1. |
 | `architect_model` | `""` | The model id the architect runs on. |
-| `auto_route_allow_hosted` | `false` | Allow specialist routing to pick a HOSTED (remote API) profile. |
+| `auto_route_allow_hosted` | `false` | Allow specialist routing to pick a HOSTED (remote API) profile. User-config only: a project `.pedacito.toml` cannot set this to `true` (even after `pedacito trust`). |
 
 </details>
 

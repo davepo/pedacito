@@ -48,8 +48,10 @@ You don't need a separate step for any of these. If the command isn't found
 `pip install -r requirements.txt` installs the same core set without installing
 Pedacito itself. Use it when you only want the dependencies.
 
-Optional features: `pip install -e ".[full]"` adds screenshots (Pillow) and the
-headless browser (playwright). Or pick one: `pip install -e ".[vision]"` or
+Optional features: `pip install -e ".[full]"` installs all six optional extras
+(`vision`, `browser`, `keyring`, `voice`, `router`, `desktop`). If you only want
+screenshots (Pillow) and the headless browser (playwright), install
+`pip install -e ".[browser,vision]"` — or pick one: `pip install -e ".[vision]"` or
 `pip install -e ".[browser]"`. After installing the browser extra, run
 `python -m playwright install chromium`.
 

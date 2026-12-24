@@ -882,9 +882,10 @@ decisions the guards cannot make:
   answers into JSONL frames -- a `permission_request` event carries the
   category, the action and a `request_id`, a `permission_reply` request decides
   it, and **Always Allow** flips the matching setting for the live session only,
-  never persisted to the user's config. Plain one-shot CLI runs have no broker,
-  so a gated tool reports that it is disabled in the config instead of waiting
-  for a person who is not there.
+  never persisted to the user's config. Non-interactive (non-TTY / headless) CLI
+  runs have no broker (an interactive terminal prompts inline via the CLI TTY
+  broker), so a gated tool reports that it is disabled in the config instead of
+  waiting for a person who is not there.
 
 The guards cost no model tokens. The broker costs only the human's time, and it is
 reached only for an action the deterministic checks could not settle.
@@ -2377,14 +2378,14 @@ conversation into one `STATE` digest once it has been idle that long, using
 `idle_compacted` event. Both reuse `fold_middle`, so the byte-identical
 `messages[0:2]` KV prefix is preserved exactly as under window pressure.
 
-## Quick reference: techniques 5, 11, 17 to 51, 57 to 58 to 58
+## Quick reference: techniques 5, 11, 17 to 51, 57 to 58, 59 to 62
 
 | Technique | Section | How to turn it off | Where you see it |
 |---|---|---|---|
 | Prompt/Spec architect | §17 | No flag. Skip per run with no `--refine` | `--refine` on `ask`, `auto`, `new`; **✦ Refine Prompt** in the GUI, `↶ Undo Refine` restores the text |
 | Interface lock + pre-pytest contract/arity gate (`interface_lock`), incl. conftest fixture signatures | §18 | `interface_lock = false` | The `do not break signatures` block in the prompt; `ContractError` messages before any test runs |
 | Static analysis gate (`static_gate`, F821/F822/F823/F402/F404 + E999) | §19 | `static_gate = false` | `static gate` findings in the repair prompt; baseline-diffed, so only new errors count |
-| Green ratchet (`auto_green_ratchet`), hard-link checkpoints | §20 | `auto_green_ratchet = false` | `.pedacito/checkpoints/step_<k>/`; the Activity log says `ROLLED BACK` |
+| Green ratchet (`auto_green_ratchet`), copy-isolated checkpoints | §20 | `auto_green_ratchet = false` | `.pedacito/checkpoints/step_<k>/`; the Activity log says `ROLLED BACK` |
 | Import auto-healing (`auto_heal_imports`) | §5, §19 | `auto_heal_imports = false` | `[AUTO-HEALED: added 'import json' in x.py]` lines before repair rounds; "import auto-heal" in the event log |
 | Repair-trajectory collapse (`collapse_repair_turns`) | §5 | `collapse_repair_turns = false` | `repair_collapse` telemetry events; successful repairs leave a receipt, not the broken drafts |
 | Subagent EvidenceSpan transfer + single-slot prefix fork | §11, §28 | No flag (part of the `task` subagent) | `subagent_evidence` telemetry; promoted source appended under `HELPER RESULT` |
@@ -2400,7 +2401,7 @@ conversation into one `STATE` digest once it has been idle that long, using
 | Local payload acceleration | §29 | `enable_prompt_cache = false`, `enable_prompt_lookup = false` | Automatic on local endpoints only. `cache_prompt` / `prompt_lookup_num_tokens` appear in the request payload (`log_events` shows calls) |
 | Pruned MCP bridge (`mcp_call`) | §30 | `enable_mcp = false` | A gather action, offered only when a tool matches. `pedacito mcp list`. Permission dialog category **MCP Tool** |
 | Warm stdio JSONL-RPC (`pedacito rpc`) | §31 | None. Run `pedacito rpc PROJ` or `pedacito chat --rpc`; `--permission-timeout` paces the broker | One JSON request per line on stdin, pure JSONL on stdout, events tagged `req_id`. Protocol documented in `pedacito/rpc.py` |
-| Resolution-pinned fetch (`resolve_checked`), DNS-rebinding-proof | §32 | None (always on; it is the outbound guard itself) | `web_fetch` / MCP fetch refuse a public name that resolves to any private IP; the socket is pinned to the validated address and every redirect hop is re-resolved |
+| Resolution-pinned fetch (`resolve_checked`), DNS-rebinding-proof | §32 | None (always on; it is the outbound guard itself) | `fetch_url` / `fetch` and MCP fetch refuse a public name that resolves to any private IP; the socket is pinned to the validated address and every redirect hop is re-resolved |
 | Baseline-aware test verdicts (`command_was_failing`) | §33 | `micro_facts = false` (no ledger: every failure stays edit-caused) | Impacted-test verdicts labelled `pre-existing failure (recorded before this run)`; repair is not triggered by them |
 | Wall-clock budget for model discovery | §34 | None in the GUI scan (fixed 20 s cap, half reserved for discovery) | **Models ▾ → Scan** returns the rows gathered so far when the budget is spent instead of blocking |
 | Coverage-seeded follow-up pass | §35 | No flag. Fires only when the requirement tracker holds unaddressed edit clauses | `coverage_followup` event; a "Coverage follow-up" receipt appended to the incremental-edit reply (one bounded pass, ≤3 seeds) |

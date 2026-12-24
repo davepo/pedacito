@@ -10,7 +10,7 @@ For day-to-day use, see [USAGE.md](USAGE.md). For security boundaries, see
 [SECURITY.md](SECURITY.md). For settings, see [CONFIG.md](CONFIG.md). For skills, MCP servers and hooks, see
 [SKILLS_AND_TOOLS.md](SKILLS_AND_TOOLS.md); to contribute, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-**Docs ownership.** `docs/` (INSTALLATION, ARCHITECTURE, USAGE, CONFIG, SKILLS_AND_TOOLS, SECURITY and CONTRIBUTING) is the canonical reference for settings, commands and guarantees. The three root guides, [QUICKSTART.md](../QUICKSTART.md), [MODEL_GUIDE.md](../MODEL_GUIDE.md) and [TECHNIQUES.md](../TECHNIQUES.md), remain the canonical task-oriented guides: first runs, model pairing and tuning, and small-model techniques. This README is the index, and [CHANGELOG.md](../CHANGELOG.md) is the history. New reference prose goes to `docs/`, new walkthroughs go to the root guides, and each set links to the other instead of copying text.
+**Docs ownership.** `docs/` (INSTALLATION, ARCHITECTURE, USAGE, CONFIG, SKILLS_AND_TOOLS, SECURITY and CONTRIBUTING) is the canonical reference for settings, commands and guarantees. The three root guides, [QUICKSTART.md](../QUICKSTART.md), [MODEL_GUIDE.md](../MODEL_GUIDE.md) and [TECHNIQUES.md](../TECHNIQUES.md), remain the canonical task-oriented guides: first runs, model pairing and tuning, and small-model techniques. The README is the index, and [CHANGELOG.md](../CHANGELOG.md) is the history. New reference prose goes to `docs/`, new walkthroughs go to the root guides, and each set links to the other instead of copying text.
 
 ## Engine overview
 
@@ -143,7 +143,7 @@ servers as **one pool with explicit lifecycle controls**. The code is in `pedaci
 | **Discovery** | `configured_local_servers` lists the local endpoints in your config. `list_server_states` probes each one with a 1.5-second timeout and reports whether it is online and which models are resident. |
 | **Memory view** | `get_hardware_memory` reads system RAM from `/proc/meminfo` and VRAM from the DRM sysfs counters for every card that exposes them (AMD amdgpu, Intel xe, and other drivers). Its shape is unchanged. `profiler.snapshot()` layers NVIDIA (`nvidia-smi`), macOS (`sysctl` + `vm_stat`) and Windows (`GlobalMemoryStatusEx`) readers on top, with a source per number. |
 | **Load and unload** | Each runtime's native API is used: Lemonade `/v1/load` and `/v1/unload`, llama.cpp `/models/load` and `/models/unload`, and the generic endpoints used by tiered MoE servers. Ollama is unloaded with `keep_alive: 0`. For a single-model daemon, `load_cmd` and `unload_cmd` can run your own command instead. |
-| **Pin / unpin** | Lemonade only: `pin_server_model` calls `POST /internal/pin` with `{"model_name": "...", "pinned": true|false}` so LRU eviction skips a loaded model. `/api/v1/internal/pin` is the fallback spelling; other runtimes treat pinning as a no-op. |
+| **Pin / unpin** | Lemonade only: `pin_server_model` calls `POST /internal/pin` with `{"model_name": "...", "pinned": true\|false}` so LRU eviction skips a loaded model. `/api/v1/internal/pin` is the fallback spelling; other runtimes treat pinning as a no-op. |
 | **Auto-evict** | Before a run starts on one local server, the resident models on the *other* local servers are unloaded. Then the memory is polled briefly, so the target's weights can claim it. Controlled by `auto_evict_servers` (default on). The GUI has a toggle. |
 | **Best effort** | A sleeping server is a normal state, never an exception. Hosted APIs are never touched. |
 
@@ -537,7 +537,7 @@ the live traceback is in front of the model before it writes the patch.
 
 It is on by default (`enable_run_test_in_gather = true`). Set it to `false` to make
 every run ask first in the **Permission requested** dialog under **Test Execution**.
-A plain CLI run has no dialog, so there the tool reports that it is disabled.
+Non-interactive (non-TTY / headless) CLI runs have no broker, so there the tool reports that it is disabled (an interactive terminal prompts inline via the CLI TTY broker).
 
 ### Offline API oracle
 
@@ -698,10 +698,13 @@ pruned before they are walked, and nested `.gitignore` files are honoured.
 
 ```
 --- FILE: src/app.py
+<<<<<<< SEARCH
     def is_leech(self, lapses):
         return lapses >= 8
+=======
     def is_leech(self, lapses):
         return lapses >= self.leech_threshold
+>>>>>>> REPLACE
 ```
 
 A block matches the file exactly (ignoring trailing whitespace) or it fails
@@ -718,9 +721,11 @@ it, and write only the new body:
 
 ```
 --- FILE: src/app.py
+<<<<<<< SYMBOL src/app.py :: Report.summarise
     @staticmethod
     def summarise(rows):
         return sum(rows)
+>>>>>>> END_SYMBOL
 ```
 
 The span comes from the file's own AST (`ast` for Python, tree-sitter for
@@ -1086,7 +1091,7 @@ backups and event files and trims `log.txt`.
   (loopback, `.local`, RFC 1918, RFC 6598 CGNAT / Tailscale, link-local, IPv6
   ULA, local provider labels). `config`, `llm`, `modelcard`, `servers`,
   `model_catalog` and `cli` all delegate to it.
-- **`pedacito/tools.py` scratch spill** — oversized observations from the
+- **`pedacito/tools/` scratch spill** — oversized observations from the
   observation-producing actions are written to `.pedacito/scratch/*.log`. The
   model reads and greps them through `read` and `grep`, and cannot write them.
 - **Tool format `tool_mode = "plain"`** — a plain-word gather format next to the
@@ -1489,11 +1494,11 @@ list`, `status` and `index` report and index the roots.
 
 ### Personas and workflow DAGs
 
-**Personas** (`pedacito/personas.py`) are Markdown files: `.pedacito/agents/<name>.md` for
+**Personas** (`pedacito/personas/`) are Markdown files: `.pedacito/agents/<name>.md` for
 the project, or `agents/<name>.md` under the user config folder. An optional frontmatter
 block sets fields such as `allowed_tools`, `denied_tools`, `read_only`, `permission_mode`
-and `max_cost_usd`, and the body is the system prompt. Five personas are bundled:
-`planner`, `builder`, `reviewer`, `tester` and `documenter`. A project or user file with
+and `max_cost_usd`, and the body is the system prompt. Six personas are bundled:
+`planner`, `builder`, `reviewer`, `tester`, `documenter` and `creator`. A project or user file with
 the same name overrides the bundled one. Personas only narrow: a permission request
 under a stricter workspace stays strict, `read_only` forces plan mode, and tool lists
 cannot re-enable a disabled tool.

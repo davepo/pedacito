@@ -75,10 +75,12 @@ para la configuración por defecto. `pip install -r requirements.txt` instala el
 mismo conjunto núcleo sin instalar Pedacito.
 
 `-e` significa "editable": un `git pull` posterior surte efecto sin reinstalar.
-Extras opcionales: `pip install -e ".[full]"` agrega capturas de pantalla y el navegador
-headless, o elige uno con `pip install -e ".[vision]"` (capturas de pantalla) o
-`pip install -e ".[browser]"` para el navegador headless (luego ejecuta
-`python -m playwright install chromium`). Después de instalar, `pedacito deps`
+Extras opcionales: `pip install -e ".[full]"` instala los seis extras opcionales
+(`vision`, `browser`, `keyring`, `voice`, `router`, `desktop`). Si solo quieres
+capturas de pantalla y verificación en navegador headless, instala
+`pip install -e ".[browser,vision]"` (o elige uno: `pip install -e ".[vision]"` para
+capturas de pantalla o `pip install -e ".[browser]"` para el navegador headless, y
+luego ejecuta `python -m playwright install chromium`). Después de instalar, `pedacito deps`
 muestra qué extras están instalados y su comando de instalación exacto, y
 `pedacito deps install browser --yes` instala uno sin reinstalar Pedacito.
 
@@ -260,11 +262,11 @@ configure un modelo.
 ### A10. Compara modelos con los benchmarks
 
 Haz clic en **▦ Benchmarks** en la barra superior. Elige un perfil y, opcionalmente, una carpeta
-para la salida, luego haz clic en **Run Benchmark**. Cada ejecución construye uno de seis proyectos pequeños
+para la salida, luego haz clic en **Run Benchmark**. Cada ejecución construye uno de ocho proyectos pequeños
 con el ciclo normal de Pedacito y luego lo califica con una rúbrica oculta de evaluación. El informe completo es
 `BENCHMARK_REPORT.md` en la carpeta del nuevo proyecto. Una
 ejecución puede tardar varios minutos. [MODEL_GUIDE.es.md](MODEL_GUIDE.es.md#compara-modelos-con-los-benchmarks-de-diagnóstico)
-describe los seis proyectos y cómo leer los resultados. El benchmark del pelícano
+describe los ocho proyectos y cómo leer los resultados. El benchmark del pelícano
 también dibuja el SVG que produjo el modelo, en línea dentro de la tarjeta de puntuación.
 
 ### A11. Deshaz una escritura
@@ -289,8 +291,10 @@ muestra qué quiere, por qué y el objetivo exacto.
   locales del proyecto.
 
 Si no respondes, la solicitud se deniega cuando el diálogo expira o presionas
-Stop. Una denegación nunca hace fallar la ejecución. La CLI no tiene diálogo, así que allí una herramienta
-restringida informa que está deshabilitada en la configuración.
+Stop. Una denegación nunca hace fallar la ejecución. Las ejecuciones CLI no interactivas
+(sin TTY / sin interfaz) no tienen intermediario, así que allí una herramienta
+restringida informa que está deshabilitada en la configuración (una terminal interactiva
+pregunta en línea mediante el intermediario TTY de la CLI).
 
 ### A13. Activa el acceso web (opcional)
 
@@ -337,8 +341,9 @@ la IP verificada para que una segunda respuesta DNS no pueda cambiarla a mitad d
   mismos números como una cinta de una línea después de cada tarea; `show_telemetry = false`
   la oculta.
 - **Temas:** abre el Theme Manager con el botón de paleta de la barra superior. Ofrece
-  nueve esquemas integrados (`slate`, `light`, `daylight`, `nord`, `midnight`,
-  `jazz_solo`, `trapper_keeper`, `memphis_arcade`, `windbreaker`) y cualquier tema
+  once esquemas integrados (`slate`, `light`, `daylight`, `nord`, `midnight`,
+  `jazz_solo`, `trapper_keeper`, `memphis_arcade`, `windbreaker`,
+  `high_contrast_dark`, `high_contrast_light`) y cualquier tema
   personalizado que guardes: el mismo conjunto que ofrece `/theme` en la TUI. La elección se guarda
   en `themes.json` junto a tu configuración.
 - **Adjunta** un archivo de texto, o arrástralo al cuadro del chat, para usarlo como tarea, como
@@ -837,9 +842,10 @@ checkpoint de viaje en el tiempo (`.pedacito/checkpoints/`). Inspecciona el árb
 solo archivo o todo el espacio de trabajo, y crea una rama de una nueva ejecución desde cualquier nodo:
 
 ```bash
-pedacito undo ~/code/anki                    # state immediately before the last run
-pedacito checkpoints ~/code/anki             # ids, parents, modes, changed files
-pedacito checkout cp_0003_a1b2c3 ~/code/anki # restore the whole workspace
+pedacito undo ~/code/anki                    # estado inmediatamente anterior a la última ejecución
+pedacito checkpoints ~/code/anki             # ids, padres, modos, archivos modificados
+pedacito tree ~/code/anki                    # árbol de sesiones con ramas (SessionStore)
+pedacito checkout cp_0003_a1b2c3 ~/code/anki # restaura todo el espacio de trabajo
 pedacito checkout cp_0003 ~/code/anki --file app.py
 ```
 
@@ -853,8 +859,9 @@ pedacito history ~/code/anki --limit 10
 
 El botón **Checkpoints / Undo** del encabezado de la GUI previsualiza el diff unificado de cada
 checkpoint y ofrece **Restore Entire Workspace**, **Restore Selected File**
-y **Branch Prompt From Here**. La TUI expone `/checkpoints`, `/undo` y
-`/checkout ID`.
+y **Branch Prompt From Here**. La TUI expone `/checkpoints`, `/undo`,
+`/checkout ID` y los comandos de ramificación de sesiones `/tree`, `/fork`,
+`/clone` y `/rewind`.
 
 La pestaña **Run** de la GUI previsualiza en vivo un `index.html` estático y ejecuta los
 puntos de entrada detectados (`python main.py`, `pytest -q`, ...) o un comando personalizado. Un fallo
@@ -985,14 +992,14 @@ Los avisos de permiso aparecen en la barra del prompt (`y` una vez, `s` para la 
 
 ### B11. Benchmarks
 
-La suite de benchmarks de seis proyectos se ejecuta desde la GUI (el botón **▦ Benchmarks** en
+La suite de benchmarks de ocho proyectos se ejecuta desde la GUI (el botón **▦ Benchmarks** en
 la Parte A10) o desde la CLI:
 
 ```bash
-pedacito bench --list                                  # ids, checks, deliverables
-pedacito bench --recent                                # past runs, no model needed
-pedacito bench rpn_expression_calc                     # one benchmark
-pedacito bench all --json --strict                     # all six, CI-friendly
+pedacito bench --list                                  # ids, checks, entregables
+pedacito bench --recent                                # ejecuciones previas, sin modelo
+pedacito bench rpn_expression_calc                     # un benchmark
+pedacito bench all --json --strict                     # los ocho, apto para CI
 pedacito bench rpn_expression_calc --dir ~/benchmarks  # choose the output root
 pedacito bench submit --from-run benchmarks/run.json --out submission.json
 pedacito bench submit --import-harness aider .aider.results.json --table
@@ -1259,7 +1266,7 @@ pdc evolve frontier             # ver la frontera de Pareto precisión-vs-contex
 
 ## Recorrido de v0.8.0
 
-Cada apartado es un recorrido breve por una función de v0.8.0. La referencia completa está en [docs/](docs/).
+Cada apartado es un recorrido breve por una función de v0.8.0. La referencia completa está en [docs/es/](docs/es/).
 
 ### Rastrear una ejecución
 
@@ -1417,7 +1424,8 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito chat PROJ` | Sesión interactiva; el índice se mantiene caliente |
 | `pedacito tui PROJ` | TUI en pantalla dividida: transcripción + barra lateral de actividad/plan + Context Meter, consumo de tokens y telemetría de tok/s. `/help` lista los comandos slash; `--headless` es programable |
 | `pedacito rpc [PROJ]` | JSONL-RPC por stdin/stdout para editores y agentes; el índice se mantiene caliente |
-| `pedacito agents [list\|attach\|steer\|cancel\|diff] [SESSION_ID] [--message TEXT] [--json]` | Supervisa sesiones vivas del daemon/segundo plano (listar, adjuntar, dirigir, cancelar, diff); `pedacito sessions` es el alias de listado |
+| `pedacito agents [list\|attach\|steer\|cancel\|diff] [SESSION_ID] [--message TEXT] [--json]` | Supervisa sesiones vivas del daemon/segundo plano (listar, adjuntar, dirigir, cancelar, diff y controles de sesión) |
+| `pedacito sessions [list\|search\|rename\|pin\|unpin\|archive\|unarchive\|gc\|prune-worktrees\|worktree] [DESTINO] [VALOR] [--json]` | Gestiona el historial de SessionStore (buscar, renombrar, fijar, archivar, `gc` de retención, fusión de worktrees); `pedacito sessions` sin acción lista las sesiones vivas del daemon/segundo plano |
 | `pedacito cutover [status\|preview\|save\|confirm\|cancel\|edit\|disable\|resume] [--policy SOURCE] [--expected-revision N] [--yes] [--json]` | Controles solo del propietario de la cadena de traspaso de sesión WP-9621 con compare-and-swap de revisión esperada; `status`/preview nunca llaman al modelo, y sin cadena activada se preserva el despacho legado |
 | `pedacito schedule list\|add\|remove\|run-once\|start [--json]` | Tareas cron locales. `add --id NAME --cron '0 3 * * *' --project . -t '...'`; cada ejecución va aislada en worktree, protegida por sandbox D14 y acotada por presupuesto |
 | `pedacito watch [PROJECT] --glob '*.py' -t "..." [--debounce-ms 1500] [--once] [--json]` | Tareas disparadas por archivos con antirrebote: ejecuta la tarea cuando cambia un archivo vigilado (omite `.git/`, `.pedacito/`, `node_modules/`, `.venv/`, archivos sensibles y symlinks) |
@@ -1430,6 +1438,7 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito debug-report [PROJ]` | Escribe un informe de depuración estandarizado y redactado para compartir a mano (`--run ID`, `--out FILE`, `--no-model`, `--json`); no se sube nada. La GUI lo muestra en Proyecto ▾ → Informe de depuración… |
 | `pedacito usage [PROYECTO] [--scope session\|tree\|project\|campaign\|day] [--breakdown NAME ...] [--json] [--csv]` | Evidencia de uso/coste de solo lectura sobre el ledger de facturación durable: alcances de sesión/árbol/proyecto/campaña/día, agregaciones por modelo/proveedor/rol, JSON redactado o CSV a prueba de inyección. Nunca llama al modelo |
 | `pedacito tools PROJ [--task "..."] [--allow-tool NAME]` | Muestra qué herramientas se ofrecen al modelo para una tarea, el motivo de cada una (activa o no) y su permiso; `--allow-tool` restaura una herramienta podada solo para esa tarea |
+| `pedacito evidence impact\|failure\|completion\|recipes` | Evidencia citada y acotada sobre `pedacito/evidence-v1`: impacto de cambios, extracción de fallos, comprobaciones de finalización y recetas de evidencia de solo lectura seleccionables (sin conexión, `--json`) |
 | `pedacito plan [--check \| --clear \| --purge] [PLAN.md] PROJ` | Valida una lista de tareas contra el índice (`--check --impact`), o archiva y limpia el `PLAN.md` activo (`--clear`) |
 | `pedacito prompt --explain --last PROJ` | Muestra el presupuesto y la procedencia del prompt de la última ejecución (orden de secciones, conteos de tokens, método de conteo, hashes, disposiciones). `--compare RUN_ID` compara solo ids/hashes/conteos; nunca el texto del prompt |
 | `pedacito restore PROJ` | Deshace la última escritura |
@@ -1438,11 +1447,13 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito codemod list` / `[preview] RECIPE` / `apply RECIPE` | Lista, previsualiza o aplica una receta determinista (imports, print→logger, constante, anotación, parámetro, try/context, mover símbolo/archivo, obsoleto, re-exportación). `--file`, `--symbol` y `--option KEY=VALUE` repetible; preview por defecto (sin escrituras); `apply` requiere `allow_write` y una única transacción atómica con instantáneas |
 | `pedacito recipe list\|show\|run NAME` | Lista, muestra o ejecuta una receta de prompt parametrizada. Incluidas `review-pr`, `add-tests`, `fix-lint`, `explain-arch`; recetas del proyecto en `.pedacito/recipes/*.toml`. `--var K=V` rellena marcadores, `--dry-run` imprime el prompt sin conexión, `--json` es legible por máquina |
 | `pedacito eval` | Puntúa el arnés sobre repositorios de prueba. Usa `--baseline` como compuerta |
-| `pedacito bench [BENCHMARK\|all]` | Ejecuta los seis benchmarks de diagnóstico y la rúbrica de evaluación. `--list`/`--recent` son gratis; `--json`/`--strict` para CI |
+| `pedacito bench [BENCHMARK\|all]` | Ejecuta los ocho benchmarks de diagnóstico y la rúbrica de evaluación. `--list`/`--recent` son gratis; `--json`/`--strict` para CI |
 | `pedacito dataset [FUENTES...] --out DIR` | Filtra, deduplica, redacta secretos y divide trayectorias verificadas en conjuntos JSONL ChatML, ShareGPT o tool-call |
 | `pedacito train MODELO --backend B --dataset-dir DIR --output DIR --license ID` | Planifica o ejecuta ajuste fino QLoRA opcional (Unsloth, MLX-LM, LLaMA-Factory, Axolotl) con chequeo de VRAM/licencia y promoción por evaluación |
 | `pedacito distill --teacher-profile PERFIL --task TEXTO [--root DIR] [--max-cost USD]` | Ejecuta destilación de maestro hospedado con límite de costo verificada por compuertas determinísticas en trayectorias locales |
 | `pedacito evolve run [--track retrieval\|harness] [--iterations N] [--population N] [--min-delta F] [--dry-run] [--json]` | Evolución automatizada del arnés: archiva cada candidato en `.pedacito/evolve/<run_id>/` y promueve solo si supera `min_delta`; `status`/`frontier`/`inspect ID`/`promote ID [--apply]` gestionan la ejecución. Sin conexión; archivos de seguridad bloqueados |
+| `pedacito redteam [--mode deterministic\|live] [--out FILE] [--json]` | Ejecuta el corpus determinista de inyección de prompts contra las defensas de Pedacito (sin conexión, puntúa 1.0 en CI); `--mode live` lo ejecuta contra un modelo configurado |
+| `pedacito artifacts audit [PROJECT] [--json]` | Escanea el estado de `.pedacito/` en busca de secretos sin redactar y nombres de archivo sensibles; salida 0 limpio, 1 hallazgos |
 | `pedacito memory PROJ` | Lista, agrega u olvida hechos recordados; `--consolidate` compacta el historial de sesiones en una entrega |
 | `pedacito skills [list\|show\|add\|draft\|rm] [PROJ]` | Explora y administra la biblioteca de skills (19 integradas + personalizadas); `--global` apunta a la biblioteca del usuario |
 | `pedacito tests PROJ --files F` | Comando de pruebas detectado, y las pruebas que una edición en F puede romper |
@@ -1452,7 +1463,7 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito diag [PROJ]` | Alias corto de `diagnose` |
 | `pedacito parsers prefetch [--languages ...]` | Precarga las gramáticas de tree-sitter para que la herramienta funcione sin conexión o aislada; informa ok o failed por lenguaje |
 | `pedacito acp [PROJ]` | Protocolo Agent Client Protocol (JSON-RPC 2.0) por stdin/stdout para editores y hosts de agentes; texto, recursos `@file`, imágenes, actualizaciones en streaming y avisos de permiso |
-| `pedacito daemon [start\|stop\|status\|sessions]` | Daemon de sesiones headless solo en loopback con un índice compartido caliente; `status` funciona sin conexión y sale con 0 cuando no hay daemon |
+| `pedacito daemon [start\|stop\|restart\|status\|sessions]` | Daemon de sesiones headless solo en loopback con un índice compartido caliente; `status` funciona sin conexión y sale con 0 cuando no hay daemon |
 | `pedacito instance [status\|list\|inspect\|create\|restart\|cleanup] [NOMBRE]` | Muestra la identidad activa de ejecución y gestiona instancias aisladas del SO (`--temporary`, `--yes`, `--json`); `--isolated` y `--protect-config` fijan el modo de aislamiento de la ejecución |
 | `pedacito commit [--all] [-m MSG] [-y]` | Escanea el diff preparado en busca de secretos y luego crea un commit local. Nunca hace push; `--no-model` redacta sin conexión y `--allow-secrets` es la excepción explícita |
 | `pedacito pr [--base main] [--draft] [--dry-run] [-y]` | Redacta título y cuerpo del PR a partir del diff y los commits de la rama, y luego lo abre con `gh`. Nunca hace push de la rama |
@@ -1464,12 +1475,12 @@ PEDACITO_LANG=ja pedacito gui ~/code/anki
 | `pedacito reset PROJ [--reindex]` | Borra el estado de ejecución de `.pedacito/`. El código y la configuración permanecen |
 | `pedacito trust PROJ` | Aprueba el `.pedacito.toml` de un proyecto para que se apliquen sus ajustes de ejecución y sus interruptores de capacidades |
 | `pedacito trust --package NAME_OR_PATH` | Fija un manifiesto de paquete revisado y sus recursos |
-| `pedacito pkg install|uninstall|list|audit|reload` | Administra paquetes locales/Git, el archivo de bloqueo SHA-256 y las auditorías de capacidades |
+| `pedacito pkg install\|uninstall\|list\|audit\|reload` | Administra paquetes locales/Git, el archivo de bloqueo SHA-256 y las auditorías de capacidades |
 | `pedacito worktree create\|list\|remove NAME` | Administra git worktrees aislados |
 | `pedacito workflow list\|validate\|run\|resume\|status [TARGET] [--personas] [--json]` | DAG de flujos de agentes reanudables desde `.pedacito/workflows/` (TOML o un subconjunto YAML de la stdlib), compuestos con personas de `.pedacito/agents/*.md`, ayudantes paralelos acotados y traspasos por blackboard; el estado se redacta por nodo y un solo presupuesto cubre la ejecución |
-| `pedacito campaign plan\|approve\|run\|resume\|status\|list\|report\|self-check [GOAL\|CAMPAIGN_ID]` | Campañas plan-first de múltiples paquetes de trabajo: el DAG del plan y los diarios viven en `.pedacito/campaigns/`, `approve` habilita `run`/`resume`, y `--channels NAME` retransmite alertas de compuerta, fallo, presupuesto y cierre. `--allow-unsafe-self-edit` se requiere para autoedición editable en sitio |
+| `pedacito campaign plan\|approve\|run\|resume\|gate\|pause\|takeover\|restore\|rescue\|status\|list\|report\|self-check [GOAL\|CAMPAIGN_ID]` | Campañas plan-first de múltiples paquetes de trabajo: el DAG del plan y los diarios viven en `.pedacito/campaigns/`, `approve` habilita `run`/`resume`, y `--channels NAME` retransmite alertas de compuerta, fallo, presupuesto y cierre. `--allow-unsafe-self-edit` se requiere para autoedición editable en sitio |
 | `pedacito workspace init\|list\|status\|index [--root DIR] [--json]` | Descubre un espacio de trabajo multirepo/monorepo (miembros internos desde `pyproject.toml`, `package.json`, `Cargo.toml`, `go.work`, más raíces externas confiables desde `.pedacito/workspace.toml`), indexa cada raíz y resuelve importaciones/símbolos entre repositorios vía claves `alias::rel` |
-| `pedacito ask --persona NAME` / `pedacito chat --persona NAME` | Aplica una persona declarativa (incluidas `planner`, `builder`, `reviewer`, `tester`, `documenter`, o la tuya). Solo puede reducir permisos, herramientas y presupuestos |
+| `pedacito ask --persona NAME` / `pedacito chat --persona NAME` | Aplica una persona declarativa (incluidas `planner`, `builder`, `reviewer`, `tester`, `documenter`, `creator`, o la tuya). Solo puede reducir permisos, herramientas y presupuestos |
 | `pedacito serve --root PROJ --name web -- npm run dev` | Inicia un servidor en segundo plano con nombre para el proyecto |
 | `pedacito serve --host 0.0.0.0 --allow-remote --tls-self-signed` | Sirve el espacio de trabajo remoto seguro + PWA móvil (vinculación de dispositivos, TLS, revisión de solo lectura) |
 | `pedacito connect usuario@host:/proyecto [--port N] [--dry-run]` | Abre un túnel SSH solo con argv hacia un espacio de trabajo remoto |
@@ -1486,7 +1497,7 @@ Opciones disponibles en la mayoría de los comandos: `--exclude 'pattern'`, `--i
 
 Por proyecto, bajo `<project>/.pedacito/`:
 
-- `index.json`: el mapa.
+- `index.db`: el mapa SQLite FTS5 (el `index.json` heredado se actualiza automáticamente).
 - `summaries.json`: la caché de resúmenes.
 - `backups/<stamp>/`: instantáneas previas a la escritura.
 - `sessions/<stamp>.md`: qué se pidió, qué se buscó y qué se cambió. Abre esto cuando

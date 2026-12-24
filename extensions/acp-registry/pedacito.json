@@ -3,7 +3,7 @@
   "name": "Pedacito",
   "description": "Offline-first Python coding agent with a thin ACP stdio adapter.",
   "version": "0.6.0",
-  "repository": "https://github.com/pedacito/pedacito",
+  "repository": "https://github.com/davepo/pedacito",
   "license": "AGPL-3.0-only",
   "authors": [
     "Pedacito contributors"

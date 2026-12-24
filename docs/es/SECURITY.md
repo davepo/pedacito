@@ -31,7 +31,7 @@ superior.
 
 | Pilar | Pregunta que responde | Código principal | Por defecto |
 |---|---|---|---|
-| 1. Aislamiento de credenciales y escaneo previo | ¿Puede un secreto salir de la máquina? | `pedacito/security.py`, `pedacito/safety.py`, `pedacito/llm.py` | Activado (`warn`) |
+| 1. Aislamiento de credenciales y escaneo previo | ¿Puede un secreto salir de la máquina? | `pedacito/security.py`, `pedacito/safety.py`, `pedacito/llm/` | Activado (`warn`) |
 | 2. Sandbox estricto del espacio de trabajo | ¿Puede una ruta escapar del proyecto? | `security.resolve_safe_path`, `pedacito/index.py`, manejadores de herramientas | Siempre activado |
 | 3. Ejecución con mínimos privilegios | ¿Qué puede hacer un comando si se ejecuta? | `pedacito/sandbox.py`, `pedacito/proc.py`, `safety.child_env` | Sandbox activado, shell desactivado |
 | 4. Registro de auditoría y viaje en el tiempo | ¿Se puede ver y revertir cada cambio? | `pedacito/checkpoints.py` | Activado en cada ejecución |
@@ -163,8 +163,9 @@ si debería estar en el repositorio.
 - Mantén `security_outbound_mode = "warn"` o `"redact"` para cualquier perfil alojado.
 - Ejecuta `pedacito config --check` o `/security` y lee los hallazgos antes de la
   primera ejecución alojada en un repositorio nuevo.
-- Agrega `.env` y los archivos de claves a `.gitignore`, o deja que Pedacito los agregue con
-  `manage_gitignore`.
+- Agrega `.env` y los archivos de claves a `.gitignore` (ten en cuenta que `workspace.py`
+  registra `.pedacito/` en `.git/info/exclude` local mediante `manage_gitignore`, y solo
+  recurre a `.gitignore` en carpetas sin git o cuando se solicita explícitamente).
 - Si alguna vez se envió una clave a un proveedor alojado, rótala. La redacción protege las peticiones
   futuras, no las ya enviadas.
 
@@ -189,8 +190,8 @@ Cada ruta de herramienta pasa por `security.resolve_safe_path(root, target)`:
 5. La ruta resuelta debe cumplir `is_relative_to(resolved_root)`. De lo contrario, la
    llamada lanza `SecurityError`.
 
-Los llamadores incluyen las herramientas de lectura, edición, escritura y renombrado (`pedacito/tools.py`,
-`pedacito/edits.py`, `pedacito/loop/`, `pedacito/workspace.py`), la superficie de codemods
+Los llamadores incluyen las herramientas de lectura, edición, escritura y renombrado (`pedacito/tools/`,
+`pedacito/edits/`, `pedacito/loop/`, `pedacito/workspace.py`), la superficie de codemods
 deterministas (`pedacito/codemod.py`, que también aplica la misma contención a cada archivo
 que una receta añadiría o actualizaría), el comprobador de planes
 (`pedacito/plan.py`, que resuelve la ruta del plan y cada mención de archivo antes de que se ejecute
@@ -231,8 +232,10 @@ directorio, el listado de archivos o el grep— y nunca añaden la carpeta exter
   resuelto, de modo que otros archivos bajo esa carpeta no vuelven a preguntar; "Permitir siempre"
   guarda el directorio resuelto en tu almacén de estado de usuario (`external_read_roots.json`), por
   proyecto —nunca en la configuración del proyecto. Las raíces demasiado amplias (`/`, una raíz de
-  unidad, una raíz de recurso compartido UNC o tu directorio personal) se rechazan. En una ejecución
-  CLI no hay corredor, así que una lectura externa no cubierta falla de forma cerrada.
+  unidad, una raíz de recurso compartido UNC o tu directorio personal) se rechazan. Las ejecuciones
+  CLI no interactivas (sin TTY / sin interfaz) no tienen corredor (una terminal interactiva pregunta
+  en línea mediante el intermediario TTY de la CLI), así que una lectura externa no cubierta falla de
+  forma cerrada.
 
 Incluso dentro de una raíz aprobada las protecciones habituales siguen activas:
 `security.is_sensitive_path` sigue bloqueando `.env`, claves y archivos de credenciales (mantienen su
@@ -302,9 +305,11 @@ ni siquiera bajo `auto-safe` o `auto-classified`):
 
 ### La configuración del proyecto no es confiable por defecto
 
-`pedacito import {claude,opencode,pi,cursor}` es una operación local y sin conexión.
-Por defecto solo muestra una vista previa; para escribir se requiere `--apply`, y
-los destinos existentes requieren además la opción `--overwrite`. Las rutas se
+`pedacito import {claude,opencode,pi,cursor,mcp}` es una operación local y sin conexión.
+Por defecto solo muestra una vista previa; para escribir se requiere `--apply`, los
+destinos existentes requieren además la opción `--overwrite`, y los archivos de
+instrucciones importados que activan la comprobación de instrucciones sospechosas se
+rechazan salvo que pases explícitamente `--allow-suspicious-instructions`. Las rutas se
 resuelven dentro del proyecto y se rechazan los destinos sensibles y los enlaces
 que escapan. La importación nunca ejecuta comandos ni hooks de origen. Las
 definiciones de hooks de Claude solo se copian como una propuesta comentada y
@@ -341,6 +346,10 @@ solo. Estos ajustes se ignoran en un archivo de proyecto hasta que lo leas y eje
   proyecto de forma incondicional, incluso tras `pedacito trust`, y solo se respetan desde tu
   `config.toml` de usuario o `--config`. `workspace_roots` y `workspace_manifest` siguen protegidos
   por `EXEC_FIELDS`.
+- Enrutado automático a perfiles alojados (`auto_route_allow_hosted = true`): **solo
+  configuración de usuario** — un `.pedacito.toml` de proyecto no puede habilitar
+  `auto_route_allow_hosted = true` ni siquiera tras `pedacito trust`; se elimina
+  salvo que se defina en tu `config.toml` de usuario o en `--config`.
 
 Editar un archivo en el que confías revoca la aprobación. Los ajustes inofensivos del mismo
 archivo siguen aplicándose, y estos campos se siguen respetando desde tu configuración de usuario, desde
@@ -700,8 +709,10 @@ el aviso (TUI) o el evento JSON (RPC) muestra la categoría, el objetivo exacto 
 | **Deny & Redirect** | Rechaza la solicitud. Se le indica al modelo que continúe solo con los archivos locales del proyecto. |
 
 Una solicitud que no respondes, porque el diálogo expira o presionas Stop, se
-deniega. La CLI no tiene diálogo, así que una herramienta restringida informa que está deshabilitada en la
-configuración en lugar de esperar a una persona que no está.
+deniega. Las ejecuciones CLI no interactivas (sin TTY / sin interfaz) no tienen
+intermediario (una terminal interactiva pregunta en línea mediante el intermediario
+TTY de la CLI), así que una herramienta restringida informa que está deshabilitada
+en la configuración en lugar de esperar a una persona que no está.
 
 El acceso web está desactivado por defecto (`enable_web = false`). Con él desactivado, `fetch_url` y
 `web_search` se ofrecen solo cuando una tarea nombra una URL o términos web, y cada llamada pregunta
@@ -779,8 +790,8 @@ recolección y no cambia ningún prefijo del prompt.
 `pdc` es un alias corto de `pedacito`, y ambos aceptan los mismos comandos.
 
 ```bash
-pedacito checkpoints PROJ                 # the tree: ids, parents, modes, timestamps
-pedacito checkpoints PROJ --json          # the same tree for scripts
+pedacito checkpoints PROJ                 # el árbol: ids, padres, modos, marcas de tiempo
+pedacito checkpoints PROJ --json          # el mismo árbol para scripts
 ```
 
 El botón **Checkpoints / Undo** de la GUI muestra la línea de tiempo con un diff unificado para cada
@@ -794,13 +805,13 @@ cambió una ejecución autónoma antes de aceptarla.
 ### Revertir
 
 ```bash
-pedacito undo PROJ                        # state immediately before the last run
-pedacito checkout cp_0003_a1b2c3 PROJ     # restore the whole workspace to a checkpoint
-pedacito checkout cp_0003 PROJ --file app.py   # restore one file only
-pedacito restore PROJ                     # restore the newest backup snapshot
-pedacito restore PROJ --snapshot NAME     # restore a specific snapshot
-pedacito restore PROJ --list              # file-level backups from before checkpoints existed
-pedacito restore PROJ --dry-run           # preview a restore without writing
+pedacito undo PROJ                        # estado inmediatamente anterior a la última ejecución
+pedacito checkout cp_0003_a1b2c3 PROJ     # restaura todo el espacio de trabajo a un checkpoint
+pedacito checkout cp_0003 PROJ --file app.py   # restaura solo un archivo
+pedacito restore PROJ                     # restaura la instantánea de respaldo más reciente
+pedacito restore PROJ --snapshot NAME     # restaura una instantánea específica
+pedacito restore PROJ --list              # respaldos por archivo anteriores a los checkpoints
+pedacito restore PROJ --dry-run           # previsualiza una restauración sin escribir
 ```
 
 Reglas que mantienen segura la reversión:
@@ -852,7 +863,7 @@ v0.6.0 añade un techo de política para toda la máquina, espacios de trabajo c
 - **La política de equipo gestionada es un techo.** Pedacito lee un único archivo para toda la máquina, `managed_policy.toml`, desde `managed_policy_path()`. La ruta es la de `PEDACITO_MANAGED_POLICY` cuando esa variable está definida. Si no, es `%PROGRAMDATA%\pedacito\managed_policy.toml` en Windows y `/etc/pedacito/managed_policy.toml` en los demás sistemas. El motor de políticas intersecta el `permission_mode` y el `approval_policy` gestionados con los valores de la configuración y del proyecto, de modo que gana el valor más estricto. Las tablas gestionadas `paths`, `commands`, `network`, `mcp` y `budget` son límites estrictos en cada petición que cubren. Un flag como `allow_shell = false` desactiva la capacidad correspondiente. Un valor `true` nunca amplía nada, y la política del proyecto, del espacio de trabajo y de las personas solo puede restringir el resultado. Pedacito nunca escribe este archivo. Tiene un tope de `MAX_MANAGED_POLICY_BYTES` (1.000.000 bytes). Un archivo más grande, un symlink o un punto de reparse, un archivo que no es UTF-8 o un TOML mal formado son un error de esquema. Mientras exista un error de esquema, se deniega toda capacidad conocida excepto `read`. Si el archivo no existe, no hay política gestionada. Un archivo existente también activa el motor de políticas, aunque todos los modos estén en su valor por defecto. Como `PEDACITO_MANAGED_POLICY` es una variable de entorno corriente, quien la defina para el proceso elige el archivo. En equipos gestionados, mantenla fuera de perfiles en los que el usuario pueda escribir.
 - **Los roots de workspace necesitan confianza.** Solo `.pedacito/workspace.toml` (o el ajuste `workspace_manifest`) y `workspace_roots` en tu configuración de usuario pueden añadir repositorios fuera del proyecto. Un manifiesto no confiable se ignora por completo, así que no puede montar un directorio externo al proyecto. `workspace_roots` y `workspace_manifest` son ajustes de ejecución, así que el `.pedacito.toml` de un proyecto no puede definirlos sin `pedacito trust`. Los miembros de monorepo declarados en `pyproject.toml`, `package.json`, `Cargo.toml` o `go.work` se leen sin confianza, pero cada uno debe resolverse dentro del proyecto con `security.resolve_safe_path`. Un symlink o una junction que escape se omite y nunca se sigue. Cada root externo declarado se resuelve una vez con `Path.resolve()`. Después, cada ruta dentro de un root queda contenida por `resolve_safe_path` respecto a ese root, y un recorrido o un enlace que escape lanza `MultiRepoError`. Los límites por paquete solo restringen: el `policy_file` de un root se carga solo si ese archivo es de confianza, y `read_only = true` fuerza el modo plan para ese root.
 - **Las personas solo restringen.** Una persona se resuelve desde la carpeta `.pedacito/agents/` del proyecto, luego desde la carpeta `agents/` de tu configuración de usuario y, por último, desde el conjunto incluido. Puede bajar `permission_mode` y `approval_policy`, y puede forzar `read_only`, que equivale a modo plan. Cuando el resultado es modo plan, se desactivan los flags de mutación (`allow_write`, `allow_shell`, `allow_browser`, `allow_screenshots`, `allow_mcp`, `enable_mcp`, `allow_fetch`, `enable_web`, `allow_image_gen`). Su `allowed_tools` se intersecta con la lista de herramientas permitidas existente (si no hay ninguna, se usa la de la persona). Sus `denied_tools` se suman a las denegaciones existentes, y sus `max_steps` y `max_cost_usd` solo pueden bajar los límites. Una persona nunca pone un flag en `true`, así que no puede activar una capacidad que la configuración o la política han desactivado. Una persona del proyecto no necesita confianza, porque solo puede restringir.
-- **Las especificaciones de flujos de trabajo son datos.** Las especificaciones de `.pedacito/workflows/` se leen como TOML con `tomllib`, o como `.yaml` o `.yml` con el analizador de subconjunto de YAML que solo usa la biblioteca estándar, en `pedacito/personas.py`. Se analizan, pero nunca se evalúan, ejecutan ni importan. Las rutas de las especificaciones se contienen con `resolve_safe_path`, y un archivo UTF-16 se rechaza. Antes de que un nodo que muta se ejecute sin supervisión, se aplica la puerta D14. Un nodo muta cuando es un nodo `goal` o `subagent_parallel`, un nodo `persona_task` sin persona, o un nodo `persona_task` cuya persona no es de solo lectura, no está en modo plan y no restringe sus herramientas al conjunto de solo lectura. Con `permission_mode = "workspace-write"` o `"danger"`, un nodo que muta se rechaza salvo que haya un backend de sandbox del sistema operativo activo, y `sandbox = false` no levanta ese rechazo. En cualquier modo, el mismo rechazo se aplica cuando `sandbox_strict = true`, o cuando `approval_policy = "never"` y `sandbox = true`. Con `ask` o `accept-edits`, sin esos ajustes, la puerta no rechaza un nodo que muta.
+- **Las especificaciones de flujos de trabajo son datos.** Las especificaciones de `.pedacito/workflows/` se leen como TOML con `tomllib`, o como `.yaml` o `.yml` con el analizador de subconjunto de YAML que solo usa la biblioteca estándar, en `pedacito/personas/`. Se analizan, pero nunca se evalúan, ejecutan ni importan. Las rutas de las especificaciones se contienen con `resolve_safe_path`, y un archivo UTF-16 se rechaza. Antes de que un nodo que muta se ejecute sin supervisión, se aplica la puerta D14. Un nodo muta cuando es un nodo `goal` o `subagent_parallel`, un nodo `persona_task` sin persona, o un nodo `persona_task` cuya persona no es de solo lectura, no está en modo plan y no restringe sus herramientas al conjunto de solo lectura. Con `permission_mode = "workspace-write"` o `"danger"`, un nodo que muta se rechaza salvo que haya un backend de sandbox del sistema operativo activo, y `sandbox = false` no levanta ese rechazo. En cualquier modo, el mismo rechazo se aplica cuando `sandbox_strict = true`, o cuando `approval_policy = "never"` y `sandbox = true`. Con `ask` o `accept-edits`, sin esos ajustes, la puerta no rechaza un nodo que muta.
 - **La exportación de telemetría es opcional y depurada.** Está desactivada por defecto (`otel_enabled = false`). `otel_enabled`, `otel_endpoint`, `otel_headers_env` y `otel_include_prompts` son ajustes de ejecución, así que un archivo de proyecto no puede activar la exportación ni apuntarla a un servidor sin `pedacito trust`. El endpoint debe ser una URL `http` o `https` con host y sin usuario ni contraseña. Una URL con credenciales se rechaza: la exportación no se adjunta y la ejecución continúa. Los encabezados solo llegan desde la variable de entorno que nombra `otel_headers_env`, una lista de pares `clave=valor` separados por comas. Los campos del payload cuyo nombre contiene `prompt`, `message`, `content`, `source`, `task`, `response`, `text`, `input` u `output` se descartan salvo que `otel_include_prompts = true`. Los campos cuyo nombre también contiene `token`, `model` o `provider` se conservan. Cada nombre y cada valor se redacta primero, y un valor que sigue coincidiendo con el escáner de secretos tras la redacción se descarta en lugar de enviarse. Un span admite como máximo 64 atributos y 4.000 caracteres por valor de cadena, y un span de más de 64 KB se descarta. La exportación es asíncrona y de mejor esfuerzo. Un hilo demonio vacía una cola de 256 spans, un span se descarta cuando la cola está llena, los errores de envío se ignoran y encolar nunca bloquea a quien llama.
 - **Los paquetes de modelos están depurados, y la importación es una simulación por defecto.** `pedacito models pack export` escribe `<name>.json` con los perfiles seleccionados y las tarjetas de calibración que coinciden. Las claves llamadas `api_key`, `api_key_keyring`, `password`, `passwd`, `secret`, `token`, `authorization`, `credential` o `credentials` se eliminan en cualquier nivel, los valores de cadena se redactan, y la exportación se niega a escribir si queda un secreto sin procesar. Las rutas sensibles se rechazan tanto como entrada como salida, y el directorio de salida no puede ser un punto de reparse. `pedacito models pack import ARCHIVO` informa el nombre del paquete y el número de perfiles y tarjetas, y no escribe nada. Añade `--apply` para fusionar los perfiles en tu configuración de usuario y las tarjetas en el estado de calibración. La importación vuelve a eliminar los mismos nombres de clave y rechaza el paquete completo si queda un valor con apariencia de secreto.
 
@@ -906,12 +917,12 @@ archivo de trayectoria como el código fuente que cita.
 Actívalo para una ejecución o para un proyecto:
 
 ```bash
-pedacito ask . -t "fix the retry loop" --apply --save-trajectory
+pedacito ask . -t "corrige el bucle de reintento" --apply --save-trajectory
 ```
 
 ```toml
-# user config, .pedacito.toml, or a profile -- a local logging flag,
-# honoured like log_sessions without `pedacito trust`
+# configuración de usuario, .pedacito.toml o un perfil: indicador de registro local,
+# respetado igual que log_sessions sin `pedacito trust`
 record_trajectories = true
 ```
 
@@ -924,8 +935,9 @@ Qué protege el archivo:
   un hallazgo sobrevive o el enmascarado rompería el JSON, la escritura se rechaza
   con una advertencia y no se crea ningún archivo. Un secreto detectado nunca se persiste.
 - **Solo archivos locales.** No hay llamada de red ni telemetría; los archivos
-  viven bajo el `.pedacito/` del proyecto, que `workspace.py` agrega a
-  `.gitignore` en la primera ejecución.
+  viven bajo el `.pedacito/` del proyecto, que `workspace.py` registra en
+  `.git/info/exclude` local (recurriendo a `.gitignore` solo en carpetas sin git
+  o cuando se solicita explícitamente).
 - **Los metadatos no son una segunda copia de la tarea.** Almacenan un `task_hash` SHA-256,
   nunca el texto de la tarea, junto con `verify_passed`,
   `harness_version`, `edit_format`, `model_id`, `provider`, `started_at`,

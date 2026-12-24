@@ -33,7 +33,7 @@ than raw parameter count.
 - **Use Q4_K_M as the default quantization.** Use Q5 or Q6 if the model still fits
   comfortably. Avoid Q2 and IQ2 for code editing.
 - **Calibrate every model once** with `pedacito calibrate`. Compare models on
-  your own hardware with the six built-in benchmarks, or with `pedacito eval`.
+  your own hardware with the eight built-in benchmarks, or with `pedacito eval`.
 - **Do not pick a setup from the model name alone.**
 - **Let the server hold the JSON grammar.** Pedacito asks the engine for a
   strict JSON schema on every gather step and, per model, falls back to
@@ -846,14 +846,14 @@ high-signal metrics and transfer checks alongside legacy pass rates:
 
 ## Compare models with the diagnostic benchmarks
 
-Pedacito includes six small diagnostic projects. For each one, a model builds the
+Pedacito includes eight small diagnostic projects. For each one, a model builds the
 project through the normal Pedacito loop, and the result is graded in two ways:
 
 1. **The model's own tests** (`pytest -q`, or the project's verification script).
 2. **A hidden holdout rubric**, written by Pedacito, that uses only the public
    API the task describes. It checks the things small models often get wrong.
 
-The six projects contain 71 holdout checks in total.
+The eight projects contain 91 holdout checks in total.
 
 | Benchmark | What it asks for | What it catches |
 |---|---|---|
@@ -863,6 +863,8 @@ The six projects contain 71 holdout checks in total.
 | **Streaming Log Parser & JSON Report** (`log_anomaly_analyzer`, 11 checks) | Parse mixed logs, compute percentiles per service, flag 5xx spikes, and emit strict JSON | Regex accuracy, nearest-rank percentiles, rolling 60-second windows, JSON discipline |
 | **Single-File Interactive Kanban Board** (`mini_kanban_html`, 13 checks) | A zero-dependency HTML, CSS, and JavaScript board with filters, persistence, and import/export | DOM ids that match between HTML and JS, event wiring, localStorage, CSS layout, offline delivery |
 | **Pelican Riding a Bicycle (Parametric SVG & Geometry)** (`pelican_bicycle_svg`, 10 checks) | A Python script that writes a labelled SVG drawing of a pelican on a bicycle, a browser preview page, and geometry tests | 2D coordinate geometry, the seven required semantic groups, well-formed XML with `viewBox="0 0 800 600"`, two wheels on one ground line, a large beak, a body above the axle, and a minimum of visual detail |
+| **SQLite Transactional Ledger & Inventory CLI** (`sqlite_ledger_cli`, 10 checks) | A transactional SQLite ledger with atomic transfers, account balances, a summary aggregate, and a CLI | SQL schema and foreign keys, atomic transactions and rollback on error, parameterized-query safety, CLI/JSON reporting |
+| **Interactive 3D Polyhedron Canvas Viewer** (`canvas_3d_viewer`, 10 checks) | A zero-dependency single-file 3D polyhedron viewer with rotation, perspective projection, and depth sorting | 3D rotation matrices, perspective projection, painter's-algorithm depth sorting, DOM id wiring, offline zero-CDN delivery |
 
 The pelican benchmark is the spatial one. Its wheel and body checks read the
 coordinates the model wrote, so a drawing made of two empty circles fails. Its
@@ -882,9 +884,9 @@ From the GUI:
 From the CLI:
 
 ```bash
-pedacito bench --list                      # the six ids and their checks
+pedacito bench --list                      # the eight ids and their checks
 pedacito bench rpn_expression_calc         # one benchmark
-pedacito bench all --json --strict         # all six, CI-friendly
+pedacito bench all --json --strict         # all eight, CI-friendly
 pedacito bench --recent                    # earlier runs, no model needed
 ```
 
@@ -1165,7 +1167,7 @@ names for quantization. Aim for the equivalent of about 4 bits per weight.
       planner or verifier.
 - [ ] At 24 GB, measure thinking on and off before making it the default.
 - [ ] Run `pedacito calibrate` once per model and quantization.
-- [ ] Compare candidate models with the six benchmarks, on the same hardware.
+- [ ] Compare candidate models with the eight benchmarks, on the same hardware.
 - [ ] Run `pedacito eval` before and after a change, and use `--baseline` as a gate.
 - [ ] Judge by first-apply-clean and token and time numbers, not pass rate alone.
 - [ ] Keep role routing simple on a single GPU. Every model switch can reload.

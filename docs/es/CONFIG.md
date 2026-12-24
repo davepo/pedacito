@@ -20,7 +20,9 @@ color, los perfiles de modelo, la selección de idioma y la referencia completa 
 Los ajustes se resuelven en capas. Cada capa anula a la anterior: valores por defecto integrados, luego la
 configuración de usuario, luego el `.pedacito.toml` del proyecto, luego `--config FILE`, luego `--profile` y por último
 las opciones de línea de comandos. Las variables de entorno `PEDACITO_<KEY>` (por ejemplo `PEDACITO_MODEL`) y
-`PEDACITO_PROFILE` también se respetan. Las claves desconocidas se rechazan con una sugerencia.
+`PEDACITO_PROFILE` también se respetan. Los archivos `.pedacito.toml` de proyecto rechazan todas las claves
+desconocidas con una sugerencia, mientras que el `config.toml` de usuario rechaza los errores tipográficos cercanos
+con una sugerencia y preserva de forma segura las claves personalizadas o de complementos sin aplicarlas a `Config`.
 
 Para ver el valor de cada ajuste y de dónde provino, ejecuta `pedacito config`. Para imprimir la
 plantilla anotada, ejecuta `pedacito config --reference`.
@@ -67,8 +69,10 @@ la ventana de contexto) y no se necesita para APIs alojadas.
 Los ajustes se resuelven en capas, cada una anulando a la anterior: valores por defecto integrados →
 configuración de usuario → el `.pedacito.toml` del proyecto → `--config FILE` → `--profile` →
 opciones de línea de comandos. Las variables de entorno `PEDACITO_<KEY>` (por ejemplo
-`PEDACITO_MODEL`) y `PEDACITO_PROFILE` también se respetan. Las claves desconocidas se
-rechazan con una sugerencia. La sección heredada `[lmstudio]` todavía se acepta como
+`PEDACITO_MODEL`) y `PEDACITO_PROFILE` también se respetan. Los archivos `.pedacito.toml` de proyecto
+rechazan todas las claves desconocidas con una sugerencia; el `config.toml` de usuario rechaza los
+errores tipográficos cercanos con una sugerencia y preserva de forma segura las claves personalizadas
+o de complementos sin aplicarlas a `Config`. La sección heredada `[lmstudio]` todavía se acepta como
 alias de `[server]`.
 
 ## Reglas del proyecto: `.pedacito/rules.md`
@@ -80,7 +84,7 @@ through `client.py`" o "never add a dependency without asking".
 
 ```markdown
 - Use `pytest -q` for tests. Do not change `tests/conftest.py` fixtures.
-- Public functions in `pedacito/api/` keep their signatures.
+- Public functions in `src/api/` keep their signatures.
 - Do not write to `legacy/`.
 ```
 
@@ -422,13 +426,36 @@ mensajes de la conversación. El texto devuelto por cada llamada se limita a uno
 `max_read_tokens` tokens con una nota de truncamiento.
 
 ```bash
-pedacito mcp list        # what the bridge sees for this project, pruned view
+pedacito mcp list        # lo que el puente ve para este proyecto, vista podada
 pedacito mcp status      # transporte, confianza, scopes, oauth, muestreo por servidor
 pedacito mcp login docs  # OAuth login para un servidor con tabla oauth
 pedacito mcp restart docs  # descarta la sesión y el listado en caché de un conector
 pedacito mcp test docs   # sondea las herramientas de un servidor con nombre (alias: pedacito mcp probe docs)
 pedacito mcp remove docs # elimina una tabla de servidor con nombre de la configuración seleccionada
 pedacito mcp serve --root .   # expone las herramientas de solo lectura de Pedacito por stdio
+```
+
+Todo se **poda por tarea**. Una vez por sesión el puente lista las herramientas de cada
+servidor habilitado (con un presupuesto de 5 segundos por servidor; un servidor caído
+simplemente no aporta nada), puntúa los nombres y descripciones de las herramientas frente
+al texto de la tarea e inyecta como máximo cuatro coincidencias como firmas de una línea en
+el prompt de recolección. `mcp_call` se ofrece en el esquema de acciones solo cuando al
+menos una herramienta coincide, y el modelo solo puede llamar a lo que se le mostró: las
+herramientas irrelevantes de un servidor cargado son invisibles, y el esquema predeterminado
+para quienes no configuran nada permanece idéntico byte a byte.
+
+Todo pasa por **permiso por llamada**. Un servidor marcado `trusted = true` se ejecuta en
+silencio; en cualquier otro servidor cada llamada consulta al intermediario de permisos con
+el servidor, la herramienta y los argumentos exactos en el diálogo (categoría **MCP Tool**),
+y un rechazo devuelve un texto fijo que indica al modelo que continúe solo con las
+herramientas locales del repositorio. El texto devuelto se limita a unos `max_read_tokens`
+tokens con una nota de truncamiento. Los archivos `.pedacito.toml` de proyecto no pueden
+definir servidores sin confianza previa (la misma compuerta de confianza que `hooks` y los
+ajustes de shell): los servidores con nombre provienen de tu configuración de usuario o de
+un proyecto en el que hayas confiado explícitamente.
+
+```bash
+pedacito mcp list        # lo que el puente ve para este proyecto, vista podada
 ```
 
 En la GUI, **⚙ Settings → MCP Servers** agrega, edita, prueba, habilita, confía
@@ -842,10 +869,10 @@ ajuste del perfil activo. `pedacito models` (sin acción) imprime los mismos nú
 modelo activo; `pedacito models scan` no cambia.
 
 ```bash
-pedacito profile             # snapshot + last probe + active tuning (same as --show)
+pedacito profile             # instantánea + última sonda + ajuste activo (igual que --show)
 pedacito profile --show
-pedacito profile --run       # force one prefill/generation probe now
-pedacito profile --reset     # drop cached measurements, turn off auto_tune = true
+pedacito profile --run       # fuerza una sonda de prefill/generación ahora
+pedacito profile --reset     # descarta las mediciones en caché y desactiva auto_tune = true
 pedacito profile --show --json
 ```
 
@@ -1478,7 +1505,7 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `base_url` | `http://localhost:1234/v1` | Dirección del servidor. |
 | `model` | `google/gemma-3-27b` | Id/nombre exacto que informa el servidor. |
 | `api_key` / `api_key_env` | `"lm-studio"` / `""` | Para APIs alojadas y servidores protegidos. `api_key_env` guarda el *nombre* de una variable de entorno que contiene la clave, de modo que el secreto nunca llegue al archivo de configuración. |
-| `vram_gb` | *(obligatorio para local)* | VRAM de la GPU; se define en `[universal]`, anulable por perfil. |
+| `vram_gb` | `0` *(obligatorio para local)* | VRAM de la GPU; se define en `[universal]`, anulable por perfil. |
 | `context_tokens` | `8192` | Ventana de contexto del lado del servidor. Con `auto_detect_context` activado (el valor por defecto) la ventana informada por el servidor la reemplaza; defínela explícitamente cuando la detección sea incorrecta. |
 | `auto_tune` | false | Activa el ajuste de contexto, presupuestos de recuperación y tiempo límite guiado por hardware/sondas. Desactivado por defecto: nada cambia hasta que sea true. Consulta [Perfilado avanzado del sistema y auto-ajuste](#perfilado-avanzado-del-sistema-y-auto-ajuste). |
 | `profile_probe_on_load` | true | Programa la sonda de velocidad en segundo plano una vez por servidor+modelo tras una carga explícita exitosa. `false` = no se inicia ningún hilo de sonda tras una carga; `pdc profile --run` sigue funcionando. |
@@ -1542,7 +1569,7 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `max_thinking_level` | `"high"` | Techo estricto (`off`, `on`, `low`, `medium`, `high`, `xhigh`) aplicado a `thinking_level` en config, CLI (`--think`, `profile:level`), TUI (`/think`), selector de la barra superior de la GUI y anulaciones del orquestador. |
 | `allow_orchestrator_thinking_override` | true | Permite que el orquestador/enrutador y las directivas en lenguaje natural del usuario ajusten `thinking_level` por tarea o paquete de trabajo (siempre limitado a `max_thinking_level`). |
 | `default_profile` | `""` | Perfil usado cuando no se da `--profile`. |
-| `default_persona` | `""` | Persona aplicada a `ask`/`chat` (y a los nodos de un workflow sin persona) cuando no se da `--persona`: un nombre de `.pedacito/agents/NAME.md`, del directorio de agentes del usuario o una persona incluida (`planner`, `builder`, `reviewer`, `tester`, `documenter`). Una persona solo puede reducir permisos, herramientas y presupuestos. |
+| `default_persona` | `""` | Persona aplicada a `ask`/`chat` (y a los nodos de un workflow sin persona) cuando no se da `--persona`: un nombre de `.pedacito/agents/NAME.md`, del directorio de agentes del usuario o una persona incluida (`planner`, `builder`, `reviewer`, `tester`, `documenter`, `creator`). Una persona solo puede reducir permisos, herramientas y presupuestos. |
 | `scout_profile` | `""` | Perfil cuyo cliente ejecuta los pasos de búsqueda de la recolección mientras el perfil activo (arquitecto) planifica y edita; vacío = sin scout. |
 | `specialties` | `()` | En qué es bueno el modelo de este perfil, p. ej. `["coding", "testing_qa"]`; vacío = la tarjeta del modelo las detecta (heurísticas de nombre + biblioteca de arquitecturas + seis microsondas). Una lista explícita siempre gana sobre la tarjeta. Consulta [Enrutamiento automático por especialista](ARCHITECTURE.md#enrutamiento-automático-por-especialista). |
 | `auto_route_specialties` | false | Enruta cada tarea al perfil especialista que mejor coincida en los límites de las tareas (transferencia limpia de VRAM en un servidor local); `--auto-delegate` / `--no-auto-delegate` lo alternan por ejecución (`--auto-route` / `--no-auto-route` son alias de compatibilidad). El enrutamiento por modo de chat (`unified_chat_default_mode`) es un ajuste aparte. |
@@ -1610,9 +1637,9 @@ config --reference` imprime la plantilla anotada. Ajustes principales:
 | `tool_mode` | `grammar` | `native` envía los pasos de búsqueda por el canal de llamadas a herramientas del modelo; `plain` (v0.3.3) los envía como palabras simples y breves (`read app.py 1 40`), lo que conviene a modelos pequeños que tropiezan con JSON; `calibrate` compara A/B los formatos y conserva el que puntúa mejor. Valores válidos: `grammar`, `native`, `plain`. |
 | `execution_mode` | `auto` | El motor de tareas: `auto` (por defecto) elige `interleaved` (una conversación agéntica de leer/editar/probar) para APIs alojadas, servidores local-MoE y modelos locales grandes calibrados cuya tarjeta eligió llamadas nativas a herramientas, y `two_phase` (recopilar y luego responder) para modelos locales tiny/small/medium y sin calibrar. Fija `interleaved` o `two_phase` para anular la elección. `--execution-mode` lo sobrescribe por ejecución; `/mode` en la TUI lo cambia en vivo. |
 | `step_reasoning_first` | true | `true` coloca `reasoning` antes de la acción en cada paso de búsqueda (el modelo dice qué necesita y luego elige); sin definir deja que decida la tarjeta del modelo. `calibrate` mide ambos órdenes con la misma regla de adoptar-solo-si-es-0.1-mejor que `tool_mode`. |
-| `fewshot_steps` | unset | `true` muestra tres pasos resueltos de tu proyecto (grep de un símbolo, leerlo, done) una vez en el primer turno del usuario, incluso con gramática o llamadas nativas a herramientas; sin definir deja que decida la tarjeta del modelo. Unos 70 tokens de prompt extra en cada llamada de búsqueda (el servidor los guarda en caché tras la primera, pero un conteo de tokens de prompt como el de `eval` aún los incluye en cada llamada). `calibrate` lo adopta solo si elige la acción correcta 0.1 más a menudo sin pérdida de pasos bien formados. |
+| `fewshot_steps` | `None` (sin definir) | `true` muestra tres pasos resueltos de tu proyecto (grep de un símbolo, leerlo, done) una vez en el primer turno del usuario, incluso con gramática o llamadas nativas a herramientas; sin definir deja que decida la tarjeta del modelo. Unos 70 tokens de prompt extra en cada llamada de búsqueda (el servidor los guarda en caché tras la primera, pero un conteo de tokens de prompt como el de `eval` aún los incluye en cada llamada). `calibrate` lo adopta solo si elige la acción correcta 0.1 más a menudo sin pérdida de pasos bien formados. |
 | `edit_plan_brief` | true | El resumen de edición pide 1-3 líneas de plan antes de los bloques (archivo, líneas o símbolo, por qué) y ningún otro texto entre los bloques ni dentro de ellos. Una sobrescritura de prompt (`edit_format.md`, `answer.md`) lo omite. |
-| `sandbox_mode` | `"read-only"` \| `"workspace-write"` \| `"danger-full-access"` \| `"off"` | `"workspace-write"` | Hasta dónde confina el sandbox del sistema operativo los `run` y los comandos de prueba: read-only (proyecto de solo lectura, temporal privado escribible), workspace-write (proyecto y temporal escribibles), danger-full-access (sin confinamiento del sistema de archivos) u off (igual que `sandbox = false`). Es independiente de `approval_policy`. Controlado por confianza (ajuste `EXEC_FIELDS`). El modo seguro fuerza `read-only`. |
+| `sandbox_mode` | `"workspace-write"` | Valores permitidos: `"read-only"`, `"workspace-write"`, `"danger-full-access"`, `"off"`. Hasta dónde confina el sandbox del sistema operativo los `run` y los comandos de prueba: read-only (proyecto de solo lectura, temporal privado escribible), workspace-write (proyecto y temporal escribibles), danger-full-access (sin confinamiento del sistema de archivos) u off (igual que `sandbox = false`). Es independiente de `approval_policy`. Controlado por confianza (ajuste `EXEC_FIELDS`). El modo seguro fuerza `read-only`. |
 | `sandbox` / `sandbox_network` | true / false | Sandbox del sistema operativo para `run` y los comandos de prueba; permite la red dentro de él. |
 | `sandbox_writable` / `sandbox_strict` | `[]` / false | Directorios escribibles extra; se niega a ejecutar cuando no se puede aplicar ningún sandbox. |
 | `atomic_edits` | false (automático en tiers locales pequeños) | Aplicación por etapas de varios archivos todo o nada: cada archivo se valida y su imagen previa se guarda en un WAL duradero antes de la primera escritura; un fallo de escritura revierte todo el lote y un corte a mitad de la confirmación se recupera en la siguiente ejecución. Un `true`/`false` explícito siempre gana; sin configurar se activa solo para un endpoint local cuyo tier es tiny/small/medium. |
@@ -1632,7 +1659,7 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `max_tokens_summary` | `220` | Presupuesto de tokens de salida para una llamada de resumen de indexación. |
 | `max_tokens_step` | `700` | Una llamada a herramienta más una nota breve; el esquema pone la acción primero, de modo que una respuesta truncada pierde solo la explicación. |
 | `max_tokens_answer` | `3000` | Presupuesto de tokens de salida para la fase de respuesta. |
-| `max_total_model_calls` | `30` | Límites de seguridad globales independientes de la acción que siguen aplicando cuando max_steps = 0 elimina el tope de búsquedas: un techo duro de invocaciones totales al LLM por tarea, y un techo de pasos consecutivos de recolección que no muestran progreso (ad... |
+| `max_total_model_calls` | `30` | Límites de seguridad globales independientes de la acción que siguen aplicando cuando `max_steps = 0` elimina el tope de búsquedas: un techo duro de invocaciones totales al LLM por tarea, combinado con `max_no_progress_steps` para los pasos consecutivos de recolección que no muestran progreso (no agregan ningún rango de líneas sin leer al registro de lectura ni resuelven ningún símbolo nuevo). Cualquiera de los dos techos termina la recolección limpiamente con una nota del arnés; `0` = desactivado. |
 | `max_no_progress_steps` | `4` | Pasos consecutivos de recolección que no agregan código ni símbolos nuevos antes de que la recolección termine limpiamente. |
 | `max_task_completion_tokens` | `60000` | Protección de presupuesto a nivel de tarea (BUG-218): techos de tokens de completado totales y segundos de reloj de UNA tarea, recolección + respuesta + reparación juntas. |
 | `max_task_seconds` | `900` | Techo de reloj de una tarea; 0 lo desactiva. |
@@ -1704,14 +1731,14 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | Ajuste | Por defecto | Significado |
 |---|---|---|
 | `max_todo_chars` | `1500` | Tope de la lista de verificación propia del modelo cuando se inyecta en un prompt. |
-| `dynamic_tool_pruning` | `true` | Poda dinámica de esquemas de herramientas: mantiene siempre disponibles las acciones centrales de navegación, pero omite del esquema del prompt una acción opcional/especializada habilitada una vez que las estadísticas de uso de herramientas del repositorio muestran que no se ha usado durante `... |
+| `dynamic_tool_pruning` | `true` | Poda dinámica de esquemas de herramientas: mantiene siempre disponibles las acciones centrales de navegación, pero omite del esquema del prompt una acción opcional/especializada habilitada una vez que las estadísticas de uso de herramientas del repositorio muestran que no se ha usado durante `tool_prune_after_tasks` tareas y el texto de la tarea actual no tiene palabra clave disparadora para ella. Las acciones deshabilitadas ya se omiten. |
 | `tool_prune_after_tasks` | `10` | Tareas consecutivas que una herramienta puede pasar sin usarse antes de que la poda la considere. |
 | `max_completion_rounds` | `0` | Límite de turnos de respuesta de seguimiento cuando el modelo aplaza el trabajo restante; 0 = sin límite (se detiene con NOTHING MORE o cuando no se producen bloques). |
 | `max_continuation_rounds` | `0` | Límite de turnos de continuación cuando una respuesta se corta a mitad de un bloque; 0 = sin límite (el presupuesto de caracteres de continuación es el límite real). |
-| `max_rehydration_rounds` | `2` | Rondas de rehidratación de tramo exacto `NEED path/to/file.py:120-168` permitidas por generación de respuesta, reparación o verificador: el arnés obtiene SOLO esos tramos (verificados por hash, recortados por tokens como un `read`), los ANEXA al... |
+| `max_rehydration_rounds` | `2` | Rondas de rehidratación de tramo exacto `NEED path/to/file.py:120-168` permitidas por generación de respuesta, reparación o verificador: el arnés obtiene SOLO esos tramos (verificados por hash, recortados por tokens como un `read`), los ANEXA al final de la conversación para que sobreviva la caché del prefijo del prompt y vuelve a preguntar. `0` desactiva la directiva. |
 | `max_read_lines` | `200` | Máximo de líneas devueltas por una llamada `read`. |
 | `read_context_hint` | `true` | Adjunta la firma contenedora y las importaciones del módulo cuando un `read` comienza a mitad de archivo. |
-| `read_skeleton` | `true` | Cuando un `read` apunta a una clase/módulo mayor que el presupuesto de lectura, devuelve un esqueleto AST determinista (firmas + docstrings + punteros [lines X-Y], cuerpos plegados) en lugar de la primera página de la unidad gigante; contin... |
+| `read_skeleton` | `true` | Cuando un `read` apunta a una clase/módulo mayor que el presupuesto de lectura, devuelve un esqueleto AST determinista (firmas + docstrings + punteros `[lines X-Y]`, cuerpos plegados) en lugar de la primera página de la unidad gigante; las partes de continuación de una definición dividida se fusionan automáticamente en un solo tramo en ambos casos. Define `false` para el comportamiento anterior de lectura truncada. |
 | `compact_step_schema` | `false` | EXPERIMENTAL: exige solo `action` y `reasoning` en el esquema del paso de recolección para que la decodificación restringida por gramática pueda omitir campos sin usar (~20-40 tokens de salida por paso). |
 | `fold_tail_steps` | `0` | Pasos de recolección recientes que se conservan textuales cuando los más antiguos se pliegan en un resumen STATE por presión de la ventana; 0 = elegido según el nivel. |
 | `max_memory_chars` | `1500` | Tope del texto de memoria del proyecto y del usuario incluido en los prompts. |
@@ -1763,7 +1790,7 @@ Todos los demás ajustes públicos se listan a continuación, agrupados por subs
 | `hybrid_routing` | `false` | Ejecuta cada tarea en dos etapas: un modelo arquitecto potente planifica primero (causa raíz, archivos objetivo, firmas exactas, casos límite), luego el modelo editor activo implementa el plano. |
 | `architect_provider` | `""` | El perfil cuyo servidor/modelo planifica en la Etapa 1 híbrida. |
 | `architect_model` | `""` | El id del modelo en el que corre el arquitecto. |
-| `auto_route_allow_hosted` | `false` | Permite que el enrutamiento por especialista elija un perfil ALOJADO (API remota). |
+| `auto_route_allow_hosted` | `false` | Permite que el enrutamiento por especialista elija un perfil ALOJADO (API remota). Solo configuración de usuario: un `.pedacito.toml` de proyecto no puede ponerlo en `true` (ni siquiera tras `pedacito trust`). |
 
 </details>
 
@@ -1839,9 +1866,9 @@ es un flujo de trabajo separado y sujeto a consentimiento: la ausencia o
 
 | Clave | Tipo | Por defecto | Valores permitidos | Qué hace |
 |---|---|---|---|---|
-| `model_policy_mode` | string | `""` | `""`, `"economy"`, `"balanced"`, `"performance"`, `"fixed_model"`, `"hybrid"`, `"custom"` | Selecciona la política de rutas WP-9618. `""` conserva la clasificación de precios WP-9618 legada; cualquier otro modo se enruta a través del resolvedor. `economy` es la puerta de entrada opt-in del [enrutado económico](#enrutado-económico-y-el-benchmark-económico-sin-conexión-wp-9306): un anclaje explícito siempre gana sobre la comparación económica y un conflicto falla cerrado. Cada modo sigue obedeciendo `local_only`, concesiones, privacidad, plazos y techos de gasto. |
-| `model_policy_pin` | string | `""` | un anclaje de modelo o referencia de perfil | Anclaje de modelo fijo o referencia de perfil; `fixed_model` lo requiere. Ancla modelo Y endpoint a través de reintentos, delegación y compactación, y gana sobre la clasificación de modos. |
-| `model_policy_override` | string | `""` | una referencia de perfil/modelo | Referencia de anulación manual: gana sobre la clasificación de modos, nunca sobre las invariantes duras. |
+| `model_policy_mode` | cadena | `""` | `""`, `"economy"`, `"balanced"`, `"performance"`, `"fixed_model"`, `"hybrid"`, `"custom"` | Selecciona la política de rutas WP-9618. `""` conserva la clasificación de precios WP-9618 legada; cualquier otro modo se enruta a través del resolvedor. `economy` es la puerta de entrada opt-in del [enrutado económico](#enrutado-económico-y-el-benchmark-económico-sin-conexión-wp-9306): un anclaje explícito siempre gana sobre la comparación económica y un conflicto falla cerrado. Cada modo sigue obedeciendo `local_only`, concesiones, privacidad, plazos y techos de gasto. |
+| `model_policy_pin` | cadena | `""` | un anclaje de modelo o referencia de perfil | Anclaje de modelo fijo o referencia de perfil; `fixed_model` lo requiere. Ancla modelo Y endpoint a través de reintentos, delegación y compactación, y gana sobre la clasificación de modos. |
+| `model_policy_override` | cadena | `""` | una referencia de perfil/modelo | Referencia de anulación manual: gana sobre la clasificación de modos, nunca sobre las invariantes duras. |
 | `model_policy_rules` | lista de tablas | `[]` | reglas ordenadas | Reglas ordenadas de modo personalizado (el gancho WP-9621): `[{"when": {...}, "profile": "name", "name": "label"}]`; la última regla satisfecha gana. Cada regla necesita un mapeo `when`. |
 
 ### Consentimiento de asistencia híbrida (`hybrid_consent*`)
@@ -1850,7 +1877,7 @@ es un flujo de trabajo separado y sujeto a consentimiento: la ausencia o
 |---|---|---|---|---|
 | `hybrid_consent` | bool | `false` | `true`, `false` | Bandera de consentimiento explícito consumida por el resolvedor de políticas. La salida de rescate alojado la requiere: sin ella cada despacho queda local. La API de ajustes acepta solo booleanos reales, `0`/`1` y sus grafías de texto — `"false"` nunca se convierte en `true`. |
 | `hybrid_consent_revoked` | bool | `false` | `true`, `false` | Interruptor de revocación: una vez `true`, el rescate alojado se rechaza y las ejecuciones quedan solo-local incluso si `hybrid_consent` sigue en `true`. |
-| `hybrid_consent_provider` | string | `""` | una etiqueta de proveedor | Proveedor ligado al consentimiento: cuando se define, el proveedor de rescate despachado debe coincidir con él, o la salida falla cerrado. |
+| `hybrid_consent_provider` | cadena | `""` | una etiqueta de proveedor | Proveedor ligado al consentimiento: cuando se define, el proveedor de rescate despachado debe coincidir con él, o la salida falla cerrado. |
 
 ### Flujo de rescate acotado (`hybrid_rescue_*`)
 
@@ -1861,13 +1888,13 @@ a la aplicación local y la verificación local independiente.
 
 | Clave | Tipo | Por defecto | Valores permitidos | Qué hace |
 |---|---|---|---|---|
-| `hybrid_rescue_policy` | string | `"local_preferred"` | `"local_only"`, `"local_preferred"`, `"balanced"`, `"quality_first"`, `"custom"` | Política de enrutado de rescate. `local_only` nunca permite consulta alojada; `custom` requiere una lista explícita no vacía de `hybrid_rescue_allowed_providers`. |
-| `hybrid_rescue_max_cost_usd` | number | `2.0` | un número estrictamente mayor que 0 | Costo máximo en USD que un rescate acotado puede reservar. `RescuePolicy` rechaza un techo de 0 o menor con `max_cost_bound_must_be_positive`; un 0 configurado se convierte a 0.0 y luego se rechaza. |
-| `hybrid_rescue_allowed_providers` | lista de strings | `[]` | nombres explícitos de proveedor | Lista permitida de proveedores para la salida de rescate. Los globs y comodines se rechazan; cuando no hay nada configurado, la política saliente falla cerrado en vez de retroceder a `*`. |
-| `hybrid_rescue_allowed_categories` | lista de strings | `["file_content", "history", "logs", "tool_output", "summary", "public"]` | categorías de datos | Categorías de datos que una previsualización de rescate puede llevar hacia fuera. |
-| `hybrid_rescue_max_sensitivity` | string | `"internal"` | `"public"` < `"internal"` < `"private"` < `"confidential"` < `"secret"`, o `"unknown"` | Techo de sensibilidad de los datos que un rescate puede llevar: una etiqueta se lleva solo cuando su rango no supera el techo (`public`=0 … `secret`=4). `unknown` se acepta y se clasifica en 100, por encima de todo nivel nombrado: como techo nunca retiene por sensibilidad, y una etiqueta cuya sensibilidad no se puede determinar se normaliza a `unknown` y se retiene bajo cualquier techo menor. |
-| `hybrid_rescue_allowed_endpoints` | lista de strings | `[]` | URLs explícitas de endpoint | Lista permitida de endpoints para la salida de rescate; los endpoints de perfiles configurados se unen a ella. Los comodines y globs se rechazan y la política falla cerrado — un comodín abierto nunca es retroceso. |
-| `hybrid_rescue_state_path` | string | `""` | una ruta | Ruta relativa opcional del archivo de estado dentro del directorio fijo `<workspace>/.pedacito/rescue/`; `rescue_session_from_cfg()` la lee cuando no se suministra un argumento `state_path` explícito. Las rutas absolutas, el recorrido con `..`, los bytes NUL y los enlaces simbólicos se ignoran en silencio y se vuelve a `state.json`. Los argumentos programáticos explícitos `state_path` siguen pasando por los rechazos de contención y de enlace simbólico. |
+| `hybrid_rescue_policy` | cadena | `"local_preferred"` | `"local_only"`, `"local_preferred"`, `"balanced"`, `"quality_first"`, `"custom"` | Política de enrutado de rescate. `local_only` nunca permite consulta alojada; `custom` requiere una lista explícita no vacía de `hybrid_rescue_allowed_providers`. |
+| `hybrid_rescue_max_cost_usd` | número | `2.0` | un número estrictamente mayor que 0 | Costo máximo en USD que un rescate acotado puede reservar. `RescuePolicy` rechaza un techo de 0 o menor con `max_cost_bound_must_be_positive`; un 0 configurado se convierte a 0.0 y luego se rechaza. |
+| `hybrid_rescue_allowed_providers` | lista de cadenas | `[]` | nombres explícitos de proveedor | Lista permitida de proveedores para la salida de rescate. Los globs y comodines se rechazan; cuando no hay nada configurado, la política saliente falla cerrado en vez de retroceder a `*`. |
+| `hybrid_rescue_allowed_categories` | lista de cadenas | `["file_content", "history", "logs", "tool_output", "summary", "public"]` | categorías de datos | Categorías de datos que una previsualización de rescate puede llevar hacia fuera. |
+| `hybrid_rescue_max_sensitivity` | cadena | `"internal"` | `"public"` < `"internal"` < `"private"` < `"confidential"` < `"secret"`, o `"unknown"` | Techo de sensibilidad de los datos que un rescate puede llevar: una etiqueta se lleva solo cuando su rango no supera el techo (`public`=0 … `secret`=4). `unknown` se acepta y se clasifica en 100, por encima de todo nivel nombrado: como techo nunca retiene por sensibilidad, y una etiqueta cuya sensibilidad no se puede determinar se normaliza a `unknown` y se retiene bajo cualquier techo menor. |
+| `hybrid_rescue_allowed_endpoints` | lista de cadenas | `[]` | URLs explícitas de endpoint | Lista permitida de endpoints para la salida de rescate; los endpoints de perfiles configurados se unen a ella. Los comodines y globs se rechazan y la política falla cerrado — un comodín abierto nunca es retroceso. |
+| `hybrid_rescue_state_path` | cadena | `""` | una ruta | Ruta relativa opcional del archivo de estado dentro del directorio fijo `<workspace>/.pedacito/rescue/`; `rescue_session_from_cfg()` la lee cuando no se suministra un argumento `state_path` explícito. Las rutas absolutas, el recorrido con `..`, los bytes NUL y los enlaces simbólicos se ignoran en silencio y se vuelve a `state.json`. Los argumentos programáticos explícitos `state_path` siguen pasando por los rechazos de contención y de enlace simbólico. |
 
 ## Enrutado económico y el benchmark económico sin conexión (WP-9306)
 
@@ -1956,8 +1983,8 @@ brazo de condición con recibos simulados deterministas:
 2. base de modelo fijo (la base de adopción preregistrada),
 3. modelo fijo + optimización universal,
 4. modelo fijo + optimización específica por proveedor,
-5. candidate con economía desactivada,
-6. candidate con economía activada,
+5. candidato con economía desactivada,
+6. candidato con economía activada,
 7. asistido por local/híbrido (etiquetado por separado, nunca en comparadores
    solo-alojados).
 
@@ -1969,7 +1996,7 @@ métrica principal -- el gasto medido total a través de todos los intentos
 facturables (planificación, coordinadores, hijos, reparaciones, intentos
 fallidos, cancelaciones, almacenamiento de caché, reconstrucción y verificación)
 dividido entre las pruebas de raíz exitosas verificadas independientemente --
-además de las tasas de verificación al primer intento y finales, los rescues
+además de las tasas de verificación al primer intento y finales, los rescates
 manuales, las regresiones de seguridad, el tiempo transcurrido p50/p95, las
 solicitudes, los tokens por componente, las lecturas/escrituras de caché, los
 cambios de ruta, los reintentos, el gasto real frente al proyectado, la
@@ -1982,11 +2009,11 @@ clasificación sea inconclusa.
 
 La adopción solo se establece mediante resultados **medidos, emparejados y
 solo-alojados**: al menos 20% menos costo medido por raíz verificada frente a
-la base preregistrada, sin menor éxito final ni al primer intento, sin rescues
+la base preregistrada, sin menor éxito final ni al primer intento, sin rescates
 adicionales, sin regresión de seguridad y como máximo 10% de lentitud p95. Cada
 comparador y estrato se informa por separado.
 
-Limitaciones, dicha claramente:
+Limitaciones, dichas claramente:
 
 - los resultados simulados **siempre** producen `adoption_eligible = false`,
   incluso cuando los valores sintéticos satisfacen todos los umbrales, y las

@@ -31,7 +31,7 @@ above it fails.
 
 | Pillar | Question it answers | Main code | Default |
 |---|---|---|---|
-| 1. Credential isolation and pre-flight scanning | Can a secret leave the machine? | `pedacito/security.py`, `pedacito/safety.py`, `pedacito/llm.py` | On (`warn`) |
+| 1. Credential isolation and pre-flight scanning | Can a secret leave the machine? | `pedacito/security.py`, `pedacito/safety.py`, `pedacito/llm/` | On (`warn`) |
 | 2. Strict workspace sandboxing | Can a path escape the project? | `security.resolve_safe_path`, `pedacito/index.py`, tool handlers | Always on |
 | 3. Least-privilege execution | What can a command do if it runs? | `pedacito/sandbox.py`, `pedacito/proc.py`, `safety.child_env` | Sandbox on, shell off |
 | 4. Audit trail and time travel | Can every change be seen and reverted? | `pedacito/checkpoints.py` | On for every run |
@@ -159,8 +159,9 @@ whether it belongs in the repository at all.
 - Keep `security_outbound_mode = "warn"` or `"redact"` for any hosted profile.
 - Run `pedacito config --check` or `/security` and read the findings before the
   first hosted run on a new repository.
-- Add `.env` and key files to `.gitignore`, or let Pedacito add them with
-  `manage_gitignore`.
+- Add `.env` and key files to `.gitignore` (note that `workspace.py` registers
+  `.pedacito/` in local `.git/info/exclude` via `manage_gitignore`, falling back
+  to `.gitignore` only in non-git folders or when explicitly opted in).
 - If a key was ever sent to a hosted provider, rotate it. Redaction protects future
   requests, not requests already sent.
 
@@ -185,8 +186,8 @@ Every tool path goes through `security.resolve_safe_path(root, target)`:
 5. The resolved path must satisfy `is_relative_to(resolved_root)`. Otherwise the
    call raises `SecurityError`.
 
-Callers include the read, edit, write and rename tools (`pedacito/tools.py`,
-`pedacito/edits.py`, `pedacito/loop/`, `pedacito/workspace.py`), the
+Callers include the read, edit, write and rename tools (`pedacito/tools/`,
+`pedacito/edits/`, `pedacito/loop/`, `pedacito/workspace.py`), the
 deterministic codemod surface (`pedacito/codemod.py`, which also applies the
 same containment to every file a recipe would add or update), the plan
 checker (`pedacito/plan.py`, which resolves the plan path and every file mention
@@ -228,7 +229,8 @@ only when the target falls under a trusted root:
   directory, so further files under that folder do not re-prompt; "Always Allow" persists
   the resolved directory to your user state store (`external_read_roots.json`), keyed by the
   project — never into the project config. Overly broad roots (`/`, a drive root, a UNC
-  share root, or your home directory) are refused. There is no broker in a plain CLI run,
+  share root, or your home directory) are refused. Non-interactive (non-TTY / headless)
+  CLI runs have no broker (an interactive terminal prompts inline via the CLI TTY broker),
   so an uncovered external read fails closed.
 
 Even inside an approved root the usual guards stay in force: `security.is_sensitive_path`
@@ -300,9 +302,11 @@ auto-approved, even under `auto-safe` or `auto-classified`):
 
 ### Project config is not trusted by default
 
-`pedacito import {claude,opencode,pi,cursor}` is a local, offline operation.
-It is a read-only preview by default; writing requires `--apply`, and existing
-targets require the separate `--overwrite` option. Paths are resolved inside
+`pedacito import {claude,opencode,pi,cursor,mcp}` is a local, offline operation.
+It is a read-only preview by default; writing requires `--apply`, existing
+targets require the separate `--overwrite` option, and imported instruction files
+that trigger the prompt-injection/suspicious-instruction check are refused unless
+you explicitly pass `--allow-suspicious-instructions`. Paths are resolved inside
 the project and sensitive targets and escaping links are refused. Import never
 runs source commands or hooks. Claude hook definitions are copied only as a
 commented, explicitly untrusted `.pedacito/imported_hooks.toml.example`
@@ -338,6 +342,10 @@ own. These settings are ignored from a project file until you read it and run
   `.pedacito.toml` unconditionally, even after `pedacito trust`, and are honoured only
   from your user `config.toml` or `--config`. Workspace `workspace_roots` and
   `workspace_manifest` remain `EXEC_FIELDS` trust-gated.
+- Hosted auto-routing (`auto_route_allow_hosted = true`): **user-config only** —
+  a project `.pedacito.toml` cannot enable `auto_route_allow_hosted = true` even
+  after `pedacito trust`; it is stripped unless set in your user `config.toml` or
+  `--config`.
 
 Editing a trusted file revokes the approval. Harmless settings from the same
 file still apply, and these fields stay honoured from your user config, from
@@ -687,8 +695,9 @@ prompt (TUI) or JSON event (RPC) shows the category, the exact target and the re
 | **Deny & Redirect** | Refuses the request. The model is told to continue with local project files only. |
 
 A request you do not answer, because the dialog times out or you press Stop, is
-denied. The CLI has no dialog, so a gated tool reports that it is disabled in the
-config instead of waiting for a person who is not there.
+denied. Non-interactive (non-TTY / headless) CLI runs have no broker (an interactive
+terminal prompts inline via the CLI TTY broker), so a gated tool reports that it is
+disabled in the config instead of waiting for a person who is not there.
 
 Web access is off by default (`enable_web = false`). With it off, `fetch_url` and
 `web_search` are offered only when a task names a URL or web terms, and each call asks
@@ -837,7 +846,7 @@ v0.6.0 adds a machine-wide policy ceiling, multi-repo workspaces, personas, work
 - **Managed team policy is a ceiling.** Pedacito reads one machine-wide file, `managed_policy.toml`, from `managed_policy_path()`. The path is `PEDACITO_MANAGED_POLICY` when that variable is set. Otherwise it is `%PROGRAMDATA%\pedacito\managed_policy.toml` on Windows and `/etc/pedacito/managed_policy.toml` elsewhere. The policy engine intersects the managed `permission_mode` and `approval_policy` with the config and project values, so the stricter value wins. The managed `paths`, `commands`, `network`, `mcp` and `budget` tables are hard bounds on every request they cover. A flag such as `allow_shell = false` disables the matching capability. A `true` value never widens anything, and project, workspace and persona policy can only narrow the result. Pedacito never writes this file. It is capped at `MAX_MANAGED_POLICY_BYTES` (1,000,000 bytes). A larger file, a symlink or reparse point, a file that is not UTF-8, or malformed TOML is a schema error. While a schema error stands, every known capability except `read` is denied. A missing file means no managed policy. A file that exists also turns the policy engine on, even when every mode is at its default. Because `PEDACITO_MANAGED_POLICY` is an ordinary environment variable, whoever sets it for the process chooses the file, so keep it out of user-writable profiles on managed machines.
 - **Workspace roots need trust.** Only `.pedacito/workspace.toml` (or the `workspace_manifest` setting) and `workspace_roots` in your user config can add repositories outside the project. An untrusted manifest is ignored entirely, so it cannot mount an out-of-tree directory. `workspace_roots` and `workspace_manifest` are execution settings, so a project `.pedacito.toml` cannot set them without `pedacito trust`. Monorepo members declared in `pyproject.toml`, `package.json`, `Cargo.toml` or `go.work` are read without trust, but each must resolve inside the project through `security.resolve_safe_path`. A symlink or junction that escapes is skipped, never followed. A declared external root is resolved once with `Path.resolve()`. Every path inside a root is then contained by `resolve_safe_path` against that root, and a traversal or escaping link raises `MultiRepoError`. Per-package limits only narrow. A root's `policy_file` is loaded only when that file is trusted, and `read_only = true` forces plan mode for that root.
 - **Personas only narrow.** A persona resolves from the project `.pedacito/agents/` folder, then your user config's `agents/` folder, then the bundled set. It can lower `permission_mode` and `approval_policy`, and it can force `read_only`, which means plan mode. When the result is plan mode, the mutating flags (`allow_write`, `allow_shell`, `allow_browser`, `allow_screenshots`, `allow_mcp`, `enable_mcp`, `allow_fetch`, `enable_web`, `allow_image_gen`) are cleared. Its `allowed_tools` are intersected with any existing tool allow-list (if none exists, the persona's list is used). Its `denied_tools` are added to the existing denials, and its `max_steps` and `max_cost_usd` can only lower the limits. A persona never sets a flag to `true`, so it cannot turn on a capability that the config or the policy has turned off. A project persona needs no trust, because it can only narrow.
-- **Workflow specs are data.** Specs in `.pedacito/workflows/` are read as TOML with `tomllib`, or as `.yaml` or `.yml` with the stdlib-only YAML subset parser in `pedacito/personas.py`. They are parsed, never evaluated, executed or imported. Spec paths are contained by `resolve_safe_path`, and a UTF-16 file is refused. Before a mutating node runs unattended, the D14 gate applies. A node is mutating when it is a `goal` or `subagent_parallel` node, a `persona_task` node with no persona, or a `persona_task` node whose persona is not read-only, is not in plan mode, and does not restrict its tools to the read-only set. With `permission_mode = "workspace-write"` or `"danger"`, a mutating node is refused unless an OS sandbox backend is active, and `sandbox = false` does not lift that refusal. In any mode, the same refusal applies when `sandbox_strict = true`, or when `approval_policy = "never"` and `sandbox = true`. Under `ask` or `accept-edits`, without those settings, the gate does not refuse a mutating node.
+- **Workflow specs are data.** Specs in `.pedacito/workflows/` are read as TOML with `tomllib`, or as `.yaml` or `.yml` with the stdlib-only YAML subset parser in `pedacito/personas/`. They are parsed, never evaluated, executed or imported. Spec paths are contained by `resolve_safe_path`, and a UTF-16 file is refused. Before a mutating node runs unattended, the D14 gate applies. A node is mutating when it is a `goal` or `subagent_parallel` node, a `persona_task` node with no persona, or a `persona_task` node whose persona is not read-only, is not in plan mode, and does not restrict its tools to the read-only set. With `permission_mode = "workspace-write"` or `"danger"`, a mutating node is refused unless an OS sandbox backend is active, and `sandbox = false` does not lift that refusal. In any mode, the same refusal applies when `sandbox_strict = true`, or when `approval_policy = "never"` and `sandbox = true`. Under `ask` or `accept-edits`, without those settings, the gate does not refuse a mutating node.
 - **Telemetry export is opt-in and scrubbed.** It is off by default (`otel_enabled = false`). `otel_enabled`, `otel_endpoint`, `otel_headers_env` and `otel_include_prompts` are execution settings, so a project file cannot turn export on or point it at a server without `pedacito trust`. The endpoint must be an `http` or `https` URL with a host and no user name or password. A URL with credentials is refused. Export is then not attached, and the run continues. Headers come only from the environment variable named by `otel_headers_env`, a comma-separated list of `key=value` pairs. Payload fields whose names contain `prompt`, `message`, `content`, `source`, `task`, `response`, `text`, `input` or `output` are dropped unless `otel_include_prompts = true`. Fields whose names also contain `token`, `model` or `provider` are kept. Every name and value is redacted first, and a value that still matches the secret scanner after redaction is dropped rather than sent. A span is capped at 64 attributes and 4,000 characters per string value, and a span over 64 KB is dropped. Export is asynchronous and best effort. A daemon thread drains a queue of 256 spans, a span is dropped when the queue is full, send errors are ignored, and queueing never blocks the caller.
 - **Model packs are scrubbed, and import is a dry run by default.** `pedacito models pack export` writes `<name>.json` with the selected profiles and the matching calibration cards. Keys named `api_key`, `api_key_keyring`, `password`, `passwd`, `secret`, `token`, `authorization`, `credential` or `credentials` are removed at every level, string values are redacted, and export refuses to write if a raw secret remains. Sensitive paths are refused for both input and output, and the output directory cannot be a reparse point. `pedacito models pack import FILE` reports the pack name and the profile and card counts, and writes nothing. Add `--apply` to merge the profiles into your user config and the cards into calibration state. Import removes the same key names again and refuses the whole pack if a secret-like value remains.
 
@@ -910,8 +919,9 @@ What protects the file:
   a finding survives or masking would break the JSON, the write is refused
   with a warning and no file is created. A detected secret is never persisted.
 - **Local files only.** There is no network call and no telemetry; the files
-  live under the project's `.pedacito/`, which `workspace.py` adds to
-  `.gitignore` on first run.
+  live under the project's `.pedacito/`, which `workspace.py` registers in
+  local `.git/info/exclude` (falling back to `.gitignore` only in non-git
+  folders or when explicitly opted in).
 - **Metadata is not a second copy of the task.** It stores a SHA-256
   `task_hash`, never the task text, alongside `verify_passed`,
   `harness_version`, `edit_format`, `model_id`, `provider`, `started_at`,

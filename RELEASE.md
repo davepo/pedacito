@@ -8,7 +8,7 @@ single build/freeze → manual approval-gated exact-byte promotion sequence.
 
 | Item | State |
 |---|---|
-| Release branch | `v0.9.6-dev` (Prerelease: WP-9610–WP-9628 native/compatibility execution, strict billing, hosted economics, usage evidence, session cutover, supervision & scoped rescue, edit/budget/outbound hardening, completion verdicts, portability & pre-push CI, artifact integrity; WP-9306 economy routing; WP-9309 partial G6c runner; WP-9319 release prep & Option 1A exact-byte promotion) |
+| Release branch | `v0.9.6-dev` (Prerelease: WP-9610–WP-9630 native/compatibility execution, strict billing, hosted economics, usage evidence, session cutover, supervision & scoped rescue, edit/budget/outbound hardening, completion verdicts, portability & pre-push CI, artifact integrity, strict grading confinement & bounded action telemetry; WP-9306 economy routing; WP-9309 partial G6c runner; WP-9319 release prep & Option 1A exact-byte promotion; post-freeze security & R05/I01/R03–R15 closeout fixes) |
 | License | `AGPL-3.0-only` starting with v0.9.3. Preserve previous MIT releases and tags. |
 | Version in the tree | `0.9.6` in `pyproject.toml` and `pedacito/__init__.py`, plus `PED_VERSION` in `pedacito/gui/static/sw.js` (bump all three together in this release; see step 2) |
 | CHANGELOG | `## v0.9.6 — 2026-12-20 (Prerelease)` covers all v0.9.6 work packages and the deferred/blocked qualification items |

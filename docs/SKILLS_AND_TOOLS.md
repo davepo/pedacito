@@ -16,6 +16,7 @@ custom skills, named MCP servers, JSON hooks, and prompt overrides. Settings liv
 - [Slash prompt templates (`.pedacito/commands/*.md`)](#slash-prompt-templates-pedacitocommandsmd)
 - [Broker-backed tool exposure](#broker-backed-tool-exposure)
 - [MCP Codemode (`mcp_code`)](#mcp-codemode-mcp_code)
+- [Pluggable web search](#pluggable-web-search)
 - [JSON hooks](#json-hooks)
 - [Image generation action](#image-generation-action)
 - [Gather formats and oversized observations (v0.3.3)](#gather-formats-and-oversized-observations-v033)

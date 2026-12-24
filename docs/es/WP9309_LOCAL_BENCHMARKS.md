@@ -64,8 +64,8 @@ ejecutan **sin cambios**. El ejecutor registra la brecha frente a los
 requisitos más amplios de v0.9.3 de repositorio-real / lenguajes-diversos /
 migración / greenfield / ambigüedad / UI / escala / ejecución-larga; los
 fixtures complementarios deben solicitarse por separado a través de un custodio
-confiable. El corpus nunca se redefine en silencio y los **holdouts
-competitivos v0.9.8 nunca se accede**.
+confiable. El corpus nunca se redefine en silencio y nunca se accede a los
+**holdouts competitivos v0.9.8**.
 
 ### Separación protegida (LH7)
 
@@ -274,7 +274,7 @@ brazo** (`pedacito` candidate; `pedacito-v0.9.2`/`pedacito-v0.9.5` bases;
   inferencia con épocas y duraciones se registran en cada recibo.
 - **Watchdog matable (WP9309-D07):** cada intento del arnés se ejecuta en un
   **proceso hijo** forkeado (grupo de procesos propio); en timeout el grupo
-  recibe SIGTERM y luego SIGKILL y es **recolección (reaped) antes** de cualquier
+  recibe SIGTERM y luego SIGKILL y es **recolectado (reaped) antes** de cualquier
   reintento o siguiente celda — un arnés colgado no puede continuar inferencia,
   llamadas de cliente, escrituras de espacio de trabajo ni uso de
   GPU/servidor (el hilo `ThreadPoolExecutor` abandonado de la implementación
@@ -479,7 +479,7 @@ Reglas impuestas por el ejecutor y afirmadas por pruebas:
 
 - los intentos se **deduplican por repetición**; un éxito repetido nunca cuenta
   como raíz única adicional;
-- **todos** los recibos de una raíz (primario, reintentos y intentos
+- **todos** los recibos de una raíz (primario, reintentos e intentos
   bloqueados/sin terminar) contribuyen a `elapsed_seconds`; los tokens, las
   reparaciones del modelo y la memoria se agregan a través de cada intento
   terminado;
@@ -570,7 +570,7 @@ fingido:
 - **Comparador externo sin probar:** los ejecutables de Pi, Aider, Claude y
   DeepSeek están ausentes del PATH. El CLI de OpenCode v2.5.1 incluido en el
   escritorio existe en
-  `/home/dave/.var/app/ai.opencode.opencode/config/ai.opencode.desktop/cli/2.5.1-x64/opencode-cli`
+  `$HOME/.var/app/ai.opencode.opencode/config/ai.opencode.desktop/cli/2.5.1-x64/opencode-cli`
   (no en el PATH); sin el cableado `[comparators.known_paths]`,
   `probe_comparators` informa `BLOCKED_UNAVAILABLE`, y con el camino conocido
   pero sin perfil verificado informa `BLOCKED_INCOMPATIBLE`. El bench ahora
@@ -665,7 +665,7 @@ ejecución — la precisión de primera acción útil para filas sin telemetría
 producto (brazos comparadores, la ruta de bench de LH7) y la revisión de
 intención humana de LH7 — son **residuales no bloqueantes** de la puerta final
 (`gate['residuals']`, `final_qualification` del preflight,
-`final_gate_residuals` del inventario de congelación): se rastreados por
+`final_gate_residuals` del inventario de congelación): se rastrean por
 fila/scorecard y se resuelven después de los intentos medidos (evidencia
 independiente de `report --human-review`), nunca debilitando esas marcas, y
 mantienen bloqueadas las métricas LH7 verificadas y las afirmaciones de

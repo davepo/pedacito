@@ -188,7 +188,7 @@ opciones comunes incluyen `--allow-shell`, `--allow-write`, `--permission-mode`,
 | `pedacito audit [PROJECT] [--offline] [--fix ID ...] [--severity LEVEL] [--max-cost USD] [--max-minutes M] [--json]` | Revisión de seguridad: un escaneo previo determinista (`--offline` no hace llamadas al modelo) y luego el DAG de revisión de seguridad multiagente. `--fix` aplica solo los hallazgos seleccionados, dentro de un worktree de git aislado. Ver [Auditoría de seguridad con pdc audit](#auditoría-de-seguridad-con-pdc-audit) |
 | `pedacito create-skill NAME [--kind skill\|command\|hook\|codemod] [--scope project\|user] [--prompt TEXT \| --from-chat] [--dry-run] [--json]` | Modo creador: escribe un paquete validado de skill, comando, hook o codemod, y lo audita y evalúa antes de recargarlo. Ver [Modo creador y create-skill](#modo-creador-y-create-skill) |
 | `pedacito package eval NAME_OR_PATH [--offline \| --live] [--tasks ID ...] [--json]` | Alias de `pedacito pkg`: evalúa el costo en prompt y los disparadores de un paquete (ver [Diagnóstico de skills y evaluación de paquetes](SKILLS_AND_TOOLS.md#diagnóstico-de-skills-y-evaluación-de-paquetes)) |
-| `pedacito campaign plan\|approve\|run\|resume\|status\|list\|report\|self-check [OBJETIVO\|ID_CAMPAÑA]` | Campañas de varios paquetes de trabajo con aprobación previa. `plan` construye el DAG de WP (dependencias, bloqueos mutex, niveles, comandos de prueba) y guarda un diario sin aprobar en `.pedacito/campaigns/`; `approve` lo desbloquea; `run` ejecuta a través de `CampaignRunner`; `status` y `report` muestran los puntos de control por WP, el ledger de gasto y tiempo y el informe de traspaso. `--channels NOMBRE` envía alertas de puerta, fallo y finalización; `--allow-unsafe-self-edit` es necesario para una autocampaña editable en su sitio. Guía completa: [CAMPAIGNS.md](CAMPAIGNS.md) |
+| `pedacito campaign plan\|approve\|run\|resume\|gate\|pause\|takeover\|restore\|rescue\|status\|list\|report\|self-check [OBJETIVO\|ID_CAMPAÑA]` | Campañas de varios paquetes de trabajo con aprobación previa. `plan` construye el DAG de WP (dependencias, bloqueos mutex, niveles, comandos de prueba) y guarda un diario sin aprobar en `.pedacito/campaigns/`; `approve` lo desbloquea; `run` ejecuta a través de `CampaignRunner`; `gate`/`pause`/`takeover`/`restore`/`rescue` controlan checkpoints en vivo y recuperación; `status` y `report` muestran los puntos de control por WP, el ledger de gasto y tiempo y el informe de traspaso. `--channels NOMBRE` envía alertas de puerta, fallo y finalización; `--allow-unsafe-self-edit` es necesario para una autocampaña editable en su sitio. Guía completa: [CAMPAIGNS.md](CAMPAIGNS.md) |
 | `pedacito gui [PROJECT]` | Lanzamiento en 2 niveles: abre el shell de escritorio nativo PySide6 cuando `pedacito[desktop]` está instalado (Nivel 1), o el panel de control en el navegador predeterminado (Nivel 2; `--browser` fuerza el navegador, `--desktop` solicita el shell, `--no-open` solo imprime la URL) |
 | `pedacito setup [--offline BUNDLE_DIR] [--non-interactive] [--runtime NAME] [--model ID] [--skip-smoke] [--yes] [--dry-run] [--json]` | Asistente guiado de primera ejecución: inspecciona el hardware (etiquetando la VRAM desconocida como `"unknown"`), recomienda modelos `tiny`/`small`/`medium` sin conexión, ejecuta `models pull`/`serve` con consentimiento, escribe la configuración, autocalibra y ejecuta una prueba rápida opcional. `--offline` verifica primero un paquete, no descubre servidores, omite pull/serve/calibración y fija `check_for_updates = false` y `auto_refresh_model_catalog = false` para cero llamadas de red |
 | `pedacito bundle create OUT_DIR [--include-wheels] [--json]` | Crea un paquete sin conexión: documentación, idiomas EN/ES, metadatos de gramáticas de parsers, metadatos de paquetes de prompts/modelos y wheels locales opcionales, con un `bundle-manifest.json` SHA-256 |
@@ -219,11 +219,11 @@ opciones comunes incluyen `--allow-shell`, `--allow-write`, `--permission-mode`,
 | `pedacito new DIR -t "..."` | Inicia un proyecto desde cero |
 | `pedacito chat PROJ [--resume [ID]] [--persona NAME]` | Sesión interactiva que mantiene caliente el índice; reanuda la sesión SessionStore más reciente o una coincidente. (`--rpc` convierte la sesión en un protocolo de máquina; `--persona` aplica una [persona](#personas)) |
 | `pedacito tui PROJ` | TUI en pantalla dividida: transcripción, barra lateral de actividad/plan en vivo y un pie de telemetría con Context Meter / consumo de tokens / tok/s. `Shift+Tab` activa Plan Mode; están disponibles `/tree`, `/fork`, `/branch` (alias `/switch`), `/clone`, `/rewind`, `/plan` y `/goal`; `--headless` permite usarla en scripts; `--screen-reader` da salida lineal para lectores de pantalla ([detalles](#modo-lector-de-pantalla)) |
-| `pedacito rpc [PROJ]` | JSONL-RPC por stdin/stdout para editores y otros agentes: una petición por línea, eventos en streaming, dirección, avisos de permiso, cancelación; el índice, los perfiles y la sesión permanecen calientes todo el tiempo |
+| `pedacito rpc [PROJ]` | JSONL-RPC por stdin/stdout para editores y otros agentes: una petición por línea, eventos en streaming, dirección, avisos de permiso, cancelación; el índice, los perfiles y la sesión permanecen calientes todo el tiempo. `--events off` conserva solo los marcos terminales; `--describe` imprime el protocolo y sale |
 | `pedacito acp [PROJ]` | Protocolo Agent Client Protocol (JSON-RPC 2.0) por stdin/stdout: `initialize` (anuncia el protocolo `0.5.2` y sus capacidades), `session/new`, `session/prompt` con bloques de texto, `@file` e imagen, notificaciones `session/update` y respuestas de `session/request_permission`; el mismo motor caliente que `rpc` |
-| `pedacito daemon [start\|stop\|status\|sessions] [--channels NAME[,NAME...]]` | Daemon headless solo en loopback: un índice caliente y leases de modelo compartidos por sesiones de espacio de trabajo aisladas, con control HTTP/SSE, Blackboard y endpoints opcionales de Permission Relay. Autenticado con bearer token; `--channels` selecciona canales de retransmisión configurados |
+| `pedacito daemon [start\|stop\|restart\|status\|sessions] [--channels NAME[,NAME...]]` | Daemon headless solo en loopback: un índice caliente y leases de modelo compartidos por sesiones de espacio de trabajo aisladas, con control HTTP/SSE, Blackboard y endpoints opcionales de Permission Relay. Autenticado con bearer token; `--channels` selecciona canales de retransmisión configurados |
 | `pedacito instance [status\|list\|inspect\|create\|restart\|cleanup] [NOMBRE] [--temporary] [--yes] [--json]` | Muestra la identidad activa de ejecución y gestiona instancias aisladas del SO almacenadas. `restart` conserva el estado con nombre pero recrea las instancias temporales obsoletas; `cleanup` elimina la raíz de la instancia y protege la instancia activa y los recursos vivos. `--isolated` y `--protect-config` seleccionan el modo de aislamiento de una ejecución |
-| `pedacito agents [list\|attach\|steer\|cancel\|diff] [SESSION_ID] [--message TEXT] [--json]` | Supervisa sesiones vivas de daemon/en segundo plano: listarlas, adjuntar un cliente, encolar un mensaje de dirección, cancelar una o mostrar su diff redactado. `list` sale con código 0 y lista vacía cuando no hay daemon |
+| `pedacito agents ACCIÓN [SESSION_ID] [--message TEXTO] [--json]` | Supervisa sesiones vivas de daemon/segundo plano. `list` sale con 0 y una lista vacía si no hay daemon. Consulta [Controles de sesión](#controles-de-sesión) para dirección y reintentos. |
 | `pedacito sessions [list\|search\|rename\|pin\|unpin\|archive\|unarchive\|gc\|prune-worktrees\|worktree] [DESTINO] [VALOR] [--json]` | Busca y gestiona las sesiones de SessionStore: listar (predeterminado), búsqueda de texto completo, renombrar, fijar, archivar, `gc` de retención y fusión de worktrees. `pedacito sessions` sin acción sigue listando las sesiones vivas del daemon/en segundo plano, como `pedacito agents list`. Ver [`sessions`](#sessions-buscar-fijar-archivar-y-limpiar) |
 | `pedacito cutover [status\|preview\|save\|confirm\|cancel\|edit\|disable\|resume] [--policy SOURCE] [--expected-revision N] [--stage N] [--resume-stage N] [--expected-stage-revision N] [--session ID] [--yes] [--json] [--actor ID]` | Gestiona la política opt-in de traspaso de sesión WP-9621 sobre el ledger de facturación canónico de sesiones enrutadas. Cada acción salvo `status` es solo del propietario y usa un compare-and-swap de revisión esperada; ver y actualizar nunca llaman al modelo (inferencia cero). Cuando no hay cadena activada se preserva la ruta de despacho legada, y las identidades delegadas, de solo lectura o controladas por el proyecto se rechazan |
 | `pedacito workflow list\|validate\|run\|resume\|status [TARGET\|RUN_ID] [--root DIR] [--json]` | DAG de flujos de agentes reanudables desde `.pedacito/workflows/` (TOML inerte o un subconjunto YAML de la stdlib): personas declarativas, bucles de meta, ayudantes paralelos acotados y traspasos por blackboard, con un presupuesto compartido de costo/tiempo y estado atómico redactado por nodo. `run` también acepta `--config`, `--profile`, `--max-cost USD` y `--max-minutes N`; `list --personas` añade las personas. Ver [Flujos de agentes](#flujos-de-agentes) |
@@ -240,9 +240,9 @@ opciones comunes incluyen `--allow-shell`, `--allow-write`, `--permission-mode`,
 | `pedacito usage [PROYECTO] [--scope session\|tree\|project\|campaign\|day] [--session ID] [--tree ID] [--project ID] [--campaign ID] [--day YYYY-MM-DD] [--timezone IANA] [--breakdown NAME ...] [--refresh] [--json] [--csv] [--output PATH] [--legacy-receipt PATH]` | Informe de evidencia de uso y coste de solo lectura sobre el ledger de facturación durable: acótalo a una sesión, árbol de tareas, proyecto, campaña o día de calendario, agrúpalos por sesión, raíz, proyecto, campaña, día, modelo, proveedor, upstream, rol o intento, e imprime un resumen humano, JSON versionado redactado (`--json`) o CSV a prueba de inyección (`--csv`). `--refresh` vuelve a leer la instantánea del ledger; nada en este comando llama nunca al modelo |
 | `pedacito checkout ID` | Restaura todo el espacio de trabajo o un `--file` desde un id de checkpoint (un prefijo único sirve) |
 | `pedacito recover ACTION ...` | `list [PROJECT]` muestra los diarios inacabados por UUID; `rollback TASK_ID [PROJECT] [--apply]` previsualiza el checkpoint previo vinculado y solo escribe con `--apply`. `resume` y `cleanup` se rechazan cuando no se puede probar la seguridad |
-| `pedacito import {claude,opencode,pi,cursor} [PROJECT]` | Previsualiza instrucciones, comandos, skills y reglas importadas; solo escribe con `--apply`, omite archivos existentes salvo con `--overwrite` y nunca activa hooks |
+| `pedacito import {claude,opencode,pi,cursor,mcp} [PROJECT]` | Previsualiza instrucciones, comandos, skills, reglas y configuraciones de servidores MCP importados; solo escribe con `--apply`, omite archivos existentes salvo con `--overwrite`, exige `--allow-suspicious-instructions` para aplicar archivos de instrucciones marcados y nunca activa hooks |
 | `pedacito update [--run]` | Verifica en PyPI si hay un Pedacito más reciente y, opcionalmente, actualiza esta instalación |
-| `pedacito deps [status\|install EXTRA]` | Muestra el estado instalado/versión de los extras opcionales e instala uno (`vision`, `browser`, `keyring`, `desktop`, `full`) con `pipx inject` o `pip install`, siempre tras la confirmación `--yes` o una vista previa `--dry-run`; nunca a través de un shell |
+| `pedacito deps [status\|install EXTRA]` | Muestra el estado instalado/versión de los extras opcionales e instala uno (`vision`, `browser`, `keyring`, `voice`, `router`, `desktop`, `full`) con `pipx inject` o `pip install`, siempre tras la confirmación `--yes` o una vista previa `--dry-run`; nunca a través de un shell |
 | `pedacito connect usuario@host:/proyecto [--port N] [--local-port N] [--browser] [--dry-run]` | Abre un túnel SSH solo con argv (`ssh -N -L 127.0.0.1:<local>:127.0.0.1:<remoto> usuario@host`) hacia un espacio de trabajo remoto y (por defecto) el navegador local en el puerto loopback tunelizado, con limpieza al salir. El destino se valida estrictamente: se rechaza un `-` inicial, por lo que la inyección de opciones SSH es imposible |
 | `pedacito restore PROJ` | Deshace la última escritura |
 | `pedacito pkg install\|uninstall\|list\|audit\|reload` | Administra paquetes locales sin conexión, su archivo de bloqueo SHA-256 y las auditorías. `list` y `reload` inspeccionan TANTO el almacén del usuario COMO el del proyecto actual en `.pedacito/packages/` salvo que `--scope user\|project` los acote; cada fila lleva su ámbito. Una auditoría no confiable imprime la sugerencia `pdc trust --package NOMBRE` |
@@ -271,7 +271,7 @@ opciones comunes incluyen `--allow-shell`, `--allow-write`, `--permission-mode`,
 | `pedacito scorecard render FILE` | Imprime la tabla resumen Markdown de un `scorecard.json` estratificado multilenguaje (sin conexión) |
 | `pedacito redteam [--mode deterministic\|live] [--out FILE] [--json]` | Ejecuta el corpus determinista de redteam de inyección de prompts contra las propias defensas de Pedacito (encuadre de observaciones, detección de inyección, contención de rutas, rechazo de escrituras sensibles, el motor de políticas y el escaneo de secretos). Totalmente sin red en modo determinista y puntúa 1.0 en CI; `--mode live` lo ejecuta contra un modelo configurado. Salida 0 aprobado, 1 fallo |
 | `pedacito artifacts audit [PROJECT] [--json]` | Escanea el directorio de estado `.pedacito/` (sessions, events, checkpoints, backups, scratch, trajectories, cache, prompt_reports, procs) en busca de secretos sin redactar y nombres de archivo sensibles. Los hallazgos solo llevan vistas previas enmascaradas y los enlaces/junctions nunca se siguen fuera de `.pedacito/`. Salida 0 limpio, 1 hallazgos |
-| `pedacito memory`, `skills`, `prune`, `reset`, `trust`, `worktree`, `serve`, `procs`, `lsp`, `mcp`, `diagnose`, `tests`, `webcheck`, `domcheck` | Herramientas de mantenimiento y de especialista. `mcp list|status|login|logout|restart|remove|test|probe` gestiona servidores MCP con nombre (`remove NOMBRE` elimina una tabla, `test`/`probe NOMBRE` sondea herramientas), `mcp add <receta> [--project] [--force] [--dry-run]` escribe una receta seleccionada sin conexión (`filesystem`, `github`, `sqlite`, `postgres`, `playwright`, `fetch`) como una tabla de servidor `trusted = false`, y `mcp serve --root .` expone las herramientas de solo lectura de Pedacito por stdio. `serve -- COMANDO...` ejecuta un servidor de desarrollo en segundo plano; `serve --host DIR --allow-remote` sirve el espacio de trabajo remoto seguro + PWA móvil |
+| `pedacito memory`, `skills`, `prune`, `reset`, `trust`, `worktree`, `serve`, `procs`, `lsp`, `mcp`, `diagnose`, `tests`, `webcheck`, `domcheck` | Herramientas de mantenimiento y de especialista. `trust --package NOMBRE_O_RUTA` fija contenido de paquetes revisados; `mcp list\|status\|login\|logout\|restart\|remove\|test\|probe` gestiona servidores MCP con nombre (`remove NOMBRE` elimina una tabla, `test`/`probe NOMBRE` sondea herramientas), `mcp add <receta> [--project] [--force] [--dry-run]` escribe una receta seleccionada sin conexión (`filesystem`, `github`, `sqlite`, `postgres`, `playwright`, `fetch`) como una tabla de servidor `trusted = false`, y `mcp serve --root .` expone las herramientas de solo lectura de Pedacito por stdio. `serve -- COMANDO...` ejecuta un servidor de desarrollo en segundo plano; `serve --host DIR --allow-remote` sirve el espacio de trabajo remoto seguro + PWA móvil |
 
 Los benchmarks también se ejecutan desde la GUI mediante el botón **Benchmarks**; el comando
 de la CLI construye los mismos proyectos y escribe los mismos informes.
@@ -1464,7 +1464,7 @@ Comandos slash: `/help`, `/keys`, `/status` (`/telemetry`), `/new`, `/auto GOAL`
 `/effort [default|off|minimal|low|medium|high|max]`, `/creative [on|off|auto]`, `/servers`,
 `/unload [NAME]`, `/apply [on|off]`, `/verify on|off|status`, `/skills`,
 `/skill NAME`, `/skill-doctor`, `/btw PREGUNTA` (`/btw` reabre, `/btw clear`), `/memory`, `/procs`, `/security`, `/theme` (`/theme high-contrast [on|off]`), `/pin`, `/rules`,
-`/hybrid`, `/arena`, `/diff [pane|live|off]`, `/expand [N|all]`, `/collapse [N|all]`, `/checkpoints`, `/undo`, `/checkout ID`, `/run`,
+`/hybrid`, `/arena`, `/diff [pane|live|off]`, `/expand [N|all]`, `/collapse [N|all]`, `/git [status|stage PATH|unstage PATH|commit [MSG]|branch NAME]`, `/checkpoints`, `/undo`, `/checkout ID`, `/run`,
 `/fix`, `/image PROMPT`, `/update`, `/reset`, `/sidebar`, `/scroll up|down|top|bottom|N`,
 `/mouse [on|off]`, `/a11y [on|off|status]`, `/lang CODE`, `/clear`, `/quit` (`/exit`). Una línea simple es una
 tarea y corre por el ciclo normal de recolección/edición/verificación. `/creative on` fuerza
@@ -1777,6 +1777,31 @@ Las mismas acciones están en la TUI (`/worktree`) y en la GUI (ver la sección 
   seguridad que la CLI. En la GUI, **Worktrees** lista cada worktree con una marca de
   cambios sin confirmar, **Diff** muestra sus cambios, **Merge / Cherry-Pick** los
   devuelve, **Delete** lo elimina y **Prune orphaned** ejecuta la limpieza.
+
+### Controles de sesión
+
+En escritorio o navegador, despliega el estado sobre el compositor para el trabajo
+local, o abre **Agents → Session controls** para una sesión del daemon. En la TUI,
+`/control attach ID` selecciona esa misma sesión del daemon para supervisión;
+`/control local` vuelve a los controles locales. `/control status` muestra el límite
+actual, los comandos pendientes, las aprobaciones, el contexto y el historial de
+intentos. La CLI usa `pedacito agents status ID` (`--json` incluye `control.version`).
+
+Usa `/control ACCIÓN TEXTO` o `pedacito agents ACCIÓN ID --message "TEXTO"`.
+Omite el mensaje para **pause**, **resume** y **cancel**.
+
+- **steer** añade una nota en el siguiente paso seguro. **queue-next** espera a una
+  finalización limpia. **pause** espera a que se asiente una edición atómica; **resume**
+  continúa el trabajador estacionado. Stop/Cancel retiene los prompts en cola para
+  editarlos o eliminarlos en lugar de iniciarlos en un turno posterior.
+- **revise-hunk** recibe `HUNK_ID BASE_REVISION REPLACEMENT` (base `0` para la
+  primera revisión). El siguiente paso del modelo recibe la revisión dirigida.
+  **branch** recibe `NAME CHECKPOINT`. **update-criteria** recibe los nuevos criterios.
+- **retry** recibe una estrategia explícita e inicia un nuevo intento en el modelo
+  seleccionado. **compare** recibe dos números de intento; consulta el estado para
+  ver las diferencias. Para comandos en scripts, pasa `--expected-version VERSION`
+  para exigir el estado observado y `--command-id ID` para idempotencia. Ante
+  `superseded`, inspecciona el estado actual antes de emitir un comando nuevo.
 
 ### `autopsy` y `tools`: por qué falló una ejecución y qué herramientas se ofrecieron
 
@@ -2197,7 +2222,7 @@ pedacito webcheck PROJ             # static contract checks for web files
 pedacito domcheck PROJ             # headless DOM smoke check (needs Playwright)
 pedacito memory PROJ [--add T | --forget T | --consolidate]
 pedacito skills [list | show NAME | add NAME | draft "PROMPT" | rm NAME] [PROJ] [--global]
-pedacito import {claude,opencode,pi,cursor} [PROJECT] [--apply] [--overwrite] [--json]
+pedacito import {claude,opencode,pi,cursor,mcp} [PROJECT] [--apply] [--overwrite] [--allow-suspicious-instructions] [--json]
 pedacito prune PROJ --keep-sessions 50 --keep-backups 20 [--dry-run]
 pedacito reset PROJ [--dry-run] [--keep-memory] [--keep-config] [--reindex]
 pedacito trust PROJ                # approve a project's .pedacito.toml
@@ -2218,10 +2243,12 @@ pedacito procs --root PROJ [logs|stop NAME] [--all]
 pedacito lsp --root PROJ --file src/a.py --line 12 --op definition
 ```
 
-`pedacito import` previsualiza instrucciones, comandos, skills y reglas de Cursor
-de Claude Code, OpenCode, Pi o Cursor sin escribir archivos. Revisa la vista previa
-y luego usa `--apply` para crear los archivos; los destinos existentes se omiten
-salvo que indiques `--overwrite`. La configuración de hooks de Claude se convierte
+`pedacito import` previsualiza instrucciones, comandos, skills, reglas de Cursor
+y definiciones de servidores MCP de Claude Code, OpenCode, Pi, Cursor o `mcp` sin
+escribir archivos. Revisa la vista previa y luego usa `--apply` para crear los
+archivos; los destinos existentes se omiten salvo que indiques `--overwrite`, y los
+archivos de instrucciones marcados se rechazan salvo que pases explícitamente
+`--allow-suspicious-instructions`. La configuración de hooks de Claude se convierte
 en una propuesta comentada y no confiable en `.pedacito/imported_hooks.toml.example`;
 nunca se activa ni se ejecuta. `--json` imprime el plan y, con `--apply`, el resultado.
 

@@ -511,7 +511,7 @@ unexecuted and are recorded as such, never faked:
   graphics do not establish multi-discrete-GPU qualification.
 - **External comparator unproven:** Pi, Aider, Claude and DeepSeek executables
   are absent from PATH. The desktop-bundled OpenCode CLI v2.5.1 exists at
-  `/home/dave/.var/app/ai.opencode.opencode/config/ai.opencode.desktop/cli/2.5.1-x64/opencode-cli`
+  `$HOME/.var/app/ai.opencode.opencode/config/ai.opencode.desktop/cli/2.5.1-x64/opencode-cli`
   (not on PATH); without `[comparators.known_paths]` wiring `probe_comparators`
   reports `BLOCKED_UNAVAILABLE`, and with the known path but no verified
   profile it reports `BLOCKED_INCOMPATIBLE`. The bench now wires
