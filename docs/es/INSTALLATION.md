@@ -79,6 +79,12 @@ instalar:
 El clic derecho (Cortar/Copiar/Pegar/Seleccionar todo) funciona de forma nativa
 en el shell de escritorio, manteniendo desactivadas las DevTools.
 
+El almacenamiento y la caché de QtWebEngine del shell nativo (Nivel 1) los
+gestiona la aplicación por identidad en su `browser_data_dir` (`<cache_dir>/browser`,
+expuesto en solo lectura por `pedacito instance status --json` e `inspect --json`).
+El navegador del sistema (Nivel 2) conserva su propio perfil del usuario; Pedacito
+no lo lee, mueve ni elimina.
+
 <details>
 <summary>Instalar desde el código fuente (desarrollo)</summary>
 

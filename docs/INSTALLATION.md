@@ -77,6 +77,12 @@ WebView runtime to install:
 Right-click Cut/Copy/Paste/Select All works natively in the desktop shell while
 keeping DevTools disabled.
 
+The Tier-1 native shell's embedded QtWebEngine storage and cache are app-managed
+per identity under that identity's `browser_data_dir` (`<cache_dir>/browser`,
+shown read-only by `pedacito instance status --json` and `inspect --json`). The
+Tier-2 system browser keeps its own user-owned profile; Pedacito does not read,
+move or delete it.
+
 <details>
 <summary>Install from source (development)</summary>
 
